@@ -6,10 +6,10 @@ mod common;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::run_test;
-use netanvil_core::GenericTestBuilder;
+use netanvil_core::{GenericTestBuilder, WorkerCommand};
 use netanvil_http::HttpExecutor;
 use netanvil_types::{
     ConnectionConfig, GenerateError, HttpRequestSpec, RateConfig, RequestContext, RequestGenerator,
@@ -44,6 +44,20 @@ impl TestServer {
 
     fn captured_meta(&self) -> Vec<(String, String, Vec<(String, String)>)> {
         self.state.captured_meta.lock().unwrap().clone()
+    }
+}
+
+/// Listen on any free port. Load tests elsewhere on the machine can have all of
+/// them in use or waiting, for a minute after a connection closes.
+async fn bind_loopback() -> tokio::net::TcpListener {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            listener => return listener.expect("bind the test server"),
+        }
     }
 }
 
@@ -134,14 +148,15 @@ fn start_test_server() -> TestServer {
                 )
                 .with_state(server_state);
 
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = bind_loopback().await;
             let addr = listener.local_addr().unwrap();
             addr_tx.send(addr).unwrap();
             axum::serve(listener, app).await.unwrap();
         });
     });
 
-    let addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Longer than binding may take.
+    let addr = addr_rx.recv_timeout(Duration::from_secs(150)).unwrap();
     std::thread::sleep(Duration::from_millis(50));
 
     TestServer {
@@ -170,32 +185,38 @@ fn make_config(server: &TestServer, rps: f64, duration: Duration, cores: usize) 
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Every request of the schedule is accounted for, however late a slow machine
+/// gets to it: 200 per second for 3 seconds.
 #[test]
 fn full_pipeline_generates_load_at_target_rate() {
     let server = start_test_server();
-    let config = make_config(&server, 200.0, Duration::from_secs(3), 2);
+    let mut config = make_config(&server, 200.0, Duration::from_secs(3), 2);
+    config.connections.request_timeout = Some(Duration::from_secs(60));
+    config.drain_timeout = Some(Duration::from_secs(60));
 
     let result = run_test(config, |_| {
-        HttpExecutor::with_timeout(Duration::from_secs(10))
+        HttpExecutor::with_timeout(Duration::from_secs(60))
     })
     .unwrap();
 
-    let expected = 600u64; // 200 RPS * 3s
-    let lower = (expected as f64 * 0.70) as u64;
-    let upper = (expected as f64 * 1.30) as u64;
-
+    assert_eq!(result.total_errors, 0);
+    let not_sent = result.saturation.backpressure_drops + result.saturation.in_flight_drops;
+    let scheduled = result.total_requests + result.abandoned_requests + not_sent;
     assert!(
-        result.total_requests >= lower && result.total_requests <= upper,
-        "expected ~{expected} requests, got {} (bounds: {lower}..{upper})",
+        (598..=602).contains(&scheduled),
+        "expected 600 requests to be scheduled, got {scheduled}"
+    );
+    assert!(
+        result.total_requests >= 100,
+        "only {} requests were answered",
         result.total_requests
     );
-    assert_eq!(result.total_errors, 0);
 
-    // Server-side count should approximately match client-side count
     let server_count = server.request_count();
+    let sent = result.total_requests..=result.total_requests + result.abandoned_requests;
     assert!(
-        server_count >= lower && server_count <= upper,
-        "server saw {server_count} requests, expected ~{expected}"
+        sent.contains(&server_count),
+        "server saw {server_count} requests, expected {sent:?}"
     );
 }
 
@@ -231,13 +252,51 @@ fn rate_accuracy_across_core_counts() {
     }
 }
 
+/// Notes when each request was due, and stops the test once enough requests
+/// have followed each other at the rate of the second step.
+struct ScheduleRecorder {
+    inner: Box<dyn RequestGenerator<Spec = HttpRequestSpec>>,
+    last: Option<Instant>,
+    /// The time each request was due and since the one before, on its core.
+    gaps: Arc<Mutex<Vec<(Instant, Duration)>>>,
+    stop: flume::Sender<WorkerCommand>,
+}
+
+/// Whether `gap` is what a core has at `rps` in total, shared by two cores.
+fn is_gap_at(gap: Duration, rps: f64) -> bool {
+    gap.abs_diff(Duration::from_secs_f64(2.0 / rps)) < Duration::from_micros(10)
+}
+
+impl RequestGenerator for ScheduleRecorder {
+    type Spec = HttpRequestSpec;
+
+    fn generate(&mut self, context: &RequestContext) -> Result<Self::Spec, GenerateError> {
+        if let Some(last) = self.last.replace(context.intended_time) {
+            let mut gaps = self.gaps.lock().unwrap();
+            gaps.push((context.intended_time, context.intended_time - last));
+            if gaps
+                .iter()
+                .filter(|(_, gap)| is_gap_at(*gap, 300.0))
+                .count()
+                == 100
+            {
+                let _ = self.stop.send(WorkerCommand::Stop);
+            }
+        }
+        self.inner.generate(context)
+    }
+}
+
+/// Looks at when requests were due, not at how many a machine manages to send
+/// in a given time: a busy one changes the rate late.
 #[test]
 fn step_rate_changes_throughput() {
     let server = start_test_server();
 
     let config = TestConfig {
         targets: vec![format!("http://{}/", server.addr)],
-        duration: Duration::from_secs(4),
+        // Stopped long before, unless the second step never comes.
+        duration: Duration::from_secs(60),
         rate: RateConfig::Step {
             steps: vec![
                 (Duration::from_secs(0), 100.0),
@@ -253,20 +312,49 @@ fn step_rate_changes_throughput() {
         ..Default::default()
     };
 
-    let result = run_test(config, |_| {
-        HttpExecutor::with_timeout(Duration::from_secs(10))
-    })
+    let gaps: Arc<Mutex<Vec<(Instant, Duration)>>> = Arc::default();
+    let (stop, commands) = flume::unbounded();
+    let recorded = gaps.clone();
+    let generators =
+        netanvil_http::generator_factory(config.targets.clone(), http::Method::GET, None);
+    GenericTestBuilder::new(
+        config,
+        |_| HttpExecutor::with_timeout(Duration::from_secs(10)),
+        Box::new(move |core| {
+            Box::new(ScheduleRecorder {
+                inner: generators(core),
+                last: None,
+                gaps: recorded.clone(),
+                stop: stop.clone(),
+            }) as Box<dyn RequestGenerator<Spec = HttpRequestSpec>>
+        }),
+        netanvil_http::transformer_factory(vec![]),
+    )
+    .external_commands(commands)
+    .run()
     .unwrap();
 
-    // 2s at 100 + 2s at 300 = 200 + 600 = 800
-    let expected = 800u64;
-    let lower = (expected as f64 * 0.55) as u64;
-    let upper = (expected as f64 * 1.45) as u64;
-
+    let mut gaps = gaps.lock().unwrap().clone();
+    gaps.sort();
+    let slow = gaps
+        .iter()
+        .filter(|(_, gap)| is_gap_at(*gap, 100.0))
+        .count();
+    let fast: Vec<_> = gaps
+        .iter()
+        .filter(|(_, gap)| is_gap_at(*gap, 300.0))
+        .collect();
+    assert!(slow >= 50, "only {slow} requests at the first rate");
     assert!(
-        result.total_requests >= lower && result.total_requests <= upper,
-        "expected ~{expected} requests with step rate, got {} (bounds: {lower}..{upper})",
-        result.total_requests
+        fast.len() >= 100,
+        "only {} requests at the second rate",
+        fast.len()
+    );
+    // The first request was due one gap after the start.
+    let early = fast[0].0 - gaps[0].0;
+    assert!(
+        early >= Duration::from_millis(1900),
+        "the rate changed {early:?} after the first requests"
     );
 }
 

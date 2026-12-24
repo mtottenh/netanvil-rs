@@ -616,8 +616,8 @@ fn the_agent_command_sets_the_largest_limits_for_plugins() {
     ];
     for (changed, value, expected) in [
         (0, "51", "50 MiB"),
-        (1, "4s", "3000 ms"),
-        (2, "301ms", "300 ms"),
+        (1, "4s", "at most 3s"),
+        (2, "301ms", "at most 0.3s"),
     ] {
         let mut limits = within;
         limits[changed][1] = value;

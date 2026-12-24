@@ -13,6 +13,7 @@ use netanvil_distributed::{LeaderMetricsState, QueueConfig, ResultStore, TestQue
 use netanvil_runner::Hooks;
 use netanvil_serve::Kind;
 use netanvil_test_servers::recording;
+use netanvil_types::parse::format_duration;
 use netanvil_types::{MetricsSource, TestConfig};
 
 const WARMUP: Duration = Duration::from_secs(3);
@@ -67,7 +68,7 @@ impl Load {
 fn config(target: &str) -> TestConfig {
     let rate = serde_json::json!({ "type": "Adaptive",
         "bounds": { "min_rps": 10.0, "max_rps": 1000.0 },
-        "warmup": { "rps": WARMUP_RPS, "duration": WARMUP },
+        "warmup": { "rps": WARMUP_RPS, "duration": format_duration(WARMUP) },
         "constraints": [
             // Far away, but without a baseline the rate would never grow.
             { "type": "Threshold", "id": "latency", "metric": "LatencyP50",

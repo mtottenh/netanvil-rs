@@ -137,7 +137,7 @@ the same.
 
 *--external-metrics-url* _URL_
 	URL (http or https) to poll for external metrics during tests that do not
-	have an _external_metrics_url_ of their own. Requires
+	have _external_metrics_ of their own. Requires
 	*--external-metrics-field*.
 
 *--external-metrics-field* _FIELD_

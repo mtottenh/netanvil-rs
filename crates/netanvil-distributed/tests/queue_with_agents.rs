@@ -364,18 +364,27 @@ fn loading_a_plugin_does_not_take_time_from_the_test() {
 fn a_few_requests_have_the_rate_that_was_asked_for() {
     let _alone = alone();
     let server = recording::http();
-    let (a, b) = (start_agent(1), start_agent(1));
-    let leader = start_leader(&[&a, &b]);
-    let test = TestConfig {
-        max_requests: Some(3),
-        ..config(&server, RateConfig::Static { rps: 2.0 })
-    };
-    let id = leader.enqueue_config(test, "few".into()).unwrap();
-    let info = wait_for(&leader, &id);
-    assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
-    let result = leader.get_result(&id).unwrap();
-    assert_eq!(result.total_requests, 3);
-    assert!((1.4..1.7).contains(&result.duration_secs), "{result:?}");
+    // Workers of one agent have their turns one after the other.
+    for cores in [&[1, 1][..], &[1, 2, 3]] {
+        let agents: Vec<_> = cores.iter().map(|&n| start_agent(n)).collect();
+        let addrs: Vec<&str> = agents.iter().map(|a| a.as_str()).collect();
+        let leader = start_leader(&addrs);
+        let test = TestConfig {
+            max_requests: Some(3),
+            // As many as each agent has.
+            num_cores: 0,
+            ..config(&server, RateConfig::Static { rps: 2.0 })
+        };
+        let id = leader.enqueue_config(test, "few".into()).unwrap();
+        let info = wait_for(&leader, &id);
+        assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+        let result = leader.get_result(&id).unwrap();
+        assert_eq!(result.total_requests, 3);
+        assert!(
+            (1.4..1.7).contains(&result.duration_secs),
+            "{cores:?}: {result:?}"
+        );
+    }
 }
 
 #[test]

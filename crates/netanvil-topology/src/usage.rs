@@ -121,15 +121,15 @@ impl Kernel {
         let times = text.lines().filter_map(|line| {
             let mut words = line.split_ascii_whitespace();
             let cpu = words.next()?.strip_prefix("cpu")?.parse().ok()?;
-            let ticks: Vec<u32> = words.map_while(|word| word.parse().ok()).collect();
+            let ticks: Vec<u64> = words.map_while(|word| word.parse().ok()).collect();
             // user nice system idle iowait irq softirq steal
             let [_, _, _, idle, iowait, irq, softirq, steal, ..] = ticks[..] else {
                 return None;
             };
             let times = CpuTimes {
-                idle: self.tick * idle + self.tick * iowait,
-                interrupts: self.tick * irq + self.tick * softirq,
-                stolen: self.tick * steal,
+                idle: self.time(idle) + self.time(iowait),
+                interrupts: self.time(irq) + self.time(softirq),
+                stolen: self.time(steal),
             };
             Some((CpuId(cpu), times))
         });
@@ -265,7 +265,9 @@ impl Programs {
 
 impl Kernel {
     fn time(&self, ticks: u64) -> Duration {
-        self.tick * u32::try_from(ticks).unwrap_or(u32::MAX)
+        // 32 bits of them are over after 497 days.
+        let tick = self.tick.as_nanos() as u64;
+        Duration::from_nanos(tick.saturating_mul(ticks))
     }
 
     fn threads(&self, process: &Path, text: &mut String) -> Vec<(i32, Stat)> {
@@ -373,6 +375,7 @@ mod tests {
              cpu0 100 1 50 700 20 3 40 9 0 0\n\
              cpu12 1 0 1 5 0 0 0 0\n\
              cpu13 1 0\n\
+             cpu14 0 0 0 4302720000 0 0 0 0\n\
              intr 1 2 3\nctxt 9\n",
         );
         let times = files.kernel().cpu_times().unwrap();
@@ -385,7 +388,13 @@ mod tests {
             idle: ms(50),
             ..Default::default()
         };
-        assert_eq!(times, [(CpuId(0), first), (CpuId(12), other)].into());
+        // One that had nothing to do for more than 2^32 ticks.
+        let idle = CpuTimes {
+            idle: Duration::from_secs(498 * 24 * 3600),
+            ..Default::default()
+        };
+        let expected = [(CpuId(0), first), (CpuId(12), other), (CpuId(14), idle)];
+        assert_eq!(times, expected.into());
     }
 
     #[test]

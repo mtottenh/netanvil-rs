@@ -7,57 +7,32 @@
 //! Guest memory layout for on_response input:
 //!   [RawResult: 40 bytes][optional postcard ResponseVarData: N bytes]
 //!
-//! RawResult is repr(C), read via pointer cast (zero deserialization).
+//! RawResult is repr(C); the fields that are needed are read from its bytes.
+
+use std::cell::RefCell;
 
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
-// Context struct — matches host's RawContext (24 bytes).
+// Input layouts — the host's RawContext (24 bytes) and RawResult (40 bytes).
+// Integers are little-endian.
 // ---------------------------------------------------------------------------
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RawContext {
-    request_id: u64,
-    core_id: u32,
-    flags: u8,
-    _pad: [u8; 3],
-    session_id: u64,
-}
+const RAW_CONTEXT_BYTES: usize = 24;
+/// Offset of the core's number in RawContext.
+const CORE_ID: usize = 8;
 
-const _: () = assert!(core::mem::size_of::<RawContext>() == 24);
-
-// ---------------------------------------------------------------------------
-// RawResult struct — matches host's RawResult (40 bytes).
-// ---------------------------------------------------------------------------
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RawResult {
-    request_id: u64,  // 0
-    status: u16,      // 8
-    flags: u8,        // 10
-    _pad: [u8; 5],    // 11
-    latency_ns: u64,  // 16
-    bytes_sent: u64,  // 24
-    response_size: u64, // 32
-}
-
-const _: () = assert!(core::mem::size_of::<RawResult>() == 40);
-
-const RAW_RESULT_HAS_ERROR: u8 = 0x01;
+const RAW_RESULT_BYTES: usize = 40;
+/// Offset of the flags in RawResult.
+const RESULT_FLAGS: usize = 10;
 const RAW_RESULT_HAS_VAR_DATA: u8 = 0x02;
 
 // ---------------------------------------------------------------------------
 // Variable response data (postcard-encoded after RawResult when present).
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct ResponseVarData {
-    error: Option<String>,
-    headers: Vec<(String, String)>,
-    body: Option<Vec<u8>>,
-}
+/// The error and the headers. The body follows and is not decoded.
+type ResponseVarData = (Option<String>, Vec<(String, String)>);
 
 // ---------------------------------------------------------------------------
 // Output spec for generate().
@@ -75,15 +50,24 @@ struct HttpRequestSpec {
 // Guest state.
 // ---------------------------------------------------------------------------
 
-static mut COUNTER: u64 = 0;
-static mut TARGETS: Vec<String> = Vec::new();
-static mut OUTPUT_BUF: Vec<u8> = Vec::new();
-static mut INITIALIZED: bool = false;
-static mut OK_COUNT: u64 = 0;
-static mut TOKEN: Option<String> = None;
+struct Guest {
+    counter: u64,
+    targets: Vec<String>,
+    output: Vec<u8>,
+    token: Option<String>,
+    /// Where the host writes. Never resized, so that its address stays the same.
+    input: Vec<u8>,
+}
 
-const INPUT_BUF_SIZE: usize = 65536;
-static mut INPUT_BUF: [u8; INPUT_BUF_SIZE] = [0u8; INPUT_BUF_SIZE];
+thread_local! {
+    static GUEST: RefCell<Guest> = RefCell::new(Guest {
+        counter: 0,
+        targets: Vec::new(),
+        output: Vec::new(),
+        token: None,
+        input: vec![0; 65536],
+    });
+}
 
 // ---------------------------------------------------------------------------
 // Required exports.
@@ -91,55 +75,48 @@ static mut INPUT_BUF: [u8; INPUT_BUF_SIZE] = [0u8; INPUT_BUF_SIZE];
 
 #[no_mangle]
 pub extern "C" fn get_input_buf_ptr() -> *mut u8 {
-    unsafe { INPUT_BUF.as_mut_ptr() }
+    GUEST.with_borrow_mut(|guest| guest.input.as_mut_ptr())
 }
 
 #[no_mangle]
 pub extern "C" fn get_output_buf_ptr() -> *const u8 {
-    unsafe { OUTPUT_BUF.as_ptr() }
+    GUEST.with_borrow(|guest| guest.output.as_ptr())
 }
 
 #[no_mangle]
 pub extern "C" fn init(input_len: u32) -> u32 {
-    unsafe {
-        let input = &INPUT_BUF[..input_len as usize];
+    GUEST.with_borrow_mut(|guest| {
+        let input = &guest.input[..input_len as usize];
         match postcard::from_bytes::<Vec<String>>(input) {
             Ok(targets) => {
-                TARGETS = targets;
-                COUNTER = 0;
-                INITIALIZED = true;
-                OK_COUNT = 0;
-                TOKEN = None;
+                guest.targets = targets;
+                guest.counter = 0;
+                guest.token = None;
                 0
             }
             Err(_) => 1,
         }
-    }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn generate(input_len: u32) -> u32 {
-    unsafe {
-        if !INITIALIZED || TARGETS.is_empty() {
+    GUEST.with_borrow_mut(|guest| {
+        if guest.targets.is_empty() || (input_len as usize) < RAW_CONTEXT_BYTES {
             return 0;
         }
-        if (input_len as usize) < core::mem::size_of::<RawContext>() {
-            return 0;
-        }
-        let ctx = &*(INPUT_BUF.as_ptr() as *const RawContext);
+        let core_id = u32::from_le_bytes(guest.input[CORE_ID..CORE_ID + 4].try_into().unwrap());
 
-        let target_idx = (COUNTER as usize) % TARGETS.len();
+        let target_idx = (guest.counter as usize) % guest.targets.len();
         let url = format!(
             "{}?seq={}&core={}",
-            TARGETS[target_idx], COUNTER, ctx.core_id
+            guest.targets[target_idx], guest.counter, core_id
         );
-        COUNTER += 1;
+        guest.counter += 1;
 
-        let mut headers = vec![
-            ("Content-Type".to_string(), "application/json".to_string()),
-        ];
-        if let Some(ref tok) = TOKEN {
-            headers.push(("Authorization".to_string(), format!("Bearer {tok}")));
+        let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        if let Some(token) = &guest.token {
+            headers.push(("Authorization".to_string(), format!("Bearer {token}")));
         }
 
         let spec = HttpRequestSpec {
@@ -149,24 +126,24 @@ pub extern "C" fn generate(input_len: u32) -> u32 {
             body: None,
         };
 
-        OUTPUT_BUF = postcard::to_allocvec(&spec).unwrap_or_default();
-        OUTPUT_BUF.len() as u32
-    }
+        guest.output = postcard::to_allocvec(&spec).unwrap_or_default();
+        guest.output.len() as u32
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn update_targets(input_len: u32) -> u32 {
-    unsafe {
-        let input = &INPUT_BUF[..input_len as usize];
+    GUEST.with_borrow_mut(|guest| {
+        let input = &guest.input[..input_len as usize];
         match postcard::from_bytes::<Vec<String>>(input) {
             Ok(targets) if !targets.is_empty() => {
-                TARGETS = targets;
-                COUNTER = 0;
+                guest.targets = targets;
+                guest.counter = 0;
                 0
             }
             _ => 1,
         }
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -188,31 +165,24 @@ pub extern "C" fn response_config() -> u32 {
 /// RawResult.flags bit 1 indicates whether var data follows.
 #[no_mangle]
 pub extern "C" fn on_response(input_len: u32) -> u32 {
-    unsafe {
+    GUEST.with_borrow_mut(|guest| {
         let len = input_len as usize;
-        if len < core::mem::size_of::<RawResult>() {
+        if len < RAW_RESULT_BYTES {
             return 1;
         }
 
-        // Read fixed fields via pointer cast (zero deserialization).
-        let raw = &*(INPUT_BUF.as_ptr() as *const RawResult);
-
-        if raw.status == 200 {
-            OK_COUNT += 1;
-        }
-
-        // Read variable data if present.
-        if raw.flags & RAW_RESULT_HAS_VAR_DATA != 0 && len > 40 {
-            if let Ok(var) = postcard::from_bytes::<ResponseVarData>(&INPUT_BUF[40..len]) {
+        if guest.input[RESULT_FLAGS] & RAW_RESULT_HAS_VAR_DATA != 0 {
+            let var = &guest.input[RAW_RESULT_BYTES..len];
+            if let Ok((_, headers)) = postcard::from_bytes::<ResponseVarData>(var) {
                 // Extract session token from headers
-                for (key, value) in &var.headers {
-                    if key == "X-Session-Token" {
-                        TOKEN = Some(value.clone());
+                for (name, value) in headers {
+                    if name.eq_ignore_ascii_case("x-session-token") {
+                        guest.token = Some(value);
                     }
                 }
             }
         }
 
         0
-    }
+    })
 }

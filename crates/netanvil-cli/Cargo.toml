@@ -47,6 +47,7 @@ required-features = ["wasm-examples"]
 
 [dev-dependencies]
 netanvil-certs = { workspace = true, features = ["testing"] }
+netanvil-dashboard = { workspace = true, features = ["testing"] }
 netanvil-plugin = { workspace = true }
 netanvil-proto = { workspace = true }
 netanvil-test-servers = { workspace = true }

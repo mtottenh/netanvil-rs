@@ -13,6 +13,7 @@ mod doc_tests;
 mod output;
 mod parsing;
 mod rate_args;
+mod stderr;
 mod target_args;
 mod test_args;
 
@@ -296,7 +297,7 @@ fn main() -> ExitCode {
         tracing::debug!("cannot raise the limit on open files: {e}");
     }
     let (_, given) = matches.subcommand().expect("required");
-    match run(cli.command, given) {
+    let code = match run(cli.command, given) {
         Ok(code) => code,
         Err(failure) => {
             output::note(format_args!("Error: {:?}\n", failure.error));
@@ -305,7 +306,9 @@ fn main() -> ExitCode {
             }
             failure.code.into()
         }
-    }
+    };
+    stderr::get().flush();
+    code
 }
 
 /// Options whose value can have a password or a key in it.
@@ -352,9 +355,11 @@ fn start_logging(debug: bool) {
         }
     };
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let stderr = stderr::get();
+    stderr.start_helper();
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)
-        .with_writer(std::io::stderr)
+        .with_writer(move || stderr)
         // It would panic if stderr cannot be written.
         .log_internal_errors(false)
         .with_ansi(std::io::stderr().is_terminal() && !no_color)

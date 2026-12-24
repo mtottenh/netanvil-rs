@@ -12,6 +12,8 @@ use netanvil_distributed::result_store::StoredTestResult;
 use netanvil_types::text::printable;
 use netanvil_types::{ClientSignal, SaturationAssessment, Verdict};
 
+use crate::stderr;
+
 /// The arguments or the configuration are wrong. The same as clap's.
 pub const USAGE: u8 = 2;
 /// The test was completed, but did not meet all criteria.
@@ -160,6 +162,10 @@ fn print_json(document: serde_json::Value) -> anyhow::Result<()> {
 
 /// Unlike `print!`, this does not panic if nobody reads it.
 pub fn print(text: &str) -> anyhow::Result<()> {
+    if stderr::is_stdout() {
+        // What was said before belongs above it.
+        stderr::get().flush();
+    }
     let mut stdout = std::io::stdout().lock();
     let written = stdout.write_all(text.as_bytes());
     written
@@ -170,7 +176,7 @@ pub fn print(text: &str) -> anyhow::Result<()> {
 /// Print to stderr. Unlike `eprint!`, this does not panic if stderr is closed or
 /// full: that must not cost anybody the result.
 pub fn note(text: std::fmt::Arguments) {
-    let _ = std::io::stderr().write_fmt(text);
+    stderr::get().write(text.to_string().as_bytes());
 }
 
 /// Shows on stderr how a test is going: in one line on a terminal, and otherwise
@@ -191,7 +197,10 @@ impl Progress {
     pub fn show(&mut self, elapsed: Duration, line: impl std::fmt::Display) {
         const LOG_INTERVAL: Duration = Duration::from_secs(1);
         if self.is_terminal {
-            note(format_args!("\r{line}"));
+            // The next one is better than one that comes too late.
+            if !stderr::get().is_behind() {
+                note(format_args!("\r{line}"));
+            }
         } else if elapsed.saturating_sub(self.last_logged) >= LOG_INTERVAL {
             self.last_logged = elapsed;
             tracing::info!("{}", line.to_string().trim());

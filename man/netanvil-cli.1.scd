@@ -70,9 +70,10 @@ Four operational modes are exposed as subcommands:
 # RESULTS
 
 *test* and *leader* write the result to stdout, and everything else, such as the
-log and the progress, to stderr. With *--output json*, stdout has exactly one JSON
-document, also if the arguments are wrong or the test cannot run. In addition to
-the measurements it has:
+log and the progress, to stderr. If the terminal takes nothing for a while, as after
+Ctrl-S, the test goes on, and what was said meanwhile is written later. With *--output
+json*, stdout has exactly one JSON document, also if the arguments are wrong or the test
+cannot run. In addition to the measurements it has:
 
 *verdict*
 	Whether the test was completed and has _passed_, and the _criteria_ with

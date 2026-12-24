@@ -4,8 +4,6 @@
 //! command line is translated to. It has everything that a [`TestConfig`] has,
 //! but durations are text (`"60s"`, `"5m"`).
 
-use std::time::Duration;
-
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
@@ -16,7 +14,7 @@ use crate::config::{
     SetpointConstraintConfig, TestConfig, TlsClientConfig, WarmupConfig,
 };
 use crate::criteria::Criterion;
-use crate::parse::parse_duration;
+use crate::parse::{format_duration, parse_duration};
 use crate::signal::MetricsSource;
 use crate::target::has_credentials;
 
@@ -686,11 +684,6 @@ fn convert_rate(spec: RateSpecConfig) -> Result<RateConfig, SpecError> {
     }
 }
 
-fn duration_text(d: Duration) -> String {
-    // The shortest text that is read as the same number.
-    format!("{}s", d.as_secs_f64())
-}
-
 /// For configuration files that are written like a [`TestConfig`].
 impl From<RateConfig> for RateSpecConfig {
     fn from(rate: RateConfig) -> Self {
@@ -699,7 +692,7 @@ impl From<RateConfig> for RateSpecConfig {
             RateConfig::Step { steps } => Self::Step {
                 steps: steps
                     .into_iter()
-                    .map(|(at, rps)| (duration_text(at), rps))
+                    .map(|(at, rps)| (format_duration(at), rps))
                     .collect(),
             },
             RateConfig::Adaptive {
@@ -715,7 +708,7 @@ impl From<RateConfig> for RateSpecConfig {
                 bounds,
                 warmup: warmup.map(|w| WarmupSpecConfig {
                     rps: w.rps,
-                    duration: duration_text(w.duration),
+                    duration: format_duration(w.duration),
                 }),
                 initial_rps,
                 constraints: constraints
@@ -733,7 +726,7 @@ impl From<RateConfig> for RateSpecConfig {
                                         autotune_duration,
                                         smoothing,
                                     } => GainsSpecConfig::Auto {
-                                        autotune_duration: duration_text(autotune_duration),
+                                        autotune_duration: format_duration(autotune_duration),
                                         smoothing,
                                     },
                                     GainsConfig::Manual { kp, ki, kd } => {
@@ -748,11 +741,11 @@ impl From<RateConfig> for RateSpecConfig {
                 cooldown: cooldown.map(|c| CooldownSpecConfig {
                     min_ticks: Some(c.min_ticks),
                     recovery_multiplier: Some(c.recovery_multiplier),
-                    feedback_delay: c.feedback_delay.map(duration_text),
+                    feedback_delay: c.feedback_delay.map(format_duration),
                 }),
                 floor: floor.map(|f| FloorSpecConfig {
                     fraction: Some(f.fraction),
-                    window: Some(duration_text(f.window)),
+                    window: Some(format_duration(f.window)),
                 }),
                 rate_change_limits,
             },
@@ -798,6 +791,8 @@ fn convert_gains_spec(spec: GainsSpecConfig) -> Result<GainsConfig, SpecError> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     /// As the last release has stored them, with all fields.

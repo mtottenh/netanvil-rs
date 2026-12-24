@@ -109,6 +109,7 @@ these three, and so are the means, but not the maxima.
 | `--rate-config FILE` without `--rate-mode` | The same with `--rate-mode adaptive`. The file was ignored. It has to contain an `Adaptive` configuration |
 | `--url host:port`, without a scheme | Add `http://`. Other protocols always needed a scheme |
 | `--url` with an unknown scheme, such as `ftp://` | Still an error, but now one that lists the schemes. In capital letters, as in `TCP://`, they work for all protocols |
+| `--url ' tcp://host:port'`, with a space before the scheme, also in the targets of a test as JSON and in `PUT /targets` | An error. Leave out the space |
 | `--url http://user:password@host` | `--header 'Authorization: Basic ...'`. The name and password were not sent, without a message. Redis takes `--redis-password-file` |
 | `--chunk-size` | `--request-size` for `stream` and `bidir`, `--response-size` for `maerts`. It had no effect |
 
@@ -257,9 +258,8 @@ they accept and refuse, see [Control API](architecture.md#control-api).
 | `PUT /tests/{id}/hold`, `rate`, `signal` and `controller`, `DELETE /tests/{id}/hold` and `GET /tests/{id}/controller` with an unknown ID | 409 | 404 |
 | The same requests about a test that is being cancelled, or waits for its last requests | 200, without effect | 409 |
 | `DELETE /tests/{id}` when the load has ended by itself | The test was cancelled, although nothing was missing | No effect, the `action` is `waiting`. A second one cancels the test. The same goes for Ctrl-C and `kill` with `leader` and `leader-server` |
-| A second `DELETE /tests/{id}` | No effect | Ends the wait for the last requests |
+| A second `DELETE /tests/{id}` | No effect | Ends the wait for the last requests, and for agents that do not answer |
 | A method that a path does not have | 405 without a body | 405 with the reason as JSON |
-| `PUT /targets` and `PUT /headers` before the protocol of the test is known | Checked as if the test used HTTP | 409 |
 
 A script that waits for the end of a test with `GET /status` should go on waiting
 while the state is `starting`, `running` or `draining`, and not wait for `completed`:

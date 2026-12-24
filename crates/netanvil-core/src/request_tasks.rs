@@ -2,56 +2,100 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use compio::runtime::JoinHandle;
-use slab::Slab;
 
-/// Keeps a handle to every running request task, so that unfinished ones can be
-/// cancelled at the end. Dropping the runtime is not enough for that: a
-/// pending operation keeps the compio runtime alive, with all its sockets.
-#[derive(Default)]
-pub(crate) struct RequestTasks {
-    running: RefCell<Slab<JoinHandle<()>>>,
-    /// Tasks that have been spawned but not polled yet.
+/// The payload of a panic.
+pub(crate) type Panic = Box<dyn Any + Send>;
+
+/// Runs one future for every request of type `R`.
+///
+/// A task that has finished a request waits for the next one. Creating a task
+/// means to allocate its state, which holds all that a request goes through,
+/// and to copy it there, and that for every request takes a noticeable part of
+/// the time spent on it. There are as many tasks as requests were ever in
+/// flight at once.
+pub(crate) struct RequestTasks<R> {
+    /// All tasks, so that unfinished requests can be cancelled at the end.
+    /// Dropping the runtime is not enough for that: a pending operation keeps
+    /// the compio runtime alive, with all its sockets.
+    handles: RefCell<Vec<JoinHandle<()>>>,
+    /// Those without a request.
+    idle: RefCell<Vec<Rc<Inbox<R>>>>,
+    /// Requests that were given to a task and have not been polled yet.
     unstarted: Cell<usize>,
-    failure: RefCell<Option<Box<dyn Any + Send>>>,
+    failure: RefCell<Option<Panic>>,
     failure_waker: RefCell<Option<Waker>>,
 }
 
-impl RequestTasks {
-    /// Spawn the task that `request` returns. It must call
-    /// [`TaskKey::started`] first and keep the result until its end. Wrapping
-    /// the task to do that here would store its state twice, and copying that
-    /// takes a noticeable part of the time spent on a request.
-    pub fn spawn<F>(self: &Rc<Self>, request: impl FnOnce(TaskKey) -> F)
+/// Where a task gets its next request.
+struct Inbox<R> {
+    request: Cell<Option<R>>,
+    /// Of the task, once it has waited.
+    waker: RefCell<Option<Waker>>,
+}
+
+impl<R> Default for RequestTasks<R> {
+    fn default() -> Self {
+        Self {
+            handles: RefCell::default(),
+            idle: RefCell::default(),
+            unstarted: Cell::default(),
+            failure: RefCell::default(),
+            failure_waker: RefCell::default(),
+        }
+    }
+}
+
+impl<R: 'static> RequestTasks<R> {
+    /// Execute `request` with `run` on a task of its own. An error is a panic
+    /// that must end the worker.
+    pub fn start<F>(self: &Rc<Self>, request: R, run: fn(R) -> F)
     where
-        F: Future<Output = ()> + 'static,
+        F: Future<Output = Result<(), Panic>> + 'static,
     {
         self.unstarted.set(self.unstarted.get() + 1);
-        let mut running = self.running.borrow_mut();
-        let entry = running.vacant_entry();
-        let key = TaskKey {
-            key: entry.key(),
-            tasks: self.clone(),
-        };
-        entry.insert(compio::runtime::spawn(request(key)));
+        if let Some(inbox) = self.idle.borrow_mut().pop() {
+            inbox.request.set(Some(request));
+            if let Some(waker) = &*inbox.waker.borrow() {
+                waker.wake_by_ref();
+            }
+            return;
+        }
+        let inbox = Rc::new(Inbox {
+            request: Cell::new(Some(request)),
+            waker: RefCell::default(),
+        });
+        let tasks = self.clone();
+        let handle = compio::runtime::spawn(async move {
+            loop {
+                let request = poll_fn(|cx| inbox.poll_request(cx)).await;
+                tasks.unstarted.set(tasks.unstarted.get() - 1);
+                if let Err(payload) = run(request).await {
+                    tasks.fail(payload);
+                    return;
+                }
+                tasks.idle.borrow_mut().push(inbox.clone());
+            }
+        });
+        self.handles.borrow_mut().push(handle);
     }
 
     pub fn all_started(&self) -> bool {
         self.unstarted.get() == 0
     }
 
-    fn fail(&self, payload: Box<dyn Any + Send>) {
+    fn fail(&self, payload: Panic) {
         self.failure.borrow_mut().get_or_insert(payload);
         if let Some(waker) = self.failure_waker.take() {
             waker.wake();
         }
     }
 
-    pub fn take_failure(&self) -> Option<Box<dyn Any + Send>> {
+    pub fn take_failure(&self) -> Option<Panic> {
         self.failure.take()
     }
 
@@ -64,86 +108,93 @@ impl RequestTasks {
         Poll::Pending
     }
 
-    /// Cancel all running tasks. The runtime drops them when it runs next.
+    /// End all tasks and cancel their requests. The runtime drops them when it
+    /// runs next. No request may be started afterwards.
     pub fn cancel_all(&self) {
         // Dropping a handle cancels its task.
-        drop(self.running.take());
+        drop(self.handles.take());
+        drop(self.idle.take());
     }
 }
 
-/// Identifies a task that has not started yet.
-pub(crate) struct TaskKey {
-    key: usize,
-    tasks: Rc<RequestTasks>,
-}
-
-impl TaskKey {
-    pub fn started(self) -> RunningTask {
-        self.tasks.unstarted.set(self.tasks.unstarted.get() - 1);
-        RunningTask(self)
-    }
-}
-
-/// Removes the task from the running ones when dropped, however it ends.
-pub(crate) struct RunningTask(TaskKey);
-
-impl RunningTask {
-    /// Report a panic that must end the worker.
-    pub fn fail(&self, payload: Box<dyn Any + Send>) {
-        self.0.tasks.fail(payload);
-    }
-}
-
-impl Drop for RunningTask {
-    fn drop(&mut self) {
-        // Absent if the task was cancelled.
-        let handle = self.0.tasks.running.borrow_mut().try_remove(self.0.key);
-        if let Some(handle) = handle {
-            handle.detach();
+impl<R> Inbox<R> {
+    fn poll_request(&self, cx: &mut Context<'_>) -> Poll<R> {
+        if let Some(request) = self.request.take() {
+            return Poll::Ready(request);
         }
+        let mut waker = self.waker.borrow_mut();
+        if !waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            *waker = Some(cx.waker().clone());
+        }
+        Poll::Pending
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
     use std::time::Duration;
 
-    /// Run one task until it waits or ends.
-    async fn spawn_one(tasks: &Rc<RequestTasks>, request: impl Future<Output = ()> + 'static) {
-        tasks.spawn(|key| async move {
-            let _task = key.started();
-            request.await;
-        });
-        assert!(!tasks.all_started());
+    type Request = Pin<Box<dyn Future<Output = Result<(), Panic>>>>;
+
+    async fn turn() {
         compio::time::sleep(Duration::from_millis(5)).await;
-        assert!(tasks.all_started());
     }
 
-    #[test]
-    fn a_task_is_forgotten_however_it_ends() {
-        let runtime = compio::runtime::Runtime::new().unwrap();
-        runtime.block_on(async {
-            let tasks = Rc::new(RequestTasks::default());
+    #[compio::test]
+    async fn tasks_are_used_again() {
+        let tasks = Rc::new(RequestTasks::<Request>::default());
+        let ran = Rc::new(Cell::new(0));
+        for in_flight in [1, 3, 2, 3] {
+            let before = ran.get();
+            for _ in 0..in_flight {
+                let ran = ran.clone();
+                let request = async move {
+                    ran.set(ran.get() + 1);
+                    turn().await;
+                    Ok(())
+                };
+                tasks.start(Box::pin(request), |request| request);
+            }
+            assert!(!tasks.all_started());
+            compio::time::sleep(Duration::from_millis(2)).await;
+            assert!(tasks.all_started());
+            assert_eq!(ran.get(), before + in_flight);
+            compio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(tasks.handles.borrow().len(), 3);
+        assert_eq!(tasks.idle.borrow().len(), 3);
+    }
 
-            spawn_one(&tasks, std::future::ready(())).await;
-            assert!(tasks.running.borrow().is_empty());
-
-            spawn_one(&tasks, async { panic!("deliberate") }).await;
-            assert!(tasks.running.borrow().is_empty());
-
-            let witness = Rc::new(());
+    #[compio::test]
+    async fn cancelled_requests_are_dropped() {
+        let tasks = Rc::new(RequestTasks::<Request>::default());
+        let witness = Rc::new(());
+        for idle in [true, false] {
             let held = witness.clone();
-            spawn_one(&tasks, async move {
-                std::future::pending::<()>().await;
+            let request = async move {
+                if !idle {
+                    std::future::pending::<()>().await;
+                }
                 drop(held);
-            })
-            .await;
-            assert_eq!(tasks.running.borrow().len(), 1);
-            tasks.cancel_all();
-            compio::time::sleep(Duration::from_millis(5)).await;
-            assert!(tasks.running.borrow().is_empty());
-            assert_eq!(Rc::strong_count(&witness), 1, "the request still exists");
-        });
+                Ok(())
+            };
+            tasks.start(Box::pin(request), |request| request);
+        }
+        turn().await;
+        assert_eq!(Rc::strong_count(&witness), 2);
+        tasks.cancel_all();
+        turn().await;
+        assert_eq!(Rc::strong_count(&witness), 1, "the request still exists");
+        assert_eq!(Rc::strong_count(&tasks), 1, "a task still exists");
+    }
+
+    #[compio::test]
+    async fn a_failure_is_reported() {
+        let tasks = Rc::new(RequestTasks::<Request>::default());
+        tasks.start(Box::pin(async { Err(Box::new(()) as Panic) }), |r| r);
+        poll_fn(|cx| tasks.poll_failed(cx)).await;
+        assert!(tasks.take_failure().is_some());
     }
 }

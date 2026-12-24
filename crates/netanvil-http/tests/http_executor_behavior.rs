@@ -86,8 +86,7 @@ fn get_request_returns_200_with_body() {
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("http://{}/", addr),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&spec, &make_context()).await;
@@ -122,7 +121,8 @@ fn post_request_sends_body() {
             method: http::Method::POST,
             url: format!("http://{}/echo", addr),
             headers: vec![("Content-Type".into(), "text/plain".into())],
-            body: Some(payload.clone()),
+            body: Some(payload.clone().into()),
+            ..Default::default()
         };
 
         let result = executor.execute(&spec, &make_context()).await;
@@ -144,8 +144,7 @@ fn server_error_is_captured_in_status() {
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("http://{}/status/500", addr),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&spec, &make_context()).await;
@@ -167,8 +166,7 @@ fn timeout_produces_timeout_error() {
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("http://{}/slow", addr),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         };
 
         let start = Instant::now();
@@ -199,8 +197,7 @@ fn connection_refused_produces_connect_error() {
             method: http::Method::GET,
             // Port 1 is almost certainly not listening
             url: "http://127.0.0.1:1/".into(),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&spec, &make_context()).await;
@@ -224,7 +221,7 @@ fn custom_headers_are_sent() {
                 ("X-Custom-Header".into(), "test-value".into()),
                 ("Accept".into(), "application/json".into()),
             ],
-            body: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&spec, &make_context()).await;
@@ -246,8 +243,7 @@ fn timing_breakdown_is_plausible_for_delayed_response() {
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("http://{}/delay/100", addr),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&spec, &make_context()).await;
@@ -274,31 +270,19 @@ fn multiple_sequential_requests_reuse_connection() {
         let spec = HttpRequestSpec {
             method: http::Method::GET,
             url: format!("http://{}/", addr),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         };
 
         // First request — includes connection setup
         let r1 = executor.execute(&spec, &make_context()).await;
         assert_eq!(r1.status, Some(200));
 
-        // Subsequent requests should be faster (connection reuse)
-        let mut ttfbs = Vec::new();
+        assert_ne!(r1.timing.tcp_connect, Duration::ZERO);
+
         for _ in 0..5 {
             let r = executor.execute(&spec, &make_context()).await;
             assert_eq!(r.status, Some(200));
-            ttfbs.push(r.timing.time_to_first_byte);
+            assert_eq!(r.timing.tcp_connect, Duration::ZERO, "connected again");
         }
-
-        // At least some of the subsequent TTFBs should be low (< 5ms for local)
-        let fast_count = ttfbs
-            .iter()
-            .filter(|t| **t < Duration::from_millis(5))
-            .count();
-        assert!(
-            fast_count >= 3,
-            "expected most requests to be fast with connection reuse, TTFBs: {:?}",
-            ttfbs
-        );
     });
 }

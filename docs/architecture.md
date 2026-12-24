@@ -124,11 +124,15 @@ a separate unbounded channel per worker, so an overloaded worker cannot block
 the timer thread.
 
 Each **I/O worker** runs a compio event loop. On receiving a request, it calls
-the generator, applies the transformer, then spawns a compio task to execute the
-request and record metrics. Generation and transformation are synchronous (run on
-the event loop); execution and recording are async (run as `!Send` tasks on the
-same core). Hundreds of requests can be in-flight concurrently on a single core
-without blocking the event loop.
+the generator, applies the transformer, then gives the request to a compio task,
+which executes it and records its metrics. A task that is done waits for another
+request, so there are as many as requests were in flight at once. Generation and
+transformation are synchronous (run on the event loop); execution and recording
+are async (run as `!Send` tasks on the same core). Hundreds of requests can be
+in-flight concurrently on a single core without blocking the event loop. The
+kernel does not interrupt the worker for every finished operation; it hands over
+the results when the worker asks for more, which it does all the time
+(`coop_taskrun`, from Linux 5.19).
 
 The worker starts requests in small batches and gives way to the runtime after
 each. It takes no further requests until all tasks of the last batch have run.
@@ -252,7 +256,10 @@ when the test ends.
 
 ### Life of a test
 
-1. The configuration is validated and the rate controller is built.
+1. The configuration is validated and the rate controller is built. The kernel's
+   table of open files gets room for all sockets the test can need. If it had to
+   grow later, every thread that opens a file would wait for 10 to 35 ms
+   (`open_files.rs`).
 2. The workers start and build their pipelines, and the timer thread takes its
    CPU and priority. The schedule starts only when all of them are ready, so
    setup time is neither measured nor missing from it. Constant-rate workers
@@ -380,17 +387,21 @@ than some replies take, those replies would never be seen. The estimate would th
 forget them, and they would look like losses.
 
 For the same reason, the estimate cannot notice by itself that a target suddenly
-needs much longer. So while a target answers nothing, one request at a time gets
-its socket before all others, and has nearly all of its timeout left
-(`Waiting::gets_more_time()`). Until that is answered or has failed, requests
-without a reply are not counted as lost.
+needs much longer. So while a target answers nothing, one request at a time does
+not have to wait in line: the newest one gets the next socket, and has nearly all
+of its timeout left (`Waiting::selects_sample()`). Until that is answered or has
+failed, requests without a reply are not counted as lost.
 
 A target can also become slower for some requests only. Then others are answered,
-but the slow replies never arrive in time, and look like losses. So after every few
-requests without a reply, the next one that has to queue gets more time as well,
-and once such a reply is slow, many do for a while. A request only counts as lost
-if it had as much time as the slowest of the latest replies took. As long as every
-request is answered, none of this has an effect.
+but the slow replies never arrive in time, and look like losses. So if requests get
+no reply, some others get more time as well, one for four on average, and once such
+a reply is slow, half of all do for a while. They are selected at random, each time
+that a socket is handed over. A fixed rule could fall into step with the target: if
+one of five servers behind an address is slow and four unanswered requests led to
+one with more time, all of these might get to the same fast server. The simulation
+in `reclaim_simulation.rs` tests this with many intervals and timings. A request
+only counts as lost if it had as much time as the slowest of the latest replies
+took. As long as every request is answered, none of this has an effect.
 
 ## Request pipeline
 
@@ -470,7 +481,7 @@ are recorded as one hour and counted.
 All four traits are defined in `netanvil-types`. They are `!Send` (except
 `RequestScheduler`, which must be `Send` because schedulers are created on the
 main thread and moved to the timer thread). The traits use `&self` with
-interior mutability where shared across spawned tasks (executor, metrics) and
+interior mutability where shared across request tasks (executor, metrics) and
 `&mut self` where owned exclusively (generator).
 
 ## Rate control

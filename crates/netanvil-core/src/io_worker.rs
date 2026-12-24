@@ -28,8 +28,8 @@ use netanvil_types::{
 };
 
 use crate::command::{ScheduledRequest, WorkerControl};
-use crate::in_flight::InFlightLimit;
-use crate::request_tasks::RequestTasks;
+use crate::in_flight::{InFlightLimit, OwnedPermit};
+use crate::request_tasks::{Panic, RequestTasks};
 use crate::timer_thread::SendPermit;
 
 /// Limits on one batch of requests started without giving way to the runtime.
@@ -211,7 +211,12 @@ impl<'a> Inbox<'a> {
 
     /// Sleep until a message arrives, a channel closes, the given time is
     /// reached, a task fails, or nothing is in flight in `limit` any more.
-    async fn wait(&mut self, until: Instant, limit: Option<&InFlightLimit>, tasks: &RequestTasks) {
+    async fn wait<R: 'static>(
+        &mut self,
+        until: Instant,
+        limit: Option<&InFlightLimit>,
+        tasks: &RequestTasks<R>,
+    ) {
         let mut request = pin!(self.request_rx.recv_async());
         let mut control = pin!(self.control_rx.recv_async());
         let mut timer = pin!(compio::time::sleep_until(until));
@@ -263,6 +268,52 @@ impl<M> Phase<M> {
     }
 }
 
+/// A request on its way through its task.
+struct Request<S, E, M> {
+    spec: S,
+    context: RequestContext,
+    executor: Rc<E>,
+    metrics: Rc<M>,
+    /// The count of its phase.
+    outstanding: Rc<Cell<u64>>,
+    event_recorder: Rc<dyn EventRecorder>,
+    response_tx: Option<flume::Sender<ExecutionResult>>,
+    /// Its place in the in-flight limit.
+    permit: OwnedPermit,
+}
+
+impl<S, E, M> Request<S, E, M>
+where
+    E: RequestExecutor<Spec = S>,
+    M: MetricsCollector,
+{
+    /// Not an `async fn`, because that would store the request twice.
+    #[allow(clippy::manual_async_fn)]
+    fn run(mut self) -> impl Future<Output = Result<(), Panic>> {
+        async move {
+            // First of all, so that the wait for the first poll is measured.
+            self.context.dispatch_time = Instant::now();
+
+            let execution = async { self.executor.execute(&self.spec, &self.context).await };
+            let result = match catch_panic(pin!(execution)).await {
+                Ok(result) => result,
+                Err(payload) => panicked_result(&self.context, &*payload),
+            };
+            // Unwind safety: a failure here ends the worker.
+            catch_unwind(AssertUnwindSafe(|| {
+                self.metrics.record(&result);
+                self.event_recorder.record(&result);
+            }))?;
+            self.outstanding.set(self.outstanding.get() - 1);
+            if let Some(tx) = &self.response_tx {
+                let _ = tx.try_send(result); // drop on backpressure
+            }
+            drop(self.permit);
+            Ok(())
+        }
+    }
+}
+
 struct Worker<G: RequestGenerator, T, E, M> {
     core_id: usize,
     num_workers: usize,
@@ -282,7 +333,7 @@ struct Worker<G: RequestGenerator, T, E, M> {
         flume::Sender<ExecutionResult>,
         flume::Receiver<ExecutionResult>,
     )>,
-    tasks: Rc<RequestTasks>,
+    tasks: Rc<RequestTasks<Request<G::Spec, E, M>>>,
     send_permit: Option<SendPermit>,
     request_seq: u64,
 }
@@ -464,7 +515,7 @@ where
         let outstanding = phase.outstanding.clone();
 
         let dequeued = Instant::now();
-        let mut context = RequestContext {
+        let context = RequestContext {
             // Interleaved rather than a range per core: any number of requests
             // stays unique, and IDs stay small enough for scripts that hold
             // them in a double.
@@ -492,35 +543,17 @@ where
         outstanding.set(outstanding.get() + 1);
         let spec = self.transformer.transform(spec, &context);
 
-        let executor = self.executor.clone();
-        let event_recorder = self.event_recorder.clone();
-        let response_tx = self.responses.as_ref().map(|(tx, _)| tx.clone());
-
-        self.tasks.spawn(|key| async move {
-            // First of all, so that the wait for the first poll is measured.
-            context.dispatch_time = Instant::now();
-            let task = key.started();
-
-            let execution = async { executor.execute(&spec, &context).await };
-            let result = match catch_panic(pin!(execution)).await {
-                Ok(result) => result,
-                Err(payload) => panicked_result(&context, &*payload),
-            };
-            // Unwind safety: a failure here ends the worker.
-            let recorded = catch_unwind(AssertUnwindSafe(|| {
-                metrics.record(&result);
-                event_recorder.record(&result);
-            }));
-            if let Err(payload) = recorded {
-                task.fail(payload);
-                return;
-            }
-            outstanding.set(outstanding.get() - 1);
-            if let Some(tx) = response_tx {
-                let _ = tx.try_send(result); // drop on backpressure
-            }
-            drop(permit);
-        });
+        let request = Request {
+            spec,
+            context,
+            executor: self.executor.clone(),
+            metrics,
+            outstanding,
+            event_recorder: self.event_recorder.clone(),
+            response_tx: self.responses.as_ref().map(|(tx, _)| tx.clone()),
+            permit,
+        };
+        self.tasks.start(request, Request::run);
     }
 
     fn not_sent(&self, request: &ScheduledRequest) {
@@ -610,7 +643,7 @@ async fn yield_now() {
 ///
 /// Takes a reference, because an `async fn` stores its arguments twice, and
 /// this one would double the size of every request task.
-async fn catch_panic<F: Future>(mut future: Pin<&mut F>) -> Result<F::Output, Box<dyn Any + Send>> {
+async fn catch_panic<F: Future>(mut future: Pin<&mut F>) -> Result<F::Output, Panic> {
     poll_fn(|cx| {
         // Unwind safety: the future is not polled again after a panic. State it
         // shares with other requests is behind `RefCell`s, whose guards are

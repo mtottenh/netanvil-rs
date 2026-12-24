@@ -501,6 +501,27 @@ in `reclaim_simulation.rs` tests this with many intervals and timings. A request
 only counts as lost if it had as much time as the slowest of the latest replies
 took. As long as every request is answered, none of this has an effect.
 
+Lost requests can hold all sockets for the whole loss timeout, and others queue up
+behind them. Sent in one burst, those can overload a target that easily handles
+the rate of the test, get lost, and hold all sockets next, without end. A single
+stall of the client can start this. So when lost requests are found after a while
+without any, `Waiting::limit_backlog()` looks at how densely they were lost. If at
+some time so many were lost that the usual share of lost requests is a very
+unlikely reason, no more of the queue are sent than were answered then. The rest
+fails as `PoolExhausted`. At the first look nothing is known about the usual
+share, as the test may have started with an outage. So the client assumes that 128
+requests were answered before. A steady random loss does not cause this, except in
+the first seconds of a test if about 30 % of all requests or more are lost. Loss
+in bursts can, but only while requests have to wait for a socket. A fixed number
+of lost requests would not do as the limit: with fewer sockets than that, the
+client would never recover.
+
+A late reply to a closed socket must not reach a new one that got the same local
+port. So a table that all cores share notes when a socket on each port was closed
+(`ports.rs`), and `UdpSockets::open()` tries a few times to get one that was not
+closed recently. Only opening and closing a socket touches the table. While
+requests are answered, sockets are used again, so that does not happen per request.
+
 ## Request pipeline
 
 Each I/O worker runs the same pipeline per request:

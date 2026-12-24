@@ -69,6 +69,24 @@ const SAMPLED_AFTER_SLOW_REPLY: f64 = 0.5;
 /// that is sent leads to one with this probability.
 const SAMPLED_IN_SILENCE: f64 = 0.25;
 
+/// The usual share of lost requests is that of the latest ones, but of at least
+/// this many if there were so many.
+const USUAL_LOSS_OF: f64 = 256.0;
+
+/// So many requests are assumed to have been answered before the first lost ones.
+/// With half as many, it takes 8 lost requests in a row to notice an outage, and
+/// with 8 sockets there may be fewer. With more, a target that loses 20 % of all
+/// requests at random seems to have an outage.
+///
+/// With fewer than 20 sockets and any of these values, a target near its limit may
+/// not recover from an outage of two seconds or more.
+const ASSUMED_ANSWERED: f64 = 128.0;
+
+/// Something else than the usual losses has to be this much more likely as the
+/// cause of a stretch of lost requests: e^11, or 60,000 times. As the stretch
+/// can begin at each lost request, it is that much times their number.
+const UNUSUAL_LOSS: f64 = 11.0;
+
 /// Requests over UDP that wait for their reply.
 pub struct Reclaimer {
     loss_timeout: Duration,
@@ -110,6 +128,15 @@ pub struct Waiting {
     dice: Dice,
     /// When a request last had to give up without evidence.
     probed_at: Cell<Option<Instant>>,
+    /// How many requests were sent so far.
+    sent: Cell<u64>,
+    /// When a reply last overtook others.
+    overtaken_at: Cell<Option<Instant>>,
+    /// How many got no reply so far.
+    lost: Cell<u64>,
+    usual_loss: Cell<UsualLoss>,
+    /// The latest one that was too large to be sent at once.
+    backlog: Cell<Option<Backlog>>,
     /// No longer a target of the test.
     retired: Cell<bool>,
     /// Whether this is one of the candidates.
@@ -123,6 +150,43 @@ struct Slowest {
     replies: usize,
     longest: Duration,
     second_longest: Duration,
+}
+
+/// Which share of the requests gets lost.
+#[derive(Clone, Copy, Default)]
+struct UsualLoss {
+    /// How many were sent and lost before those that this considers next.
+    until: (u64, u64),
+    sent: f64,
+    lost: f64,
+}
+
+impl UsualLoss {
+    /// Of the first `sent` requests to the target, `lost` got no reply.
+    fn update(&mut self, sent: u64, lost: u64) {
+        let forget = (USUAL_LOSS_OF / self.sent).min(1.0);
+        let more = |now: u64, before: u64| now.saturating_sub(before) as f64;
+        self.sent = self.sent * forget + more(sent, self.until.0);
+        self.lost = self.lost * forget + more(lost, self.until.1);
+        self.until = (sent, lost);
+    }
+
+    /// At the first look, `sent` requests have ended, `lost` of them without a
+    /// reply. That can be the beginning of a test or of an outage, so nothing can
+    /// be learned from them. Assume that some were answered before.
+    fn unknown(sent: u64, lost: u64) -> Self {
+        Self {
+            until: (sent, lost),
+            sent: ASSUMED_ANSWERED,
+            lost: 0.0,
+        }
+    }
+
+    /// Considering how much the share of so few can be off.
+    fn at_most(&self) -> f64 {
+        let error = 1.0 / (self.sent + 1.0).sqrt();
+        ((self.lost + 1.0) / (self.sent + 2.0) + error).min(0.95)
+    }
 }
 
 /// Selects requests at random.
@@ -152,6 +216,15 @@ struct Evidence {
     may_give_up: usize,
 }
 
+/// Requests that queued up while others got no reply and held all sockets.
+#[derive(Clone, Copy)]
+struct Backlog {
+    /// They have waited since before this time.
+    until: Instant,
+    /// How many of them can still be sent.
+    may_send: u64,
+}
+
 /// Why a request can give up. The best reason comes first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Reason {
@@ -162,6 +235,8 @@ enum Reason {
 
 struct Entry {
     since: Instant,
+    /// How many requests to the target were sent before.
+    number: u64,
     /// Tells the request to give up. Abandoned once the reply arrived.
     give_up: Sender<()>,
 }
@@ -218,11 +293,14 @@ impl Reclaimer {
 
     /// A request was sent. Others may have to give up because of it.
     pub fn sent<'a>(&'a self, waiting: &'a Rc<Waiting>) -> GiveUp<'a> {
+        self.sent_at(waiting, Instant::now())
+    }
+
+    fn sent_at<'a>(&'a self, waiting: &'a Rc<Waiting>, since: Instant) -> GiveUp<'a> {
         let (give_up, told) = oneshot();
-        let since = Instant::now();
-        waiting.push(Entry { since, give_up });
+        waiting.push(since, give_up);
         self.in_flight.set(self.in_flight.get() + 1);
-        self.reclaim(self.excess());
+        self.reclaim_at(self.excess(), since);
         GiveUp {
             owner: self,
             waiting,
@@ -243,10 +321,15 @@ impl Reclaimer {
     /// Called when a request has to wait for a socket or cannot be sent at all,
     /// and whenever a reply arrives while others wait.
     pub fn reclaim(&self, needed: usize) {
+        if needed > self.giving_up.get() {
+            self.reclaim_at(needed, Instant::now());
+        }
+    }
+
+    fn reclaim_at(&self, needed: usize, now: Instant) {
         if needed <= self.giving_up.get() {
             return;
         }
-        let now = Instant::now();
         self.use_candidates(needed, now);
         let may_search = self.next_search.get().is_none_or(|at| at <= now);
         if self.giving_up.get() < needed && may_search {
@@ -325,10 +408,12 @@ impl Reclaimer {
 }
 
 impl Waiting {
-    fn push(&self, entry: Entry) {
+    fn push(&self, since: Instant, give_up: Sender<()>) {
         if self.unanswered_since.get().is_none() {
-            self.unanswered_since.set(Some(entry.since));
+            self.unanswered_since.set(Some(since));
         }
+        let number = self.sent.get();
+        self.sent.set(number + 1);
         let mut queue = self.queue.borrow_mut();
         // Answered requests are only removed from the front. Behind a request
         // whose reply is lost they pile up, so remove them all now and then.
@@ -340,7 +425,11 @@ impl Waiting {
                 queue.reserve(more);
             }
         }
-        queue.push_back(entry);
+        queue.push_back(Entry {
+            since,
+            number,
+            give_up,
+        });
     }
 
     /// The reply to a request sent at `since` arrived. Returns whether earlier
@@ -360,6 +449,10 @@ impl Waiting {
         self.answered_one_sent_at(since, now);
         let has_overtaken = self.oldest().is_some_and(|oldest| since >= oldest + margin);
         if has_overtaken {
+            let is_recent = |at| now.saturating_duration_since(at) < margin / 2;
+            if !self.overtaken_at.replace(Some(now)).is_some_and(is_recent) {
+                self.limit_backlog(since, margin, now);
+            }
             let mut evidence = self.evidence.borrow_mut();
             if evidence.len() == MAX_EVIDENCE {
                 evidence.pop_front();
@@ -370,6 +463,77 @@ impl Waiting {
             });
         }
         has_overtaken
+    }
+
+    /// For a while no request could be given up, and now the reply to one sent at
+    /// `since` shows that many are lost. Their sockets are free in a moment.
+    ///
+    /// If they held all sockets, a backlog has built up meanwhile. To send it at
+    /// once would be a burst, and if that is more than the target can take, the
+    /// requests of the burst get lost and hold all sockets next. This would go on
+    /// for ever, even if the target could easily take the rate of the test.
+    ///
+    /// It probably began with such a burst, or an outage, if at some time so many
+    /// got lost that the usual losses do not explain it. Then only send as many as
+    /// were answered at that time. A target that loses a share of the requests at
+    /// random, even a large one, does not need this, and would only lose more.
+    fn limit_backlog(&self, since: Instant, margin: Duration, now: Instant) {
+        let usual = self.usual_wait.get().unwrap_or_default();
+        let is_overdue = |e: &&Entry| {
+            e.since + margin / 2 <= since && now.saturating_duration_since(e.since) >= 2 * usual
+        };
+        let queue = self.queue.borrow();
+        // All before the oldest one have ended.
+        let ended = queue.front().map_or(self.sent.get(), |e| e.number);
+        let mut usual_loss = self.usual_loss.get();
+        if usual_loss.sent > 0.0 {
+            usual_loss.update(ended, self.lost.get());
+        } else {
+            usual_loss = UsualLoss::unknown(ended, self.lost.get());
+        }
+        self.usual_loss.set(usual_loss);
+        let overdue = queue.iter().take_while(is_overdue);
+        let lost = overdue.filter(|e| !e.give_up.is_abandoned());
+        // How much more likely each request is if the target answered only a fifth
+        // as many as usual at that time. Find the stretch with the largest sum.
+        let loss = usual_loss.at_most();
+        let for_lost = ((1.0 - (1.0 - loss) / 5.0) / loss).ln();
+        let for_answered = -(5.0_f64.ln());
+        let mut candidates = 0_u32;
+        let mut previous = None;
+        let (mut sum, mut answered) = (0.0, 0);
+        let (mut largest, mut may_send) = (0.0, 0);
+        for number in lost.map(|e| e.number) {
+            let between = previous.map_or(0, |previous| number - previous - 1);
+            previous = Some(number);
+            sum += between as f64 * for_answered;
+            answered += between;
+            if sum <= 0.0 {
+                (sum, answered) = (0.0, 0);
+            }
+            sum += for_lost;
+            candidates += 1;
+            if sum > largest {
+                (largest, may_send) = (sum, answered);
+            }
+        }
+        if candidates > 0 && largest >= UNUSUAL_LOSS + f64::from(candidates).ln() {
+            let until = now;
+            self.backlog.set(Some(Backlog { until, may_send }));
+        }
+    }
+
+    /// Whether a request that has waited for a socket `since` then, and could
+    /// have one now, must not be sent because it belongs to a backlog that is
+    /// too large. Otherwise it counts as sent.
+    pub(crate) fn turns_away(&self, since: Instant) -> bool {
+        let Some(mut backlog) = self.backlog.get().filter(|b| since < b.until) else {
+            return false;
+        };
+        let is_too_much = backlog.may_send == 0;
+        backlog.may_send = backlog.may_send.saturating_sub(1);
+        self.backlog.set(Some(backlog));
+        is_too_much
     }
 
     /// A request ended without a reply, but was not told to give up.
@@ -602,10 +766,14 @@ impl Waiting {
 
 impl GiveUp<'_> {
     /// The reply arrived.
-    pub fn answered(mut self) {
+    pub fn answered(self) {
+        self.answered_at(Instant::now());
+    }
+
+    fn answered_at(mut self, now: Instant) {
         self.is_answered = true;
         let margin = self.owner.loss_timeout;
-        if self.waiting.answered(self.since, margin, Instant::now()) {
+        if self.waiting.answered(self.since, margin, now) {
             self.owner.add_candidate(self.waiting);
         }
     }
@@ -623,6 +791,9 @@ impl Future for GiveUp<'_> {
 impl Drop for GiveUp<'_> {
     fn drop(&mut self) {
         self.owner.in_flight.set(self.owner.in_flight.get() - 1);
+        if !self.is_answered {
+            self.waiting.lost.set(self.waiting.lost.get() + 1);
+        }
         if !self.told.is_pending() {
             self.owner.giving_up.set(self.owner.giving_up.get() - 1);
         } else if !self.is_answered {
@@ -704,7 +875,10 @@ mod tests {
 
     #[test]
     fn a_single_reply_makes_only_some_give_up() {
-        let (reclaimer, waiting) = setup();
+        // If this thread is held up for that long, the first replies do count.
+        const MARGIN: Duration = Duration::from_millis(500);
+        let reclaimer = Reclaimer::new(MARGIN);
+        let waiting = reclaimer.waiting("127.0.0.1:1".parse().unwrap());
         let early: Vec<_> = (0..100).map(|_| reclaimer.sent(&waiting)).collect();
         // In order, so these say nothing.
         for _ in 0..10 {
@@ -717,6 +891,147 @@ mod tests {
             let gave_up = told(&early).iter().filter(|told| **told).count();
             assert_eq!(gave_up, replies * GIVE_UP_PER_REPLY);
         }
+    }
+
+    /// A target that has lost `usual` of many requests until now.
+    fn losing(usual: f64) -> Waiting {
+        let waiting = Waiting::default();
+        waiting.usual_loss.set(UsualLoss {
+            sent: USUAL_LOSS_OF,
+            lost: USUAL_LOSS_OF * usual,
+            ..Default::default()
+        });
+        waiting
+    }
+
+    /// The same after `sent` requests, one per ms, of which those with a `true`
+    /// are lost, and one more 100 ms later that was just answered.
+    fn after_losses(
+        usual: f64,
+        sent: usize,
+        mut is_lost: impl FnMut(usize) -> bool,
+    ) -> (Waiting, Instant) {
+        let waiting = losing(usual);
+        let start = Instant::now();
+        for i in 0..sent {
+            let (give_up, told) = oneshot();
+            waiting.push(start + Duration::from_millis(i as u64), give_up);
+            if is_lost(i) {
+                std::mem::forget(told);
+            }
+        }
+        let since = start + Duration::from_millis(sent as u64 + 100);
+        waiting.limit_backlog(since, MARGIN, since);
+        (waiting, since)
+    }
+
+    /// How many of 1000 requests that have waited since `since` are sent.
+    fn sent_of_backlog(waiting: &Waiting, since: Instant) -> usize {
+        (0..1000).filter(|_| !waiting.turns_away(since)).count()
+    }
+
+    #[test]
+    fn a_backlog_is_limited_after_a_burst_of_losses() {
+        const MS: Duration = Duration::from_millis(1);
+        // 80 of them are lost, and this many between them were answered.
+        for (sent, step, answered) in [(80, 1, 0), (120, 3, 40), (159, 2, 79)] {
+            // `step` 3: two of three are lost, 2: one of two.
+            let is_lost = |i: usize| step == 1 || i % step != 1;
+            let (waiting, now) = after_losses(0.0, sent, is_lost);
+            let sent = sent_of_backlog(&waiting, now - MS);
+            assert!(sent.abs_diff(answered) <= 1, "{step}: {sent}");
+            // This one did not have to wait for the lost ones.
+            assert!(!waiting.turns_away(now));
+        }
+    }
+
+    #[test]
+    fn a_burst_of_losses_is_found_among_others() {
+        let is_lost = |i: usize| i.is_multiple_of(10) || (500..600).contains(&i);
+        let (waiting, now) = after_losses(0.1, 1000, is_lost);
+        assert_eq!(sent_of_backlog(&waiting, now - MARGIN), 0);
+    }
+
+    #[test]
+    fn a_backlog_is_sent_if_the_target_only_loses_some_requests() {
+        for (sent, step) in [(80, 10), (1000, 5), (1000, 3)] {
+            let usual = 1.0 / step as f64;
+            let (waiting, now) = after_losses(usual, sent, |i| i.is_multiple_of(step));
+            assert_eq!(sent_of_backlog(&waiting, now - MARGIN), 1000, "{step}");
+        }
+        // Too few to tell.
+        let (waiting, now) = after_losses(0.0, 3, |_| true);
+        assert_eq!(sent_of_backlog(&waiting, now - MARGIN), 1000);
+        // These are not, but it may always lose that many.
+        let (waiting, now) = after_losses(0.9, 30, |_| true);
+        assert_eq!(sent_of_backlog(&waiting, now - MARGIN), 1000);
+        let unknown = Waiting::default().usual_loss.get().at_most();
+        assert_eq!(unknown, 0.95);
+    }
+
+    /// However many get lost, and wherever the last one is.
+    #[test]
+    fn random_losses_do_not_limit_the_backlog() {
+        let mut rng = SmallRng::seed_from_u64(1);
+        for percent in [1, 10, 20, 40, 60] {
+            let share = f64::from(percent) / 100.0;
+            for lost in (4..=8).chain([16, 32, 100]) {
+                for _ in 0..50 {
+                    let mut left = lost;
+                    let mut sequence = Vec::new();
+                    while left > 0 {
+                        let is_lost = rng.gen_bool(share);
+                        left -= usize::from(is_lost);
+                        sequence.push(is_lost);
+                    }
+                    let sent = sequence.len();
+                    let (waiting, _) = after_losses(share, sent, |i| sequence[i]);
+                    assert!(waiting.backlog.get().is_none(), "{percent} %: {sequence:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn requests_that_can_still_be_answered_do_not_limit_the_backlog() {
+        let waiting = losing(0.0);
+        let start = Instant::now();
+        waiting.usual_wait.set(Some(MARGIN * 2));
+        let pending: Vec<_> = (0..100).map(|_| oneshot()).collect();
+        let _told: Vec<_> = pending
+            .into_iter()
+            .map(|(give_up, told)| {
+                waiting.push(start, give_up);
+                told
+            })
+            .collect();
+        let limited_at = |since: Instant, now: Instant| {
+            waiting.limit_backlog(since, MARGIN, now);
+            waiting.backlog.take().is_some()
+        };
+        // Not overdue, or sent at the same time as the one that was answered.
+        assert!(!limited_at(start + MARGIN, start + MARGIN * 3));
+        assert!(!limited_at(start, start + MARGIN * 5));
+        assert!(limited_at(start + MARGIN, start + MARGIN * 5));
+    }
+
+    /// The requests that give up now were lost long ago, and the next reply says
+    /// the same about the rest of them.
+    #[test]
+    fn only_the_first_of_several_replies_limits_the_backlog() {
+        let (reclaimer, waiting) = setup();
+        waiting.usual_loss.set(losing(0.0).usual_loss.get());
+        let _lost: Vec<_> = (0..100).map(|_| reclaimer.sent(&waiting)).collect();
+        std::thread::sleep(MARGIN);
+        reclaimer.sent(&waiting).answered();
+        assert!(waiting.backlog.take().is_some());
+        // Unless this thread was just held up.
+        let at = Instant::now();
+        reclaimer.sent(&waiting).answered();
+        assert!(waiting.backlog.take().is_none() || at.elapsed() > MARGIN / 4);
+        std::thread::sleep(MARGIN / 2);
+        reclaimer.sent(&waiting).answered();
+        assert!(waiting.backlog.take().is_some());
     }
 
     /// One request is lost, and many replies show it. But they say nothing
@@ -916,10 +1231,7 @@ mod tests {
             waiting.usual_wait.set(Some(usual));
             waiting.answered_at.set(Some(start));
             let (give_up, _told) = oneshot();
-            waiting.push(Entry {
-                since: start,
-                give_up,
-            });
+            waiting.push(start, give_up);
             let ms = Duration::from_millis(1);
             assert!(!waiting.is_silent(margin, start + margin - ms));
             let mut now = start + margin;
@@ -978,10 +1290,7 @@ mod tests {
         let waiting = Waiting::default();
         waiting.reply_took(at(100) - start, at(100));
         waiting.answered_one_sent_at(start, at(100));
-        waiting.push(Entry {
-            since: at(110),
-            give_up: oneshot().0,
-        });
+        waiting.push(at(110), oneshot().0);
         (waiting, at)
     }
 
@@ -1029,10 +1338,7 @@ mod tests {
         let timeout = Duration::from_secs(1);
         let (_, at) = answered_once();
         let waiting = Waiting::default();
-        waiting.push(Entry {
-            since: at(0),
-            give_up: oneshot().0,
-        });
+        waiting.push(at(0), oneshot().0);
         assert!(!waiting.has_lost(at(0), timeout, at(499)));
         assert!(waiting.has_lost(at(0), timeout, at(500)));
         assert!(!waiting.has_lost(at(900), timeout, at(999)));
@@ -1059,10 +1365,7 @@ mod tests {
         assert!(!gets_more_time(9000));
         // If it falls silent again, the next one does not wait for the end of
         // the last attempt.
-        waiting.push(Entry {
-            since: at(1410),
-            give_up: oneshot().0,
-        });
+        waiting.push(at(1410), oneshot().0);
         assert!(!gets_more_time(1609));
         assert!(!waiting.is_first_try(timeout, at(1609)));
         assert!(waiting.is_first_try(timeout, at(1610)));
@@ -1086,10 +1389,7 @@ mod tests {
             let is_selected = |i: &u32| {
                 let sent = start + Duration::from_millis(1) * *i;
                 let now = sent + MARGIN;
-                waiting.push(Entry {
-                    since: sent,
-                    give_up: oneshot().0,
-                });
+                waiting.push(sent, oneshot().0);
                 match is_lost(*i) {
                     true => waiting.not_answered(),
                     false => _ = waiting.answered(sent, MARGIN, now),
@@ -1152,10 +1452,7 @@ mod tests {
             let waiting = Waiting::default();
             waiting.reply_took(ms(2), sent);
             waiting.reply_took(ms(2), sent);
-            waiting.push(Entry {
-                since: sent,
-                give_up: oneshot().0,
-            });
+            waiting.push(sent, oneshot().0);
             if is_tried {
                 let is_selected = |_| waiting.selects_sample(ms(1000), sent + ms(10));
                 assert!((0..100).any(is_selected));

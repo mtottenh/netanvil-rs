@@ -260,6 +260,41 @@ latest replies from the same target: as long as the slowest of them, except for 
 single one that took longer than all others. A request is only sent if it has
 that much time and a little more, or half of *--timeout* before the first reply.
 
+While lost requests hold all sockets, many others can queue up. To send all of
+them once there is room could be more than the server can take, even if the rate
+of the test is not. So if at some time far more requests in a row were lost than
+the server usually loses, only as many of the queue are sent as were answered in
+that time. The others fail at once with the same client-side error, as if they had
+waited too long. That is also so if the server could have taken them all, which
+cannot be known. They count neither as errors of the server nor as lost, and if
+they are many, the test reports that it had too few connections.
+
+This does not happen if each request is lost at random with the same probability,
+unless that is about 30 % or more: then the start of a test can look like an
+outage, and some requests of the first seconds are refused. But networks often
+lose several datagrams in a row, and each such burst can look like an outage. If
+sockets are scarce, so that requests queue up, that can refuse requests again and
+again and end in "too few connections". With more sockets than wait for a reply at
+any time (*--udp-max-sockets*), nothing queues up, and no request is refused.
+
+With fewer than 20 sockets, a test near the limit of the server may not get back
+to its rate after an outage of two seconds or more, and with about 4 not even
+after a shorter one. More sockets help.
+
+After the load generator was held up for a second or more, _raw_ matching and DNS
+may not get back to the full rate, although the server answers. This happens if
+the load generator is short of CPU time, above all if the server is near its limit
+too: far more requests then wait for a socket than can get one in time, and
+handling them takes the time that is needed to send others. The number of errors
+keeps growing in the progress lines. In the result, *Total errors* is much higher
+than the number of lost datagrams in *Packet loss*, as most requests were not
+sent, *Total delay* has a maximum of about the length of the pause, and the
+assessment is "CLIENT SATURATED" with too few connections. Set *--max-in-flight* a
+little higher than *--udp-max-sockets*, so that only a few requests can wait, or
+use more *--cores* or a lower rate. For UDP, *--udp-matching sequenced* helps as
+well if the server supports it: it needs no socket per request, so nothing queues
+up for one.
+
 A datagram that was sent after such a wait and got no reply is counted as lost if
 it had as much time as others needed, and at least half of *--timeout*. If it had
 less than that, the target must have answered later ones when the reply was
@@ -270,8 +305,21 @@ To notice when a server answers some requests much more slowly than others, a fe
 of those that waited get nearly all of *--timeout* when others got no reply. They
 are selected at random. Until one of them shows it, slow replies are taken for lost
 ones. If they are rare, that can last, and the lower end of the packet loss is too
-high: at most by the share of the slow replies. This only happens while requests
-have to wait for a socket.
+high: at most by the share of the slow replies, provided that the load generator
+keeps up. This only happens while requests have to wait for a socket. If it does not
+keep up, the lower end can be further off. So do not rely on it if the result has a
+*Backpressure* line, or if the assessment advises to add more cores or nodes.
+
+If datagrams get lost and a few replies are also very slow, a lost request keeps its
+socket for nearly all of *--timeout*, as its reply could still come. With too few
+sockets much less is sent than *--rps* asks for. Then *Total errors* is much higher
+than the number of lost datagrams, *Packet loss* is about far fewer datagrams than
+there were requests, and the assessment is "CLIENT SATURATED" with too few
+connections, or sometimes "SERVER SATURATED". Raise *--udp-max-sockets*, or use more
+*--cores*: besides those for answered requests, it takes about as many sockets as
+datagrams get lost within *--timeout*, and some to spare. A shorter
+*--udp-loss-timeout* also lets more requests be sent, but makes the range of the
+packet loss much wider.
 
 When *--max-in-flight* is reached, requests are not sent. This happens if more
 than that number get lost within the *--udp-loss-timeout*: with the default limit
@@ -305,8 +353,9 @@ from the test.
 	  duplicate replies.
 
 	With _raw_ matching, the socket of a request without a reply is closed, so a
-	late reply finds nobody, unless a new socket happens to get the same local
-	port before it arrives. The request on that socket then seems to be answered
+	late reply finds nobody. Its local port is avoided for 5 seconds, unless
+	most local ports were closed in that time. If a reply is later than that,
+	or no other port was found, a new socket can have the same port. The request on that socket then seems to be answered
 	too early. So does each later one, until the socket is idle when the reply to
 	the one before arrives. This is only frequent if many requests time out before
 	their replies arrive. It can also raise the lower end of the packet loss a

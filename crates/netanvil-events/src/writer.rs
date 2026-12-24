@@ -277,20 +277,23 @@ mod tests {
     fn record(recorder: &ArrowEventRecorder, n: u64) {
         let now = Instant::now();
         for request_id in 0..n {
-            recorder.record(&ExecutionResult {
-                request_id,
-                intended_time: now,
-                sent_time: now,
-                actual_time: now,
-                dispatch_time: now,
-                timing: Default::default(),
-                status: Some(200),
-                bytes_sent: 0,
-                response_size: 0,
-                error: None,
-                response_headers: None,
-                response_body: None,
-            });
+            recorder.record(
+                &ExecutionResult {
+                    request_id,
+                    intended_time: now,
+                    sent_time: now,
+                    actual_time: now,
+                    dispatch_time: now,
+                    timing: Default::default(),
+                    status: Some(200),
+                    bytes_sent: 0,
+                    response_size: 0,
+                    error: None,
+                    response_headers: None,
+                    response_body: None,
+                },
+                false,
+            );
         }
     }
 

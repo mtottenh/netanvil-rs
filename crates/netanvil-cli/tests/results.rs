@@ -1781,6 +1781,58 @@ fn redis_connections_follow_the_policy() {
     assert!(shared < requests, "{shared} connections for {requests}");
 }
 
+/// Its files would be mixed with those of the test before, or replace them.
+#[test]
+fn a_directory_with_an_event_log_is_not_used_again() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let test = |cores| {
+        run(&format!(
+            "test --url http://{}/ --rps 50 --duration 1s --cores {cores} --event-log-dir {}",
+            server.addr,
+            dir.path().display()
+        ))
+    };
+    let log = || {
+        let files = std::fs::read_dir(dir.path()).unwrap().map(|file| {
+            let file = file.unwrap();
+            (file.file_name(), std::fs::read(file.path()).unwrap())
+        });
+        files.collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let first = test(2);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    let (kept, sent) = (log(), server.requests().len());
+
+    let second = test(1);
+    assert_eq!(second.code, 2, "{}", second.stderr);
+    for expected in [
+        dir.path().to_str().unwrap(),
+        "events_core_0.arrow",
+        "use another directory",
+    ] {
+        assert!(second.stderr.contains(expected), "{}", second.stderr);
+    }
+    assert_eq!(server.requests().len(), sent, "load was sent");
+    assert_eq!(log(), kept);
+}
+
+/// Not even root can create a file there.
+#[test]
+fn an_event_log_that_cannot_be_created_is_a_wrong_configuration() {
+    let _alone = alone();
+    let server = recording::http();
+    let ended = run(&format!(
+        "test --url http://{}/ --rps 50 --duration 1s --cores 1 --event-log-dir /proc/self",
+        server.addr
+    ));
+    assert_eq!(ended.code, 2, "{}", ended.stderr);
+    let expected = "cannot create the event log: /proc/self/events_core_0.arrow";
+    assert!(ended.stderr.contains(expected), "{}", ended.stderr);
+    assert!(server.requests().is_empty());
+}
+
 /// Each agent has its own log.
 #[test]
 fn agents_write_event_logs_for_the_leader() {
@@ -1801,6 +1853,11 @@ fn agents_write_event_logs_for_the_leader() {
             .collect();
         assert!(!sizes.is_empty() && sizes.iter().all(|size| *size > 0));
     }
+    let sent = server.requests().len();
+    let again = run(&format!("leader --workers {} {test}", agents.join(",")));
+    assert_eq!(again.code, 2, "{}", again.stderr);
+    assert!(again.stderr.contains("exists already"), "{}", again.stderr);
+    assert_eq!(server.requests().len(), sent, "load was sent");
 
     let ended = run(&format!("leader --workers {} {test}", start_agent(None)));
     assert_eq!(ended.code, 2);

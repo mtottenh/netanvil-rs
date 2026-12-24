@@ -158,6 +158,22 @@ Workers never have real-time priority. They give up one that the process was sta
 with (`chrt`) and use nice -10 instead: a worker that is busy all the time would be
 stopped by the kernel as well, and it could not take breaks without delaying requests.
 
+**Threads that control a test** use nice -15 (`priority.rs`): the coordinator, the API
+servers of a local test and of an agent, and the leader. They need little time, but on
+a machine with too much to do, they would get it late. Then a stop or a new rate would
+wait, and a leader could take an agent for lost. Loading a plugin is ordinary work and
+has no such priority. Like all negative nice values, these need `CAP_SYS_NICE` or a
+limit that allows them. `ulimit -e 35` is enough for -15. If less is allowed, the
+threads that control a test take what they can get above the workers. Without any
+right, all threads keep the priority of the process. Nice values only count among the
+threads of a control group (and of a session, if the kernel groups by session).
+Between groups, their CPU weights decide.
+
+If the coordinator shares the only CPU of a worker, it interrupts that a little more
+often, which the slowest 1% of the requests show: with one CPU and a debug build, a
+p99 lateness of 19 instead of 5 us was measured. With a CPU of its own, there was no
+difference.
+
 **Waiting for the due time** is up to the workers (`spin.rs`). A worker starts each
 request by its own clock, never before it is due. To sleep until exactly then would
 make it late by the time that waking up takes, 10 to 50 us. So it wakes up
@@ -180,6 +196,10 @@ its nice value of -10 it gets more CPU time than a target on the same CPU, and m
 take some from it unnoticed. It does not know either that polling slows down the
 other hyperthread of its core, or uses power that other cores need to run faster.
 `--no-spin` is the right choice in these cases.
+
+In a measurement with one worker on a quiet machine, the median lateness was 1 to 2 us
+with polling. Without, it was about 40 us at 2,000 requests/s, 20 us at 10,000 and
+20,000, and 11 us at 40,000, where the worker hardly sleeps.
 
 **One timer thread for all workers** hands requests out through `flume` channels, which
 use a mutex. A lock-free ring per worker could be faster, but the channel is not what
@@ -607,7 +627,8 @@ Each constraint of the adaptive controller watches one metric and returns a
 request: allow growth, slow it down, hold, cut by a factor, or track a rate. The
 arbiter applies the lowest one and owns everything that concerns the rate as a
 whole: growth, cooldown, rate-change limits, the known-good floor, and waiting
-for one feedback delay between cuts. There are two kinds of constraints:
+for one feedback delay between cuts, and after a command that has lowered the rate.
+There are two kinds of constraints:
 
 - **Threshold** — additive or multiplicative increase and multiplicative
   decrease around a limit, which is absolute or a multiple of the latency
@@ -721,11 +742,25 @@ See [plugins.md](plugins.md) for the user-facing plugin guide.
 
 ## Event log
 
-With an event log, each worker collects one row per request and hands full
-batches to a writer thread, which is shared by all workers of the test. File I/O
+With an event log, each worker collects one row per completed request and hands
+full batches to a writer thread, which is shared by all workers of the test. File I/O
 therefore never blocks a worker. The queue is bounded: if the disk cannot keep
 up, whole batches are dropped, and the result says how many rows are missing. At
 the end the worker waits until its file is complete.
+
+The column `warmup` says whether the request belongs to the warmup. The worker
+passes on what it decided for its metrics, so the other rows are those of the
+result.
+
+A directory holds the log of one test, as files of an earlier one could not be
+told apart from its own. The runner refuses a test whose directory already has
+such files. The files of all workers are created before any of them starts, and
+no file is ever opened that exists. So if another test creates one in the
+meantime, or one cannot be created, the test ends before it sends anything and
+leaves no file behind. The same holds for a test that is ready and then does not
+start, for example because its leader is gone: the engine removes the log files
+and a control trace that it has created. From the start of the schedule on, they
+stay, however the test ends. A control trace that existed is emptied only then.
 
 A batch is written as a whole. If that fails, for example because the disk is
 full, the file is cut off after the last complete batch, and nothing more is
@@ -781,6 +816,13 @@ behave the same at a local test and at an agent:
 | `PUT /targets`, `PUT /headers` | Replace all of them. 409 if the generators of the test would ignore new targets, which `RequestGenerator::target_changes` says before the test starts; 400 for headers if the protocol has none |
 | `PUT /signal` | Give the controller an external signal |
 | `POST /stop` | End the test |
+
+Commands take effect at once, not at the end of the control interval. That includes
+all changes of the rate that need no measurements: a hold and its end, a new rate or
+step, and new bounds of an adaptive rate that the present one is outside of. A new
+limit of a constraint shows in the next decision. `GET /metrics` and `GET /status` are
+only updated with each control interval, so until then they show the target rate as it
+was. `GET /controller` shows the present one.
 
 - 400: the body is wrong. Rates, targets and headers have to be ones that the test
   could have started with.
@@ -1133,8 +1175,8 @@ and leaves 2 seconds later. Then it ends itself with the same signal, as `test` 
 for the shell to see it. Nothing on that way waits for a reader of the log. A
 daemon that was killed also stops them when it is back, before its next test.
 
-**Changes of the rate.** A rate controller with a schedule says when its output
-changes next (`RateController::next_change`). Both coordinators wake up at that time and
+**Changes of the rate.** A rate controller with a schedule says in how much time its
+output changes next (`RateController::until_next_change`). Both coordinators wake up at that time and
 only apply the rate; the window of the measurements goes on. On one node, the
 timer thread has the new rate within about a millisecond. In a cluster, agents do
 not know the schedule: each changes its rate when the request of the leader

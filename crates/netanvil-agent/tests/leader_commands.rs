@@ -10,7 +10,7 @@ use netanvil_certs::testing;
 use netanvil_proto::cluster::*;
 use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
-use netanvil_types::{Placement, RateConfig, TestConfig};
+use netanvil_types::{EventLogOutput, Placement, RateConfig, TestConfig};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -29,8 +29,15 @@ struct Agent {
 }
 
 fn start_agent() -> Agent {
+    start_agent_in(None)
+}
+
+fn start_agent_in(artifacts: Option<&std::path::Path>) -> Agent {
     let access = testing::access(Kind::Agent);
-    let server = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
+    let mut server = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
+    if let Some(dir) = artifacts {
+        server.set_artifact_dir(dir.into());
+    }
     let url = format!("https://{}", server.local_addr().unwrap());
     std::thread::spawn(move || server.run());
     let client = |kind| {
@@ -431,6 +438,55 @@ fn late_rate_commands_are_refused() {
     assert!(outcome.result.unwrap().counts.requests > 0);
 }
 
+/// The agent is ready, but the leader never says to start.
+#[test]
+fn a_test_that_was_never_started_leaves_no_files() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    let agent = start_agent_in(Some(dir.path()));
+    let server = recording::http();
+    let test = TestConfig {
+        event_log: Some(EventLogOutput {
+            output_dir: "events".into(),
+            sample_rate: 1.0,
+        }),
+        control_trace: Some("trace".into()),
+        rate: serde_json::from_str(
+            r#"{"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}}"#,
+        )
+        .unwrap(),
+        ..config(&server, 1)
+    };
+    let left = || std::fs::read_dir(dir.path()).unwrap().count();
+
+    // Long enough to look at the files before it runs out.
+    let lease = Duration::from_secs(5);
+    assert_eq!(agent.prepare("lapsed", lease, &test), None);
+    agent.await_phase("lapsed", TestPhase::Ready);
+    assert_eq!(left(), 2);
+    // Asking for a report would renew the lease.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !agent.is_idle() {
+        assert!(Instant::now() < deadline, "a ready test waits for ever");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(left(), 0);
+
+    let lease = Duration::from_secs(30);
+    assert_eq!(agent.prepare("stopped", lease, &test), None);
+    agent.await_phase("stopped", TestPhase::Ready);
+    assert_eq!(agent.about("stop", "stopped"), None);
+    agent.await_phase("stopped", TestPhase::Finished);
+    assert_eq!(left(), 0);
+
+    // The same names again.
+    assert_eq!(agent.prepare("run", lease, &test), None);
+    agent.await_phase("run", TestPhase::Ready);
+    assert_eq!(agent.rate("start", "run", 1, 20.0), None);
+    agent.await_phase("run", TestPhase::Finished);
+    assert!(dir.path().join("events/events_core_0.arrow").is_file());
+}
+
 #[test]
 fn a_test_ends_when_its_leader_is_gone() {
     let _alone = alone();
@@ -591,8 +647,13 @@ fn whoever_waits_for_the_end_finds_the_result() {
     agent.await_phase("t", TestPhase::Ready);
     assert_eq!(state(), "starting");
     assert_eq!(get("/test/result").0, 404);
+    let answered = server.requests().len();
     assert_eq!(agent.rate("start", "t", 1, 20.0), None);
     assert_eq!(state(), "running");
+    // With a request in flight, the first one does not end the test.
+    while server.requests().len() == answered {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     // The agent is free for the next one.
     for _ in 0..2 {
         assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);

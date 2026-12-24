@@ -29,6 +29,7 @@ use crate::io_worker::{io_worker_loop, panic_message, IoWorkerConfig, WorkerMetr
 use crate::isolation::AffinityGuard;
 use crate::limits::Limits;
 use crate::placement::{self, CoreLayout, CpuClaim};
+use crate::priority;
 use crate::result::TestResult;
 use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
 use crate::signal::{make_signal_source, HttpSignalPoller};
@@ -47,6 +48,14 @@ const START_LEAD: Duration = Duration::from_millis(5);
 /// Told which CPUs the threads of a test get.
 pub type LayoutCallback = Box<dyn FnOnce(&CoreLayout)>;
 
+/// Creates the event recorders of a test with this many I/O workers.
+pub type OpenEventRecorders =
+    Box<dyn FnOnce(usize) -> Result<(crate::EventRecorderFactory, KeepEventRecords)>>;
+
+/// Called when the test starts, to keep what [`OpenEventRecorders`] has created.
+/// A test that ends before that drops it, which has to remove it again.
+pub type KeepEventRecords = Box<dyn FnOnce()>;
+
 /// Optional connections between a test run and its surroundings.
 #[derive(Default)]
 pub struct TestOptions {
@@ -62,6 +71,9 @@ pub struct TestOptions {
     pub pushed_signal_source: Option<crate::SignalSourceFn>,
     /// Creates a per-request event recorder for each I/O worker.
     pub event_recorder_factory: Option<crate::EventRecorderFactory>,
+    /// Makes that factory once the number of workers is known, and before any
+    /// is started. Used instead of the one above.
+    pub open_event_recorders: Option<OpenEventRecorders>,
     /// Notified once all threads are ready. If nobody listens any more by then,
     /// the test is not started.
     pub ready_tx: Option<flume::Sender<()>>,
@@ -183,6 +195,14 @@ where
         self
     }
 
+    /// Like [`event_recorder_factory`](Self::event_recorder_factory), for
+    /// recorders whose outputs are created together. An error ends the test
+    /// before any thread is started.
+    pub fn open_event_recorders(mut self, open: OpenEventRecorders) -> Self {
+        self.options.open_event_recorders = Some(open);
+        self
+    }
+
     /// Set a readiness signal. Fired once all threads are ready. If the receiver
     /// is gone by then, the test fails instead of sending unsupervised load.
     pub fn ready_signal(mut self, tx: flume::Sender<()>) -> Self {
@@ -236,6 +256,7 @@ where
             only_stops,
             pushed_signal_source,
             event_recorder_factory,
+            open_event_recorders,
             ready_tx,
             start_gate,
             send_permit,
@@ -244,6 +265,9 @@ where
             on_layout,
         } = self.options;
         let config = self.config;
+        // Declared early, to be removed last if the test does not start.
+        let new_trace;
+        let keep_event_records;
         let plan = Plan::new(&config, external_commands.is_some() && !only_stops)?;
         if let Some(callback) = on_layout {
             callback(plan.layout());
@@ -252,6 +276,7 @@ where
         // The controller comes first: if it cannot be built, no thread has to
         // be cleaned up. Its clock stands still until the schedule starts.
         let clock = Arc::new(ScheduleClock::new());
+        new_trace = crate::TraceFile::open(&config.rate, config.control_trace.as_deref());
         let rate_controller = crate::build_rate_controller(
             &config.rate,
             &crate::ControlTiming {
@@ -267,8 +292,22 @@ where
         let signals = config.external_metrics.as_ref();
         let signals = signals.map(HttpSignalPoller::new).transpose()?;
 
+        // Before the pinning: this may start a thread for writing.
+        let event_recorder_factory = match open_event_recorders {
+            Some(open) => {
+                let (factory, keep) = open(plan.num_workers())?;
+                keep_event_records = Some(keep);
+                Some(factory)
+            }
+            None => {
+                keep_event_records = None;
+                event_recorder_factory
+            }
+        };
+
         // The coordinator runs on this thread. Pin it before spawning anything,
         // so that threads started by libraries stay off the hot cores.
+        let _responsive = priority::stay_responsive();
         let _restore_affinity = AffinityGuard::save();
         if let Some(cpu) = plan.layout().coordinator {
             if let Err(e) = pin_current_thread(cpu) {
@@ -337,6 +376,12 @@ where
             abort_workers(&io_workers);
             NetAnvilError::Engine(format!("cannot start a thread for external signals: {e}"))
         })?;
+
+        // The test starts: from here on, its files stay, however it ends.
+        new_trace.start();
+        if let Some(keep) = keep_event_records {
+            keep();
+        }
 
         let start_time = Instant::now() + START_LEAD;
         clock.start(start_time);
@@ -698,10 +743,8 @@ fn prepare_worker_thread(core_id: usize, cpu: Option<CpuId>) {
             "I/O worker: not using the real-time priority that this process was started with"
         );
     }
-    // Elevate I/O worker priority (nice -10)
-    #[cfg(target_os = "linux")]
-    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -10) } != 0 {
-        tracing::debug!(core_id, "I/O worker: nice -10 failed (not privileged)");
+    if !priority::set_nice(priority::WORKER) {
+        tracing::debug!(core_id, "I/O worker: no right to raise the priority");
     }
 }
 
@@ -971,8 +1014,7 @@ fn prioritize_timer(share: Option<f64>, set_real_time: impl FnOnce() -> bool) ->
     }
     // Without breaks, an inherited one is no good either.
     leave_real_time();
-    // SAFETY: only sets the priority of this thread.
-    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) } == 0 {
+    if priority::set_nice(priority::TIMER) {
         tracing::info!("timer thread: nice -20 (SCHED_FIFO unavailable)");
     } else {
         tracing::warn!("timer thread: failed to elevate priority");

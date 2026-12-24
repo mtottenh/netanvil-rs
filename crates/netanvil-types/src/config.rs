@@ -213,7 +213,8 @@ impl std::fmt::Debug for RequestBody {
 #[serde(deny_unknown_fields)]
 pub struct EventLogOutput {
     /// Directory path for per-core Arrow IPC files.
-    /// Created automatically if it doesn't exist.
+    /// Created automatically if it doesn't exist. A test is refused if it
+    /// already has such files.
     pub output_dir: String,
     /// Fraction of requests to log (0.0-1.0). Default: 1.0 (log all).
     #[serde(default = "default_sample_rate")]

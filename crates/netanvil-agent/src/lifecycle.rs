@@ -528,6 +528,8 @@ impl Agent {
         let agent = self.clone();
         let run = move || {
             let prepared = shared_state.clone();
+            // Loading a plugin can take long. The engine sees to the test itself.
+            netanvil_core::priority::be_ordinary();
             let (recorder, signals) = (std::rc::Rc::new(progress.recorder()), shared_state.clone());
             let (windows, updates) = (recorder.clone(), shared_state.clone());
             let draining = agent.clone();

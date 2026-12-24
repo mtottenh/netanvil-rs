@@ -16,6 +16,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use netanvil_core::clock::Clock;
 use netanvil_core::control_loop::{override_signals, ControlLoop};
 use netanvil_core::Limits;
+use netanvil_core::TraceFile;
 use netanvil_metrics::LatencyHistograms;
 use netanvil_proto::cluster::{
     heartbeats_per_interval, lease_for, Counts, NodeResult, PrepareRequest, RateRequest,
@@ -318,7 +319,17 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         let timing = control_timing(&config);
         let new_controller = move |start| {
             let clock = Arc::new(RuntimeClock);
-            netanvil_core::build_rate_controller(&rate, &timing, start, clock, trace.as_deref())
+            let trace_file = TraceFile::open(&rate, trace.as_deref());
+            let controller = netanvil_core::build_rate_controller(
+                &rate,
+                &timing,
+                start,
+                clock,
+                trace.as_deref(),
+            )?;
+            // Built when the agents are ready: the test starts now.
+            trace_file.start();
+            Ok(controller)
         };
         Self {
             client: Rc::new(client),
@@ -846,7 +857,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 tracing::info!("test cancelled");
                 return End::Stop;
             }
-            let change = self.control.next_change().map(Instant::from_std);
+            let change = self.control.until_next_change();
             tokio::select! {
                 biased;
                 Ok(command) = commands.recv_async() => self.obey(command),
@@ -866,7 +877,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                         return End::Stop;
                     }
                 }
-                _ = tokio::time::sleep_until(change.unwrap_or(end)), if change.is_some() => {
+                _ = tokio::time::sleep(change.unwrap_or_default()), if change.is_some() => {
                     let previous = self.control.rate();
                     self.control.update(None);
                     self.send_rates(previous).await;

@@ -79,9 +79,11 @@ pub fn run(
     let was_stopped = interrupts.end();
     progress.borrow().end();
     let by_signal = "the test was stopped by a signal";
-    let result = result.context(match was_stopped {
-        true => by_signal,
-        false => "load test failed",
+    let result = result.map_err(|e| match e {
+        // For example an event log that cannot be created.
+        NetAnvilError::Config(_) => Failure::usage(e),
+        _ if was_stopped => anyhow::Error::from(e).context(by_signal).into(),
+        _ => anyhow::Error::from(e).context("load test failed").into(),
     })?;
     let verdict = result.judge(&criteria);
     let error = result.incomplete.clone().map(anyhow::Error::msg);

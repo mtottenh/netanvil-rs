@@ -841,6 +841,12 @@ impl Constraint for SetpointConstraint {
         }
     }
 
+    fn disregard(&mut self) {
+        self.smoother.reset();
+        self.reset_history();
+        self.abort_test();
+    }
+
     fn settle(&mut self, before: f64, applied: f64) {
         if (applied / before - 1.0).abs() > 0.001 {
             self.approach.moved = Some(self.now);
@@ -881,9 +887,7 @@ impl Constraint for SetpointConstraint {
 
     fn on_resume(&mut self, now: Instant) {
         self.source.restart(now);
-        self.smoother.reset();
-        self.reset_history();
-        self.abort_test();
+        self.disregard();
     }
 
     fn observe_warmup(&mut self, ctx: &EvalContext) {

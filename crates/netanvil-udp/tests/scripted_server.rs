@@ -1203,8 +1203,10 @@ async fn a_socket_that_comes_too_late_is_kept() {
 #[compio::test]
 async fn a_backlog_is_not_sent_at_once_after_an_outage() {
     const SOCKETS: usize = 20;
+    // Shows that the server usually does not lose that many.
+    const BEFORE: usize = 100;
     let server = serve(|s, peer, data, index| {
-        if index >= SOCKETS {
+        if !(BEFORE..BEFORE + SOCKETS).contains(&index) {
             s.send_to(data, peer).unwrap();
         }
     });
@@ -1215,8 +1217,11 @@ async fn a_backlog_is_not_sent_at_once_after_an_outage() {
         ..Default::default()
     });
     let spec = spec(server.addr, b"ping");
+    for _ in 0..BEFORE {
+        run_ok(&executor, &spec).await;
+    }
     let mut lost: FuturesUnordered<_> = (0..SOCKETS).map(|_| run(&executor, &spec)).collect();
-    while server.datagrams() < SOCKETS {
+    while server.datagrams() < BEFORE + SOCKETS {
         let step = pin!(compio::time::sleep(Duration::from_millis(1)));
         futures::future::select(lost.next(), step).await;
     }
@@ -1246,7 +1251,8 @@ async fn a_backlog_is_not_sent_at_once_after_an_outage() {
 }
 
 /// Answers at most `per_second` datagrams, and the same for 50 ms at once.
-fn capped_server(per_second: f64) -> Server {
+/// Counts those that it answers.
+fn capped_server(per_second: f64, answered: Arc<AtomicUsize>) -> Server {
     let burst = per_second / 20.0;
     let (mut tokens, mut last) = (burst, Instant::now());
     serve(move |s, peer, data, _| {
@@ -1255,6 +1261,7 @@ fn capped_server(per_second: f64) -> Server {
         last = now;
         if tokens >= 1.0 {
             tokens -= 1.0;
+            answered.fetch_add(1, SeqCst);
             s.send_to(data, peer).unwrap();
         }
     })
@@ -1262,10 +1269,16 @@ fn capped_server(per_second: f64) -> Server {
 
 /// This process gets no CPU for a while. The requests that were due meanwhile
 /// are too many at once, but the rate is one that the server can handle.
+///
+/// The machine may hold this up again. After more than 50 ms, the requests are
+/// again too many at once, and the server loses some. That is no fault of the
+/// client, so wait until this ran without a pause for three seconds.
 #[compio::test]
 async fn a_server_near_its_limit_recovers_from_a_stall_of_the_client() {
     const RATE: f64 = 1200.0;
-    let server = capped_server(1300.0);
+    const SECOND: Duration = Duration::from_secs(1);
+    let answered = Arc::new(AtomicUsize::new(0));
+    let server = capped_server(1300.0, answered.clone());
     let executor = Rc::new(UdpExecutor::with_config(UdpConfig {
         request_timeout: Duration::from_secs(60),
         max_sockets: 600,
@@ -1274,30 +1287,37 @@ async fn a_server_near_its_limit_recovers_from_a_stall_of_the_client() {
     let spec = Rc::new(spec(server.addr, b"ping"));
     let start = Instant::now();
     let due = |n: usize| start + Duration::from_secs_f64(n as f64 / RATE);
-    let mut tasks = Vec::new();
+    let mut sent = 0;
     let mut has_stalled = false;
-    while start.elapsed() < Duration::from_secs(10) {
-        if !has_stalled && start.elapsed() > Duration::from_secs(1) {
+    let (mut last_run, mut undisturbed_since) = (start, start);
+    let mut in_last_second = None;
+    loop {
+        if !has_stalled && start.elapsed() > SECOND {
             std::thread::sleep(Duration::from_millis(900));
             has_stalled = true;
         }
-        while due(tasks.len()) <= Instant::now() {
+        while due(sent) <= Instant::now() {
             let (executor, spec) = (executor.clone(), spec.clone());
-            tasks.push(compio::runtime::spawn(async move {
-                run(&executor, &spec).await.error.is_none()
-            }));
+            compio::runtime::spawn(async move { run(&executor, &spec).await }).detach();
+            sent += 1;
         }
         compio::time::sleep(Duration::from_millis(1)).await;
+        let now = Instant::now();
+        if now - last_run > Duration::from_millis(40) {
+            (undisturbed_since, in_last_second) = (now, None);
+        }
+        last_run = now;
+        let undisturbed = now - undisturbed_since;
+        if undisturbed >= 2 * SECOND && has_stalled {
+            in_last_second.get_or_insert_with(|| answered.load(SeqCst));
+        }
+        if let Some(before) = in_last_second.filter(|_| undisturbed >= 3 * SECOND) {
+            let answered = answered.load(SeqCst) - before;
+            assert!(answered as f64 >= RATE * 0.7, "{answered} per second");
+            return;
+        }
+        assert!(start.elapsed() < 60 * SECOND, "this machine is too busy");
     }
-    // Those of the last 6 s. The machine may hold this up once more.
-    let recent = tasks.split_off((4.0 * RATE) as usize);
-    let sent = recent.len();
-    let answered = join_all(recent.into_iter().map(|task| {
-        let mut task = Box::pin(task);
-        async move { task.as_mut().now_or_never().is_some_and(|r| r.unwrap()) }
-    }));
-    let answered = answered.await.into_iter().filter(|ok| *ok).count();
-    assert!(answered * 10 >= sent * 7, "{answered} of {sent}");
 }
 
 /// Requests come faster than the sockets allow, and all have to queue. Then the

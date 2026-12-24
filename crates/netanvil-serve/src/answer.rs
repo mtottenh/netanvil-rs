@@ -59,6 +59,13 @@ impl Refused {
     pub fn conflict(error: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, error)
     }
+
+    /// A request that did not come through a service. There is none in practice, but
+    /// nobody gets anything by default.
+    pub(crate) fn unknown_client() -> Self {
+        let why = "nobody has looked at the certificate";
+        Self::new(StatusCode::FORBIDDEN, why)
+    }
 }
 
 impl IntoResponse for Refused {

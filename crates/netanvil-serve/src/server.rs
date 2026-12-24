@@ -294,7 +294,7 @@ async fn converse(
         let certificates = stream.get_ref().1.peer_certificates();
         let certificate = certificates.and_then(|all| all.first());
         let peer = Peer {
-            caller: Arc::new(guard.rules.caller(certificate.map(|c| c.as_ref()))),
+            client: Arc::new(guard.rules.client(certificate.map(|c| c.as_ref()))),
             place: slot.place.clone(),
         };
         // If there is none, the answer to the request says so.

@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "How the network services of netanvil-rs listen, authenticate and limit their clients"
 
+[features]
+# Clients without a connection, for the tests of other crates.
+testing = []
+
 [dependencies]
 axum = { workspace = true }
 hyper = { workspace = true }

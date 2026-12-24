@@ -5,7 +5,14 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::{Kind, Mark, Permission};
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use axum::http::StatusCode;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::guard::Peer;
+use crate::{Kind, Mark, Name, Permission, Refused, Serial};
 
 /// What a service is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,30 +80,135 @@ impl Rules {
         all.filter(move |p| self.only.is_none_or(|only| *p == only))
     }
 
-    /// Who a client with this certificate is. A CA that the service trusts has
-    /// signed it.
-    pub fn caller(self, certificate: Option<&[u8]>) -> Caller {
-        let certificate = certificate.ok_or_else(|| "a client certificate is required".into());
-        let who = certificate.and_then(Mark::of_client);
-        let permissions = who.iter().flat_map(|mark| self.permissions(mark.kind));
-        Caller {
-            permissions: permissions.collect(),
-            who,
+    /// Who has opened this connection with this certificate. A CA that the service
+    /// trusts has signed it.
+    pub fn client(self, certificate: Option<&[u8]>) -> Client {
+        let why = "a client certificate is required";
+        Client {
+            caller: certificate
+                .ok_or_else(|| why.into())
+                .and_then(|der| Caller::with(self, der)),
+        }
+    }
+}
+
+/// Whoever is at the other end of a connection.
+#[derive(Debug)]
+pub(crate) struct Client {
+    /// Or why nobody knows who that is.
+    pub caller: Result<Caller, String>,
+}
+
+impl Client {
+    pub fn may(&self, permission: Permission) -> bool {
+        self.can(|p| p == permission)
+    }
+
+    /// Whether it may do nothing at all.
+    pub fn is_nobody(&self) -> bool {
+        !self.can(|_| true)
+    }
+
+    /// Whether it may do more than look at something.
+    pub fn can_change(&self) -> bool {
+        self.can(|p| !p.only_reads())
+    }
+
+    /// Whether others have to make room for it.
+    pub fn comes_first(&self) -> bool {
+        self.can(Permission::controls_everything)
+    }
+
+    fn can(&self, is_that: impl Fn(Permission) -> bool) -> bool {
+        let mut permissions = self.caller.iter().flat_map(Caller::permissions);
+        permissions.any(is_that)
+    }
+
+    /// Why it may not do something. What it `needed` is unknown if nothing is
+    /// there.
+    pub fn refusal(&self, needed: Option<Permission>) -> String {
+        match &self.caller {
+            Ok(caller) => caller.refusal(needed),
+            Err(why) => why.clone(),
+        }
+    }
+}
+
+/// Somebody, as records name them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Who {
+    /// What the certificate says.
+    #[schema(value_type = String)]
+    pub name: Name,
+    /// The number of that certificate, as `netanvil-cli certs list` shows it.
+    #[schema(value_type = String)]
+    pub serial: Serial,
+}
+
+impl Who {
+    /// Whether that is the same person or program, maybe with a newer certificate.
+    pub fn is(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+/// Somebody who has proven who they are, and what they may do at this service. A
+/// handler that needs to know takes it as an argument. Only the service itself makes
+/// one, from the certificate of a connection.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    who: Who,
+    kind: Kind,
+    rules: Rules,
+}
+
+impl Caller {
+    /// The owner of a certificate, without a connection.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn at(port: Port, certificate: &[u8]) -> Result<Self, String> {
+        Self::with(Rules { port, only: None }, certificate)
+    }
+
+    fn with(rules: Rules, certificate: &[u8]) -> Result<Self, String> {
+        let Mark { kind, name } = Mark::of_client(certificate)?;
+        let serial = Serial::read(certificate)?;
+        Ok(Self {
+            who: Who { name, serial },
+            kind,
+            rules,
+        })
+    }
+
+    pub fn who(&self) -> &Who {
+        &self.who
+    }
+
+    pub fn may(&self, permission: Permission) -> bool {
+        self.permissions().any(|p| p == permission)
+    }
+
+    /// Whether it may do this, or the answer that says why not.
+    pub fn require(&self, permission: Permission) -> Result<(), Refused> {
+        match self.may(permission) {
+            true => Ok(()),
+            false => {
+                let why = self.refusal(Some(permission));
+                Err(Refused::new(StatusCode::FORBIDDEN, why))
+            }
         }
     }
 
-    /// Why a client may not do something. What it `needed` is unknown if nothing is
-    /// there.
-    pub fn refusal(self, caller: &Caller, needed: Option<Permission>) -> String {
-        let mark = match &caller.who {
-            Ok(mark) => mark,
-            Err(why) => return why.clone(),
-        };
+    fn permissions(&self) -> impl Iterator<Item = Permission> {
+        self.rules.permissions(self.kind)
+    }
+
+    fn refusal(&self, needed: Option<Permission>) -> String {
+        let rules = self.rules;
         let may = |kind: &&Kind| {
-            let mut permissions = self.permissions(**kind);
+            let mut permissions = rules.permissions(**kind);
             permissions.any(|p| needed.is_none_or(|needed| p == needed))
         };
-        let kinds = self.port.kinds().iter().filter(may);
+        let kinds = rules.port.kinds().iter().filter(may);
         let kinds: Vec<_> = kinds.map(|kind| kind.as_str()).collect();
         let advice = match kinds[..] {
             // Nobody should ask for the certificate of a leader to do its work by hand.
@@ -113,47 +225,20 @@ impl Rules {
         format!(
             "{what} a certificate of kind {}, and yours is of kind {} ({}). {advice}",
             kinds.join(" or "),
-            mark.kind,
-            mark.name
+            self.kind,
+            self.who.name
         )
     }
 }
 
-/// Who has sent a request, and what it may do here.
-#[derive(Debug)]
-pub(crate) struct Caller {
-    /// Or why nobody knows.
-    who: Result<Mark, String>,
-    permissions: Vec<Permission>,
-}
+impl<S: Send + Sync> FromRequestParts<S> for Caller {
+    type Rejection = Refused;
 
-impl Default for Caller {
-    fn default() -> Self {
-        Self {
-            who: Err("nobody has looked at the certificate".into()),
-            permissions: Vec::new(),
-        }
-    }
-}
-
-impl Caller {
-    pub fn may(&self, permission: Permission) -> bool {
-        self.permissions.contains(&permission)
-    }
-
-    /// Whether it may do nothing at all.
-    pub fn is_nobody(&self) -> bool {
-        self.permissions.is_empty()
-    }
-
-    /// Whether it may do more than look at something.
-    pub fn can_change(&self) -> bool {
-        self.permissions.iter().any(|p| !p.only_reads())
-    }
-
-    /// Whether others have to make room for it.
-    pub fn comes_first(&self) -> bool {
-        self.permissions.iter().any(|p| p.controls_everything())
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Refused> {
+        let peer = parts.extensions.get::<Peer>();
+        let peer = peer.ok_or_else(Refused::unknown_client)?;
+        let caller = peer.client.caller.clone();
+        caller.map_err(|why| Refused::new(StatusCode::FORBIDDEN, why))
     }
 }
 
@@ -209,8 +294,8 @@ mod tests {
         let mark = format!("netanvil:{kind}:x");
         let certificate = ca.client(&[&mark]).0;
         PORTS.map(|port| {
-            let rules = Rules { port, only: None };
-            rules.caller(Some(certificate.as_ref())).permissions
+            let caller = Caller::at(port, &certificate).ok();
+            caller.iter().flat_map(Caller::permissions).collect()
         })
     }
 
@@ -252,10 +337,10 @@ mod tests {
                     only: Some(Permission::ReadMetrics),
                 };
                 let certificate = ca.client(&[&format!("netanvil:{kind}:x")]).0;
-                let caller = rules.caller(Some(certificate.as_ref()));
-                let reads = caller.may(Permission::ReadMetrics);
-                assert_eq!(caller.is_nobody(), !reads, "{port:?} {kind}");
-                assert!(!caller.can_change() && !caller.comes_first());
+                let client = rules.client(Some(&certificate));
+                let reads = client.may(Permission::ReadMetrics);
+                assert_eq!(client.is_nobody(), !reads, "{port:?} {kind}");
+                assert!(!client.can_change() && !client.comes_first());
                 let expected = match kind {
                     Kind::Metrics => true,
                     Kind::Operator => port != Port::Agent,
@@ -272,7 +357,7 @@ mod tests {
         let refusal = |port, only, mark: &str, needed| {
             let rules = Rules { port, only };
             let certificate = ca.client(&[mark]).0;
-            rules.refusal(&rules.caller(Some(certificate.as_ref())), needed)
+            rules.client(Some(&certificate)).refusal(needed)
         };
         let see = Some(Permission::ReadMetrics);
         for (said, expected) in [

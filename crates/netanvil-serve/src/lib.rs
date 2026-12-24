@@ -13,6 +13,7 @@
 //! - [`Routes`] says which [`Permission`] each route needs. A route without one
 //!   cannot be added.
 //! - [`Kind::permissions`] is the only list of who may do what.
+//! - [`Caller`] is a client as a handler sees it: a name, and what it may do.
 //! - [`Service`] accepts connections and applies the limits.
 //! - [`Credentials`] is the counterpart of [`Access`] for those who use a service.
 //! - [`HealthPort`] is for those without a certificate who can restart a service. It
@@ -31,7 +32,7 @@ mod server;
 #[cfg(test)]
 mod tests;
 
-pub use access::{is_loopback, Access, Credentials, Port};
+pub use access::{is_loopback, Access, Caller, Credentials, Port, Who};
 pub use answer::{ApiResponse, JsonBody, Refused};
 pub use guard::MAX_BODY_BYTES;
 pub use health::HealthPort;

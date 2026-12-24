@@ -13,7 +13,7 @@ use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
-use crate::access::{Caller, Rules};
+use crate::access::{Client, Rules};
 use crate::answer::Refused;
 use crate::limits::{Limits, Place};
 use crate::Permission;
@@ -33,8 +33,7 @@ const FIRST_BYTES: usize = 64 * 1024;
 /// What is known about a connection. Part of each of its requests.
 #[derive(Clone)]
 pub(crate) struct Peer {
-    /// Who its client is.
-    pub caller: Arc<Caller>,
+    pub client: Arc<Client>,
     pub place: Place,
 }
 
@@ -42,7 +41,7 @@ impl Peer {
     /// Whether there is room for this connection. Somebody who may do nothing here
     /// takes no place from others.
     pub fn has_room(&self, limits: &Limits) -> bool {
-        self.caller.is_nobody() || self.place.prove(self.caller.comes_first(), limits)
+        self.client.is_nobody() || self.place.prove(self.client.comes_first(), limits)
     }
 }
 
@@ -88,14 +87,14 @@ impl Guard {
         let allowed = &self.allowed_hosts;
         allowed.iter().any(|name| name.eq_ignore_ascii_case(host))
     }
+}
 
-    /// The answer to somebody without the permission. What it `needed` is unknown
-    /// if nothing is there.
-    fn deny(&self, request: &Request, needed: Option<Permission>) -> Response {
-        let why = self.rules.refusal(&caller(request), needed);
-        tracing::debug!(path = request.uri().path(), "refused: {why}");
-        refuse(Refused::new(StatusCode::FORBIDDEN, why))
-    }
+/// The answer to somebody without the permission. What it `needed` is unknown
+/// if nothing is there.
+fn deny(request: &Request, client: &Client, needed: Option<Permission>) -> Response {
+    let why = client.refusal(needed);
+    tracing::debug!(path = request.uri().path(), "refused: {why}");
+    refuse(Refused::new(StatusCode::FORBIDDEN, why))
 }
 
 fn refuse(refused: Refused) -> Response {
@@ -158,10 +157,10 @@ pub(crate) async fn admit(
     response
 }
 
-/// Who has sent it. Nobody, unless somebody has looked at the certificate.
-fn caller(request: &Request) -> Arc<Caller> {
+fn client(request: &Request) -> Result<Arc<Client>, Refused> {
     let peer = request.extensions().get::<Peer>();
-    peer.map(|peer| peer.caller.clone()).unwrap_or_default()
+    let client = peer.map(|peer| peer.client.clone());
+    client.ok_or_else(Refused::unknown_client)
 }
 
 /// Let only those pass who have the permission.
@@ -170,8 +169,12 @@ pub(crate) async fn require(
     request: Request,
     next: Next,
 ) -> Response {
-    if !caller(&request).may(needed) {
-        return guard.deny(&request, Some(needed));
+    let client = match client(&request) {
+        Ok(client) => client,
+        Err(e) => return refuse(e),
+    };
+    if !client.may(needed) {
+        return deny(&request, &client, Some(needed));
     }
     if is_read_only(request.method()) {
         return next.run(request).await;
@@ -185,15 +188,18 @@ pub(crate) async fn require(
 /// Say that something is not there. Whoever may do nothing is refused as anywhere
 /// else.
 pub(crate) async fn absent(guard: Arc<Guard>, request: Request, answer: Refused) -> Response {
-    let caller = caller(&request);
-    if caller.is_nobody() {
-        return guard.deny(&request, None);
+    let client = match client(&request) {
+        Ok(client) => client,
+        Err(e) => return refuse(e),
+    };
+    if client.is_nobody() {
+        return deny(&request, &client, None);
     }
     if is_read_only(request.method()) {
         return answer.into_response();
     }
     // Whoever can only look has no reason to send anything.
-    if !caller.can_change() {
+    if !client.can_change() {
         return refuse(answer);
     }
     match read_body(request, &guard.limits).await {

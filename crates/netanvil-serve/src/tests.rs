@@ -18,7 +18,7 @@ use tower::ServiceExt;
 use crate::access::Rules;
 use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
-use crate::{Access, Kind, Permission, Port, Routes, Service, MAX_BODY_BYTES};
+use crate::{Access, Caller, Kind, Permission, Port, Routes, Service, MAX_BODY_BYTES};
 
 const JSON: &str = "Content-Type: application/json\r\n";
 
@@ -139,7 +139,8 @@ fn routes() -> Routes {
     let ok = || async { "ok" };
     let long = || async { "x".repeat(LONG) };
     let length = |body: String| async move { body.len().to_string() };
-    use Permission::{ControlAnyTest, DriveAgent, PushSignal, ReadMetrics, ReadTests, SubmitTest};
+    let name = |caller: Caller| async move { caller.who().name.to_string() };
+    use Permission::*;
     Routes::default()
         .health()
         .docs("ok".into())
@@ -148,6 +149,7 @@ fn routes() -> Routes {
         .add(ReadTests, Method::GET, "/see", ok)
         .add(PushSignal, Method::PUT, "/signal", ok)
         .add(SubmitTest, Method::POST, "/do", length)
+        .add(SubmitTest, Method::PUT, "/own", name)
         // The same path for others.
         .add(ControlAnyTest, Method::PUT, "/metrics", ok)
         // Only an agent has such a route.
@@ -272,9 +274,9 @@ fn a_route_needs_the_permission_that_it_names_and_no_other() {
         for &permission in kind.permissions() {
             tried.insert(permission);
             let only = Some(permission);
-            let caller = Rules { port, only }.caller(Some(certificate.as_ref()));
+            let client = Rules { port, only }.client(Some(certificate.as_ref()));
             let peer = Peer {
-                caller: caller.into(),
+                client: client.into(),
                 place: slot.place.clone(),
             };
             for route in &list {
@@ -323,6 +325,15 @@ fn every_kind_of_client_can_do_what_the_port_lets_it_do() {
             }
         }
     }
+}
+
+#[test]
+fn a_handler_can_ask_who_that_is() {
+    let answer = exchange(service(), OPERATOR, "PUT /own HTTP/1.0\r\nHost: x\r\n\r\n");
+    assert!(
+        answer.contains(" 200 ") && answer.ends_with("\r\n\r\nx"),
+        "{answer}"
+    );
 }
 
 /// The same certificates are worth something else there.
@@ -908,6 +919,7 @@ fn a_list_has_every_route() {
         ("GET", "/see", ReadTests),
         ("PUT", "/signal", PushSignal),
         ("POST", "/do", SubmitTest),
+        ("PUT", "/own", SubmitTest),
         ("PUT", "/metrics", ControlAnyTest),
         ("POST", "/drive", DriveAgent),
     ];

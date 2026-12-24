@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_proto::cluster::*;
-use netanvil_serve::{Permission, Routes};
+use netanvil_serve::{Caller, Permission, Routes};
 use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -75,7 +75,11 @@ fn addressed<'a>(node: &'a mut Node, test: &TestRef) -> Result<&'a mut Test, Ref
     }
 }
 
-async fn prepare(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
+async fn prepare(
+    State(agent): State<Agent>,
+    caller: Caller,
+    body: Bytes,
+) -> Answer<serde_json::Value> {
     // Another version may not have the same fields, so this comes first.
     #[derive(Deserialize)]
     struct Version {
@@ -106,7 +110,14 @@ async fn prepare(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::
             return Ok(done());
         }
     }
-    tracing::info!(test = %request.test, "preparing a test for a leader");
+    // Who has submitted it is in the records of that leader.
+    let leader = caller.who();
+    tracing::info!(
+        test = %request.test,
+        leader = %leader.name,
+        serial = %leader.serial,
+        "preparing a test for a leader"
+    );
     let lease = Duration::from_millis(request.lease_ms).min(MAX_LEASE);
     agent
         .prepare(request.config, request.planned_load, request.test, lease)

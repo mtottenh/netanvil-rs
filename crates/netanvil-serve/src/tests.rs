@@ -16,7 +16,7 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, Stream
 use tower::ServiceExt;
 
 use crate::access::Rules;
-use crate::guard::{require, Guard, Peer};
+use crate::guard::{require, Client, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{Access, Kind, Permission, Port, Routes, Service, MAX_BODY_BYTES};
 
@@ -139,12 +139,17 @@ fn routes() -> Routes {
     let ok = || async { "ok" };
     let long = || async { "x".repeat(LONG) };
     let length = |body: String| async move { body.len().to_string() };
+    let may_change = |client: Client| async move {
+        let may = client.may(Permission::ControlAnyTest);
+        format!("may change tests: {may}")
+    };
     use Permission::{ControlAnyTest, DriveAgent, PushSignal, ReadMetrics, ReadTests, SubmitTest};
     Routes::default()
         .health()
         .docs("ok".into())
         .add(ReadMetrics, Method::GET, "/metrics", ok)
         .add(ReadMetrics, Method::GET, "/metrics/long", long)
+        .add(ReadMetrics, Method::GET, "/metrics/mine", may_change)
         .add(ReadTests, Method::GET, "/see", ok)
         .add(PushSignal, Method::PUT, "/signal", ok)
         .add(SubmitTest, Method::POST, "/do", length)
@@ -297,6 +302,18 @@ fn a_route_needs_the_permission_that_it_names_and_no_other() {
     let all = Kind::ALL.iter().flat_map(|kind| kind.permissions());
     assert_eq!(tried, all.copied().collect());
     assert_eq!(tried, list.iter().map(|route| route.permission).collect());
+}
+
+/// So that it can say what somebody could do next.
+#[test]
+fn a_handler_can_ask_what_else_its_client_may_do() {
+    let addr = service();
+    let request = "GET /metrics/mine HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    for (kind, may) in [(METRICS, false), (OPERATOR, true)] {
+        let answer = exchange(addr, kind, request);
+        let expected = format!("may change tests: {may}");
+        assert!(answer.ends_with(&expected), "{kind}: {answer}");
+    }
 }
 
 /// Which permissions that are is written down beside `Port`.
@@ -905,6 +922,7 @@ fn a_list_has_every_route() {
         ("GET", "/docs", ReadTests),
         ("GET", "/metrics", ReadMetrics),
         ("GET", "/metrics/long", ReadMetrics),
+        ("GET", "/metrics/mine", ReadMetrics),
         ("GET", "/see", ReadTests),
         ("PUT", "/signal", PushSignal),
         ("POST", "/do", SubmitTest),

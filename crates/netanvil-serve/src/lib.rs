@@ -33,7 +33,7 @@ mod tests;
 
 pub use access::{is_loopback, Access, Credentials, Port};
 pub use answer::{without_values, ApiResponse, JsonBody, Refused};
-pub use guard::MAX_BODY_BYTES;
+pub use guard::{Client, MAX_BODY_BYTES};
 pub use health::HealthPort;
 pub use mark::{Kind, Mark, Name, Serial, Usage};
 pub use permission::Permission;

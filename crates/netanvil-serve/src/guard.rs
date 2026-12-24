@@ -1,15 +1,17 @@
 //! What happens to a request before its handler sees it.
 
+use std::convert::Infallible;
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
-use axum::extract::{Request, State};
+use axum::extract::{FromRequestParts, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use axum::http::request::Parts;
 use axum::http::uri::Authority;
-use axum::http::{Method, StatusCode};
+use axum::http::{Extensions, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
@@ -43,6 +45,24 @@ impl Peer {
     /// takes no place from others.
     pub fn has_room(&self, limits: &Limits) -> bool {
         self.caller.is_nobody() || self.place.prove(self.caller.comes_first(), limits)
+    }
+}
+
+/// Whoever has sent a request, for a handler that says what else they can do. A route
+/// does not need it for its own permission.
+pub struct Client(Arc<Caller>);
+
+impl Client {
+    pub fn may(&self, permission: Permission) -> bool {
+        self.0.may(permission)
+    }
+}
+
+impl<S: Sync> FromRequestParts<S> for Client {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        Ok(Self(caller(&parts.extensions)))
     }
 }
 
@@ -92,7 +112,7 @@ impl Guard {
     /// The answer to somebody without the permission. What it `needed` is unknown
     /// if nothing is there.
     fn deny(&self, request: &Request, needed: Option<Permission>) -> Response {
-        let why = self.rules.refusal(&caller(request), needed);
+        let why = self.rules.refusal(&caller(request.extensions()), needed);
         tracing::debug!(path = request.uri().path(), "refused: {why}");
         refuse(Refused::new(StatusCode::FORBIDDEN, why))
     }
@@ -159,8 +179,8 @@ pub(crate) async fn admit(
 }
 
 /// Who has sent it. Nobody, unless somebody has looked at the certificate.
-fn caller(request: &Request) -> Arc<Caller> {
-    let peer = request.extensions().get::<Peer>();
+fn caller(extensions: &Extensions) -> Arc<Caller> {
+    let peer = extensions.get::<Peer>();
     peer.map(|peer| peer.caller.clone()).unwrap_or_default()
 }
 
@@ -170,7 +190,7 @@ pub(crate) async fn require(
     request: Request,
     next: Next,
 ) -> Response {
-    if !caller(&request).may(needed) {
+    if !caller(request.extensions()).may(needed) {
         return guard.deny(&request, Some(needed));
     }
     if is_read_only(request.method()) {
@@ -185,7 +205,7 @@ pub(crate) async fn require(
 /// Say that something is not there. Whoever may do nothing is refused as anywhere
 /// else.
 pub(crate) async fn absent(guard: Arc<Guard>, request: Request, answer: Refused) -> Response {
-    let caller = caller(&request);
+    let caller = caller(request.extensions());
     if caller.is_nobody() {
         return guard.deny(&request, None);
     }

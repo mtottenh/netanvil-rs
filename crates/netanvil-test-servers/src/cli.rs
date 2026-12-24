@@ -98,6 +98,12 @@ pub struct CommonArgs {
 // Per-protocol subcommand args
 // ---------------------------------------------------------------------------
 
+fn parse_sample_rate(s: &str) -> Result<f64, String> {
+    let rate = s.parse().map_err(|e| format!("{e}"))?;
+    crate::check_sample_rate(rate)?;
+    Ok(rate)
+}
+
 /// TCP test server — supports RR, CRR, echo, sink, source, bidir modes.
 #[derive(Parser, Debug)]
 #[command(name = "netanvil-tcp-echo")]
@@ -110,9 +116,9 @@ pub struct TcpArgs {
     #[arg(long, default_value = "10000")]
     pub max_connections: usize,
 
-    /// Fraction of TCP reads to piggyback with getsockopt(TCP_INFO) (0.0–1.0).
-    /// 0.0 = disabled. Requires kernel >= 6.7.
-    #[arg(long, default_value = "0.0")]
+    /// Fraction of TCP reads after which to sample getsockopt(TCP_INFO)
+    /// (0.0–1.0). 0.0 = disabled.
+    #[arg(long, default_value = "0.0", value_parser = parse_sample_rate, allow_negative_numbers = true)]
     pub tcp_health_sample_rate: f64,
 
     #[command(flatten)]
@@ -189,8 +195,8 @@ pub struct MultiArgs {
     #[arg(long, default_value = "10000")]
     pub max_connections: usize,
 
-    /// Fraction of TCP reads to piggyback with getsockopt(TCP_INFO) (0.0–1.0).
-    #[arg(long, default_value = "0.0")]
+    /// Fraction of TCP reads after which to sample getsockopt(TCP_INFO) (0.0–1.0).
+    #[arg(long, default_value = "0.0", value_parser = parse_sample_rate, allow_negative_numbers = true)]
     pub tcp_health_sample_rate: f64,
 
     /// Connected UDP idle timeout in seconds. 0 = disabled.
@@ -303,6 +309,21 @@ mod tests {
         match line(args) {
             Ok(_) => panic!("{args:?} was accepted"),
             Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn a_sample_rate_is_a_fraction() {
+        for command in ["tcp", "multi"] {
+            for value in ["0", "0.5", "1"] {
+                assert!(line(&[command, "--tcp-health-sample-rate", value]).is_ok());
+            }
+            for value in ["1.5", "-0.1", "NaN", "inf"] {
+                let e = error(&[command, "--tcp-health-sample-rate", value]);
+                assert_eq!(e.kind(), ErrorKind::ValueValidation, "{value}");
+                let message = e.to_string();
+                assert!(message.contains("must be between 0.0 and 1.0"), "{message}");
+            }
         }
     }
 

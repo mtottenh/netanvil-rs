@@ -244,6 +244,10 @@ fn created_path(
     match (created, path.to_str()) {
         (Ok(()), Some(path)) => Ok(path.into()),
         (Ok(()), None) => refuse("--artifact-dir is not valid UTF-8".into()),
+        (Err(e), _) if e.kind() == std::io::ErrorKind::AlreadyExists => refuse(format!(
+            "{field}: {name:?} exists already on the machine that would write it; \
+             use another name, or have it moved away there"
+        )),
         (Err(e), _) => refuse(format!("{field}: cannot create {name:?}: {e}")),
     }
 }

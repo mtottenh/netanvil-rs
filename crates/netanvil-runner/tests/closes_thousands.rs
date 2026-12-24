@@ -19,32 +19,12 @@ const CONNECTIONS: u32 = 3000;
 const DURATION: Duration = Duration::from_secs(1);
 const DRAIN: Duration = Duration::from_millis(500);
 
-/// Sockets of this process that have a local port.
-///
-/// The others were created, but never used: if a request is given up at that
-/// moment, compio loses the new descriptor. This happens to a few on a busy
-/// machine and has nothing to do with how connections are closed.
-fn open_connections() -> usize {
-    let fds = std::fs::read_dir("/proc/self/fd").unwrap();
-    let fds: Vec<i32> = fds
-        .filter_map(|fd| fd.ok()?.file_name().to_str()?.parse().ok())
-        .collect();
-    fds.into_iter().filter(|&fd| local_port(fd) > 0).count()
-}
-
-/// 0 if there is none, or if this is no socket for IPv4.
-fn local_port(fd: i32) -> u16 {
-    // SAFETY: all zeros is a valid address.
-    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of_val(&addr) as libc::socklen_t;
-    // SAFETY: the kernel writes at most `len` bytes to `addr`. It checks the
-    // descriptor itself.
-    let result =
-        unsafe { libc::getsockname(fd, (&mut addr as *mut libc::sockaddr_in).cast(), &mut len) };
-    if result != 0 || i32::from(addr.sin_family) != libc::AF_INET {
-        return 0;
-    }
-    u16::from_be(addr.sin_port)
+fn open_sockets() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+        .filter(|target| target.to_string_lossy().starts_with("socket:"))
+        .count()
 }
 
 fn config(port: u16, protocol: ProtocolConfig) -> TestConfig {
@@ -89,7 +69,7 @@ fn compete(finished: &AtomicBool) {
 
 #[test]
 fn thousands_of_connections_are_closed() {
-    let before = open_connections();
+    let before = open_sockets();
     let tcp = |expect_response| {
         ProtocolConfig::Tcp(TcpProtocolConfig {
             payload: b"ping".to_vec(),
@@ -133,11 +113,7 @@ fn thousands_of_connections_are_closed() {
             });
             drop(target);
             assert_eq!(result.total_errors, 0, "{what}");
-            assert_eq!(
-                open_connections(),
-                before,
-                "{what}, {competitors} competitors"
-            );
+            assert_eq!(open_sockets(), before, "{what}, {competitors} competitors");
         }
     }
 }

@@ -84,7 +84,7 @@ impl UdpSockets {
             Checkout::Reused(lease) => return Ok(lease),
             Checkout::Vacant(vacancy) => vacancy,
         };
-        let socket = self.connect.connect_udp(target).await;
+        let socket = self.connect.connect_udp(target);
         Ok(vacancy.fill(ExclusiveSocket {
             socket: socket.map_err(classify_connect)?,
             waiting: self.reclaimer.waiting(target),

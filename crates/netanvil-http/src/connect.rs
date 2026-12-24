@@ -2,20 +2,17 @@
 
 use std::cell::{Cell, OnceCell};
 use std::future::Future;
-use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use compio::driver::op::Connect;
-use compio::driver::ToSharedFd;
 use compio::net::TcpStream;
+use netanvil_net::ConnectOptions;
 use netanvil_types::config::{DnsMode, HttpVersion};
 use netanvil_types::ExecutionError;
 use rustls::pki_types::ServerName;
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::config::HttpConfig;
 use crate::observed::{ObserveConfig, Observer};
@@ -150,10 +147,16 @@ impl Connector {
 
     /// Connect to the first address that accepts.
     async fn connect_any(&self, addrs: &[SocketAddr]) -> Result<TcpStream, ExecutionError> {
-        let max_segment = self.config.bandwidth_bps.map(|_| throttle::MAX_SEGMENT);
+        let options = ConnectOptions {
+            // With Nagle's algorithm, the end of a request body could wait up to
+            // 40 ms for the server to acknowledge the part before it.
+            nodelay: Some(true),
+            max_segment: self.config.bandwidth_bps.map(|_| throttle::MAX_SEGMENT),
+            ..Default::default()
+        };
         let mut last = None;
         for addr in addrs {
-            match connect(*addr, max_segment).await {
+            match options.connect_tcp(*addr).await {
                 Ok(tcp) => return Ok(tcp),
                 Err(e) => last = Some(e),
             }
@@ -218,27 +221,10 @@ fn apply_dns_mode(addrs: &mut Vec<SocketAddr>, mode: &DnsMode) {
     }
 }
 
-async fn connect(addr: SocketAddr, max_segment: Option<u32>) -> io::Result<TcpStream> {
-    // compio would have io_uring create the socket. If the request is given up
-    // meanwhile, nobody closes that. The system call takes microseconds.
-    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-    // With Nagle's algorithm, the end of a request body could wait up to 40 ms
-    // for the server to acknowledge the part before it.
-    socket.set_tcp_nodelay(true)?;
-    if let Some(max_segment) = max_segment {
-        socket.set_tcp_mss(max_segment)?;
-    }
-    let stream = TcpStream::from_std(socket.into())?;
-    let op = Connect::new(stream.to_shared_fd(), SockAddr::from(addr));
-    compio::runtime::submit(op).await.0?;
-    Ok(stream)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use socket2::SockRef;
-    use std::task::Poll;
+    use socket2::{Domain, SockRef, Socket, Type};
 
     #[test]
     fn dns_mode_filters_or_orders_addresses() {
@@ -273,50 +259,5 @@ mod tests {
         assert!(connector.connect_any(&[bad]).await.is_err());
 
         assert!(SockRef::from(&stream).tcp_nodelay().unwrap());
-    }
-
-    #[compio::test]
-    async fn giving_up_leaves_no_socket_behind() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mut kept = Vec::new();
-        for _ in 0..200 {
-            let mut attempt = std::pin::pin!(connect(addr, None));
-            let poll = std::future::poll_fn(|cx| Poll::Ready(attempt.as_mut().poll(cx))).await;
-            kept.push(poll.is_pending());
-            // What it asked the kernel for is done, but it never hears of it.
-            compio::runtime::Runtime::with_current(|r| r.poll_with(Some(Duration::ZERO)));
-        }
-        assert!(kept.contains(&true));
-        // Sockets of other tests are in that state only for a moment.
-        for _ in 0..50 {
-            if unconnected_sockets() == 0 {
-                return;
-            }
-            compio::time::sleep(Duration::from_millis(20)).await;
-        }
-        panic!("{} sockets were left behind", unconnected_sockets());
-    }
-
-    /// TCP sockets of this process that have no address yet.
-    fn unconnected_sockets() -> usize {
-        let sockets = std::fs::read_dir("/proc/self/fd").unwrap().filter(|entry| {
-            let fd: i32 = entry
-                .as_ref()
-                .unwrap()
-                .file_name()
-                .to_str()
-                .unwrap()
-                .parse()
-                .unwrap();
-            // SAFETY: only used for two system calls that check it.
-            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-            let socket = SockRef::from(&fd);
-            socket.r#type().is_ok_and(|t| t == Type::STREAM)
-                && socket
-                    .local_addr()
-                    .is_ok_and(|a| a.as_socket().is_some_and(|a| a.port() == 0))
-        });
-        sockets.count()
     }
 }

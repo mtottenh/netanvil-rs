@@ -4,8 +4,10 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use compio::driver::op::Connect;
 use compio::driver::ToSharedFd;
-use compio::net::{SocketOpts, TcpStream, UdpSocket};
+use compio::net::{TcpStream, UdpSocket};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::pool::Closing;
 
@@ -14,7 +16,12 @@ use crate::pool::Closing;
 /// hiccup in the client would show up as packet loss on the network.
 const UDP_SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
-/// How client sockets are created.
+/// How client sockets are created. All of them are created here.
+///
+/// They come from plain system calls and not from compio, which would have
+/// io_uring create them. In between, nobody owns the new descriptor: if the
+/// request is given up before it learns of the result, it stays open for good.
+/// `socket()` takes microseconds and never waits for anything.
 #[derive(Debug, Clone, Default)]
 pub struct ConnectOptions {
     /// `TCP_NODELAY`. `None` chooses by the kind of traffic: on where requests
@@ -29,6 +36,9 @@ pub struct ConnectOptions {
     /// Local address to send from. `None` lets the kernel choose. Must be of
     /// the same family as the target.
     pub source_addr: Option<IpAddr>,
+    /// `TCP_MAXSEG`, the largest segment to agree to. `None` leaves it to the
+    /// kernel.
+    pub max_segment: Option<u32>,
 }
 
 /// Close a socket for [`Reusable::close`](crate::Reusable::close).
@@ -66,30 +76,45 @@ impl ConnectOptions {
         target: SocketAddr,
         nodelay: bool,
     ) -> io::Result<TcpStream> {
-        let mut opts = SocketOpts::new().nodelay(nodelay);
-        if let Some(linger) = self.linger {
-            opts = opts.linger(linger);
+        let socket = Socket::new(
+            Domain::for_address(target),
+            Type::STREAM,
+            Some(Protocol::TCP),
+        )?;
+        socket.set_tcp_nodelay(nodelay)?;
+        if self.linger.is_some() {
+            socket.set_linger(self.linger)?;
         }
-        match self.source_addr {
-            Some(_) => {
-                TcpStream::bind_and_connect_with_options(self.bind_addr(target)?, target, &opts)
-                    .await
-            }
-            None => TcpStream::connect_with_options(target, &opts).await,
+        if let Some(max_segment) = self.max_segment {
+            // Before connecting, as the server is told then.
+            socket.set_tcp_mss(max_segment)?;
         }
+        if self.source_addr.is_some() {
+            socket.bind(&self.bind_addr(target)?.into())?;
+        }
+        let stream = TcpStream::from_std(socket.into())?;
+        // The operation shares the ownership of the socket. If it is given up,
+        // the socket is closed once the kernel is done with it.
+        let connect = Connect::new(stream.to_shared_fd(), SockAddr::from(target));
+        compio::runtime::submit(connect).await.0?;
+        Ok(stream)
     }
 
-    /// Open a UDP socket connected to `target`.
+    /// Open a UDP socket connected to `target`. This never waits.
     ///
     /// A connected socket only receives datagrams from `target`, and reports
     /// ICMP "port unreachable" as an error instead of staying silent.
-    pub async fn connect_udp(&self, target: SocketAddr) -> io::Result<UdpSocket> {
-        let opts = SocketOpts::new()
-            .recv_buffer_size(UDP_SOCKET_BUFFER)
-            .send_buffer_size(UDP_SOCKET_BUFFER);
-        let socket = UdpSocket::bind_with_options(self.bind_addr(target)?, &opts).await?;
-        socket.connect(target).await?;
-        Ok(socket)
+    pub fn connect_udp(&self, target: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = Socket::new(
+            Domain::for_address(target),
+            Type::DGRAM,
+            Some(Protocol::UDP),
+        )?;
+        socket.set_recv_buffer_size(UDP_SOCKET_BUFFER)?;
+        socket.set_send_buffer_size(UDP_SOCKET_BUFFER)?;
+        socket.bind(&self.bind_addr(target)?.into())?;
+        socket.connect(&target.into())?;
+        UdpSocket::from_std(socket.into())
     }
 
     /// Local address to bind, always in the family of `target`: a socket of
@@ -158,7 +183,6 @@ mod tests {
         };
         let socket = ConnectOptions::default()
             .connect_udp(addr("127.0.0.1:9"))
-            .await
             .unwrap();
         let socket = socket2::SockRef::from(&socket);
         assert_eq!(socket.recv_buffer_size().unwrap(), allowed("rmem_max"));
@@ -180,6 +204,7 @@ mod tests {
             nodelay: Some(false),
             linger: Some(Duration::ZERO),
             source_addr: Some("127.0.0.2".parse().unwrap()),
+            max_segment: Some(700),
         };
         let stream = opts.connect_tcp(target).await.unwrap();
         assert!(!stream.nodelay().unwrap());
@@ -188,5 +213,11 @@ mod tests {
             socket2::SockRef::from(&stream).linger().unwrap(),
             Some(Duration::ZERO)
         );
+        // The server learned of it. A few bytes of each segment go to options.
+        let mss = |stream| socket2::SockRef::from(stream).tcp_mss().unwrap();
+        drop(listener.accept().unwrap());
+        drop(listener.accept().unwrap());
+        let (accepted, _) = listener.accept().unwrap();
+        assert!((600..=700).contains(&mss(&accepted)), "{}", mss(&accepted));
     }
 }

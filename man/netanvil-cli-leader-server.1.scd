@@ -105,7 +105,8 @@ depends on what this says:
 What a test sends is only shown to operators and to the one who has submitted it. In
 place of values of headers, bodies, payloads, the code of a plugin and what a URL asks
 for after a _?_, all others see _[hidden]_. The same goes for the errors of a test with a
-plugin, which can quote its code.
+plugin, which can quote its code. Everybody who can see tests sees the path of a URL, so
+no secret belongs there.
 
 Everybody else is refused, also with a certificate of the same CA. The files are read
 at the start. Restart the daemon for new ones.

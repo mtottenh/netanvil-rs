@@ -875,7 +875,8 @@ target does not know whose test that is.
 
 **What is hidden.** Whoever cannot control a test sees that it is there, how it goes and
 how it has ended. What it sends is `[hidden]`: the values of headers, bodies, payloads
-and arguments, the code of a plugin, and what a URL asks for after a `?`. A new option
+and arguments, the code of a plugin, and what a URL asks for after a `?`. Its path is
+open, because it says what is tested, so no secret belongs there. A new option
 stays hidden until somebody adds it to the list of those that are open, in
 `netanvil_types::spec`. The errors of a test with a plugin are hidden, too, because they
 can quote its code. For all others there is `plugin_sha256`, which only says whether two

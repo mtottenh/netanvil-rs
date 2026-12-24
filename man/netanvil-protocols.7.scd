@@ -22,6 +22,11 @@ Each URL scheme selects an executor:
 
 Multiple *--url* arguments select round-robin across targets.
 
+For *tcp*, *udp*, *dns* and *redis*, a host name stands for a single address: the
+first IPv4 address that the resolver returns, or the first IPv6 address if there
+are no others. It is looked up when the test starts. To test several addresses,
+give a *--url* for each. For *http* and *https*, see *--dns-mode*.
+
 # HTTP OPTIONS
 
 *--method* _METHOD_

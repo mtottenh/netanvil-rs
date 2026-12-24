@@ -237,7 +237,7 @@ fn lua_tcp_string_payload() {
     let mut gen = LuaJitGenerator::<netanvil_types::TcpRequestSpec>::new(script, &targets).unwrap();
 
     let spec = gen.generate(&mock_ctx(1, 0)).unwrap();
-    assert_eq!(spec.payload, b"PING\r\n");
+    assert_eq!(spec.payload, &b"PING\r\n"[..]);
 }
 
 #[test]
@@ -255,10 +255,10 @@ fn lua_tcp_dynamic_payload() {
     let mut gen = LuaJitGenerator::<netanvil_types::TcpRequestSpec>::new(script, &targets).unwrap();
 
     let spec1 = gen.generate(&mock_ctx(1, 0)).unwrap();
-    assert_eq!(spec1.payload, b"CMD 1\r\n");
+    assert_eq!(spec1.payload, &b"CMD 1\r\n"[..]);
 
     let spec2 = gen.generate(&mock_ctx(2, 0)).unwrap();
-    assert_eq!(spec2.payload, b"CMD 2\r\n");
+    assert_eq!(spec2.payload, &b"CMD 2\r\n"[..]);
 }
 
 #[test]
@@ -292,7 +292,7 @@ fn lua_udp_string_payload() {
     let mut gen = LuaJitGenerator::<netanvil_types::UdpRequestSpec>::new(script, &targets).unwrap();
 
     let spec = gen.generate(&mock_ctx(1, 0)).unwrap();
-    assert_eq!(spec.payload, b"HELLO");
+    assert_eq!(spec.payload, &b"HELLO"[..]);
 }
 
 #[test]
@@ -310,10 +310,10 @@ fn lua_udp_dynamic_payload() {
     let mut gen = LuaJitGenerator::<netanvil_types::UdpRequestSpec>::new(script, &targets).unwrap();
 
     let spec1 = gen.generate(&mock_ctx(1, 0)).unwrap();
-    assert_eq!(spec1.payload, b"SEQ:0001");
+    assert_eq!(spec1.payload, &b"SEQ:0001"[..]);
 
     let spec2 = gen.generate(&mock_ctx(2, 0)).unwrap();
-    assert_eq!(spec2.payload, b"SEQ:0002");
+    assert_eq!(spec2.payload, &b"SEQ:0002"[..]);
 }
 
 // ─── Cross-protocol: same script structure, different Spec ───────────────────
@@ -397,7 +397,10 @@ fn lua_binary_payload_is_passed_through() {
     let script = r#"function generate(ctx) return { payload = "\255\0\1" } end"#;
     let targets = vec!["127.0.0.1:1".into()];
     let mut gen = LuaJitGenerator::<netanvil_types::UdpRequestSpec>::new(script, &targets).unwrap();
-    assert_eq!(gen.generate(&mock_ctx(0, 0)).unwrap().payload, [255, 0, 1]);
+    assert_eq!(
+        gen.generate(&mock_ctx(0, 0)).unwrap().payload,
+        &[255, 0, 1][..]
+    );
 }
 
 #[test]

@@ -9,10 +9,9 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use compio::buf::BufResult;
-use compio::io::AsyncWriteExt;
 use netanvil_net::{
     classify_connect, classify_io, connect, invalid_request, Attempt, BufferCache, Checkout,
-    ConnectOptions, Lease, Pool, PoolConfig, ReusePolicy, StreamReader, REPLY_STALLED,
+    ConnectOptions, Lease, Message, Pool, PoolConfig, ReusePolicy, StreamReader, REPLY_STALLED,
 };
 use netanvil_types::target::Targets;
 use netanvil_types::{
@@ -20,7 +19,7 @@ use netanvil_types::{
 };
 
 use crate::conn::{Agreement, Drain, Inbound, RrSizes, TcpConn};
-use crate::framing::{self, mismatch_hint};
+use crate::framing::{self, mismatch_hint, Searched};
 use crate::protocol;
 use crate::spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 
@@ -75,9 +74,9 @@ impl Default for TcpConfig {
 /// to its target busy waits for one, and the wait is
 /// part of its latency: in an open-loop test it is delay a real client with
 /// this many connections would see. The request timeout bounds the wait; a
-/// request that never got a connection fails with
+/// request that got no connection, or got it too late for a reply, fails with
 /// [`ClientError::PoolExhausted`](netanvil_types::ClientError), not as a
-/// timeout of the target.
+/// timeout of the target. See [`netanvil_net::ConnectionWait`].
 ///
 /// # Reused connections
 ///
@@ -98,6 +97,7 @@ pub struct TcpExecutor {
     /// Sizes seen in RR mode so far; `None` before the first request.
     rr_sizes: Cell<Option<RrSizes>>,
     write_buffers: BufferCache,
+    searched: Searched,
 }
 
 impl Default for TcpExecutor {
@@ -142,6 +142,7 @@ impl TcpExecutor {
             }),
             rr_sizes: Cell::new(None),
             write_buffers: BufferCache::new(WRITE_BUFFER),
+            searched: Searched::default(),
         }
     }
 }
@@ -173,8 +174,8 @@ impl TcpExecutor {
         let agreement = self.agreement(spec);
         // Encoded first, so that a request that cannot be sent does not cost a
         // connection.
-        let mut buf = self.write_buffers.take();
-        let payload_len = append_payload(&mut buf, spec, agreement.rr_sizes)?;
+        let mut message = Message::new(self.write_buffers.take());
+        let payload_len = append_payload(&mut message, spec, agreement.rr_sizes, &self.searched)?;
 
         let mut lease = self.checkout(&agreement, attempt).await?;
         let conn = lease.conn();
@@ -183,21 +184,17 @@ impl TcpExecutor {
         if first && spec.mode != TcpTestMode::Echo {
             // In one write with the payload: with TCP_NODELAY, separate writes
             // would be separate packets.
-            buf.splice(0..0, protocol::encode_header(spec, per_request_sizes));
+            message.prepend(&protocol::encode_header(spec, per_request_sizes));
         }
 
-        let to_write = buf.len();
+        let to_write = message.len();
         let concurrent = spec.mode == TcpTestMode::Echo && to_write > SEQUENTIAL_ECHO_LIMIT;
         let TcpConn {
             stream, inbound, ..
         } = conn;
         let stream = &*stream;
         let write = async {
-            if buf.is_empty() {
-                attempt.sent(0);
-                return Ok(buf);
-            }
-            let BufResult(result, buf) = (&mut &*stream).write_all(buf).await;
+            let BufResult(result, buf) = message.write_to(&mut &*stream).await;
             result.map_err(|e| classify_io("write", e))?;
             attempt.sent(payload_len as u64);
             Ok(buf)
@@ -229,7 +226,7 @@ impl TcpExecutor {
         agreement: &Agreement,
         attempt: &Attempt,
     ) -> Result<Lease<Agreement, TcpConn>, ExecutionError> {
-        let vacancy = match self.pool.acquire_for(agreement, attempt).await {
+        let vacancy = match self.pool.acquire_for(agreement, attempt).await? {
             Checkout::Reused(lease) => return Ok(lease),
             Checkout::Vacant(vacancy) => vacancy,
         };
@@ -323,15 +320,16 @@ fn chunk_size(spec: &TcpRequestSpec) -> usize {
     }
 }
 
-/// Append this request's data to `buf`. Returns the payload size.
+/// Append this request's data to `message`. Returns the payload size.
 fn append_payload(
-    buf: &mut Vec<u8>,
+    message: &mut Message,
     spec: &TcpRequestSpec,
     rr_sizes: RrSizes,
+    searched: &Searched,
 ) -> Result<usize, ExecutionError> {
     let size = match spec.mode {
         TcpTestMode::Echo => {
-            framing::encode_frame(buf, &spec.payload, &spec.framing)?;
+            framing::encode_frame(message, &spec.payload, &spec.framing, searched)?;
             return Ok(spec.payload.len());
         }
         TcpTestMode::Source => 0,
@@ -339,11 +337,11 @@ fn append_payload(
         TcpTestMode::Sink | TcpTestMode::Bidir => chunk_size(spec),
     };
     if rr_sizes == RrSizes::PerRequest {
-        protocol::encode_request_sizes(buf, spec.request_size, spec.response_size);
+        protocol::encode_request_sizes(message, spec.request_size, spec.response_size);
     }
     let from_payload = size.min(spec.payload.len());
-    buf.extend_from_slice(&spec.payload[..from_payload]);
-    buf.resize(buf.len() + size - from_payload, 0);
+    message.push(&spec.payload.slice(..from_payload));
+    message.pad(size - from_payload);
     Ok(size)
 }
 
@@ -489,7 +487,7 @@ mod tests {
         ] {
             let agreement = executor.agreement(&TcpRequestSpec {
                 target: listener.local_addr().unwrap(),
-                payload: b"ping".to_vec(),
+                payload: "ping".into(),
                 framing: TcpFraming::Raw,
                 expect_response: true,
                 response_max_bytes: 0,

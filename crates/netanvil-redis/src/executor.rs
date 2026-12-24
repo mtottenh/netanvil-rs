@@ -1,15 +1,17 @@
 //! Redis request executor implementing [`RequestExecutor`].
 
 use std::collections::HashSet;
+use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use compio::buf::BufResult;
-use compio::io::AsyncWriteExt;
+use compio::io::AsyncRead;
 use compio::net::TcpStream;
 use netanvil_net::{
     classify_connect, classify_io, close_socket, connect, probe, Attempt, BufferCache, Checkout,
-    Closing, ConnectOptions, Lease, Pool, PoolConfig, Reusable, ReusePolicy, SocketState,
+    Closing, ConnectOptions, Lease, Message, Pool, PoolConfig, Reusable, ReusePolicy, SocketState,
     StreamReader, Uses,
 };
 use netanvil_types::redis_spec::RedisRequestSpec;
@@ -83,13 +85,41 @@ pub struct RedisExecutor {
 
 struct Conn {
     stream: TcpStream,
-    reader: StreamReader,
+    replies: Replies,
     uses: Uses,
+}
+
+/// The replies arriving on a connection.
+#[derive(Default)]
+struct Replies {
+    reader: StreamReader,
+    /// Size of the last one. The next is probably as large, and takes only one
+    /// read if there is room for it from the start.
+    last_len: usize,
+}
+
+impl Replies {
+    /// Read the next one and return it with its size. `arrived` is called with
+    /// its first byte.
+    async fn next<S: AsyncRead>(
+        &mut self,
+        stream: &mut S,
+        max_bytes: usize,
+        arrived: impl FnOnce(),
+    ) -> io::Result<(RespValue, usize)> {
+        if self.reader.buffered().is_empty() {
+            self.reader.fill(stream, self.last_len).await?;
+        }
+        arrived();
+        let (reply, len) = resp::read_outcome(stream, &mut self.reader, max_bytes).await?;
+        self.last_len = len;
+        Ok((reply, len))
+    }
 }
 
 impl Reusable for Conn {
     fn is_reusable(&self) -> bool {
-        self.reader.buffered().is_empty() && probe(&self.stream) == SocketState::Quiet
+        self.replies.reader.buffered().is_empty() && probe(&self.stream) == SocketState::Quiet
     }
 
     fn close(self) -> Option<Closing> {
@@ -178,7 +208,7 @@ impl RedisExecutor {
         target: SocketAddr,
         attempt: &Attempt,
     ) -> Result<Lease<SocketAddr, Conn>, ExecutionError> {
-        let vacancy = match self.pool.acquire_for(&target, attempt).await {
+        let vacancy = match self.pool.acquire_for(&target, attempt).await? {
             Checkout::Reused(lease) => return Ok(lease),
             Checkout::Vacant(vacancy) => vacancy,
         };
@@ -187,7 +217,7 @@ impl RedisExecutor {
         let stream = self.config.connect.tcp_socket(target);
         let mut lease = vacancy.fill(Conn {
             stream: stream.map_err(classify_connect)?,
-            reader: StreamReader::new(),
+            replies: Replies::default(),
             uses: self.reuse.start(),
         });
         connect(&lease.conn().stream, target)
@@ -210,11 +240,11 @@ impl RedisExecutor {
         &self,
         conn: &mut Conn,
         command: &str,
-        arg: String,
+        arg: impl Into<Bytes>,
     ) -> Result<(), ExecutionError> {
         let failed = |why: String| ExecutionError::Connect(format!("{command}: {why}"));
         let reply = self
-            .exchange(conn, command, &[arg], None)
+            .exchange(conn, command, &[arg.into()], None)
             .await
             .map_err(|e| match e.is_timeout() {
                 true => e,
@@ -231,34 +261,72 @@ impl RedisExecutor {
         &self,
         conn: &mut Conn,
         command: &str,
-        args: &[String],
+        args: &[Bytes],
         attempt: Option<&Attempt>,
     ) -> Result<RespValue, ExecutionError> {
-        let mut buf = self.write_buffers.take();
-        resp::append_command(&mut buf, command, args);
-        let len = buf.len();
-        let BufResult(result, buf) = conn.stream.write_all(buf).await;
+        let mut message = Message::new(self.write_buffers.take());
+        resp::append_command(&mut message, command, args);
+        let len = message.len();
+        let BufResult(result, buf) = message.write_to(&mut conn.stream).await;
         self.write_buffers.give(buf);
         result.map_err(|e| classify_io("write", e))?;
         if let Some(attempt) = attempt {
             attempt.sent(len as u64);
         }
 
-        let Conn { stream, reader, .. } = conn;
         let max = self.config.max_response_bytes;
-        let read = async {
-            if reader.buffered().is_empty() {
-                reader.fill(stream, 0).await?;
-            }
+        let arrived = || {
             if let Some(attempt) = attempt {
                 attempt.first_byte();
             }
-            resp::read_response(stream, reader, max).await
         };
-        let (reply, len) = read.await.map_err(|e| classify_io("read", e))?;
+        let reply = conn.replies.next(&mut conn.stream, max, arrived).await;
+        let (reply, len) = reply.map_err(|e| classify_io("read", e))?;
         if let Some(attempt) = attempt {
             attempt.received(len as u64);
         }
         Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use compio::buf::{IoBufMut, IoVectoredBufMut};
+
+    /// Everything the server sent has already arrived.
+    struct Arrived {
+        data: &'static [u8],
+        reads: usize,
+    }
+
+    impl AsyncRead for Arrived {
+        async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+            self.reads += 1;
+            self.data.read(buf).await
+        }
+
+        async fn read_vectored<V: IoVectoredBufMut>(&mut self, _: V) -> BufResult<usize, V> {
+            unreachable!()
+        }
+    }
+
+    #[compio::test]
+    async fn replies_of_the_same_size_take_one_read_each() {
+        let len = 30_000;
+        let reply = format!("${len}\r\n{}\r\n", "x".repeat(len));
+        let mut replies = Replies::default();
+        for expected in [2, 1, 1] {
+            let mut stream = Arrived {
+                data: reply.clone().leak().as_bytes(),
+                reads: 0,
+            };
+            let mut arrived = 0;
+            let next = replies.next(&mut stream, 1 << 20, || arrived += 1);
+            let (value, size) = next.await.unwrap();
+            assert_eq!(value, RespValue::BulkString(Some(vec![])));
+            assert_eq!((size, arrived), (reply.len(), 1));
+            assert_eq!(stream.reads, expected);
+        }
     }
 }

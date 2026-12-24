@@ -2,14 +2,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use netanvil_types::{
-    ClientError, ExecutionError, ExecutionResult, RequestContext, TimingBreakdown,
-};
+use netanvil_types::{ExecutionError, ExecutionResult, RequestContext, TimingBreakdown};
 
-use crate::reclaim::Waiting;
+use crate::wait::ConnectionWait;
 
 /// Progress of one request.
 ///
@@ -19,12 +16,7 @@ use crate::reclaim::Waiting;
 /// what it did: bytes that were sent, and whether it was waiting for the
 /// target or merely for a free connection.
 pub struct Attempt {
-    start: Instant,
-    timeout: Cell<Duration>,
-    queue: Cell<Option<Queue>>,
-    /// How long the target can take to reply, if known. Only of interest to a
-    /// request that had to queue.
-    replies: RefCell<Option<Rc<Waiting>>>,
+    wait: ConnectionWait,
     tcp_connect: Cell<Duration>,
     write_started_at: Cell<Option<Instant>>,
     sent_at: Cell<Option<Instant>>,
@@ -35,13 +27,6 @@ pub struct Attempt {
     framed_reply: Cell<Option<FramedReply>>,
     ignored: RefCell<Option<String>>,
     status: Cell<Option<u16>>,
-}
-
-/// Wait for a connection.
-#[derive(Clone, Copy)]
-struct Queue {
-    limit: usize,
-    left: Option<Instant>,
 }
 
 /// A reply whose end is found by a rule the user chose, and may have chosen
@@ -59,10 +44,7 @@ impl Attempt {
     /// Start the latency clock.
     pub fn start() -> Self {
         Self {
-            start: Instant::now(),
-            timeout: Cell::new(Duration::MAX),
-            queue: Cell::new(None),
-            replies: RefCell::default(),
+            wait: ConnectionWait::new(Duration::MAX),
             tcp_connect: Cell::new(Duration::ZERO),
             write_started_at: Cell::new(None),
             sent_at: Cell::new(None),
@@ -76,50 +58,9 @@ impl Attempt {
         }
     }
 
-    /// The request starts waiting for one of `limit` connections.
-    pub fn queued(&self, limit: usize) {
-        self.queue.set(Some(Queue { limit, left: None }));
-    }
-
-    /// The wait for a connection is over.
-    pub fn dequeued(&self) {
-        if let Some(queue) = self.queue.get() {
-            self.queue.set(Some(Queue {
-                left: Some(Instant::now()),
-                ..queue
-            }));
-        }
-    }
-
-    /// How long the request may take.
-    pub(crate) fn timeout(&self) -> Duration {
-        self.timeout.get()
-    }
-
-    /// Whether the time that is left after waiting for a connection is enough
-    /// for `target` to reply, judging by its latest replies. If not, sending the
-    /// request would only make the target look bad.
-    pub(crate) fn can_be_answered(&self, target: &Rc<Waiting>) -> bool {
-        self.replies.replace(Some(target.clone()));
-        let timeout = self.timeout.get();
-        self.start.elapsed() + target.time_to_reply(timeout) <= timeout
-    }
-
-    /// Whether the client itself may be to blame if no reply arrived until now:
-    /// it spent so much of the timeout waiting for a connection that this says
-    /// nothing about the target.
-    pub fn was_cut_short(&self) -> bool {
-        let Some(queue) = self.queue.get() else {
-            return false;
-        };
-        let Some(sent) = queue.left else {
-            return true;
-        };
-        let timeout = self.timeout.get();
-        match &*self.replies.borrow() {
-            Some(target) => !target.has_lost(sent, timeout, Instant::now()),
-            None => sent.elapsed() < timeout / 2,
-        }
+    /// The wait for a connection.
+    pub fn wait(&self) -> &ConnectionWait {
+        &self.wait
     }
 
     /// A connection was established in `elapsed`.
@@ -195,7 +136,7 @@ impl Attempt {
         timeout: Duration,
         request: impl Future<Output = Result<(), ExecutionError>>,
     ) -> ExecutionResult {
-        self.timeout.set(timeout);
+        self.wait.set_timeout(timeout);
         let error = match compio::time::timeout(timeout, request).await {
             Ok(result) => result.err(),
             Err(_elapsed) => Some(self.timed_out(timeout)),
@@ -205,8 +146,8 @@ impl Attempt {
 
     /// Tell a slow target from a client that had no connection to spare.
     fn timed_out(&self, timeout: Duration) -> ExecutionError {
-        if let Some(queue) = self.queue.get().filter(|_| self.was_cut_short()) {
-            return ClientError::PoolExhausted { limit: queue.limit }.into();
+        if let Some(error) = self.wait.timed_out() {
+            return error;
         }
         if let Some(why) = self.ignored.take() {
             return ExecutionError::TimedOut(format!("not accepted: {why}"));
@@ -226,10 +167,13 @@ impl Attempt {
 
     fn finish(&self, context: &RequestContext, error: Option<ExecutionError>) -> ExecutionResult {
         let end = Instant::now();
+        self.wait.is_over(error.as_ref(), end);
         let first_byte = self.first_byte_at.get();
         let ttfb = first_byte.map_or(Duration::ZERO, |at| {
             let sent = self.sent_at.get().filter(|sent| *sent <= at);
-            at - sent.or(self.write_started_at.get()).unwrap_or(self.start)
+            at - sent
+                .or(self.write_started_at.get())
+                .unwrap_or(self.wait.start())
         });
         ExecutionResult {
             request_id: context.request_id,
@@ -242,7 +186,7 @@ impl Attempt {
                 time_to_first_byte: ttfb,
                 content_transfer: first_byte
                     .map_or(Duration::ZERO, |at| end.saturating_duration_since(at)),
-                total: end - self.start,
+                total: end - self.wait.start(),
                 ..Default::default()
             },
             status: self.status.get(),
@@ -257,6 +201,8 @@ impl Attempt {
 
 #[cfg(test)]
 mod tests {
+    use netanvil_types::ClientError;
+
     use super::*;
 
     fn context() -> RequestContext {
@@ -292,8 +238,8 @@ mod tests {
         let a = Attempt::start();
         let r = a
             .run(&context(), Duration::from_millis(400), async {
-                a.queued(3);
-                a.dequeued();
+                let _ = a.wait.begins(3, &Default::default());
+                a.wait.left();
                 std::future::pending().await // e.g. connecting
             })
             .await;
@@ -305,7 +251,7 @@ mod tests {
         let a = Attempt::start();
         let r = a
             .run(&context(), Duration::from_millis(5), async {
-                a.queued(3);
+                let _ = a.wait.begins(3, &Default::default());
                 std::future::pending().await
             })
             .await;
@@ -322,9 +268,9 @@ mod tests {
         let a = Attempt::start();
         let r = a
             .run(&context(), Duration::from_millis(400), async {
-                a.queued(3);
+                let _ = a.wait.begins(3, &Default::default());
                 compio::time::sleep(Duration::from_millis(360)).await;
-                a.dequeued();
+                a.wait.left();
                 a.sent(10);
                 std::future::pending().await
             })
@@ -333,70 +279,6 @@ mod tests {
             r.error,
             Some(ExecutionError::Client(ClientError::PoolExhausted { .. }))
         ));
-    }
-
-    const MS: Duration = Duration::from_millis(1);
-
-    /// A request with a timeout of a second that waited this long for its
-    /// connection, and then this long for the reply.
-    fn attempt(queued: Duration, sent: Duration) -> Attempt {
-        let left = Instant::now() - sent;
-        Attempt {
-            start: left - queued,
-            timeout: Cell::new(1000 * MS),
-            queue: Cell::new(Some(Queue {
-                limit: 1,
-                left: Some(left),
-            })),
-            ..Attempt::start()
-        }
-    }
-
-    #[test]
-    fn a_request_is_only_sent_with_time_to_spare_for_the_reply() {
-        // The longest wait for a reply, and what has to be left of the timeout.
-        for (longest, needed) in [
-            (None, 500),
-            (Some(20), 25),
-            (Some(400), 500),
-            (Some(720), 860),
-            (Some(960), 980),
-        ] {
-            let target = Rc::<Waiting>::default();
-            if let Some(longest) = longest {
-                target.reply_took(longest * MS, Instant::now());
-            }
-            let after = |queued| {
-                let attempt = attempt(queued * MS, Duration::ZERO);
-                (attempt.can_be_answered(&target), attempt.start.elapsed())
-            };
-            let (is_sent, waited) = after(1000 - needed - 10);
-            // Unless this thread was just held up.
-            assert!(is_sent || waited > (1000 - needed) * MS, "{needed}");
-            assert!(!after(1000 - needed + 1).0, "{needed}");
-        }
-    }
-
-    #[test]
-    fn without_a_reply_the_target_decides_whether_it_is_lost() {
-        let target = Rc::<Waiting>::default();
-        let was_cut_short = |sent| {
-            let attempt = attempt(100 * MS, sent * MS);
-            attempt.replies.replace(Some(target.clone()));
-            attempt.was_cut_short()
-        };
-        // It has not replied to anything, but may still do so.
-        assert!(was_cut_short(400));
-        assert!(!was_cut_short(600));
-        target.reply_took(100 * MS, Instant::now());
-        // It has not replied to anything that was sent later.
-        assert!(was_cut_short(200));
-        for _ in 0..2 {
-            let now = Instant::now();
-            target.answered_one_sent_at(now, now);
-        }
-        assert!(!was_cut_short(200));
-        assert!(was_cut_short(50));
     }
 
     #[compio::test]

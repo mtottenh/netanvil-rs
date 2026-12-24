@@ -163,8 +163,23 @@ by *netanvil-test-server*(1).
 The connection limit applies per core and target. All targets together are
 limited to the core's share of half the open files limit (*ulimit -n*), whose
 soft limit is raised to the hard limit at startup. A request that finds all
-connections busy waits for one, and the wait is part of its latency. If most of the request timeout is spent waiting, the request fails with
-a client-side error rather than as a timeout of the target. Running out of local
+connections busy waits for one, and the wait is part of its latency. If it gets
+one so late that a reply is not to be expected within *--timeout*, it is not sent
+and fails with a client-side error. Sent all the same, it would time out and cost
+the connection, and with more requests than the connections can carry, hardly any
+would be answered. How long a reply takes is judged by some hundred of the latest
+ones from the same target: as long as the slowest of them, except for a single one
+that took longer than all others. A request needs that much time and a little
+more, or half of *--timeout* before the first reply. To notice when a server
+becomes slower, a request that has only just begun to wait gets the next free
+connection now and then, when others got no reply.
+
+A request that was sent after a wait and timed out counts as a timeout of the
+target if it had at least half of *--timeout* and as much as other requests
+needed, or if the target answers nothing at all or has answered later requests.
+Otherwise it counts as a client-side error. All of this also applies to Redis.
+
+Running out of local
 ports or file descriptors is reported as a client-side error as well.
 
 _TCP_NODELAY_ is set on connections in modes where requests wait for replies. It
@@ -323,6 +338,10 @@ connections, or sometimes "SERVER SATURATED". Raise *--udp-max-sockets*, or use 
 datagrams get lost within *--timeout*, and some to spare. A shorter
 *--udp-loss-timeout* also lets more requests be sent, but makes the range of the
 packet loss much wider.
+
+At a very high loss, with too few sockets, the same can happen without slow replies:
+the requests selected at random keep their sockets for up to the whole *--timeout*,
+and much less is sent. More sockets or a shorter *--timeout* help.
 
 When *--max-in-flight* is reached, requests are not sent. This happens if more
 than that number get lost within the *--udp-loss-timeout*: with the default limit

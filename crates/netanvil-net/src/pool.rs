@@ -14,9 +14,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use compio::runtime::Runtime;
+use netanvil_types::ExecutionError;
 
 use crate::attempt::Attempt;
 use crate::oneshot::{oneshot, Receiver, Sender};
+use crate::reply_times::ReplyTimes;
+use crate::wait::Next;
 
 /// A connection that can sit idle in a [`Pool`].
 pub trait Reusable: 'static {
@@ -118,6 +121,8 @@ struct Target<K: Key, C: Reusable> {
     newest_next: Cell<bool>,
     /// Do not keep idle connections.
     retired: Cell<bool>,
+    /// Of requests that [`Pool::acquire_for`] served.
+    replies: Rc<ReplyTimes>,
 }
 
 struct Idle<K, C> {
@@ -257,15 +262,36 @@ impl<K: Key, C: Reusable> Pool<K, C> {
         Some(checkout.ready().await)
     }
 
-    /// Like [`acquire`](Self::acquire), reporting a wait to `attempt`.
-    pub async fn acquire_for(&self, key: &K, attempt: &Attempt) -> Checkout<K, C> {
-        if let Some(checkout) = self.try_acquire(key).await {
-            return checkout;
+    /// Like [`acquire`](Self::acquire), for a request that is sent as soon as
+    /// it has a connection.
+    ///
+    /// Fails with [`PoolExhausted`](netanvil_types::ClientError) if it got one so late that a
+    /// reply is not to be expected before it times out. Sent all the same, it
+    /// would keep the connection from requests that can still be answered, and
+    /// cost the connection when it times out.
+    pub async fn acquire_for(
+        &self,
+        key: &K,
+        attempt: &Attempt,
+    ) -> Result<Checkout<K, C>, ExecutionError> {
+        let target = self.target(key);
+        if let Some(checkout) = self.take_or_open(&target, key) {
+            let checkout = checkout.ready().await;
+            attempt.wait().has_connection(&target.replies);
+            return Ok(checkout);
         }
-        attempt.queued(self.exhausted_limit(key));
+        let (wait, replies) = (attempt.wait(), &target.replies);
+        target.will_serve(wait.begins(self.exhausted_limit(key), replies));
         let checkout = self.acquire(key).await;
-        attempt.dequeued();
-        checkout
+        match wait.ends(replies, target.longest_waiting().is_none()) {
+            Ok(next) => target.will_serve(next),
+            Err(e) => {
+                checkout.pass_on();
+                return Err(e);
+            }
+        }
+        wait.has_connection(replies);
+        Ok(checkout)
     }
 
     /// The limit that a request for `key` has to wait for.
@@ -465,11 +491,19 @@ impl<K: Key, C: Reusable> Default for Target<K, C> {
             bypassed: Cell::new(0),
             newest_next: Cell::new(false),
             retired: Cell::new(false),
+            replies: Rc::default(),
         }
     }
 }
 
 impl<K: Key, C: Reusable> Target<K, C> {
+    /// Who to serve when a slot becomes free.
+    fn will_serve(&self, next: Next) {
+        if next == Next::Newest {
+            self.newest_next.set(true);
+        }
+    }
+
     fn pop_idle(&self, key: &K) -> Option<Idle<K, C>> {
         let mut idle = self.idle.borrow_mut();
         let at = idle.iter().position(|idle| idle.key == *key)?;
@@ -574,6 +608,15 @@ impl<K: Key, C: Reusable> Waiter<K, C> {
 }
 
 impl<K: Key, C: Reusable> Checkout<K, C> {
+    /// Let the next request in line have it.
+    pub(crate) fn pass_on(self) {
+        match self {
+            Self::Reused(lease) => lease.release(),
+            // Frees its slot by being dropped.
+            Self::Vacant(vacancy) => drop(vacancy),
+        }
+    }
+
     /// Wait until the connection that had the slot before is closed.
     async fn ready(mut self) -> Self {
         if let Self::Vacant(vacancy) = &mut self {

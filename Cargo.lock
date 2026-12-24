@@ -2622,8 +2622,10 @@ dependencies = [
 name = "netanvil-net"
 version = "0.1.36"
 dependencies = [
+ "bytes",
  "compio",
  "libc",
+ "memchr",
  "netanvil-sampling",
  "netanvil-topology",
  "netanvil-types",
@@ -2636,6 +2638,7 @@ dependencies = [
 name = "netanvil-plugin"
 version = "0.1.36"
 dependencies = [
+ "bytes",
  "criterion",
  "http",
  "libc",
@@ -2706,6 +2709,7 @@ dependencies = [
 name = "netanvil-redis"
 version = "0.1.36"
 dependencies = [
+ "bytes",
  "compio",
  "futures",
  "netanvil-net",
@@ -2780,6 +2784,7 @@ dependencies = [
 name = "netanvil-tcp"
 version = "0.1.36"
 dependencies = [
+ "bytes",
  "compio",
  "futures",
  "libc",
@@ -2803,6 +2808,7 @@ dependencies = [
  "flume 0.11.1",
  "libc",
  "netanvil-core",
+ "netanvil-redis",
  "netanvil-tcp",
  "netanvil-topology",
  "netanvil-types",
@@ -2845,6 +2851,7 @@ dependencies = [
 name = "netanvil-udp"
 version = "0.1.36"
 dependencies = [
+ "bytes",
  "compio",
  "futures",
  "libc",

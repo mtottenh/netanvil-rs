@@ -8,11 +8,12 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use compio::buf::BufResult;
 use compio::net::UdpSocket;
 use futures::future::{select, Either};
 use netanvil_net::{
-    classify_connect, classify_io, Attempt, BufferCache, ConnectOptions, ExclusiveSocket,
+    classify_connect, classify_io, Attempt, BufferCache, ConnectOptions, ExclusiveSocket, Message,
     UdpSockets, DEFAULT_MAX_SOCKETS, MAX_DATAGRAM,
 };
 use netanvil_types::target::Targets;
@@ -21,7 +22,7 @@ use netanvil_types::{
     UdpMatching, UdpProtocolConfig,
 };
 
-use crate::channel::{Channel, Reply, SEQ_LEN};
+use crate::channel::{Channel, Reply};
 use crate::loss_tracker::{LossTracker, UdpPacketSource};
 use crate::spec::UdpRequestSpec;
 
@@ -170,7 +171,7 @@ impl<'a> Datagram<'a> {
 
 impl Drop for Datagram<'_> {
     fn drop(&mut self) {
-        if self.attempt.was_cut_short() {
+        if self.attempt.wait().was_cut_short() {
             self.given_up();
         } else {
             self.lost();
@@ -395,16 +396,15 @@ impl UdpExecutor {
         &self,
         socket: &UdpSocket,
         seq: Option<u64>,
-        payload: &[u8],
+        payload: &Bytes,
         attempt: &Attempt,
     ) -> io::Result<()> {
-        let mut buf = self.send_buffers.take();
-        buf.reserve(SEQ_LEN + payload.len());
+        let mut message = Message::new(self.send_buffers.take());
         if let Some(seq) = seq {
-            buf.extend_from_slice(&seq.to_be_bytes());
+            message.copy(&seq.to_be_bytes());
         }
-        buf.extend_from_slice(payload);
-        let BufResult(result, buf) = socket.send(buf).await;
+        message.push(payload);
+        let BufResult(result, buf) = message.send_on(socket).await;
         self.send_buffers.give(buf);
         attempt.sent(result? as u64);
         Ok(())
@@ -425,7 +425,7 @@ mod tests {
         });
         let spec = UdpRequestSpec {
             target,
-            payload: b"ping".to_vec(),
+            payload: "ping".into(),
             expect_response: false,
             response_max_bytes: 0,
         };

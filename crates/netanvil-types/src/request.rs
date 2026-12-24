@@ -158,7 +158,8 @@ impl ExecutionError {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientError {
     /// The request timed out while every connection the pool may open was busy,
-    /// or shortly after it finally got one.
+    /// or shortly after it finally got one. Or it was not sent when it got one,
+    /// because the time that was left was not enough for a reply.
     #[error("connection pool exhausted (all {limit} in use)")]
     PoolExhausted { limit: usize },
 

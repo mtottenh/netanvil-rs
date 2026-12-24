@@ -465,7 +465,7 @@ and needs no timer.
 
 With one socket per request, the sockets can run out as well. Requests then wait
 for one, and have less time left for the reply. How long that takes is judged by
-the latest replies from the same target (`Waiting::longest_wait()`). This one
+the latest replies from the same target (`ReplyTimes::longest_wait()`). This one
 estimate decides whether the request is still sent and, if it gets no reply,
 whether that says anything about the target. If requests were sent with less time
 than some replies take, those replies would never be seen. The estimate would then
@@ -474,7 +474,7 @@ forget them, and they would look like losses.
 For the same reason, the estimate cannot notice by itself that a target suddenly
 needs much longer. So while a target answers nothing, one request at a time does
 not have to wait in line: the newest one gets the next socket, and has nearly all
-of its timeout left (`Waiting::selects_sample()`). Until that is answered or has
+of its timeout left (`ReplyTimes::selects_sample()`). Until that is answered or has
 failed, requests without a reply are not counted as lost.
 
 A target can also become slower for some requests only. Then others are answered,
@@ -487,6 +487,11 @@ one with more time, all of these might get to the same fast server. The simulati
 in `reclaim_simulation.rs` tests this with many intervals and timings. A request
 only counts as lost if it had as much time as the slowest of the latest replies
 took. As long as every request is answered, none of this has an effect.
+
+Which requests are still sent after a wait, how that is learned from the replies
+(`reply_times.rs`), and who is to blame for a timeout after it (`wait.rs`) is the
+same for TCP and Redis. `ConnectionWait` holds these decisions for one request,
+and does not depend on the pool of `netanvil-net`.
 
 Lost requests can hold all sockets for the whole loss timeout, and others queue up
 behind them. Sent in one burst, those can overload a target that easily handles
@@ -1446,7 +1451,7 @@ by a single crate: a second one that wants it has to add a row.
 | `x509-parser` | `serve`, `certs` |
 | `ring`, `time` | `certs`, `login` |
 | `tokio-rustls` | `serve` |
-| `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa`, `utoipa-scalar` | every crate |
+| `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `memchr`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa`, `utoipa-scalar` | every crate |
 
 Two crates are at the bottom of everything, so these are all the libraries that they
 use:

@@ -772,7 +772,7 @@ mod tests {
 
     #[test]
     fn a_burst_of_losses_is_found_among_others() {
-        let is_lost = |i: usize| i % 10 == 0 || (500..600).contains(&i);
+        let is_lost = |i: usize| i.is_multiple_of(10) || (500..600).contains(&i);
         let (waiting, now) = after_losses(1000, is_lost);
         assert_eq!(sent_of_backlog(&waiting, now - MARGIN), 0);
     }

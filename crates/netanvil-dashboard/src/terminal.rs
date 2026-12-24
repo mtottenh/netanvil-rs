@@ -11,7 +11,7 @@ use std::cell::UnsafeCell;
 use std::ffi::c_int;
 use std::io;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
@@ -39,8 +39,10 @@ unsafe impl Sync for Settings {}
 const BEGIN: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?7l\x1b[0m\x1b[2J";
 /// All of that back. The screen is cleared for terminals that have only one.
 const END: &[u8] = b"\x1b[0m\x1b[2J\x1b[H\x1b[?7h\x1b[?2004l\x1b[?25h\x1b[?1049l";
+/// How much of END the terminal has not taken yet, after the view.
+static LEFT: AtomicUsize = AtomicUsize::new(0);
 
-/// How long a terminal has that takes nothing. Then it stays as it is.
+/// How long a terminal has that takes nothing. Then [`is_gone`] does the rest.
 pub const PATIENCE: Duration = Duration::from_secs(1);
 
 /// Whether the view is on the screen, so that nothing else may be written there.
@@ -71,8 +73,15 @@ pub fn restore(patience: Duration) -> bool {
         return false;
     }
     lock();
-    let tty = TTY.load(SeqCst);
-    let _ = write_all(tty, END, Instant::now() + patience);
+    LEFT.store(END.len(), SeqCst);
+    let (tty, until) = (TTY.load(SeqCst), Instant::now() + patience);
+    while !send_end() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        wait_for_room(Some(left));
+    }
     // SAFETY: `enter` has written the settings, see `Settings`. What was typed for
     // the view is not for the shell.
     unsafe {
@@ -83,32 +92,47 @@ pub fn restore(patience: Duration) -> bool {
     true
 }
 
-/// Write something to the normal screen, without waiting longer than that.
-pub fn print(bytes: &[u8], patience: Duration) -> io::Result<()> {
-    write_all(TTY.load(SeqCst), bytes, Instant::now() + patience)
+/// Go on with END. Returns whether that was all.
+fn send_end() -> bool {
+    let left = LEFT.load(SeqCst);
+    if left > 0 {
+        // If the terminal is gone, there is nothing to restore.
+        let written = write(TTY.load(SeqCst), &END[END.len() - left..]).unwrap_or(left);
+        LEFT.store(left - written, SeqCst);
+    }
+    LEFT.load(SeqCst) == 0
 }
 
-/// May be called from a signal handler.
-fn write_all(tty: c_int, mut bytes: &[u8], until: Instant) -> io::Result<()> {
-    while !bytes.is_empty() {
-        match write(tty, bytes) {
-            Ok(0) => {
-                let left = until.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                let mut wanted = [libc::pollfd {
-                    fd: tty,
-                    events: libc::POLLOUT,
-                    revents: 0,
-                }];
-                poll(&mut wanted, Some(left));
-            }
-            Ok(written) => bytes = &bytes[written..],
-            Err(e) => return Err(e),
-        }
+fn wait_for_room(time: Option<Duration>) {
+    let mut wanted = [libc::pollfd {
+        fd: TTY.load(SeqCst),
+        events: libc::POLLOUT,
+        revents: 0,
+    }];
+    poll(&mut wanted, time);
+}
+
+/// Whether the normal screen is there, or was never gone, so that something can be
+/// printed. If the terminal took nothing for so long that [`restore`] gave up, this
+/// goes on with it, and does not wait.
+pub fn is_gone() -> bool {
+    if LEFT.load(SeqCst) == 0 {
+        return !is_shown();
     }
-    Ok(())
+    // Else somebody else is at it.
+    let is_free = !IS_BUSY.swap(true, SeqCst);
+    if is_free {
+        send_end();
+        unlock();
+    }
+    is_free && LEFT.load(SeqCst) == 0
+}
+
+/// Wait until the terminal has taken all that [`restore`] had to leave out.
+pub fn wait_until_gone() {
+    while LEFT.load(SeqCst) > 0 && !is_gone() {
+        wait_for_room(None);
+    }
 }
 
 /// As many as it takes at once, which can be none.
@@ -196,6 +220,7 @@ impl Terminal {
                 0 => {
                     let mut raw = settings.assume_init();
                     *BEFORE.0.get() = settings;
+                    LEFT.store(0, SeqCst);
                     libc::cfmakeraw(&mut raw);
                     // Before the change, so that nothing can happen in between.
                     IS_SHOWN.store(true, SeqCst);

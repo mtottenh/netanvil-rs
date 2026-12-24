@@ -375,6 +375,11 @@ impl Terminal {
         check(unsafe { libc::kill(-group, signal) });
     }
 
+    /// The number of the program.
+    pub fn process(&self) -> i32 {
+        self.child.id() as i32
+    }
+
     fn has_ended(&mut self) -> bool {
         self.child.try_wait().unwrap().is_some()
     }

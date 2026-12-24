@@ -46,11 +46,12 @@ pub trait Source: Send + 'static {
         let _ = time;
     }
 
-    /// Everything that could not be printed while the view was on the screen, since
-    /// the last time.
-    fn kept(&mut self) -> Vec<u8> {
-        Vec::new()
-    }
+    /// The view comes to the terminal. Nothing else may be printed there from now on.
+    fn cover(&mut self) {}
+
+    /// The view is gone from there, for now or for good. What could not be printed
+    /// meanwhile has to be printed now, because the process may stop after this.
+    fn uncover(&mut self) {}
 }
 
 /// Who cares about Ctrl-C, which is a key and no signal in the view.
@@ -75,9 +76,10 @@ pub struct Setup {
     pub on_panic: Box<dyn Fn(&str) + Send + Sync>,
 }
 
-/// While it exists, the view is there, until somebody leaves it.
+/// While it exists, the view is there, until somebody leaves it. Then the terminal is
+/// as it was before.
 pub struct Dashboard {
-    thread: Option<JoinHandle<Vec<u8>>>,
+    thread: Option<JoinHandle<()>>,
     id: i32,
     is_over: Arc<AtomicBool>,
 }
@@ -119,6 +121,7 @@ impl Dashboard {
                 parser: Parser::default(),
                 wakes,
                 state: State::Away,
+                is_covered: false,
                 interrupts: 0,
                 pressed: None,
                 next_tick: now,
@@ -133,7 +136,7 @@ impl Dashboard {
             if is_there {
                 view.run(&over);
             }
-            view.source.kept()
+            view.uncover();
         });
         let thread = thread.map_err(|e| e.to_string())?;
         let (id, entered) = starts.recv().map_err(|_| "it did not start")?;
@@ -149,31 +152,17 @@ impl Dashboard {
     pub fn thread_id(&self) -> i32 {
         self.id
     }
-
-    /// The test is over: restore the terminal. Returns everything that was not
-    /// printed because of the view.
-    pub fn end(mut self) -> Vec<u8> {
-        self.finish()
-    }
-
-    fn finish(&mut self) -> Vec<u8> {
-        let Some(thread) = self.thread.take() else {
-            return Vec::new();
-        };
-        self.is_over.store(true, SeqCst);
-        signals::look();
-        let kept = thread.join().unwrap_or_default();
-        // If the thread could not do it.
-        terminal::restore(PATIENCE);
-        kept
-    }
 }
 
-/// After an error or a panic. What was not printed would tell something about it.
 impl Drop for Dashboard {
     fn drop(&mut self) {
-        let kept = self.finish();
-        let _ = io::Write::write_all(&mut io::stderr(), &kept);
+        self.is_over.store(true, SeqCst);
+        signals::look();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        // If the thread could not do it.
+        terminal::restore(PATIENCE);
     }
 }
 
@@ -240,6 +229,8 @@ struct View<S> {
     parser: Parser,
     wakes: Wakes,
     state: State,
+    /// Between [`Source::cover`] and [`Source::uncover`].
+    is_covered: bool,
     interrupts: u32,
     /// When Ctrl-C was pressed the last time.
     pressed: Option<Instant>,
@@ -268,7 +259,14 @@ impl<S: Source> View<S> {
                 Ok(Err(_)) | Err(_) => self.close(),
             }
         }
+    }
+
+    /// Give the terminal back.
+    fn uncover(&mut self) {
         terminal::restore(PATIENCE);
+        if std::mem::take(&mut self.is_covered) {
+            self.source.uncover();
+        }
     }
 
     fn wait(&mut self) {
@@ -334,9 +332,7 @@ impl<S: Source> View<S> {
                 self.is_new = true;
             }
             Wake::End(signal) => {
-                if terminal::restore(PATIENCE) {
-                    let _ = terminal::print(&self.source.kept(), PATIENCE);
-                }
+                self.uncover();
                 signals::end_now(signal);
             }
             Wake::Stop => self.stop(false),
@@ -346,6 +342,8 @@ impl<S: Source> View<S> {
     }
 
     fn enter(&mut self) -> io::Result<()> {
+        self.source.cover();
+        self.is_covered = true;
         self.terminal.enter()?;
         self.state = State::Shown {
             _handlers: Handlers::of_view(),
@@ -356,10 +354,9 @@ impl<S: Source> View<S> {
 
     /// The view is over, but not the test.
     fn close(&mut self) {
-        terminal::restore(PATIENCE);
+        self.uncover();
         if !matches!(self.state, State::Closed) {
             self.state = State::Closed;
-            let _ = terminal::print(&self.source.kept(), PATIENCE);
             self.source.left();
         }
     }
@@ -370,8 +367,7 @@ impl<S: Source> View<S> {
             return;
         }
         let begin = Instant::now();
-        terminal::restore(PATIENCE);
-        let _ = terminal::print(&self.source.kept(), PATIENCE);
+        self.uncover();
         let came = signals::stop(&self.wakes, everybody);
         self.app.clock = Instant::now();
         if came.contains(&Wake::GoesOn) {

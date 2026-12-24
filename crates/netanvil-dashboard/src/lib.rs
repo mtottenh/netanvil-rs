@@ -19,5 +19,5 @@ pub mod view;
 
 pub use app::{Action, App, Command, Key};
 pub use run::{CtrlC, Dashboard, Setup, Source};
-pub use terminal::is_shown;
+pub use terminal::{is_gone, is_shown, wait_until_gone, PATIENCE};
 pub use view::Look;

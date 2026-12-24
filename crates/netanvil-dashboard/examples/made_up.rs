@@ -77,7 +77,7 @@ fn show(which: &str) -> Result<(), String> {
             break;
         }
     }
-    view.end();
+    drop(view);
     Ok(())
 }
 

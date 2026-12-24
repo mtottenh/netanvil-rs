@@ -7,6 +7,7 @@ mod made_up;
 
 use std::fs::File;
 use std::io::{IsTerminal, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 use std::sync::mpsc::channel;
@@ -15,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use made_up::live::{Event, Live};
 use netanvil_dashboard::testing::{Screen, Terminal};
-use netanvil_dashboard::{is_shown, App, CtrlC, Dashboard, Look, Setup, Source};
+use netanvil_dashboard::{is_gone, is_shown, wait_until_gone};
+use netanvil_dashboard::{App, CtrlC, Dashboard, Look, Setup, Source};
 
 const PLAN: &str = "NETANVIL_TEST_OF_THE_VIEW";
 
@@ -78,8 +80,21 @@ fn the_program() {
             _ => {}
         }
     }
-    let kept = view.end();
-    std::io::stderr().write_all(&kept).unwrap();
+    let is_patient = plan == "be patient at the end";
+    if is_patient {
+        // Whatever is left of its buffer would do for the little that the view needs.
+        let mut tty = File::options();
+        let tty = tty.write(true).custom_flags(libc::O_NONBLOCK);
+        let mut tty = tty.open("/dev/tty").unwrap();
+        while tty.write(b" ").is_ok() {}
+    }
+    drop(view);
+    if is_patient {
+        assert!(!is_shown() && !is_gone());
+        note("no view, but the terminal does not know that");
+        wait_until_gone();
+        assert!(is_gone());
+    }
     note("the report");
 }
 
@@ -116,8 +131,10 @@ impl Source for Program {
         self.test.stood_still(time);
     }
 
-    fn kept(&mut self) -> Vec<u8> {
-        std::mem::take(&mut *self.log.lock().unwrap()).into_bytes()
+    fn uncover(&mut self) {
+        let kept = std::mem::take(&mut *self.log.lock().unwrap());
+        // As far as the terminal takes it.
+        let _ = std::io::stderr().write_all(kept.as_bytes());
     }
 }
 
@@ -380,12 +397,7 @@ fn nobody_waits_for_a_terminal_that_takes_nothing() {
     let mut command = command("run", &[]);
     let mut terminal = Terminal::run(&mut command, (80, 24), errors(), errors());
     terminal.wait_for_text("checkout-soak");
-    // Its buffer is full after a few pictures.
-    terminal.is_stalled = true;
-    for _ in 0..40 {
-        terminal.send("\x0c");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    stall(&mut terminal);
     // It still obeys, and ends, although nobody reads what it writes.
     terminal.send("\x03");
     wait_for_text_in(&file, "again: false");
@@ -396,13 +408,37 @@ fn nobody_waits_for_a_terminal_that_takes_nothing() {
 }
 
 #[test]
-fn a_terminal_that_takes_more_again_gets_the_latest_picture() {
-    let mut terminal = start("run");
+fn a_terminal_that_takes_nothing_at_the_end_is_restored_later() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let errors = || File::options().append(true).open(file.path()).ok();
+    let mut command = command("be patient at the end", &[]);
+    let mut terminal = Terminal::run(&mut command, (80, 24), errors(), errors());
+    terminal.wait_for_text("checkout-soak");
+    stall(&mut terminal);
+    terminal.send("\x03");
+    std::thread::sleep(Duration::from_millis(400));
+    terminal.send("\x03");
+    wait_for_text_in(&file, "does not know that");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("report"));
+    terminal.is_stalled = false;
+    assert!(terminal.end().success());
+    assert!(terminal.is_restored(), "{:?}", terminal.screen);
+}
+
+/// Read nothing any more, until its buffer is full. That takes a few pictures.
+fn stall(terminal: &mut Terminal) {
     terminal.is_stalled = true;
     for _ in 0..40 {
         terminal.send("\x0c");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn a_terminal_that_takes_more_again_gets_the_latest_picture() {
+    let mut terminal = start("run");
+    stall(&mut terminal);
     terminal.send("2");
     std::thread::sleep(Duration::from_millis(100));
     terminal.is_stalled = false;

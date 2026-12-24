@@ -355,11 +355,11 @@ fn arguments_mean_the_same_as_the_configuration_of_an_agent() {
     let _alone = alone();
     let agent = start_agent();
     let plain = || Observed {
-        requests: vec!["GET /p HTTP/1.1\ncontent-length: 0".into()],
+        requests: vec!["GET /p HTTP/1.1".into()],
         reuses_connections: true,
     };
     let one_request_per_connection = || Observed {
-        requests: vec!["GET /p HTTP/1.1\nconnection: close\ncontent-length: 0".into()],
+        requests: vec!["GET /p HTTP/1.1\nconnection: close".into()],
         reuses_connections: false,
     };
     let with_policy = |connection_policy| TestConfig {

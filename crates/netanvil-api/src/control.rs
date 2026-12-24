@@ -260,7 +260,12 @@ async fn ask<T>(
         }
         // The most likely reason is that the test has ended in the meantime.
         // Then nobody may ever read the question.
-        controls.test(purpose)?;
+        let test = controls.test(purpose);
+        // It may have been answered just before that.
+        if let Ok(answer) = response_rx.try_recv() {
+            return Ok(answer);
+        }
+        test?;
         if answer.is_ok() {
             return Err(Refused::conflict("the test has not started yet"));
         }

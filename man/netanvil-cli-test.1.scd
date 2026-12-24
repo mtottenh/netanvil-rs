@@ -106,6 +106,16 @@ The following rate-mode flags are documented in full in
 	error if the process may not use one of the CPUs, or if a test needs more
 	workers.
 
+*--no-spin*
+	Never poll while waiting for the next request. Without this, a worker wakes
+	up shortly before a request is due and polls until then, for some 10 to 100
+	microseconds, because requests would be late by the time it takes to wake
+	up. It does not do so if there is a CPU quota that is not enough for all
+	workers, and pauses when it has to wait for a CPU itself. It does not notice
+	when others have to wait because of it. So use this option if the target or
+	other work runs on the same CPUs or on their hyperthread siblings, if the
+	machine is at its power limit, or to save energy.
+
 *--timeout* _DURATION_
 	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.
 

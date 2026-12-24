@@ -84,14 +84,20 @@ fn url(generator: &mut Generator) -> Result<String, String> {
     let start = Instant::now();
     let result = generator.generate(&context());
     assert!(start.elapsed() < SOON, "took {:?}", start.elapsed());
-    result.map(|spec| spec.url).map_err(|e| e.to_string())
+    // Scripts pass other values in it, behind this.
+    result
+        .map(|spec| match spec.url.strip_prefix("http://t/") {
+            Some(value) => value.to_string(),
+            None => spec.url,
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// The value of an expression as a string.
 #[track_caller]
 fn eval(expression: &str) -> String {
     let script =
-        format!("function generate() {{ return {{ method: 'GET', url: String({expression}) }}; }}");
+        format!("function generate() {{ return {{ method: 'GET', url: 'http://t/' + String({expression}) }}; }}");
     url(&mut load_with(&script, PATIENT).unwrap()).unwrap_or_else(|e| panic!("{expression}: {e}"))
 }
 
@@ -208,15 +214,15 @@ fn loading_has_a_time_limit() {
 fn reading_the_result_is_part_of_the_call() {
     for result in [
         "{ get method() { while (true) {} } }",
-        "{ method: 'GET', url: 'x', headers: new Proxy([], { get() { while (true) {} } }) }",
-        "{ method: 'GET', url: 'x', get body() { while (true) {} } }",
+        "{ method: 'GET', url: 'http://a/', headers: new Proxy([], { get() { while (true) {} } }) }",
+        "{ method: 'GET', url: 'http://a/', get body() { while (true) {} } }",
         "new Proxy({}, { get() { while (true) {} } })",
     ] {
         let script = format!("function generate() {{ return {result}; }}");
         assert!(url(&mut load(&script).unwrap()).is_err(), "{result}");
     }
     let throws =
-        "function generate() { return { method: 'GET', url: 'x', get body() { throw 1; } }; }";
+        "function generate() { return { method: 'GET', url: 'http://a/', get body() { throw 1; } }; }";
     assert!(url(&mut load(throws).unwrap())
         .unwrap_err()
         .contains("body"));
@@ -425,7 +431,7 @@ fn every_instance_has_its_own_random_numbers() {
 fn instances_are_independent() {
     let script = |name: &str| {
         format!(
-            "let n = 0; function generate() {{ return {{ method: 'GET', url: '{name}' + n++ }}; }}"
+            "let n = 0; function generate() {{ return {{ method: 'GET', url: 'http://t/{name}' + n++ }}; }}"
         )
     };
     let mut a = load_with(&script("a"), PATIENT).unwrap();
@@ -457,7 +463,7 @@ fn responses_arrive_as_the_script_asked() {
         function on_response(r) {
             seen = '' + r.status + r.headers.a + r.body + r.response_size + r.error;
         }
-        const generate = () => ({ method: 'GET', url: seen });";
+        const generate = () => ({ method: 'GET', url: 'http://t/' + seen });";
     let mut generator = load(script).unwrap();
     generator.on_response(&response());
     assert_eq!(url(&mut generator).unwrap(), "200bok2null");
@@ -497,4 +503,77 @@ fn the_examples_run() {
         }
     }
     assert_eq!(count, 3);
+}
+
+/// The headers of a request with the given `headers` field, or the error.
+fn headers_of(headers: &str) -> Result<Vec<(String, String)>, String> {
+    let script =
+        format!("function generate() {{ return {{ url: 'http://a/', headers: {headers} }}; }}");
+    let result = load(&script).unwrap().generate(&context());
+    result.map(|spec| spec.headers).map_err(|e| e.to_string())
+}
+
+#[test]
+fn headers_can_be_an_object() {
+    let owned = |name: &str, value: &str| (name.to_string(), value.to_string());
+    // A number as a name is a name like any other.
+    assert_eq!(headers_of("{ 7: 'x' }").unwrap(), [owned("7", "x")]);
+    // Sorted by name, as for the other languages.
+    assert_eq!(
+        headers_of("{ 'X-B': 'two', 'X-A': 1 }").unwrap(),
+        [owned("X-A", "1"), owned("X-B", "two")]
+    );
+    assert_eq!(
+        headers_of("[['b', 2], ['a', '1']]").unwrap(),
+        [owned("b", "2"), owned("a", "1")]
+    );
+    for headers in [
+        "{ a: ['1'] }",
+        "{ a: true }",
+        "new Map([['a', '1']])",
+        "new Proxy({ a: '1' }, {})",
+        "Object.assign([['a', '1']], { b: '2' })",
+        "Object.assign([], { b: '2' })",
+        "[['a', '1'], { b: '2' }]",
+        "'a: 1'",
+    ] {
+        let error = headers_of(headers).expect_err(headers);
+        assert!(error.contains("'headers' must be"), "{headers}: {error}");
+    }
+}
+
+#[test]
+fn a_field_that_nothing_reads_is_an_error() {
+    let script = "function generate() { return { url: 'http://a/', header: {} }; }";
+    let error = load(script).unwrap().generate(&context()).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("unknown field 'header'"), "{error}");
+    let script = "function generate() { return { url: 'http://a/', body: undefined }; }";
+    load(script).unwrap().generate(&context()).unwrap();
+}
+
+#[test]
+fn a_field_from_a_prototype_does_not_hide_an_unknown_one() {
+    let script =
+        "class Request { constructor() { this._u = 1; } get url() { return 'http://a/'; } }
+        function generate() { return new Request(); }";
+    let error = load(script).unwrap().generate(&context()).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("unknown field '_u'"), "{error}");
+    let script = "class Request { get url() { return 'http://a/'; } }
+        function generate() { return new Request(); }";
+    load(script).unwrap().generate(&context()).unwrap();
+}
+
+#[test]
+fn the_message_says_which_header_is_wrong() {
+    for (headers, part) in [
+        ("{ a: '1', b: true }", "the value of 'b'"),
+        ("[['a', '1'], ['b']]", "entry [1]"),
+        ("[['a', '1'], null]", "entry [1]"),
+    ] {
+        let error = headers_of(headers).expect_err(headers);
+        let expected = format!("; {part} is something else");
+        assert!(error.contains(&expected), "{headers}: {error}");
+    }
 }

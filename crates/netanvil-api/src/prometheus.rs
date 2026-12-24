@@ -178,50 +178,50 @@ pub(crate) fn exposition(state: &SharedState) -> String {
 
     // Decomposed scheduling delay components
     out.push_str(
-        "# HELP netanvil_timer_lag_mean_nanoseconds Mean timer thread lag (intended to sent).\n",
+        "# HELP netanvil_timer_delay_mean_nanoseconds Mean time that requests were handed out after they were due.\n",
     );
-    out.push_str("# TYPE netanvil_timer_lag_mean_nanoseconds gauge\n");
+    out.push_str("# TYPE netanvil_timer_delay_mean_nanoseconds gauge\n");
     out.push_str(&format!(
-        "netanvil_timer_lag_mean_nanoseconds{label} {}\n",
-        s.timer_lag_mean_ns
+        "netanvil_timer_delay_mean_nanoseconds{label} {}\n",
+        s.timer_delay_mean_ns
     ));
 
-    out.push_str("# HELP netanvil_timer_lag_max_nanoseconds Max timer thread lag this window.\n");
-    out.push_str("# TYPE netanvil_timer_lag_max_nanoseconds gauge\n");
+    out.push_str("# HELP netanvil_timer_delay_max_nanoseconds Max time that a request was handed out after it was due, this window.\n");
+    out.push_str("# TYPE netanvil_timer_delay_max_nanoseconds gauge\n");
     out.push_str(&format!(
-        "netanvil_timer_lag_max_nanoseconds{label} {}\n",
-        s.timer_lag_max_ns
+        "netanvil_timer_delay_max_nanoseconds{label} {}\n",
+        s.timer_delay_max_ns
     ));
 
-    out.push_str("# HELP netanvil_channel_transit_mean_nanoseconds Mean fire channel transit time (sent to dequeue).\n");
-    out.push_str("# TYPE netanvil_channel_transit_mean_nanoseconds gauge\n");
+    out.push_str("# HELP netanvil_worker_delay_mean_nanoseconds Mean time that requests, due and handed out, waited for their worker.\n");
+    out.push_str("# TYPE netanvil_worker_delay_mean_nanoseconds gauge\n");
     out.push_str(&format!(
-        "netanvil_channel_transit_mean_nanoseconds{label} {}\n",
-        s.channel_transit_mean_ns
+        "netanvil_worker_delay_mean_nanoseconds{label} {}\n",
+        s.worker_delay_mean_ns
     ));
 
-    out.push_str("# HELP netanvil_channel_transit_max_nanoseconds Max fire channel transit time this window.\n");
-    out.push_str("# TYPE netanvil_channel_transit_max_nanoseconds gauge\n");
+    out.push_str("# HELP netanvil_worker_delay_max_nanoseconds Max time that a request, due and handed out, waited for its worker, this window.\n");
+    out.push_str("# TYPE netanvil_worker_delay_max_nanoseconds gauge\n");
     out.push_str(&format!(
-        "netanvil_channel_transit_max_nanoseconds{label} {}\n",
-        s.channel_transit_max_ns
+        "netanvil_worker_delay_max_nanoseconds{label} {}\n",
+        s.worker_delay_max_ns
     ));
 
-    out.push_str("# HELP netanvil_dispatch_gap_mean_nanoseconds Mean dispatch gap (dequeue to exec start).\n");
-    out.push_str("# TYPE netanvil_dispatch_gap_mean_nanoseconds gauge\n");
+    out.push_str("# HELP netanvil_task_delay_mean_nanoseconds Mean time from when the worker took a request until its task ran.\n");
+    out.push_str("# TYPE netanvil_task_delay_mean_nanoseconds gauge\n");
     out.push_str(&format!(
-        "netanvil_dispatch_gap_mean_nanoseconds{label} {}\n",
-        s.dispatch_gap_mean_ns
+        "netanvil_task_delay_mean_nanoseconds{label} {}\n",
+        s.task_delay_mean_ns
     ));
 
-    out.push_str("# HELP netanvil_dispatch_gap_max_nanoseconds Max dispatch gap this window.\n");
-    out.push_str("# TYPE netanvil_dispatch_gap_max_nanoseconds gauge\n");
+    out.push_str("# HELP netanvil_task_delay_max_nanoseconds Max time from when the worker took a request until its task ran, this window.\n");
+    out.push_str("# TYPE netanvil_task_delay_max_nanoseconds gauge\n");
     out.push_str(&format!(
-        "netanvil_dispatch_gap_max_nanoseconds{label} {}\n",
-        s.dispatch_gap_max_ns
+        "netanvil_task_delay_max_nanoseconds{label} {}\n",
+        s.task_delay_max_ns
     ));
 
-    out.push_str("# HELP netanvil_scheduling_delay_mean_nanoseconds Mean total scheduling delay (intended to dispatch).\n");
+    out.push_str("# HELP netanvil_scheduling_delay_mean_nanoseconds Mean total scheduling delay (due to started).\n");
     out.push_str("# TYPE netanvil_scheduling_delay_mean_nanoseconds gauge\n");
     out.push_str(&format!(
         "netanvil_scheduling_delay_mean_nanoseconds{label} {}\n",
@@ -235,8 +235,22 @@ pub(crate) fn exposition(state: &SharedState) -> String {
         s.scheduling_delay_max_ns
     ));
 
+    if let Some(lead) = s.handout_lead_mean_ns {
+        out.push_str("# HELP netanvil_handout_lead_mean_nanoseconds Mean time that requests were handed out before they were due (reserve of the timer thread, not a delay).\n");
+        out.push_str("# TYPE netanvil_handout_lead_mean_nanoseconds gauge\n");
+        out.push_str(&format!(
+            "netanvil_handout_lead_mean_nanoseconds{label} {lead}\n"
+        ));
+    }
+
     out.push_str(
-        "# HELP netanvil_rate_achievement Ratio of achieved to target RPS (1.0 = on target).\n",
+        "# HELP netanvil_spin_ratio Part of the workers' time spent polling for a due time (0-1). Spare time, not load.\n",
+    );
+    out.push_str("# TYPE netanvil_spin_ratio gauge\n");
+    out.push_str(&format!("netanvil_spin_ratio{label} {:.4}\n", s.spin_ratio));
+
+    out.push_str(
+        "# HELP netanvil_rate_achievement Completed requests relative to those that were due (1.0 = all, even if late).\n",
     );
     out.push_str("# TYPE netanvil_rate_achievement gauge\n");
     out.push_str(&format!(

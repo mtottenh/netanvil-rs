@@ -11,6 +11,10 @@
 //! the timer thread drops and counts them, instead of piling up tasks that
 //! never get to execute. Metrics are reported on a fixed cadence that depends
 //! on neither the arrival of requests nor the absence of overload.
+//!
+//! Requests arrive before they are due. The worker starts each one by its own
+//! clock, so nobody has to wake it at the right moment. Until then they stay in
+//! the channel, all but the next one. See [`spin`](crate::spin) for how it waits.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -28,9 +32,12 @@ use netanvil_types::{
 };
 
 use crate::command::{ScheduledRequest, WorkerControl};
+use crate::handle::ThreadEvent;
 use crate::in_flight::{InFlightLimit, OwnedPermit};
+use crate::poller::Poller;
 use crate::request_tasks::{Panic, RequestTasks};
-use crate::timer_thread::SendPermit;
+use crate::spin::Spin;
+use crate::timer_thread::{SendPermit, HANDOUT_LEAD};
 
 /// Limits on one batch of requests started without giving way to the runtime.
 /// The time keeps running requests responsive. The count matches how many tasks
@@ -71,6 +78,11 @@ pub struct IoWorkerConfig {
     pub drain_timeout: Duration,
     /// The permit that the timer thread follows, to return what is not sent.
     pub permit: Option<SendPermit>,
+    /// Whether the worker may poll shortly before a request is due, if it has the
+    /// time. Only right if it has a CPU of its own.
+    pub spin: bool,
+    /// Told once the worker has all it needs, such as its open files.
+    pub ready_tx: Option<flume::Sender<ThreadEvent>>,
 }
 
 /// Where a worker records its requests.
@@ -97,8 +109,8 @@ impl<M> WorkerMetrics<M> {
 /// entirely managed by the timer thread.
 ///
 /// When dispatch stops, already dispatched requests are completed within the
-/// drain timeout, except for those that are still queued when
-/// [`WorkerControl::AbandonQueued`] arrives. Whatever is unfinished then is
+/// drain timeout, except for those that have been queued for too long after
+/// [`WorkerControl::AbandonLate`]. Whatever is unfinished then is
 /// reported as abandoned in the final snapshot: every dispatched request ends
 /// up as completed, as an in-flight drop, or as abandoned.
 ///
@@ -108,7 +120,7 @@ impl<M> WorkerMetrics<M> {
 ///
 /// Before returning, unfinished requests are cancelled and connections closed.
 pub async fn io_worker_loop<G, T, E, M>(
-    config: IoWorkerConfig,
+    mut config: IoWorkerConfig,
     generator: G,
     transformer: Rc<T>,
     executor: Rc<E>,
@@ -142,7 +154,12 @@ pub async fn io_worker_loop<G, T, E, M>(
         tasks: tasks.clone(),
         send_permit: config.permit.clone(),
         request_seq: 0,
+        spin: Spin::new(config.spin, Instant::now()),
+        poller: Poller::new(),
     };
+    if let Some(ready_tx) = config.ready_tx.take() {
+        let _ = ready_tx.send(ThreadEvent::Ready);
+    }
     tracing::info!(core_id, "io worker starting");
     // Drops the worker, and with it the executor, however it ends.
     let outcome = catch_panic(pin!(worker.run(config))).await;
@@ -205,9 +222,27 @@ impl<'a> Inbox<'a> {
         }
     }
 
+    /// Take the next request, due or not.
     fn try_request(&mut self) -> Option<ScheduledRequest> {
         let pending = self.pending_request.take();
         pending.or_else(|| self.request_rx.try_recv().ok())
+    }
+
+    /// Take the next request if it is due. `clock` is a time in the past, and
+    /// brought up to date if that makes a difference.
+    fn try_due(&mut self, clock: &mut Instant) -> Option<ScheduledRequest> {
+        let due = self.next_due()?;
+        if due > *clock {
+            *clock = Instant::now();
+        }
+        (due <= *clock).then(|| self.try_request())?
+    }
+
+    /// When the next request is due, if there is one. Later requests are due
+    /// later: they come in the order of the schedule.
+    fn next_due(&mut self) -> Option<Instant> {
+        self.pending_request = self.try_request();
+        self.pending_request.as_ref().map(|r| r.intended_time)
     }
 
     fn try_control(&mut self) -> Option<WorkerControl> {
@@ -225,37 +260,40 @@ impl<'a> Inbox<'a> {
     }
 
     /// Sleep until a message arrives, a channel closes, the given time is
-    /// reached, a task fails, or nothing is in flight in `limit` any more.
+    /// reached, a task fails, or nothing is in flight in `limit` any more. While
+    /// a request is waiting for its time, others do not matter.
+    ///
+    /// Returns whether the time was the reason.
     async fn wait<R: 'static>(
         &mut self,
         until: Instant,
         limit: Option<&InFlightLimit>,
         tasks: &RequestTasks<R>,
-    ) {
+    ) -> bool {
         let mut request = pin!(self.request_rx.recv_async());
         let mut control = pin!(self.control_rx.recv_async());
         let mut timer = pin!(compio::time::sleep_until(until));
 
         poll_fn(|cx| {
-            if self.requests_open {
+            if self.requests_open && self.pending_request.is_none() {
                 if let Poll::Ready(result) = request.as_mut().poll(cx) {
                     self.requests_open = result.is_ok();
                     self.pending_request = result.ok();
-                    return Poll::Ready(());
+                    return Poll::Ready(false);
                 }
             }
             if self.control_open {
                 if let Poll::Ready(result) = control.as_mut().poll(cx) {
                     self.control_open = result.is_ok();
                     self.pending_control = result.ok();
-                    return Poll::Ready(());
+                    return Poll::Ready(false);
                 }
             }
             if tasks.poll_failed(cx).is_ready() || limit.is_some_and(|l| l.poll_idle(cx).is_ready())
             {
-                return Poll::Ready(());
+                return Poll::Ready(false);
             }
-            timer.as_mut().poll(cx)
+            timer.as_mut().poll(cx).map(|()| true)
         })
         .await
     }
@@ -351,6 +389,8 @@ struct Worker<G: RequestGenerator, T, E, M> {
     tasks: Rc<RequestTasks<Request<G::Spec, E, M>>>,
     send_permit: Option<SendPermit>,
     request_seq: u64,
+    spin: Spin,
+    poller: Poller,
 }
 
 impl<G, T, E, M> Worker<G, T, E, M>
@@ -365,7 +405,7 @@ where
         let mut next_report = Instant::now() + config.metrics_interval;
         // Set once dispatch has stopped.
         let mut drain_deadline: Option<Instant> = None;
-        let mut abandon_queued = false;
+        let mut abandon_late = false;
         // Requests that were never started: of the warmup, and measured.
         let mut unstarted = [0, 0];
         let mut aborted = false;
@@ -396,12 +436,15 @@ where
                     WorkerControl::UpdateMetadata(headers) => {
                         self.transformer.update_metadata(headers)
                     }
-                    WorkerControl::AbandonQueued => abandon_queued = true,
-                    WorkerControl::Stop => {
+                    WorkerControl::AbandonLate => abandon_late = true,
+                    WorkerControl::Stop { at } => {
                         // The timer thread sends this after its last request, so
                         // what is left to do is already in the channel.
                         inbox.requests_open = false;
-                        drain_deadline.get_or_insert_with(|| Instant::now() + config.drain_timeout);
+                        // The last ones may not be due yet. They count, so they
+                        // have to be sent, however short the timeout is.
+                        let last_due = Instant::now().max(at + HANDOUT_LEAD);
+                        drain_deadline.get_or_insert(last_due + config.drain_timeout);
                     }
                     WorkerControl::Abort => {
                         drain_deadline = Some(Instant::now());
@@ -410,8 +453,11 @@ where
                 }
             }
 
-            if abandon_queued {
-                self.abandon_queued(&mut inbox, &mut unstarted);
+            if abandon_late {
+                let late = Instant::now() - HANDOUT_LEAD;
+                while inbox.next_due().is_some_and(|due| due < late) {
+                    self.abandon_next(&mut inbox, &mut unstarted);
+                }
             }
 
             let now = Instant::now();
@@ -450,8 +496,9 @@ where
                 if let Some(targets) = new_targets.take() {
                     self.executor.update_targets(&targets);
                 }
+                let mut clock = now;
                 for _ in 0..MAX_BATCH {
-                    let Some(request) = inbox.try_request() else {
+                    let Some(request) = inbox.try_due(&mut clock) else {
                         break;
                     };
                     self.start_request(request);
@@ -461,17 +508,25 @@ where
                 }
             }
 
-            if inbox.has_request() || new_targets.is_some() {
-                yield_now().await;
+            let next_due = inbox.next_due();
+            let now = Instant::now();
+            let get_ready_at = next_due.map(|due| self.spin.wake_for(due, now));
+            if new_targets.is_some() || next_due.is_some_and(|due| due <= now) {
+                self.poller.poll().await;
+            } else if let Some(due) = next_due.filter(|_| get_ready_at <= Some(now)) {
+                let poll = self.poller.poll();
+                self.spin.turn(due, now, poll).await;
             } else {
                 let warmup_end = self.measure_from.filter(|_| self.warming_up);
-                let wake_at = [drain_deadline, warmup_end]
+                let wake_at = [drain_deadline, warmup_end, get_ready_at]
                     .into_iter()
                     .flatten()
                     .fold(next_report, Instant::min);
                 // Once no more requests can arrive, the last completion matters too.
                 let limit = inbox.is_finished().then_some(&*self.limit);
-                inbox.wait(wake_at, limit, &self.tasks).await;
+                if inbox.wait(wake_at, limit, &self.tasks).await {
+                    self.spin.woke_up(wake_at, Instant::now());
+                }
             }
             if inbox.is_finished() {
                 drain_deadline.get_or_insert_with(|| Instant::now() + config.drain_timeout);
@@ -483,7 +538,7 @@ where
         // Nothing else has to run on this thread any more, so it may wait.
         self.event_recorder.finish();
 
-        self.abandon_queued(&mut inbox, &mut unstarted);
+        while self.abandon_next(&mut inbox, &mut unstarted) {}
         let abandoned = [
             self.outstanding(true) + unstarted[0],
             self.outstanding(false) + unstarted[1],
@@ -511,11 +566,13 @@ where
         self.report(&config.metrics_tx, abandoned);
     }
 
-    /// Count the queued requests without starting them.
-    fn abandon_queued(&self, inbox: &mut Inbox, unstarted: &mut [u64; 2]) {
-        while let Some(request) = inbox.try_request() {
-            unstarted[usize::from(!self.is_warmup(&request))] += 1;
+    /// Count the next request without starting it, if there is one.
+    fn abandon_next(&self, inbox: &mut Inbox, unstarted: &mut [u64; 2]) -> bool {
+        let next = inbox.try_request();
+        if let Some(request) = &next {
+            unstarted[usize::from(!self.is_warmup(request))] += 1;
         }
+        next.is_some()
     }
 
     /// Whether the request belongs to the warmup. That depends on when it was
@@ -643,6 +700,11 @@ where
             snapshot.in_flight_capacity = self.limit.capacity().unwrap_or(0) as u64;
             snapshot.abandoned_requests = abandoned[usize::from(!warmup)];
             snapshot.warmup = warmup;
+            if warmup == self.warming_up {
+                snapshot.spin_ns = self.spin.take_spent().as_nanos() as u64;
+                let window = snapshot.window_end - snapshot.window_start;
+                snapshot.worker_ns = window.as_nanos() as u64;
+            }
             if !warmup {
                 // The event log covers the warmup, too.
                 snapshot.counts.event_log_drops = self.event_recorder.take_lost();
@@ -651,23 +713,6 @@ where
             let _ = tx.send(snapshot);
         }
     }
-}
-
-/// Let the runtime run other tasks and process I/O completions once.
-///
-/// `sleep(Duration::ZERO)` does not do this: compio completes it on the first
-/// poll, without ever leaving the current task.
-async fn yield_now() {
-    let mut yielded = false;
-    poll_fn(|cx| {
-        if yielded {
-            return Poll::Ready(());
-        }
-        yielded = true;
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    })
-    .await
 }
 
 /// Await a future, returning the payload if it panics.

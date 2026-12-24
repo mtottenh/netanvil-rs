@@ -34,6 +34,12 @@ impl PluginHttpRequestSpec {
         let method = self.method.to_uppercase().parse().map_err(|_| {
             PluginError::InvalidResponse(format!("invalid HTTP method '{}'", self.method))
         })?;
+        if !has_http_scheme(&self.url) {
+            return Err(PluginError::InvalidResponse(format!(
+                "'url' has to begin with http:// or https://, got '{}'",
+                self.url
+            )));
+        }
         Ok(netanvil_types::HttpRequestSpec {
             method,
             url: self.url,
@@ -42,6 +48,15 @@ impl PluginHttpRequestSpec {
             ..Default::default()
         })
     }
+}
+
+/// Whether a URL says that it is one for HTTP. A look at its beginning: the
+/// client parses it, and remembers the result.
+pub(crate) fn has_http_scheme(url: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    })
 }
 
 impl From<&netanvil_types::RequestContext> for PluginRequestContext {

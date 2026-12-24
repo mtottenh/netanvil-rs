@@ -469,10 +469,16 @@ fn address(request: &mut HttpRequest, target: &Target, is_h2: bool) -> Result<()
     } else {
         target.request_target.clone()
     };
-    // Always there, so that a server never has to guess whether a body follows.
+    // As curl and browsers do: an empty body is only announced for the methods
+    // whose requests usually have one, which a server may insist on.
     let length = request.body().size_hint().exact().unwrap_or(0);
+    let has_content = length > 0
+        || matches!(
+            *request.method(),
+            Method::POST | Method::PUT | Method::PATCH
+        );
     let headers = request.headers_mut();
-    if !headers.contains_key(TRANSFER_ENCODING) {
+    if has_content && !headers.contains_key(TRANSFER_ENCODING) {
         headers
             .entry(CONTENT_LENGTH)
             .or_insert_with(|| match length {

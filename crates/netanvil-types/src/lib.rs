@@ -55,8 +55,8 @@ pub use parse::ParseError;
 pub use placement::Placement;
 pub use redis_spec::RedisRequestSpec;
 pub use request::{
-    ClientError, ExecutionError, ExecutionResult, HttpRequestSpec, LatencyEvidence, Outcome,
-    ProtocolSpec, RequestContext, TimingBreakdown,
+    ClientError, Delays, ExecutionError, ExecutionResult, HttpRequestSpec, LatencyEvidence,
+    Outcome, ProtocolSpec, RequestContext, TimingBreakdown,
 };
 pub use signal::{read_answer, SignalStore, MAX_SIGNAL_BYTES, SIGNAL_LIFETIME};
 pub use spec::{RateSpecConfig, SpecError, TestSpec};

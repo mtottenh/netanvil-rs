@@ -61,12 +61,13 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
     /// 0 means only transport errors count (error field set).
     error_status_threshold: u16,
     // Decomposed scheduling delay tracking (per-window, reset on snapshot).
-    timer_lag_sum_ns: Cell<u64>,
-    timer_lag_max_ns: Cell<u64>,
-    channel_transit_sum_ns: Cell<u64>,
-    channel_transit_max_ns: Cell<u64>,
-    dispatch_gap_sum_ns: Cell<u64>,
-    dispatch_gap_max_ns: Cell<u64>,
+    handout_lead_sum_ns: Cell<u64>,
+    timer_delay_sum_ns: Cell<u64>,
+    timer_delay_max_ns: Cell<u64>,
+    worker_delay_sum_ns: Cell<u64>,
+    worker_delay_max_ns: Cell<u64>,
+    task_delay_sum_ns: Cell<u64>,
+    task_delay_max_ns: Cell<u64>,
     total_delay_sum_ns: Cell<u64>,
     total_delay_max_ns: Cell<u64>,
     total_delay_count_over_1ms: Cell<u64>,
@@ -142,12 +143,13 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
             counts: Cell::default(),
             window_start: Cell::new(Instant::now()),
             error_status_threshold,
-            timer_lag_sum_ns: Cell::new(0),
-            timer_lag_max_ns: Cell::new(0),
-            channel_transit_sum_ns: Cell::new(0),
-            channel_transit_max_ns: Cell::new(0),
-            dispatch_gap_sum_ns: Cell::new(0),
-            dispatch_gap_max_ns: Cell::new(0),
+            handout_lead_sum_ns: Cell::new(0),
+            timer_delay_sum_ns: Cell::new(0),
+            timer_delay_max_ns: Cell::new(0),
+            worker_delay_sum_ns: Cell::new(0),
+            worker_delay_max_ns: Cell::new(0),
+            task_delay_sum_ns: Cell::new(0),
+            task_delay_max_ns: Cell::new(0),
             total_delay_sum_ns: Cell::new(0),
             total_delay_max_ns: Cell::new(0),
             total_delay_count_over_1ms: Cell::new(0),
@@ -189,37 +191,31 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
     /// something about the client, so it counts whatever the outcome was.
     /// Returns the total delay from intended time to start of execution.
     fn record_scheduling_delay(&self, result: &ExecutionResult) -> u64 {
-        let timer_lag_ns = result
-            .sent_time
-            .saturating_duration_since(result.intended_time)
-            .as_nanos() as u64;
-        let channel_transit_ns = result
-            .actual_time
-            .saturating_duration_since(result.sent_time)
-            .as_nanos() as u64;
-        let dispatch_gap_ns = result
-            .dispatch_time
-            .saturating_duration_since(result.actual_time)
-            .as_nanos() as u64;
+        let delays = result.delays();
+        let timer_delay_ns = delays.timer.as_nanos() as u64;
+        let worker_delay_ns = delays.worker.as_nanos() as u64;
+        let task_delay_ns = delays.task.as_nanos() as u64;
+        self.handout_lead_sum_ns
+            .set(self.handout_lead_sum_ns.get() + result.handout_lead().as_nanos() as u64);
         let total_delay_ns = result
             .dispatch_time
             .saturating_duration_since(result.intended_time)
             .as_nanos() as u64;
 
-        self.timer_lag_sum_ns
-            .set(self.timer_lag_sum_ns.get() + timer_lag_ns);
-        if timer_lag_ns > self.timer_lag_max_ns.get() {
-            self.timer_lag_max_ns.set(timer_lag_ns);
+        self.timer_delay_sum_ns
+            .set(self.timer_delay_sum_ns.get() + timer_delay_ns);
+        if timer_delay_ns > self.timer_delay_max_ns.get() {
+            self.timer_delay_max_ns.set(timer_delay_ns);
         }
-        self.channel_transit_sum_ns
-            .set(self.channel_transit_sum_ns.get() + channel_transit_ns);
-        if channel_transit_ns > self.channel_transit_max_ns.get() {
-            self.channel_transit_max_ns.set(channel_transit_ns);
+        self.worker_delay_sum_ns
+            .set(self.worker_delay_sum_ns.get() + worker_delay_ns);
+        if worker_delay_ns > self.worker_delay_max_ns.get() {
+            self.worker_delay_max_ns.set(worker_delay_ns);
         }
-        self.dispatch_gap_sum_ns
-            .set(self.dispatch_gap_sum_ns.get() + dispatch_gap_ns);
-        if dispatch_gap_ns > self.dispatch_gap_max_ns.get() {
-            self.dispatch_gap_max_ns.set(dispatch_gap_ns);
+        self.task_delay_sum_ns
+            .set(self.task_delay_sum_ns.get() + task_delay_ns);
+        if task_delay_ns > self.task_delay_max_ns.get() {
+            self.task_delay_max_ns.set(task_delay_ns);
         }
         self.total_delay_sum_ns
             .set(self.total_delay_sum_ns.get() + total_delay_ns);
@@ -416,12 +412,16 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             counts: self.counts.take(),
             window_start: self.window_start.get(),
             window_end: now,
-            timer_lag_sum_ns: self.timer_lag_sum_ns.get(),
-            timer_lag_max_ns: self.timer_lag_max_ns.get(),
-            channel_transit_sum_ns: self.channel_transit_sum_ns.get(),
-            channel_transit_max_ns: self.channel_transit_max_ns.get(),
-            dispatch_gap_sum_ns: self.dispatch_gap_sum_ns.get(),
-            dispatch_gap_max_ns: self.dispatch_gap_max_ns.get(),
+            handout_lead_sum_ns: self.handout_lead_sum_ns.get(),
+            // Only the worker knows these two.
+            spin_ns: 0,
+            worker_ns: 0,
+            timer_delay_sum_ns: self.timer_delay_sum_ns.get(),
+            timer_delay_max_ns: self.timer_delay_max_ns.get(),
+            worker_delay_sum_ns: self.worker_delay_sum_ns.get(),
+            worker_delay_max_ns: self.worker_delay_max_ns.get(),
+            task_delay_sum_ns: self.task_delay_sum_ns.get(),
+            task_delay_max_ns: self.task_delay_max_ns.get(),
             total_delay_sum_ns: self.total_delay_sum_ns.get(),
             total_delay_max_ns: self.total_delay_max_ns.get(),
             total_delay_count_over_1ms: self.total_delay_count_over_1ms.get(),
@@ -452,12 +452,13 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
 
         // Reset for next window
         self.window_start.set(now);
-        self.timer_lag_sum_ns.set(0);
-        self.timer_lag_max_ns.set(0);
-        self.channel_transit_sum_ns.set(0);
-        self.channel_transit_max_ns.set(0);
-        self.dispatch_gap_sum_ns.set(0);
-        self.dispatch_gap_max_ns.set(0);
+        self.handout_lead_sum_ns.set(0);
+        self.timer_delay_sum_ns.set(0);
+        self.timer_delay_max_ns.set(0);
+        self.worker_delay_sum_ns.set(0);
+        self.worker_delay_max_ns.set(0);
+        self.task_delay_sum_ns.set(0);
+        self.task_delay_max_ns.set(0);
         self.total_delay_sum_ns.set(0);
         self.total_delay_max_ns.set(0);
         self.total_delay_count_over_1ms.set(0);

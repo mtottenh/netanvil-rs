@@ -100,6 +100,11 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 	agent. Default: _0_. Which CPUs they are is up to each agent, see
 	*--cpu-layout* in *netanvil-cli-agent*(1).
 
+*--no-spin*
+	Workers never poll while waiting for the next request. Saves CPU time, but
+	requests start later, by the time it takes a worker to wake up. When to use
+	it: see *netanvil-cli-test*(1).
+
 *--timeout* _DURATION_
 	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.
 
@@ -224,7 +229,8 @@ with the state of each agent, and exits with status 1.
 When it is interrupted with Ctrl-C or SIGTERM, *leader* stops the agents, waits for
 outstanding requests until *--drain-timeout*, prints the result and exits with
 status 1. A second time, it exits at once, but the agents still wait for these
-requests. *POST /stop* on an agent frees it earlier, see *netanvil-cli-agent*(1).
+requests. *POST /stop* on an agent frees it earlier, but only the second one if the
+agent is waiting already, see *netanvil-cli-agent*(1).
 
 Agents stop by themselves if the leader disappears: after the same time
 without contact (10.5 seconds by default), and then they wait for outstanding requests as well.

@@ -125,6 +125,9 @@ pub struct TestResult {
     /// another one.
     #[serde(skip)]
     pub received_on_cpu: (u64, u64),
+    /// How many I/O workers sent the requests.
+    #[serde(skip)]
+    pub workers: usize,
     /// The counters above, for merging with other results.
     #[serde(skip)]
     pub counts: Counts,
@@ -138,6 +141,7 @@ impl TestResult {
     pub(crate) fn new(
         total: &AggregateMetrics,
         duration: Duration,
+        workers: usize,
         saturation: SaturationInfo,
         stuck_threads: usize,
         incomplete: Option<String>,
@@ -192,6 +196,7 @@ impl TestResult {
             saturation,
             warnings: Vec::new(),
             received_on_cpu: (total.cpu_affinity_hits(), total.cpu_affinity_misses()),
+            workers,
             counts,
             histograms: histograms.clone(),
         }

@@ -96,6 +96,28 @@ to get the old number, which was the number of CPUs minus 2.
   the result so far, and ends with 1. It used to end at once, and the agents went on
   without it. Interrupt it twice for that.
 
+### Names of delays
+
+A request is now handed to its worker shortly before it is due, so these figures
+mean something else than before. They are in the `saturation` part of JSON
+results and reports, in the metrics for Prometheus, and in the event log.
+
+| Before | Now | Meaning |
+|---|---|---|
+| `timer_lag_mean_ns`, `timer_lag_max_ns` | `timer_delay_mean_ns`, `timer_delay_max_ns` | handed to the worker after it was due. Normally 0 |
+| `channel_transit_mean_ns`, `channel_transit_max_ns` | `worker_delay_mean_ns`, `worker_delay_max_ns` | due and handed out, but the worker was asleep or busy |
+| `dispatch_gap_mean_ns`, `dispatch_gap_max_ns` | `task_delay_mean_ns`, `task_delay_max_ns` | from then until the request started |
+| `netanvil_timer_lag_*_nanoseconds`, `netanvil_channel_transit_*_nanoseconds`, `netanvil_dispatch_gap_*_nanoseconds` | `netanvil_timer_delay_*_nanoseconds`, `netanvil_worker_delay_*_nanoseconds`, `netanvil_task_delay_*_nanoseconds` | the same |
+| `timer_lag_us`, `channel_transit_us`, `dispatch_gap_us` (event log) | `timer_delay_us`, `worker_delay_us`, `task_delay_us` | the same |
+
+A new rate and the end of the test take effect up to a millisecond later than
+before. Workers now poll shortly before a request is due unless they are short
+of CPU time. `--no-spin` turns that off, which is better if the target runs on the
+same CPUs.
+
+`scheduling_delay` has its old name and meaning. For each request, it is the sum of
+these three, and so are the means, but not the maxima.
+
 ### Arguments
 
 | Before | Now |
@@ -155,6 +177,10 @@ payload and size are errors, as such a test would transfer nothing.
 HTTP methods in lower case, such as `--method get`, are errors. They were sent as
 they are, and `get` is not `GET` for a server.
 
+Over HTTP/1.1, a request without a body has no `Content-Length: 0` any more, except
+for `POST`, `PUT` and `PATCH`. Over HTTP/2, `OPTIONS`, `TRACE` and methods of your
+own still carry it.
+
 ### Plugins
 
 - **Plugins have limits**: 10 seconds to load, 1 second for each call and 128 MiB of
@@ -172,6 +198,20 @@ they are, and `get` is not `GET` for a server.
 - **A request that a plugin cannot generate is not sent.** It used to be replaced by
   another one, or took default values for fields of the wrong type. Now it is a
   generator error, which counts as failed for `--require`.
+- **What a plugin gets wrong is an error, not ignored.** That is a field that does not
+  exist, such as `header` for `headers`, in a request, in `response_config()`, and in
+  the configuration of a hybrid plugin. A `url`, and every URL pattern of a hybrid
+  plugin, has to begin with `http://` or `https://`. The message names the field,
+  and in `headers` also the header or the entry.
+- **A list with a gap is an error in Lua**, such as `{ a, nil, b }`, which an
+  expression like `cond and x or nil` in the middle of a list gives. It used to end
+  at the gap. This applies to lists of headers, of `args` of Redis and of URL
+  patterns. Add entries with `table.insert` instead.
+- A Rhai plugin that defines `generate`, `init`, `update_targets`, `on_response` or
+  `response_config` only with another number of parameters no longer loads. Such a
+  function was never called.
+- `headers` can also be a map, such as `{ ["X-User"] = "1" }`. Requests with such a
+  table were sent without these headers.
 - `weight` in hybrid plugins has an effect. All patterns were used equally often.
 - A plugin that does not stop costs the test its success, but no longer its result:
   see `stuck_threads`.

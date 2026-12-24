@@ -2741,6 +2741,7 @@ dependencies = [
  "rand 0.8.8",
  "serde_json",
  "serial_test",
+ "slab",
  "socket2",
  "tracing",
  "tracing-subscriber",

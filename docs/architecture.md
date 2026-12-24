@@ -190,6 +190,10 @@ take some from it unnoticed. It does not know either that polling slows down the
 other hyperthread of its core, or uses power that other cores need to run faster.
 `--no-spin` is the right choice in these cases.
 
+In a measurement with one worker on a quiet machine, the median lateness was 1 to 2 us
+with polling. Without, it was about 40 us at 2,000 requests/s, 20 us at 10,000 and
+20,000, and 11 us at 40,000, where the worker hardly sleeps.
+
 **One timer thread for all workers** hands requests out through `flume` channels, which
 use a mutex. A lock-free ring per worker could be faster, but the channel is not what
 sets the limit at usual sizes. Handing out to 64 workers at 40,000 requests/s each was

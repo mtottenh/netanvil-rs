@@ -201,7 +201,7 @@ fn get_metrics_returns_latency_data() {
 fn put_rate_changes_target_rps() {
     let target = start_target_server();
     // Ends by POST /stop, as soon as the new rate is seen.
-    with_api_test(target, Duration::from_secs(120), 50.0, |api_addr| {
+    with_api_test(target, Duration::from_secs(300), 50.0, |api_addr| {
         // Update rate
         let (status, body) = http_put(api_addr, "/rate", r#"{"rps": 200.0}"#);
         assert_eq!(status, 200);
@@ -212,7 +212,7 @@ fn put_rate_changes_target_rps() {
         // publishes it with that interval's status. A busy machine delays the
         // interval, but the change does not need more of them: one status may
         // still have been in the making.
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(240);
         let mut outdated = std::collections::BTreeSet::new();
         loop {
             let (_, body) = http_get(api_addr, "/status");

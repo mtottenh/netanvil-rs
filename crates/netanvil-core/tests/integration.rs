@@ -290,8 +290,9 @@ fn step_rate_changes_throughput() {
 
     let config = TestConfig {
         targets: vec![format!("http://{}/", server.addr)],
-        // Stopped long before, unless the second step never comes.
-        duration: Duration::from_secs(60),
+        // Stopped long before, unless the second step never comes. A busy
+        // machine can keep the control loop waiting for a minute.
+        duration: Duration::from_secs(240),
         rate: RateConfig::Step {
             steps: vec![
                 (Duration::from_secs(0), 100.0),

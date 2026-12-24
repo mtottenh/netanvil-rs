@@ -456,6 +456,7 @@ where
         };
         let Some(permit) = self.limit.try_acquire() else {
             phase.drops += 1;
+            self.executor.in_flight_limit_reached();
             self.not_sent(&request);
             return;
         };

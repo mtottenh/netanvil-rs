@@ -145,8 +145,8 @@ they are, and `get` is not `GET` for a server.
     command line. The size of the messages in `echo` is that of the payload, so
     leave the sizes at 0. In `rr` and `crr`, `payload_hex` needs a `request_size`:
     without one, nothing of the payload would be sent.
-  - UDP: `max_sockets`, and a `loss_timeout` other than 1 second, with `sequenced`
-    matching or without `expect_response`.
+  - UDP: `max_sockets` with `sequenced` matching, and without `expect_response` also a
+    `loss_timeout` other than 1 second.
 - A `control_interval` below one second is refused as well, and so is 0 for
   `max_requests`, `autostop_threshold`, `refusestop_threshold` and `target_bytes`.
 - Agents refuse `criteria` in `POST /test/start`, as they do not judge results. A

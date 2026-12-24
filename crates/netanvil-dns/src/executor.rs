@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use compio::buf::BufResult;
 use compio::io::AsyncWriteExt;
+use compio::net::TcpStream;
 use futures::future::{select, Either};
 use netanvil_net::{
-    classify_io, Attempt, BufferCache, ConnectOptions, ExclusiveSocket, Lease, StreamReader,
-    UdpSockets, DEFAULT_MAX_SOCKETS,
+    classify_io, close_socket, connect, Attempt, BufferCache, ConnectOptions, ExclusiveSocket,
+    Lease, StreamReader, UdpSockets, Vacancy, DEFAULT_MAX_SOCKETS,
 };
 use netanvil_types::dns_spec::DnsRequestSpec;
 use netanvil_types::request::{ClientError, ExecutionError, ExecutionResult, RequestContext};
@@ -142,9 +143,29 @@ impl RequestExecutor for DnsExecutor {
         self.sockets.reclaimer().set_in_flight_limit(limit);
     }
 
+    fn in_flight_limit_reached(&self) {
+        self.sockets.in_flight_limit_reached();
+    }
+
     fn update_targets(&self, targets: &Targets) {
         self.sockets
             .retain(|server| targets.addrs().contains(server));
+    }
+}
+
+/// A TCP connection in the slot of a UDP socket.
+struct TcpRetry {
+    stream: TcpStream,
+    slot: Option<Vacancy<SocketAddr, ExclusiveSocket>>,
+}
+
+impl Drop for TcpRetry {
+    fn drop(&mut self) {
+        // Closed once nothing else refers to it, which is after this.
+        let closing = close_socket(self.stream.clone());
+        if let Some(slot) = self.slot.take() {
+            slot.free_after(closing);
+        }
     }
 }
 
@@ -158,9 +179,9 @@ impl DnsExecutor {
                 return Err(ExecutionError::Protocol("response truncated".into()));
             }
             // The TCP connection takes the place of the UDP socket.
-            let _slot = slot.close().await;
+            let slot = slot.close().await;
             self.sockets.serve_waiting();
-            response = self.over_tcp(spec, &query, attempt).await?;
+            response = self.over_tcp(spec, &query, slot, attempt).await?;
         } else {
             drop(slot);
             self.sockets.serve_waiting();
@@ -184,10 +205,12 @@ impl DnsExecutor {
         attempt: &Attempt,
     ) -> Result<(Response, Vec<u8>, Lease<SocketAddr, ExclusiveSocket>), ExecutionError> {
         let mut lease = self.sockets.acquire(spec.server, attempt).await?;
-        let ExclusiveSocket { socket, waiting } = lease.conn();
+        let ExclusiveSocket {
+            socket, waiting, ..
+        } = lease.conn();
         let BufResult(result, query) = socket.send(query).await;
         attempt.sent(result.map_err(|e| classify_io("send", e))? as u64);
-        let sent = self.counter.sent();
+        let sent = self.counter.sent(attempt);
         let mut give_up = self.sockets.reclaimer().sent(waiting);
 
         let mut buf = self.receive_buffers.take();
@@ -201,7 +224,13 @@ impl DnsExecutor {
             };
             let BufResult(result, returned) = received;
             buf = returned;
-            let len = result.map_err(|e| classify_io("receive", e))?;
+            let len = match result {
+                Ok(len) => len,
+                Err(e) => {
+                    sent.lost();
+                    return Err(classify_io("receive", e));
+                }
+            };
             match wire::check_response(&query, &buf[..len]) {
                 Ok(response) => {
                     sent.answered();
@@ -220,13 +249,17 @@ impl DnsExecutor {
         &self,
         spec: &DnsRequestSpec,
         query: &[u8],
+        slot: Vacancy<SocketAddr, ExclusiveSocket>,
         attempt: &Attempt,
     ) -> Result<Response, ExecutionError> {
         let connecting = Instant::now();
-        let mut stream =
-            self.connect.connect_tcp(spec.server).await.map_err(|e| {
-                ExecutionError::Protocol(format!("connect for retry over TCP: {e}"))
-            })?;
+        let failed = |e| ExecutionError::Protocol(format!("connect for retry over TCP: {e}"));
+        let mut retry = TcpRetry {
+            stream: self.connect.tcp_socket(spec.server).map_err(failed)?,
+            slot: Some(slot),
+        };
+        let stream = &mut retry.stream;
+        connect(stream, spec.server).await.map_err(failed)?;
         attempt.connected(connecting.elapsed());
 
         // Names are limited to 255 bytes, so queries are far below 64 KiB.
@@ -239,9 +272,9 @@ impl DnsExecutor {
 
         let mut reader = StreamReader::new();
         let response = async {
-            let prefix = reader.take(&mut stream, 2).await?;
+            let prefix = reader.take(stream, 2).await?;
             let len = u16::from_be_bytes([prefix[0], prefix[1]]);
-            reader.take(&mut stream, len.into()).await
+            reader.take(stream, len.into()).await
         };
         let response = response.await.map_err(|e| classify_io("read", e))?;
         attempt.received(2 + response.len() as u64);

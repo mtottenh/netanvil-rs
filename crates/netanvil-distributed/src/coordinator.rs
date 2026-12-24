@@ -1399,7 +1399,7 @@ fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
         duration_secs: (report.elapsed_secs - warmup.as_secs_f64()).max(0.0),
         counts: report.measured,
         abandoned_requests: 0,
-        packets: PacketCounterDeltas::default(),
+        packets: report.packets,
         histograms,
         header_counts: report.header_counts.clone(),
         saturation: SaturationInfo {
@@ -1462,7 +1462,10 @@ mod tests {
             warmup: Some(warmup),
             ..Default::default()
         };
+        report.packets.sent = 80;
+        report.packets.lost = 9;
         let result = last_known_result(&report, Duration::from_secs(5));
+        assert_eq!(result.packets, report.packets);
         assert_eq!(result.duration_secs, 7.0);
         assert_eq!(result.counts.requests, 70);
         assert_eq!(result.histograms.response_time.len(), 70);

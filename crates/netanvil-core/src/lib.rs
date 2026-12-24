@@ -58,7 +58,7 @@ pub use controller::clock::{self, Clock, SystemClock, TestClock};
 pub use controller::trace::{JsonlTraceRecorder, TraceRecorder};
 pub use controller::{Arbiter, StaticRateController, StepRateController};
 pub use coordinator::{Coordinator, ProgressUpdate};
-pub use engine::{GenericTestBuilder, LayoutCallback, TestOptions};
+pub use engine::{GenericTestBuilder, LayoutCallback, OpenEventRecorders, TestOptions};
 pub use handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 pub use io_worker::{io_worker_loop, IoWorkerConfig};
 pub use leftover::{leftover_threads, THREAD_EXIT_TIMEOUT};

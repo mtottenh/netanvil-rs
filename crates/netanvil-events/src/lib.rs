@@ -15,7 +15,8 @@
 //!     .build();
 //!
 //! let anchor = TimeAnchor::now();
-//! let factory = schema.into_factory("/tmp/events".into(), anchor);
+//! // Creates a file for each of 4 cores.
+//! let factory = schema.into_factory("/tmp/events".into(), anchor, 4)?;
 //!
 //! // Per core:
 //! let recorder = factory(0); // core 0

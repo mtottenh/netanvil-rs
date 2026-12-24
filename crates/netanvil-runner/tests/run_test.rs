@@ -11,10 +11,10 @@ use netanvil_runner::allow_js_plugins;
 use netanvil_runner::{prepare, prepare_on, run, Hooks, Machine};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
-    ConnectionConfig, ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput, Placement,
-    PluginConfig, PluginType, ProtocolConfig, RateConfig, RedisProtocolConfig, Result,
-    SaturationAssessment, TcpFraming, TcpProtocolConfig, TcpTestMode, TestConfig,
-    UdpProtocolConfig, ValueDistribution,
+    ConnectionConfig, ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput,
+    NetAnvilError, Placement, PluginConfig, PluginType, ProtocolConfig, RateConfig,
+    RedisProtocolConfig, Result, SaturationAssessment, TcpFraming, TcpProtocolConfig, TcpTestMode,
+    TestConfig, UdpProtocolConfig, ValueDistribution,
 };
 
 /// Tests that generate load run one at a time: they expect every request to be
@@ -814,6 +814,7 @@ fn an_event_log_is_never_written_over() {
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let test = prepare(TestConfig {
+        num_cores: 2,
         event_log: Some(EventLogOutput {
             output_dir: dir.path().to_str().unwrap().into(),
             sample_rate: 1.0,
@@ -821,12 +822,17 @@ fn an_event_log_is_never_written_over() {
         ..config(&[url(&server, "http")], None)
     })
     .unwrap();
-    let log = dir.path().join("events_core_0.arrow");
+    let log = dir.path().join("events_core_1.arrow");
     std::fs::write(&log, "precious").unwrap();
 
-    let error = test.run(Hooks::default()).unwrap_err().to_string();
-    assert!(error.contains("events_core_0.arrow"), "{error}");
+    let error = test.run(Hooks::default()).unwrap_err();
+    assert!(matches!(error, NetAnvilError::Config(_)), "{error}");
+    let error = error.to_string();
+    assert!(error.contains("events_core_1.arrow"), "{error}");
+    assert!(error.contains("use another directory"), "{error}");
     assert_eq!(std::fs::read(&log).unwrap(), b"precious");
+    // The file that it had created for its first core is gone.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     assert!(server.requests().is_empty());
 }
 

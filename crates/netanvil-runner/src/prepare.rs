@@ -379,10 +379,8 @@ where
     }
 
     Ok(Box::new(move |hooks, on_layout| {
-        let recorder = hooks.event_recorder.or_else(|| {
-            let log = config.event_log.as_ref()?;
-            Some(event_log(log, protocol, config.error_status_threshold))
-        });
+        let threshold = config.error_status_threshold;
+        let log = config.event_log.clone();
         let mut builder = GenericTestBuilder::new(config, executor, generators, transformers)
             .on_layout(on_layout);
         if let Some(callback) = hooks.on_progress {
@@ -394,8 +392,12 @@ where
         if let Some(source) = hooks.pushed_signals {
             builder = builder.pushed_signal_source(source);
         }
-        if let Some(factory) = recorder {
+        if let Some(factory) = hooks.event_recorder {
             builder = builder.event_recorder_factory(factory);
+        } else if let Some(log) = log {
+            builder = builder.open_event_recorders(Box::new(move |cores| {
+                event_log(&log, protocol, threshold, cores)
+            }));
         }
         if let Some(tx) = hooks.ready {
             builder = builder.ready_signal(tx);
@@ -437,13 +439,23 @@ fn event_log(
     log: &EventLogOutput,
     protocol: Protocol,
     error_status_threshold: u16,
-) -> EventRecorderFactory {
+    cores: usize,
+) -> Result<EventRecorderFactory> {
     netanvil_events::EventSchemaBuilder::new(protocol.name())
         .with_errors(error_status_threshold)
         .with_all()
         .sample_rate(log.sample_rate)
         .build()
-        .into_factory(log.output_dir.clone(), netanvil_events::TimeAnchor::now())
+        .into_factory(
+            log.output_dir.clone(),
+            netanvil_events::TimeAnchor::now(),
+            cores,
+        )
+        .map_err(|e| {
+            // Another test may have been faster.
+            let has_a_log = prepare_log_dir(&log.output_dir).err();
+            has_a_log.unwrap_or_else(|| invalid(format!("cannot create the event log: {e}")))
+        })
 }
 
 fn invalid(message: impl Into<String>) -> NetAnvilError {

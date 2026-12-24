@@ -4,12 +4,14 @@
 //! Common columns (timing, bytes, errors) are opt-in via builder methods.
 //! Protocol-specific columns (response headers, constants) are added explicitly.
 
-use std::sync::Arc;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow_schema::{DataType, Field, Schema};
 
 use crate::anchor::TimeAnchor;
-use crate::recorder::ArrowEventRecorder;
+use crate::recorder::{file_name, ArrowEventRecorder};
 use crate::writer::EventWriter;
 
 /// Factory that creates per-core event recorders.
@@ -59,19 +61,66 @@ pub struct EventSchema {
 }
 
 impl EventSchema {
-    /// Create a factory that produces per-core `ArrowEventRecorder` instances,
-    /// which share one writer thread.
-    pub fn into_factory(self, output_dir: String, anchor: TimeAnchor) -> EventRecorderFactory {
+    /// Create the files of `cores` workers in `output_dir`, none of which may
+    /// exist yet, and a factory for their recorders, which share one writer
+    /// thread.
+    ///
+    /// All files are created here, so that a test that cannot have them all
+    /// ends before it starts and leaves none behind.
+    pub fn into_factory(
+        self,
+        output_dir: String,
+        anchor: TimeAnchor,
+        cores: usize,
+    ) -> std::io::Result<EventRecorderFactory> {
         let schema = Arc::new(self);
+        let files = LogFiles::create(Path::new(&output_dir), cores)?;
         // Not in the workers, whose CPU and priority it would inherit.
-        let writer = EventWriter::spawn();
-        Box::new(move |core_id| {
-            let writer = writer.as_ref().expect("start the event log thread");
+        let writer = EventWriter::spawn()?;
+        Ok(Box::new(move |core_id| {
+            let file = files.take(core_id);
             Box::new(
-                ArrowEventRecorder::new(core_id, &schema, &output_dir, anchor, writer)
+                ArrowEventRecorder::with_disk(core_id, &schema, Box::new(file), anchor, &writer)
                     .unwrap_or_else(|e| panic!("create event recorder for core {core_id}: {e}")),
             ) as Box<dyn netanvil_types::EventRecorder>
-        })
+        }))
+    }
+}
+
+/// The files of the workers, until their recorders take them. Those that none
+/// has taken are removed again.
+struct LogFiles(Mutex<Vec<(PathBuf, Option<File>)>>);
+
+impl LogFiles {
+    fn create(dir: &Path, cores: usize) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let files = Self(Mutex::default());
+        for core_id in 0..cores {
+            let path = dir.join(file_name(core_id));
+            let file = File::create_new(&path)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+            files.0.lock().unwrap().push((path, Some(file)));
+        }
+        Ok(files)
+    }
+
+    fn take(&self, core_id: usize) -> File {
+        let file = self.0.lock().unwrap()[core_id].1.take();
+        file.expect("one recorder for each core")
+    }
+}
+
+impl Drop for LogFiles {
+    fn drop(&mut self) {
+        // Also after a panic while the lock was held.
+        let files = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for (path, file) in files {
+            if file.is_some() {
+                if let Err(e) = std::fs::remove_file(&*path) {
+                    tracing::warn!("cannot remove the unused {}: {e}", path.display());
+                }
+            }
+        }
     }
 }
 

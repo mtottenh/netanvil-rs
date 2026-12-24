@@ -564,7 +564,7 @@ fn unusable_headers_are_refused() {
         ..config("udp", &udp, Some(ProtocolConfig::Udp(Default::default())))
     };
     for (test, name, expected) in [
-        (http_test, "bad name", "bad name"),
+        (http_test, "bad name", "invalid header name (header 1)"),
         (udp_test, "x-fine", "only supported for HTTP"),
     ] {
         assert_eq!(agent.start_test(&test).0, 200);

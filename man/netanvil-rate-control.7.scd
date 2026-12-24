@@ -7,7 +7,7 @@ netanvil-rate-control - rate control modes for netanvil-cli
 # DESCRIPTION
 
 *netanvil-cli* supports three rate control modes, selected via *--rate-mode*.
-Each mode decides, at every control interval (default 3s, minimum 1s), how many
+Each mode decides, at every control interval (default 3s), how many
 requests-per-second the I/O workers should target for the next interval. This
 page documents the conceptual model and all rate-related flags; see
 *netanvil-cli-test*(1) and *netanvil-cli-leader*(1) for the per-command
@@ -52,7 +52,7 @@ option uses a multiple of the warmup baseline as the limit, as _ramp_ did.
 	Default: _constant_.
 
 *--control-interval* _DURATION_
-	How often the rate is adjusted, at least 1s. Default: _3s_.
+	How often the rate is adjusted, from 1s to 60s. Default: _3s_.
 
 *--rate-config* _FILE_
 	Load a complete rate configuration from a JSON file. The file should
@@ -72,6 +72,13 @@ option uses a multiple of the warmup baseline as the limit, as _ramp_ did.
 	and drops to 200 RPS at t=10s. Offsets accept duration syntax
 	(_s_, _ms_, _m_).
 	A rate of 0 pauses the load until the next step.
+
+	The rate changes at these times, whatever *--control-interval* is. With
+	*netanvil-cli-leader*(1), each agent changes its rate when the message of
+	the leader arrives, so that is late by the latency of the network. An
+	agent that does not answer can delay a change for the others by up to two
+	seconds, until the leader gives it up. One that always answers just in
+	time, after almost a second, does so for the whole test. One that misses the message gets the next within a few seconds.
 
 # ADAPTIVE MODE
 

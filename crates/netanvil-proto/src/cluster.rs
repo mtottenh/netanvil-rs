@@ -279,6 +279,9 @@ pub struct WindowReport {
     /// Belong to `measured`.
     #[serde(default, skip_serializing_if = "HeaderCounts::is_empty")]
     pub header_counts: HeaderCounts,
+    /// Belong to `measured`.
+    #[serde(default)]
+    pub packets: PacketCounterDeltas,
     pub target_rps: f64,
     /// Smoothed over a few windows.
     pub current_rps: f64,

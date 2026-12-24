@@ -1,5 +1,6 @@
 //! Built-in HTTP request generator.
 
+use bytes::Bytes;
 use netanvil_types::target::Targets;
 use netanvil_types::{GenerateError, HttpRequestSpec, RequestContext, RequestGenerator};
 
@@ -10,7 +11,7 @@ use netanvil_types::{GenerateError, HttpRequestSpec, RequestContext, RequestGene
 pub struct SimpleGenerator {
     targets: Vec<String>,
     method: http::Method,
-    body: Option<Vec<u8>>,
+    body: Option<Bytes>,
     index: usize,
 }
 
@@ -26,7 +27,7 @@ impl SimpleGenerator {
     }
 
     /// Send this body with every request.
-    pub fn with_body(mut self, body: Option<Vec<u8>>) -> Self {
+    pub fn with_body(mut self, body: Option<Bytes>) -> Self {
         self.body = body;
         self
     }
@@ -45,8 +46,8 @@ impl RequestGenerator for SimpleGenerator {
         Ok(HttpRequestSpec {
             method: self.method.clone(),
             url,
-            headers: Vec::new(),
             body: self.body.clone(),
+            ..Default::default()
         })
     }
 
@@ -84,7 +85,7 @@ pub type HttpGeneratorFactory =
 pub fn generator_factory(
     targets: Vec<String>,
     method: http::Method,
-    body: Option<Vec<u8>>,
+    body: Option<Bytes>,
 ) -> HttpGeneratorFactory {
     Box::new(move |_core_id| {
         let generator = SimpleGenerator::new(targets.clone(), method.clone());

@@ -90,6 +90,44 @@ fn step_controller_stays_at_last_step_after_all_transitions() {
 }
 
 #[test]
+fn step_controller_knows_when_its_rate_changes() {
+    let clock = Arc::new(TestClock::new());
+    let start = clock.now();
+    let secs = Duration::from_secs;
+    let steps = vec![(secs(1), 10.0), (secs(2), 20.0), (secs(5), 50.0)];
+    let mut ctrl = StepRateController::new(steps, start, clock.clone()).unwrap();
+    // The first applies from the start.
+    assert_eq!(ctrl.next_change(), Some(start + secs(2)));
+    clock.advance(secs(1));
+    assert_eq!(ctrl.take_change(), None);
+    clock.advance(secs(1));
+    assert_eq!(ctrl.take_change(), Some(20.0));
+    assert_eq!(ctrl.current_rate(), 20.0);
+    assert_eq!(ctrl.next_change(), Some(start + secs(5)));
+
+    // Edits and the end of a hold are due at once.
+    let is_due = |ctrl: &StepRateController| ctrl.next_change().unwrap() <= clock.now();
+    ctrl.apply_update("jump_to_step", &json!({ "step_index": 1 }))
+        .unwrap();
+    assert!(is_due(&ctrl));
+    assert_eq!(ctrl.take_change(), Some(20.0));
+    assert_eq!(ctrl.next_change(), Some(clock.now() + secs(3)));
+    ctrl.apply_update("set_step_rps", &json!({ "rps": 25.0 }))
+        .unwrap();
+    assert!(is_due(&ctrl));
+    assert_eq!(ctrl.take_change(), Some(25.0));
+    ctrl.resume_from(1.0);
+    assert!(is_due(&ctrl));
+    assert_eq!(ctrl.take_change(), Some(25.0));
+
+    // An update takes the change as well.
+    clock.advance(secs(4));
+    assert!(is_due(&ctrl));
+    assert_eq!(ctrl.update(&MetricsSummary::default()).target_rps, 50.0);
+    assert_eq!((ctrl.next_change(), ctrl.take_change()), (None, None));
+}
+
+#[test]
 fn step_controller_actions_last() {
     let clock = Arc::new(TestClock::new());
     let steps = (0..3)
@@ -222,7 +260,7 @@ fn header_transformer_appends_headers() {
         method: http::Method::GET,
         url: "http://example.com".into(),
         headers: vec![("Accept".into(), "text/html".into())],
-        body: None,
+        ..Default::default()
     };
 
     // Noop should not change anything
@@ -236,9 +274,11 @@ fn header_transformer_appends_headers() {
         ("Authorization".into(), "Bearer token".into()),
     ]);
     let result = transformer.transform(spec, &ctx);
-    assert_eq!(result.headers.len(), 3);
-    assert_eq!(result.headers[1].0, "X-Custom");
-    assert_eq!(result.headers[2].0, "Authorization");
+    assert_eq!(result.headers, [("Accept".into(), "text/html".into())]);
+    let added = result.shared_headers.unwrap();
+    assert_eq!(added.len(), 2);
+    assert_eq!(added["x-custom"], "value");
+    assert_eq!(added["authorization"], "Bearer token");
 }
 
 // ---------------------------------------------------------------------------

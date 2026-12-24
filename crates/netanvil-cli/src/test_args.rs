@@ -205,8 +205,8 @@ struct UdpArgs {
     #[arg(long, value_name = "N")]
     udp_max_sockets: Option<usize>,
 
-    /// Once all these sockets are taken, requests may be given up when they
-    /// have waited this long for a reply (e.g. "500ms")
+    /// When too many requests wait for replies, those that have waited this
+    /// long may be given up (e.g. "500ms")
     #[arg(long, value_name = "DURATION", default_value = "1s", value_parser = parse_duration)]
     udp_loss_timeout: Duration,
 }
@@ -287,7 +287,7 @@ struct CourseArgs {
     #[arg(long, value_parser = duration)]
     drain_timeout: Option<String>,
 
-    /// How often the rate is adjusted, at least 1s
+    /// How often the rate is adjusted, from 1s to 60s
     #[arg(long, default_value = "3s", value_parser = duration)]
     control_interval: String,
 }
@@ -455,10 +455,7 @@ const RULES: &[(For, &[&str])] = &[
         For::Without("no_response"),
         &["udp_max_sockets", "udp_loss_timeout"],
     ),
-    (
-        For::With("udp_matching", "raw"),
-        &["udp_max_sockets", "udp_loss_timeout"],
-    ),
+    (For::With("udp_matching", "raw"), &["udp_max_sockets"]),
     (
         For::Protocols(&[Protocol::Http, Protocol::Tcp, Protocol::Udp]),
         &["payload", "payload_hex", "payload_file"],
@@ -1039,6 +1036,11 @@ mod tests {
         ("", "udp://a:1", "udp://a:1 --udp-matching sequenced"),
         ("", "udp://a:1", "udp://a:1 --udp-max-sockets 5"),
         ("", "udp://a:1", "udp://a:1 --udp-loss-timeout 5s"),
+        (
+            "--udp-matching sequenced",
+            "udp://a:1",
+            "udp://a:1 --udp-loss-timeout 5s",
+        ),
         // DNS.
         (
             "",
@@ -1595,7 +1597,7 @@ mod tests {
             "redis://a:1 --dns-query-type a --health-sample-rate 0",
             // The same time in other units.
             "http://a --udp-loss-timeout 1000ms",
-            "udp://a:1 --udp-matching sequenced --udp-loss-timeout 1.0s",
+            "dns://a:1 --udp-loss-timeout 1.0s",
             "udp://a:1 --no-response --udp-loss-timeout 1",
         ] {
             config(&files.line(&format!("--url {args}")));
@@ -1674,10 +1676,6 @@ mod tests {
                 "no effect with --mode STREAM",
             ),
             ("tcp://a:1 --mode maerts --response-size 0", "maerts/source"),
-            (
-                "udp://a:1 --udp-matching sequenced --udp-loss-timeout 5s",
-                "--udp-loss-timeout has no effect without --udp-matching raw",
-            ),
         ] {
             let files = Files::new();
             let (args, _) = files.args(&("", args, ""));

@@ -58,7 +58,7 @@ fn lua(table: &str) -> Option<PluginConfig> {
 fn run_clean(config: TestConfig) -> TestResult {
     let result = run(config, Hooks::default()).unwrap();
     assert!(result.total_requests > 0, "no requests completed");
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     result
 }
 
@@ -438,7 +438,7 @@ fn generator_failures_do_not_disturb_the_other_requests() {
         let (sent, failed) = (result.total_requests, result.generator_errors);
         assert!(failed > 0, "{scheme}");
         assert_eq!(failed, (sent + failed) / 2, "{scheme}");
-        assert_eq!(result.total_errors, 0, "{scheme}");
+        assert_eq!(result.total_errors, 0, "{scheme}: {:?}", result.counts);
         assert_eq!(server.requests().len() as u64, sent, "{scheme}");
         assert!(server.distinct().len() <= 1, "{scheme}");
     });
@@ -466,7 +466,7 @@ fn generator_errors_count_towards_the_error_limit() {
     )
     .unwrap();
     assert!(result.duration < Duration::from_secs(30), "{result:?}");
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
 }
 
 #[test]
@@ -619,7 +619,7 @@ fn event_log_uses_the_configured_error_threshold() {
             ..config(&[url(&server, "http")], None)
         };
         let result = run(test, Hooks::default()).unwrap();
-        assert_eq!(result.total_errors > 0, is_error);
+        assert_eq!(result.total_errors > 0, is_error, "{:?}", result.counts);
 
         let file = std::fs::File::open(dir.path().join("events_core_0.arrow")).unwrap();
         let mut rows = 0;

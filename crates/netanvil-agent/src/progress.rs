@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use netanvil_core::{AggregateMetrics, LatencyHistograms, ProgressUpdate};
 use netanvil_proto::cluster::{Counts, SignalReport, WindowReport};
-use netanvil_types::{HeaderCounts, SignalValues};
+use netanvil_types::{HeaderCounts, PacketCounterDeltas, SignalValues};
 
 /// Written on the test's thread, read by the server.
 #[derive(Clone, Default, Debug)]
@@ -49,6 +49,7 @@ struct Measured {
     counts: Counts,
     histograms: LatencyHistograms,
     header_counts: HeaderCounts,
+    packets: PacketCounterDeltas,
 }
 
 impl Recorder {
@@ -63,6 +64,7 @@ impl Recorder {
                 counts: measured.counts(),
                 histograms: measured.histograms().clone(),
                 header_counts: measured.header_counts().clone(),
+                packets: measured.packet_counters(),
             },
         };
     }
@@ -76,6 +78,7 @@ impl Recorder {
         report.totals += window.counts;
         report.measured = measured.counts;
         report.header_counts = measured.header_counts;
+        report.packets = measured.packets;
         report.histograms.merge(&window.histograms);
         // It only changes until the warmup has ended.
         let samples = |h: &LatencyHistograms| h.response_time.len();
@@ -202,5 +205,31 @@ mod tests {
         assert_eq!((load.max, load.last), (4.0, 2.0));
         // It was received in the second window.
         assert!(load.last_at > 1.0 && load.last_at <= 2.0, "{load:?}");
+    }
+
+    /// If the agent is lost, this is all the leader ever gets.
+    #[test]
+    fn packet_counts_are_those_since_the_warmup() {
+        let recorder = Progress::default().recorder();
+        let mut snapshot = HdrMetricsCollector::new(0, vec![], false).snapshot();
+        snapshot.packets_sent = 10;
+        snapshot.packets_lost = 3;
+        snapshot.packets_given_up = 2;
+        snapshot.packets_surplus = 1;
+        let mut measured = AggregateMetrics::new();
+        for secs in 1..=2 {
+            measured.merge(&snapshot);
+            let mut window = AggregateMetrics::new();
+            window.merge(&snapshot);
+            tick_with(&recorder, &window, &measured, secs);
+        }
+        let expected = PacketCounterDeltas {
+            sent: 20,
+            received: 0,
+            lost: 6,
+            given_up: 4,
+            surplus: 2,
+        };
+        assert_eq!(recorder.published.latest().unwrap().packets, expected);
     }
 }

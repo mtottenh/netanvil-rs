@@ -15,14 +15,14 @@ use common::*;
 use futures_util::future::join_all;
 use http::{Method, Response};
 use http_body_util::BodyExt;
-use netanvil_http::ObserveConfig;
 use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutor, HttpExecutorFactory};
+use netanvil_http::{HeaderTransformer, ObserveConfig};
 use netanvil_metrics::{CpuAffinityCounters, HealthCounters, TcpHealthCounters};
 use netanvil_topology::{affinity, pin_current_thread, Thread};
 use netanvil_types::target::Targets;
 use netanvil_types::{
     ClientError, ConnectionPolicy, DnsMode, ExecutionError, HttpRequestSpec, HttpVersion, Protocol,
-    RequestExecutor,
+    RequestExecutor, RequestTransformer,
 };
 
 fn capture_all(config: HttpConfig) -> HttpConfig {
@@ -129,7 +129,7 @@ fn large_bodies_arrive_complete_in_both_directions() {
                 &executor,
                 HttpRequestSpec {
                     method: Method::POST,
-                    body: Some(body.clone()),
+                    body: Some(body.clone().into()),
                     ..get(server.url(scheme))
                 },
             )
@@ -203,7 +203,7 @@ fn requests_are_written_as_specified() {
         assert_ok(&send(&executor, host).await);
         let spec = HttpRequestSpec {
             method: Method::POST,
-            body: Some(b"12345".to_vec()),
+            body: Some(b"12345"[..].into()),
             ..get(server.url())
         };
         let post = send(&executor, spec).await;
@@ -218,6 +218,54 @@ fn requests_are_written_as_specified() {
         // Everything that was written counts, not only the body.
         assert_eq!(sent.bytes_sent, seen[0].len() as u64 + 2);
         assert_eq!(post.bytes_sent, seen[2].len() as u64 + 2 + 5);
+    });
+}
+
+/// The same whether they are valid, and parsed only once, or not.
+#[test]
+fn configured_headers_follow_those_of_the_request() {
+    let (seen_tx, seen) = channel();
+    let server = raw_server(move |_, mut stream| {
+        while let Some(head) = read_request(&stream) {
+            seen_tx.send(head.to_ascii_lowercase()).unwrap();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nx-c: 1\r\ncontent-length: 0\r\n\r\n");
+        }
+    });
+    let headers = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    block_on(async {
+        let executor = HttpExecutor::new();
+        let configured = headers(&[("X-A", "2"), ("Host", "example.com"), ("X-A", "3")]);
+        let transformer = HeaderTransformer::new(configured);
+        let request =
+            || transformer.transform(with_header(get(server.url()), "x-a", "1"), &context());
+        for _ in 0..2 {
+            assert_ok(&send(&executor, request()).await);
+            let head = seen.recv().unwrap();
+            let lines = head
+                .lines()
+                .filter(|l| l.starts_with("x-a") || l.starts_with("host"));
+            let lines: Vec<_> = lines.collect();
+            assert_eq!(lines, ["x-a: 1", "x-a: 2", "x-a: 3", "host: example.com"]);
+        }
+
+        transformer.update_metadata(headers(&[("X-B", "1"), ("bad name", "x")]));
+        let error = send(&executor, request()).await.error.unwrap().to_string();
+        assert!(
+            error.contains("invalid request: header 'bad name'"),
+            "{error}"
+        );
+        transformer.update_metadata(vec![("x".into(), "y".into()); 100_000]);
+        let error = send(&executor, request()).await.error.unwrap();
+        assert!(error.to_string().contains("too many headers"), "{error}");
+        transformer.update_metadata(headers(&[]));
+        assert_ok(&send(&executor, request()).await);
+        // Nothing is left of earlier requests and responses.
+        let head = seen.recv().unwrap();
+        assert!(!head.contains("x-b") && !head.contains("x-c"), "{head}");
     });
 }
 
@@ -328,7 +376,7 @@ fn an_early_response_does_not_cost_the_connection() {
         for _ in 0..3 {
             let spec = HttpRequestSpec {
                 method: Method::POST,
-                body: Some(vec![1; UPLOAD]),
+                body: Some(vec![1; UPLOAD].into()),
                 ..get(server.url())
             };
             assert_ok(&send(&executor, spec).await);

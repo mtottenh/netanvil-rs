@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use netanvil_types::{
-    CongestionAvoidanceConfig, ConstraintClassConfig, ConstraintConfig, GainsConfig,
-    IncreasePolicyConfig, InternalMetric, MetricRef, NetAnvilError, RateConfig, RateController,
-    SetpointConstraintConfig, SmootherConfig, ThresholdConstraintConfig,
+    check_not_too_long, CongestionAvoidanceConfig, ConstraintClassConfig, ConstraintConfig,
+    GainsConfig, IncreasePolicyConfig, InternalMetric, MetricRef, NetAnvilError, RateConfig,
+    RateController, SetpointConstraintConfig, SmootherConfig, ThresholdConstraintConfig,
 };
 
 use super::arbiter::{Arbiter, ArbiterConfig};
@@ -41,17 +41,12 @@ pub struct ControlTiming {
 impl ControlTiming {
     fn check(&self) -> netanvil_types::Result<()> {
         // Sums of these are added to an `Instant`.
-        const MAX: Duration = Duration::from_secs(365 * 24 * 3600);
         for (name, duration) in [
             ("control interval", self.control_interval),
             ("metrics delay", self.metrics_delay),
             ("request timeout", self.request_timeout),
         ] {
-            if duration > MAX {
-                return Err(NetAnvilError::Config(format!(
-                    "{name} must not be longer than 365 days, got {duration:?}"
-                )));
-            }
+            check_not_too_long(name, duration)?;
         }
         if self.control_interval.is_zero() {
             return Err(NetAnvilError::Config(

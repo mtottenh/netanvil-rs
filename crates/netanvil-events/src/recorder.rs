@@ -52,6 +52,7 @@ struct CommonBuilders {
     timestamp_us: UInt64Builder,
     status: UInt16Builder,
     protocol: StringBuilder,
+    warmup: BooleanBuilder,
 }
 
 /// Column builders for optional field groups.
@@ -148,6 +149,7 @@ impl ArrowEventRecorder {
             timestamp_us: UInt64Builder::with_capacity(bs),
             status: UInt16Builder::with_capacity(bs),
             protocol: StringBuilder::with_capacity(bs, schema.protocol.len() * bs),
+            warmup: BooleanBuilder::with_capacity(bs),
         };
 
         let optional = OptionalBuilders {
@@ -260,6 +262,7 @@ impl ArrowEventRecorder {
         columns.push(Arc::new(common.timestamp_us.finish()));
         columns.push(Arc::new(common.status.finish()));
         columns.push(Arc::new(common.protocol.finish()));
+        columns.push(Arc::new(common.warmup.finish()));
 
         // Coordinated omission
         if let Some(ref mut b) = optional.intended_us {
@@ -333,7 +336,7 @@ impl ArrowEventRecorder {
 }
 
 impl EventRecorder for ArrowEventRecorder {
-    fn record(&self, result: &ExecutionResult) {
+    fn record(&self, result: &ExecutionResult, warmup: bool) {
         // Sampling check
         if self.sample_rate < 1.0 {
             let r: f64 = self.sample_rng.borrow_mut().gen();
@@ -352,6 +355,7 @@ impl EventRecorder for ArrowEventRecorder {
             c.timestamp_us.append_value(timestamp_us);
             c.status.append_value(result.status.unwrap_or(0));
             c.protocol.append_value(&self.protocol);
+            c.warmup.append_value(warmup);
         }
 
         // Optional column groups

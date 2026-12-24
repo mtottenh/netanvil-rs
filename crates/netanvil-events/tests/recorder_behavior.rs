@@ -130,20 +130,29 @@ fn records_written_with_correct_values() {
     let recorder = schema.into_factory(dir.path().to_str().unwrap().to_string(), anchor)(0);
 
     // Record a few requests
-    recorder.record(&make_result(42, Some(200), 1500, 256, 1024, None, None));
-    recorder.record(&make_result(
-        43,
-        Some(503),
-        5000,
-        128,
-        0,
-        Some(ExecutionError::Http("bad gateway".into())),
-        None,
-    ));
-    recorder.record(&make_result(
-        44, None, // no status (e.g. TCP protocol)
-        800, 64, 512, None, None,
-    ));
+    recorder.record(
+        &make_result(42, Some(200), 1500, 256, 1024, None, None),
+        true,
+    );
+    recorder.record(
+        &make_result(
+            43,
+            Some(503),
+            5000,
+            128,
+            0,
+            Some(ExecutionError::Http("bad gateway".into())),
+            None,
+        ),
+        false,
+    );
+    recorder.record(
+        &make_result(
+            44, None, // no status (e.g. TCP protocol)
+            800, 64, 512, None, None,
+        ),
+        false,
+    );
 
     // Explicit flush to write partial batch
     recorder.flush();
@@ -154,6 +163,12 @@ fn records_written_with_correct_values() {
     assert_eq!(total_rows(&batches), 3);
 
     let batch = &batches[0];
+
+    let warmup = col_bool(batch, "warmup");
+    assert_eq!(
+        warmup.iter().collect::<Vec<_>>(),
+        [Some(true), Some(false), Some(false)]
+    );
 
     // Verify request_id
     let ids = col_u64(batch, "request_id");
@@ -216,12 +231,12 @@ fn batch_flushes_at_batch_size() {
 
     // Record exactly batch_size records — should auto-flush one batch
     for i in 0..batch_size {
-        recorder.record(&make_simple_result(i as u64, 200));
+        recorder.record(&make_simple_result(i as u64, 200), false);
     }
 
     // Record 3 more — below threshold, stays buffered
     for i in 0..3 {
-        recorder.record(&make_simple_result(100 + i as u64, 200));
+        recorder.record(&make_simple_result(100 + i as u64, 200), false);
     }
 
     // Drop triggers final flush of the remaining 3
@@ -253,15 +268,15 @@ fn explicit_flush_writes_partial_batch() {
 
     let recorder = schema.into_factory(dir.path().to_str().unwrap().to_string(), anchor)(0);
 
-    recorder.record(&make_simple_result(1, 200));
-    recorder.record(&make_simple_result(2, 200));
-    recorder.record(&make_simple_result(3, 200));
+    recorder.record(&make_simple_result(1, 200), false);
+    recorder.record(&make_simple_result(2, 200), false);
+    recorder.record(&make_simple_result(3, 200), false);
 
     // Explicit flush
     recorder.flush();
 
     // Record more after flush
-    recorder.record(&make_simple_result(4, 200));
+    recorder.record(&make_simple_result(4, 200), false);
     recorder.flush();
 
     drop(recorder);
@@ -280,7 +295,7 @@ fn flushed_records_are_on_disk_while_the_recorder_lives() {
     let output_dir = dir.path().to_str().unwrap();
     let schema = EventSchemaBuilder::new("http").with_all().build();
     let recorder = schema.into_factory(output_dir.to_string(), TimeAnchor::now())(0);
-    recorder.record(&make_simple_result(1, 200));
+    recorder.record(&make_simple_result(1, 200), false);
     recorder.flush();
 
     // Another thread writes them.
@@ -307,7 +322,7 @@ fn flush_on_empty_buffer_is_noop() {
     recorder.flush();
     recorder.flush();
 
-    recorder.record(&make_simple_result(1, 200));
+    recorder.record(&make_simple_result(1, 200), false);
     recorder.flush();
 
     // Another empty flush after
@@ -334,7 +349,7 @@ fn drop_finalizes_file_with_remaining_records() {
     let recorder = schema.into_factory(dir.path().to_str().unwrap().to_string(), anchor)(0);
 
     for i in 0..5 {
-        recorder.record(&make_simple_result(i, 200));
+        recorder.record(&make_simple_result(i, 200), false);
     }
 
     // No explicit flush — Drop should handle it
@@ -360,7 +375,7 @@ fn sampling_reduces_output_rows() {
 
     let n = 10_000;
     for i in 0..n {
-        recorder.record(&make_simple_result(i, 200));
+        recorder.record(&make_simple_result(i, 200), false);
     }
     drop(recorder);
 
@@ -389,7 +404,7 @@ fn sample_rate_zero_writes_nothing() {
     let recorder = schema.into_factory(dir.path().to_str().unwrap().to_string(), anchor)(0);
 
     for i in 0..100 {
-        recorder.record(&make_simple_result(i, 200));
+        recorder.record(&make_simple_result(i, 200), false);
     }
     drop(recorder);
 
@@ -411,7 +426,7 @@ fn sample_rate_one_writes_all() {
     let recorder = schema.into_factory(dir.path().to_str().unwrap().to_string(), anchor)(0);
 
     for i in 0..50 {
-        recorder.record(&make_simple_result(i, 200));
+        recorder.record(&make_simple_result(i, 200), false);
     }
     drop(recorder);
 
@@ -430,7 +445,7 @@ fn minimal_schema_excludes_optional_columns() {
 
     let recorder = schema.into_factory(dir.path().to_str().unwrap().to_string(), anchor)(0);
 
-    recorder.record(&make_simple_result(1, 0));
+    recorder.record(&make_simple_result(1, 0), false);
     drop(recorder);
 
     let path = format!("{}/events_core_0.arrow", dir.path().display());
@@ -468,32 +483,38 @@ fn response_header_extraction() {
     let recorder = schema.into_factory(dir.path().to_str().unwrap().to_string(), anchor)(0);
 
     // Request with both headers
-    recorder.record(&make_result(
-        1,
-        Some(200),
-        1000,
-        0,
-        0,
-        None,
-        Some(vec![
-            ("X-Cache".into(), "HIT".into()),
-            ("X-Backend".into(), "dc1-web-03".into()),
-        ]),
-    ));
+    recorder.record(
+        &make_result(
+            1,
+            Some(200),
+            1000,
+            0,
+            0,
+            None,
+            Some(vec![
+                ("X-Cache".into(), "HIT".into()),
+                ("X-Backend".into(), "dc1-web-03".into()),
+            ]),
+        ),
+        false,
+    );
 
     // Request with only one header
-    recorder.record(&make_result(
-        2,
-        Some(200),
-        1000,
-        0,
-        0,
-        None,
-        Some(vec![("X-Cache".into(), "MISS".into())]),
-    ));
+    recorder.record(
+        &make_result(
+            2,
+            Some(200),
+            1000,
+            0,
+            0,
+            None,
+            Some(vec![("X-Cache".into(), "MISS".into())]),
+        ),
+        false,
+    );
 
     // Request with no headers captured
-    recorder.record(&make_result(3, Some(200), 1000, 0, 0, None, None));
+    recorder.record(&make_result(3, Some(200), 1000, 0, 0, None, None), false);
 
     drop(recorder);
 
@@ -525,8 +546,8 @@ fn constant_columns() {
 
     let recorder = schema.into_factory(dir.path().to_str().unwrap().to_string(), anchor)(0);
 
-    recorder.record(&make_simple_result(1, 200));
-    recorder.record(&make_simple_result(2, 200));
+    recorder.record(&make_simple_result(1, 200), false);
+    recorder.record(&make_simple_result(2, 200), false);
     drop(recorder);
 
     let path = format!("{}/events_core_0.arrow", dir.path().display());
@@ -555,21 +576,24 @@ fn error_classification_respects_threshold() {
     let recorder = schema.into_factory(dir.path().to_str().unwrap().to_string(), anchor)(0);
 
     // 200 — not an error
-    recorder.record(&make_simple_result(1, 200));
+    recorder.record(&make_simple_result(1, 200), false);
     // 404 — below 500 threshold, not an error
-    recorder.record(&make_simple_result(2, 404));
+    recorder.record(&make_simple_result(2, 404), false);
     // 500 — at threshold, IS an error
-    recorder.record(&make_simple_result(3, 500));
+    recorder.record(&make_simple_result(3, 500), false);
     // Transport error (timeout) — always an error regardless of status
-    recorder.record(&make_result(
-        4,
-        Some(200),
-        1000,
-        0,
-        0,
-        Some(ExecutionError::Timeout),
-        None,
-    ));
+    recorder.record(
+        &make_result(
+            4,
+            Some(200),
+            1000,
+            0,
+            0,
+            Some(ExecutionError::Timeout),
+            None,
+        ),
+        false,
+    );
 
     let client_errors = [
         (ClientError::PoolExhausted { limit: 1 }, "pool_exhausted"),
@@ -590,7 +614,10 @@ fn error_classification_respects_threshold() {
         ),
     ];
     for (error, _) in client_errors.clone() {
-        recorder.record(&make_result(5, None, 0, 0, 0, Some(error.into()), None));
+        recorder.record(
+            &make_result(5, None, 0, 0, 0, Some(error.into()), None),
+            false,
+        );
     }
 
     drop(recorder);
@@ -637,7 +664,7 @@ fn multiple_batches_preserve_schema() {
 
     // Write 3 full batches + 2 leftover
     for i in 0..(batch_size * 3 + 2) {
-        recorder.record(&make_simple_result(i as u64, 200));
+        recorder.record(&make_simple_result(i as u64, 200), false);
     }
     drop(recorder);
 
@@ -684,10 +711,10 @@ fn per_core_files_are_independent() {
     let recorder_0 = factory(0);
     let recorder_1 = factory(1);
 
-    recorder_0.record(&make_simple_result(1, 200));
-    recorder_0.record(&make_simple_result(2, 200));
+    recorder_0.record(&make_simple_result(1, 200), false);
+    recorder_0.record(&make_simple_result(2, 200), false);
 
-    recorder_1.record(&make_simple_result(3, 404));
+    recorder_1.record(&make_simple_result(3, 404), false);
 
     drop(recorder_0);
     drop(recorder_1);
@@ -719,7 +746,7 @@ fn timestamps_are_epoch_microseconds() {
 
     let recorder = schema.into_factory(dir.path().to_str().unwrap().to_string(), anchor)(0);
 
-    recorder.record(&make_simple_result(1, 200));
+    recorder.record(&make_simple_result(1, 200), false);
     drop(recorder);
 
     let path = format!("{}/events_core_0.arrow", dir.path().display());
@@ -767,7 +794,7 @@ fn a_request_handed_out_before_it_is_due_is_not_delayed_by_that() {
     result.sent_time = due - std::time::Duration::from_micros(900);
     result.actual_time = due + std::time::Duration::from_micros(20);
     result.dispatch_time = due + std::time::Duration::from_micros(500);
-    recorder.record(&result);
+    recorder.record(&result, false);
     drop(recorder);
 
     let batches = read_arrow_file(&format!("{}/events_core_0.arrow", dir.path().display()));

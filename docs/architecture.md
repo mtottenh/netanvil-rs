@@ -901,7 +901,7 @@ which does not compile if one is added without a decision.
 | `event_log.output_dir` | Name of a new directory in `--artifact-dir`; refused without that flag | Only a name; the agents create it |
 | `control_trace` | Name of a new file in `--artifact-dir`, likewise. Removed at the end if the test made no decision, as one that is shorter than the control interval | The same |
 | `tls_client.client_cert`, `client_key`, `ca_cert` | PEM text only, no paths. Not repeated in answers and logs | The same. Private keys are not stored |
-| `external_metrics_url` | `http` without a user name, polled by the agent | `http` or `https`, polled by the leader |
+| `external_metrics` | `http` without a user name, polled by the agent | `http` or `https`, polled by the leader |
 | `plugin.source` | The code itself, never a path | Passed on |
 | `targets`, `method`, `headers`, `body`, `protocol` | Sent to the target, never opened as a file | Passed on |
 | everything else | Numbers, switches and names of headers and signals | Passed on |
@@ -915,8 +915,8 @@ because most tests with such a header would otherwise not run in a private
 network. Without TLS, whoever can listen there can read them. A token does not
 change that.
 
-**Secrets on the disk of the leader.** Redis passwords, private keys and an
-`external_metrics_url` with a password are only in the memory of the daemon. The
+**Secrets on the disk of the leader.** Redis passwords, private keys and a URL of
+external metrics with a password are only in the memory of the daemon. The
 stored test, which the API also returns, has `[not stored]` in their place.
 Headers and bodies are stored, since they usually are what makes a test
 understandable later. The files are only readable for the user of the daemon.
@@ -927,7 +927,7 @@ in one step. So a test cannot leave the directory or replace anything. The
 command line can still name any path, since that is the user's own.
 
 **Requests on behalf of a submitter.** An agent sends requests to any target, so
-`external_metrics_url` adds nothing there. The leader may be in a network that the
+`external_metrics` adds nothing there. The leader may be in a network that the
 agents cannot reach. Whoever submits a test can make it send `GET` requests there.
 They cannot choose the method, headers or body, redirects are not followed, at
 most 1 MB is read, and all they learn is one number from a JSON object. This is

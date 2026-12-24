@@ -2,7 +2,7 @@ use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-use netanvil_types::{read_answer, MAX_SIGNAL_BYTES};
+use netanvil_types::{read_answer, MetricsSource, MAX_SIGNAL_BYTES};
 
 /// Largest accepted answer, with its headers.
 const MAX_ANSWER_BYTES: usize = MAX_SIGNAL_BYTES + 64 * 1024;
@@ -23,23 +23,19 @@ pub struct HttpSignalPoller {
 }
 
 impl HttpSignalPoller {
-    /// Fails unless the URL is one of plain HTTP, without a user name.
-    pub fn new(url: &str, field: &str) -> Result<Self, String> {
+    /// Fails for a source that a node [cannot ask](MetricsSource::url_for_node).
+    pub fn new(source: &MetricsSource) -> netanvil_types::Result<Self> {
         // What is sent is taken from the parsed URL, in which everything that
         // could end a line is encoded.
-        let url = url::Url::parse(url).map_err(|e| e.to_string())?;
-        let host = url.host_str().filter(|_| url.scheme() == "http");
-        let host = host.ok_or("only http:// is supported")?;
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err("a user name or password is not supported".into());
-        }
+        let url = source.url_for_node()?;
+        let host = url.host_str().expect("an http URL has a host");
         let port = url.port_or_known_default().unwrap_or(80);
         let addr = format!("{host}:{port}");
         let path = &url[url::Position::BeforePath..url::Position::AfterQuery];
         Ok(Self {
             // Some proxies refuse HTTP/1.0.
             request: format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
-            field: field.to_string(),
+            field: source.field.clone(),
             addr,
             timeout: POLL_TIMEOUT,
         })
@@ -291,6 +287,13 @@ mod tests {
         url
     }
 
+    fn poller_of(url: &str) -> netanvil_types::Result<HttpSignalPoller> {
+        HttpSignalPoller::new(&MetricsSource {
+            url: url.into(),
+            field: "load".into(),
+        })
+    }
+
     fn answer(mut stream: &TcpStream, body: &str) {
         let _ = write!(stream, "HTTP/1.1 200 OK\r\n\r\n{body}");
     }
@@ -301,7 +304,7 @@ mod tests {
             let url = server(move |stream, _| {
                 answer(&stream, &(" ".repeat(padding) + r#"{"load": 1}"#));
             });
-            HttpSignalPoller::new(&url, "load").unwrap().poll()
+            poller_of(&url).unwrap().poll()
         };
         assert_eq!(poll(10), Ok(1.0));
         assert!(poll(MAX_ANSWER_BYTES).is_err());
@@ -321,7 +324,7 @@ mod tests {
                 let _ = stream.read(&mut [0; 1]);
             }
         });
-        let mut poller = HttpSignalPoller::new(&url, "load").unwrap();
+        let mut poller = poller_of(&url).unwrap();
         poller.timeout = Duration::from_secs(10);
         poller.poll()
     }
@@ -426,13 +429,13 @@ mod tests {
             seen_tx.send(request).unwrap();
         });
         let url = format!("{url}a?b=\r\nInjected: 1 \r\n#c");
-        assert_eq!(HttpSignalPoller::new(&url, "load").unwrap().poll(), Ok(1.0));
+        assert_eq!(poller_of(&url).unwrap().poll(), Ok(1.0));
         let request = seen.recv().unwrap();
         assert!(!request.contains("\nInjected"), "{request:?}");
         assert!(request.starts_with("GET /a?b="), "{request:?}");
-        assert!(HttpSignalPoller::new("https://localhost/", "load").is_err());
-        assert!(HttpSignalPoller::new("localhost", "load").is_err());
-        assert!(HttpSignalPoller::new("http://user@localhost/", "load").is_err());
+        assert!(poller_of("https://localhost/").is_err());
+        assert!(poller_of("localhost").is_err());
+        assert!(poller_of("http://user@localhost/").is_err());
     }
 
     #[test]
@@ -440,7 +443,7 @@ mod tests {
         let url = server(|mut stream, _| {
             let _ = stream.read(&mut [0; 1]);
         });
-        let mut poller = HttpSignalPoller::new(&url, "load").unwrap();
+        let mut poller = poller_of(&url).unwrap();
         poller.timeout = Duration::from_millis(200);
         assert_eq!(poller.poll(), Err("it takes too long".into()));
     }
@@ -457,7 +460,7 @@ mod tests {
 
     #[test]
     fn the_whole_answer_has_one_deadline() {
-        let mut poller = HttpSignalPoller::new(&dripping(), "load").unwrap();
+        let mut poller = poller_of(&dripping()).unwrap();
         poller.timeout = Duration::from_millis(300);
         let started = Instant::now();
         assert_eq!(poller.poll(), Err("it takes too long".into()));
@@ -466,7 +469,7 @@ mod tests {
 
     #[test]
     fn a_slow_endpoint_does_not_delay_the_caller() {
-        let poller = HttpSignalPoller::new(&dripping(), "load").unwrap();
+        let poller = poller_of(&dripping()).unwrap();
         let mut source = make_signal_source(poller, Duration::from_secs(1)).unwrap();
         let started = Instant::now();
         assert!(source().is_empty());
@@ -480,7 +483,7 @@ mod tests {
             answer(&stream, r#"{"load": 7}"#);
             let _ = polled_tx.send(());
         });
-        let poller = HttpSignalPoller::new(&url, "load").unwrap();
+        let poller = poller_of(&url).unwrap();
         // The next poll is far away.
         let mut source = make_signal_source(poller, Duration::from_secs(3600)).unwrap();
         let started = Instant::now();
@@ -495,7 +498,7 @@ mod tests {
         assert!(source().is_empty(), "not a new value");
         drop(source);
 
-        let poller = HttpSignalPoller::new(&url, "load").unwrap();
+        let poller = poller_of(&url).unwrap();
         let source = make_signal_source(poller, Duration::from_millis(100)).unwrap();
         for _ in 0..3 {
             polled.recv_timeout(Duration::from_secs(20)).unwrap();

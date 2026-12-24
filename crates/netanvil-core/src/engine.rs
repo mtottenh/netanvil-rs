@@ -251,16 +251,8 @@ where
             clock.clone(),
             config.control_trace.as_deref(),
         )?;
-        let signals = match (&config.external_metrics_url, &config.external_metrics_field) {
-            (Some(url), Some(field)) => {
-                let poller = HttpSignalPoller::new(url, field);
-                Some(
-                    poller
-                        .map_err(|e| NetAnvilError::Config(format!("external_metrics_url: {e}")))?,
-                )
-            }
-            _ => None,
-        };
+        let signals = config.external_metrics.as_ref();
+        let signals = signals.map(HttpSignalPoller::new).transpose()?;
 
         // The coordinator runs on this thread. Pin it before spawning anything,
         // so that threads started by libraries stay off the hot cores.

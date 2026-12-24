@@ -3,6 +3,11 @@
 
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::error::{NetAnvilError, Result};
+
 /// How long a pushed value stands for the current state of its source.
 ///
 /// Three default control intervals: a source that pushes more slowly than the
@@ -10,6 +15,69 @@ use std::time::{Duration, Instant};
 /// noticed soon. After this the signal is absent, and the constraint that uses
 /// it applies its own `stale_after_ticks` and `on_missing`.
 pub const SIGNAL_LIFETIME: Duration = Duration::from_secs(9);
+
+/// An endpoint that is asked for a number, for example the load of the target.
+///
+/// A node asks for it itself, with a client that can do less than the one of a
+/// leader, which asks for all of its agents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsSource {
+    pub url: String,
+    /// The field with the number in the JSON object that it answers with, and
+    /// the name of the external signal.
+    pub field: String,
+}
+
+impl MetricsSource {
+    /// Where the two are separate options. One is of no use without the other.
+    pub fn from_options(url: Option<String>, field: Option<String>) -> Result<Option<Self>> {
+        match (url, field) {
+            (Some(url), Some(field)) => Ok(Some(Self { url, field })),
+            (None, None) => Ok(None),
+            _ => Err(NetAnvilError::Config(
+                "external_metrics_url and external_metrics_field must be given together".into(),
+            )),
+        }
+    }
+
+    /// Check what a leader can ask, which is all that anybody can.
+    pub fn check(&self) -> Result<()> {
+        Self::check_url(&self.url).map_err(invalid)
+    }
+
+    /// Like [`check`](Self::check), without the name of the option in the error.
+    /// It does not repeat the URL, as that can contain a password.
+    pub fn check_url(url: &str) -> std::result::Result<(), String> {
+        match parse(url)?.scheme() {
+            "http" | "https" => Ok(()),
+            _ => Err("must be an http or https URL".into()),
+        }
+    }
+
+    /// The URL if a node can ask it: over plain HTTP, without a password.
+    pub fn url_for_node(&self) -> Result<Url> {
+        let url = parse(&self.url).map_err(invalid)?;
+        if url.scheme() != "http" {
+            return Err(invalid("only http:// is supported".into()));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            let message = "a user name or password is not supported";
+            return Err(invalid(message.into()));
+        }
+        Ok(url)
+    }
+}
+
+fn parse(url: &str) -> std::result::Result<Url, String> {
+    Url::parse(url).map_err(|e| e.to_string())
+}
+
+fn invalid(problem: String) -> NetAnvilError {
+    NetAnvilError::Config(format!(
+        "external metrics URL (--external-metrics-url): {problem}"
+    ))
+}
 
 /// Longest answer of an endpoint with an external metric that is read.
 pub const MAX_SIGNAL_BYTES: usize = 1024 * 1024;
@@ -19,7 +87,7 @@ pub const MAX_SIGNAL_BYTES: usize = 1024 * 1024;
 /// in an error message is not a measurement.
 ///
 /// The errors do not repeat what the server said, as that can be long.
-pub fn read_answer(status: u16, body: &[u8], field: &str) -> Result<f64, String> {
+pub fn read_answer(status: u16, body: &[u8], field: &str) -> std::result::Result<f64, String> {
     if !(200..300).contains(&status) {
         return Err(format!("the answer has the HTTP status {status}"));
     }
@@ -106,6 +174,42 @@ mod tests {
         store.push("load".into(), 70.0, at(10));
         store.push("load".into(), 60.0, at(11));
         assert_eq!(store.current(at(12)), vec![("load".into(), 60.0)]);
+    }
+
+    #[test]
+    fn a_source_is_a_url_and_a_field() {
+        let text = |text: &str| Some(text.to_string());
+        let source = |url: &str| MetricsSource {
+            url: url.into(),
+            field: "load".into(),
+        };
+        let given = MetricsSource::from_options(text("http://a/"), text("load"));
+        assert_eq!(given.unwrap(), Some(source("http://a/")));
+        assert_eq!(MetricsSource::from_options(None, None).unwrap(), None);
+        for (url, field) in [(text("http://a/"), None), (None, text("load"))] {
+            let error = MetricsSource::from_options(url, field).unwrap_err();
+            assert!(error.to_string().contains("together"), "{error}");
+        }
+        for (url, by_node, by_leader) in [
+            ("http://127.0.0.1/load", true, true),
+            ("HTTP://a:1/load?b", true, true),
+            ("http://me:c2VjcmV0@a/", false, true),
+            ("http://me@a/", false, true),
+            ("https://a/load", false, true),
+            ("file:///etc/hostname", false, false),
+            ("127.0.0.1/load", false, false),
+            ("http://", false, false),
+            ("", false, false),
+        ] {
+            let source = source(url);
+            assert_eq!(source.url_for_node().is_ok(), by_node, "{url}");
+            assert_eq!(source.check().is_ok(), by_leader, "{url}");
+            for error in [source.url_for_node().err(), source.check().err()] {
+                let error = error.map_or(String::new(), |e| e.to_string());
+                assert!(!error.contains("c2VjcmV0"), "{error}");
+                assert!(error.is_empty() || error.contains("--external-metrics-url"));
+            }
+        }
     }
 
     #[test]

@@ -82,15 +82,10 @@ pub fn prepare_on(
     load: PlannedLoad,
 ) -> Result<PreparedTest> {
     config.validate()?;
-    if let (Some(url), Some(field)) = (&config.external_metrics_url, &config.external_metrics_field)
-    {
+    if let Some(source) = &config.external_metrics {
         // Not part of the validation, as a leader does the polling itself and
         // can do more.
-        netanvil_core::signal::HttpSignalPoller::new(url, field).map_err(|e| {
-            invalid(format!(
-                "external_metrics_url (--external-metrics-url): {e}"
-            ))
-        })?;
+        source.url_for_node()?;
     }
     tracing::debug!(
         protocol = %config.protocol_kind(),

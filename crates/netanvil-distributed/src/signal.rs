@@ -8,19 +8,21 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use netanvil_types::{read_answer, MAX_SIGNAL_BYTES};
+use netanvil_types::{read_answer, MetricsSource, MAX_SIGNAL_BYTES};
+
+/// How long one poll may take.
+const POLL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Polls an HTTP endpoint for an external signal value.
 pub struct HttpSignalPoller {
     client: reqwest::Client,
-    url: String,
-    field: String,
+    source: MetricsSource,
 }
 
 impl HttpSignalPoller {
-    pub fn new(url: String, field: String, timeout: Duration) -> Self {
+    pub fn new(source: MetricsSource) -> Self {
         let client = reqwest::Client::builder()
-            .timeout(timeout)
+            .timeout(POLL_TIMEOUT)
             // The same as in a test of a single node.
             .no_proxy()
             // The URL may come from somebody who cannot reach what the leader
@@ -28,26 +30,17 @@ impl HttpSignalPoller {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client for signal poller");
-        Self { url, field, client }
-    }
-
-    /// Create from optional config fields. Returns None if not configured.
-    pub fn from_config(url: Option<&str>, field: Option<&str>) -> Option<Self> {
-        match (url, field) {
-            (Some(u), Some(f)) => Some(Self::new(u.into(), f.into(), Duration::from_secs(5))),
-            _ => None,
-        }
+        Self { client, source }
     }
 
     /// Create an async closure suitable for `coordinator.set_signal_source()`.
     pub fn into_source(
         self,
     ) -> impl FnMut() -> Pin<Box<dyn Future<Output = Vec<(String, f64)>> + Send>> + Send {
-        let Self { client, url, field } = self;
+        let Self { client, source } = self;
         move || {
             let client = client.clone();
-            let url = url.clone();
-            let field = field.clone();
+            let MetricsSource { url, field } = source.clone();
             Box::pin(async move {
                 match poll(&client, &url, &field).await {
                     Ok(value) => vec![(field, value)],
@@ -106,8 +99,11 @@ mod tests {
     }
 
     fn signals(url: &str) -> Vec<(String, f64)> {
-        let mut source =
-            HttpSignalPoller::new(url.into(), "load".into(), Duration::from_secs(10)).into_source();
+        let mut source = HttpSignalPoller::new(MetricsSource {
+            url: url.into(),
+            field: "load".into(),
+        })
+        .into_source();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build();

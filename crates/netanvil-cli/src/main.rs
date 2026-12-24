@@ -15,6 +15,7 @@ mod rate_args;
 mod target_args;
 mod test_args;
 
+use netanvil_types::MetricsSource;
 use output::{Failure, OutputFormat, USAGE};
 use parsing::parse_duration;
 
@@ -216,7 +217,7 @@ enum Commands {
 }
 
 fn metrics_url(url: &str) -> Result<String, String> {
-    netanvil_types::check_metrics_url(url).map(|()| url.into())
+    MetricsSource::check_url(url).map(|()| url.into())
 }
 
 /// One of `--workers`. A mistake would otherwise show when a test begins.
@@ -398,6 +399,9 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             external_metrics_url,
             external_metrics_field,
         } => {
+            let external_metrics =
+                MetricsSource::from_options(external_metrics_url, external_metrics_field)
+                    .map_err(Failure::usage)?;
             commands::leader_server::run(
                 listen,
                 workers,
@@ -409,8 +413,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
                 access,
                 exposure,
                 no_submitted_metrics_url,
-                external_metrics_url,
-                external_metrics_field,
+                external_metrics,
             )?;
             Ok(ExitCode::SUCCESS)
         }

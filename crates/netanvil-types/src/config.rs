@@ -8,6 +8,7 @@ use crate::distribution::{CountDistribution, ValueDistribution};
 use crate::dns_spec::DnsQueryType;
 use crate::kinds::{PluginType, Protocol};
 use crate::parse::ParseError;
+use crate::signal::MetricsSource;
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
 fn default_true() -> bool {
@@ -55,13 +56,10 @@ pub struct TestConfig {
     /// Default: 400 (all 4xx and 5xx are errors). Other protocols have no such
     /// codes and accept no other value than these two.
     pub error_status_threshold: u16,
-    /// Optional URL to poll for external metrics (JSON object).
-    /// Used with PID `TargetMetric::External` to control rate based on
-    /// server-reported metrics (e.g. proxy load, queue depth).
-    pub external_metrics_url: Option<String>,
-    /// JSON field name to extract from the external metrics response.
-    /// E.g. "load" extracts the numeric value from `{"load": 82.5}`.
-    pub external_metrics_field: Option<String>,
+    /// Where to ask for a number that the rate can depend on, for example the
+    /// load of the target.
+    #[serde(default)]
+    pub external_metrics: Option<MetricsSource>,
     /// Optional bandwidth limit in bits per second for modem speed simulation.
     /// When set, the HTTP executor throttles TCP reads to this rate and tunes
     /// per-socket receive buffers to create real TCP-level backpressure.
@@ -599,8 +597,7 @@ impl Default for TestConfig {
             connections: ConnectionConfig::default(),
             control_interval: POLICY_TICK,
             error_status_threshold: 400,
-            external_metrics_url: None,
-            external_metrics_field: None,
+            external_metrics: None,
             bandwidth_limit_bps: None,
             warmup_duration: None,
             max_requests: None,

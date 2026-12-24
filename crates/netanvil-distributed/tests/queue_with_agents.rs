@@ -70,8 +70,7 @@ fn queue_config(agents: &[&str]) -> QueueConfig {
         tls: None,
         token: None,
         allow_unencrypted_target_key: false,
-        external_metrics_url: None,
-        external_metrics_field: None,
+        external_metrics: None,
         agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: LeaderMetricsState::new(),
     }
@@ -548,7 +547,7 @@ fn a_restarted_leader_checks_queued_tests_again() {
     let after = TestQueue::with_policy(store, SubmissionPolicy::for_leader(None, false));
     let info = after.get_info(&polls).unwrap();
     assert_eq!(info.status, TestStatus::Failed);
-    assert!(info.error.unwrap().contains("external_metrics_url"));
+    assert!(info.error.unwrap().contains("external metrics"));
     let info = after.get_info(&plain).unwrap();
     assert_eq!(info.status, TestStatus::Queued, "{:?}", info.error);
 }

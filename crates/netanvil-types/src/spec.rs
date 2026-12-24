@@ -17,6 +17,7 @@ use crate::config::{
 };
 use crate::criteria::Criterion;
 use crate::parse::parse_duration;
+use crate::signal::MetricsSource;
 use crate::target::has_credentials;
 
 // ---------------------------------------------------------------------------
@@ -489,6 +490,9 @@ impl TestSpec {
         };
         let optional = |name: &str, text: Option<String>| text.map(|t| parse(name, t)).transpose();
 
+        let external_metrics =
+            MetricsSource::from_options(external_metrics_url, external_metrics_field)
+                .map_err(|e| SpecError(e.to_string()))?;
         let rate = convert_rate(rate)?;
         rate.validate().map_err(|e| SpecError(e.to_string()))?;
         let default = ConnectionConfig::default();
@@ -512,8 +516,7 @@ impl TestSpec {
             },
             control_interval: parse("control_interval", control_interval)?,
             error_status_threshold,
-            external_metrics_url,
-            external_metrics_field,
+            external_metrics,
             bandwidth_limit_bps,
             warmup_duration: optional("warmup_duration", warmup_duration)?,
             max_requests,

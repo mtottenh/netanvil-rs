@@ -164,12 +164,8 @@ impl TestConfig {
                 ));
             }
         }
-        if self.external_metrics_url.is_some() != self.external_metrics_field.is_some() {
-            return fail("external_metrics_url and external_metrics_field must be given together");
-        }
-        if let Some(url) = &self.external_metrics_url {
-            check_metrics_url(url)
-                .map_err(|e| NetAnvilError::Config(format!("external_metrics_url: {e}")))?;
+        if let Some(source) = &self.external_metrics {
+            source.check()?;
         }
         self.validate_connections()?;
 
@@ -226,7 +222,7 @@ impl TestConfig {
     pub fn measured_signals(&self) -> Vec<&str> {
         let headers = self.response_signal_headers.iter().map(|s| s.signal_name());
         headers
-            .chain(self.external_metrics_field.as_deref())
+            .chain(self.external_metrics.iter().map(|s| s.field.as_str()))
             .collect()
     }
 
@@ -456,16 +452,6 @@ impl TestConfig {
     }
 }
 
-/// Check the URL of external metrics. The error does not repeat it, as it can
-/// contain a password.
-pub fn check_metrics_url(url: &str) -> std::result::Result<(), String> {
-    let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
-    match parsed.scheme() {
-        "http" | "https" => Ok(()),
-        _ => Err("must be an http or https URL".into()),
-    }
-}
-
 /// Methods are case-sensitive, so `get` is not GET but a method that hardly any
 /// server knows.
 fn only_http<T>(name: &str) -> Result<T> {
@@ -659,6 +645,7 @@ mod tests {
     use crate::config::*;
     use crate::distribution::ValueDistribution;
     use crate::dns_spec::DnsQueryType;
+    use crate::MetricsSource;
     use crate::PluginType;
 
     fn with(edit: impl FnOnce(&mut TestConfig)) -> Result<()> {
@@ -980,22 +967,18 @@ mod tests {
     }
 
     #[test]
-    fn external_metrics_need_a_url_and_a_field() {
-        let given = |url: bool, field: bool| {
+    fn external_metrics_need_a_url() {
+        let given = |url: &str| {
             with(|c| {
-                c.external_metrics_url = url.then(|| "http://127.0.0.1/load".into());
-                c.external_metrics_field = field.then(|| "load".into());
+                c.external_metrics = Some(MetricsSource {
+                    url: url.into(),
+                    field: "load".into(),
+                });
             })
         };
-        assert!(given(true, true).is_ok());
-        rejects(given(true, false), "external_metrics_field");
-        rejects(given(false, true), "external_metrics_url");
+        given("http://127.0.0.1/load").unwrap();
         for url in ["127.0.0.1/load", "file:///load", "http://"] {
-            let bad = with(|c| {
-                c.external_metrics_url = Some(url.into());
-                c.external_metrics_field = Some("load".into());
-            });
-            rejects(bad, "external_metrics_url");
+            rejects(given(url), "external metrics URL");
         }
     }
 

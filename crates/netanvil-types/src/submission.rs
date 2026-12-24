@@ -14,13 +14,23 @@ use crate::{NetAnvilError, Result, TestConfig};
 pub struct SubmissionPolicy {
     /// Where tests may create files. `None`: nowhere.
     artifact_dir: Option<PathBuf>,
-    /// Allowed for `external_metrics_url`. Empty: tests cannot have one.
-    metrics_url_schemes: &'static [&'static str],
+    /// Who asks for the external metrics of a test.
+    metrics: Metrics,
     /// Whether event logs are written here, and not by agents, which have rules
     /// of their own.
     logs_events: bool,
     /// Whether results are compared with the criteria of the test.
     judges: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Metrics {
+    /// This node.
+    Node,
+    /// This leader.
+    Leader,
+    /// Nobody: tests cannot have any.
+    Refused,
 }
 
 fn refuse<T>(message: String) -> Result<T> {
@@ -32,7 +42,7 @@ impl SubmissionPolicy {
     pub fn for_agent(artifact_dir: Option<PathBuf>) -> Self {
         Self {
             artifact_dir,
-            metrics_url_schemes: &["http"],
+            metrics: Metrics::Node,
             logs_events: true,
             judges: false,
         }
@@ -42,9 +52,9 @@ impl SubmissionPolicy {
     pub fn for_leader(artifact_dir: Option<PathBuf>, allow_metrics_url: bool) -> Self {
         Self {
             artifact_dir,
-            metrics_url_schemes: match allow_metrics_url {
-                true => &["http", "https"],
-                false => &[],
+            metrics: match allow_metrics_url {
+                true => Metrics::Leader,
+                false => Metrics::Refused,
             },
             logs_events: false,
             judges: true,
@@ -56,7 +66,7 @@ impl SubmissionPolicy {
         // Without `..`, so that a new field needs a decision. The comments say
         // why the others cannot select anything on this machine.
         let TestConfig {
-            external_metrics_url,
+            external_metrics,
             event_log,
             control_trace,
             tls_client,
@@ -73,7 +83,6 @@ impl SubmissionPolicy {
             // The code itself. What it may do is up to the plugin runtime.
             plugin: _,
             // Names that are looked up in responses.
-            external_metrics_field: _,
             tracked_response_headers: _,
             response_signal_headers: _,
             // Numbers and switches.
@@ -106,8 +115,17 @@ impl SubmissionPolicy {
             );
         }
 
-        if let Some(url) = external_metrics_url {
-            self.check_metrics_url(url)?;
+        // The field is a name that is looked up in the answer.
+        if let Some(source) = external_metrics {
+            match self.metrics {
+                Metrics::Node => drop(source.url_for_node()?),
+                Metrics::Leader => source.check()?,
+                Metrics::Refused => {
+                    return refuse(
+                        "external metrics are not allowed in tests for this service".into(),
+                    )
+                }
+            }
         }
         if let Some(name) = control_trace {
             self.artifact("control_trace", name)?;
@@ -175,21 +193,6 @@ impl SubmissionPolicy {
         check_name(field, name)?;
         Ok(dir.join(name))
     }
-
-    fn check_metrics_url(&self, url: &str) -> Result<()> {
-        let schemes = self.metrics_url_schemes;
-        if schemes.is_empty() {
-            return refuse("external_metrics_url is not allowed in tests for this service".into());
-        }
-        match url::Url::parse(url) {
-            Ok(url) if schemes.contains(&url.scheme()) => Ok(()),
-            Ok(_) => refuse(format!(
-                "external_metrics_url has to begin with {}://",
-                schemes.join(":// or ")
-            )),
-            Err(e) => refuse(format!("external_metrics_url: {e}")),
-        }
-    }
 }
 
 /// What was created for a test. If nothing was written to it by the time this is
@@ -256,6 +259,7 @@ fn check_pem(field: &str, source: &Option<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MetricsSource;
 
     fn trace(name: &str) -> TestConfig {
         TestConfig {
@@ -408,8 +412,10 @@ mod tests {
     #[test]
     fn metrics_urls_are_for_the_web() {
         let with = |url: &str| TestConfig {
-            external_metrics_url: Some(url.into()),
-            external_metrics_field: Some("load".into()),
+            external_metrics: Some(MetricsSource {
+                url: url.into(),
+                field: "load".into(),
+            }),
             ..Default::default()
         };
         let agent = SubmissionPolicy::for_agent(None);
@@ -417,6 +423,7 @@ mod tests {
         let strict = SubmissionPolicy::for_leader(None, false);
         for (url, by_agent, by_leader) in [
             ("http://127.0.0.1/load", true, true),
+            ("http://me@127.0.0.1/load", false, true),
             ("https://target.example/load", false, true),
             ("file:///etc/hostname", false, false),
             ("load", false, false),

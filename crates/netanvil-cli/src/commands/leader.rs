@@ -79,8 +79,7 @@ pub fn run(
         token,
         allow_unencrypted_target_key,
         // The test has its own.
-        external_metrics_url: None,
-        external_metrics_field: None,
+        external_metrics: None,
         agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: leader_metrics.clone(),
     };

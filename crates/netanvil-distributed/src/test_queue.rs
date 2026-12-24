@@ -11,7 +11,8 @@ use std::time::SystemTime;
 use netanvil_proto::cluster::TestRef;
 use netanvil_serve::Token;
 use netanvil_types::{
-    ControllerView, HoldCommand, NetAnvilError, SubmissionPolicy, TestConfig, TlsConfig,
+    ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
+    TlsConfig,
 };
 
 use crate::client::HttpNodeClient;
@@ -104,10 +105,8 @@ pub struct QueueConfig {
     pub token: Option<Token>,
     /// Send private keys for targets to the agents even without TLS.
     pub allow_unencrypted_target_key: bool,
-    /// External metrics URL for tests that do not have their own.
-    pub external_metrics_url: Option<String>,
-    /// External metrics field name for the same tests.
-    pub external_metrics_field: Option<String>,
+    /// External metrics for tests that do not have their own.
+    pub external_metrics: Option<MetricsSource>,
     /// Shared agent list, updated while tests run.
     pub agents: Arc<Mutex<Vec<AgentStatus>>>,
     /// Leader Prometheus metrics state (updated by progress callback).
@@ -457,16 +456,9 @@ impl TestQueue {
             }
             Err(e) => return self.fail_first(&id, e),
         };
-        let url = own.external_metrics_url.as_deref();
-        let (url, field) = match url {
-            Some(_) => (url, own.external_metrics_field.as_deref()),
-            None => (
-                config.external_metrics_url.as_deref(),
-                config.external_metrics_field.as_deref(),
-            ),
-        };
-        if let Some(poller) = HttpSignalPoller::from_config(url, field) {
-            coordinator.set_signal_source(poller.into_source());
+        let metrics = own.external_metrics.or(config.external_metrics.clone());
+        if let Some(source) = metrics {
+            coordinator.set_signal_source(HttpSignalPoller::new(source).into_source());
         }
         coordinator.set_agents(config.agents.clone());
         let progress = Arc::new(Mutex::new(None));

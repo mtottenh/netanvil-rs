@@ -67,8 +67,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
             tls: None,
             token: None,
             allow_unencrypted_target_key: false,
-            external_metrics_url: None,
-            external_metrics_field: None,
+            external_metrics: None,
             agents: server_state.agents.clone(),
             leader_metrics: server_state.leader_metrics.clone(),
         };

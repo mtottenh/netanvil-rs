@@ -11,7 +11,7 @@ use netanvil_agent::AgentServer;
 use netanvil_distributed::{LeaderMetricsState, QueueConfig, ResultStore, TestQueue, TestStatus};
 use netanvil_runner::Hooks;
 use netanvil_test_servers::recording;
-use netanvil_types::TestConfig;
+use netanvil_types::{MetricsSource, TestConfig};
 
 const WARMUP: Duration = Duration::from_secs(3);
 const WARMUP_RPS: f64 = 40.0;
@@ -125,8 +125,7 @@ fn on_a_cluster(config: TestConfig, load: Load, push: bool) -> Seen {
         tls: None,
         token: None,
         allow_unencrypted_target_key: false,
-        external_metrics_url: None,
-        external_metrics_field: None,
+        external_metrics: None,
         agents: Default::default(),
         leader_metrics: LeaderMetricsState::new(),
     };
@@ -223,8 +222,10 @@ fn adaptive_control_with_a_polled_signal() {
         let target = recording::http();
         let load = Load::default();
         let polled = TestConfig {
-            external_metrics_url: Some(load.clone().serve()),
-            external_metrics_field: Some("load".into()),
+            external_metrics: Some(MetricsSource {
+                url: load.clone().serve(),
+                field: "load".into(),
+            }),
             ..config(&target.addr.to_string())
         };
         check(place, &target, run(polled, load, false));

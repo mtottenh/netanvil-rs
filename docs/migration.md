@@ -194,6 +194,12 @@ they are, and `get` is not `GET` for a server.
     needed, so the header can be left out. With a plugin, which generates the bodies,
     any number is accepted.
 - Leader and agents have to be of the same release.
+- In a test for an agent, `POST /test/start`, the two fields for external metrics are
+  one, so that neither can be missing:
+
+  | Before | Now |
+  |---|---|
+  | `"external_metrics_url": "http://a/load", "external_metrics_field": "cpu"` | `"external_metrics": {"url": "http://a/load", "field": "cpu"}` |
 
 ### Control APIs
 
@@ -234,6 +240,10 @@ or transformer of your own that only reads `headers` does not see them.
 
 These no longer compile:
 
+- `TestConfig` and `QueueConfig` have `external_metrics: Option<MetricsSource>` instead
+  of `external_metrics_url` and `external_metrics_field`. `HttpSignalPoller::new` takes
+  a `MetricsSource`, in both crates that have one, and `MetricsSource::check_url`
+  replaces `check_metrics_url`.
 - `HttpRequestSpec::body` is an `Option<Bytes>` instead of an `Option<Vec<u8>>`. Add
   `.into()` to the vector. `SimpleGenerator::with_body` takes the same, and so does
   `generator_factory`, which has the body as a third argument.

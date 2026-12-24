@@ -756,8 +756,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             autostop_threshold: None,
             refusestop_threshold: None,
             target_bytes: None,
-            external_metrics_url: None,
-            external_metrics_field: None,
+            external_metrics: None,
             control_trace: None,
             criteria: Vec::new(),
             ..self.config.clone()

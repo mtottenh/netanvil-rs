@@ -15,9 +15,10 @@ use netanvil_distributed::{
 };
 use netanvil_proto::cluster::*;
 use netanvil_types::{
-    ControllerInfo, ControllerType, HoldCommand, MetricsSummary, NetAnvilError, NodeId, NodeInfo,
-    NodeState, PacketCounterDeltas, Placement, PluginConfig, PluginLimits, PluginType, RateConfig,
-    RateController, RateDecision, ResponseSignalConfig, SaturationAssessment, TestConfig,
+    ControllerInfo, ControllerType, HoldCommand, MetricsSource, MetricsSummary, NetAnvilError,
+    NodeId, NodeInfo, NodeState, PacketCounterDeltas, Placement, PluginConfig, PluginLimits,
+    PluginType, RateConfig, RateController, RateDecision, ResponseSignalConfig,
+    SaturationAssessment, TestConfig,
 };
 use tokio::time::Instant;
 
@@ -1247,16 +1248,17 @@ async fn slow_answers_do_not_keep_an_agent_from_its_share_of_the_requests() {
 async fn what_the_leader_does_is_not_left_to_the_agents() {
     let cluster = Cluster::of(&[agent("a")]);
     let config = TestConfig {
-        external_metrics_url: Some("http://127.0.0.1:1/".into()),
-        external_metrics_field: Some("load".into()),
+        external_metrics: Some(MetricsSource {
+            url: "http://127.0.0.1:1/".into(),
+            field: "load".into(),
+        }),
         control_trace: Some("trace.jsonl".into()),
         refusestop_threshold: Some(1),
         ..config(3)
     };
     run(&cluster, coordinator(&cluster, config)).await;
     let sent = cluster.get("a").config.unwrap().config;
-    assert_eq!(sent.external_metrics_url, None);
-    assert_eq!(sent.external_metrics_field, None);
+    assert_eq!(sent.external_metrics, None);
     assert_eq!(sent.control_trace, None);
     assert_eq!(sent.refusestop_threshold, None);
 }

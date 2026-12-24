@@ -121,10 +121,10 @@ netanvil-cli test --url http://127.0.0.1:8000 --plugin shop.lua --cores 1 --rps 
 
 The web server shows requests for `/items/0`, `/items/1` and so on, and a
 `POST` to `/orders` as the tenth. The result ends with `PASSED`. Then run the real
-test:
+test, against your own server (Python's cannot keep up with it):
 
 ```sh
-netanvil-cli test --url http://127.0.0.1:8000 --plugin shop.lua --rps 500 --duration 30s --error-threshold 0
+netanvil-cli test --url http://your-server:8080 --plugin shop.lua --rps 500 --duration 30s
 ```
 
 Three mistakes that are easy to make:
@@ -340,15 +340,16 @@ pub extern "C" fn on_response(input_len: u32) -> u32 {
 }
 ```
 
-Build it, check it with the web server from above, and run it:
+Build it, check it with the web server from above, and then run it against your
+own server:
 
 ```sh
 cargo build --release --target wasm32-wasip1
 netanvil-cli test --url http://127.0.0.1:8000 --plugin target/wasm32-wasip1/release/shop_plugin.wasm --cores 1 --rps 5 --duration 2s --error-threshold 0
-netanvil-cli test --url http://127.0.0.1:8000 --plugin target/wasm32-wasip1/release/shop_plugin.wasm --rps 500 --duration 30s --error-threshold 0
+netanvil-cli test --url http://your-server:8080 --plugin target/wasm32-wasip1/release/shop_plugin.wasm --rps 500 --duration 30s
 ```
 
-The requests and the result are the same as with Lua.
+The requests of the check are the same as with Lua, and so is the result.
 
 Three mistakes that are easy to make:
 
@@ -356,7 +357,7 @@ Three mistakes that are easy to make:
    no `.wasm` file (its name has `_` for `-`). A function without `#[no_mangle]`
    is not exported: `missing generate: failed to find function export`.
 2. **Panics.** An `unwrap` that fails shows as
-   `wasm trap: wasm unreachable instruction executed`, without the message:
+   ``wasm trap: wasm `unreachable` instruction executed``, without the message:
    output of a module is discarded. The module is then loaded again, so it has
    forgotten its token and everything else.
 3. **Fields in another order.** [postcard](https://docs.rs/postcard) stores no

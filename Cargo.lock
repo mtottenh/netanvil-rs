@@ -2554,6 +2554,7 @@ dependencies = [
  "mlua",
  "netanvil-agent",
  "netanvil-api",
+ "netanvil-certs",
  "netanvil-core",
  "netanvil-distributed",
  "netanvil-proto",

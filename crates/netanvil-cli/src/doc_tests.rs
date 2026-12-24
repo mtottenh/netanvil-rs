@@ -736,6 +736,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             check_listen(&access, &listen)?;
             check_workers(&workers, tls.is_some() || token.is_some())?;
         }
+        Commands::Certs(args) => args.check().map_err(failed)?,
     }
     Ok(())
 }
@@ -1117,6 +1118,12 @@ const OF_ANOTHER_COMMAND: &[(&str, &str, &str)] = &[
     ("man/netanvil-cli-leader.1.scd", "--artifact-dir", "agent"),
     ("man/netanvil-cli-leader.1.scd", "--cpu-layout", "agent"),
     ("man/netanvil-cli-leader.1.scd", "--node-id", "agent"),
+    ("man/netanvil-cli-certs.1.scd", "--tls-ca", "agent"),
+    ("man/netanvil-cli-certs.1.scd", "--tls-cert", "agent"),
+    ("man/netanvil-cli-certs.1.scd", "--tls-key", "agent"),
+    ("man/netanvil-cli-certs.1.scd", "--trusted-san", "agent"),
+    // Of an agent that is started in the examples.
+    ("man/netanvil-cli-certs.1.scd", "--listen", "agent"),
 ];
 
 fn options(command: &clap::Command) -> BTreeSet<String> {
@@ -1124,6 +1131,13 @@ fn options(command: &clap::Command) -> BTreeSet<String> {
     args.filter_map(|arg| arg.get_long())
         .map(|long| format!("--{long}"))
         .collect()
+}
+
+/// Those of its subcommands, too.
+fn all_options(command: &clap::Command) -> BTreeSet<String> {
+    let mut all = options(command);
+    all.extend(command.get_subcommands().flat_map(all_options));
+    all
 }
 
 /// The options that a page names, and whether it names a group like `--ramp-*`.
@@ -1181,23 +1195,16 @@ fn manual_pages_name_all_options_and_no_others() {
     let mut cli = Cli::command();
     cli.build();
     let server = netanvil_test_servers::cli::command();
-    let all_of = |command: &clap::Command| {
-        let mut all = options(command);
-        for sub in command.get_subcommands() {
-            all.extend(options(sub));
-        }
-        all
-    };
-    let of = |name: &str| options(cli.find_subcommand(name).unwrap());
+    let of = |name: &str| all_options(cli.find_subcommand(name).unwrap());
     let test_and_leader: BTreeSet<_> = of("test").union(&of("leader")).cloned().collect();
 
     // Page, what has to be in it, and what may be.
     let mut pages = vec![
-        ("man/netanvil-cli.1.scd", options(&cli), all_of(&cli)),
+        ("man/netanvil-cli.1.scd", options(&cli), all_options(&cli)),
         (
             "man/netanvil-test-server.1.scd",
-            all_of(&server),
-            all_of(&server),
+            all_options(&server),
+            all_options(&server),
         ),
         (
             "man/netanvil-protocols.7.scd",
@@ -1210,7 +1217,7 @@ fn manual_pages_name_all_options_and_no_others() {
             test_and_leader,
         ),
     ];
-    let commands = ["test", "agent", "leader", "leader-server"];
+    let commands = ["test", "agent", "leader", "leader-server", "certs"];
     let names: Vec<_> = commands
         .iter()
         .map(|name| format!("man/netanvil-cli-{name}.1.scd"))

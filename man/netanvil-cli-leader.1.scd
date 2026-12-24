@@ -246,5 +246,5 @@ Leader aggregated metrics for Prometheus:
 # SEE ALSO
 
 *netanvil-cli*(1), *netanvil-cli-test*(1), *netanvil-cli-agent*(1),
-*netanvil-cli-leader-server*(1), *netanvil-rate-control*(7),
-*netanvil-protocols*(7)
+*netanvil-cli-leader-server*(1), *netanvil-cli-certs*(1),
+*netanvil-rate-control*(7), *netanvil-protocols*(7)

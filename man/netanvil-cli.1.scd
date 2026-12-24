@@ -41,6 +41,9 @@ Four operational modes are exposed as subcommands:
 	Run a persistent HTTP-API-driven leader daemon.
 	See *netanvil-cli-leader-server*(1).
 
+*certs*
+	Make certificates for agents and leaders. See *netanvil-cli-certs*(1).
+
 # GLOBAL OPTIONS
 
 *--debug*
@@ -213,8 +216,8 @@ Distributed test across three agents:
 # SEE ALSO
 
 *netanvil-cli-test*(1), *netanvil-cli-agent*(1), *netanvil-cli-leader*(1),
-*netanvil-cli-leader-server*(1), *netanvil-rate-control*(7),
-*netanvil-protocols*(7), *netanvil-test-server*(1)
+*netanvil-cli-leader-server*(1), *netanvil-cli-certs*(1),
+*netanvil-rate-control*(7), *netanvil-protocols*(7), *netanvil-test-server*(1)
 
 Project: https://github.com/mtottenh/netanvil-rs
 

@@ -188,6 +188,9 @@ enum Commands {
         #[arg(long, requires = "external_metrics_url")]
         external_metrics_field: Option<String>,
     },
+
+    /// Make certificates for agents and leaders
+    Certs(commands::certs::Args),
 }
 
 fn metrics_url(url: &str) -> Result<String, String> {
@@ -351,6 +354,8 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             )?;
             Ok(ExitCode::SUCCESS)
         }
+
+        Commands::Certs(args) => commands::certs::run(args),
     }
 }
 

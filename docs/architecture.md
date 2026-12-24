@@ -652,13 +652,27 @@ not trust each other.
 and the leader that of the agent, including its name. Without `--trusted-san`
 every certificate of the CA gives control, so an agent that was taken over could
 control the others, unless its certificate is for servers only (extended key
-usage), like those of `scripts/gen-certs.sh`. The agent warns about that. The API
-of the leader is new in this respect and requires `--api-trusted-san`.
+usage), like those of `netanvil-cli certs` and `scripts/gen-certs.sh`. The agent
+warns about that. The API of the leader is new in this respect and requires
+`--api-trusted-san`.
 
 A trusted name is compared with the host names (without regard to case) and IP
 addresses among the subject alternative names of the certificate. There are no
 wildcards. Names of other kinds, like e-mail addresses and URIs, do not count,
 because a CA may check them less strictly.
+
+**Making certificates.** `netanvil-cli certs` (crate `netanvil-certs`) keeps a CA on
+one machine. Every other machine makes its own key and sends a request, so that no
+key has to be copied. Only the public key and the addresses come from the request,
+and whoever signs it is shown both. What the certificate is good for, and for how
+long, follows from its kind, `agent` or `leader`, which has to be given then. This
+life can be shortened but not extended, because a certificate cannot be taken back.
+The CA of a try-out can only vouch for servers on its own machine: its certificate
+has name constraints, and as they are critical, a client that does not know them has
+to refuse it. New files are for their owner only and never replace others. The key
+of a CA is refused if others can read it. Each certificate also has a mark with its
+kind and name, such as `netanvil:leader:NAME`. The services do not look at it: what
+counts for them is described above.
 
 **A token over plain HTTP** on a network is accepted with a warning at the start
 of both sides. It keeps out everybody who cannot listen in, which is most of what

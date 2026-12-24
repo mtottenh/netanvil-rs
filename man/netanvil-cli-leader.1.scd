@@ -75,7 +75,8 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 
 *--cores* _N_
 	Number of I/O worker cores *per agent*. _0_ = auto-detect on each
-	agent. Default: _0_.
+	agent. Default: _0_. Which CPUs they are is up to each agent, see
+	*--cpu-layout* in *netanvil-cli-agent*(1).
 
 *--timeout* _DURATION_
 	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.
@@ -208,7 +209,9 @@ the address in *--workers*.
 
 Every agent has to take part. If one cannot be reached, runs another release
 with a different protocol, has the same *--node-id* as another or rejects the
-test, no load is generated and the command names each such agent.
+test, no load is generated and the command names each such agent. An agent also
+rejects a test for which its machine has too few open files or local ports; see
+*LIMITS OF THE MACHINE* in *netanvil-cli*(1).
 
 An agent that fails during the test, or that does not answer for three and a
 half control intervals (10.5 seconds), is replaced by the others, which take

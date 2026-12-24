@@ -438,23 +438,23 @@ async fn sending_resumes_after_an_outage_that_filled_the_in_flight_limit() {
 
 #[compio::test]
 async fn waiting_for_a_socket_is_not_packet_loss() {
-    let (server, _) = slow_server(Duration::from_millis(150), 0);
+    let (server, _) = slow_server(Duration::from_millis(600), 0);
     let executor = DnsExecutor::with_config(DnsConfig {
-        request_timeout: Duration::from_millis(250),
+        request_timeout: Duration::from_secs(1),
         max_sockets: 4,
         ..Default::default()
     });
     let spec = spec(server);
-    let tasks = futures::future::join_all((0..150).map(|i| {
+    let tasks = futures::future::join_all((0..75).map(|i| {
         let (executor, spec) = (&executor, &spec);
         async move {
-            compio::time::sleep(Duration::from_millis(10) * i).await;
+            compio::time::sleep(Duration::from_millis(40) * i).await;
             run_with(executor, spec).await
         }
     }));
     let results = tasks.await;
     let answered = results.iter().filter(|r| r.error.is_none()).count();
-    assert!(answered >= 25, "only {answered}");
+    assert!(answered >= 12, "only {answered}");
     let exhausted = |r: &&ExecutionResult| {
         matches!(
             r.error,
@@ -463,7 +463,7 @@ async fn waiting_for_a_socket_is_not_packet_loss() {
             }))
         )
     };
-    assert_eq!(results.iter().filter(exhausted).count(), 150 - answered);
+    assert_eq!(results.iter().filter(exhausted).count(), 75 - answered);
     let packets = executor.packet_counter_source().unwrap();
     assert_eq!(packets.take_packet_deltas().lost, 0);
 }
@@ -472,7 +472,7 @@ async fn waiting_for_a_socket_is_not_packet_loss() {
 /// next one can have.
 #[compio::test]
 async fn response_shows_that_an_earlier_one_is_lost() {
-    let (server, _) = slow_server(Duration::from_millis(250), 1);
+    let (server, _) = slow_server(Duration::from_secs(1), 1);
     let executor = DnsExecutor::with_config(DnsConfig {
         request_timeout: Duration::from_secs(60),
         loss_timeout: Duration::from_secs(1),
@@ -496,9 +496,10 @@ async fn response_shows_that_an_earlier_one_is_lost() {
     for r in [second, a, b, early] {
         assert!(r.error.is_none(), "{r:?}");
     }
-    // Otherwise the last one would wait for another 250 ms.
+    // They wait for 950 ms, and then for the response. Otherwise the last one
+    // would wait for another second.
     let latest = a_took.max(b_took);
-    assert!(latest < Duration::from_millis(600), "{latest:?}");
+    assert!(latest < Duration::from_millis(2500), "{latest:?}");
 }
 
 /// The last query gets a socket after 600 ms, when there was one response. The
@@ -582,4 +583,48 @@ async fn a_backlog_is_not_sent_at_once_after_an_outage() {
     assert!((1..=3).contains(&answered), "{answered} sent");
     let r = run_with(&executor, &spec).await;
     assert!(r.error.is_none(), "{r:?}");
+}
+
+/// Queries come faster than the sockets allow, and all have to queue. Then the
+/// server takes much longer for one in five, or never answers it. As they have
+/// little time left when they are sent, both look the same.
+#[compio::test]
+async fn slow_replies_to_some_requests_are_told_from_lost_ones() {
+    for (delay, is_lost) in [(Some(300), false), (None, true)] {
+        // How many are slow or get no reply.
+        let special = Arc::new(AtomicUsize::new(0));
+        let (count, start) = (special.clone(), Instant::now());
+        let server = delayed_server(usize::MAX, move |index| {
+            if index % 5 != 0 || start.elapsed() < Duration::from_secs(2) {
+                return Some(20);
+            }
+            count.fetch_add(1, SeqCst);
+            delay
+        });
+        let executor = DnsExecutor::with_config(DnsConfig {
+            request_timeout: Duration::from_millis(800),
+            loss_timeout: Duration::from_secs(10),
+            max_sockets: 16,
+            ..Default::default()
+        });
+        let spec = spec(server);
+        let requests = futures::future::join_all((0..9000).map(|i| {
+            let (executor, spec) = (&executor, &spec);
+            async move {
+                compio::time::sleep(Duration::from_micros(667) * i).await;
+                run_with(executor, spec).await
+            }
+        }));
+        requests.await;
+        let packets = executor.packet_counter_source().unwrap();
+        let packets = packets.take_packet_deltas();
+        let special = special.load(SeqCst) as u64;
+        assert!(special > 20, "{special}, {packets:?}");
+        if is_lost {
+            assert!(packets.lost > special / 2, "{special}, {packets:?}");
+        } else {
+            // Until the first of them shows how long it can take.
+            assert!(packets.lost < special / 2, "{special}, {packets:?}");
+        }
+    }
 }

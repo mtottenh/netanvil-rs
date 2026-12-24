@@ -553,6 +553,29 @@ fn sending_resumes_soon_after_an_outage() {
 
 /// The server answers everything, but takes most of the timeout. There are
 /// sockets for a third of the requests only.
+/// It decides when requests make room for others. With sequenced matching that is
+/// only a matter of the in-flight limit, as they share a socket.
+#[test]
+fn the_loss_timeout_applies_to_both_kinds_of_matching() {
+    let server = silent_udp();
+    let silent = server.local_addr().unwrap();
+    for matching in [UdpMatching::Raw, UdpMatching::Sequenced] {
+        for (loss_timeout_ms, has_effect) in [(100, true), (20_000, false)] {
+            let protocol = ProtocolConfig::Udp(UdpProtocolConfig {
+                payload: b"ping".to_vec(),
+                matching,
+                loss_timeout: Duration::from_millis(loss_timeout_ms),
+                ..Default::default()
+            });
+            let mut config = config(&[silent], protocol);
+            config.connections.max_in_flight_per_core = InFlightCap::Limit(20.try_into().unwrap());
+            let given_up = result_of(config).packets_given_up;
+            let case = format!("{matching:?}, {loss_timeout_ms} ms: {given_up}");
+            assert_eq!(given_up > 0, has_effect, "{case}");
+        }
+    }
+}
+
 #[test]
 fn a_lack_of_sockets_is_not_blamed_on_the_server() {
     let addr = udp_server(|_| Some(Duration::from_millis(150)));

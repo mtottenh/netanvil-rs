@@ -4,6 +4,7 @@
 //! the agents measured, asks the rate controller for a rate and splits that
 //! between the agents. `docs/architecture.md` describes the protocol.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -50,6 +51,9 @@ const STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 const FINISH_MARGIN: Duration = Duration::from_secs(5);
 /// How fast the limit of an agent that was saturated is raised, per window.
 const LIMIT_GROWTH: f64 = 1.1;
+/// Bytes of an agent's warnings that are kept. It has a few sentences at most,
+/// unless somebody has taken it over and wants to fill the leader's memory and log.
+const MAX_WARNINGS: usize = 16 * 1024;
 
 /// Async signal source: called each tick to get external signals.
 pub type AsyncSignalSource =
@@ -146,6 +150,8 @@ pub struct NodeOutcome {
     pub addr: String,
     pub status: NodeStatus,
     pub error: Option<String>,
+    /// Limits of its machine that may have influenced the test.
+    pub warnings: Vec<String>,
     pub target_rps: f64,
     /// From the agent's last report if it could not deliver its result.
     pub result: NodeResult,
@@ -176,6 +182,8 @@ struct Node {
     error: Option<String>,
     /// The error is one of the configuration.
     invalid: bool,
+    /// What it said about its machine. Logged already.
+    warnings: Vec<String>,
     /// When the latest report arrived. No earlier than the moment from which
     /// the agent's lease can run.
     reported: Instant,
@@ -445,6 +453,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 lost: false,
                 error: None,
                 invalid: false,
+                warnings: Vec::new(),
                 reported: Instant::now(),
                 reported_at_ms: 0,
                 last_seen: SystemTime::now(),
@@ -578,19 +587,43 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         !self.incomplete_start
     }
 
-    async fn prepare(&mut self) -> Result<()> {
-        let request = Rc::new(PrepareRequest {
-            protocol_version: PROTOCOL_VERSION,
-            release: RELEASE.into(),
-            test: self.test.clone(),
-            lease_ms: self.lease.as_millis() as u64,
-            config: self.config_for_agents(),
+    /// The test for each agent. Those with the same number of workers share one,
+    /// because the configuration can contain a large plugin.
+    fn prepare_requests(&self) -> Vec<Rc<PrepareRequest>> {
+        let workers = self.nodes.iter().map(|node| match self.config.num_cores {
+            0 => node.cores.max(1),
+            configured => configured,
         });
+        let workers: Vec<usize> = workers.collect();
+        let all: usize = workers.iter().sum();
+        // The rate is shared out by workers, until some of them cannot keep up.
+        let load = self.config.planned_load();
+        let mut requests = HashMap::new();
+        let request = |&workers: &usize| {
+            let request = requests.entry(workers).or_insert_with(|| {
+                Rc::new(PrepareRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    release: RELEASE.into(),
+                    test: self.test.clone(),
+                    lease_ms: self.lease.as_millis() as u64,
+                    config: self.config_for_agents(),
+                    planned_load: load.share(workers as f64 / all as f64),
+                })
+            });
+            request.clone()
+        };
+        workers.iter().map(request).collect()
+    }
+
+    async fn prepare(&mut self) -> Result<()> {
+        let requests = self.prepare_requests();
         // The configuration can contain a large plugin.
         let limit = LEADER_START_TIMEOUT / 2;
-        let mut answers: FuturesUnordered<_> = (0..self.nodes.len())
-            .map(|i| {
-                let (client, request) = (self.client.clone(), request.clone());
+        let mut answers: FuturesUnordered<_> = requests
+            .into_iter()
+            .enumerate()
+            .map(|(i, request)| {
+                let client = self.client.clone();
                 let addr = self.nodes[i].addr.clone();
                 async move { (i, within(limit, client.prepare(&addr, &request)).await) }
             })
@@ -1008,6 +1041,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     (None, false) => NodeStatus::Completed,
                 },
                 error: node.error.clone(),
+                warnings: node.warnings.clone(),
                 target_rps: node.rps,
                 result: match (&node.result, &node.report) {
                     (Some(result), _) => result.clone(),
@@ -1026,11 +1060,14 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             histograms.merge(&node.result.histograms);
             merge_header_counts(&mut header_counts, &node.result.header_counts);
         }
-        let sending = nodes.iter().map(|n| n.result.duration_secs);
-        let longest = sending.fold(0.0, f64::max);
+        let used_up = |limit| counts.requests >= limit;
+        let sending = match self.limits.requests.is_some_and(used_up) {
+            true => time_to_send_all(&nodes),
+            false => nodes.iter().map(sending_secs).fold(0.0, f64::max),
+        };
         DistributedTestResult {
-            duration: match Duration::try_from_secs_f64(longest) {
-                Ok(longest) if !longest.is_zero() => longest,
+            duration: match Duration::try_from_secs_f64(sending) {
+                Ok(sending) if !sending.is_zero() => sending,
                 _ => elapsed,
             },
             counts,
@@ -1179,6 +1216,15 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     if report.window.is_some() {
                         node.report = report.window;
                     }
+                    for warning in report.warnings {
+                        let known: usize = node.warnings.iter().map(String::len).sum();
+                        let fits = known + warning.len() <= MAX_WARNINGS;
+                        if fits && !node.warnings.contains(&warning) {
+                            // They are long, and this is what one has to know first.
+                            tracing::warn!("{} ({}): {warning}", node.id, node.addr);
+                            node.warnings.push(warning);
+                        }
+                    }
                     if let Some(e) = report.error {
                         node.invalid |= report.invalid && node.error.is_none();
                         node.fail(e);
@@ -1301,6 +1347,29 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     }
 }
 
+fn sending_secs(node: &NodeOutcome) -> f64 {
+    node.result.duration_secs
+}
+
+/// How long it took to send a limited number of requests, in seconds.
+///
+/// The time of a node lasts until its own next request would have been due. At
+/// its part of the rate, that is later than the next one of all nodes. On
+/// average, their times are as long as this number of requests takes at the
+/// whole rate. But a node can be behind the others, and it sent its last request
+/// one interval before the end of its time.
+fn time_to_send_all(nodes: &[NodeOutcome]) -> f64 {
+    let rate: f64 = nodes.iter().map(|n| n.target_rps).sum();
+    let weighted = nodes.iter().map(|n| sending_secs(n) * n.target_rps);
+    let average = weighted.sum::<f64>() / rate;
+    let last_sent = nodes.iter().map(|n| match n.target_rps > 0.0 {
+        true => sending_secs(n) - n.target_rps.recip(),
+        false => sending_secs(n),
+    });
+    // Without a rate, the average is not a number and does not count.
+    last_sent.fold(average, f64::max)
+}
+
 /// What is known about a node that did not deliver its result.
 fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
     let histograms = match &report.warmup {
@@ -1377,6 +1446,42 @@ mod tests {
         report.warmup = None;
         let result = last_known_result(&report, Duration::ZERO);
         assert_eq!(result.histograms.response_time.len(), 100);
+    }
+
+    #[test]
+    fn a_few_requests_take_as_long_as_on_one_node() {
+        let time = |nodes: &[(f64, f64)]| {
+            let nodes = nodes
+                .iter()
+                .map(|&(duration_secs, target_rps)| NodeOutcome {
+                    id: NodeId("a".into()),
+                    addr: "a:1".into(),
+                    status: NodeStatus::Completed,
+                    error: None,
+                    warnings: Vec::new(),
+                    target_rps,
+                    result: NodeResult {
+                        duration_secs,
+                        ..Default::default()
+                    },
+                });
+            time_to_send_all(&nodes.collect::<Vec<_>>())
+        };
+        let near = |actual: f64, expected: f64| {
+            assert!((actual - expected).abs() < 1e-6, "{actual}, not {expected}");
+        };
+        near(time(&[(0.75, 4.0)]), 0.75);
+        // Two requests at 0.5 rps, and five at 1 rps. All agents begin at once.
+        let sixth = 1.0 / 6.0;
+        near(time(&[(6.0, sixth), (6.0, sixth), (0.0, sixth)]), 4.0);
+        let third = 1.0 / 3.0;
+        near(time(&[(6.0, third), (6.0, third), (3.0, third)]), 5.0);
+        // 60 and 20 requests at different rates.
+        near(time(&[(2.0, 30.0), (2.0, 10.0)]), 2.0);
+        // One was behind, and one was lost before it had sent anything.
+        near(time(&[(9.0, 10.0), (3.0, 10.0), (0.0, 10.0)]), 8.9);
+        // Paused after the last request.
+        near(time(&[(5.0, 0.0), (4.0, 0.0)]), 5.0);
     }
 
     #[test]

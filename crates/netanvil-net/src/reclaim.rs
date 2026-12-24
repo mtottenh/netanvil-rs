@@ -47,6 +47,15 @@ const MAX_EVIDENCE: usize = 8;
 const PERIOD_REPLIES: usize = 256;
 const PERIOD: Duration = Duration::from_secs(10);
 
+/// After this many requests got no reply, one that has to queue gets more time.
+/// Few enough to notice slow replies soon, but a request that is really lost then
+/// holds its socket for the whole timeout.
+const DOUBTS_PER_SAMPLE: u32 = 4;
+
+/// After a slow reply, this many more get more time, to see whether others are
+/// that slow.
+const SAMPLES_AFTER_SLOW_REPLY: u32 = 64;
+
 /// Requests over UDP that wait for their reply.
 pub struct Reclaimer {
     loss_timeout: Duration,
@@ -81,6 +90,12 @@ pub struct Waiting {
     usual_wait: Cell<Option<Duration>>,
     /// The slowest replies of this period and the one before.
     slowest: RefCell<[Slowest; 2]>,
+    /// Requests without a reply since the last one that was given more time.
+    doubts: Cell<u32>,
+    /// How many requests are still to be given more time because of a slow reply.
+    samples: Cell<u32>,
+    /// Whether the last one that had to queue was one of these.
+    was_sample: Cell<bool>,
     /// When a request last had to give up without evidence.
     probed_at: Cell<Option<Instant>>,
     /// How many requests were sent so far.
@@ -144,6 +159,7 @@ pub struct GiveUp<'a> {
     waiting: &'a Rc<Waiting>,
     since: Instant,
     told: Receiver<()>,
+    is_answered: bool,
 }
 
 impl Reclaimer {
@@ -198,6 +214,7 @@ impl Reclaimer {
             waiting,
             since,
             told,
+            is_answered: false,
         }
     }
 
@@ -322,6 +339,10 @@ impl Waiting {
     /// ones may give up because of that.
     fn answered(&self, since: Instant, margin: Duration) -> bool {
         let now = Instant::now();
+        let is_slow = |longest| now - since > longest + longest / 4;
+        if self.longest_wait().is_some_and(is_slow) {
+            self.samples.set(SAMPLES_AFTER_SLOW_REPLY);
+        }
         if self.tried_until.get().is_some() {
             // Requests with less time were not answered. So if this took longer
             // than all others, it is no exception. Count it twice.
@@ -447,6 +468,13 @@ impl Waiting {
         }
     }
 
+    /// How long the slowest of the latest replies took, even if it was the only
+    /// one. As long as that is possible, a reply is not certain to be lost.
+    fn slowest_reply(&self) -> Duration {
+        let [a, b] = &*self.slowest.borrow();
+        a.longest.max(b.longest)
+    }
+
     /// How long the target has answered nothing although it was sent requests.
     fn silence(&self, now: Instant) -> Duration {
         let since = self.unanswered_since.get().unwrap_or(now);
@@ -459,16 +487,37 @@ impl Waiting {
     /// If a target suddenly becomes much slower, requests that had to wait time
     /// out before it replies. If all do, nothing would show that they need more
     /// time. So while a target is silent, one request at a time finds out.
+    ///
+    /// If it becomes slower for some requests only, it is not silent, but these
+    /// get no reply in time either. So some requests find out whenever others get
+    /// no reply. This costs nothing while all are answered.
     pub(crate) fn gets_more_time(&self, timeout: Duration, now: Instant) -> bool {
-        let is_tried = self.tried_until.get().is_some_and(|end| now < end);
-        let Some(longest) = self.longest_wait().filter(|_| !is_tried) else {
+        let Some(longest) = self.longest_wait() else {
             return false;
         };
-        let is_silent = self.silence(now) >= 2 * longest;
-        if is_silent {
-            self.tried_until.set(now.checked_add(timeout));
+        if self.silence(now) < 2 * longest {
+            return self.is_sample();
         }
-        is_silent
+        if self.tried_until.get().is_some_and(|end| now < end) {
+            return false;
+        }
+        self.tried_until.set(now.checked_add(timeout));
+        true
+    }
+
+    fn is_sample(&self) -> bool {
+        if self.doubts.get() >= DOUBTS_PER_SAMPLE {
+            self.doubts.set(0);
+            return true;
+        }
+        // Every other one, or the rest would never get a socket.
+        let samples = self.samples.get();
+        let is_sample = samples > 0 && !self.was_sample.get();
+        if is_sample {
+            self.samples.set(samples - 1);
+        }
+        self.was_sample.set(is_sample);
+        is_sample
     }
 
     /// Whether a request that was sent at `sent` and got no reply until `now`
@@ -483,7 +532,7 @@ impl Waiting {
     /// A single answer is not enough. It can be the reply to a request that gave
     /// up, if a later one got a socket with the same port.
     pub(crate) fn has_lost(&self, sent: Instant, timeout: Duration, now: Instant) -> bool {
-        let longest = self.longest_wait().unwrap_or_default();
+        let longest = self.slowest_reply();
         let waited = now.saturating_duration_since(sent);
         if waited < longest {
             return false;
@@ -571,7 +620,8 @@ impl Waiting {
 
 impl GiveUp<'_> {
     /// The reply arrived.
-    pub fn answered(self) {
+    pub fn answered(mut self) {
+        self.is_answered = true;
         if self.waiting.answered(self.since, self.owner.loss_timeout) {
             self.owner.add_candidate(self.waiting);
         }
@@ -592,6 +642,8 @@ impl Drop for GiveUp<'_> {
         self.owner.in_flight.set(self.owner.in_flight.get() - 1);
         if !self.told.is_pending() {
             self.owner.giving_up.set(self.owner.giving_up.get() - 1);
+        } else if !self.is_answered {
+            self.waiting.doubts.set(self.waiting.doubts.get() + 1);
         }
     }
 }
@@ -677,8 +729,6 @@ mod tests {
         }
     }
 
-    /// One request is lost, and many replies show it. But they say nothing
-    /// about requests that are sent after that.
     /// A target after `sent` requests, one per ms, of which those with a `true`
     /// are lost, and one more 100 ms later that was just answered.
     fn after_losses(sent: usize, is_lost: impl Fn(usize) -> bool) -> (Waiting, Instant) {
@@ -776,6 +826,8 @@ mod tests {
         assert!(waiting.backlog.take().is_some());
     }
 
+    /// One request is lost, and many replies show it. But they say nothing
+    /// about requests that are sent after that.
     #[test]
     fn a_reply_only_speaks_against_requests_it_has_overtaken() {
         let (reclaimer, waiting) = setup();
@@ -1100,6 +1152,70 @@ mod tests {
         // It has answered, so there is no question any more.
         waiting.answered_one_sent_at(at(1310), at(1400));
         assert!(!gets_more_time(9000));
+        // If it falls silent again, the next one does not wait for the end of
+        // the last attempt.
+        waiting.push(at(1410), oneshot().0);
+        assert!(!gets_more_time(1609));
+        assert!(gets_more_time(1610));
+    }
+
+    /// How many of the next 1000 requests that have to queue get more time.
+    fn samples(waiting: &Waiting) -> usize {
+        let now = Instant::now();
+        let gets_more_time = |_: &i32| waiting.gets_more_time(MARGIN * 10, now);
+        (0..1000).filter(gets_more_time).count()
+    }
+
+    #[test]
+    fn some_requests_get_more_time_if_others_get_no_reply() {
+        let (reclaimer, waiting) = setup();
+        assert_eq!(samples(&waiting), 0);
+        for _ in 0..2 {
+            waiting.reply_took(MARGIN * 100, Instant::now());
+        }
+        for _ in 0..100 {
+            reclaimer.sent(&waiting).answered();
+        }
+        assert_eq!(samples(&waiting), 0);
+        for _ in 1..DOUBTS_PER_SAMPLE {
+            drop(reclaimer.sent(&waiting));
+        }
+        assert_eq!(samples(&waiting), 0);
+        for _ in 0..2 {
+            drop(reclaimer.sent(&waiting));
+            assert_eq!(samples(&waiting), 1);
+            for _ in 1..DOUBTS_PER_SAMPLE {
+                drop(reclaimer.sent(&waiting));
+            }
+        }
+    }
+
+    #[test]
+    fn more_requests_get_more_time_after_a_slow_reply() {
+        let (reclaimer, waiting) = setup();
+        for _ in 0..2 {
+            waiting.reply_took(MARGIN, Instant::now());
+        }
+        let request = reclaimer.sent(&waiting);
+        std::thread::sleep(MARGIN * 5 / 4);
+        request.answered();
+        // Every other one.
+        let now = Instant::now();
+        let first: Vec<_> = (0..4)
+            .map(|_| waiting.gets_more_time(MARGIN * 10, now))
+            .collect();
+        assert_eq!(first, [true, false, true, false]);
+        assert_eq!(samples(&waiting), SAMPLES_AFTER_SLOW_REPLY as usize - 2);
+    }
+
+    #[test]
+    fn no_request_is_certainly_lost_before_the_slowest_reply_would_have_come() {
+        let timeout = Duration::from_secs(1);
+        let (waiting, at) = answered_once();
+        waiting.reply_took(Duration::from_millis(800), at(100));
+        assert_eq!(waiting.longest_wait(), Some(Duration::from_millis(100)));
+        assert!(!waiting.has_lost(at(110), timeout, at(909)));
+        assert!(waiting.has_lost(at(110), timeout, at(910)));
     }
 
     /// A single slow reply can be an exception. But not if requests that had

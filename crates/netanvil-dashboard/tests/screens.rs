@@ -152,6 +152,49 @@ fn questions_and_help() {
     compare("help", &mut app, 80, 24);
 }
 
+/// Everything that the help names has an entry in the manual page, too.
+#[test]
+fn the_manual_page_knows_what_the_help_knows() {
+    let page = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../man/netanvil-dashboard.7.scd"
+    );
+    let page = fs::read_to_string(page).unwrap();
+    let entries: Vec<_> = page.lines().filter(|line| line.starts_with('*')).collect();
+    let mut app = app("worker");
+    keys(&mut app, "?");
+    let help = text(&draw(&mut app, 80, 30));
+    let mut rows = help.lines();
+    let top = rows.find(|row| row.contains("╭ Help")).unwrap();
+    let left = top.chars().position(|c| c == '╭');
+    let lines = rows.map_while(|row| {
+        let is_inside = row.chars().position(|c| c == '│') == left;
+        is_inside.then(|| row.split('│').nth(1).unwrap())
+    });
+    let mut found = 0;
+    for line in lines {
+        let (names, _) = line.trim().split_once("  ").unwrap();
+        // The first and the last of the screens are enough.
+        for name in names.split([' ', ',']).filter(|name| !name.is_empty()) {
+            let name = match name {
+                "to" | "░" => continue,
+                "↑" => "Up",
+                "↓" => "Down",
+                "←" => "Left",
+                "→" => "Right",
+                name => name,
+            };
+            let entry = format!("*{name}*");
+            assert!(
+                entries.iter().any(|e| e.contains(&entry)),
+                "no entry for {name}"
+            );
+            found += 1;
+        }
+    }
+    assert!(found > 30, "{help}");
+}
+
 /// No panic, and nothing outside of the screen, whatever the size.
 #[test]
 fn every_size_works() {

@@ -166,6 +166,10 @@ pub fn print(text: &str) -> anyhow::Result<()> {
         // What was said before belongs above it.
         stderr::get().flush();
     }
+    if std::io::stdout().is_terminal() {
+        // A view would take it along when it goes.
+        netanvil_dashboard::wait_until_gone();
+    }
     let mut stdout = std::io::stdout().lock();
     let written = stdout.write_all(text.as_bytes());
     written
@@ -178,6 +182,10 @@ pub fn print(text: &str) -> anyhow::Result<()> {
 pub fn note(text: std::fmt::Arguments) {
     stderr::get().write(text.to_string().as_bytes());
 }
+
+/// Nothing but the progress goes to the log from here.
+#[cfg(test)]
+pub const MODULE: &str = module_path!();
 
 /// Shows on stderr how a test is going: in one line on a terminal, and otherwise
 /// in the log.

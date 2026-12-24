@@ -1,15 +1,24 @@
 //! Runs the real binary in a terminal, the way a person does.
 
+mod clients;
+mod common;
+
 use std::fs::File;
+use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use clients::https;
+use common::OutputInTime;
 use netanvil_certs::testing::machine;
 use netanvil_dashboard::testing::Terminal;
-use netanvil_test_servers::recording;
-use serde_json::Value;
+use netanvil_serve::Kind;
+use netanvil_test_servers::recording::{self, Recording};
+use netanvil_topology::{affinity, Thread};
+use serde_json::{json, Value};
 
 /// Every test has a spinning timer thread, so tests that ran at the same time
 /// would starve each other.
@@ -73,6 +82,7 @@ fn wait_until(what: &str, is_it: impl Fn() -> bool) {
     }
 }
 
+const CTRL_C: &str = "\x03";
 const CTRL_S: &str = "\x13";
 const CTRL_Q: &str = "\x11";
 
@@ -96,4 +106,363 @@ fn a_test_goes_on_while_the_terminal_takes_nothing() {
     let after = terminal.screen.text();
     assert_ne!(before, after, "what was said meanwhile");
     assert!(!after.contains("missing"), "{after}");
+}
+
+/// A test of this server with the view, and with new figures every second.
+fn view(server: &Recording, more: &str) -> Command {
+    let addr = server.addr;
+    let args = "--dashboard --cores 1 --control-interval 1s";
+    cli(&format!("test --url http://{addr}/cart {args} {more}"))
+}
+
+const SIZE: (usize, usize) = (100, 30);
+
+#[track_caller]
+fn assert_in_order(text: &str, expected: &[&str]) {
+    let mut rest = text;
+    for part in expected {
+        let at = rest.find(part);
+        let at = at.unwrap_or_else(|| panic!("no {part:?}, or not here:\n{text}"));
+        rest = &rest[at + part.len()..];
+    }
+}
+
+/// Say yes to this question, which wants to be read first.
+fn answer(terminal: &mut Terminal, key: &str, question: &str) {
+    terminal.send(key);
+    terminal.wait_for_text(question);
+    std::thread::sleep(Duration::from_millis(400));
+    terminal.send("y");
+}
+
+#[test]
+fn the_view_comes_first_and_then_the_usual_output() {
+    let _alone = alone();
+    let server = recording::http();
+    let mut command = view(&server, "--rps 100 --duration 4s --warmup 1s");
+    let mut terminal = Terminal::run(&mut command, SIZE, None, None);
+    terminal.wait_for_text("of 100 requests/s");
+    let seen = terminal.screen.text();
+    for text in ["RUNNING", "http://127.0.0.1:", "worker 0", "timer"] {
+        assert!(seen.contains(text), "no {text:?}:\n{seen}");
+    }
+    assert!(terminal.end().success());
+    assert!(terminal.is_restored());
+    let expected = [
+        "Running load test",
+        "test started",
+        "test completed",
+        "Total requests",
+    ];
+    assert_in_order(&terminal.screen.normal(), &expected);
+}
+
+#[test]
+fn keys_change_the_test() {
+    let _alone = alone();
+    let (server, result) = (recording::http(), Output::new());
+    let mut command = view(&server, "--rps 200 --duration 10m --output json");
+    let mut terminal = Terminal::run(&mut command, SIZE, Some(result.file()), None);
+    terminal.wait_for_text("of 200 requests/s");
+    answer(&mut terminal, "p", "Pause the test?");
+    terminal.wait_for_text("PAUSED");
+    let last = || server.times().last().map(Instant::elapsed);
+    wait_until("a pause", || last() > Some(Duration::from_millis(500)));
+    terminal.send("h");
+    terminal.wait_for_text("Hold");
+    terminal.send("20\r");
+    terminal.wait_for_text("HELD at 20/s");
+    wait_until("requests", || last() < Some(Duration::from_millis(500)));
+    answer(&mut terminal, "r", "Release the rate?");
+    terminal.wait_for_text("of 200 requests/s");
+    assert!(terminal.screen.text().contains("RUNNING"));
+    answer(&mut terminal, "s", "Stop the test?");
+    assert_eq!(terminal.end().code(), Some(1));
+    assert!(terminal.is_restored());
+    let missing = "the test was stopped before its end";
+    assert_eq!(result.json()["error"], missing);
+}
+
+#[test]
+fn leaving_the_view_does_not_end_the_test() {
+    let _alone = alone();
+    let (server, result) = (recording::http(), Output::new());
+    let mut command = view(&server, "--rps 100 --duration 10m --output json");
+    let mut terminal = Terminal::run(&mut command, SIZE, Some(result.file()), None);
+    terminal.wait_for_text("of 100 requests/s");
+    terminal.send("q");
+    terminal.wait_for("the usual line", |screen| {
+        !screen.is_other() && screen.text().contains(" remaining]")
+    });
+    assert!(terminal.is_restored());
+    let before = server.times().len();
+    wait_until("more requests", || server.times().len() > before + 10);
+    // Now, the terminal makes a signal of it.
+    terminal.send(CTRL_C);
+    assert_eq!(terminal.end().code(), Some(1));
+    let requests = result.json()["total_requests"].as_u64().unwrap();
+    assert!(requests > before as u64, "{requests}, {before}");
+    let normal = terminal.screen.normal();
+    let expected = ["test started", "goes on without the view", "interrupted"];
+    assert_in_order(&normal, &expected);
+}
+
+#[test]
+fn ctrl_c_waits_for_the_last_requests_and_again_it_does_not() {
+    let _alone = alone();
+    // It never answers.
+    let server = recording::http_after(Duration::from_secs(3600));
+    let result = Output::new();
+    let mut command = view(
+        &server,
+        "--rps 20 --duration 10m --output json --timeout 1h",
+    );
+    let mut terminal = Terminal::run(&mut command, SIZE, Some(result.file()), None);
+    terminal.wait_for_text("of 20 requests/s");
+    terminal.send(CTRL_C);
+    terminal.wait_for_text("STOPPING");
+    // It is one press if somebody holds the key down.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(terminal.screen.is_other());
+    terminal.send(CTRL_C);
+    assert_eq!(terminal.end().code(), Some(1));
+    assert!(terminal.is_restored());
+    let result = result.json();
+    assert!(result["abandoned_requests"].as_u64() > Some(10), "{result}");
+    assert_in_order(
+        &terminal.screen.normal(),
+        &["interrupted: stopping", "interrupted again", "outstanding"],
+    );
+}
+
+#[test]
+fn ctrl_c_at_the_very_beginning_counts() {
+    let _alone = alone();
+    let (server, result) = (recording::http(), Output::new());
+    let mut command = view(&server, "--rps 10 --duration 10m --output json");
+    let mut terminal = Terminal::run(&mut command, SIZE, Some(result.file()), None);
+    terminal.wait_for("view", |screen| screen.is_other());
+    terminal.send(CTRL_C);
+    assert_eq!(terminal.end().code(), Some(1));
+    assert!(terminal.is_restored());
+    let error = result.json()["error"].to_string();
+    assert!(error.contains("stopped before"), "{error}");
+    assert!(terminal.screen.normal().contains("interrupted: stopping"));
+}
+
+#[test]
+fn sigterm_ends_it_at_once_and_in_order() {
+    let _alone = alone();
+    let (server, result) = (recording::http(), Output::new());
+    let mut command = view(&server, "--rps 10 --duration 10m --output json");
+    let mut terminal = Terminal::run(&mut command, SIZE, Some(result.file()), None);
+    terminal.wait_for_text("of 10 requests/s");
+    terminal.signal(libc::SIGTERM);
+    // As without the view.
+    assert_eq!(terminal.end().signal(), Some(libc::SIGTERM));
+    assert!(terminal.is_restored());
+    assert_eq!(result.text(), "");
+    assert!(terminal.screen.normal().contains("test started"));
+}
+
+#[test]
+fn the_test_does_not_wait_for_a_terminal_that_nobody_reads() {
+    let _alone = alone();
+    let normal = stall(None);
+    assert!(normal.contains("test completed"), "{normal}");
+    let log = Output::new();
+    assert_eq!(stall(Some(log.file())), "", "nothing was meant for it");
+    assert!(log.text().contains("test completed"));
+}
+
+/// Read nothing from the terminal from the middle of the test until its result is
+/// there. Returns what is on the normal screen afterwards.
+fn stall(log: Option<File>) -> String {
+    let (server, result) = (recording::http(), Output::new());
+    let mut command = view(&server, "--rps 100 --duration 4s --output json");
+    let mut terminal = Terminal::run(&mut command, SIZE, Some(result.file()), log);
+    terminal.wait_for_text("of 100 requests/s");
+    terminal.is_stalled = true;
+    // Many pictures, far more than there is room for.
+    let (mut keys, is_over) = ("123456?".chars().cycle(), || result.text().ends_with("}\n"));
+    let begin = Instant::now();
+    while !is_over() {
+        assert!(begin.elapsed() < LIMIT, "never: a result");
+        terminal.send(&keys.next().unwrap().to_string());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(result.json()["verdict"]["passed"], true);
+    let times = server.times();
+    let gaps = times.windows(2).map(|pair| pair[1] - pair[0]);
+    // It would have stood still until now.
+    assert!(gaps.max() < Some(Duration::from_secs(1)));
+    terminal.is_stalled = false;
+    assert!(terminal.end().success());
+    assert!(terminal.is_restored());
+    terminal.screen.normal()
+}
+
+#[test]
+fn the_log_can_go_to_a_file_meanwhile() {
+    let _alone = alone();
+    let (server, result, log) = (recording::http(), Output::new(), Output::new());
+    let mut command = view(&server, "--rps 100 --duration 3s --output json");
+    let files = (Some(result.file()), Some(log.file()));
+    let mut terminal = Terminal::run(&mut command, SIZE, files.0, files.1);
+    terminal.wait_for_text("of 100 requests/s");
+    assert!(log.text().contains("test started"), "{}", log.text());
+    // It is in the view all the same.
+    terminal.send("l");
+    terminal.wait_for_text("test started");
+    assert!(terminal.end().success());
+    assert!(result.json()["total_requests"].as_u64() > Some(200));
+    assert_eq!(terminal.screen.normal(), "", "nothing was meant for it");
+}
+
+#[test]
+fn what_a_plugin_prints_cannot_disturb_the_view() {
+    let _alone = alone();
+    let (server, dir) = (recording::http(), tempfile::tempdir().unwrap());
+    let plugin = dir.path().join("evil.lua");
+    let script = r#"
+        function init(targets)
+            url = targets[1]
+        end
+        function generate(ctx)
+            print("\27[2J\27]0;owned\7 \r\n gotcha " .. ctx.request_id)
+            return { method = "GET", url = url }
+        end
+    "#;
+    std::fs::write(&plugin, script).unwrap();
+    let more = format!("--rps 5 --duration 10m --plugin {}", plugin.display());
+    let mut terminal = Terminal::run(&mut view(&server, &more), SIZE, None, None);
+    terminal.wait_for_text("of 5 requests/s");
+    terminal.send("l");
+    terminal.wait_for_text("gotcha");
+    answer(&mut terminal, "s", "Stop the test?");
+    assert_eq!(terminal.end().code(), Some(1));
+    assert!(terminal.is_restored());
+    assert_eq!(terminal.screen.unknown, [""; 0]);
+}
+
+#[test]
+fn without_a_terminal_for_it_there_is_the_usual_output() {
+    let _alone = alone();
+    let server = recording::http();
+    let mut command = view(&server, "--rps 100 --duration 2s");
+    let mut terminal = Terminal::run(command.env("TERM", "dumb"), SIZE, None, None);
+    terminal.wait_for_text(" remaining]");
+    assert!(terminal.end().success());
+    let normal = terminal.screen.normal();
+    assert_in_order(&normal, &["no dashboard", "TERM=dumb", "Total requests"]);
+}
+
+#[test]
+fn without_any_terminal_there_is_the_usual_output_too() {
+    let _alone = alone();
+    let server = recording::http();
+    let mut command = view(&server, "--rps 100 --duration 2s");
+    // SAFETY: this may be called after a fork.
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    let output = command.output_in_time().unwrap();
+    assert!(output.status.success());
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert_in_order(&log, &["no dashboard", "no terminal", "test completed"]);
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("Total requests"), "{report}");
+}
+
+#[test]
+fn the_view_and_the_control_api_change_the_same_test() {
+    let _alone = alone();
+    let (server, log) = (recording::http(), Output::new());
+    let more = "--rps 100 --duration 10m --api-port 0";
+    let mut command = view(&server, more);
+    let mut terminal = Terminal::run(&mut command, SIZE, None, Some(log.file()));
+    terminal.wait_for_text("of 100 requests/s");
+    let text = log.text();
+    let addr = text.split("addr=").nth(1).unwrap().split_whitespace();
+    let port = addr.clone().next().unwrap().rsplit(':').next().unwrap();
+    let client = https(&machine().dir().files(Kind::Operator));
+    let hold = format!("https://127.0.0.1:{port}/hold");
+    let answer_of = |request: reqwest::blocking::RequestBuilder| {
+        let answer = request.send().unwrap();
+        let status = answer.status();
+        let text = answer.text().unwrap();
+        assert!(status.is_success(), "{status}: {text}");
+        text
+    };
+    // What the API does can be seen, and undone here.
+    answer_of(client.put(&hold).json(&json!({ "rps": 30 })));
+    terminal.wait_for_text("HELD at 30/s");
+    answer(&mut terminal, "r", "Release the rate?");
+    terminal.wait_for_text("of 100 requests/s");
+    // And the other way around.
+    answer(&mut terminal, "p", "Pause the test?");
+    terminal.wait_for_text("PAUSED");
+    let metrics = format!("https://127.0.0.1:{port}/metrics");
+    wait_until("no target", || {
+        let metrics: Value = serde_json::from_str(&answer_of(client.get(&metrics))).unwrap();
+        metrics["target_rps"] == 0.0
+    });
+    answer_of(client.delete(&hold));
+    terminal.wait_for_text("of 100 requests/s");
+    answer(&mut terminal, "S", "Stop at once?");
+    assert_eq!(terminal.end().code(), Some(1));
+}
+
+/// The CPUs of the threads with this name in a process, and their nice value.
+fn threads(process: i32, name: &str) -> Vec<(Vec<usize>, i64)> {
+    let tasks = std::fs::read_dir(format!("/proc/{process}/task")).unwrap();
+    let mut found = Vec::new();
+    for task in tasks {
+        let task = task.unwrap().path();
+        let read = |file| std::fs::read_to_string(task.join(file)).unwrap();
+        if read("comm").trim() == name {
+            let id = task.file_name().unwrap().to_str().unwrap().parse();
+            let cpus = affinity(Thread::Id(id.unwrap())).unwrap();
+            let stat = read("stat");
+            let after_name = stat.rsplit(')').next().unwrap();
+            let nice = after_name.split_whitespace().nth(16).unwrap();
+            found.push((
+                cpus.iter().map(|cpu| cpu.0).collect(),
+                nice.parse().unwrap(),
+            ));
+        }
+    }
+    found
+}
+
+#[test]
+fn the_view_stays_away_from_the_threads_that_measure() {
+    let _alone = alone();
+    let server = recording::http();
+    let mut command = view(&server, "--rps 100 --duration 10m");
+    let mut terminal = Terminal::run(&mut command, SIZE, None, None);
+    terminal.wait_for_text("of 100 requests/s");
+    let process = terminal.process();
+    let [(cpus, nice)] = &threads(process, "netanvil-view")[..] else {
+        panic!("not one thread");
+    };
+    assert_eq!(*nice, 19);
+    // With fewer CPUs, some have to share one.
+    if std::thread::available_parallelism().unwrap().get() >= 3 {
+        for other in ["netanvil-timer", "netanvil-io-0"] {
+            let [(others, _)] = &threads(process, other)[..] else {
+                panic!("no {other}");
+            };
+            assert_eq!(others.len(), 1, "{other} has a CPU of its own");
+            assert!(
+                !cpus.contains(&others[0]),
+                "{other}: {others:?} and {cpus:?}"
+            );
+        }
+    }
+    terminal.signal(libc::SIGTERM);
+    terminal.end();
 }

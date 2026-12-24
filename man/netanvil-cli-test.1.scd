@@ -15,7 +15,7 @@ Runs a load test from the local machine. Workers are spawned across I/O cores,
 share nothing, and generate traffic against the target URL(s). Metrics are
 collected via HDR histograms and emitted to stdout (text or JSON) at the end of
 the test. Live metrics and mid-test rate changes can be exposed over an HTTP
-control API (*--api-port*).
+control API (*--api-port*). To look at a test while it runs, use *--dashboard*.
 
 For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 
@@ -230,6 +230,13 @@ protocol than that of the target, unless it is given with its default value.
 	_text_, for people, or _json_. Default: _text_. Both go to stdout. See
 	*netanvil-cli*(1).
 
+*--dashboard*
+	Show the test on the whole terminal while it runs: whether the load is the one
+	that was asked for, which side has the trouble if it is not, down to the thread,
+	and the log. Keys can change the rate and stop the test. Ctrl-C then stops the
+	test with a result. The usual output comes afterwards. Without a terminal, there
+	is only that one. See *netanvil-dashboard*(7).
+
 *--api-port* _PORT_
 	Enable the HTTP control API on this port, on all interfaces. Allows
 	mid-test rate changes, target updates, and live metrics polling via curl.
@@ -289,6 +296,10 @@ Simple HTTP test at 1000 RPS for 30 seconds:
 
 	netanvil-cli test --url http://target:8080/ --rps 1000 --duration 30s
 
+The same, with a view of what happens:
+
+	netanvil-cli test --url http://target:8080/ --rps 1000 --duration 30s --dashboard
+
 Poisson arrivals against two targets, keepalive disabled:
 
 	netanvil-cli test --url http://a.target:8080/ --url http://b.target:8080/ --scheduler poisson --connection-policy always-new --rps 500 --duration 1m
@@ -320,5 +331,5 @@ Live control API on port 8080 -- start the test in the background then poll:
 
 # SEE ALSO
 
-*netanvil-cli*(1), *netanvil-cli-leader*(1), *netanvil-rate-control*(7),
-*netanvil-protocols*(7), *netanvil-test-server*(1)
+*netanvil-cli*(1), *netanvil-cli-leader*(1), *netanvil-dashboard*(7),
+*netanvil-rate-control*(7), *netanvil-protocols*(7), *netanvil-test-server*(1)

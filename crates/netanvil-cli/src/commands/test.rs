@@ -2,11 +2,14 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::Context;
 
 use netanvil_api::{ControlServer, SharedState, TestSide};
 use netanvil_core::report::ProgressLine;
+use netanvil_core::WorkerCommand;
+use netanvil_proto::log::Log;
 use netanvil_runner::Hooks;
 use netanvil_serve::Access;
 use netanvil_types::{
@@ -15,6 +18,7 @@ use netanvil_types::{
 
 use crate::access::{self, Certificates};
 use crate::cpu_args::CpuArgs;
+use crate::dashboard::{local, View};
 use crate::output::{self, note, Failure, OutputArgs, Progress};
 use crate::parsing::format_bandwidth;
 
@@ -24,6 +28,8 @@ pub fn run(
     output: OutputArgs,
     api_port: Option<u16>,
     certs: Option<PathBuf>,
+    // Only for the dashboard, which is wanted if this is there.
+    log: Option<Arc<Log>>,
 ) -> Result<ExitCode, Failure> {
     let (config, api) = check(spec, api_port, certs)?;
     cpus.apply(config.num_cores).map_err(Failure::usage)?;
@@ -36,6 +42,8 @@ pub fn run(
         // The script belongs to the user of this process.
         netanvil_runner::allow_js_plugins().map_err(Failure::usage)?;
     }
+    // The view needs some of it.
+    let seen = log.is_some().then(|| config.clone());
     let test = netanvil_runner::prepare(config).map_err(|e| match e {
         // For example a plugin with a syntax error.
         NetAnvilError::Config(_) => Failure::usage(e),
@@ -43,19 +51,44 @@ pub fn run(
     })?;
 
     let mut hooks = Hooks::new();
+    let mut commands = None;
+    let mut on_drain: Vec<Box<dyn FnOnce()>> = Vec::new();
     if let Some((port, access)) = api {
-        hooks = serve(port, access, state.clone(), hooks)?;
+        let (test, sender) = serve(port, access, state.clone())?;
+        hooks = hooks
+            .commands(test.commands)
+            .pushed_signals(test.pushed_signals);
+        on_drain.push(test.on_drain);
+        commands = Some(sender);
+    }
+    let (mut view, mut teller) = (None, None);
+    if let Some((config, log)) = seen.zip(log) {
+        let (shown, connected) = local::show(&config, commands, log, hooks);
+        hooks = connected;
+        if let Some((dashboard, tells)) = shown {
+            on_drain.push(Box::new(tells.on_drain()));
+            (view, teller) = (Some(dashboard), Some(tells));
+        }
     }
     let progress = Rc::new(RefCell::new(Progress::new()));
     let shown = progress.clone();
-    let hooks = hooks.on_progress(move |update| {
-        state.update_from_progress(update);
-        let line = ProgressLine::new(update);
-        shown.borrow_mut().show(update.elapsed, line);
-    });
+    let hooks = hooks
+        .on_drain(move || on_drain.into_iter().for_each(|callback| callback()))
+        .on_progress(move |update| {
+            state.update_from_progress(update);
+            if teller.as_ref().is_some_and(|teller| teller.tell(update)) {
+                return;
+            }
+            let line = ProgressLine::new(update);
+            shown.borrow_mut().show(update.elapsed, line);
+        });
 
     let result = test.run(hooks).context("load test failed");
-    progress.borrow().end();
+    let has_line = !view.as_ref().is_some_and(View::is_open);
+    drop(view);
+    if has_line {
+        progress.borrow().end();
+    }
     let result = result?;
     let verdict = result.judge(&criteria);
     let error = result.incomplete.clone().map(anyhow::Error::msg);
@@ -86,22 +119,20 @@ pub(crate) fn check(
     Ok((config, api))
 }
 
-/// Offer the control API while the test runs.
-fn serve(port: u16, access: Access, state: SharedState, hooks: Hooks) -> Result<Hooks, Failure> {
+/// Offer the control API while the test runs. Returns what the test needs for that, and
+/// another way to give it commands.
+fn serve(
+    port: u16,
+    access: Access,
+    state: SharedState,
+) -> Result<(TestSide, flume::Sender<WorkerCommand>), Failure> {
     let (server, test) = ControlServer::new(&port.to_string(), access, state)
         .context(format!("failed to start API server on port {port}"))?;
     let addr = server.local_addr().context("no address for the API")?;
+    let commands = server.commands();
     let _server_handle = server.spawn();
     tracing::info!(%addr, "control API listening");
-    let TestSide {
-        commands,
-        on_drain,
-        pushed_signals,
-    } = test;
-    Ok(hooks
-        .commands(commands)
-        .on_drain(on_drain)
-        .pushed_signals(pushed_signals))
+    Ok((test, commands))
 }
 
 /// Say what is about to happen.

@@ -689,6 +689,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             certs,
             cpus: _,
             output: _,
+            dashboard: _,
         } => {
             let spec = test.into_spec(given).map_err(failed)?;
             crate::commands::test::check(spec, api_port, certs).map_err(|f| failed(f.error))?;
@@ -1276,6 +1277,11 @@ fn manual_pages_name_all_options_and_no_others() {
         ),
         (
             "man/netanvil-rate-control.7.scd",
+            BTreeSet::new(),
+            test_and_leader.clone(),
+        ),
+        (
+            "man/netanvil-dashboard.7.scd",
             BTreeSet::new(),
             test_and_leader,
         ),

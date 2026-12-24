@@ -1,6 +1,6 @@
-use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
@@ -8,8 +8,10 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 mod access;
 mod commands;
 mod cpu_args;
+mod dashboard;
 #[cfg(test)]
 mod doc_tests;
+mod logging;
 mod output;
 mod parsing;
 mod rate_args;
@@ -18,6 +20,7 @@ mod target_args;
 mod test_args;
 
 use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
+use netanvil_proto::log::Log;
 use netanvil_types::parse::format_duration;
 use netanvil_types::{MetricsSource, PluginLimits};
 use output::{Failure, OutputFormat, USAGE};
@@ -65,6 +68,12 @@ enum Commands {
 
         #[arg(long, value_name = "DIR", requires = "api_port", help = access::help_on_places())]
         certs: Option<PathBuf>,
+
+        /// Show the test on the whole terminal while it runs: what is wrong, which
+        /// thread has the trouble, and its log. Ctrl-C then stops the test with a
+        /// result, and the usual output comes afterwards.
+        #[arg(long)]
+        dashboard: bool,
     },
 
     /// Run as a remotely controllable agent node
@@ -291,13 +300,13 @@ fn main() -> ExitCode {
             return USAGE.into();
         }
     };
-    start_logging(cli.debug);
+    let log = logging::start(cli.debug, cli.command.lines_to_keep());
     // Connections are limited to what this allows, so go on with less.
     if let Err(e) = netanvil_runner::raise_descriptor_limit() {
         tracing::debug!("cannot raise the limit on open files: {e}");
     }
     let (_, given) = matches.subcommand().expect("required");
-    let code = match run(cli.command, given) {
+    let code = match run(cli.command, given, log) {
         Ok(code) => code,
         Err(failure) => {
             output::note(format_args!("Error: {:?}\n", failure.error));
@@ -307,6 +316,9 @@ fn main() -> ExitCode {
             failure.code.into()
         }
     };
+    // If the terminal takes nothing at the moment, whoever comes back to it finds it as
+    // it was, with everything that was said.
+    netanvil_dashboard::wait_until_gone();
     stderr::get().flush();
     code
 }
@@ -345,28 +357,22 @@ fn hide_secret(error: &mut clap::Error) {
     }
 }
 
-/// To stderr, since stdout is for the result.
-fn start_logging(debug: bool) {
-    let env_filter = match tracing_subscriber::EnvFilter::try_from_default_env() {
-        Ok(filter) => filter,
-        Err(_) => {
-            let level = if debug { "debug" } else { "info" };
-            tracing_subscriber::EnvFilter::new(level)
+impl Commands {
+    /// How much of the log somebody may want to see who does not see this terminal.
+    fn lines_to_keep(&self) -> Option<usize> {
+        match self {
+            Self::Test { dashboard, .. } => dashboard.then_some(dashboard::LINES),
+            _ => None,
         }
-    };
-    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-    let stderr = stderr::get();
-    stderr.start_helper();
-    tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_writer(move || stderr)
-        // It would panic if stderr cannot be written.
-        .log_internal_errors(false)
-        .with_ansi(std::io::stderr().is_terminal() && !no_color)
-        .init();
+    }
 }
 
-fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure> {
+/// `log` is there if [`Commands::lines_to_keep`] asks for it.
+fn run(
+    command: Commands,
+    given: &clap::ArgMatches,
+    log: Option<Arc<Log>>,
+) -> Result<ExitCode, Failure> {
     match command {
         Commands::Test {
             test,
@@ -374,12 +380,14 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             output,
             api_port,
             certs,
+            dashboard: _,
         } => commands::test::run(
             test.into_spec(given).map_err(Failure::usage)?,
             cpus,
             output,
             api_port,
             certs,
+            log,
         ),
 
         Commands::Agent {
@@ -539,7 +547,7 @@ mod tests {
         for (name, own) in [
             ("test", &["output"][..]),
             ("test", &["api_port", "certs"]),
-            ("test", &["cpu_layout"]),
+            ("test", &["cpu_layout", "dashboard"]),
             // Only to say where it belongs.
             ("leader", &["cpu_layout"]),
             ("leader", &["output"]),
@@ -556,7 +564,7 @@ mod tests {
         let count = |name| options(cli.find_subcommand(name).unwrap()).len() - shared.len();
         assert_eq!(
             (count("test"), count("leader")),
-            (4, 8),
+            (5, 8),
             "a new option of its own?"
         );
     }

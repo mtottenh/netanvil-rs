@@ -1,0 +1,193 @@
+netanvil-dashboard(7)
+
+# NAME
+
+netanvil-dashboard - the view of a running load test in the terminal
+
+# DESCRIPTION
+
+With *--dashboard*, *netanvil-cli test* shows a test on the whole terminal while it
+runs. The first screen answers whether the load is the one that was asked for, whether
+the target copes, and whether this side does. Below that is what is wrong, worst first.
+*Enter* opens the agent or thread that has the trouble and says why it has it and what
+helps, *l* shows its log, and *Esc* goes back.
+
+The view only looks at the test. Its thread has the lowest priority and stays away from
+the CPUs of the threads that measure. The test never waits for it or for the terminal,
+not even after Ctrl-S. After the view, the usual output is on the terminal: warnings and
+errors, the last 1000 other lines of the log, and the result.
+
+There are new figures once per *--control-interval*. How old they are is at the top
+right.
+
+# PLACES AND SCREENS
+
+There are up to three levels: the test, an agent, and a thread, which is an I/O worker
+or the timer thread. A test on one machine begins at that machine. The line at the top
+says where you are.
+
+*1* Overview
+	What is wrong, charts of the rate and the latency, and the agents or threads.
+	For a thread: what it does with its time, the CPUs it may use and who else uses
+	them, and how it compares with the other workers.
+
+*2* Agents, or Threads
+	All of them. *o* sorts them in another order, */* finds some by their names.
+
+*3* Latency
+	p50, p90 and p99, from the time that requests were due and from their start. The
+	difference is time that they have waited in the client.
+
+*4* Failures
+	How many requests failed, for each reason, and which agents see that.
+
+*5* Control
+	The rate and its limits. In adaptive mode, which limit holds the rate back.
+
+*6* Log
+	What the program has to say, with the thread that said it. */* searches: each word
+	has to occur in a line, and *!word* must not. *e*, *w*, *i* and *d* choose the
+	least level. Lines that come at the same time and differ only in their numbers
+	are in one, until *f* unfolds them.
+
+# WORDS AND SIGNS
+
+*LOST*
+	An agent has not answered for longer than it may.
+
+*STUCK*
+	A thread has not reported.
+
+*FAILS*
+	More than 5% of the requests fail.
+
+*SLOW*
+	Answers take more than 5 seconds at the 99th percentile, or do not come, or too
+	many requests are in flight.
+
+*LATE*
+	More than 10% of the requests start more than 1 ms late, or a busy worker drops
+	more than 1% of them. This side is the reason, not the target.
+
+*LOW*
+	Less than 99% of the rate that was asked for is sent, and none of the above says why.
+
+What is lightly shaded should not be there: in a chart of the rate, requests that were
+asked for and not done, and in one of the latency, time that requests have waited in the
+client. A dash is something that is not known, which is not the same as 0.
+
+These limits are those of the result, see *RESULTS* in *netanvil-cli*(1), but the
+view applies them to each agent and thread as well. If most threads have the same
+trouble, it is one of their agent, and if most agents have it, one of the test.
+
+# KEYS
+
+*Up*, *Down*, *PgUp*, *PgDn*, *Home*, *End*
+	Choose something in a list.
+
+*Enter*
+	Open it.
+
+*Esc*
+	One step back. Never leaves the view.
+
+*1* to *6*, *Tab*
+	Another screen of the same place.
+
+*[*, *]*
+	The agent or thread before, after.
+
+*l*
+	The log of what is chosen, or has the trouble.
+
+*/*
+	Find agents or threads. In the log, search.
+
+*e*, *w*, *i*, *d*, *f*
+	In the log: the least level, and unfold lines.
+
+*o*
+	Sort in another order.
+
+*Space*, *Left*, *Right*
+	Stand still, and go through the past. Space goes on again.
+
+*b*
+	Back to when the chosen problem began.
+
+*z*
+	Charts of the whole test instead of the last figures.
+
+*p*
+	Pause: send nothing. Again: go on as before. Asks first.
+
+*h*
+	Hold at a rate, which you type in.
+
+*r*
+	Release: the rate is again what the test asks for. Asks first.
+
+*s*
+	Stop. Waits for the last requests and writes the result. Asks first.
+
+*S*
+	Stop at once. Gives up the requests in flight and writes the result. Asks first.
+
+*q*
+	Leave the view. The test goes on with the usual output.
+
+*?*
+	Help.
+
+*Ctrl-L*
+	Draw everything again, for example after another program has written to the
+	terminal.
+
+*Ctrl-C*
+	See below.
+
+*Ctrl-Z*
+	Stop the process, with everything it does: the test stands still, and requests
+	that were due meanwhile are late. After *fg*, a warning says for how long.
+
+What changes the test does so for all of it, also on the screen of an agent.
+
+# CTRL-C
+
+It never asks. The first one stops the test, waits for the requests in flight, and
+writes the result. The second one does not wait for them any more. The third one ends the
+program without a result. That holds in the view and after *q*. A result of a test that
+was stopped is incomplete and says so, and the exit status is 1.
+
+Without *--dashboard*, *test* ends at the first Ctrl-C and writes nothing.
+
+SIGTERM is not a key: it does what it does without the view, and leaves the terminal
+in order.
+
+# THE TERMINAL
+
+The view needs 80 columns and 24 lines to show everything. With less it leaves out the
+charts first, and then the least important columns. It works without colours if
+*NO_COLOR* is set, and with simpler signs if the locale does not have UTF-8.
+
+It uses the terminal of the process, and neither stdin nor stdout nor stderr. So both of
+the last two can go to files:
+
+	netanvil-cli test --dashboard --url http://target:8080/ --duration 10m --output json > result.json 2> log.txt
+
+If there is no terminal, if it cannot show the view (*TERM=dumb*), or if the program
+runs in the background, a warning says so, and the output is the usual one.
+
+After an error, a panic or a signal, the terminal is as it was before. Only if the
+process is killed with SIGKILL, or crashes in compiled code of a plugin, it is not. Then
+type *reset*, also if you do not see it.
+
+# EXAMPLES
+
+Look at a test that runs for an hour, and keep its result:
+
+	netanvil-cli test --dashboard --url http://target:8080/ --rps 5000 --duration 1h --output json > result.json
+
+# SEE ALSO
+
+*netanvil-cli*(1), *netanvil-cli-test*(1), *netanvil-rate-control*(7)

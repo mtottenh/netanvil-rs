@@ -5,13 +5,19 @@
 //! can be the thread that controls a test. Therefore stderr is opened a second time
 //! here, non-blocking, which others with the same terminal or pipe do not notice.
 //! What it does not take now is written later.
+//!
+//! While a view covers the terminal, everything is kept until it is gone.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::Thread;
+use std::time::{Duration, Instant};
 
 static STDERR: OnceLock<Stderr> = OnceLock::new();
 
@@ -23,12 +29,16 @@ pub struct Stderr {
     waiting: Mutex<Waiting>,
     /// Goes on when it takes something again.
     helper: OnceLock<Thread>,
+    /// If the terminal was ever covered.
+    keeper: OnceLock<Keeper>,
 }
 
 struct Waiting {
     /// `None` for whatever does not make anybody wait, such as a file, or cannot be
     /// opened again.
     file: Option<File>,
+    /// It is the terminal where a view can be.
+    is_own_terminal: bool,
     bytes: Vec<u8>,
     /// How many times something was too much to be kept.
     lost: u64,
@@ -39,17 +49,19 @@ const MOST: usize = 1 << 20;
 
 impl Stderr {
     fn open() -> Self {
-        Self::of(open_again())
+        Self::of(open_again(), is_own_terminal())
     }
 
-    fn of(file: Option<File>) -> Self {
+    fn of(file: Option<File>, is_own_terminal: bool) -> Self {
         Self {
             waiting: Mutex::new(Waiting {
                 file,
+                is_own_terminal,
                 bytes: Vec::new(),
                 lost: 0,
             }),
             helper: OnceLock::new(),
+            keeper: OnceLock::new(),
         }
     }
 
@@ -75,12 +87,32 @@ impl Stderr {
 
     /// Never fails: that must not cost anybody the result of a test.
     pub fn write(&self, bytes: &[u8]) {
-        let is_behind = {
-            let mut waiting = self.lock();
-            waiting.write(bytes);
-            !waiting.bytes.is_empty()
-        };
-        if let Some(helper) = self.helper.get().filter(|_| is_behind) {
+        self.say(true, bytes);
+    }
+
+    /// Write a line, which can get lost with many others behind a view unless it
+    /// `is_important`.
+    pub fn say(&self, is_important: bool, bytes: &[u8]) {
+        let is_covered = |keeper: &Keeper| keeper.is_covered.load(SeqCst);
+        match self.keeper.get() {
+            Some(keeper) if is_covered(keeper) => {
+                keeper.keep(is_important, bytes);
+                // If that has changed meanwhile, nobody else looks for it any more.
+                if !is_covered(keeper) {
+                    self.write_now(&keeper.take());
+                }
+            }
+            _ => self.write_now(bytes),
+        }
+    }
+
+    fn write_now(&self, bytes: &[u8]) {
+        self.lock().write(bytes);
+        self.flush_later();
+    }
+
+    fn flush_later(&self) {
+        if let Some(helper) = self.helper.get().filter(|_| self.is_behind()) {
             helper.unpark();
         }
     }
@@ -92,29 +124,182 @@ impl Stderr {
 
     /// Wait until everything is written, however long that takes.
     pub fn flush(&self) {
+        self.flush_until(None);
+    }
+
+    fn flush_until(&self, end: Option<Instant>) {
         loop {
             let fd = {
                 let mut waiting = self.lock();
                 waiting.send();
                 match &waiting.file {
-                    Some(file) if !waiting.bytes.is_empty() => file.as_raw_fd(),
+                    Some(file) if waiting.is_behind() => file.as_raw_fd(),
                     _ => return,
                 }
             };
-            wait_for(fd);
+            let left = end.map(|end| end.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|left| left.is_zero()) {
+                return;
+            }
+            wait_for(fd, left);
         }
     }
 }
 
-impl Waiting {
-    fn write(&mut self, bytes: &[u8]) {
-        if self.file.is_none() {
-            let _ = io::stderr().write_all(bytes);
-            return;
+/// Keeps what is said while something else is on the terminal.
+struct Keeper {
+    is_covered: AtomicBool,
+    new: SyncSender<(bool, Vec<u8>)>,
+    /// How many found no room.
+    lost: AtomicU64,
+    kept: Mutex<Kept>,
+}
+
+struct Kept {
+    new: Receiver<(bool, Vec<u8>)>,
+    important: VecDeque<(u64, Vec<u8>)>,
+    others: VecDeque<(u64, Vec<u8>)>,
+    count: u64,
+    left_out: u64,
+}
+
+/// How many lines are kept at most: more than anybody reads.
+const MOST_IMPORTANT: usize = 10_000;
+const MOST_OTHERS: usize = 1_000;
+
+impl Stderr {
+    /// Something else is going to be on the terminal of this process. If that is where
+    /// stderr goes, keep everything from now on.
+    pub fn cover(&self) {
+        if self.lock().is_own_terminal {
+            self.keep();
         }
+    }
+
+    fn keep(&self) {
+        let keeper = self.keeper.get_or_init(Keeper::new);
+        keeper.is_covered.store(true, SeqCst);
+    }
+
+    /// To be called now and then, as only so many lines can wait for it.
+    pub fn take_in(&self) {
+        if let Some(keeper) = self.keeper.get() {
+            drop(keeper.take_in());
+        }
+    }
+
+    /// The terminal is there again. It gets what was kept, and has this much time for
+    /// that. Later, it gets the rest.
+    pub fn uncover(&self, patience: Duration) {
+        let Some(keeper) = self.keeper.get() else {
+            return;
+        };
+        let mut kept = keeper.take_in();
+        // Nobody else can write before that is done.
+        let mut waiting = self.lock();
+        keeper.is_covered.store(false, SeqCst);
+        // However much there is, as warnings are among it.
+        waiting.add(&kept.take());
+        drop(waiting);
+        self.flush_until(Some(Instant::now() + patience));
+        self.flush_later();
+    }
+}
+
+impl Keeper {
+    fn new() -> Self {
+        let (sender, new) = sync_channel(4_096);
+        Self {
+            is_covered: AtomicBool::new(false),
+            new: sender,
+            lost: AtomicU64::new(0),
+            kept: Mutex::new(Kept {
+                new,
+                important: VecDeque::new(),
+                others: VecDeque::new(),
+                count: 0,
+                left_out: 0,
+            }),
+        }
+    }
+
+    /// Threads that send requests come here, so nobody may wait.
+    fn keep(&self, is_important: bool, bytes: &[u8]) {
+        if self.new.try_send((is_important, bytes.into())).is_err() {
+            self.lost.fetch_add(1, SeqCst);
+        }
+    }
+
+    fn take_in(&self) -> MutexGuard<'_, Kept> {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.take_in();
+        kept.left_out += self.lost.swap(0, SeqCst);
+        kept
+    }
+
+    fn take(&self) -> Vec<u8> {
+        self.take_in().take()
+    }
+}
+
+impl Kept {
+    fn take_in(&mut self) {
+        for (is_important, line) in self.new.try_iter() {
+            self.count += 1;
+            let (lines, most) = match is_important {
+                true => (&mut self.important, MOST_IMPORTANT),
+                false => (&mut self.others, MOST_OTHERS),
+            };
+            if lines.len() == most {
+                lines.pop_front();
+                self.left_out += 1;
+            }
+            lines.push_back((self.count, line));
+        }
+    }
+
+    fn take(&mut self) -> Vec<u8> {
+        self.take_in();
+        let lines = self.important.drain(..).chain(self.others.drain(..));
+        let mut lines: Vec<_> = lines.collect();
+        lines.sort_by_key(|(number, _)| *number);
+        let mut text = Vec::new();
+        let left_out = std::mem::take(&mut self.left_out);
+        if left_out > 0 {
+            let note = format!(
+                "({left_out} lines of the log are left out here; to keep all, write stderr to a \
+                 file: 2> FILE)\n"
+            );
+            text.extend_from_slice(note.as_bytes());
+        }
+        lines
+            .iter()
+            .for_each(|(_, line)| text.extend_from_slice(line));
+        text
+    }
+}
+
+impl Waiting {
+    /// Whether something waits for the terminal, and not for the view on it.
+    fn is_behind(&self) -> bool {
+        !self.bytes.is_empty() && !(self.is_own_terminal && netanvil_dashboard::is_shown())
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
         self.send();
         if !self.bytes.is_empty() && self.bytes.len() + bytes.len() > MOST {
             self.lost += 1;
+            return;
+        }
+        self.add(bytes);
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        if self.file.is_none() {
+            if self.is_own_terminal {
+                netanvil_dashboard::wait_until_gone();
+            }
+            let _ = io::stderr().write_all(bytes);
             return;
         }
         self.bytes.extend_from_slice(bytes);
@@ -126,6 +311,9 @@ impl Waiting {
         let Some(file) = &mut self.file else {
             return;
         };
+        if self.is_own_terminal && !netanvil_dashboard::is_gone() {
+            return;
+        }
         let mut sent = 0;
         loop {
             if sent == self.bytes.len() && self.lost > 0 {
@@ -151,18 +339,6 @@ impl Waiting {
     }
 }
 
-/// For the log.
-impl Write for &Stderr {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        Stderr::write(self, bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Only terminals and pipes: a file opened again would be written from its start.
 fn open_again() -> Option<File> {
     use std::os::unix::fs::FileTypeExt;
@@ -177,9 +353,13 @@ fn open_again() -> Option<File> {
         options.open(path).ok()
     };
     // The terminal belongs to somebody else after `su`, but this one is for everybody.
-    // SAFETY: it only returns a number.
-    let is_own_terminal = || unsafe { libc::tcgetpgrp(libc::STDERR_FILENO) } >= 0;
     open("/proc/self/fd/2").or_else(|| is_own_terminal().then(|| open("/dev/tty"))?)
+}
+
+/// Whether stderr is the terminal that controls this process.
+fn is_own_terminal() -> bool {
+    // SAFETY: it only returns a number.
+    unsafe { libc::tcgetpgrp(libc::STDERR_FILENO) >= 0 }
 }
 
 fn metadata(stream: &impl AsFd) -> Option<std::fs::Metadata> {
@@ -196,21 +376,22 @@ pub fn is_stdout() -> bool {
         .is_some_and(|(out, err)| out == err)
 }
 
-/// Wait until it takes something, or is gone.
-fn wait_for(fd: RawFd) {
+/// Wait until it takes something, or is gone, or the time is over.
+fn wait_for(fd: RawFd, time: Option<Duration>) {
     let mut wanted = libc::pollfd {
         fd,
         events: libc::POLLOUT,
         revents: 0,
     };
+    let ms = time.map_or(-1, |time| time.as_micros().div_ceil(1_000) as i32);
     // SAFETY: the pointer is that of one valid entry.
-    unsafe { libc::poll(&mut wanted, 1, -1) };
+    unsafe { libc::poll(&mut wanted, 1, ms) };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{BufRead, BufReader, Read};
 
     /// The end to read from is an ordinary file, so it waits for what comes.
     fn pipe() -> (Stderr, File) {
@@ -222,7 +403,7 @@ mod tests {
             use std::os::fd::FromRawFd;
             (File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1]))
         };
-        (Stderr::of(Some(write)), read)
+        (Stderr::of(Some(write), false), read)
     }
 
     fn line(n: usize) -> String {
@@ -273,6 +454,101 @@ mod tests {
         let expected = format!("({} messages are missing here)", lines - read.len());
         assert_eq!(missing, expected);
         assert!(read.iter().enumerate().all(|(n, l)| *l == line(n).trim()));
+    }
+
+    fn read(reader: &mut File, length: usize) -> String {
+        let mut read = vec![0; length];
+        reader.read_exact(&mut read).unwrap();
+        String::from_utf8(read).unwrap()
+    }
+
+    #[test]
+    fn everything_is_kept_while_the_terminal_is_covered() {
+        let (stderr, mut reader) = pipe();
+        for _ in 0..2 {
+            // Nothing happens if it is not covered.
+            stderr.uncover(Duration::ZERO);
+            stderr.write(b"before\n");
+            stderr.keep();
+            stderr.say(false, b"one\n");
+            stderr.say(true, b"two\n");
+            stderr.take_in();
+            stderr.write(b"three\n");
+            assert_eq!(read(&mut reader, 7), "before\n");
+            assert!(!stderr.is_behind());
+            stderr.uncover(Duration::ZERO);
+            stderr.say(false, b"after\n");
+            assert_eq!(read(&mut reader, 20), "one\ntwo\nthree\nafter\n");
+        }
+    }
+
+    #[test]
+    fn nothing_is_lost_or_in_disorder_when_the_view_ends() {
+        let (stderr, mut reader) = pipe();
+        for _ in 0..200 {
+            stderr.keep();
+            let is_running = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    is_running.wait();
+                    for n in 0..100 {
+                        stderr.say(n % 2 == 0, format!("{n:>3}\n").as_bytes());
+                    }
+                });
+                is_running.wait();
+                stderr.uncover(Duration::ZERO);
+            });
+            let numbers: String = (0..100).map(|n| format!("{n:>3}\n")).collect();
+            assert_eq!(read(&mut reader, numbers.len()), numbers);
+        }
+    }
+
+    #[test]
+    fn what_was_kept_is_never_too_much() {
+        let (stderr, mut reader) = pipe();
+        // There is more than enough that waits already.
+        stderr.write(&vec![b'x'; 2 * MOST]);
+        stderr.keep();
+        stderr.write(b"a warning\n");
+        stderr.uncover(Duration::ZERO);
+        std::thread::scope(|scope| {
+            scope.spawn(|| stderr.flush());
+            let text = read(&mut reader, 2 * MOST + 10);
+            assert!(text.ends_with("xa warning\n"));
+        });
+    }
+
+    #[test]
+    fn warnings_outlast_other_lines() {
+        let (stderr, mut reader) = pipe();
+        let mut kept = || {
+            stderr.uncover(Duration::ZERO);
+            stderr.write(b"the end\n");
+            let mut lines = Vec::new();
+            for line in BufReader::new(&mut reader).lines() {
+                let line = line.unwrap();
+                if line == "the end" {
+                    break;
+                }
+                lines.push(line);
+            }
+            lines
+        };
+        stderr.keep();
+        for n in 0..3_000 {
+            stderr.say(n % 1_000 == 0, format!("line {n}\n").as_bytes());
+        }
+        let lines = kept();
+        assert!(lines[0].starts_with("(1997 lines of the log are left out here"));
+        assert_eq!(lines[1..4], ["line 0", "line 1000", "line 1999"]);
+        assert_eq!((&*lines[4], lines.len()), ("line 2000", 1 + 3 + 1_000));
+        // Nobody waits, whatever happens to the one who has to take them.
+        stderr.keep();
+        for _ in 0..10_000 {
+            stderr.say(false, b"x\n");
+        }
+        let first = kept().swap_remove(0);
+        assert!(first.starts_with("(9000 lines"), "{first}");
     }
 
     #[test]

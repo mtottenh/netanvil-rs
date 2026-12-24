@@ -96,7 +96,9 @@ first time, with Ctrl-C or SIGTERM. The second time, it ends at once with only a
 _error_. A signal while it writes the result ends it without another word. If the load
 has already ended by itself, the first signal cuts nothing off: *leader* says that it
 is waiting for the last requests, and the result and the exit status are those of a test
-that was not interrupted. The second one ends the wait. *test* ends at once and writes nothing.
+that was not interrupted. The second one ends the wait. *test* ends at once and writes
+nothing. With *--dashboard* it does what *leader* does, but only for Ctrl-C, see
+*netanvil-dashboard*(7).
 
 # EXIT STATUS
 

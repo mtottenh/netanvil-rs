@@ -14,11 +14,14 @@ path = "src/main.rs"
 netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
 netanvil-api = { workspace = true }
+netanvil-dashboard = { workspace = true }
 netanvil-serve = { workspace = true }
 netanvil-certs = { workspace = true }
 netanvil-distributed = { workspace = true }
+netanvil-proto = { workspace = true }
 netanvil-runner = { workspace = true }
 netanvil-agent = { workspace = true }
+netanvil-topology = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 flume = { workspace = true }
 serde = { workspace = true }
@@ -49,9 +52,7 @@ required-features = ["wasm-examples"]
 netanvil-certs = { workspace = true, features = ["testing"] }
 netanvil-dashboard = { workspace = true, features = ["testing"] }
 netanvil-plugin = { workspace = true }
-netanvil-proto = { workspace = true }
 netanvil-test-servers = { workspace = true }
-netanvil-topology = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 ring = "0.17"
 tempfile = "3"
@@ -79,4 +80,5 @@ assets = [
     ["../../man/generated/netanvil-cli-test.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-protocols.7", "usr/share/man/man7/", "644"],
     ["../../man/generated/netanvil-rate-control.7", "usr/share/man/man7/", "644"],
+    ["../../man/generated/netanvil-dashboard.7", "usr/share/man/man7/", "644"],
 ]

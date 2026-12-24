@@ -1,0 +1,481 @@
+//! The view of a test on this machine.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use netanvil_api::observe::{Interval, Threads};
+use netanvil_core::placement::CoreLayout;
+use netanvil_core::{ProgressUpdate, WorkerCommand, WorkersObserver, WorkersUpdate};
+use netanvil_dashboard::model::THIS_MACHINE;
+use netanvil_dashboard::{App, Command, Source};
+use netanvil_proto::live::{
+    About, Figures, Measured, Node, Phase, Role, Signals, Snapshot, State, Thread,
+};
+use netanvil_proto::log::Log;
+use netanvil_runner::{Hooks, Machine};
+use netanvil_topology::CpuSet;
+use netanvil_types::{
+    ControllerView, Counts, HoldCommand, MetricsSummary, RateConfig, SaturationInfo, TestConfig,
+};
+
+use super::{note, IsOpen, Output, View};
+
+/// Signals that end a test at once and without a result, with and without the view.
+const ENDS: [i32; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+/// The side of the thread that controls the test.
+pub struct Teller {
+    news: Sender,
+    interval: Rc<RefCell<Option<Interval>>>,
+    /// The test does not start if nobody waits for this.
+    _ready: flume::Receiver<()>,
+}
+
+/// Never waits.
+#[derive(Clone)]
+struct Sender {
+    news: SyncSender<News>,
+    /// How many times there was no room.
+    lost: Arc<AtomicU64>,
+    is_open: IsOpen,
+}
+
+enum News {
+    Tick(Box<Tick>),
+    /// The test sends no more requests.
+    Draining(Instant),
+}
+
+/// What a test says at a tick.
+struct Tick {
+    at: Instant,
+    elapsed: Duration,
+    interval: Interval,
+    totals: Counts,
+    dropped: u64,
+    window: MetricsSummary,
+    saturation: SaturationInfo,
+}
+
+impl Tick {
+    fn new(interval: Interval, update: &ProgressUpdate) -> Self {
+        Self {
+            at: Instant::now(),
+            elapsed: update.elapsed,
+            interval,
+            totals: update.counts,
+            dropped: update.backpressure_drops,
+            window: update.window.clone(),
+            saturation: update.saturation.clone(),
+        }
+    }
+}
+
+/// Show the view, if that is possible, and connect it with the test that these `hooks`
+/// are for. `commands` reach the test, if somebody else can change it as well.
+pub fn show(
+    config: &TestConfig,
+    commands: Option<flume::Sender<WorkerCommand>>,
+    log: Arc<Log>,
+    mut hooks: Hooks,
+) -> (Option<(View, Teller)>, Hooks) {
+    let mut receiver = None;
+    let commands = commands.unwrap_or_else(|| {
+        let (sender, commands) = flume::unbounded();
+        receiver = Some(commands);
+        sender
+    });
+    let (sender, news) = sync_channel(64);
+    let output = Output::new(log);
+    let is_open = output.is_open.clone();
+    let sender = Sender {
+        news: sender,
+        lost: Arc::new(AtomicU64::new(0)),
+        is_open: is_open.clone(),
+    };
+    let (is_ready, ready) = flume::bounded(1);
+    let machine = Machine::this();
+    let source = Local {
+        news,
+        lost: sender.lost.clone(),
+        ready: ready.clone(),
+        commands,
+        controller: None,
+        rate: config.rate.clone(),
+        output,
+        threads: Threads::new(move || machine.quota_used_up()).from_the_beginning(),
+        snapshots: Snapshots::new(config.warmup_duration),
+    };
+    let about = About::new(config, None, false);
+    let Some(view) = View::show(about, &ENDS, is_open.clone(), source) else {
+        return (None, hooks);
+    };
+    if let Some(commands) = receiver {
+        hooks = hooks.commands(commands).keep_in_flight_limit();
+    }
+    let (thread, interval) = (view.thread_id(), Rc::default());
+    let onlooker = Onlooker {
+        is_open,
+        interval: Rc::clone(&interval),
+    };
+    let hooks = hooks
+        .ready(is_ready)
+        .on_layout(move |layout| keep_off(thread, layout))
+        .watch_workers(onlooker);
+    let teller = Teller {
+        news: sender,
+        interval,
+        _ready: ready,
+    };
+    (Some((view, teller)), hooks)
+}
+
+impl Teller {
+    /// To be called when no more requests are sent.
+    pub fn on_drain(&self) -> impl FnOnce() {
+        let news = self.news.clone();
+        move || news.send(News::Draining(Instant::now()))
+    }
+
+    /// Hand over what is new. Returns false if nobody looks any more.
+    pub fn tell(&self, update: &ProgressUpdate) -> bool {
+        let interval = self.interval.take();
+        if !self.news.is_open.load(Relaxed) {
+            return false;
+        }
+        if let Some(interval) = interval {
+            let tick = Tick::new(interval, update);
+            self.news.send(News::Tick(Box::new(tick)));
+        }
+        true
+    }
+}
+
+impl Sender {
+    fn send(&self, news: News) {
+        if self.news.try_send(news).is_err() {
+            self.lost.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Keeps what the workers did until the rest is known.
+struct Onlooker {
+    is_open: IsOpen,
+    interval: Rc<RefCell<Option<Interval>>>,
+}
+
+impl WorkersObserver for Onlooker {
+    fn is_interested(&self) -> bool {
+        self.is_open.load(Relaxed)
+    }
+
+    fn update(&mut self, update: &WorkersUpdate) {
+        *self.interval.borrow_mut() = Some(update.into());
+    }
+}
+
+/// Keep a thread away from the CPUs where every microsecond counts.
+fn keep_off(thread: i32, layout: &CoreLayout) {
+    use netanvil_topology::{affinity, set_affinity, Thread};
+    let thread = Thread::Id(thread);
+    let Ok(allowed) = affinity(thread) else {
+        return;
+    };
+    let busy = layout.workers.iter().copied().chain([layout.timer]);
+    let busy: CpuSet = busy.flatten().collect();
+    let free: CpuSet = match layout.coordinator {
+        Some(cpu) => [cpu].into_iter().collect(),
+        None => allowed.iter().filter(|cpu| !busy.contains(*cpu)).collect(),
+    };
+    // It has the lowest priority in any case.
+    if !free.is_empty() {
+        let _ = set_affinity(thread, &free);
+    }
+}
+
+/// The side of the view.
+struct Local {
+    news: Receiver<News>,
+    lost: Arc<AtomicU64>,
+    ready: flume::Receiver<()>,
+    commands: flume::Sender<WorkerCommand>,
+    /// Where the controller is going to say how it is.
+    controller: Option<flume::Receiver<ControllerView>>,
+    rate: RateConfig,
+    output: Output,
+    threads: Threads,
+    snapshots: Snapshots,
+}
+
+impl Local {
+    fn ask_controller(&mut self) {
+        let (response_tx, answer) = flume::bounded(1);
+        let question = WorkerCommand::ControllerInfo { response_tx };
+        self.controller = self.commands.send(question).is_ok().then_some(answer);
+    }
+
+    fn take_news(&mut self, app: &mut App) -> bool {
+        let mut is_new = false;
+        if self.snapshots.count == 0 && self.ready.try_recv().is_ok() {
+            app.model.push(self.snapshots.first(), Instant::now());
+            self.ask_controller();
+            is_new = true;
+        }
+        let news: Vec<_> = self.news.try_iter().collect();
+        let last = news.iter().rposition(|news| matches!(news, News::Tick(_)));
+        for (i, news) in news.into_iter().enumerate() {
+            is_new = true;
+            match news {
+                News::Tick(tick) => {
+                    // The kernel only tells what happened until now.
+                    let threads = match last == Some(i) {
+                        true => self.threads.look(&tick.interval, app.place.thread()),
+                        false => Vec::new(),
+                    };
+                    app.model.push(self.snapshots.next(&tick, threads), tick.at);
+                    self.ask_controller();
+                }
+                News::Draining(at) => {
+                    if let Some(snapshot) = self.snapshots.draining(at) {
+                        app.model.push(snapshot, at);
+                    }
+                }
+            }
+        }
+        let lost = self.lost.swap(0, Relaxed);
+        if lost > 0 {
+            let text = format!("(figures of {lost} intervals are missing: the view was too slow)");
+            app.model.write(note(text), Instant::now());
+        }
+        is_new
+    }
+}
+
+impl Source for Local {
+    fn update(&mut self, app: &mut App) -> bool {
+        let mut is_new = self.take_news(app);
+        if let Some(answer) = self.controller.as_ref().map(|c| c.try_recv()) {
+            if let Ok(view) = &answer {
+                app.model.set_control(view, &self.rate);
+                is_new = true;
+            }
+            if !matches!(answer, Err(flume::TryRecvError::Empty)) {
+                self.controller = None;
+            }
+        }
+        // Afterwards, because the time in the log is that of the test.
+        self.output.take_in(app) || is_new
+    }
+
+    fn tell(&mut self, command: Command) {
+        // It fails if the test has just ended.
+        let _ = self.commands.send(match command {
+            Command::Hold(rate) => WorkerCommand::Hold(HoldCommand::Hold(rate)),
+            Command::Release => WorkerCommand::Hold(HoldCommand::Release),
+            Command::Stop => WorkerCommand::Stop,
+            Command::StopNow => WorkerCommand::StopNow,
+        });
+        self.ask_controller();
+    }
+
+    fn interrupted(&mut self, again: bool) {
+        if again {
+            tracing::warn!("interrupted again: stopping the test at once, with a result");
+            self.tell(Command::StopNow);
+        } else {
+            tracing::warn!(
+                "interrupted: stopping the test and waiting for its last requests; to stop at \
+                 once, interrupt this again"
+            );
+            self.tell(Command::Stop);
+        }
+    }
+
+    fn left(&mut self) {
+        self.output.left();
+    }
+
+    fn stood_still(&mut self, time: Duration) {
+        tracing::warn!(
+            "the whole test stood still for {:.1} s, because this program was stopped",
+            time.as_secs_f64()
+        );
+    }
+
+    fn cover(&mut self) {
+        self.output.cover();
+    }
+
+    fn uncover(&mut self) {
+        self.output.uncover();
+    }
+}
+
+/// Makes snapshots of what the test says.
+struct Snapshots {
+    warmup: Duration,
+    count: u64,
+    /// When the test began to send, and the latest state of it.
+    began: Option<Instant>,
+    in_flight: Option<u64>,
+}
+
+impl Snapshots {
+    fn new(warmup: Option<Duration>) -> Self {
+        Self {
+            warmup: warmup.unwrap_or_default(),
+            count: 0,
+            began: None,
+            // Nothing was sent before the beginning.
+            in_flight: Some(0),
+        }
+    }
+
+    fn phase(&self, elapsed: Duration) -> Phase {
+        match elapsed < self.warmup {
+            true => Phase::Warmup,
+            false => Phase::Running,
+        }
+    }
+
+    fn make(&mut self, at: Duration, phase: Phase, state: State) -> Snapshot {
+        self.count += 1;
+        Snapshot {
+            number: self.count,
+            at: at.as_secs_f64(),
+            phase,
+            nodes: vec![Node {
+                name: THIS_MACHINE.into(),
+                state,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// It has just begun to send, and nothing is measured yet.
+    fn first(&mut self) -> Snapshot {
+        self.make(Duration::ZERO, self.phase(Duration::ZERO), State::Running)
+    }
+
+    fn next(&mut self, tick: &Tick, threads: Vec<Thread>) -> Snapshot {
+        let interval = &tick.interval;
+        self.began = tick.at.checked_sub(tick.elapsed);
+        let mut counts = Counts::default();
+        interval.workers.iter().for_each(|w| counts += w.counts);
+        let (length, covered) = (interval.length, interval.covered());
+        let part = covered.as_secs_f64() / length.as_secs_f64().max(1e-3);
+        let figures = Figures::new(&Measured {
+            length: covered,
+            due: Some(interval.due * part),
+            counts,
+            totals: tick.totals,
+            dropped_total: tick.dropped,
+            in_flight_before: self.in_flight,
+            window: &tick.window,
+            saturation: &tick.saturation,
+        });
+        self.in_flight = tick.window.in_flight;
+        let mut snapshot = self.make(tick.elapsed, self.phase(tick.elapsed), State::Running);
+        let workers = threads.iter().filter(|thread| thread.role != Role::Timer);
+        let busy = workers.map(|worker| Some((worker.time?.works * 100.0) as u8));
+        let node = &mut snapshot.nodes[0];
+        node.busy = busy.collect();
+        node.threads = threads;
+        node.signals = Signals::from(&tick.saturation);
+        node.figures = figures.clone();
+        snapshot.signals = node.signals.clone();
+        snapshot.figures = figures;
+        snapshot.interval = length.as_secs_f64();
+        snapshot
+    }
+
+    /// Nothing is known about the last requests before all of them are over. `None` if
+    /// it has not even begun.
+    fn draining(&mut self, at: Instant) -> Option<Snapshot> {
+        let elapsed = at.saturating_duration_since(self.began?);
+        Some(self.make(elapsed, Phase::Draining, State::Draining))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netanvil_proto::live::Kind;
+    use netanvil_test_servers::recording;
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
+
+    /// Runs a real test, and returns what a view of it would be told, and the result.
+    fn run(config: TestConfig) -> (Vec<Snapshot>, netanvil_core::TestResult) {
+        let interval: Rc<RefCell<_>> = Rc::default();
+        let told = Rc::new(RefCell::new(Vec::new()));
+        let snapshots = Rc::new(RefCell::new(Snapshots::new(config.warmup_duration)));
+        told.borrow_mut().push(snapshots.borrow_mut().first());
+        let ended = Rc::new(Cell::new(None));
+        let hooks = {
+            let (interval, told, snapshots, ended) = (
+                interval.clone(),
+                told.clone(),
+                snapshots.clone(),
+                ended.clone(),
+            );
+            Hooks::new()
+                .watch_workers(Onlooker {
+                    is_open: Arc::new(AtomicBool::new(true)),
+                    interval: interval.clone(),
+                })
+                .on_drain(move || ended.set(Some(Instant::now())))
+                .on_progress(move |update| {
+                    let tick = Tick::new(interval.take().unwrap(), update);
+                    let snapshot = snapshots.borrow_mut().next(&tick, Vec::new());
+                    told.borrow_mut().push(snapshot);
+                })
+        };
+        let result = netanvil_runner::run(config, hooks).unwrap();
+        let last = snapshots.borrow_mut().draining(ended.get().unwrap());
+        told.borrow_mut().extend(last);
+        (told.take(), result)
+    }
+
+    #[test]
+    fn the_view_shows_what_the_result_says() {
+        let server = recording::http();
+        let (told, result) = run(TestConfig {
+            targets: vec![format!("http://{}/", server.addr)],
+            duration: Duration::from_secs(3),
+            warmup_duration: Some(Duration::from_millis(1_500)),
+            control_interval: Duration::from_secs(1),
+            rate: RateConfig::Static { rps: 200.0 },
+            num_cores: 1,
+            ..Default::default()
+        });
+        let phases: Vec<_> = told.iter().map(|snapshot| snapshot.phase).collect();
+        use Phase::*;
+        assert_eq!(phases, [Warmup, Warmup, Running, Running, Draining]);
+        assert!(told.iter().map(|snapshot| snapshot.number).eq(1..=5));
+        let times = told.iter().map(|snapshot| snapshot.at);
+        assert!(times.is_sorted());
+        // Before anything is measured, and after that, nothing is said about it.
+        for i in [0, 4] {
+            assert_eq!(told[i].figures, Figures::default());
+        }
+        for snapshot in &told[1..4] {
+            let figures = &snapshot.figures;
+            assert_eq!(snapshot.nodes[0].figures, *figures);
+            assert_eq!(figures.asked, Some(200.0));
+            // Also in the first interval, of which the first reports only tell a part.
+            let achieved = figures.achieved().unwrap();
+            assert!((achieved - 1.0).abs() < 0.03, "{achieved}");
+            assert!(figures.response.p99.unwrap() >= figures.service.p50.unwrap());
+            let failed = figures.failed.as_ref().unwrap();
+            assert_eq!(failed.of(Kind::Rejected).total, result.rejected);
+        }
+        assert_eq!(result.total_errors, 0);
+    }
+}

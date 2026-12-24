@@ -769,6 +769,49 @@ fn several_certificates_can_be_renewed_together() {
     machine.fail("renew agent --certs nowhere", 1);
 }
 
+/// The agent of this machine joins another cluster, but its leader does not.
+#[test]
+fn certificates_of_two_clusters_do_not_go_unnoticed() {
+    let [admin, machine] = [User::new(), User::new()];
+    for (cluster, request) in [
+        ("one", "request --as leader"),
+        ("two", "request localhost 127.0.0.1"),
+    ] {
+        admin.succeed(&format!("init --cluster --certs {cluster}"));
+        let said = machine.succeed(&format!("{request} --certs certs"));
+        // With another CA than before.
+        follow(&said, &machine, &admin, cluster, cluster);
+    }
+    let about_leader = "certs/leader.crt: no CA in ca.crt has signed this";
+    let renew = "netanvil-cli certs renew leader --certs certs";
+    let list = machine.succeed("list --certs certs");
+    assert!(list.contains(about_leader), "{list}");
+    assert_eq!(command_in(&list, "netanvil-cli"), renew);
+    // The same certificate again changes nothing, and still says so.
+    let (code, _, stderr) = machine.certs("install localhost.crt --certs certs");
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains(about_leader), "{stderr}");
+
+    let target = recording::http();
+    let running = agent(&machine, "--certs certs");
+    let (code, stderr) = leader(&machine, "--certs certs", &running, &target);
+    assert_ne!(code, 0);
+    let warning = "no CA in certs/ca.crt has signed certs/leader.crt";
+    assert!(stderr.contains(warning), "{stderr}");
+    assert_eq!(command_in(&stderr, "netanvil-cli"), renew);
+    let reason = "it does not trust the CA of the certificate of this leader";
+    assert!(stderr.contains(reason), "{stderr}");
+    assert!(stderr.contains("names what it has not signed"), "{stderr}");
+
+    // It is no error, as the other side can trust another CA on purpose.
+    let said = machine.succeed(command_in(&list, "renew"));
+    follow(&said, &machine, &admin, "two", "");
+    let (code, stderr) = leader(&machine, "--certs certs", &running, &target);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!stderr.contains(warning), "{stderr}");
+    assert!(!machine.succeed("list --certs certs").contains("no CA in"));
+}
+
 /// A section of netanvil-cli-certs(1).
 fn section(heading: &str) -> &'static str {
     let manual = include_str!("../../../man/netanvil-cli-certs.1.scd");

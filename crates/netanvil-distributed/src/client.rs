@@ -234,8 +234,9 @@ fn causes<'a, T: Error + 'static>(error: &'a (dyn Error + 'static)) -> impl Iter
 /// itself.
 fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<String> {
     use rustls::Error::{AlertReceived, InvalidCertificate, InvalidMessage, Other};
-    const SAME_CA: &str = "Both need the same ca.crt: compare what 'netanvil-cli certs list' \
-                           says about it on the two machines";
+    const SAME_CA: &str = "Both need the same ca.crt, and certificates that its CA has signed. \
+                           On each of the two machines, 'netanvil-cli certs list' shows which CA \
+                           that is, and names what it has not signed";
     const RENEW: &str = "for the next one, on its machine: netanvil-cli certs renew";
     let utc = |time: UnixTime| format_timestamp(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
     Some(match error {

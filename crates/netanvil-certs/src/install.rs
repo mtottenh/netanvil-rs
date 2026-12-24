@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use netanvil_serve::Kind;
 use rustls::pki_types::CertificateDer;
 
 use crate::certificate::how_to_request;
@@ -164,6 +165,13 @@ impl Delivery {
         self.trusted.iter().map(|ca| ca.der.clone()).collect()
     }
 
+    /// The other certificates of this machine that none of the CAs has signed which it
+    /// would trust. Whoever trusts the same ones does not accept them.
+    pub fn of_another_ca(&self) -> Result<Vec<Kind>, Error> {
+        let kind = self.details.mark.kind;
+        self.dir.not_signed_by(&self.trusted, Some(kind))
+    }
+
     /// Put everything in its place. What was there before is kept, with the ending
     /// `.old`.
     ///
@@ -238,8 +246,6 @@ fn with_ending(path: &Path, ending: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use netanvil_serve::Kind;
-
     use super::*;
     use crate::{Ca, Places, Scope, Unsigned};
 

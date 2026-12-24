@@ -864,9 +864,10 @@ over can keep their files.
 `netanvil-certs` makes the settings of rustls for both sides (`Files`). In addition to
 what webpki checks, it checks the dates of the CA. TLS sessions are not resumed,
 because the server would then take over the certificate of the client from the old
-session without another look. A service or leader whose own files would not be
-accepted by the other side does not start. That includes a key that others can read,
-or a CA that they can change.
+session without another look. A service or leader does not start with files that are
+of no use, such as a certificate that has ended or is for something else, nor with a key
+that others can read or a CA that they can change. A certificate that none of its own
+CAs has signed is only a warning, as the other side can trust another one.
 
 **Making certificates.** `netanvil-cli certs` (crate `netanvil-certs`) keeps a CA on
 one machine. Every other machine makes its own key and sends a request, so that no
@@ -888,7 +889,8 @@ Whoever is in `ca.crt` decides who controls a machine, so nobody should have to 
 that file in place unseen. `certs install` shows the fingerprint of a CA that is new
 there, and asks. It takes certificate and CA together, and only if they fit the key
 of the machine and each other: a certificate for another key, of another CA, or that
-has ended changes nothing.
+has ended changes nothing. It names other certificates in the directory that no CA in
+the new `ca.crt` has signed.
 
 The next certificate comes with a new key. `certs renew` and `certs request` put the
 key and its request beside the present files, for example as `leader.new.key`, so a

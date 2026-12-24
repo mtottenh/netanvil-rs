@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::*;
-use netanvil_certs::{files, Delivery, Error, Fingerprint, Scope};
+use netanvil_certs::{files, Ca, Delivery, Error, Fingerprint, Scope};
 use netanvil_serve::Kind;
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
 
@@ -361,6 +361,83 @@ fn a_change_by_somebody_else_is_not_undone() {
         fs::copy(other.dir.trusted(), dir.trusted()).unwrap();
         drop(busy);
     });
+}
+
+/// Certificates of two clusters, but only one `ca.crt`.
+#[test]
+fn a_certificate_of_another_ca_does_not_go_unnoticed() {
+    // One of a client and one of a service.
+    let kinds = [Kind::Server, Kind::Leader];
+    let (_, machine) = agent_of_a_cluster();
+    let other = Machine::new(Scope::Cluster, &kinds);
+    let dir = &machine.dir;
+    let copy = |kind: Kind| {
+        for (from, to) in [
+            (other.dir.key(kind), dir.key(kind)),
+            (other.dir.certificate(kind), dir.certificate(kind)),
+        ] {
+            fs::copy(from, to).unwrap();
+        }
+    };
+    assert_eq!(dir.of_another_ca().unwrap(), []);
+    kinds.into_iter().for_each(copy);
+    assert_eq!(dir.of_another_ca().unwrap(), kinds);
+
+    // The agent joins them, or trusts both, and nothing is wrong any more.
+    let next = signed(&other, &machine, Kind::Agent, "next");
+    let trusted = [dir.trusted(), other.dir.trusted()].map(|path| fs::read(path).unwrap());
+    let both = machine.tmp.path().join("both.crt");
+    fs::write(&both, trusted.concat()).unwrap();
+    let of_another_ca = |files: &[PathBuf]| {
+        let delivery = dir.delivery(files, now()).unwrap();
+        delivery.of_another_ca().unwrap()
+    };
+    for trusted in [other.dir.trusted(), both] {
+        assert_eq!(of_another_ca(&[next.clone(), trusted]), []);
+    }
+    let delivery = dir.delivery(&[next, other.dir.trusted()], now()).unwrap();
+    delivery.install().unwrap();
+    assert_eq!(dir.of_another_ca().unwrap(), []);
+
+    // Back again, and the others are left behind.
+    let (cluster, _) = agent_of_a_cluster();
+    let files = [
+        signed(&cluster, &machine, Kind::Agent, "back"),
+        cluster.dir.trusted(),
+    ];
+    assert_eq!(of_another_ca(&files), kinds);
+    dir.delivery(&files, now()).unwrap().install().unwrap();
+    assert_eq!(dir.of_another_ca().unwrap(), kinds);
+    // Two CAs can have the same name.
+    let own = CertificateParams::from_ca_cert_der(&machine.trusted()).unwrap();
+    let another = own.self_signed(&KeyPair::generate().unwrap()).unwrap();
+    fs::write(dir.trusted(), another.pem()).unwrap();
+    let all = [Kind::Agent, Kind::Server, Kind::Leader];
+    assert_eq!(dir.of_another_ca().unwrap(), all);
+    // Nobody trusts anything here.
+    fs::remove_file(dir.trusted()).unwrap();
+    assert_eq!(dir.of_another_ca().unwrap(), []);
+}
+
+/// It is of the right CA, so nobody has to look for another reason.
+#[test]
+fn whatever_else_is_wrong_is_not_about_the_ca() {
+    let long_ago = now() - 1000 * DAY;
+    let machine = Machine::empty();
+    let ca = Ca::new(Scope::Cluster, long_ago).unwrap();
+    let kinds = [Kind::Agent, Kind::Leader];
+    machine.dir.init(&ca, &kinds, long_ago).unwrap();
+    let dir = &machine.dir;
+    // They have ended.
+    assert_eq!(dir.of_another_ca().unwrap(), []);
+    // One is for something else.
+    fs::copy(dir.certificate(Kind::Leader), dir.certificate(Kind::Agent)).unwrap();
+    // One cannot be read.
+    let damaged = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    for nonsense in ["nothing", damaged] {
+        fs::write(dir.certificate(Kind::Leader), nonsense).unwrap();
+        assert_eq!(dir.of_another_ca().unwrap(), []);
+    }
 }
 
 /// What `certs list` shows.

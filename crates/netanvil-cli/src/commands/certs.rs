@@ -530,7 +530,11 @@ fn install(
     let delivery = dir.delivery(files, now)?;
     let kind = delivery.details().mark.kind;
     let changes = changes_of_trust(&delivery);
-    note(format_args!("{}{changes}", summary(delivery.details(), "")));
+    let of_another_ca = about_another_ca(dir, &delivery.of_another_ca()?, directory);
+    note(format_args!(
+        "{}{of_another_ca}{changes}",
+        summary(delivery.details(), "")
+    ));
     if !changes.is_empty() && !yes {
         ensure!(confirm("Is this the right CA?")?, "nothing was changed");
     }
@@ -545,6 +549,19 @@ fn install(
         "The certificate is {}. {next}",
         certificate.display()
     ))
+}
+
+/// Certificates that are of no use with the CAs of a machine. Empty if there are none.
+fn about_another_ca(dir: &Dir, kinds: &[Kind], directory: &str) -> String {
+    let about = kinds.iter().map(|kind| {
+        format!(
+            "{}: no CA in {} has signed this, so whoever trusts the same ones does not accept \
+             it. To have one of them sign the next: netanvil-cli certs renew {kind}{directory}\n",
+            dir.certificate(*kind).display(),
+            dir.trusted().file_name().unwrap_or_default().display()
+        )
+    });
+    about.collect()
 }
 
 /// Whom a machine would trust, and whom not any more. Empty if nothing changes.
@@ -668,6 +685,7 @@ fn list(dir: &Dir, now: SystemTime, directory: &str) -> Result<String> {
     for problem in problems {
         writeln!(said, "{problem}")?;
     }
+    said += &about_another_ca(dir, &dir.of_another_ca()?, directory);
     for (ca, until) in dir.trusted_cas()? {
         writeln!(said, "Trusted CA, until {}: {ca}", utc(until))?;
     }

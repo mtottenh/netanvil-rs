@@ -106,8 +106,8 @@ another service can pose as this service at its address, but cannot use any othe
 	Show the certificates of this machine, and the fingerprints of the CAs that it
 	trusts. If a CA of its own is there, also show what this has signed with *sign*
 	and *init*. For each certificate, there are the kind, name, last day, serial
-	number, and addresses. If one has ended, *list* names the command for the next
-	one.
+	number, and addresses. A certificate that has ended, or that none of these CAs
+	has signed, is of no use. *list* names the command for the next one.
 
 Only *install*, and *renew* where the CA is, replace something, and they keep what was
 there before. No other command changes a file that exists.
@@ -204,7 +204,9 @@ All of these are in the directory of *--certs*:
 
 _ca.crt_
 	Certificate of the CA. Every machine needs it, and it decides who controls the
-	machine. It can have the certificates of several CAs.
+	machine. It can have the certificates of several CAs, and counts for
+	everything in this directory. For an agent in one cluster and a leader in
+	another, use two directories.
 
 _agent.key_, _agent.crt_
 	Key and certificate of the agent on this machine.
@@ -283,7 +285,8 @@ _certificate required_
 
 _unknown ca_
 	Another CA has signed the certificate of the client than the one in _ca.crt_ of
-	the service. *list* shows the fingerprint of that on both machines.
+	the service. On both machines, *list* shows the fingerprint of that, and which
+	certificates it has not signed.
 
 _certificate expired_
 	By the clock of the service, the certificate of the client has ended, or its

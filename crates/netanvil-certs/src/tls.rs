@@ -79,7 +79,24 @@ impl Files {
     }
 
     fn load(&self, kind: Kind, now: SystemTime) -> Result<Identity, Error> {
-        self.check(self.read()?, kind, self.dir(kind), now)
+        let dir = self.dir(kind);
+        let own = self.check(self.read()?, kind, dir, now)?;
+        if is_of_another_ca(&own.cas, &own.certificate.cert, kind) {
+            let remedy = match dir {
+                Some(_) => format!(
+                    ". To have one of these sign the next: {}",
+                    how_to_renew(kind, dir)
+                ),
+                None => String::new(),
+            };
+            tracing::warn!(
+                "no CA in {} has signed {}. That is only right if the other side trusts \
+                 others{remedy}",
+                self.trusted.display(),
+                self.certificate.display()
+            );
+        }
+        Ok(own)
     }
 
     /// The directory of these files if they have the names that they have in a

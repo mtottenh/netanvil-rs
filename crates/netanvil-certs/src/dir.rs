@@ -9,7 +9,7 @@ use netanvil_serve::{Kind, Mark, Usage};
 use crate::certificate::{Details, Draft};
 use crate::files::{self, Rule};
 use crate::keys::PrivateKey;
-use crate::tls::{certificates, TrustedCa};
+use crate::tls::{certificates, is_of_another_ca, TrustedCa};
 use crate::{Address, Ca, Error, Files, Fingerprint};
 
 /// Where the directory can be. The first one that exists is used, never several
@@ -165,6 +165,37 @@ impl Dir {
         let pem = files::read(path, Rule::Trusted)?;
         let details = certificates(&pem).and_then(|chain| Details::read(&chain[0]));
         details.map_err(Error::file(path))
+    }
+
+    /// The certificates of this machine that none of the CAs has signed which it
+    /// trusts. Whoever trusts the same ones does not accept them.
+    pub fn of_another_ca(&self) -> Result<Vec<Kind>, Error> {
+        let cas = self.cas()?;
+        match cas.is_empty() {
+            true => Ok(Vec::new()),
+            false => self.not_signed_by(&cas, None),
+        }
+    }
+
+    /// The same for these CAs, and without the certificate of one kind.
+    pub(crate) fn not_signed_by(
+        &self,
+        cas: &[TrustedCa],
+        without: Option<Kind>,
+    ) -> Result<Vec<Kind>, Error> {
+        let mut found = Vec::new();
+        for kind in Kind::ALL.iter().filter(|kind| Some(**kind) != without) {
+            let path = self.certificate(*kind);
+            if !files::exists(&path)? {
+                continue;
+            }
+            // One that cannot be read is of no use either, but for another reason.
+            let chain = files::read(&path, Rule::Trusted).map(|pem| certificates(&pem));
+            if matches!(chain, Ok(Ok(chain)) if is_of_another_ca(cas, &chain, *kind)) {
+                found.push(*kind);
+            }
+        }
+        Ok(found)
     }
 
     /// The CAs that this machine trusts, and when each of them ends.

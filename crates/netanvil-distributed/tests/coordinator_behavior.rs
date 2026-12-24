@@ -715,7 +715,9 @@ async fn commands_change_the_rate_at_once() {
         "constraints": [],
     }});
     let steps = vec![(secs(0.0), 20.0), (secs(3000.0), 500.0)];
-    let tests: [(RateConfig, Vec<((&str, Value), f64)>); 3] = [
+    /// A command with its parameters, and the total rate that it leads to.
+    type Case = ((&'static str, Value), f64);
+    let tests: [(RateConfig, Vec<Case>); 3] = [
         (
             RateConfig::Static { rps: 20.0 },
             vec![

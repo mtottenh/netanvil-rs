@@ -101,7 +101,7 @@ give a *--url* for each. For *http* and *https*, see *--dns-mode*.
 *--max-connections* _N_
 	Connections per core and target, for HTTP, TCP and Redis. A request that
 	finds all of them busy waits for one, and the wait is part of its
-	latency. If most of the request timeout is spent waiting, the request fails with a
+	latency. If it waits for most of the request timeout, it may fail with a
 	client-side error rather than as a timeout of the target. _0_ =
 	unlimited. Default: unlimited for HTTP, _100_ for TCP and Redis.
 
@@ -169,20 +169,26 @@ The connection limit applies per core and target. All targets together are
 limited to the core's share of half the open files limit (*ulimit -n*), whose
 soft limit is raised to the hard limit at startup. A request that finds all
 connections busy waits for one, and the wait is part of its latency. If it gets
-one so late that a reply is not to be expected within *--timeout*, it is not sent
-and fails with a client-side error. Sent all the same, it would time out and cost
-the connection, and with more requests than the connections can carry, hardly any
-would be answered. How long a reply takes is judged by some hundred of the latest
-ones from the same target: as long as the slowest of them, except for a single one
-that took longer than all others. A request needs that much time and a little
-more, or half of *--timeout* before the first reply. To notice when a server
-becomes slower, a request that has only just begun to wait gets the next free
-connection now and then, when others got no reply.
+one so late that the reply would probably not arrive within *--timeout*, it is not
+sent and fails with a client-side error. Sent all the same, it would time out and
+cost the connection, and with more requests than the connections can carry, hardly
+any would be answered. Like a timeout, it counts as slower than all requests that
+were answered.
+
+How long a reply takes is judged by the last 15 of a sample from the same target,
+if there were at least three within 10 seconds: half of them took no longer. The
+sample is one request at a time, so a pause of the target, which delays all
+requests at once, hardly counts. A request needs that much time and a little more.
+In doubt it is sent. To notice when a server becomes slower, a request that has
+only just begun to wait gets the next free connection now and then, when others
+got no reply.
 
 A request that was sent after a wait and timed out counts as a timeout of the
 target if it had at least half of *--timeout* and as much as other requests
-needed, or if the target answers nothing at all or has answered later requests.
-Otherwise it counts as a client-side error. All of this also applies to Redis.
+needed, or if the target has answered later requests. Otherwise it counts as a
+client-side error. If the target has answered nothing for one and a half times
+*--timeout*, all requests that waited count as timeouts of the target, whether they
+got a connection or not. All of this also applies to Redis.
 
 Running out of local
 ports or file descriptors is reported as a client-side error as well.

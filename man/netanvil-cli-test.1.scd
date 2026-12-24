@@ -155,6 +155,8 @@ The following rate-mode flags are documented in full in
 	These have failed and count as slow:
 
 	- requests without an answer until *--timeout* or the end of the test
+	- requests that were given up because they waited too long for one of
+	  too few connections or sockets
 	- requests not sent at the limit of *--max-in-flight*
 	  (_dropped-requests_)
 

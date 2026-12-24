@@ -284,6 +284,7 @@ mod tests {
     /// does the kernel when a terminal is gone.
     #[test]
     fn signals_that_come_together_are_told_apart() {
+        let _alone = ALONE.lock();
         let wakes = Wakes::new().unwrap();
         assert_eq!(wakes.read(), []);
         for signal in [libc::SIGTERM, libc::SIGCONT, libc::SIGINT] {
@@ -299,4 +300,33 @@ mod tests {
         assert_eq!(wakes.read(), expected);
         assert_eq!(wakes.read(), []);
     }
+
+    /// They may come between a call that fails and the look at its error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn handlers_do_not_change_the_last_error() {
+        let _alone = ALONE.lock();
+        let wakes = Wakes::new().unwrap();
+        WANTED_INTERRUPTS.store(1, SeqCst);
+        // SAFETY: the pointer is valid in this thread.
+        let last = |new| unsafe { std::mem::replace(&mut *libc::__errno_location(), new) };
+        // Until the pipe takes nothing more, so that writing to it fails.
+        last(0);
+        while last(0) == 0 {
+            wake(LOOK);
+        }
+        for (handler, signal) in [
+            (tell as extern "C" fn(c_int), libc::SIGCONT),
+            (interrupt, libc::SIGINT),
+            (end, libc::SIGTERM),
+        ] {
+            last(libc::EXDEV);
+            handler(signal);
+            assert_eq!(last(0), libc::EXDEV, "{signal}");
+        }
+        drop(wakes);
+    }
+
+    /// There is one pipe for the whole process.
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }

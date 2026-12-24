@@ -51,8 +51,8 @@ fn the_program() {
     let source = Program {
         test,
         log: log.clone(),
-        breaks: plan == "break the view",
-        is_broken: false,
+        plan: plan.clone(),
+        is_told: false,
     };
     let view = match Dashboard::start(setup, source) {
         Ok(view) => view,
@@ -101,21 +101,32 @@ fn the_program() {
 struct Program {
     test: Live,
     log: Arc<Mutex<String>>,
-    breaks: bool,
-    is_broken: bool,
+    plan: String,
+    is_told: bool,
+}
+
+/// The view takes nothing in any more.
+fn hang() -> ! {
+    let _ = std::io::stderr().write_all(b"it hangs\n");
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
 }
 
 impl Source for Program {
     fn update(&mut self, app: &mut App) -> bool {
-        if self.is_broken {
-            self.is_broken = false;
-            panic!("the view is lost");
+        if std::mem::take(&mut self.is_told) {
+            match &self.plan[..] {
+                "break the view" => panic!("the view is lost"),
+                "hang" => hang(),
+                _ => {}
+            }
         }
         self.test.update(app)
     }
 
     fn tell(&mut self, command: netanvil_dashboard::Command) {
-        self.is_broken = self.breaks;
+        self.is_told = true;
         self.test.tell(command);
     }
 
@@ -132,6 +143,9 @@ impl Source for Program {
     }
 
     fn uncover(&mut self) {
+        if self.plan == "hang at the end" {
+            hang();
+        }
         let kept = std::mem::take(&mut *self.log.lock().unwrap());
         // As far as the terminal takes it.
         let _ = std::io::stderr().write_all(kept.as_bytes());
@@ -462,6 +476,66 @@ fn a_second_signal_leaves_the_settings_in_order() {
     terminal.signal(libc::SIGTERM);
     assert_eq!(terminal.end().signal(), Some(libc::SIGTERM));
     assert!(terminal.has_its_settings());
+}
+
+/// What the view still has to print can take as long as it likes.
+#[test]
+fn a_second_signal_waits_for_nothing() {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let mut terminal = start("hang at the end");
+        terminal.signal(signal);
+        terminal.wait_for_text("it hangs");
+        terminal.signal(signal);
+        assert_eq!(terminal.end().signal(), Some(signal));
+        assert!(terminal.is_restored());
+    }
+}
+
+/// Keys that the view has not read any more are no command for the shell.
+#[test]
+fn the_shell_does_not_get_what_was_typed_for_the_view() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let errors = File::options().append(true).open(file.path()).ok();
+    let shell = r#"set -m; "$0" "$@"; read line; echo "the line is $line""#;
+    let mut command = command("hang", &["sh", "-c", shell]);
+    let mut terminal = Terminal::run(&mut command, (80, 24), None, errors);
+    terminal.wait_for_text("checkout-soak");
+    pause(&mut terminal);
+    wait_for_text_in(&file, "it hangs");
+    terminal.send("for the view\r");
+    // The first one is for the thread that hangs, whichever that is.
+    terminal.signal(libc::SIGTERM);
+    terminal.signal(libc::SIGHUP);
+    terminal.wait_for("the normal screen", |screen| !screen.is_other());
+    terminal.send("for the shell\n");
+    terminal.wait_for_text("the line is for the shell");
+    terminal.end();
+}
+
+/// A handler that interrupts the thread of the view may find it in the middle of what
+/// it writes.
+#[test]
+fn signals_are_for_other_threads_than_that_of_the_view() {
+    let mut terminal = start("run");
+    let threads = format!("/proc/{}/task", terminal.process());
+    let threads = std::fs::read_dir(threads).unwrap();
+    let statuses = threads.map(|thread| {
+        let file = thread.unwrap().path().join("status");
+        std::fs::read_to_string(file).unwrap()
+    });
+    let status = statuses
+        .into_iter()
+        .find(|status| status.starts_with("Name:\tnetanvil-view\n"))
+        .unwrap();
+    let blocked = status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigBlk:\t"));
+    let blocked = u64::from_str_radix(blocked.unwrap(), 16).unwrap();
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGTSTP, libc::SIGCONT] {
+        assert_ne!(blocked & 1 << (signal - 1), 0, "{signal}: {blocked:x}");
+    }
+    terminal.signal(libc::SIGTERM);
+    terminal.end();
 }
 
 /// Read nothing any more, until its buffer is full. That takes a few pictures.

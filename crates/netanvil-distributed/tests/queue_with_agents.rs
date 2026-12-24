@@ -363,9 +363,9 @@ fn loading_a_plugin_does_not_take_time_from_the_test() {
 #[test]
 fn a_few_requests_have_the_rate_that_was_asked_for() {
     let _alone = alone();
-    let server = recording::http();
     // Workers of one agent have their turns one after the other.
     for cores in [&[1, 1][..], &[1, 2, 3]] {
+        let server = recording::http();
         let agents: Vec<_> = cores.iter().map(|&n| start_agent(n)).collect();
         let addrs: Vec<&str> = agents.iter().map(|a| a.as_str()).collect();
         let leader = start_leader(&addrs);
@@ -380,9 +380,15 @@ fn a_few_requests_have_the_rate_that_was_asked_for() {
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
         let result = leader.get_result(&id).unwrap();
         assert_eq!(result.total_requests, 3);
+        // Until a fourth one would have been due, or longer if the last one was
+        // late. This is judged by what the target has seen.
+        let times = server.times();
+        let seen = (times[2] - times[0]).as_secs_f64();
+        let reported = result.duration_secs;
+        assert!(reported > 1.49, "{cores:?}: {result:?}");
         assert!(
-            (1.4..1.7).contains(&result.duration_secs),
-            "{cores:?}: {result:?}"
+            (reported - seen.max(1.5)).abs() < 0.2,
+            "{cores:?}: {seen} {result:?}"
         );
     }
 }

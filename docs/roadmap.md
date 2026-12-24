@@ -29,7 +29,7 @@ in the [archive](archive/README.md).
   - [ ] HTTP options in a section of their own, like those of the other protocols
   - [ ] API documentation from the routes
 - [ ] One format of results for `test` and `leader`, in JSON and Prometheus
-- [ ] Bodies of HTTP requests that are shared, not copied
+- [ ] Bodies of requests that are shared, not copied: done for TCP, UDP and Redis, open for HTTP
 - [ ] Many workers: cheaper merging of histograms, and dropped requests shown for each worker
 
 ## Open

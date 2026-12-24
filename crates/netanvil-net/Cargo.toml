@@ -12,6 +12,8 @@ netanvil-types = { workspace = true }
 netanvil-sampling = { workspace = true }
 compio = { workspace = true }
 libc = { workspace = true }
+bytes = "1"
+memchr = "2"
 rand = { workspace = true }
 socket2 = { workspace = true }
 tracing = { workspace = true }

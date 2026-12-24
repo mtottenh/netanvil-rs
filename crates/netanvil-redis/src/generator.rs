@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 
+use bytes::Bytes;
 use netanvil_types::redis_spec::RedisRequestSpec;
 use netanvil_types::target::Targets;
 use netanvil_types::{GenerateError, RequestContext, RequestGenerator};
@@ -12,7 +13,7 @@ use netanvil_types::{GenerateError, RequestContext, RequestGenerator};
 pub struct SimpleRedisGenerator {
     targets: Vec<SocketAddr>,
     command: String,
-    args_template: Vec<String>,
+    args_template: Vec<Bytes>,
     index: usize,
 }
 
@@ -21,7 +22,7 @@ impl SimpleRedisGenerator {
         Self {
             targets,
             command,
-            args_template,
+            args_template: args_template.into_iter().map(Bytes::from).collect(),
             index: 0,
         }
     }

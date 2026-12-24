@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::future::{select, Either};
@@ -122,7 +122,7 @@ fn context() -> RequestContext {
 fn echo_spec(target: SocketAddr, payload: &[u8]) -> TcpRequestSpec {
     TcpRequestSpec {
         target,
-        payload: payload.to_vec(),
+        payload: payload.to_vec().into(),
         framing: TcpFraming::Raw,
         expect_response: true,
         response_max_bytes: 65536,
@@ -181,6 +181,74 @@ async fn raw_echo_waits_for_the_whole_reply() {
         assert!(r.timing.content_transfer >= gap / 2);
     }
     assert_eq!(server.accepted.load(SeqCst), 1);
+}
+
+/// Large payloads take another way to the socket than small ones.
+#[compio::test]
+async fn payloads_of_any_size_arrive_unchanged_in_their_frame() {
+    use netanvil_tcp::encode_header;
+
+    for size in [1, 16_383, 16_384, 100_000, 1_000_000] {
+        let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8 | 0x80).collect();
+        let len = (size as u32).to_be_bytes();
+        let echo = |framing, request_size| TcpRequestSpec {
+            framing,
+            request_size,
+            response_max_bytes: 1 << 20,
+            ..echo_spec("127.0.0.1:1".parse().unwrap(), &payload)
+        };
+        let prefix = TcpFraming::LengthPrefixed { width: 4 };
+        let lines = TcpFraming::Delimiter(b"\r\n".to_vec());
+        let padded = [&payload[..], &[0; 70_000]].concat();
+        let sink = TcpRequestSpec {
+            mode: TcpTestMode::Sink,
+            ..echo(TcpFraming::Raw, 60_000)
+        };
+        let header = encode_header(&sink, false);
+        let chunk = padded[..60_000].to_vec();
+        // The first message on the connection may have a header.
+        for (spec, header, message) in [
+            (echo(TcpFraming::Raw, 0), vec![], payload.clone()),
+            (echo(prefix, 0), vec![], [&len[..], &payload].concat()),
+            (echo(lines, 0), vec![], [&payload[..], b"\r\n"].concat()),
+            (
+                echo(TcpFraming::FixedSize(size + 70_000), 0),
+                vec![],
+                padded.clone(),
+            ),
+            (sink, header, chunk),
+        ] {
+            let expected = [&header[..], &message, &message].concat();
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let shared = received.clone();
+            let replies = spec.mode == TcpTestMode::Echo;
+            let server = serve(move |mut s, _| {
+                let mut buf = vec![0; 1 << 16];
+                while let Ok(n @ 1..) = s.read(&mut buf) {
+                    shared.lock().unwrap().extend_from_slice(&buf[..n]);
+                    if replies && s.write_all(&buf[..n]).is_err() {
+                        return;
+                    }
+                }
+            });
+            let spec = TcpRequestSpec {
+                target: server.addr,
+                ..spec
+            };
+            let executor = pool_of(1, TIMEOUT);
+            for _ in 0..2 {
+                run_ok(&executor, &spec).await;
+            }
+            let complete = || received.lock().unwrap().len() >= expected.len();
+            eventually("the server got everything", complete).await;
+            assert!(
+                *received.lock().unwrap() == expected,
+                "{size} bytes, {} {}",
+                spec.mode,
+                spec.framing
+            );
+        }
+    }
 }
 
 #[compio::test]

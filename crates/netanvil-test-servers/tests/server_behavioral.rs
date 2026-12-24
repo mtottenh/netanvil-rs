@@ -244,7 +244,7 @@ fn test_tcp_server_keeps_up_with_a_plain_one() {
     let header = netanvil_tcp::encode_header(
         &TcpRequestSpec {
             target: server.addr,
-            payload: Vec::new(),
+            payload: Default::default(),
             framing: TcpFraming::Raw,
             expect_response: true,
             response_max_bytes: 256,

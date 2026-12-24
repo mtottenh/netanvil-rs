@@ -372,6 +372,8 @@ impl Commands {
             Self::Test { dashboard, .. } => dashboard.then_some(dashboard::LINES),
             // Also of the agents.
             Self::Leader { dashboard, .. } => dashboard.then_some(5 * dashboard::LINES),
+            // For whoever watches a test, whenever that is.
+            Self::LeaderServer { .. } => Some(5 * dashboard::LINES),
             // For their leader, whenever somebody asks it.
             Self::Agent { .. } => Some(dashboard::LINES),
             _ => None,
@@ -488,6 +490,7 @@ fn run(
                 exposure,
                 no_submitted_metrics_url,
                 external_metrics,
+                log,
             )?;
             Ok(ExitCode::SUCCESS)
         }

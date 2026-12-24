@@ -6,6 +6,7 @@ use anyhow::{anyhow, Context, Result};
 use netanvil_distributed::{
     LeaderApiState, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue,
 };
+use netanvil_proto::log::Log;
 use netanvil_serve::{HealthPort, Port, Service};
 use netanvil_types::{MetricsSource, SubmissionPolicy};
 
@@ -25,6 +26,8 @@ pub fn run(
     exposure: Exposure,
     no_submitted_metrics_url: bool,
     external_metrics: Option<MetricsSource>,
+    // For whoever watches a test.
+    log: Option<Arc<Log>>,
 ) -> Result<()> {
     let (artifact_dir, health_listen) = (exposure.artifact_dir()?, exposure.health_listen);
     access::refuse_tokens(&[
@@ -72,7 +75,10 @@ pub fn run(
 
     // Create test queue.
     let policy = SubmissionPolicy::for_leader(artifact_dir, !no_submitted_metrics_url);
-    let queue = TestQueue::with_policy(store, policy);
+    let mut queue = TestQueue::with_policy(store, policy);
+    if let Some(log) = log {
+        queue = queue.for_watchers(log);
+    }
 
     // Shared metrics state — used by both the dedicated metrics server
     // and the API server's /metrics/prometheus endpoint.

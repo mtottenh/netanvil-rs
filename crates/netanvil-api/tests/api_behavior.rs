@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use netanvil_api::{ControlServer, SharedState};
 use netanvil_core::{GenericTestBuilder, HealthCounters, WorkerCommand};
 use netanvil_http::HttpExecutor;
-use netanvil_types::{ConnectionConfig, RateConfig, TestConfig};
+use netanvil_types::{ConnectionConfig, HoldCommand, RateConfig, TestConfig};
 
 // ---------------------------------------------------------------------------
 // Test HTTP server (target for load test)
@@ -366,6 +366,38 @@ fn a_question_without_an_answer_says_why() {
     let (status, answer) = request(&addr, "PUT", "/controller", r#"{"action": "a"}"#);
     assert_eq!(status, 409, "{answer}");
     assert!(answer["error"].as_str().unwrap().contains("ending"));
+}
+
+/// Nor does a question wait that nobody will ever read.
+#[test]
+fn a_question_does_not_outlast_the_test() {
+    let (addr, state, commands) = server_alone();
+    let end = std::thread::spawn(move || {
+        while commands.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        state.set_ending();
+        commands
+    });
+    let asked = Instant::now();
+    let (status, answer) = request(&addr, "GET", "/controller", "");
+    assert_eq!(status, 409, "{answer}");
+    let took = asked.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(end.join().unwrap().len(), 1, "nobody has read it");
+}
+
+#[test]
+fn a_hold_can_be_released() {
+    let (addr, _, commands) = server_alone();
+    assert_eq!(request(&addr, "PUT", "/hold", r#"{"rps": 7}"#).0, 200);
+    let command = commands.try_recv();
+    let held = matches!(command, Ok(WorkerCommand::Hold(HoldCommand::Hold(rps))) if rps == 7.0);
+    assert!(held, "{command:?}");
+    assert_eq!(request(&addr, "DELETE", "/hold", "").0, 200);
+    let command = commands.try_recv();
+    let released = matches!(command, Ok(WorkerCommand::Hold(HoldCommand::Release)));
+    assert!(released, "{command:?}");
 }
 
 #[test]

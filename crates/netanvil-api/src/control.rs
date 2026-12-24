@@ -1,6 +1,6 @@
 //! What a running test answers to, wherever it runs.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::{header, Method, StatusCode};
@@ -19,6 +19,9 @@ use crate::state::SharedState;
 
 /// The coordinator answers at once, unless its machine is overloaded.
 const COORDINATOR_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often whoever waits for it looks whether there still is a coordinator.
+const COORDINATOR_CHECK: Duration = Duration::from_millis(100);
 
 /// What a client wants with the running test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,21 +238,25 @@ async fn ask<T>(
     command: impl FnOnce(flume::Sender<T>) -> WorkerCommand,
 ) -> Result<T, Refused> {
     let (response_tx, response_rx) = flume::bounded(1);
-    let test = controls.test(purpose)?;
-    test.send(command(response_tx))?;
-    let answer = tokio::time::timeout(COORDINATOR_TIMEOUT, response_rx.recv_async()).await;
-    if let Ok(Ok(answer)) = answer {
-        return Ok(answer);
+    // Not kept: the question would stay in the queue of a test that is gone.
+    controls.test(purpose)?.send(command(response_tx))?;
+    let deadline = Instant::now() + COORDINATOR_TIMEOUT;
+    while Instant::now() < deadline {
+        let answer = tokio::time::timeout(COORDINATOR_CHECK, response_rx.recv_async()).await;
+        if let Ok(Ok(answer)) = answer {
+            return Ok(answer);
+        }
+        // The most likely reason is that the test has ended in the meantime.
+        // Then nobody may ever read the question.
+        controls.test(purpose)?;
+        if answer.is_ok() {
+            return Err(Refused::conflict("the test has not started yet"));
+        }
     }
-    // The most likely reason is that sending has ended in the meantime.
-    controls.test(purpose)?;
-    Err(match answer {
-        Err(_) => Refused::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "timeout waiting for coordinator",
-        ),
-        Ok(_) => Refused::conflict("the test has not started yet"),
-    })
+    Err(Refused::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "timeout waiting for coordinator",
+    ))
 }
 
 #[utoipa::path(put, path = "/targets",
@@ -335,6 +342,9 @@ async fn post_stop<C: Controls>(State(controls): State<C>) -> Answer<ApiResponse
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
     use super::*;
 
     #[tokio::test]
@@ -350,5 +360,45 @@ mod tests {
         assert!(accept(Protocol::Http, "tcp://127.0.0.1:80").await.is_err());
         assert!(accept(Protocol::Tcp, "127.0.0.1").await.is_err());
         assert!(resolve(Protocol::Http, vec![]).await.is_err());
+    }
+
+    /// A test that ends after it was looked at for the first time.
+    #[derive(Clone)]
+    struct EndsSoon {
+        test: RunningTest,
+        was_looked_at: Arc<AtomicBool>,
+    }
+
+    impl Controls for EndsSoon {
+        fn test(&self, _: Purpose) -> Result<RunningTest, Refused> {
+            match self.was_looked_at.swap(true, Ordering::SeqCst) {
+                false => Ok(self.test.clone()),
+                true => Err(is_ending()),
+            }
+        }
+
+        fn shown(&self) -> SharedState {
+            self.test.shown.clone()
+        }
+
+        fn stop(&self) -> Result<(), Refused> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn new_targets_are_not_for_a_test_that_ends_during_the_lookup() {
+        let (commands, received) = flume::unbounded();
+        let shown = SharedState::new();
+        shown.set_test(&Default::default());
+        let controls = EndsSoon {
+            test: RunningTest { shown, commands },
+            was_looked_at: Arc::default(),
+        };
+        let targets = vec!["http://localhost/".into()];
+        let request = JsonBody(UpdateTargetsRequest { targets });
+        let refused = put_targets(State(controls), request).await.unwrap_err();
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert!(received.is_empty());
     }
 }

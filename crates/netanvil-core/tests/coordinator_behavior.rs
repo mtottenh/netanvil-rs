@@ -44,6 +44,10 @@ struct Fake {
 }
 
 fn fake(duration: Duration) -> Fake {
+    fake_with(duration, Duration::from_millis(200))
+}
+
+fn fake_with(duration: Duration, control_interval: Duration) -> Fake {
     let (metrics_tx, metrics_rx) = flume::unbounded();
     let (counts_tx, counts_rx) = flume::unbounded();
     let (recycle_tx, recycle_rx) = flume::unbounded();
@@ -69,7 +73,7 @@ fn fake(duration: Duration) -> Fake {
         events_rx,
         Instant::now(),
         duration,
-        Duration::from_millis(200),
+        control_interval,
     );
     let progress = Rc::new(RefCell::new(Vec::new()));
     let seen = progress.clone();
@@ -286,7 +290,10 @@ fn a_failed_thread_aborts_all_others() {
 
 #[test]
 fn a_thread_that_does_not_stop_costs_one_grace_period_but_not_the_result() {
+    let begin = Instant::now();
     let mut fake = fake(Duration::from_millis(10));
+    let warmup_length = Duration::from_millis(5);
+    fake.coordinator.warmup_duration(warmup_length);
     let mut warmup = snapshot(7);
     warmup.warmup = true;
     fake.metrics_tx.send(warmup).unwrap();
@@ -295,7 +302,9 @@ fn a_thread_that_does_not_stop_costs_one_grace_period_but_not_the_result() {
     last.abandoned_requests = 2;
     fake.metrics_tx.send(last).unwrap();
     // The other thread has not reported what became of 30 of them.
-    fake.timer_stats.count_dispatched(0, 45, Instant::now());
+    fake.timer_stats.count_dispatched(0, 7, begin);
+    let measured = begin + 2 * warmup_length;
+    fake.timer_stats.count_dispatched(0, 38, measured);
     fake.thread_exits(None); // only one of two
     let start = Instant::now();
     let result = fake.coordinator.run().unwrap();
@@ -327,6 +336,55 @@ fn requests_that_no_worker_has_seen_are_abandoned() {
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();
     assert_eq!((result.total_requests, result.abandoned_requests), (5, 9));
+}
+
+/// A stop can come during the warmup or soon after it, when some of those are
+/// still unanswered.
+#[test]
+fn requests_of_the_warmup_are_not_abandoned() {
+    let start = Instant::now();
+    let mut fake = fake(Duration::from_secs(3600));
+    let warmup = Duration::from_secs(1800);
+    fake.coordinator.warmup_duration(warmup);
+    fake.timer_stats.count_dispatched(0, 20, start);
+    fake.timer_stats
+        .count_dispatched(0, 9, start + warmup + Duration::from_secs(1));
+    let mut of_warmup = snapshot(6);
+    of_warmup.warmup = true;
+    fake.metrics_tx.send(of_warmup).unwrap();
+    fake.metrics_tx.send(snapshot(5)).unwrap();
+    let (tx, rx) = flume::unbounded();
+    fake.coordinator.set_external_commands(rx);
+    tx.send(WorkerCommand::StopNow).unwrap();
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    let result = fake.coordinator.run().unwrap();
+    assert_eq!((result.total_requests, result.abandoned_requests), (5, 4));
+}
+
+#[test]
+fn live_throughput_does_not_depend_on_the_warmup() {
+    let duration = Duration::from_millis(1000);
+    let mut fake = fake_with(duration, duration);
+    fake.coordinator.warmup_duration(Duration::from_millis(900));
+    let mut report = snapshot(1);
+    report.counts.bytes_sent = 125_000;
+    report.counts.bytes_received = 250_000;
+    fake.metrics_tx.send(report).unwrap();
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    fake.coordinator.run().unwrap();
+    let progress = fake.progress.borrow();
+    let update = progress.last().unwrap();
+    let warmup = update.elapsed - update.measured;
+    assert_eq!(warmup, Duration::from_millis(900));
+    let (sent, received) = update.throughput_mbps();
+    let expected = 1.0 / update.measured.as_secs_f64();
+    assert!((sent / expected - 1.0).abs() < 1e-9, "{sent}, {expected}");
+    assert_eq!(received, 2.0 * sent);
+    let line = netanvil_core::ProgressLine::new(update).to_string();
+    let shown = format!("{sent:.1} Mbps send");
+    assert!(line.contains(&shown), "{line}, {shown}");
 }
 
 #[test]

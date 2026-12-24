@@ -324,7 +324,7 @@ impl Coordinator {
         let stats = &self.timer_handle.stats;
         // Threads that are stuck do not report what they abandon. After an immediate
         // stop, a worker can also end before the timer thread sends its last requests.
-        let dispatched = stats.total().dispatched;
+        let dispatched = stats.total_measured().dispatched;
         let unreported = dispatched.saturating_sub(self.reported_requests);
         self.total_aggregate.add_abandoned(unreported);
         let total = &self.total_aggregate;
@@ -449,10 +449,12 @@ impl Coordinator {
             while let Ok(snapshot) = worker.metrics_rx.try_recv() {
                 match snapshot.warmup {
                     true => self.tick_warmup.merge(&snapshot),
-                    false => self.tick_aggregate.merge(&snapshot),
+                    false => {
+                        self.tick_aggregate.merge(&snapshot);
+                        self.reported_requests += outcomes(&snapshot);
+                    }
                 }
                 self.saturation.observe(i, &snapshot);
-                self.reported_requests += outcomes(&snapshot);
                 self.reported = true;
                 recycle(worker, snapshot);
             }
@@ -515,6 +517,7 @@ impl Coordinator {
             let elapsed = self.start_time.elapsed();
             callback(&ProgressUpdate {
                 elapsed,
+                measured: elapsed.saturating_sub(self.measure_from - self.start_time),
                 remaining: self.test_duration.saturating_sub(elapsed),
                 current_rps,
                 target_rps,

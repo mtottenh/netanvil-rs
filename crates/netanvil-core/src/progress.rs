@@ -9,6 +9,8 @@ use netanvil_types::{Counts, MetricsSummary, PacketCounterDeltas, SaturationInfo
 #[derive(Debug, Clone)]
 pub struct ProgressUpdate {
     pub elapsed: Duration,
+    /// The part of `elapsed` that `counts` is about: without the warmup.
+    pub measured: Duration,
     pub remaining: Duration,
     pub current_rps: f64,
     pub target_rps: f64,
@@ -27,6 +29,18 @@ pub struct ProgressUpdate {
     pub saturation: SaturationInfo,
     /// Protocol-level packet counters (cumulative).
     pub packets: PacketCounterDeltas,
+}
+
+impl ProgressUpdate {
+    /// Since the end of the warmup, in Mbit/s: sent and received.
+    pub fn throughput_mbps(&self) -> (f64, f64) {
+        let secs = self.measured.as_secs_f64().max(0.001);
+        let mbps = |bytes: u64| bytes as f64 * 8.0 / secs / 1e6;
+        (
+            mbps(self.counts.bytes_sent),
+            mbps(self.counts.bytes_received),
+        )
+    }
 }
 
 /// Standard Prometheus latency bucket boundaries in nanoseconds.

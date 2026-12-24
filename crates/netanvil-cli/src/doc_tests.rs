@@ -24,7 +24,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use clap::{CommandFactory, FromArgMatches};
-use netanvil_types::{RateConfig, SubmissionPolicy, TestConfig, TestSpec};
+use netanvil_types::{PluginType, Protocol, RateConfig, SubmissionPolicy, TestConfig, TestSpec};
 
 use super::{Cli, Commands};
 use crate::access::is_local;
@@ -1309,4 +1309,83 @@ fn manual_pages_name_all_options_and_no_others() {
         }
     }
     report("problems with options in manual pages", failures);
+}
+
+/// The entry of an option in a manual page: its indented lines.
+fn entry(page: &str, option: &str) -> String {
+    let start = format!("*{option}*");
+    let lines = page.lines().skip_while(|line| !line.starts_with(&start));
+    let lines = lines.skip(1).take_while(|line| line.starts_with('\t'));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The paragraph of a document that begins with this.
+fn paragraph(file: &str, start: &str) -> String {
+    let text = read(file);
+    let mut found = text.split("\n\n").filter(|p| p.starts_with(start));
+    let paragraph = found.next();
+    paragraph
+        .unwrap_or_else(|| panic!("{file}: no paragraph begins with {start:?}"))
+        .into()
+}
+
+#[test]
+fn lists_of_protocols_and_plugin_types_are_complete() {
+    let schemes = Protocol::ALL.iter().flat_map(|p| p.facts().schemes);
+    let schemes: Vec<_> = schemes.map(|s| format!("{}://", s.name)).collect();
+    let types = || PluginType::ALL.iter().map(|t| t.facts());
+    let extensions: Vec<_> = types()
+        .filter_map(|t| t.extension)
+        .map(|e| format!(".{e}"))
+        .collect();
+    let quoted = |quote: &str, names: Vec<String>| -> Vec<String> {
+        let names = names.iter().map(|name| format!("{quote}{name}{quote}"));
+        names.collect()
+    };
+    let names: Vec<_> = types().map(|t| t.name.to_string()).collect();
+    let in_json: Vec<_> = PluginType::ALL.iter().map(|t| format!("{t:?}")).collect();
+
+    let plugins = "docs/plugins.md";
+    let mut lists = vec![
+        (
+            "man/netanvil-protocols.7.scd, URL SCHEMES".to_string(),
+            {
+                let page = read("man/netanvil-protocols.7.scd");
+                let (_, section) = page.split_once("# URL SCHEMES").unwrap();
+                section.split("\n# ").next().unwrap().to_string()
+            },
+            schemes.clone(),
+        ),
+        (
+            format!("{plugins}, protocols"),
+            paragraph(plugins, "The scheme of `--url`"),
+            schemes,
+        ),
+        (
+            format!("{plugins}, types"),
+            paragraph(plugins, "The `--plugin-type` flag"),
+            [quoted("`", names.clone()), quoted("`", extensions.clone())].concat(),
+        ),
+        (
+            format!("{plugins}, types in JSON"),
+            paragraph(plugins, "In a test for a leader daemon"),
+            quoted("`", in_json),
+        ),
+    ];
+    for page in [
+        "man/netanvil-cli-test.1.scd",
+        "man/netanvil-cli-leader.1.scd",
+    ] {
+        let text = read(page);
+        for (option, items) in [("--plugin", &extensions), ("--plugin-type", &names)] {
+            let place = format!("{page}, {option}");
+            lists.push((place, entry(&text, option), quoted("_", items.clone())));
+        }
+    }
+    let mut failures = Vec::new();
+    for (place, text, items) in lists {
+        let missing = items.iter().filter(|item| !text.contains(*item));
+        failures.extend(missing.map(|item| format!("{place}: {item} is missing")));
+    }
+    report("incomplete lists", failures);
 }

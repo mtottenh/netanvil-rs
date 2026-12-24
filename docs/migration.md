@@ -86,6 +86,7 @@ to get the old number, which was the number of CPUs minus 2.
 | `--pid-constraint` | `--limit`. The old name still works, and now has an effect |
 | `--rate-config FILE` without `--rate-mode` | The same with `--rate-mode adaptive`. The file was ignored. It has to contain an `Adaptive` configuration |
 | `--url host:port`, without a scheme | Add `http://`. Other protocols always needed a scheme |
+| `--url` with an unknown scheme, such as `ftp://` | Still an error, but now one that lists the schemes. In capital letters, as in `TCP://`, they work for all protocols |
 | `--url http://user:password@host` | `--header 'Authorization: Basic ...'`. The name and password were not sent, without a message. Redis takes `--redis-password-file` |
 | `--chunk-size` | `--request-size` for `stream` and `bidir`, `--response-size` for `maerts`. It had no effect |
 
@@ -207,6 +208,7 @@ they accept and refuse, see [Control API](architecture.md#control-api).
 | `PUT /tests/{id}/hold`, `rate`, `signal` and `controller`, `DELETE /tests/{id}/hold` and `GET /tests/{id}/controller` with an unknown ID | 409 | 404 |
 | The same requests about a test that is being cancelled, or waits for its last requests | 200, without effect | 409 |
 | A method that a path does not have | 405 without a body | 405 with the reason as JSON |
+| `PUT /targets` and `PUT /headers` before the protocol of the test is known | Checked as if the test used HTTP | 409 |
 
 A script that waits for the end of a test with `GET /status` should go on waiting
 while the state is `starting`, `running` or `draining`, and not wait for `completed`:
@@ -239,6 +241,9 @@ These no longer compile:
   `netanvil-topology`. It has types for the numbers of CPUs and for sets of them.
 - `ControlServer::new` makes the channel for commands itself, and also returns a
   `TestSide`: what the test has to be given. The test has to call its `on_drain`.
+- `Protocol::from_target` returns an error for an unknown scheme instead of `Http`, and
+  `Protocol::default_request_timeout()` is now `facts().default_request_timeout`.
+  `SharedState::protocol()` is `None` until the test is known.
 - `netanvil_proto::ApiResponse` is in `netanvil_serve`, and `WorkerCommand::UpdateRate`
   is gone: `WorkerCommand::Hold` does the same. The handlers of the control API are in
   `netanvil_api::control`.

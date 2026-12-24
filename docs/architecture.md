@@ -574,8 +574,11 @@ implementations (generator, transformer, executor) in its own crate:
 | DNS | `netanvil-dns` | UDP with TCP retry, wire-format encoding/decoding |
 | Redis | `netanvil-redis` | TCP-based RESP protocol |
 
-The protocol is selected by the URL scheme (`http://`, `tcp://`, `udp://`,
-`dns://`, `redis://`). `netanvil-runner` is the only place that chooses the
+The protocol is selected by the URL scheme, and a target with an unknown scheme is
+refused. The schemes, the default timeout and whether there are connections are the
+facts of a protocol, `Protocol::facts()` in `netanvil_types::kinds`. The parser,
+validation, help and error messages all use them. `PluginType::facts()` does the
+same for the languages of plugins. `netanvil-runner` is the only place that chooses the
 generator, transformer and executor for a `TestConfig`. The CLI's `test`
 command and the agent both call it, so a configuration runs the same way in
 either. Before the test counts as started it validates the configuration,
@@ -1317,9 +1320,12 @@ Every feature is a trait implementation, a decorator, or a new coordinator
 layer:
 
 - New rate control strategy → `impl RateController`
-- New protocol → generator + transformer + executor in a new crate, a
-  `ProtocolConfig` variant, and an arm in `netanvil-runner`
-- New plugin runtime → `impl RequestGenerator` for every `PluginSpec` in a new crate
+- New protocol → generator + transformer + executor in a new crate, a variant of
+  `Protocol` with its facts, and one of `ProtocolConfig`. The compiler points to
+  every place that treats protocols differently, and tests to the lists in the
+  documentation and to the options that need a decision
+- New plugin runtime → `impl RequestGenerator` for every `PluginSpec` in a new crate,
+  and a variant of `PluginType` with its facts, which works in the same way
 - New scheduling discipline → `impl RequestScheduler`
 - Connection behavior → `impl RequestTransformer`
 - Profiling / tracing → decorator wrapping `RequestExecutor`

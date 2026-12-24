@@ -36,9 +36,9 @@ per-request Lua, `.rhai` to Rhai, `.wasm` to WASM, `.js` to JavaScript).
 `--url` and `--plugin` belong together: the plugin gets the URLs in `init`. An
 HTTP plugin that returns complete URLs of its own can do without `--url`.
 
-The protocol is auto-detected from the `--url` scheme: `http://` or `https://`
-for HTTP, `dns://` for DNS, `tcp://` for TCP, `udp://` for UDP. The plugin's
-`generate()` function must return a table matching the detected protocol (see
+The scheme of `--url` selects the protocol: `http://` or `https://` for HTTP,
+`tcp://` for TCP, `udp://` for UDP, `dns://` for DNS, `redis://` for Redis. The
+plugin's `generate()` function must return a table matching the protocol (see
 [Multi-Protocol Plugins](#multi-protocol-plugins) below).
 
 ---
@@ -688,7 +688,7 @@ agent. The leader only shows the number of generator errors.
 The hybrid plugin is the **fastest** option but is **HTTP-only**. A Lua script
 runs **once** at setup to produce a declarative `GeneratorConfig`. The hot path
 then executes in pure native Rust — no scripting engine is invoked per request.
-For DNS, TCP, or UDP protocols, use Lua or WASM plugins instead.
+For other protocols, use another type of plugin.
 
 ### What It Can Do
 

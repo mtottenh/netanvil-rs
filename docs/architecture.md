@@ -41,6 +41,9 @@ for development, but production performance requires Linux).
 compio is thread-per-core: each I/O worker runs its own event loop on a pinned
 core. Tasks are `!Send`, so per-core state uses `Rc<RefCell<...>>` instead of
 `Arc<Mutex<...>>`. Cross-core communication goes through `flume` channels.
+A worker must not use compio's own pool of blocking threads (`spawn_blocking`,
+files, `ToSocketAddrsAsync`): its driver can miss that such a call has finished,
+and then sleeps until something else happens. A channel always wakes the worker.
 
 For HTTP, `netanvil-http` runs hyper's HTTP/1.1 and HTTP/2 connections directly
 on compio sockets. It opens and pools the connections itself: that way each
@@ -49,7 +52,9 @@ took and which of them failed, and connection limits and policies are exact. TLS
 is rustls, which supports TLS 1.2 and 1.3 with ECDHE and AEAD cipher suites, but
 nothing older (no TLS 1.0 or 1.1, CBC suites, or RSA and DHE key exchange);
 certificates and trusted roots are loaded once, when the test is prepared.
-Requests that need the same host name at the same time share one lookup. HTTP/1.1 connections carry one request at a time and are reused most
+Requests that need the same host name at the same time share one lookup, which
+runs on a thread of the executor's own and reports back through a `flume`
+channel. HTTP/1.1 connections carry one request at a time and are reused most
 recently used first. All HTTP/2 requests of a core to one target share one
 connection.
 

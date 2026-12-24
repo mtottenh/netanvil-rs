@@ -2650,6 +2650,7 @@ dependencies = [
  "axum",
  "bytes",
  "compio",
+ "flume 0.11.1",
  "futures-rustls",
  "futures-util",
  "h2",

@@ -807,6 +807,29 @@ fn event_log_names_the_protocol() {
     assert!(!log.windows(4).any(|w| w == b"http"));
 }
 
+/// Another test may write to the directory after this one has been checked.
+#[test]
+fn an_event_log_is_never_written_over() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let test = prepare(TestConfig {
+        event_log: Some(EventLogOutput {
+            output_dir: dir.path().to_str().unwrap().into(),
+            sample_rate: 1.0,
+        }),
+        ..config(&[url(&server, "http")], None)
+    })
+    .unwrap();
+    let log = dir.path().join("events_core_0.arrow");
+    std::fs::write(&log, "precious").unwrap();
+
+    let error = test.run(Hooks::default()).unwrap_err().to_string();
+    assert!(error.contains("events_core_0.arrow"), "{error}");
+    assert_eq!(std::fs::read(&log).unwrap(), b"precious");
+    assert!(server.requests().is_empty());
+}
+
 /// The log and the results classify status codes by the same threshold.
 #[test]
 fn event_log_uses_the_configured_error_threshold() {

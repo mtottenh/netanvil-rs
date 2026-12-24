@@ -5,6 +5,8 @@
 //! following the same pattern as `HdrMetricsCollector`.
 
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::builder::{BooleanBuilder, StringBuilder, UInt16Builder, UInt64Builder};
@@ -18,6 +20,30 @@ use netanvil_types::{ClientError, EventRecorder, ExecutionError, ExecutionResult
 use crate::anchor::TimeAnchor;
 use crate::schema::{ConstantValue, EventSchema};
 use crate::writer::{Disk, EventWriter, FileHandle};
+
+/// The name of the file of a worker's log.
+fn file_name(core_id: usize) -> String {
+    format!("events_core_{core_id}.arrow")
+}
+
+/// The name of a log file that `dir` already has, if any. A test must not use
+/// such a directory: its files would replace some of the earlier ones and leave
+/// the others, which would then look like its own.
+pub fn existing_log(dir: &Path) -> std::io::Result<Option<OsString>> {
+    let mut found = None;
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let number = name.to_str().and_then(|name| {
+            let name = name.strip_prefix("events_core_")?;
+            name.strip_suffix(".arrow")
+        });
+        if number.is_some_and(|n| n.parse::<usize>().is_ok()) {
+            // The first of them, so that the message is always the same.
+            found = found.into_iter().chain([name]).min();
+        }
+    }
+    Ok(found)
+}
 
 /// Column builders for the common (always-present) fields.
 struct CommonBuilders {
@@ -89,6 +115,7 @@ enum ConstantBuilder {
 
 impl ArrowEventRecorder {
     /// Create a new recorder for the given core, writing to `{output_dir}/events_core_{core_id}.arrow`.
+    /// The file must not exist yet.
     pub fn new(
         core_id: usize,
         schema: &EventSchema,
@@ -97,8 +124,9 @@ impl ArrowEventRecorder {
         writer: &EventWriter,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(output_dir)?;
-        let path = format!("{output_dir}/events_core_{core_id}.arrow");
-        let file = std::fs::File::create(path)?;
+        let path = Path::new(output_dir).join(file_name(core_id));
+        let file = std::fs::File::create_new(&path)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
         Self::with_disk(core_id, schema, Box::new(file), anchor, writer)
     }
 

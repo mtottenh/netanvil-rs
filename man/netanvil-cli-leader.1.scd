@@ -189,7 +189,9 @@ test, see the *--target-* options in *netanvil-protocols*(7).
 *--event-log-dir* _NAME_
 	Log every request (Arrow IPC) on the agents. This is the name of a new
 	directory, which each agent creates in its *--artifact-dir*. An agent
-	without that option refuses the test.
+	without that option refuses the test, and so does one whose directory
+	already has this name. Use another name for each test. Agents on one
+	machine need an *--artifact-dir* each.
 
 *--event-sample-rate* _FRACTION_
 	Fraction (0.0-1.0) of requests to include in the event log. Default:

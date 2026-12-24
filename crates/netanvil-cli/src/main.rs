@@ -326,10 +326,16 @@ fn hide_secret(error: &mut clap::Error) {
     let Some(ContextValue::String(option)) = error.get(ContextKind::InvalidArg) else {
         return;
     };
-    // The rest of a value without quotes, as in `--header Authorization: Bearer x`.
-    if error.kind() == ErrorKind::UnknownArgument && !option.starts_with('-') {
+    let is_similar = error.get(ContextKind::SuggestedArg).is_some();
+    if error.kind() == ErrorKind::UnknownArgument && !is_option_name(option, is_similar) {
+        let tip = if option.starts_with('-') {
+            // As in `--payload '-----BEGIN PRIVATE KEY-----'`.
+            "a value that begins with '-' has to follow a '=', as in --payload=-1"
+        } else {
+            // The rest of a value without quotes, as in `--header Authorization: Bearer x`.
+            "a value that contains a space needs quotes around it"
+        };
         error.insert(ContextKind::InvalidArg, ContextValue::String("...".into()));
-        let tip = "a value that contains a space needs quotes around it";
         let tips = ContextValue::StyledStrs(vec![tip.into()]);
         error.insert(ContextKind::Suggested, tips);
         return;
@@ -340,6 +346,22 @@ fn hide_secret(error: &mut clap::Error) {
         let hidden = ContextValue::String("...".into());
         error.insert(ContextKind::InvalidValue, hidden);
     }
+}
+
+/// Whether an argument that is not known can only be a mistyped option. That of an
+/// option that `is_similar` to a known one may have other letters as well.
+fn is_option_name(argument: &str, is_similar: bool) -> bool {
+    let Some(name) = argument.strip_prefix("--") else {
+        // clap only gives the first letter.
+        let mut letters = argument.chars();
+        return letters.next() == Some('-')
+            && letters.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && letters.next().is_none();
+    };
+    let is_ours = |c: char| c.is_ascii_lowercase() || c == '-';
+    let is_usual = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && (name.chars().all(is_ours) || is_similar && name.chars().all(is_usual))
 }
 
 /// To stderr, since stdout is for the result.
@@ -606,6 +628,43 @@ mod tests {
         assert!(parse("test T --certs x").is_err(), "it has no effect");
     }
 
+    /// Errors end up in logs, and clap repeats what it does not understand.
+    #[test]
+    fn an_argument_is_only_repeated_if_it_is_the_name_of_an_option() {
+        let said = |args: &[&str]| {
+            let args = [&["netanvil-cli", "test", "--url", "http://t/"], args].concat();
+            let mut error = Cli::try_parse_from(args).err().unwrap();
+            hide_secret(&mut error);
+            error.to_string()
+        };
+        for args in [
+            &["--payload", "-----BEGIN PRIVATE KEY-----S3CRET"][..],
+            &["--payload", "--S3CRET"],
+            &["--payload", "--s3cret/S3CRET"],
+            &["-H", "--Token: S3CRET"],
+            &["-H", "--token: S3CRET"],
+            &["-H", "--method: S3CRET"],
+            &["-H", "-S3CRET"],
+        ] {
+            let error = said(args);
+            assert!(!error.contains("3CRET"), "{error}");
+            assert!(!error.to_lowercase().contains("token"), "{error}");
+        }
+        let error = said(&["--payload", "-----BEGIN PRIVATE KEY-----"]);
+        assert!(error.contains("'...'"), "{error}");
+        assert!(error.contains("--payload=-1"), "{error}");
+        // The `=` helps indeed.
+        let args = ["--url", "tcp://t:1", "--payload=-----BEGIN"];
+        assert!(parse(&format!("test {}", args.join(" "))).is_ok());
+
+        let error = said(&["--duratoin", "1s"]);
+        assert!(error.contains("'--duratoin'"), "{error}");
+        assert!(error.contains("'--duration'"), "{error}");
+        let error = said(&["--Duration", "1s"]);
+        assert!(error.contains("'--Duration'"), "{error}");
+        let error = said(&["--nothing-like-it"]);
+        assert!(error.contains("'--nothing-like-it'"), "{error}");
+    }
     /// Whoever upgrades finds out what to do.
     #[test]
     fn options_that_are_gone_say_what_there_is_instead() {

@@ -261,14 +261,7 @@ impl TestConfig {
                 return fail(format!("invalid response header name '{name}'"));
             }
         }
-        for (name, value) in &self.headers {
-            if name.parse::<http::HeaderName>().is_err() {
-                return fail(format!("invalid header name '{name}'"));
-            }
-            if value.parse::<http::HeaderValue>().is_err() {
-                return fail(format!("invalid value for header '{name}'"));
-            }
-        }
+        check_headers(Protocol::Http, &self.headers)?;
         if self.bandwidth_limit_bps == Some(0) {
             return fail("bandwidth_limit_bps must be greater than zero");
         }
@@ -332,7 +325,7 @@ impl TestConfig {
             ),
         ];
         if let Some((name, _)) = http_only.iter().find(|(_, is_set)| *is_set) {
-            return fail(format!("{name} is only supported for HTTP"));
+            return only_http(name);
         }
         let keeps_alive = matches!(connections.connection_policy, ConnectionPolicy::KeepAlive);
         let connectionless = matches!(options.kind(), Protocol::Udp | Protocol::Dns);
@@ -398,6 +391,27 @@ pub fn check_metrics_url(url: &str) -> std::result::Result<(), String> {
 
 /// Methods are case-sensitive, so `get` is not GET but a method that hardly any
 /// server knows.
+fn only_http<T>(name: &str) -> Result<T> {
+    fail(format!("{name} is only supported for HTTP"))
+}
+
+/// Check headers to be added to every request of a test, whether it is about to
+/// start or already running.
+pub fn check_headers(protocol: Protocol, headers: &[(String, String)]) -> Result<()> {
+    if protocol != Protocol::Http && !headers.is_empty() {
+        return only_http("headers");
+    }
+    for (name, value) in headers {
+        if name.parse::<http::HeaderName>().is_err() {
+            return fail(format!("invalid header name '{name}'"));
+        }
+        if value.parse::<http::HeaderValue>().is_err() {
+            return fail(format!("invalid value for header '{name}'"));
+        }
+    }
+    Ok(())
+}
+
 fn check_method(method: &str) -> Result<()> {
     const COMMON: [&str; 9] = [
         "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH",

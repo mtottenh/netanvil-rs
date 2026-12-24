@@ -325,16 +325,17 @@ async fn put_targets(
 
 #[utoipa::path(put, path = "/headers",
     request_body = UpdateMetadataRequest,
-    responses((status = 200, body = ApiResponse)),
+    responses((status = 200, body = ApiResponse), (status = 400, body = ApiResponse)),
     tag = "control")]
 async fn put_headers(
     State(state): State<ControlState>,
     body: Result<Json<UpdateMetadataRequest>, JsonRejection>,
 ) -> impl IntoResponse {
     let body = json_or_error(body)?;
+    let headers = handlers::accept_headers(state.shared_state.protocol(), body.headers)?;
     let _ = state
         .command_tx
-        .send(WorkerCommand::UpdateMetadata(body.headers));
+        .send(WorkerCommand::UpdateMetadata(headers));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(ApiResponse::success()))
 }
 

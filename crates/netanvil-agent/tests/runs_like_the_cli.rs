@@ -345,6 +345,34 @@ fn a_test_whose_client_went_away_never_runs() {
 }
 
 #[test]
+fn unusable_headers_are_refused() {
+    let agent = Agent::start();
+    let server = recording::http();
+    let udp = recording::udp_echo();
+    let headers = |name: &str| json!({ "headers": [[name, "1"]] });
+    let long = Duration::from_secs(300);
+    let http_test = TestConfig {
+        duration: long,
+        ..config("http", &server, None)
+    };
+    let udp_test = TestConfig {
+        duration: long,
+        ..config("udp", &udp, Some(ProtocolConfig::Udp(Default::default())))
+    };
+    for (test, name, expected) in [
+        (http_test, "bad name", "bad name"),
+        (udp_test, "x-fine", "only supported for HTTP"),
+    ] {
+        assert_eq!(agent.start_test(&test).0, 200);
+        let (status, error) = agent.send("PUT", "/headers", &headers(name));
+        assert_eq!(status, 400, "{error}");
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+        agent.finish();
+    }
+}
+
+#[test]
 fn control_requests_reach_the_running_test() {
     let agent = Agent::start();
     let first = recording::udp_echo();

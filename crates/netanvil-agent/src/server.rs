@@ -399,7 +399,9 @@ async fn put_headers(
 ) -> impl IntoResponse {
     let body = json_or_error(body)?;
     let tx = commands(&state)?;
-    let _ = tx.send(WorkerCommand::UpdateMetadata(body.headers));
+    let protocol = state.lock().shared_state.protocol();
+    let headers = handlers::accept_headers(protocol, body.headers)?;
+    let _ = tx.send(WorkerCommand::UpdateMetadata(headers));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(ApiResponse::success()))
 }
 

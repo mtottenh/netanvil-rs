@@ -23,7 +23,7 @@ use crate::{Access, Role};
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// How much is received of a larger body, only to say that it is too large.
-const MAX_DISCARDED_BYTES: usize = 4 * MAX_BODY_BYTES;
+const MAX_DISCARDED_BYTES: usize = 2 * MAX_BODY_BYTES;
 
 /// How long a client may pause while that is received.
 const LONGEST_PAUSE: Duration = Duration::from_secs(1);

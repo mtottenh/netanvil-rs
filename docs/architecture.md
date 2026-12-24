@@ -736,7 +736,10 @@ told apart from its own. The runner refuses a test whose directory already has
 such files. The files of all workers are created before any of them starts, and
 no file is ever opened that exists. So if another test creates one in the
 meantime, or one cannot be created, the test ends before it sends anything and
-leaves no file behind.
+leaves no file behind. The same holds for a test that is ready and then does not
+start, for example because its leader is gone: the engine removes the log files
+and a control trace that it has created. From the start of the schedule on, they
+stay, however the test ends.
 
 A batch is written as a whole. If that fails, for example because the disk is
 full, the file is cut off after the last complete batch, and nothing more is

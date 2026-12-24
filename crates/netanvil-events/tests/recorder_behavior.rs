@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use arrow_array::{Array, BooleanArray, RecordBatch, StringArray, UInt16Array, UInt64Array};
 use arrow_ipc::reader::StreamReader;
 
-use netanvil_events::{EventSchemaBuilder, TimeAnchor};
+use netanvil_events::{EventRecorderFactory, EventSchema, EventSchemaBuilder, TimeAnchor};
 use netanvil_types::{
     ClientError, EventRecorder, ExecutionError, ExecutionResult, TimingBreakdown,
 };
@@ -25,6 +25,18 @@ use netanvil_types::{
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
+
+/// A factory whose files stay, as those of a test that has started.
+fn factory_of(
+    schema: EventSchema,
+    dir: String,
+    anchor: TimeAnchor,
+    cores: usize,
+) -> EventRecorderFactory {
+    let (factory, files) = schema.into_factory(dir, anchor, cores).unwrap();
+    files.keep();
+    factory
+}
 
 /// Create an ExecutionResult with controllable fields.
 fn make_result(
@@ -127,9 +139,7 @@ fn records_written_with_correct_values() {
         .batch_size(100) // large enough that nothing auto-flushes
         .build();
 
-    let recorder = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 1)(0);
 
     // Record a few requests
     recorder.record(
@@ -229,9 +239,7 @@ fn batch_flushes_at_batch_size() {
         .batch_size(batch_size)
         .build();
 
-    let recorder = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 1)(0);
 
     // Record exactly batch_size records — should auto-flush one batch
     for i in 0..batch_size {
@@ -270,9 +278,7 @@ fn explicit_flush_writes_partial_batch() {
         .batch_size(1000) // much larger than what we'll record
         .build();
 
-    let recorder = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 1)(0);
 
     recorder.record(&make_simple_result(1, 200), false);
     recorder.record(&make_simple_result(2, 200), false);
@@ -300,9 +306,7 @@ fn flushed_records_are_on_disk_while_the_recorder_lives() {
     let dir = tempfile::tempdir().unwrap();
     let output_dir = dir.path().to_str().unwrap();
     let schema = EventSchemaBuilder::new("http").with_all().build();
-    let recorder = schema
-        .into_factory(output_dir.to_string(), TimeAnchor::now(), 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, output_dir.to_string(), TimeAnchor::now(), 1)(0);
     recorder.record(&make_simple_result(1, 200), false);
     recorder.flush();
 
@@ -324,9 +328,7 @@ fn flush_on_empty_buffer_is_noop() {
 
     let schema = EventSchemaBuilder::new("http").batch_size(100).build();
 
-    let recorder = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 1)(0);
 
     // Flush with nothing recorded — should not panic or write empty batch
     recorder.flush();
@@ -356,9 +358,7 @@ fn drop_finalizes_file_with_remaining_records() {
         .batch_size(1000) // never auto-flushes
         .build();
 
-    let recorder = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 1)(0);
 
     for i in 0..5 {
         recorder.record(&make_simple_result(i, 200), false);
@@ -383,9 +383,7 @@ fn sampling_reduces_output_rows() {
         .batch_size(10000)
         .build();
 
-    let recorder = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 1)(0);
 
     let n = 10_000;
     for i in 0..n {
@@ -415,9 +413,7 @@ fn sample_rate_zero_writes_nothing() {
         .batch_size(100)
         .build();
 
-    let recorder = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 1)(0);
 
     for i in 0..100 {
         recorder.record(&make_simple_result(i, 200), false);
@@ -439,9 +435,7 @@ fn sample_rate_one_writes_all() {
         .batch_size(1000)
         .build();
 
-    let recorder = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 1)(0);
 
     for i in 0..50 {
         recorder.record(&make_simple_result(i, 200), false);
@@ -461,9 +455,7 @@ fn minimal_schema_excludes_optional_columns() {
     // No with_timing(), with_bytes(), with_errors(), with_coordinated_omission()
     let schema = EventSchemaBuilder::new("udp").batch_size(100).build();
 
-    let recorder = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 1)(0);
 
     recorder.record(&make_simple_result(1, 0), false);
     drop(recorder);
@@ -500,9 +492,7 @@ fn response_header_extraction() {
         .batch_size(100)
         .build();
 
-    let recorder = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 1)(0);
 
     // Request with both headers
     recorder.record(
@@ -566,9 +556,7 @@ fn constant_columns() {
         .batch_size(100)
         .build();
 
-    let recorder = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 1)(0);
 
     recorder.record(&make_simple_result(1, 200), false);
     recorder.record(&make_simple_result(2, 200), false);
@@ -597,9 +585,7 @@ fn error_classification_respects_threshold() {
         .batch_size(100)
         .build();
 
-    let recorder = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 1)(0);
 
     // 200 — not an error
     recorder.record(&make_simple_result(1, 200), false);
@@ -686,9 +672,7 @@ fn multiple_batches_preserve_schema() {
         .batch_size(batch_size)
         .build();
 
-    let recorder = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 1)(0);
 
     // Write 3 full batches + 2 leftover
     for i in 0..(batch_size * 3 + 2) {
@@ -734,9 +718,7 @@ fn per_core_files_are_independent() {
 
     let schema = EventSchemaBuilder::new("http").batch_size(100).build();
 
-    let factory = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 2)
-        .unwrap();
+    let factory = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 2);
 
     let recorder_0 = factory(0);
     let recorder_1 = factory(1);
@@ -774,9 +756,7 @@ fn timestamps_are_epoch_microseconds() {
         .batch_size(100)
         .build();
 
-    let recorder = schema
-        .into_factory(dir.path().to_str().unwrap().to_string(), anchor, 1)
-        .unwrap()(0);
+    let recorder = factory_of(schema, dir.path().to_str().unwrap().to_string(), anchor, 1)(0);
 
     recorder.record(&make_simple_result(1, 200), false);
     drop(recorder);
@@ -819,7 +799,7 @@ fn a_request_handed_out_before_it_is_due_is_not_delayed_by_that() {
         .with_coordinated_omission()
         .build();
     let path = dir.path().to_str().unwrap().to_string();
-    let recorder = schema.into_factory(path, TimeAnchor::now(), 1).unwrap()(0);
+    let recorder = factory_of(schema, path, TimeAnchor::now(), 1)(0);
 
     let mut result = make_simple_result(1, 200);
     let due = result.intended_time;

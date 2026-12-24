@@ -2,6 +2,7 @@
 //! and timer threads, and hands over to the [`Coordinator`].
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -47,7 +48,12 @@ const START_LEAD: Duration = Duration::from_millis(5);
 pub type LayoutCallback = Box<dyn FnOnce(&CoreLayout)>;
 
 /// Creates the event recorders of a test with this many I/O workers.
-pub type OpenEventRecorders = Box<dyn FnOnce(usize) -> Result<crate::EventRecorderFactory>>;
+pub type OpenEventRecorders =
+    Box<dyn FnOnce(usize) -> Result<(crate::EventRecorderFactory, KeepEventRecords)>>;
+
+/// Called when the test starts, to keep what [`OpenEventRecorders`] has created.
+/// A test that ends before that drops it, which has to remove it again.
+pub type KeepEventRecords = Box<dyn FnOnce()>;
 
 /// Optional connections between a test run and its surroundings.
 #[derive(Default)]
@@ -246,6 +252,9 @@ where
             on_layout,
         } = self.options;
         let config = self.config;
+        // Declared early, to be removed last if the test does not start.
+        let new_trace;
+        let keep_event_records;
         let plan = Plan::new(&config, external_commands.is_some())?;
         if let Some(callback) = on_layout {
             callback(plan.layout());
@@ -254,6 +263,11 @@ where
         // The controller comes first: if it cannot be built, no thread has to
         // be cleaned up. Its clock stands still until the schedule starts.
         let clock = Arc::new(ScheduleClock::new());
+        new_trace = match (&config.rate, &config.control_trace) {
+            // Only this controller writes one.
+            (RateConfig::Adaptive { .. }, Some(path)) => NewFile::create(Path::new(path)),
+            _ => NewFile(None),
+        };
         let rate_controller = crate::build_rate_controller(
             &config.rate,
             &crate::ControlTiming {
@@ -271,8 +285,15 @@ where
 
         // Before the pinning: this may start a thread for writing.
         let event_recorder_factory = match open_event_recorders {
-            Some(open) => Some(open(plan.num_workers())?),
-            None => event_recorder_factory,
+            Some(open) => {
+                let (factory, keep) = open(plan.num_workers())?;
+                keep_event_records = Some(keep);
+                Some(factory)
+            }
+            None => {
+                keep_event_records = None;
+                event_recorder_factory
+            }
         };
 
         // The coordinator runs on this thread. Pin it before spawning anything,
@@ -346,6 +367,12 @@ where
             NetAnvilError::Engine(format!("cannot start a thread for external signals: {e}"))
         })?;
 
+        // The test starts: from here on, its files stay, however it ends.
+        new_trace.keep();
+        if let Some(keep) = keep_event_records {
+            keep();
+        }
+
         let start_time = Instant::now() + START_LEAD;
         clock.start(start_time);
         if let Some(permit) = &permit {
@@ -399,6 +426,35 @@ where
             coordinator.set_pushed_signal_source(source);
         }
         coordinator.run()
+    }
+}
+
+/// A file that this test has created, removed again unless it is kept.
+struct NewFile(Option<PathBuf>);
+
+impl NewFile {
+    /// Nothing is owned if the file exists, or cannot be created: whoever writes
+    /// to it says why.
+    fn create(path: &Path) -> Self {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let created = std::fs::File::create_new(path).is_ok();
+        Self(created.then(|| path.into()))
+    }
+
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for NewFile {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            if let Err(e) = std::fs::remove_file(path) {
+                tracing::warn!("cannot remove the unused {}: {e}", path.display());
+            }
+        }
     }
 }
 

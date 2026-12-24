@@ -133,8 +133,8 @@ multiple of what was measured during warmup.
 
 *--baseline-floor* _MS_
 	Lowest baseline to assume. Prevents sub-millisecond services from getting
-	limits below the OS jitter envelope. Default: _4_ (enough for kernels
-	with a 100 Hz timer tick).
+	limits below the OS jitter envelope. Default: _4_. That is enough for
+	kernels with a 100 Hz timer tick.
 
 *--ramp-max-errors* _PERCENT_
 	Maximum error rate. Default: _5.0_.
@@ -147,9 +147,9 @@ multiple of what was measured during warmup.
 *--autotune-duration* _DURATION_
 	How long automatic tuning may wait for the target to respond to a change of
 	the rate. It ends earlier when the response is complete, and is raised to 12
-	control intervals, to 36s and to three feedback delays if it is shorter. If
+	control intervals, to 36s and to 3 feedback delays if it is shorter. If
 	the target has begun to respond but has not settled by then, it is observed
-	for up to four times as long. Default: _3s_.
+	for up to 4 times as long. Default: _3s_.
 
 These options can be combined. For example,
 _--rate-mode adaptive --latency-limit 500 --error-rate-limit 1.0_ composes a

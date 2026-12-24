@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{NetAnvilError, Result};
-use crate::target::without_credentials;
+use crate::target::quoted;
 
 /// An enum that knows its variants.
 macro_rules! kinds {
@@ -170,11 +170,9 @@ impl Protocol {
     /// The protocol of a target, by its scheme.
     pub fn from_target(target: &str) -> Result<Self> {
         let (protocol, _) = by_scheme(target).ok_or_else(|| {
-            // Without repeating what stands in place of the scheme: it may be a
-            // password.
             NetAnvilError::Config(format!(
-                "invalid target '{}': it has to begin with {}",
-                without_credentials(target),
+                "invalid target{}: it has to begin with {}",
+                quoted(target),
                 Self::all_schemes()
             ))
         })?;
@@ -380,7 +378,7 @@ mod tests {
             "tcpx://a:1",
         ] {
             let error = Protocol::from_target(target).unwrap_err().to_string();
-            assert!(error.contains(&format!("'{target}'")), "{error}");
+            assert!(error.contains("invalid target"), "{error}");
             let all = "http://, https://, tcp://, udp://, dns:// or redis://";
             assert!(error.ends_with(all), "{error}");
         }

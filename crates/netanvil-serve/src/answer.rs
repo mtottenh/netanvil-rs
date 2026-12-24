@@ -77,7 +77,82 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
     async fn from_request(request: Request, state: &S) -> Result<Self, Refused> {
         match Json::from_request(request, state).await {
             Ok(Json(body)) => Ok(Self(body)),
-            Err(e) => Err(Refused::invalid(format!("invalid JSON: {e}"))),
+            Err(e) => Err(Refused::invalid(without_values(&format!(
+                "invalid JSON: {e}"
+            )))),
+        }
+    }
+}
+
+/// An error of serde without the texts and numbers that it repeats. It says what it has found in
+/// place of what it expected, and that may be a password: errors end up in logs.
+/// The name of the field and the position stay.
+pub fn without_values(error: &str) -> String {
+    const STARTS: [(&str, &str); 3] = [
+        ("string \"", "a string"),
+        ("integer `", "an integer"),
+        ("floating point `", "a floating point number"),
+    ];
+    let mut kept = String::new();
+    let mut rest = error;
+    // The first one, since a string can look like another.
+    let first = |text: &str| {
+        let found = STARTS
+            .iter()
+            .filter_map(|(start, name)| Some((text.find(start)?, start, name)));
+        found.min_by_key(|(at, ..)| *at)
+    };
+    while let Some((at, start, name)) = first(rest) {
+        kept += &rest[..at];
+        kept += name;
+        let quoted = &rest[at + start.len()..];
+        let mark = start.chars().last();
+        let mut is_escaped = false;
+        let end = quoted.find(|c| {
+            let is_end = Some(c) == mark && !is_escaped;
+            is_escaped = c == '\\' && !is_escaped;
+            is_end
+        });
+        rest = end.map_or("", |end| &quoted[end + 1..]);
+    }
+    kept + rest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_do_not_repeat_values() {
+        let secret = "se\"cr\\\"et\\";
+        for json in [
+            serde_json::json!([[secret]]),
+            serde_json::json!([secret, secret]),
+            serde_json::json!(secret),
+        ] {
+            let result = serde_json::from_value::<Vec<Vec<u8>>>(json);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("cr"), "{error}");
+            let shown = without_values(&error);
+            assert!(!shown.contains("cr") && !shown.contains("et"), "{shown}");
+            let expected = "invalid type: a string, expected ";
+            assert!(shown.starts_with(expected), "{shown}");
+        }
+        let other = "headers: missing field `name` at line 1 column 2";
+        assert_eq!(without_values(other), other);
+        assert_eq!(without_values("string \"half"), "a string");
+
+        for (json, found) in [
+            (serde_json::json!([86753, 1]), "an integer"),
+            (serde_json::json!([-86753]), "an integer"),
+            (serde_json::json!([867.53]), "a floating point number"),
+            (serde_json::json!(["integer `86753` \"86753"]), "a string"),
+        ] {
+            let result = serde_json::from_value::<Vec<Vec<u8>>>(json);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("867"), "{error}");
+            let expected = format!("invalid type: {found}, expected a sequence");
+            assert_eq!(without_values(&error), expected);
         }
     }
 }

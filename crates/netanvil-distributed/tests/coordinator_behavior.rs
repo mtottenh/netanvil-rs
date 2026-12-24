@@ -1444,6 +1444,109 @@ async fn a_test_that_only_waits_is_cancelled_by_the_second_attempt() {
         .await;
 }
 
+/// It has failed before anybody cancelled it.
+#[tokio::test(start_paused = true)]
+async fn a_failed_start_is_not_cancelled_by_the_first_attempt() {
+    use LeaderCommand::{Cancel, CancelNow};
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            // Not the first by its ID, or the others would not get the test.
+            let refuses = Fake {
+                refuses: Some("busy with somebody else's test"),
+                ..agent("z")
+            };
+            // The leader has to wait until it is told to stop.
+            let hangs = Fake {
+                loads_for: 1000.0,
+                lost_stops: 3,
+                ..agent("b")
+            };
+            for (commands, is_cancelled) in [(&[Cancel][..], false), (&[Cancel, CancelNow], true)] {
+                let cluster = Cluster::of(&[refuses.clone(), hangs.clone()]);
+                let leader = coordinator(&cluster, config(3600));
+                let commands = commands.iter().map(|c| match c {
+                    CancelNow => CancelNow,
+                    _ => Cancel,
+                });
+                let commands: Vec<_> = commands.collect();
+                later(&leader, 4.0, |sender| {
+                    for command in commands {
+                        sender.send(command).unwrap();
+                    }
+                });
+                let before = Instant::now();
+                let seen = run(&cluster, leader).await;
+                assert!(before.elapsed() > secs(4.0));
+                match is_cancelled {
+                    true => assert!(seen.result().cancelled),
+                    false => assert!(seen.error().contains("busy with somebody")),
+                }
+            }
+
+            // One that cannot be started, while the other one drains.
+            let drains = Fake {
+                drains_for: 20.0,
+                ..agent("a")
+            };
+            let deaf = Fake {
+                lost_starts: 100,
+                ..agent("b")
+            };
+            let cluster = Cluster::of(&[drains, deaf]);
+            let config = TestConfig {
+                drain_timeout: Some(Duration::from_secs(60)),
+                ..config(3600)
+            };
+            let leader = coordinator(&cluster, config);
+            later(&leader, 20.0, |commands| {
+                commands.send(Cancel).unwrap();
+            });
+            let before = Instant::now();
+            let seen = run(&cluster, leader).await;
+            assert!(before.elapsed() > secs(20.0));
+            assert!(!seen.result().cancelled);
+            let error = seen.result().error.as_ref().unwrap();
+            assert!(error.contains("did not confirm the start"), "{error}");
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_second_attempt_does_not_wait_for_agents_that_do_not_answer() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let gone = Fake {
+                silent: 9.0..1000.0,
+                ..agent("b")
+            };
+            let cluster = Cluster::of(&[agent("a"), gone]);
+            let leader = coordinator(&cluster, config(3600));
+            later(&leader, 10.0, |commands| {
+                commands.send(LeaderCommand::Cancel).unwrap();
+                commands.send(LeaderCommand::CancelNow).unwrap();
+            });
+            let before = Instant::now();
+            let seen = run(&cluster, leader).await;
+            let took = before.elapsed();
+            assert!(took < secs(15.0), "{took:?}");
+            let result = seen.result();
+            assert!(result.cancelled);
+            assert_eq!(result.nodes[0].status, NodeStatus::Completed);
+            assert_eq!(result.nodes[1].status, NodeStatus::Lost);
+            let error = result.error.as_ref().unwrap();
+            assert!(
+                error.contains("b (b:1): no answer when it was told"),
+                "{error}"
+            );
+            // What is known of it still counts.
+            let requests = result.nodes[1].result.counts.requests;
+            assert!(requests >= 250, "{requests}");
+        })
+        .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn questions_are_answered_while_the_leader_waits() {
     let local = tokio::task::LocalSet::new();

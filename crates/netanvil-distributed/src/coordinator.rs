@@ -293,9 +293,9 @@ pub struct DistributedCoordinator<C> {
     cancelled: bool,
     /// Do not wait for requests in flight.
     stop_now: bool,
-    /// The agents had generated all of the load when they were stopped, or as
-    /// much as a limit allows.
-    is_complete: bool,
+    /// There was nothing left to cancel when the load ended: all of it has been
+    /// generated, or as much as a limit allows, or the test has failed.
+    is_decided: bool,
     on_progress: Option<ProgressCallback>,
     on_load_ended: Option<Box<dyn FnOnce()>>,
 }
@@ -331,7 +331,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             commands: flume::unbounded(),
             cancelled: false,
             stop_now: false,
-            is_complete: false,
+            is_decided: false,
             on_progress: None,
             on_load_ended: None,
             config,
@@ -399,8 +399,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             true => self.generate_load(started).await,
             false => End::Stop,
         };
-        self.is_complete = all_started && !self.cancelled;
-        if self.is_complete {
+        if all_started && !self.cancelled {
             tracing::info!("the load has ended, waiting for outstanding requests");
         }
         let elapsed = started.elapsed().min(self.config.duration);
@@ -1020,6 +1019,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
 
     /// Wait until no agent is occupied by the test any more.
     async fn wind_down(&mut self, end: End) {
+        self.is_decided = !self.cancelled;
         if let Some(callback) = self.on_load_ended.take() {
             callback();
         }
@@ -1079,19 +1079,25 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     self.nodes[i].stop_confirmed = true;
                     self.nodes[i].stop_now_confirmed |= now;
                 }
+                // It stops by itself, and nobody wants to wait for that.
+                Err(NodeError::NoAnswer(e)) if now && !self.nodes[i].lost => {
+                    self.nodes[i].lost = true;
+                    self.nodes[i].fail(format!("no answer when it was told to stop at once: {e}"));
+                }
                 Err(e) => tracing::warn!(node = %self.nodes[i].id, "not stopped: {e}"),
             }
         }
     }
 
     async fn fetch_results(&mut self) {
-        // One that was lost may be back.
-        let lost = self.which(|n| n.lost);
-        self.stop(&lost, self.stop_now).await;
+        // One that was lost may be back, but takes time to ask.
+        let ask_lost = !self.stop_now;
+        let lost = self.which(|n| n.lost && ask_lost);
+        self.stop(&lost, false).await;
         for attempt in 1..=3 {
             let missing = self.which(|n| {
                 let finished = n.phase == Some(TestPhase::Finished);
-                n.result.is_none() && (finished || (n.lost && attempt == 1))
+                n.result.is_none() && (finished || (n.lost && ask_lost && attempt == 1))
             });
             let test = self.test.clone();
             let answers = self
@@ -1442,7 +1448,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
 
     fn obey(&mut self, command: LeaderCommand) {
         match command {
-            LeaderCommand::Cancel if self.is_complete => {}
+            LeaderCommand::Cancel if self.is_decided => {}
             LeaderCommand::Cancel => self.cancelled = true,
             LeaderCommand::CancelNow => {
                 self.cancelled = true;

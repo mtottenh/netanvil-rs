@@ -265,8 +265,8 @@ pub struct TcpProtocolConfig {
     pub expect_response: bool,
     /// Larger responses are an error, for the framings where the server decides
     /// the size. Responses are only kept for a plugin that asks for their bodies;
-    /// otherwise this is no limit on memory. It finds replies that do not have this framing: any text, taken for a length of 4
-    /// bytes, is more than the default.
+    /// otherwise this is no limit on memory. It finds replies that do not have this
+    /// framing: any text, taken for a length of 4 bytes, is more than the default.
     #[serde(
         default = "default_max_response_bytes",
         skip_serializing_if = "is_default_max_response_bytes"

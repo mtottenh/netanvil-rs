@@ -609,18 +609,18 @@ where
             drain_timeout: plan.drain_timeout,
             permit: permit.cloned(),
             spin: plan.spin && cpu.is_some(),
+            ready_tx: Some(events_tx.clone()),
         };
         let pipeline = pipeline.clone();
         let cpus = plan.cpus.clone();
         let in_flight_limit = plan.in_flight_limit;
-        let ready_tx = events_tx.clone();
         let thread = spawn_reporting(
             format!("netanvil-io-{core_id}"),
             events_tx.clone(),
             move || {
                 let _cpus = cpus;
                 prepare_worker_thread(core_id, cpu);
-                run_worker(&pipeline, worker, in_flight_limit, ready_tx)
+                run_worker(&pipeline, worker, in_flight_limit)
             },
         )
         // Workers started earlier exit by themselves: dropping `links` closes
@@ -676,7 +676,6 @@ fn run_worker<E, F>(
     pipeline: &Pipeline<E, F>,
     worker: IoWorkerConfig,
     in_flight_limit: Option<usize>,
-    ready_tx: flume::Sender<ThreadEvent>,
 ) -> std::result::Result<(), String>
 where
     E: RequestExecutor + 'static,
@@ -726,9 +725,6 @@ where
             Some(factory) => Rc::from(factory(core_id)),
             None => Rc::new(NoopEventRecorder),
         };
-
-        let _ = ready_tx.send(ThreadEvent::Ready);
-        drop(ready_tx);
 
         io_worker_loop(
             worker,

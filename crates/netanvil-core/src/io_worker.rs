@@ -32,6 +32,7 @@ use netanvil_types::{
 };
 
 use crate::command::{ScheduledRequest, WorkerControl};
+use crate::handle::ThreadEvent;
 use crate::in_flight::InFlightLimit;
 use crate::poller::Poller;
 use crate::request_tasks::RequestTasks;
@@ -80,6 +81,8 @@ pub struct IoWorkerConfig {
     /// Whether the worker may poll shortly before a request is due, if it has the
     /// time. Only right if it has a CPU of its own.
     pub spin: bool,
+    /// Told once the worker has all it needs, such as its open files.
+    pub ready_tx: Option<flume::Sender<ThreadEvent>>,
 }
 
 /// Where a worker records its requests.
@@ -116,7 +119,7 @@ impl<M> WorkerMetrics<M> {
 ///
 /// Before returning, unfinished requests are cancelled and connections closed.
 pub async fn io_worker_loop<G, T, E, M>(
-    config: IoWorkerConfig,
+    mut config: IoWorkerConfig,
     generator: G,
     transformer: Rc<T>,
     executor: Rc<E>,
@@ -153,6 +156,9 @@ pub async fn io_worker_loop<G, T, E, M>(
         spin: Spin::new(config.spin, Instant::now()),
         poller: Poller::new(),
     };
+    if let Some(ready_tx) = config.ready_tx.take() {
+        let _ = ready_tx.send(ThreadEvent::Ready);
+    }
     tracing::info!(core_id, "io worker starting");
     // Drops the worker, and with it the executor, however it ends.
     let outcome = catch_panic(pin!(worker.run(config))).await;

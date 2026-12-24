@@ -9,7 +9,7 @@ use netanvil_serve::{Kind, Mark, Usage};
 use crate::certificate::{Details, Draft};
 use crate::files::{self, Rule};
 use crate::keys::PrivateKey;
-use crate::tls::{certificates, is_of_another_ca, TrustedCa};
+use crate::tls::{certificates, is_of_another_ca, without_mark, TrustedCa};
 use crate::{Address, Ca, Error, Files, Fingerprint};
 
 /// Where the directory can be. The first one that exists is used, never several
@@ -140,7 +140,8 @@ impl Dir {
     }
 
     /// Who this machine is: what is said by the certificate of each key in this
-    /// directory. One that is missing or cannot be read is an error.
+    /// directory. One that is missing or cannot be read is an error, and so is one that
+    /// does not say whose it is.
     pub fn own(&self) -> Result<Vec<Result<Details, Error>>, Error> {
         files::check_dir(&self.0)?;
         let mut own = Vec::new();
@@ -148,7 +149,7 @@ impl Dir {
             let certificate = self.certificate(*kind);
             let mut waiting = vec![self.next_key(*kind)];
             match files::exists(&certificate)? {
-                true => own.push(Self::read_own(&certificate)),
+                true => own.push(self.read_own(&certificate, *kind)),
                 false => waiting.insert(0, self.key(*kind)),
             }
             for key in waiting {
@@ -161,9 +162,12 @@ impl Dir {
         Ok(own)
     }
 
-    fn read_own(path: &Path) -> Result<Details, Error> {
+    fn read_own(&self, path: &Path, kind: Kind) -> Result<Details, Error> {
         let pem = files::read(path, Rule::Trusted)?;
-        let details = certificates(&pem).and_then(|chain| Details::read(&chain[0]));
+        let details = certificates(&pem).and_then(|chain| match Mark::read(&chain[0])? {
+            None => Err(without_mark(&chain[0], kind, Some(&self.0))),
+            Some(_) => Details::read(&chain[0]),
+        });
         details.map_err(Error::file(path))
     }
 

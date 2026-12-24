@@ -133,18 +133,39 @@ fn option(dir: Option<&Path>) -> String {
     dir.map_or_else(String::new, |dir| format!(" --certs {}", quoted(dir)))
 }
 
+/// More of them could not be checked by the person who signs them.
+pub(crate) const MAX_ADDRESSES: usize = 100;
+
+pub(crate) fn too_many_addresses() -> String {
+    format!("these are more than {MAX_ADDRESSES} addresses, which nobody could check")
+}
+
 /// Servers are at an address, clients are not.
 pub(crate) fn check_addresses(kind: Kind, addresses: &[Address]) -> Result<(), String> {
     match (kind.usage(), addresses.is_empty()) {
-        (Usage::Server, true) => Err(format!(
-            "a certificate of kind {kind} needs the names or IP addresses by which clients reach \
-             that machine: {}",
-            how_to_request(kind, None)
+        (Usage::Server, true) => {
+            return Err(format!(
+                "a certificate of kind {kind} needs the names or IP addresses by which clients \
+                 reach that machine: {}",
+                how_to_request(kind, None)
+            ))
+        }
+        (Usage::Client, false) => {
+            return Err(format!(
+                "a certificate of kind {kind} has no address, but this would be for {}",
+                crate::list(addresses)
+            ))
+        }
+        _ => {}
+    }
+    if addresses.len() > MAX_ADDRESSES {
+        return Err(too_many_addresses());
+    }
+    match addresses.iter().find(|one| one.is_only_for_listening()) {
+        Some(every) => Err(format!(
+            "{every} stands for all addresses of a machine, which is only good for listening. \
+             Name those by which clients reach that machine"
         )),
-        (Usage::Client, false) => Err(format!(
-            "a certificate of kind {kind} has no address, but this would be for {}",
-            crate::list(addresses)
-        )),
-        _ => Ok(()),
+        None => Ok(()),
     }
 }

@@ -17,9 +17,9 @@ use x509_parser::prelude::{
     AlgorithmIdentifier, FromDer, ParsedExtension, X509Certificate, X509Error,
 };
 
-use crate::certificate::{check_addresses, utc, Details, Draft};
+use crate::certificate::{check_addresses, Details, Draft};
 use crate::keys::{one, random, to_pem, PrivateKey, PublicKey};
-use crate::tls::{believe, TrustedCa};
+use crate::tls::{believe, TrustedCa, Validity};
 use crate::{Address, Error, Fingerprint, Lifetime, Login, UserCa};
 
 /// Certificates are valid from a little earlier on, for machines whose clock is
@@ -190,15 +190,14 @@ impl Ca {
             until,
         } = wanted;
         // `webpki` does not look at the dates of a CA that it trusts.
-        let from: SystemTime = self.issuer.params().not_before.into();
-        if now < from || self.until() <= now {
-            return Err(Error::Refused(format!(
-                "the CA is valid from {} until {}, but here it is {}",
-                utc(from),
-                utc(self.until()),
-                utc(now)
-            )));
-        }
+        let remedy = match self.is_for_this_machine() {
+            true => "make a new one in another directory: netanvil-cli certs init --certs DIR",
+            false => {
+                "make a new one in another directory, and with it certificates for all machines: \
+                 netanvil-cli certs init --cluster --certs DIR"
+            }
+        };
+        Validity::of(&self.certificate)?.check("the CA", now, remedy)?;
         // It would be of no use afterwards.
         let until = self.until().min(until);
 

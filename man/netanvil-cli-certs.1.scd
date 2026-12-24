@@ -295,6 +295,10 @@ _certificate expired_
 _unsupported certificate_
 	The client has shown the certificate of an agent or a server.
 
+_certificate unknown_
+	The client has shown something else that is of no use for it, for example the
+	certificate of the CA.
+
 When the client has refused the service, these are:
 
 _unable to get local issuer certificate_

@@ -339,11 +339,26 @@ fn mark_of_server(
     dir: Option<&Path>,
 ) -> Result<Option<Mark>, String> {
     match Mark::read(certificate)? {
-        None if kind != Kind::Agent => Err(format!(
-            "this certificate does not say that it is of kind {kind}. For one that does: {}",
-            how_to_request(kind, dir)
-        )),
+        None if kind != Kind::Agent => Err(without_mark(certificate, kind, dir)),
         mark => Ok(mark),
+    }
+}
+
+/// What to say about a certificate for something of this kind that has no mark.
+pub(crate) fn without_mark(certificate: &CertificateDer, kind: Kind, dir: Option<&Path>) -> String {
+    match Validity::of(certificate) {
+        // Nothing has to be done.
+        Ok(validity) if kind == Kind::Agent => format!(
+            "this certificate does not say whose it is, like those of netanvil-rs 0.1.36 and \
+             before. Leaders accept it for an agent, with a warning, until {}",
+            utc(validity.until)
+        ),
+        Ok(_) => format!(
+            "this certificate does not say that it is of kind {kind}, so nobody accepts it. For \
+             one that does: {}",
+            how_to_request(kind, dir)
+        ),
+        Err(damaged) => damaged,
     }
 }
 
@@ -357,12 +372,20 @@ fn not_at(name: &str, certificate: &CertificateDer, kind: Kind) -> String {
         false => format!("is for {}, and not", crate::list(&all)),
     };
     all.extend(name.parse());
-    let all: Vec<_> = all.iter().map(Address::to_string).collect();
+    let remedy = match check_addresses(kind, &all) {
+        Ok(()) => format!(
+            ", or get one that has this address as well, on its machine: netanvil-cli certs \
+             request {} --as {kind}",
+            all.iter()
+                .map(Address::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        // There is none, for example for 0.0.0.0.
+        Err(_) => String::new(),
+    };
     format!(
-        "its certificate {is_for} for {name}. Reach it by an address in its certificate, or get \
-         one that has this address as well, on its machine: netanvil-cli certs request {} --as \
-         {kind}",
-        all.join(" ")
+        "its certificate {is_for} for {name}. Reach it by an address in its certificate{remedy}"
     )
 }
 
@@ -379,13 +402,13 @@ pub(crate) fn check_kind(mark: &Mark, kind: Kind) -> Result<(), String> {
 
 /// When a certificate is valid.
 #[derive(Debug, Clone, Copy)]
-struct Validity {
+pub(crate) struct Validity {
     from: SystemTime,
     until: SystemTime,
 }
 
 impl Validity {
-    fn of(certificate: &CertificateDer) -> Result<Self, String> {
+    pub(crate) fn of(certificate: &CertificateDer) -> Result<Self, String> {
         let certificate = parse(certificate)?;
         Ok(Self {
             from: point_in_time(certificate.validity().not_before)?,
@@ -394,7 +417,7 @@ impl Validity {
     }
 
     /// Say what is wrong. The `remedy` is for one that has ended.
-    fn check(&self, what: &str, now: SystemTime, remedy: &str) -> Result<(), String> {
+    pub(crate) fn check(&self, what: &str, now: SystemTime, remedy: &str) -> Result<(), String> {
         let advice = match now {
             now if now < self.from => "check the clock of this machine",
             now if now >= self.until => remedy,

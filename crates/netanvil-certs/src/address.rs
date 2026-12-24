@@ -40,6 +40,12 @@ impl Address {
         }
     }
 
+    /// Whether a service listens on all addresses of its machine by this one. Nobody
+    /// can reach another machine by it.
+    pub(crate) fn is_only_for_listening(&self) -> bool {
+        matches!(&self.0, Host::Ip(ip) if ip.to_canonical().is_unspecified())
+    }
+
     /// A name that is written like an address is not the same as the address,
     /// and no client would accept it.
     pub(crate) fn from_name(name: &str) -> Result<Self, String> {
@@ -104,7 +110,12 @@ fn looked_for(name: &str) -> String {
 
 fn not_an_address(given: &str) -> String {
     let start: String = given.chars().take(100).collect();
-    format!("{start:?} is neither a host name nor an IP address (without a port)")
+    let hint = match given.is_ascii() {
+        true => "",
+        // That is what clients look for.
+        false => ". Write a name with other letters in its form for DNS, which begins with xn--",
+    };
+    format!("{start:?} is neither a host name nor an IP address (without a port){hint}")
 }
 
 impl fmt::Display for Address {
@@ -171,7 +182,10 @@ mod tests {
         ] {
             let error = bad.parse::<Address>().unwrap_err();
             assert!(!error.contains('\n') && error.len() < 300, "{error}");
+            assert_eq!(error.contains("xn--"), !bad.is_ascii(), "{error}");
         }
+        let name = "xn--mnchen-3ya.example";
+        assert_eq!(name.parse::<Address>().unwrap().to_string(), name);
     }
 
     /// A name has 253 characters at most.

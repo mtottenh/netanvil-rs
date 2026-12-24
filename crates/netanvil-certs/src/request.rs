@@ -11,12 +11,9 @@ use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::oid_registry;
 use x509_parser::prelude::FromDer;
 
-use crate::certificate::check_addresses;
+use crate::certificate::{check_addresses, too_many_addresses, MAX_ADDRESSES};
 use crate::keys::{one, PrivateKey, PublicKey};
 use crate::{files, Address, Error};
-
-/// More of them could not be checked by the person who signs them.
-const MAX_ADDRESSES: usize = 100;
 
 /// A request for a certificate. It can say a lot, but only the public key and
 /// the addresses are used. The CA decides about everything else.
@@ -101,10 +98,7 @@ impl Request {
                             }
                             // Now, as it takes long to compare very many.
                             if addresses.len() == MAX_ADDRESSES {
-                                return Err(format!(
-                                    "the certificate request names more than {MAX_ADDRESSES} \
-                                     addresses, which nobody could check"
-                                ));
+                                return Err(too_many_addresses());
                             }
                             addresses.push(address);
                         }

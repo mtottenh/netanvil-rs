@@ -687,7 +687,8 @@ fn list(dir: &Dir, now: SystemTime, directory: &str) -> Result<String> {
     }
     said += &about_another_ca(dir, &dir.of_another_ca()?, directory);
     for (ca, until) in dir.trusted_cas()? {
-        writeln!(said, "Trusted CA, until {}: {ca}", utc(until))?;
+        let state = state(until, now);
+        writeln!(said, "Trusted CA, {state} {}: {ca}", utc(until))?;
     }
     if files::exists(&dir.of_ca())? {
         let (ca, issued) = (dir.of_ca(), dir.issued()?);
@@ -703,6 +704,14 @@ fn list(dir: &Dir, now: SystemTime, directory: &str) -> Result<String> {
     Ok(said)
 }
 
+/// What stands before the end of a certificate.
+fn state(until: SystemTime, now: SystemTime) -> &'static str {
+    match until > now {
+        true => "until",
+        false => "ended",
+    }
+}
+
 /// One line for each certificate.
 fn table(all: &[Details], now: SystemTime) -> String {
     let width = |text: fn(&Details) -> &str| all.iter().map(|one| text(one).len()).max();
@@ -711,14 +720,11 @@ fn table(all: &[Details], now: SystemTime) -> String {
     let mut table = String::new();
     for details in all {
         let Mark { kind, name } = &details.mark;
-        let state = match details.until > now {
-            true => "until",
-            false => "ended",
-        };
         let line = format!(
-            "  {:<kinds$}  {:<names$}  {state} {}  {}  {}",
+            "  {:<kinds$}  {:<names$}  {} {}  {}  {}",
             kind.as_str(),
             name.as_str(),
+            state(details.until, now),
             utc(details.until),
             details.serial,
             addresses(details)

@@ -553,6 +553,22 @@ fn a_cluster_with_older_certificates_goes_on() {
         }
         assert_eq!(target.requests().len(), before);
     }
+    // Nobody has to replace what goes on.
+    let list = user.succeed("list --certs old");
+    for (name, said) in [
+        (
+            "agent",
+            "Leaders accept it for an agent, with a warning, until 2",
+        ),
+        (
+            "leader",
+            "so nobody accepts it. For one that does: netanvil-cli certs request",
+        ),
+    ] {
+        let expected = format!("old/{name}.crt: this certificate does not say");
+        let line = list.lines().find(|line| line.starts_with(&expected));
+        assert!(line.is_some_and(|line| line.contains(said)), "{list}");
+    }
 }
 
 /// Do all that `machine` was told to do for its next certificate: it goes to the CA of
@@ -902,6 +918,8 @@ fn the_manual_explains_what_curl_says() {
             "localhost",
             "unable to get local issuer certificate",
         ),
+        // What is best known of all, but not for a client.
+        ("own", Some("own/ca/ca"), "localhost", "certificate unknown"),
         ("own", Some("own/leader"), "agent.example", elsewhere),
     ] {
         let (code, _, stderr) = ask(ca, client, host);
@@ -1254,6 +1272,7 @@ fn a_mistake_changes_nothing() {
         ),
         ("request --certs new", 1, "certs request ADDRESS..."),
         ("request agent:9090 --certs new", 2, "without a port"),
+        ("request 0.0.0.0 --certs new", 1, "only good for listening"),
         (
             "request --as leader a.example --certs new",
             1,

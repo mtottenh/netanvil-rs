@@ -204,12 +204,22 @@ fn a_leader_and_an_agent_know_each_other() {
         assert_eq!(seen, of(Kind::Agent));
     }
     let request = "netanvil-cli certs request localhost 127.0.0.1 ::1";
-    for address in ["agent.example", "10.0.0.2"] {
+    for (address, remedy) in [
+        (
+            "agent.example",
+            format!("{request} agent.example --as agent"),
+        ),
+        ("10.0.0.2", format!("{request} 10.0.0.2 --as agent")),
+        // Such a certificate would be refused.
+        (
+            "0.0.0.0",
+            "Reach it by an address in its certificate".into(),
+        ),
+    ] {
         let error = connect(&leader, &agent, address).err().unwrap();
         assert!(error.starts_with("client: "), "{error}");
         let expected = format!("is for localhost, 127.0.0.1, ::1, and not for {address}. Reach it");
         assert!(error.contains(&expected), "{error}");
-        let remedy = format!("{request} {address} --as agent");
         assert!(error.ends_with(&remedy), "{error}");
     }
     // One without any, as it was usual once.

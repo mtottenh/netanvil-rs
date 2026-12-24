@@ -337,7 +337,11 @@ async fn put_headers(
     body: Result<Json<UpdateMetadataRequest>, JsonRejection>,
 ) -> impl IntoResponse {
     let body = json_or_error(body)?;
-    let headers = handlers::accept_headers(state.shared_state.protocol(), body.headers)?;
+    let (protocol, length) = (
+        state.shared_state.protocol(),
+        state.shared_state.body_length(),
+    );
+    let headers = handlers::accept_headers(protocol, length, body.headers)?;
     let _ = state
         .command_tx
         .send(WorkerCommand::UpdateMetadata(headers));

@@ -423,7 +423,7 @@ impl Agent {
             node.tests_started += 1;
             node.shared_state = SharedState::new();
             node.shared_state.set_node_id(node.id.0.clone());
-            node.shared_state.set_protocol(config.protocol_kind());
+            node.shared_state.set_test(&config);
             node.test = Some(Test {
                 number: node.tests_started,
                 owner,

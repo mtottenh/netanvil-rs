@@ -140,6 +140,8 @@ fn with_api_test(
         ..Default::default()
     };
 
+    // As the CLI does.
+    shared_state.set_test(&config);
     let progress_state = shared_state.clone();
     let _ = http_test(config)
         .on_progress(move |update| progress_state.update_from_progress(update))
@@ -366,7 +368,14 @@ fn put_headers_refuses_invalid_ones() {
             assert_eq!(put(serde_json::json!([["x-old", "1"]])).0, 200);
             wait_for_header("x-old: 1");
 
-            for (name, value) in [("bad name", "1"), ("x-bad-value", "a\nb")] {
+            let refused = [
+                ("bad name", "1"),
+                ("x-bad-value", "a\nb"),
+                ("host", "a b"),
+                // The requests of this test have no body.
+                ("content-length", "5"),
+            ];
+            for (name, value) in refused {
                 let (status, body) = put(serde_json::json!([["x-fine", "1"], [name, value]]));
                 assert_eq!(status, 400, "{body}");
                 assert!(body.contains(name), "{body}");

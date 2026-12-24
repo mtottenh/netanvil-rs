@@ -12,8 +12,8 @@ use netanvil_types::config::FloorPolicyConfig;
 use netanvil_types::{
     BoundsConfig, ConstraintConfig, DnsProtocolConfig, EventLogOutput, ExternalMetricRef,
     GainsConfig, MetricRef, PluginConfig, PluginType, ProtocolConfig, RateConfig,
-    RedisProtocolConfig, SetpointConstraintConfig, TcpFraming, TcpProtocolConfig, TestConfig,
-    UdpProtocolConfig,
+    RedisProtocolConfig, RequestBody, SetpointConstraintConfig, TcpFraming, TcpProtocolConfig,
+    TestConfig, UdpProtocolConfig,
 };
 use serde_json::{json, Value};
 
@@ -437,6 +437,27 @@ fn unusable_headers_are_refused() {
         assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
         agent.finish();
     }
+}
+
+/// What a header is checked against is that of the test that runs.
+#[test]
+fn a_content_length_is_checked_against_the_body_of_the_running_test() {
+    let agent = Agent::start();
+    let server = recording::http();
+    let test = TestConfig {
+        duration: Duration::from_secs(300),
+        method: "POST".into(),
+        body: Some(RequestBody(b"abc".to_vec())),
+        ..config("http", &server, None)
+    };
+    assert_eq!(agent.start_test(&test).0, 200);
+    for (length, expected) in [("5", 400), ("3", 200)] {
+        let headers = json!({ "headers": [["content-length", length]] });
+        let (status, error) = agent.send("PUT", "/headers", &headers);
+        assert_eq!(status, expected, "{length}: {error}");
+    }
+    assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+    agent.finish();
 }
 
 #[test]

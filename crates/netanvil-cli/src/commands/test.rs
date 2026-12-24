@@ -28,7 +28,7 @@ pub fn run(
 
     let criteria = config.criteria.clone();
     let state = SharedState::new();
-    state.set_protocol(config.protocol_kind());
+    state.set_test(&config);
     let test = netanvil_runner::prepare(config).map_err(|e| match e {
         // For example a plugin with a syntax error.
         NetAnvilError::Config(_) => Failure::usage(e),

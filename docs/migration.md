@@ -155,6 +155,15 @@ they are, and `get` is not `GET` for a server.
   releases have stored.
 - Queued tests that contain a password or a private key fail if the leader daemon
   is restarted, as those are no longer stored.
+- Headers that would fail every request are refused, at the start of a test and by
+  `PUT /headers`, which answers 400:
+  - an invalid name or value, and any header for a protocol other than HTTP;
+  - a `Host` that is no valid authority, such as `a b`;
+  - more than 1,000 headers;
+  - a `Content-Length` that is not a number, is given twice, or differs from the
+    length of the configured body (0 without one). The right one is sent where one is
+    needed, so the header can be left out. With a plugin, which generates the bodies,
+    any number is accepted.
 - Leader and agents have to be of the same release.
 
 ### Programs that use the Rust crates

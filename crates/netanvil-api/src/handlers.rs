@@ -35,9 +35,10 @@ pub fn accept_rate(request: &UpdateRateRequest) -> Result<f64, Refusal> {
 /// Check new headers for the running test.
 pub fn accept_headers(
     protocol: Protocol,
+    body_length: Option<usize>,
     headers: Vec<(String, String)>,
 ) -> Result<Vec<(String, String)>, Refusal> {
-    match check_headers(protocol, &headers) {
+    match check_headers(protocol, &headers, body_length) {
         Ok(()) => Ok(headers),
         Err(e) => Err((
             axum::http::StatusCode::BAD_REQUEST,

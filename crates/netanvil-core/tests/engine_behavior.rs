@@ -10,7 +10,7 @@ use common::{http_test, run_test};
 use netanvil_core::{Report, WorkerCommand};
 use netanvil_topology::{affinity, set_affinity, CpuSet, Thread};
 use netanvil_types::{
-    ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HttpRequestSpec,
+    ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HoldCommand, HttpRequestSpec,
     NetAnvilError, RateConfig, RequestContext, RequestExecutor, RequestGenerator, TestConfig,
     TimingBreakdown,
 };

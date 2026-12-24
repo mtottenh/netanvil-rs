@@ -687,7 +687,8 @@ fn commands_that_change_the_rate_do_not_wait_for_the_end_of_a_window() {
         let (ready_tx, ready_rx) = flume::bounded(1);
         let user = std::thread::spawn(move || {
             ready_rx.recv().unwrap();
-            for (name, command, params) in commands {
+            let mut too_late = None;
+            'commands: for (name, command, params) in commands {
                 let given = Instant::now();
                 match command {
                     Some(command) => tx.send(command).unwrap(),
@@ -710,18 +711,22 @@ fn commands_that_change_the_rate_do_not_wait_for_the_end_of_a_window() {
                     if (new > 50) == is_fast {
                         break;
                     }
-                    let waited = given.elapsed();
-                    assert!(waited < Duration::from_secs(20), "{name}: {new} requests");
+                    if given.elapsed() > Duration::from_secs(20) {
+                        too_late = Some(name);
+                        break 'commands;
+                    }
                 }
             }
+            // Also after a failure, or the test would last for an hour.
             tx.send(WorkerCommand::Stop).unwrap();
+            too_late
         });
         http_test(config, move |_| Counted(count.clone()))
             .external_commands(rx)
             .ready_signal(ready_tx)
             .run()
             .unwrap();
-        user.join().unwrap();
+        assert_eq!(user.join().unwrap(), None);
     }
 }
 

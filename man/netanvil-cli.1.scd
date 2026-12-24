@@ -90,12 +90,13 @@ the measurements it has:
 	MACHINE*. With *leader*, each of the _nodes_ has those of its machine.
 	Missing if there are none.
 
-*leader* stops its agents and writes the result when it is interrupted for the
-first time, with Ctrl-C or SIGTERM. The second time, it ends at once with only an
-_error_. A signal while it writes the result ends it without another word. If the load
-has already ended by itself, the first signal cuts nothing off: *leader* says that it
-is waiting for the last requests, and the result and the exit status are those of a test
-that was not interrupted. The second one ends the wait. *test* ends at once and writes nothing.
+Both commands stop the load and write the result when they are interrupted for the
+first time, with Ctrl-C or SIGTERM. The second time, they end at once with only an
+_error_, and so they do if the test has not started yet. A signal while they write the
+result ends them without another word. If the load has already ended by itself, the
+first signal cuts nothing off: they say that they are waiting for the last requests,
+and the result and the exit status are those of a test that was not interrupted. The
+second one ends the wait.
 
 # EXIT STATUS
 

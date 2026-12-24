@@ -667,21 +667,31 @@ fn interrupt_leader_at(
     signal: libc::c_int,
     duration: &str,
 ) -> (Ended, String) {
-    use std::io::{BufRead, BufReader};
     let agent = start_agent(None);
-    let mut child = cli(&format!(
+    let command = cli(&format!(
         "leader --workers {agent} --url http://{target}/ --rps 50 --duration {duration} \
          --cores 1 --output json"
-    ))
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
+    ));
+    (
+        interrupt(command, &moments[..signals], millis, signal),
+        agent,
+    )
+}
+
+/// Sends `signal` to a command `millis` after each of `moments` appears in its log,
+/// and waits for its end.
+fn interrupt(mut command: Command, moments: &[&str], millis: u64, signal: libc::c_int) -> Ended {
+    use std::io::{BufRead, BufReader};
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
     let mut seen = String::new();
-    for expected in &moments[..signals] {
+    for expected in moments {
         let line = log.find(|line| line.as_ref().unwrap().contains(expected));
-        seen += &line.expect("the leader ended too early").unwrap();
+        seen += &line.expect("the command ended too early").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(millis));
         let pid = child.id().try_into().unwrap();
         // SAFETY: it is a child that nobody has waited for yet.
@@ -690,7 +700,120 @@ fn interrupt_leader_at(
     let rest = std::thread::spawn(move || log.map_while(Result::ok).collect::<String>());
     let mut ended = Ended::new(child.wait_with_output().unwrap());
     ended.stderr = seen + rest.join().unwrap().as_str();
-    (ended, agent)
+    ended
+}
+
+/// A test on this machine that would take a minute.
+fn long_test(target: SocketAddr, options: &str) -> Command {
+    cli(&format!(
+        "test --url http://{target}/ --rps 50 --duration 1m --cores 1 \
+         --control-interval 1s --output json {options}"
+    ))
+}
+
+const SECOND: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[test]
+fn a_test_that_is_interrupted_has_a_result() {
+    let _alone = alone();
+    let is_running = &["coordinator tick"];
+    for (signal, options) in [
+        (libc::SIGINT, ""),
+        (libc::SIGTERM, "--api-port 0"),
+        // Nothing counts yet.
+        (libc::SIGINT, "--warmup 50s"),
+    ] {
+        let server = recording::http();
+        let ended = interrupt(long_test(server.addr, options), is_running, 0, signal);
+        assert_eq!(ended.code, 1, "{options}: {}", ended.stderr);
+        let result = ended.json();
+        let error = result["error"].as_str().unwrap();
+        assert!(error.contains("stopped by a signal"), "{error}");
+        assert_eq!(result["verdict"]["passed"], false);
+        assert_eq!(result["abandoned_requests"], 0, "{result}");
+        // Signals cannot raise the rate, so they do not raise this limit.
+        // 50 per second, for at most 30 seconds each.
+        let capacity = if options.contains("api") { 4096 } else { 1500 };
+        assert_eq!(result["saturation"]["in_flight_capacity"], capacity);
+        let sent = server.requests().len();
+        assert!(sent > 0);
+        if options.contains("warmup") {
+            assert_eq!(result["total_requests"], 0);
+        } else {
+            assert_eq!(result["total_requests"], sent);
+        }
+    }
+}
+
+#[test]
+fn a_second_signal_ends_a_test_at_once() {
+    let _alone = alone();
+    let start = std::time::Instant::now();
+    // Accepts connections, but never answers.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let test = long_test(
+        silent.local_addr().unwrap(),
+        "--timeout 1h --drain-timeout 1h",
+    );
+    let moments = ["coordinator tick", "stopping the test"];
+    let ended = interrupt(test, &moments, 0, libc::SIGINT);
+    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    let error = ended.json()["error"].to_string();
+    assert!(error.contains("without a result"), "{error}");
+    assert!(start.elapsed() < 30 * SECOND);
+}
+
+/// Then it cuts nothing off.
+#[test]
+fn a_signal_does_not_change_the_result_of_a_test_whose_load_has_ended() {
+    let _alone = alone();
+    let server = recording::http_after(3 * SECOND);
+    let test = || {
+        cli(&format!(
+            "test --url http://{}/ --rps 50 --duration 1s --cores 1 --output json",
+            server.addr
+        ))
+    };
+    let moments = ["waiting for outstanding requests", "the test is over"];
+    let ended = interrupt(test(), &moments[..1], 100, libc::SIGINT);
+    assert_eq!(ended.code, 0, "{}", ended.stderr);
+    let result = ended.json();
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(result["abandoned_requests"], 0);
+    assert_eq!(result["total_requests"], server.requests().len());
+
+    let ended = interrupt(test(), &moments, 100, libc::SIGTERM);
+    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    let error = ended.json()["error"].to_string();
+    assert!(error.contains("without a result"), "{error}");
+}
+
+#[test]
+fn a_test_can_be_interrupted_before_it_starts() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let slow = dir.path().join("slow.lua");
+    let script = "while true do end function generate(ctx) return { url = 'http://a/' } end";
+    std::fs::write(&slow, script).unwrap();
+    // Nothing else could interrupt this.
+    let options = format!("--plugin-load-timeout 60s --plugin {}", slow.display());
+    let start = std::time::Instant::now();
+    let test = long_test(server.addr, &options);
+    let ended = interrupt(test, &["preparing test"], 500, libc::SIGINT);
+    assert!(start.elapsed() < 30 * SECOND);
+    assert_eq!(ended.code, 1, "{}", ended.stderr);
+    let expected = "the test was stopped by a signal before it started";
+    assert_eq!(ended.json()["error"], expected);
+
+    // Different stages of the setup.
+    for millis in [0, 5, 10, 20, 40] {
+        let test = long_test(server.addr, "");
+        let ended = interrupt(test, &["preparing test"], millis, libc::SIGINT);
+        assert_eq!(ended.code, 1, "{}", ended.stderr);
+        let error = ended.json()["error"].to_string();
+        assert!(error.contains("stopped by a signal"), "{error}");
+    }
 }
 
 fn state_of(agent: &str) -> String {

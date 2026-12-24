@@ -270,6 +270,15 @@ protocol than that of the target, unless it is given with its default value.
 	only). See *netanvil-rate-control*(7). If it cannot be written
 	completely, the command ends with status 1.
 
+# SIGNALS
+
+When it is interrupted with Ctrl-C or SIGTERM, *test* sends no more requests, waits
+for outstanding ones until *--drain-timeout*, prints the result and exits with
+status 1. If the load has already ended by itself, it only goes on waiting, and the
+result is as if it had not been interrupted. A second time, it exits at once with
+status 1 and without a result. It also does so the first time if it has not started
+to send requests yet.
+
 # EXIT STATUS
 
 See *netanvil-cli*(1). In short: 0 if the test met all criteria, 3 if it did not,

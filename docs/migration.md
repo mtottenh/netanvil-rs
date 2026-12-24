@@ -101,6 +101,10 @@ to get the old number, which was the number of CPUs minus 2.
 - **`leader` stops its agents when it is interrupted** with Ctrl-C or `kill`, prints
   the result so far, and ends with 1. It used to end at once, and the agents went on
   without it. Interrupt it twice for that.
+- **`test` goes on for a moment when it is interrupted** with Ctrl-C or `kill`: it stops
+  the load, waits for the requests in flight, prints the result so far, and ends with
+  1. It used to end at once without a result, as if killed by the signal. Interrupt it
+  twice to end it at once, also with 1.
 
 ### Names of delays
 

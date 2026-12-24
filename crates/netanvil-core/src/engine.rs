@@ -53,6 +53,9 @@ pub struct TestOptions {
     pub on_progress: Option<crate::ProgressCallback>,
     /// Commands for mid-test control (HTTP API, distributed leader).
     pub external_commands: Option<flume::Receiver<WorkerCommand>>,
+    /// These commands do nothing but end the test, so its rate is never above that
+    /// of the configuration.
+    pub only_stops: bool,
     /// Push-based signals, read each coordinator tick. They override polled
     /// signals (from config) with the same key.
     pub pushed_signal_source: Option<crate::SignalSourceFn>,
@@ -157,6 +160,14 @@ where
         self
     }
 
+    /// Like [`external_commands`](Self::external_commands), for commands that only
+    /// end the test. Limits that depend on the rate are then those of a test
+    /// without commands.
+    pub fn stop_commands(mut self, rx: flume::Receiver<WorkerCommand>) -> Self {
+        self.options.only_stops = true;
+        self.external_commands(rx)
+    }
+
     /// Set a push-based signal source. Read each coordinator tick.
     /// Pushed signals override polled signals (from config) with the same key.
     /// Typically wired to `SharedState::pushed_signals()` for `PUT /signal`.
@@ -221,6 +232,7 @@ where
         let TestOptions {
             on_progress,
             external_commands,
+            only_stops,
             pushed_signal_source,
             event_recorder_factory,
             ready_tx,
@@ -231,7 +243,7 @@ where
             on_layout,
         } = self.options;
         let config = self.config;
-        let plan = Plan::new(&config, external_commands.is_some())?;
+        let plan = Plan::new(&config, external_commands.is_some() && !only_stops)?;
         if let Some(callback) = on_layout {
             callback(plan.layout());
         }

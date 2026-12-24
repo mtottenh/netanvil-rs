@@ -393,7 +393,10 @@ where
             builder = builder.on_progress(callback);
         }
         if let Some(commands) = hooks.commands {
-            builder = builder.external_commands(commands);
+            builder = match hooks.only_stops {
+                true => builder.stop_commands(commands),
+                false => builder.external_commands(commands),
+            };
         }
         if let Some(source) = hooks.pushed_signals {
             builder = builder.pushed_signal_source(source);

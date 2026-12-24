@@ -68,8 +68,9 @@ impl SharedState {
         self.inner.lock().unwrap().protocol
     }
 
-    /// The test sends no more requests.
-    pub(crate) fn set_ending(&self) {
+    /// The test sends no more requests, or is about to be told so by somebody who
+    /// does not use the control API.
+    pub fn set_ending(&self) {
         self.inner.lock().unwrap().is_ending = true;
     }
 

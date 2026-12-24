@@ -300,8 +300,8 @@ pub struct SaturationInfo {
     /// Fraction of total attempted dispatches that were dropped (0.0-1.0).
     pub backpressure_ratio: f64,
     /// Number of workers that did not take more than 1% of the requests that were
-    /// due for them, and more than twice as large a part as all the others
-    /// together. 0 if the drops are spread evenly: then no worker is special.
+    /// due for them, and more than twice as large a part as the median worker, but
+    /// at least 30. 0 if the drops are spread evenly: then no worker is special.
     #[serde(default)]
     pub workers_behind: u64,
     /// Up to three of them, starting with the one that dropped the most.

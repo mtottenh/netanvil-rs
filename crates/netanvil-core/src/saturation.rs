@@ -513,7 +513,7 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
 }
 
 /// Find the workers that are the problem rather than the load as a whole: they
-/// drop many of their requests, and the others do not. Returns how many there
+/// drop a much larger part of their requests than the median worker. Returns how many there
 /// are, and the worst of them.
 ///
 /// This does not wait until the drops matter for the whole test. With many
@@ -522,17 +522,21 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
 fn workers_behind(per_worker: &[HandoutCounts], cpus: &[Option<usize>]) -> (u64, Vec<WorkerDrops>) {
     /// Longer lists do not help to find out what is wrong.
     const MAX_LISTED: usize = 3;
-    /// Among a few requests, a single one is a large part.
-    const MIN_DROPS: u64 = 10;
+    /// With fewer, one of several workers with random drops often has twice as many
+    /// as another.
+    const MIN_DROPS: u64 = 30;
     // The totals say everything about a single worker.
     if per_worker.len() < 2 {
         return (0, Vec::new());
     }
-    let total: HandoutCounts = per_worker.iter().copied().sum();
+    let part = |counts: &HandoutCounts| ratio(counts.dropped, counts.due());
+    // Not all others together: one very bad worker would hide a second one. Of two
+    // in the middle, the better one, so that one of two workers can be named.
+    let mut parts: Vec<_> = per_worker.iter().map(part).collect();
+    parts.sort_by(f64::total_cmp);
+    let median = parts[(parts.len() - 1) / 2];
     let is_behind = |own: &HandoutCounts| {
-        let others = total.since(*own);
-        let part = ratio(own.dropped, own.due());
-        own.dropped >= MIN_DROPS && part > 0.01 && part > 2.0 * ratio(others.dropped, others.due())
+        own.dropped >= MIN_DROPS && part(own) > 0.01 && part(own) > 2.0 * median
     };
     let mut behind: Vec<_> = per_worker
         .iter()
@@ -895,6 +899,13 @@ mod tests {
         // Not worth mentioning.
         assert_eq!(named(&[(10_000, 0), (9_950, 50)]), none);
         assert_eq!(named(&[(20, 0), (11, 9)]), none);
+        // By chance.
+        assert_eq!(named(&[(296, 4), (285, 15)]), none);
+        // The worst one does not hide the next.
+        let two = [(100, 900), (400, 600), (1000, 0), (1000, 0)];
+        assert_eq!(named(&two), (2, vec![0, 1]));
+        // Most of them.
+        assert_eq!(named(&[(100, 900), (100, 900), (1000, 0)]), none);
         // 0.4% of all requests, but a quarter of its own.
         let mut many = vec![(1000, 0); 64];
         many[40] = (750, 250);
@@ -933,12 +944,12 @@ mod tests {
             tick(Duration::ZERO, [90, 0]).worst_workers,
             [drops(0, 4, 100, 90)]
         );
-        assert_eq!(tick(second, [0, 20]).worst_workers, [drops(1, 6, 100, 20)]);
+        assert_eq!(tick(second, [0, 40]).worst_workers, [drops(1, 6, 100, 40)]);
         assert_eq!(tick(2 * second, [0, 0]).worst_workers, []);
         let end = detector.finish(&empty, &timer, false);
         assert_eq!(end.workers_behind, 1);
-        assert_eq!(end.worst_workers, [drops(1, 6, 200, 20)]);
-        assert_eq!(end.backpressure_drops, 20);
+        assert_eq!(end.worst_workers, [drops(1, 6, 200, 40)]);
+        assert_eq!(end.backpressure_drops, 40);
     }
 
     /// There is another assessment while the test waits for answers.

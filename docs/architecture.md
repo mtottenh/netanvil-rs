@@ -430,8 +430,7 @@ Each tick, and once for the whole test, the load is assessed:
   tells which. More client capacity does not help.
 
 If a few workers drop much more of their requests than the others (more than 1%,
-at least 10 requests, and more than twice as large a part as the others
-together), `workers_behind` says how many, and `worst_workers` names up to three
+at least 30 requests, and more than twice as large a part as the median worker), `workers_behind` says how many, and `worst_workers` names up to three
 with their CPUs. More CPUs do not help then: maybe something else runs on theirs,
 or their requests take more work. This does not depend on the assessment, because
 one worker among many can lose most of its requests without mattering for the

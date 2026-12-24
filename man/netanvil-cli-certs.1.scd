@@ -175,8 +175,9 @@ hands, make a new CA and new certificates for all machines.
 
 # RENEWAL
 
-A certificate that has ended is refused, so get the next one before that. *list*
-shows when each of them ends. On the machine that needs it:
+A certificate that has ended is refused, so get the next one before that. For now,
+this is so for new connections: one that is open then can still be used. *list* shows
+when each certificate ends. On the machine that needs it:
 
 	netanvil-cli certs renew leader
 

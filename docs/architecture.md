@@ -812,7 +812,9 @@ build without it.
 Not covered: what other programs of the same user do, as they can read its keys. What
 a plugin may do within an agent is described in [plugins.md](plugins.md). Somebody
 with a valid certificate can exhaust the resources of an agent or a leader; that is
-close to what the program is for. A certificate cannot be taken back before it ends.
+close to what the program is for. A certificate cannot be taken back before it ends,
+and its end only concerns new connections for now: one that is open then can still be
+used.
 
 ### Services and permissions
 

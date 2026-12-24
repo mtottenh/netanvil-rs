@@ -14,9 +14,17 @@ use tracing_subscriber::EnvFilter;
 
 use crate::stderr::{self, Stderr};
 
+/// What is kept of the log for somebody who does not see this terminal.
+#[derive(Clone, Copy)]
+pub struct Keep {
+    pub lines: usize,
+    /// This is an agent, which its leader tells its rate all the time.
+    pub is_agent: bool,
+}
+
 /// To stderr, since stdout is for the result. If `keep` is given, the latest lines are
 /// also kept in the returned log.
-pub fn start(debug: bool, keep: Option<usize>) -> Option<Arc<Log>> {
+pub fn start(debug: bool, keep: Option<Keep>) -> Option<Arc<Log>> {
     let env_filter = match EnvFilter::try_from_default_env() {
         Ok(filter) => filter,
         Err(_) => EnvFilter::new(if debug { "debug" } else { "info" }),
@@ -28,11 +36,15 @@ pub fn start(debug: bool, keep: Option<usize>) -> Option<Arc<Log>> {
         // It would panic if stderr cannot be written.
         .log_internal_errors(false)
         .with_ansi(io::stderr().is_terminal() && !no_color);
-    let log = keep.map(|lines| Arc::new(Log::new(lines)));
+    let capture = keep.map(|keep| Capture {
+        log: Arc::new(Log::new(keep.lines)),
+        is_agent: keep.is_agent,
+    });
+    let log = capture.as_ref().map(|capture| capture.log.clone());
     tracing_subscriber::registry()
         .with(env_filter)
         .with(lines)
-        .with(log.clone().map(Capture))
+        .with(capture)
         .init();
     log
 }
@@ -74,11 +86,14 @@ impl io::Write for Line {
 }
 
 /// Writes every line to a [`Log`], too, with the thread of a test that it comes from.
-struct Capture(Arc<Log>);
+struct Capture {
+    log: Arc<Log>,
+    is_agent: bool,
+}
 
 impl<S: Subscriber> Layer<S> for Capture {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
-        if is_about_progress(event.metadata()) {
+        if is_about_progress(event.metadata(), self.is_agent) {
             return;
         }
         let mut text = String::new();
@@ -95,15 +110,25 @@ impl<S: Subscriber> Layer<S> for Capture {
         };
         let thread = std::thread::current();
         let role = thread.name().and_then(Role::of_thread);
-        self.0.write(level, role, text);
+        self.log.write(level, role, text);
     }
 }
 
-/// Lines that say with every tick how a test is going. A view has all of that and more,
+/// Lines that say again and again how a test is going. A view has all of that and more,
 /// and they would push out what matters.
-fn is_about_progress(about: &Metadata<'_>) -> bool {
-    about.target() == PROGRESS || about.fields().field("tick_requests").is_some()
+fn is_about_progress(about: &Metadata<'_>, is_agent: bool) -> bool {
+    let has = |name: &&str| about.fields().field(name).is_some();
+    let is_told = is_agent && about.target().starts_with("netanvil_core::");
+    about.target() == PROGRESS
+        || WITH_EVERY_TICK.iter().any(has)
+        || is_told && OF_THE_LEADER.iter().any(has)
 }
+
+/// Names that only such lines have: those of the coordinator, about external signals,
+/// and of a leader about its controller.
+const WITH_EVERY_TICK: [&str; 3] = ["tick_requests", "signals", "latency_p99_ms"];
+/// The rate, in what an agent says about it. The leader sets that all the time.
+const OF_THE_LEADER: [&str; 2] = ["rps", "new_rps"];
 
 /// The module that writes the progress to the log if there is no terminal.
 const PROGRESS: &str = concat!(env!("CARGO_CRATE_NAME"), "::output");
@@ -113,9 +138,13 @@ mod tests {
     use super::*;
 
     /// What a program with this log keeps of what it says.
-    fn kept(says: impl FnOnce()) -> Vec<(Level, Option<Role>, String)> {
+    fn kept(is_agent: bool, says: impl FnOnce()) -> Vec<(Level, Option<Role>, String)> {
         let log = Arc::new(Log::new(100));
-        let lines = tracing_subscriber::registry().with(Capture(log.clone()));
+        let capture = Capture {
+            log: log.clone(),
+            is_agent,
+        };
+        let lines = tracing_subscriber::registry().with(capture);
         tracing::subscriber::with_default(lines, says);
         let lines = log.after(0, usize::MAX).into_iter();
         lines.map(|l| (l.level, l.thread, l.text)).collect()
@@ -123,7 +152,7 @@ mod tests {
 
     #[test]
     fn a_line_has_its_level_its_thread_and_its_fields() {
-        let lines = kept(|| {
+        let lines = kept(false, || {
             let this = tracing::dispatcher::get_default(Clone::clone);
             let worker = std::thread::Builder::new().name("netanvil-io-3".into());
             let worker = worker.spawn(move || {
@@ -146,19 +175,40 @@ mod tests {
 
     #[test]
     fn progress_is_not_among_them() {
-        let lines = kept(|| {
+        let says = || {
             tracing::info!(target: PROGRESS, "  [3.0s] 100 RPS target");
             tracing::info!(tick_requests = 300, "coordinator tick");
+            tracing::info!(signals = "[]", "external signals for rate controller");
+            tracing::info!(latency_p99_ms = 1.0, "leader rate adjustment");
+            tracing::info!(target: "netanvil_core::control_loop", rps = 5.0, "held");
             tracing::info!("test started");
-        });
-        assert_eq!(lines, [(Level::Info, None, "test started".into())]);
-        // The names are those of the real ones.
-        let (output, tick) = (
-            include_str!("output.rs"),
-            include_str!("../../netanvil-core/src/coordinator.rs"),
-        );
-        assert_eq!(output.matches("tracing::").count(), 1);
-        assert!(tick.contains("tick_requests = "));
+        };
+        let started = (Level::Info, None, "test started".to_string());
+        // Whoever holds the rate of a test wants to see that, but that of an agent is
+        // held by its leader.
+        let held = (Level::Info, None, "held rps=5.0".to_string());
+        assert_eq!(kept(false, says), [held, started.clone()]);
+        assert_eq!(kept(true, says), [started]);
+    }
+
+    /// The names are those of the real ones.
+    #[test]
+    fn lines_about_progress_are_what_they_were() {
         assert_eq!(PROGRESS, crate::output::MODULE);
+        let output = include_str!("output.rs");
+        assert_eq!(output.matches("tracing::").count(), 1);
+        let core = include_str!("../../netanvil-core/src/coordinator.rs");
+        let control = include_str!("../../netanvil-core/src/control_loop.rs");
+        let leader = include_str!("../../netanvil-distributed/src/coordinator.rs");
+        for (code, line) in [
+            (core, "tick_requests = "),
+            (core, "new_rps = rps, \"rate changed\""),
+            (control, "signals = ?"),
+            (control, "rps, \"rate hold engaged\""),
+            (leader, "signals = ?"),
+            (leader, "latency_p99_ms = "),
+        ] {
+            assert!(code.contains(line), "{line}");
+        }
     }
 }

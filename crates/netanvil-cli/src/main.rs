@@ -19,6 +19,7 @@ mod stderr;
 mod target_args;
 mod test_args;
 
+use logging::Keep;
 use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
 use netanvil_proto::log::Log;
 use netanvil_types::parse::format_duration;
@@ -300,7 +301,7 @@ fn main() -> ExitCode {
             return USAGE.into();
         }
     };
-    let log = logging::start(cli.debug, cli.command.lines_to_keep());
+    let log = logging::start(cli.debug, cli.command.log_to_keep());
     // Connections are limited to what this allows, so go on with less.
     if let Err(e) = netanvil_runner::raise_descriptor_limit() {
         tracing::debug!("cannot raise the limit on open files: {e}");
@@ -359,15 +360,19 @@ fn hide_secret(error: &mut clap::Error) {
 
 impl Commands {
     /// How much of the log somebody may want to see who does not see this terminal.
-    fn lines_to_keep(&self) -> Option<usize> {
-        match self {
+    fn log_to_keep(&self) -> Option<Keep> {
+        let is_agent = matches!(self, Self::Agent { .. });
+        let lines = match self {
             Self::Test { dashboard, .. } => dashboard.then_some(dashboard::LINES),
+            // For their leader, whenever somebody asks it.
+            Self::Agent { .. } => Some(dashboard::LINES),
             _ => None,
-        }
+        };
+        lines.map(|lines| Keep { lines, is_agent })
     }
 }
 
-/// `log` is there if [`Commands::lines_to_keep`] asks for it.
+/// `log` is there if [`Commands::log_to_keep`] asks for it.
 fn run(
     command: Commands,
     given: &clap::ArgMatches,
@@ -421,6 +426,7 @@ fn run(
                 max_plugin_memory,
                 max_plugin_load_timeout,
                 max_plugin_call_timeout,
+                log,
             )?;
             Ok(ExitCode::SUCCESS)
         }

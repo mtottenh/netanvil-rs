@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
@@ -6,6 +7,7 @@ use anyhow::{anyhow, Context};
 use netanvil_agent::AgentServer;
 use netanvil_core::isolation;
 use netanvil_core::placement::{self, CpuClaim};
+use netanvil_proto::log::Log;
 
 use crate::access::{self, Certificates, ClusterFiles, Exposure};
 use crate::cpu_args::CpuArgs;
@@ -25,6 +27,8 @@ pub fn run(
     max_plugin_memory: Option<u32>,
     max_plugin_load_timeout: Duration,
     max_plugin_call_timeout: Duration,
+    // What this program says, for whoever watches a test at the leader.
+    log: Option<Arc<Log>>,
 ) -> Result<(), Failure> {
     let (artifact_dir, health_listen) = (exposure.artifact_dir()?, exposure.health_listen);
     access::refuse_tokens(&[access::AGENT_TOKEN, access::METRICS_TOKEN])?;
@@ -86,6 +90,9 @@ pub fn run(
 
     if let Some(dir) = artifact_dir {
         server.set_artifact_dir(dir);
+    }
+    if let Some(log) = log {
+        server.set_log(log);
     }
 
     let mut max = server.max_plugin_limits();

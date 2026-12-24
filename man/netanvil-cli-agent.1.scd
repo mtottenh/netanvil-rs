@@ -136,6 +136,14 @@ certificates are read at the start. Restart the agent for new ones.
 	agent from the browser of somebody with a certificate for it. All others
 	are refused.
 
+# WHAT A LEADER LEARNS
+
+A leader gets what it needs for the result, and warnings. While somebody watches the
+test, see *netanvil-dashboard*(7), it also gets what the threads of the test do with their
+time, the names of other programs that use the same CPUs, never their arguments, and the
+log of this agent. That has what plugins print. The agent always keeps the last 1000 lines
+for this, which take about 1 MB at most.
+
 # METRICS OPTIONS
 
 *--metrics-port* _PORT_
@@ -193,4 +201,4 @@ Under a typical systemd unit, _ExecStart_ would be:
 # SEE ALSO
 
 *netanvil-cli*(1), *netanvil-cli-leader*(1), *netanvil-cli-leader-server*(1),
-*netanvil-cli-certs*(1), *netanvil-cli-test*(1)
+*netanvil-cli-certs*(1), *netanvil-cli-test*(1), *netanvil-dashboard*(7)

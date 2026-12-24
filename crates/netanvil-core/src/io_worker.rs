@@ -34,6 +34,7 @@ use netanvil_types::{
 use crate::command::{ScheduledRequest, WorkerControl};
 use crate::handle::ThreadEvent;
 use crate::in_flight::{InFlightLimit, OwnedPermit};
+use crate::limits::next_in_cadence;
 use crate::poller::Poller;
 use crate::request_tasks::{Panic, RequestTasks};
 use crate::spin::Spin;
@@ -416,10 +417,10 @@ where
     async fn run(mut self, config: IoWorkerConfig) {
         let mut inbox = Inbox::new(&config.fire_rx, &config.control_rx);
         let mut next_report = Instant::now() + config.metrics_interval;
-        let mut next_count = config
-            .counting
-            .as_ref()
-            .map(|c| Instant::now() + c.interval);
+        let count_interval = config.counting.as_ref().map(|c| c.interval);
+        // When the first counts are due, which sets the cadence.
+        let mut first_count = count_interval.map(|interval| Instant::now() + interval);
+        let mut next_count = first_count;
         // Set once dispatch has stopped.
         let mut drain_deadline: Option<Instant> = None;
         let mut abandon_late = false;
@@ -445,9 +446,9 @@ where
                         // Report slightly before the coordinator's tick, so that
                         // each tick sees the window that has just ended.
                         next_report = at + config.metrics_interval.mul_f64(0.9);
-                        if let Some(counting) = &config.counting {
-                            next_count = Some(at + counting.interval);
-                        }
+                        // The same for its checks of the limits.
+                        first_count = count_interval.map(|interval| at + interval.mul_f64(0.9));
+                        next_count = first_count;
                     }
                     WorkerControl::UpdateTargets(targets) => {
                         new_targets = Some(targets.clone());
@@ -502,10 +503,10 @@ where
                 }
             }
 
-            if let Some(counting) = &config.counting {
+            if let (Some(counting), Some(first)) = (&config.counting, first_count) {
                 if next_count.is_some_and(|t| now >= t) {
                     let _ = counting.tx.send(self.counts_so_far());
-                    next_count = Some(now + counting.interval);
+                    next_count = Some(next_in_cadence(first, counting.interval, now));
                 }
             }
 

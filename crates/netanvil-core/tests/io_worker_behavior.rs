@@ -604,6 +604,52 @@ fn a_worker_tells_what_it_has_counted_between_its_snapshots() {
     }
 }
 
+/// Counts come shortly before each check of the coordinator, also after a request
+/// that has blocked the worker for a while. A busy machine can delay them, but not
+/// each time.
+#[test]
+fn a_worker_that_was_stuck_tells_its_counts_in_the_same_cadence_again() {
+    let ms = Duration::from_millis;
+    let in_cadence = |_| {
+        let (fire_tx, fire_rx) = flume::unbounded();
+        let (control_tx, control_rx) = flume::unbounded();
+        let (counts_tx, counts_rx) = flume::unbounded::<Counts>();
+        let start = Instant::now();
+        control_tx
+            .send(WorkerControl::Start {
+                at: start,
+                measure_from: start,
+            })
+            .unwrap();
+        let driver = std::thread::spawn(move || {
+            counts_rx.recv().unwrap();
+            fire_tx.send(due_now()).unwrap();
+            // Late, because of the request, and then on time.
+            counts_rx.recv().unwrap();
+            counts_rx.recv().unwrap();
+            let last = start.elapsed();
+            drop(control_tx);
+            last
+        });
+        run_worker(
+            |config| {
+                config.control_rx = control_rx;
+                config.counting = Some(Counting {
+                    tx: counts_tx,
+                    interval: ms(100),
+                });
+            },
+            fire_rx,
+            None,
+            move |_, _| async move { std::thread::sleep(ms(150)) },
+        );
+        // At 90 ms, about 240 ms and 290 ms.
+        let last = driver.join().unwrap();
+        (ms(289)..ms(300)).contains(&last)
+    };
+    assert!((0..10).any(in_cadence));
+}
+
 #[test]
 fn an_overloaded_worker_still_completes_requests_and_reports() {
     // The fire channel is never empty while the test runs, and every request

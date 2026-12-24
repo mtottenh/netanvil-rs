@@ -8,7 +8,7 @@ use netanvil_types::{
 use crate::command::{TimerCommand, WorkerCommand, WorkerControl};
 use crate::control_loop::{ControlLoop, Signals};
 use crate::handle::{IoWorkerHandle, ThreadEvent};
-use crate::limits::Limits;
+use crate::limits::{next_in_cadence, Limits};
 use crate::progress;
 pub use crate::progress::ProgressUpdate;
 use crate::result::TestResult;
@@ -394,7 +394,8 @@ impl Coordinator {
         loop {
             let mut wake_at = deadline;
             if !self.limits.is_empty() {
-                wake_at = wake_at.min(Instant::now() + LIMIT_CHECK_INTERVAL);
+                let first = self.start_time + LIMIT_CHECK_INTERVAL;
+                wake_at = wake_at.min(next_in_cadence(first, LIMIT_CHECK_INTERVAL, Instant::now()));
             }
             if !self.warmup_ended {
                 wake_at = wake_at.min(self.measure_from);

@@ -2,14 +2,13 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
-use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::handler::Handler;
-use axum::http::{Method, StatusCode};
+use axum::http::Method;
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::response::Html;
 use axum::routing::{get, on, MethodFilter};
@@ -17,7 +16,7 @@ use axum::Router;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tower::ServiceExt;
 
 use crate::guard::{identify, require, sandbox, Guard, Peer};
@@ -181,7 +180,6 @@ impl Service {
             true => routes.only_metrics(),
             false => routes,
         };
-        lengthen_queue(&self.listener)?;
         let listener = tokio::net::TcpListener::from_std(self.listener)?;
         let guard = Arc::new(self.guard);
         let router = routes.into_router(guard.clone());
@@ -210,22 +208,11 @@ impl Service {
     }
 }
 
-/// The standard library lets only 128 connections wait until they are accepted.
-/// The system drops all others, and their clients only try again after a second.
-fn lengthen_queue(listener: &TcpListener) -> io::Result<()> {
-    // SAFETY: the descriptor is open. For a socket that listens already, this
-    // changes nothing but the length of the queue.
-    match unsafe { libc::listen(listener.as_raw_fd(), 4096) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
-
 type Ended = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-/// Enough for the head of any request. Limits what a client without credentials
-/// can make the service keep in memory.
-const READ_BUFFER_BYTES: usize = 64 * 1024;
+/// Enough for the head of a usual request. Limits what a client without
+/// credentials can make the service keep in memory.
+const READ_BUFFER_BYTES: usize = 16 * 1024;
 
 /// Serve one connection.
 async fn converse(
@@ -242,8 +229,7 @@ async fn converse(
         match &guard.access.tls {
             Some(_) if !begins_with_tls(&stream).await? => {
                 // Closing the connection would leave the client guessing.
-                let router = Router::new().fallback(|| async { needs_tls() });
-                answer(stream, router, peer, &guard.limits).await
+                ask_for_tls(stream).await
             }
             Some(config) => {
                 let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
@@ -280,12 +266,26 @@ async fn begins_with_tls(stream: &tokio::net::TcpStream) -> io::Result<bool> {
     Ok(n == 0 || first[0] == 22)
 }
 
-fn needs_tls() -> impl axum::response::IntoResponse {
+/// Tell a client why it gets nothing here, whatever it asks for. Nothing of the
+/// request is kept.
+async fn ask_for_tls(mut stream: tokio::net::TcpStream) -> Ended {
+    const PATIENCE: Duration = Duration::from_secs(5);
     let error = "this service only accepts TLS connections: use https and a client certificate \
                  (a leader needs --tls-ca, --tls-cert and --tls-key)";
-    let close = [(axum::http::header::CONNECTION, "close")];
-    let body = axum::Json(serde_json::json!({"ok": false, "error": error}));
-    (StatusCode::BAD_REQUEST, close, body)
+    let body = serde_json::json!({"ok": false, "error": error}).to_string();
+    let answer = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(answer.as_bytes()).await?;
+    stream.shutdown().await?;
+    // If something was unread when the connection is closed, the client could
+    // lose the answer.
+    let mut unread = vec![0; 1024];
+    let rest = async { while stream.read(&mut unread).await.is_ok_and(|n| n > 0) {} };
+    let _ = tokio::time::timeout(PATIENCE, rest).await;
+    Ok(())
 }
 
 async fn answer(

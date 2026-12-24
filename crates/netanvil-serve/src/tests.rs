@@ -528,6 +528,48 @@ fn certificates() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     (Arc::new(server.unwrap()), Arc::new(client.unwrap()))
 }
 
+/// It is told so before its request is complete, so that nothing has to be kept.
+#[test]
+fn a_client_without_tls_is_told_that_it_needs_it() {
+    let addr = service(Access {
+        tls: Some(certificates().0),
+        ..Default::default()
+    });
+    let long = format!("GET / HTTP/1.1\r\nX: {}", "y".repeat(500_000));
+    for request in ["GET", &long, "something else"] {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("only accepts TLS"), "{error}");
+    }
+}
+
+#[test]
+fn a_head_cannot_be_longer_than_the_buffer() {
+    let addr = service(protected());
+    let head = |length| {
+        format!(
+            "GET /health HTTP/1.1\r\nHost: x\r\nX: {}",
+            "y".repeat(length)
+        )
+    };
+    let answer = exchange(
+        addr,
+        &format!("{}\r\nConnection: close\r\n\r\n", head(12_000)),
+    );
+    assert!(answer.contains(" 200 "), "{answer}");
+    // It gets no time to go on.
+    let started = Instant::now();
+    let answer = exchange(addr, &head(20_000));
+    assert!(answer.is_empty() || answer.contains(" 431 "), "{answer}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
 /// The same while a TLS handshake goes on. A client with an accepted certificate
 /// can stay before it has asked for anything.
 #[test]

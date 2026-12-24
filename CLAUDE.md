@@ -67,9 +67,9 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-runner` — The only crate that turns a `TestConfig` into a running test. Depends on core, protocols and plugins.
 - `netanvil-agent` — Remotely controlled node. Depends on runner, api, proto and serve.
 - `netanvil-distributed` — Leader (HTTP-based multi-node). Depends on core, metrics, proto and serve; must not depend on the runner, protocol or plugin crates.
-- `netanvil-plugin` — Plugin system (WASM, Rhai, Hybrid Lua). Depends on wasmtime and rhai.
-- `netanvil-plugin-luajit` — LuaJIT per-request generator. Depends on mlua/luajit.
-- `netanvil-plugin-lua54` — Lua 5.4 per-request generator. Depends on mlua/lua54. Not in default-members (link conflict with LuaJIT).
+- `netanvil-plugin` — Plugin system: WASM, Rhai, the generator of hybrid plugins, limits of all plugins. Depends on wasmtime and rhai.
+- `netanvil-plugin-luajit` — Lua plugins, per-request and hybrid, with LuaJIT. Depends on mlua.
+- `netanvil-plugin-lua54` — The same with Lua 5.4, built from netanvil-plugin-luajit with the feature `lua54`. Not in default-members (link conflict with LuaJIT).
 - `netanvil-plugin-v8` — JavaScript per-request generator. Not in default-members; enabled with `--features v8`.
 - `netanvil-test-servers` — Loopback servers for tests, including ones that record what they receive.
 - `netanvil-cli` — CLI entry point. Depends on clap.

@@ -8,8 +8,8 @@ use common::*;
 use netanvil_certs::{utc, Address, Ca, Lifetime, Request, Scope};
 use netanvil_serve::{Kind, Mark, Usage};
 use rcgen::{
-    CertificateParams, CustomExtension, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
-    KeyPair, KeyUsagePurpose, SanType,
+    Attribute, CertificateParams, CustomExtension, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, SanType,
 };
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -93,11 +93,24 @@ fn a_request_decides_about_nothing_but_key_and_addresses() {
     let unknown = CustomExtension::from_oid_content(&[1, 2, 3, 4], b"\x05\x00".into());
     params.custom_extensions = vec![is_ca, unknown];
     let key = KeyPair::generate().unwrap();
-    let greedy = params.serialize_request(&key).unwrap().pem().unwrap();
+    // It is called `challengePassword`.
+    let password = Attribute {
+        oid: &[1, 2, 840, 113549, 1, 9, 7],
+        values: b"\x31\x05\x0c\x03abc".into(),
+    };
+    let greedy = params.serialize_request_with_attributes(&key, vec![password]);
+    let greedy = greedy.unwrap().pem().unwrap();
 
     std::fs::write(machine.tmp.path().join("greedy.csr"), &greedy).unwrap();
-    let read = Request::read(&machine.tmp.path().join("greedy.csr")).unwrap();
-    assert_eq!(read.left_out.len(), 3, "{:?}", read.left_out);
+    let mut read = Request::read(&machine.tmp.path().join("greedy.csr")).unwrap();
+    read.left_out.sort();
+    let left_out = [
+        "a name of its own",
+        "attributes",
+        "extensions such as usages",
+        "names that are not addresses",
+    ];
+    assert_eq!(read.left_out, left_out);
     std::fs::remove_file(machine.tmp.path().join("agent-node1.crt")).unwrap();
     let made = machine.sign(&greedy, "netanvil:agent:node1", None);
     let made = certificate(&made.unwrap());

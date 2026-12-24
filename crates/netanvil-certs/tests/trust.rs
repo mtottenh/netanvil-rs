@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use common::*;
 use netanvil_certs::Scope;
 use netanvil_serve::{Kind, Mark};
@@ -12,6 +14,8 @@ use rcgen::{
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer};
+use x509_parser::prelude::{FromDer, X509Certificate};
+use x509_parser::revocation_list::CertificateRevocationList;
 use ExtendedKeyUsagePurpose::{ClientAuth, ServerAuth};
 
 /// A certificate as somebody else would make it.
@@ -72,6 +76,33 @@ fn a_new_cluster_accepts_its_own_certificates() {
     let list = CertificateRevocationListDer::from_pem_file(other.dir.revoked()).unwrap();
     assert!(client_with_list(&ca, &leader, &[], Some(list)).is_err());
     assert!(server(&other.trusted(), &agent, &[], "localhost").is_err());
+}
+
+/// The list of a CA is found by its name.
+#[test]
+fn every_ca_has_a_name_of_its_own() {
+    let name = |scope| {
+        let ca = Machine::new(scope, &[]).trusted();
+        let (_, ca) = X509Certificate::from_der(&ca).unwrap();
+        ca.subject().to_string()
+    };
+    let names = [Scope::ThisMachine, Scope::Cluster, Scope::Cluster].map(name);
+    assert!(names.iter().all(|name| name.starts_with("CN=netanvil ")));
+    assert!(names[0] != names[1] && names[1] != names[2], "{names:?}");
+}
+
+#[test]
+fn the_first_list_is_empty_and_good_for_a_year() {
+    let machine = Machine::new(Scope::Cluster, &[]);
+    let list = CertificateRevocationListDer::from_pem_file(machine.dir.revoked()).unwrap();
+    let (_, list) = CertificateRevocationList::from_der(&list).unwrap();
+    assert_eq!(list.iter_revoked_certificates().count(), 0);
+    assert_eq!(list.crl_number(), Some(&1u8.into()));
+    let seconds = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let from = now() - Duration::from_secs(5 * 60);
+    assert_eq!(list.last_update().timestamp(), seconds(from));
+    let next = list.next_update().unwrap().timestamp();
+    assert_eq!(next, seconds(now() + 365 * DAY));
 }
 
 /// Even if somebody signs with its key what this program would refuse.

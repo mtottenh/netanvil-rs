@@ -151,6 +151,7 @@ mod tests {
         assert_eq!(days(Kind::Agent), 365);
         assert_eq!(days(Kind::Server), 365);
         assert_eq!(days(Kind::Leader), 90);
+        assert_eq!(Lifetime::CA.as_duration().as_secs() / DAY, 5 * 365);
         for person in [Kind::Viewer, Kind::Submitter, Kind::Operator] {
             assert_eq!(days(person), 30);
         }

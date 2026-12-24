@@ -125,27 +125,26 @@ fn finish(command: &mut Command) -> (i32, String, String) {
     (code, text(output.stdout), text(output.stderr))
 }
 
-/// An agent that is stopped at the end of the test.
-struct Agent {
-    process: Child,
-    port: String,
+/// A process that does not outlive its test.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
-impl Drop for Agent {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-    }
+struct Agent {
+    _process: Running,
+    port: String,
 }
 
 impl Agent {
     fn start(mut command: Command) -> Self {
-        let mut process = command
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let log = BufReader::new(process.stderr.take().unwrap());
+        let process = command.stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
+        let mut process = Running(process.unwrap());
+        let log = BufReader::new(process.0.stderr.take().unwrap());
         let (send, port) = mpsc::channel();
         std::thread::spawn(move || {
             let mut said = String::new();
@@ -163,12 +162,10 @@ impl Agent {
             let _ = send.send(Err(said));
         });
         let port = port.recv_timeout(Duration::from_secs(60));
-        let mut agent = Self {
-            process,
-            port: String::new(),
-        };
-        agent.port = port.expect("the agent says nothing").unwrap();
-        agent
+        Self {
+            _process: process,
+            port: port.expect("the agent says nothing").unwrap(),
+        }
     }
 }
 
@@ -475,6 +472,10 @@ fn terminal() -> (File, OwnedFd) {
     // SAFETY: both numbers can be written to, and the rest may be missing.
     let result = unsafe { libc::openpty(&mut person, &mut program, null_mut(), null(), null()) };
     assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    // A program with this side would still wait when the person has gone.
+    // SAFETY: it is open.
+    let result = unsafe { libc::fcntl(person, libc::F_SETFD, libc::FD_CLOEXEC) };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
     // SAFETY: they were just opened, and nobody else has them.
     unsafe { (File::from_raw_fd(person), OwnedFd::from_raw_fd(program)) }
 }
@@ -505,7 +506,8 @@ fn only_a_clear_yes_signs() {
         let args = format!("certs sign {name} --as agent --name node1 --for 12h --certs cluster");
         let mut command = user.command(&args);
         command.stdin(program.try_clone().unwrap()).stderr(program);
-        let process = command.stdout(Stdio::piped()).spawn().unwrap();
+        let process = command.stdout(Stdio::null()).spawn().unwrap();
+        let mut process = Running(process);
         // It has the terminal open as well, and would keep it if the program
         // ends early.
         drop(command);
@@ -519,8 +521,8 @@ fn only_a_clear_yes_signs() {
             assert!(question.contains(expected), "{question}");
         }
         person.write_all(typed.as_bytes()).unwrap();
-        let output = process.wait_with_output().unwrap();
-        assert_eq!(output.status.success(), is_yes, "{typed:?}: {output:?}");
+        let status = process.0.wait().unwrap();
+        assert_eq!(status.success(), is_yes, "{typed:?}: {status}");
         assert_eq!(user.path(&format!("{i}.crt")).exists(), is_yes);
         signed += usize::from(is_yes);
         let list = user.succeed("list --certs cluster");

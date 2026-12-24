@@ -179,8 +179,8 @@ impl Dir {
         }
     }
 
-    /// What `init` creates. The CA comes first, so only one of two at the same
-    /// time gets further.
+    /// What `init` creates, always in the same order. So only one of two at the
+    /// same time gets further than the first.
     fn names(&self, kinds: &[Kind]) -> Vec<PathBuf> {
         let own = kinds
             .iter()
@@ -224,11 +224,11 @@ impl Dir {
             }
         }
         let new = PrivateKey::new()?;
+        let fingerprint = new.public()?.fingerprint();
+        let text = Request::create(&new, addresses)?;
         files::create(&key, new.pem())?;
-        files::create(&request, Request::create(&new, addresses)?).inspect_err(|_| {
-            files::remove(&key);
-        })?;
-        Ok(new.public()?.fingerprint())
+        files::create(&request, text).inspect_err(|_| files::remove(&key))?;
+        Ok(fingerprint)
     }
 
     /// Give a certificate of the CA in this directory to its owner. The CA keeps

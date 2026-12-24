@@ -13,7 +13,7 @@ use rcgen::{
 };
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::WebPkiServerVerifier;
-use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, UnixTime};
+use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::RootCertStore;
 use time::OffsetDateTime;
@@ -182,7 +182,7 @@ impl Ca {
         if (&details.mark, &details.addresses[..]) != (&mark, addresses) {
             return Err(Error::Refused("the certificate says something else".into()));
         }
-        self.verify(certificate.der(), &details, None, now)?;
+        self.verify(certificate.der(), &details, now)?;
         Ok(Draft {
             pem: certificate.pem(),
             details,
@@ -194,7 +194,6 @@ impl Ca {
         &self,
         certificate: &CertificateDer,
         details: &Details,
-        list: Option<CertificateRevocationListDer<'static>>,
         now: SystemTime,
     ) -> Result<(), String> {
         let refused = |e: rustls::Error| format!("the CA cannot sign this certificate: {e}");
@@ -213,7 +212,6 @@ impl Ca {
         match details.mark.kind.usage() {
             Usage::Server => {
                 let verifier = WebPkiServerVerifier::builder_with_provider(roots, provider)
-                    .with_crls(list)
                     .build()
                     .map_err(|e| e.to_string())?;
                 for address in &details.addresses {
@@ -225,7 +223,6 @@ impl Ca {
             }
             Usage::Client => {
                 WebPkiClientVerifier::builder_with_provider(roots, provider)
-                    .with_crls(list)
                     .build()
                     .map_err(|e| e.to_string())?
                     .verify_client_cert(certificate, &[], now)
@@ -237,10 +234,6 @@ impl Ca {
 
     /// The first list of revoked certificates, in PEM form. It is empty.
     pub(crate) fn empty_list(&self, now: SystemTime) -> Result<String, Error> {
-        Ok(to_pem("X509 CRL", &self.sign_list(now)?))
-    }
-
-    fn sign_list(&self, now: SystemTime) -> Result<CertificateRevocationListDer<'static>, Error> {
         let list = CertificateRevocationListParams {
             this_update: date(now - EARLIER),
             next_update: date(now + LIST_LIFETIME),
@@ -253,7 +246,7 @@ impl Ca {
         let list = list
             .signed_by(&self.issuer, &self.key.0)
             .map_err(cannot_sign)?;
-        Ok(list.into())
+        Ok(to_pem("X509 CRL", list.der()))
     }
 
     /// Whether what it signs is accepted. That of somebody else may have a name
@@ -265,10 +258,8 @@ impl Ca {
             name: "trial".parse()?,
         };
         let key = PrivateKey::new()?.public()?;
-        let trial = self.sign(mark, &[], &key, Some("1m".parse()?), now)?;
-        let certificate: CertificateDer = one(trial.pem.as_bytes(), "certificate")?;
-        let list = self.sign_list(now)?;
-        Ok(self.verify(&certificate, &trial.details, Some(list), now)?)
+        self.sign(mark, &[], &key, Some("1m".parse()?), now)?;
+        Ok(())
     }
 }
 

@@ -174,7 +174,8 @@ impl UsualLoss {
     /// ones got none either, with these `numbers`.
     ///
     /// If hardly any was answered, that is no usual loss, but an outage at the
-    /// start. Then assume that some were answered before.
+    /// start. Then assume that some were answered before. Otherwise, the later
+    /// ones may be lost because of an outage, so they do not count as usual.
     fn start(&mut self, sent: u64, lost: u64, numbers: impl Iterator<Item = u64>) {
         self.until = (sent, lost);
         let mut all = (sent, lost);
@@ -187,7 +188,7 @@ impl UsualLoss {
         let is_outage = all.0 * 4 <= all.1 * 5;
         (self.sent, self.lost) = match is_outage {
             true => (ASSUMED_ANSWERED, 0.0),
-            false => (all.0 as f64, all.1 as f64),
+            false => (sent as f64, lost as f64),
         };
     }
 

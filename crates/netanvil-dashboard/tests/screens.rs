@@ -158,6 +158,44 @@ fn a_test_without_agents_begins_at_its_machine() {
     compare("machine_2_threads", &mut app, 80, 24);
 }
 
+/// Whoever watches a test on a leader stays until they leave, also after its end.
+#[test]
+fn a_test_that_is_over() {
+    let mut app = app("agents");
+    let (now, number) = (app.clock, app.latest().unwrap().number);
+    app.end(
+        "the test failed: 1 of 24 agents failed: lg-11 (10.0.0.11:9090)",
+        now,
+    );
+    compare("over", &mut app, 80, 24);
+    compare("over_tiny", &mut app, 39, 7);
+    // Everything before is still there.
+    keys(&mut app, "left");
+    assert_eq!(app.now().unwrap().number, number);
+    // It ends once.
+    app.end("the test is completed", now);
+    assert_eq!(app.latest().unwrap().number, number + 1);
+}
+
+/// It is not the test that is in trouble, so this is where the keys are.
+#[test]
+fn a_leader_that_does_not_answer() {
+    let mut app = app("fine");
+    app.fall_silent("No answer from the leader\x1b[2J: connection refused. Trying again.");
+    compare("silent", &mut app, 80, 24);
+    let last = |app: &mut App, width, height| {
+        let screen = text(&draw(app, width, height));
+        screen.lines().last().unwrap().to_string()
+    };
+    assert!(last(&mut app, 40, 8).ends_with("? help  q leave"));
+    assert!(text(&draw(&mut app, 30, 4)).starts_with("No answer from the leader"));
+    // An answer to a key, and what is typed, come first.
+    keys(&mut app, "r");
+    assert!(last(&mut app, 80, 24).contains("Nobody holds the rate"));
+    keys(&mut app, "/ l g");
+    assert!(last(&mut app, 80, 24).contains("lg▏"));
+}
+
 #[test]
 fn looking_back() {
     let mut app = app("worker");

@@ -245,6 +245,10 @@ impl Page<'_> {
             let text = "nothing is sent any more, it waits for the last answers";
             return (Word::Unknown, text.into());
         }
+        if now.phase == Phase::Finished {
+            let outcome = app.outcome.as_deref().unwrap_or("the test is over");
+            return (Word::Unknown, outcome.into());
+        }
         let (Some(sent), Some(asked)) = (f.sent, f.asked) else {
             let (word, mut text) = self.not_known();
             let interval = app.model.about.interval;

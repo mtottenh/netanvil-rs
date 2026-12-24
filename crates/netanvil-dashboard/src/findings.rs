@@ -534,7 +534,10 @@ fn gone(node: &Node, here: &Place) -> Problem {
             "It does not take part any more. Its log may say more.".into(),
         ),
         _ => (
-            format!("no answer for {}", seconds(node.age.unwrap_or_default())),
+            match node.age {
+                Some(age) => format!("no answer for {}", seconds(age)),
+                None => "no answer any more".into(),
+            },
             format!(
                 "{}It stops to send by itself, as every agent does without its leader. The others \
                  take over its share if they can. Look at the machine and its network. What is \
@@ -867,12 +870,19 @@ mod tests {
         let mut failed = node("b", &[None]);
         failed.state = State::Failed;
         failed.error = Some("no such plugin".into());
-        let (problems, words) = found(&snapshot(vec![lost, failed]));
+        // Unknown is not zero.
+        let mut silent = node("c", &[None]);
+        (silent.state, silent.age) = (State::Lost, None);
+        let (problems, words) = found(&snapshot(vec![lost, failed, silent]));
         assert_eq!(
             problems,
-            ["a LOST no answer for 12 s", "b LOST failed: no such plugin"]
+            [
+                "a LOST no answer for 12 s",
+                "b LOST failed: no such plugin",
+                "c LOST no answer any more"
+            ]
         );
-        assert_eq!(words, [Word::Lost, Word::Lost]);
+        assert_eq!(words, [Word::Lost; 3]);
     }
 
     #[test]

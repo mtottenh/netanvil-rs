@@ -1,0 +1,24 @@
+ checkout-soak  POST https://shop.example/checkout          OVER  3:48 of 10:00
+ ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 63!
+ Load     ?      the test failed: 1 of 24 agents failed: lg-11 (10.0.0.11:9090)
+ Target   ?      nothing is sent any more
+ Client   LOST   lg-11: no answer for 24 s
+ Agents   0/24   ··········!·············  1 lost
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+ 200k ┤╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌     240 ┤                   ░
+      ┤███████████████████████████████         ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+ 100k ┤███████████████████████████████     120 ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+      ┤███████████████████████████████         ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+      ┤███████████████████████████████         ┤███████████████████████████████
+─ Problems 1 ─────────────────────────────────────────────────────────── since ─
+▶  LOST   lg-11  no answer for 24 s                                        3:35
+─ Agents 24 ────────── rate/s── done── late─ p99, ms─ failed─ threads───────────
+  lg-11      LOST           –      –      –        –       –                   ┃
+  lg-01      done           –      –      –        –       –                   ┃
+  lg-02      done           –      –      –        –       –                   │
+  lg-03      done           –      –      –        –       –                   │
+  lg-04      done           –      –      –        –       –                   │
+  lg-05      done           –      –      –        –       –                   │
+  lg-06      done           –      –      –        –       –                   │
+ ← look back  ↑↓ choose  Enter open  l log  b its beginning  ? help  q leave

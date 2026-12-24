@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use netanvil_proto::live::{About, Figures, Kind, Phase, Role, Secs, Snapshot};
 use netanvil_proto::log::Level;
+use netanvil_types::text::printable;
 use netanvil_types::{check_rps, ControllerType};
 
 use crate::findings::{self, Problem, Topic, Word};
@@ -142,6 +143,10 @@ pub struct App {
     pub ctrl_c: &'static str,
     /// Something that has to be said now.
     pub notice: Option<String>,
+    /// Why there is nothing new, as long as that is so.
+    pub silence: Option<String>,
+    /// How the test has ended, in a sentence.
+    pub outcome: Option<String>,
     /// Now, for the age of the figures and of questions.
     pub clock: Instant,
     /// Rows of the list on the screen, for PgUp and PgDn.
@@ -184,11 +189,25 @@ impl App {
             may_change: true,
             ctrl_c: "stop with a result; again: at once",
             notice: None,
+            silence: None,
+            outcome: None,
             clock: now,
             page: 10,
             before_pause: None,
             rows: RefCell::default(),
         }
+    }
+
+    /// The test is over, and has ended like this.
+    pub fn end(&mut self, outcome: &str, arrived: Instant) {
+        self.outcome = Some(printable(outcome).into_owned());
+        self.silence = None;
+        self.model.end(arrived);
+    }
+
+    /// There is nothing new, for this reason, until `silence` is cleared.
+    pub fn fall_silent(&mut self, why: &str) {
+        self.silence = Some(printable(why).into_owned());
     }
 
     pub fn is_top(&self) -> bool {

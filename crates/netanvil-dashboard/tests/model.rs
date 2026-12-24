@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use made_up::MadeUp;
 use netanvil_dashboard::model::{Model, Place};
 use netanvil_dashboard::App;
-use netanvil_proto::live::{About, Phase, Role, Snapshot, State};
+use netanvil_proto::live::{About, Figures, Node, Phase, Role, Snapshot, State};
 use netanvil_proto::log::{Level, Line};
 
 fn noticed(app: &App) -> Vec<String> {
@@ -59,6 +59,50 @@ fn snapshot(number: u64, at: f64, phase: Phase) -> Snapshot {
         phase,
         ..Default::default()
     }
+}
+
+/// Somebody knows that the test is over, and nobody how it was then.
+#[test]
+fn a_test_can_end_without_a_last_word() {
+    let start = Instant::now();
+    let mut model = Model::new(About::default(), start);
+    let node = |name: &str, state| Node {
+        name: name.into(),
+        state,
+        age: Some(3.0),
+        figures: Figures {
+            done: Some(5.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let nodes = [State::Running, State::Lost, State::Failed];
+    let nodes = nodes.map(|state| node("a", state));
+    let last = Snapshot {
+        nodes: nodes.into(),
+        ..snapshot(7, 5.0, Phase::Running)
+    };
+    model.push(last, start);
+    for _ in 0..2 {
+        model.end(start);
+    }
+    let known: Vec<_> = model
+        .history
+        .iter()
+        .map(|m| (m.now.number, m.now.at))
+        .collect();
+    assert_eq!(known, [(7, 5.0), (8, 5.0)]);
+    let end = &model.history.back().unwrap().now;
+    let states: Vec<_> = end.nodes.iter().map(|node| node.state).collect();
+    assert_eq!(states, [State::Finished, State::Lost, State::Failed]);
+    let is_known = |node: &Node| node.figures.done.is_some() || node.age.is_none();
+    assert!(!end.nodes.iter().any(is_known));
+    assert_eq!((end.phase, end.interval), (Phase::Finished, 0.0));
+
+    // Nothing at all was known.
+    let mut model = Model::new(About::default(), start);
+    model.end(start);
+    assert_eq!(model.history.back().unwrap().now.phase, Phase::Finished);
 }
 
 fn line(age_ms: u64, level: Level, text: &str) -> Line {

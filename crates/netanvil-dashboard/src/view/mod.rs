@@ -466,6 +466,16 @@ impl Page<'_> {
         let width = |key: &(&str, &str)| (width_of(key.0) + width_of(key.1) + 3) as u16;
         let reserved = 1 + last.iter().map(width).sum::<u16>();
         let mut left = area.width.saturating_sub(reserved);
+        if let Some(silence) = &app.silence {
+            let silence = Span::styled(format!(" {silence}"), look.bold());
+            clip(Line::from(silence), left).render(area, buf);
+            let last = last.iter().flat_map(|(key, what)| {
+                let key = Span::styled(*key, look.key());
+                [key, Span::raw(format!(" {what}  "))]
+            });
+            Line::from(last.collect::<Vec<_>>()).render(from(area, left + 1), buf);
+            return;
+        }
         let mut line = vec![Span::raw(" ")];
         let keys = self.useful_keys();
         let shown = keys.iter().take_while(|key| {
@@ -482,9 +492,12 @@ impl Page<'_> {
 
     fn useful_keys(&self) -> Vec<(&'static str, &'static str)> {
         let app = self.app;
+        let phase = app.latest().map_or(Phase::Preparing, |now| now.phase);
         let mut keys = Vec::new();
         if app.back.is_some() {
             keys.extend([("←→", "earlier, later"), ("Space", "back to now")]);
+        } else if phase == Phase::Finished {
+            keys.push(("←", "look back"));
         }
         if app.screen == Screen::Failures {
             keys.push(("↑↓", "choose"));
@@ -503,7 +516,6 @@ impl Page<'_> {
         if !app.is_top() {
             keys.push(("[ ]", "next"));
         }
-        let phase = app.latest().map_or(Phase::Preparing, |now| now.phase);
         if app.may_change && app.sends() {
             match app.latest().and_then(|now| now.held) {
                 Some(0.0) => keys.push(("p", "go on")),
@@ -519,7 +531,7 @@ impl Page<'_> {
         if app.back.is_none() && app.beginning().is_some() {
             keys.push(("b", "its beginning"));
         }
-        if app.back.is_none() && app.latest().is_some() {
+        if app.back.is_none() && app.latest().is_some() && phase != Phase::Finished {
             keys.push(("Space", "look back"));
         }
         if matches!(app.screen, Screen::Overview | Screen::Members) && app.has(Screen::Members) {
@@ -536,7 +548,8 @@ impl Page<'_> {
 
     fn one_line(&self, area: Rect, buf: &mut Buffer) {
         let app = self.app;
-        let text = match (&app.question, &app.notice) {
+        let notice = app.notice.as_ref().or(app.silence.as_ref());
+        let text = match (&app.question, notice) {
             (Some(question), _) => popup::short_question(question),
             (None, Some(notice)) => notice.clone(),
             (None, None) => self.in_short(),
@@ -562,6 +575,10 @@ impl Page<'_> {
                 format!("{} {figures}", word.text())
             }
             Phase::Warmup | Phase::Running => format!("{state} {} {figures}", word.text()),
+            Phase::Finished => match &app.outcome {
+                Some(outcome) => format!("{state} {outcome}"),
+                None => state,
+            },
             _ => state,
         }
     }

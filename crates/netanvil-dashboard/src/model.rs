@@ -9,7 +9,9 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use netanvil_proto::history::History;
-use netanvil_proto::live::{About, Control, Figures, Node, Phase, Role, Secs, Snapshot, Thread};
+use netanvil_proto::live::{
+    About, Control, Figures, Node, Phase, Role, Secs, Snapshot, State, Thread,
+};
 use netanvil_proto::log::{Level, Line};
 use netanvil_types::text::printable;
 
@@ -270,6 +272,34 @@ impl Model {
             std::cmp::Reverse(worst.unwrap_or(Word::Ok))
         });
         self.forget_threads();
+    }
+
+    /// The test is over. If nobody has told how it was then, the last moment is the end of
+    /// what is known.
+    pub fn end(&mut self, arrived: Instant) {
+        let last = self.history.back().map(|moment| &moment.now);
+        let last = last.cloned().unwrap_or_default();
+        if last.phase == Phase::Finished {
+            return;
+        }
+        let nodes = last.nodes.into_iter().map(|node| Node {
+            state: match node.state {
+                State::Lost | State::Failed => node.state,
+                _ => State::Finished,
+            },
+            name: node.name,
+            age: node.age,
+            error: node.error,
+            ..Default::default()
+        });
+        let end = Snapshot {
+            number: last.number + 1,
+            at: last.at,
+            phase: Phase::Finished,
+            nodes: nodes.collect(),
+            ..Default::default()
+        };
+        self.push(end, arrived);
     }
 
     /// Only those in trouble are known of the other agents.

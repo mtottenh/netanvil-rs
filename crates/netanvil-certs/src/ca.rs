@@ -2,8 +2,7 @@
 
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use netanvil_serve::{Kind, Mark, Usage};
 use rcgen::{
@@ -11,17 +10,14 @@ use rcgen::{
     DistinguishedName, DnType, DnValue, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
     KeyUsagePurpose, NameConstraints, SanType, SerialNumber,
 };
-use rustls::client::danger::ServerCertVerifier;
-use rustls::client::WebPkiServerVerifier;
-use rustls::pki_types::{CertificateDer, UnixTime};
-use rustls::server::WebPkiClientVerifier;
-use rustls::RootCertStore;
+use rustls::pki_types::CertificateDer;
 use time::OffsetDateTime;
 use x509_parser::der_parser::oid;
 use x509_parser::prelude::{AlgorithmIdentifier, FromDer, X509Certificate, X509Error};
 
 use crate::certificate::{check_addresses, utc, Details, Draft};
 use crate::keys::{one, random, to_pem, PrivateKey, PublicKey};
+use crate::tls::{believe, TrustedCa};
 use crate::{Address, Error, Lifetime, Login, UserCa};
 
 /// Certificates are valid from a little earlier on, for machines whose clock is
@@ -226,54 +222,14 @@ impl Ca {
         if says != (&mark, &login, addresses) {
             return Err(Error::Refused("the certificate says something else".into()));
         }
-        self.verify(certificate.der(), &details, now)?;
+        // As those who trust this CA will do it.
+        let cas = [TrustedCa::read(self.certificate.clone())?];
+        believe(&cas, &[certificate.der().clone()], &details, now)
+            .map_err(|e| format!("the CA cannot sign this certificate: {e}"))?;
         Ok(Draft {
             pem: certificate.pem(),
             details,
         })
-    }
-
-    /// Whether those who trust this CA accept a certificate, as they will do it.
-    fn verify(
-        &self,
-        certificate: &CertificateDer,
-        details: &Details,
-        now: SystemTime,
-    ) -> Result<(), String> {
-        let refused = |e: rustls::Error| format!("the CA cannot sign this certificate: {e}");
-        let now = now
-            .duration_since(UNIX_EPOCH)
-            .map(UnixTime::since_unix_epoch)
-            .map_err(|_| "the clock of this machine is wrong")?;
-        let mut roots = RootCertStore::empty();
-        roots.add(self.certificate.clone()).map_err(refused)?;
-        let roots = Arc::new(roots);
-        #[allow(
-            deprecated,
-            reason = "it lacks a way to exchange keys, which is not done here"
-        )]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        match details.mark.kind.usage() {
-            Usage::Server => {
-                let verifier = WebPkiServerVerifier::builder_with_provider(roots, provider)
-                    .build()
-                    .map_err(|e| e.to_string())?;
-                for address in &details.addresses {
-                    let name = address.as_server_name();
-                    verifier
-                        .verify_server_cert(certificate, &[], &name, &[], now)
-                        .map_err(refused)?;
-                }
-            }
-            Usage::Client => {
-                WebPkiClientVerifier::builder_with_provider(roots, provider)
-                    .build()
-                    .map_err(|e| e.to_string())?
-                    .verify_client_cert(certificate, &[], now)
-                    .map_err(refused)?;
-            }
-        }
-        Ok(())
     }
 
     /// The first list of revoked certificates, in PEM form. It is empty.

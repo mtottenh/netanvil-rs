@@ -57,7 +57,7 @@ impl Places {
     }
 
     /// The directory with the certificates, or `None` if none of them exists.
-    fn existing(&self) -> Result<Option<Dir>, Error> {
+    pub fn existing(&self) -> Result<Option<Dir>, Error> {
         for path in &self.0 {
             // One that cannot be read, or a link that leads nowhere, is not the
             // same as none.

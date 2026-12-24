@@ -1,7 +1,6 @@
 //! What happens to a request before its handler sees it.
 
 use std::future::poll_fn;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,11 +13,10 @@ use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
-use crate::access::Caller;
+use crate::access::{Caller, Rules};
 use crate::answer::Refused;
-use crate::identity::San;
 use crate::limits::{Limits, Place};
-use crate::{Access, Permission, Port};
+use crate::Permission;
 
 /// Largest accepted body. A test can contain a plugin.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -33,68 +31,31 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 const FIRST_BYTES: usize = 64 * 1024;
 
 /// What is known about a connection. Part of each of its requests.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Peer {
-    /// Names in the client's certificate.
-    pub sans: Arc<Vec<San>>,
-    /// Proven by a certificate or a request that stands for somebody, or on a
-    /// service that everybody may control.
-    pub place: Option<Place>,
+    /// Who its client is.
+    pub caller: Arc<Caller>,
+    pub place: Place,
+}
+
+impl Peer {
+    /// Whether there is room for this connection. Somebody who may do nothing here
+    /// takes no place from others.
+    pub fn has_room(&self, limits: &Limits) -> bool {
+        self.caller.is_nobody() || self.place.prove(self.caller.can_change(), limits)
+    }
 }
 
 pub(crate) struct Guard {
-    pub port: Port,
-    pub access: Access,
+    pub rules: Rules,
+    /// Host names of web sites whose pages may use the service.
+    pub allowed_hosts: Vec<String>,
     pub limits: Limits,
-    /// The names of this machine.
-    names: Vec<String>,
 }
 
 impl Guard {
-    pub fn new(port: Port, access: Access, limits: Limits) -> Self {
-        let own = hostname::get()
-            .ok()
-            .and_then(|name| name.into_string().ok());
-        let mut names = access.allowed_hosts.clone();
-        names.extend(own);
-        names.push("localhost".into());
-        for name in &mut names {
-            name.make_ascii_lowercase();
-        }
-        Self {
-            port,
-            access,
-            limits,
-            names,
-        }
-    }
-
-    /// Whom a client with this certificate and token stands for.
-    pub fn caller(&self, sans: &[San], token: Option<&str>) -> Caller {
-        self.access.caller(self.port, sans, token)
-    }
-
-    /// Whether clients can only read metrics, so that it does not matter who they
-    /// are and how they found the service.
-    pub fn only_metrics(&self) -> bool {
-        self.port == Port::Metrics
-    }
-
-    /// Whether somebody who means this service would call it that.
-    fn knows(&self, authority: &Authority) -> bool {
-        let host = authority.host().trim_matches(['[', ']']);
-        // No name was looked up, so nobody can have lied about it.
-        host.parse::<IpAddr>().is_ok() || self.is_named(host)
-    }
-
-    fn is_named(&self, host: &str) -> bool {
-        let host = host.trim_end_matches('.');
-        self.names
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(host))
-    }
-
-    /// Refuse what a page from another web site can make a browser send.
+    /// Refuse what a page from another web site can make a browser send. It would
+    /// add the certificate by itself.
     fn check_browser(&self, request: &Request) -> Result<(), Refused> {
         let headers = request.headers();
         let host = host(request).ok_or_else(|| {
@@ -103,26 +64,6 @@ impl Guard {
                 "exactly one valid Host is required",
             )
         })?;
-        if !self.access.is_protected() && !self.only_metrics() && !self.knows(&host) {
-            let host = host.host();
-            return Err(Refused::new(
-                StatusCode::FORBIDDEN,
-                format!("unknown host name {host:?}: use the IP address, or --allowed-host {host}"),
-            ));
-        }
-        if self.is_open_only_here() {
-            // Everybody who can reach the proxy would seem to be on this machine.
-            if let Some(name) = headers.keys().find(|name| is_from_proxy(name)) {
-                return Err(Refused::new(
-                    StatusCode::FORBIDDEN,
-                    format!(
-                        "the header {name} says that this request came through a proxy, but \
-                         without a token or certificates only programs on this machine may use \
-                         this service"
-                    ),
-                ));
-            }
-        }
         for origin in headers.get_all(header::ORIGIN) {
             let origin = origin.to_str().ok().and_then(|o| o.split_once("://"));
             let origin = origin.and_then(|(_, o)| o.parse::<Authority>().ok());
@@ -143,28 +84,25 @@ impl Guard {
         Ok(())
     }
 
-    /// Whether nothing but its address protects this service.
-    fn is_open_only_here(&self) -> bool {
-        let anybody = self.access.allow_unauthenticated_remote_control;
-        !self.access.is_protected() && !self.only_metrics() && !anybody
+    fn is_allowed(&self, host: &str) -> bool {
+        let allowed = &self.allowed_hosts;
+        allowed.iter().any(|name| name.eq_ignore_ascii_case(host))
     }
 
-    fn is_allowed(&self, host: &str) -> bool {
-        let allowed = &self.access.allowed_hosts;
-        allowed.iter().any(|name| name.eq_ignore_ascii_case(host))
+    /// The answer to somebody without the permission. What it `needed` is unknown
+    /// if nothing is there.
+    fn deny(&self, request: &Request, needed: Option<Permission>) -> Response {
+        let why = self.rules.refusal(&caller(request), needed);
+        tracing::debug!(path = request.uri().path(), "refused: {why}");
+        refuse(Refused::new(StatusCode::FORBIDDEN, why))
     }
 }
 
 fn refuse(refused: Refused) -> Response {
-    let status = refused.status;
     let mut response = refused.into_response();
     // The rest of the request has not been read.
-    let headers = response.headers_mut();
-    headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
-    if status == StatusCode::UNAUTHORIZED {
-        let scheme = HeaderValue::from_static("Bearer");
-        headers.insert(header::WWW_AUTHENTICATE, scheme);
-    }
+    let close = HeaderValue::from_static("close");
+    response.headers_mut().insert(header::CONNECTION, close);
     response
 }
 
@@ -174,12 +112,6 @@ fn host(request: &Request) -> Option<Authority> {
     let host: Authority = hosts.next()?.to_str().ok()?.parse().ok()?;
     let same = request.uri().authority().is_none_or(|a| *a == host);
     (hosts.next().is_none() && same && !host.as_str().contains('@')).then_some(host)
-}
-
-/// Whether proxies add this header.
-fn is_from_proxy(name: &HeaderName) -> bool {
-    let name = name.as_str();
-    matches!(name, "forwarded" | "via" | "x-real-ip") || name.starts_with("x-forwarded-")
 }
 
 fn is_read_only(method: &Method) -> bool {
@@ -201,66 +133,30 @@ fn is_json(headers: &HeaderMap) -> bool {
     types.next().is_none() && essence.eq_ignore_ascii_case("application/json")
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    let (scheme, token) = headers
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
-}
-
-/// First of all: find out where a request comes from and what it may do.
-pub(crate) async fn identify(
+/// First of all: whether a request comes from where it seems to come from, and
+/// whether there is room for its connection.
+pub(crate) async fn admit(
     State(guard): State<Arc<Guard>>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Response {
     if let Err(e) = guard.check_browser(&request) {
         return refuse(e);
     }
-    if guard.only_metrics() && !is_read_only(request.method()) {
-        return not_read_only();
+    let peer = request.extensions().get::<Peer>();
+    if peer.is_some_and(|peer| !peer.has_room(&guard.limits)) {
+        return refuse(Refused::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many connections: close some that are not used, or try again later",
+        ));
     }
-    let peer = request
-        .extensions()
-        .get::<Peer>()
-        .cloned()
-        .unwrap_or_default();
-    let caller = guard.caller(&peer.sans, bearer(request.headers()));
-    // Of an open service for metrics, every client is a stranger.
-    let is_stranger = guard.only_metrics() && !guard.access.is_protected();
-    if !caller.is_nobody() && !is_stranger {
-        let place = peer.place.as_ref();
-        if place.is_some_and(|place| !place.prove(caller, &guard.limits)) {
-            return refuse(Refused::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "too many connections: close some that are not used, or try again later",
-            ));
-        }
-    }
-    request.extensions_mut().insert(caller);
-    let mut response = next.run(request).await;
-    if is_stranger {
-        // They get no time to spare.
-        let close = HeaderValue::from_static("close");
-        response.headers_mut().insert(header::CONNECTION, close);
-    }
-    response
+    next.run(request).await
 }
 
-fn not_read_only() -> Response {
-    let message = "metrics can only be read, with GET or HEAD";
-    let mut response = refuse(Refused::new(StatusCode::METHOD_NOT_ALLOWED, message));
-    let methods = HeaderValue::from_static("GET, HEAD");
-    response.headers_mut().insert(header::ALLOW, methods);
-    response
-}
-
-/// Who has sent it, according to [`identify`].
-fn caller(request: &Request) -> Caller {
-    let caller = request.extensions().get::<Caller>();
-    caller.copied().unwrap_or_default()
+/// Who has sent it. Nobody, unless somebody has looked at the certificate.
+fn caller(request: &Request) -> Arc<Caller> {
+    let peer = request.extensions().get::<Peer>();
+    peer.map(|peer| peer.caller.clone()).unwrap_or_default()
 }
 
 /// Let only those pass who have the permission.
@@ -269,9 +165,8 @@ pub(crate) async fn require(
     request: Request,
     next: Next,
 ) -> Response {
-    let caller = caller(&request);
-    if !caller.may(needed) {
-        return refuse(missing(&guard, caller, &request));
+    if !caller(&request).may(needed) {
+        return guard.deny(&request, Some(needed));
     }
     if is_read_only(request.method()) {
         return next.run(request).await;
@@ -287,7 +182,7 @@ pub(crate) async fn require(
 pub(crate) async fn absent(guard: Arc<Guard>, request: Request, answer: Refused) -> Response {
     let caller = caller(&request);
     if caller.is_nobody() {
-        return refuse(missing(&guard, caller, &request));
+        return guard.deny(&request, None);
     }
     if is_read_only(request.method()) {
         return answer.into_response();
@@ -300,25 +195,6 @@ pub(crate) async fn absent(guard: Arc<Guard>, request: Request, answer: Refused)
         Ok(_) => answer.into_response(),
         Err(e) => refuse(e),
     }
-}
-
-/// Why a client may not do this.
-fn missing(guard: &Guard, caller: Caller, request: &Request) -> Refused {
-    let access = &guard.access;
-    let has_token = bearer(request.headers())
-        .is_some_and(|given| access.token.as_ref().is_some_and(|t| t.matches(given)));
-    tracing::debug!(path = request.uri().path(), "request without permission");
-    if !caller.is_nobody() {
-        // All other credentials are good for everything that a service has.
-        return Refused::new(StatusCode::FORBIDDEN, "this token is only for metrics");
-    }
-    if access.token.is_some() && !has_token {
-        return Refused::new(StatusCode::UNAUTHORIZED, "a valid token is required");
-    }
-    Refused::new(
-        StatusCode::FORBIDDEN,
-        "the names in the client certificate are not trusted",
-    )
 }
 
 /// Receive the whole body, so that handlers never wait for a client.

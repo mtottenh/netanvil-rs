@@ -17,7 +17,7 @@ use rcgen::{
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateRevocationListDer;
 
-const GEN_CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/gen-certs.sh");
+const OLD_CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/old-certs.sh");
 
 /// Take over the CA in a directory.
 fn adopt(from: &Path) -> Result<Machine, Error> {
@@ -53,13 +53,9 @@ fn error(dir: &Path) -> String {
 }
 
 #[test]
-fn the_ca_of_the_script_goes_on() {
+fn the_ca_of_an_older_release_goes_on() {
     let made = tempfile::tempdir().unwrap();
-    let output = Command::new(GEN_CERTS)
-        .arg(made.path())
-        .arg("agent.example")
-        .output()
-        .unwrap();
+    let output = Command::new(OLD_CERTS).arg(made.path()).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let before = contents(made.path());
     let machine = adopt(made.path()).unwrap();
@@ -68,8 +64,8 @@ fn the_ca_of_the_script_goes_on() {
     // Everybody still trusts it, and it still knows its agents.
     let ca = machine.trusted();
     assert_eq!(certificate(&made.path().join("ca.crt")), ca);
-    let old = certificate(&made.path().join("agent-agent.example.crt"));
-    assert_eq!(server(&ca, &old, &[], "agent.example"), Ok(()));
+    let old = certificate(&made.path().join("agent.crt"));
+    assert_eq!(server(&ca, &old, &[], "localhost"), Ok(()));
 
     let agent = machine
         .sign(&request(&["other.example"]), "netanvil:agent:other", None)
@@ -85,8 +81,9 @@ fn the_ca_of_the_script_goes_on() {
     assert_eq!(client(&ca, &certificate(&leader), &[]), Ok(()));
     // Its list as well, although it has numbered its key in another way.
     let with_list = ["-crl_check", "-CRLfile", list.to_str().unwrap()];
-    for path in [&agent, &leader, &made.path().join("leader.crt")] {
-        assert_eq!(openssl_verify(&trusted, path, &with_list), Ok(()));
+    for path in [&agent, &leader] {
+        let verified = openssl_verify_loosely(&trusted, path, &with_list);
+        assert_eq!(verified, Ok(()));
     }
     let list = String::from_utf8(openssl(&["crl", "-noout", "-text", "-in", with_list[2]]).stdout);
     let list = list.unwrap();

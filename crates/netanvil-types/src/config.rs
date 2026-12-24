@@ -981,8 +981,8 @@ pub enum ConnectionPolicy {
 /// TLS configuration for HTTP executor connections to the target.
 ///
 /// Controls client certificates, server verification, SNI, and cipher
-/// selection for load traffic connections. Separate from [`TlsConfig`]
-/// (which is for leader↔agent mTLS).
+/// selection for load traffic connections. It has nothing to do with the
+/// certificates of leaders and agents.
 ///
 /// Certificates and keys are given as the path of a PEM file or as the PEM
 /// text itself. The text travels with the test to agents; a path has to exist
@@ -1868,23 +1868,6 @@ fn default_max_increase() -> f64 {
 }
 fn default_max_decrease() -> f64 {
     0.50
-}
-
-/// TLS configuration for mTLS between leader and agent nodes.
-///
-/// When provided, all leader↔agent communication uses mTLS:
-/// - The server presents `cert`/`key` and verifies the client's cert against `ca_cert`
-/// - The client presents `cert`/`key` and verifies the server's cert against `ca_cert`
-///
-/// All paths are to PEM-encoded files.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TlsConfig {
-    /// Path to the CA certificate PEM file (used to verify the peer).
-    pub ca_cert: String,
-    /// Path to this node's certificate PEM file.
-    pub cert: String,
-    /// Path to this node's private key PEM file.
-    pub key: String,
 }
 
 #[cfg(test)]

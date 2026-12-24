@@ -21,6 +21,18 @@ pub enum Permission {
 }
 
 impl Permission {
+    /// What it lets somebody do, for people: these words follow "can".
+    pub const fn what_for(self) -> &'static str {
+        match self {
+            Self::ReadMetrics => "read metrics",
+            Self::ReadTests => "see all tests and everything in them",
+            Self::PushSignal => "send signals that change the rate of a test",
+            Self::SubmitTest => "submit tests and plugins",
+            Self::ControlAnyTest => "change and stop all tests",
+            Self::DriveAgent => "control every agent",
+        }
+    }
+
     /// Whether it is only for looking at something.
     pub(crate) const fn only_reads(self) -> bool {
         match self {

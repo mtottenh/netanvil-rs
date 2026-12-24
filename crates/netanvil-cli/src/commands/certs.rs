@@ -1,4 +1,4 @@
-//! `netanvil-cli certs`: certificates for agents and leaders.
+//! `netanvil-cli certs`: the certificates that every service and its clients need.
 
 use std::fmt::Write as _;
 use std::io::{BufRead, IsTerminal};
@@ -11,11 +11,21 @@ use clap::builder::{PossibleValuesParser, TypedValueParser};
 use netanvil_certs::{utc, Address, Ca, Details, Dir, Error, Lifetime, Places, Request, Scope};
 use netanvil_serve::{Kind, Mark, Name, Usage};
 
+use crate::access::{help_on_places, quoted};
 use crate::output::{note, print, Failure};
 
-/// Whom certificates are made for. The services let every client with a
-/// certificate do everything, so other kinds would promise too much.
-pub const KINDS: [Kind; 2] = [Kind::Agent, Kind::Leader];
+/// Whom certificates are made for. No service would accept those of others.
+pub const KINDS: [Kind; 6] = [
+    Kind::Agent,
+    Kind::Server,
+    Kind::Leader,
+    Kind::Operator,
+    Kind::Signal,
+    Kind::Metrics,
+];
+
+/// What one machine needs to try everything.
+const FOR_A_TRY_OUT: [Kind; 4] = [Kind::Agent, Kind::Server, Kind::Leader, Kind::Operator];
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -31,8 +41,8 @@ enum Action {
     /// Make a CA, which signs certificates
     ///
     /// Without options it is for a try-out: it comes with certificates for an
-    /// agent and a leader on this machine, and is not good for servers on other
-    /// machines.
+    /// agent, a leader, APIs and an operator on this machine, and is not good for
+    /// servers on other machines.
     Init {
         /// Make a CA for servers on all machines, and nothing else. Do this on a
         /// machine that is neither an agent nor a leader
@@ -40,8 +50,8 @@ enum Action {
         cluster: bool,
 
         /// Take over the CA in this directory (ca.crt and ca.key) instead of
-        /// making one. Machines that trust it keep their files. Clients for
-        /// which it has signed before can control the agents
+        /// making one. Agents that trust it keep their files. Leaders and other
+        /// clients need new certificates that say what they are
         #[arg(long, value_name = "DIR", conflicts_with = "cluster")]
         ca: Option<PathBuf>,
     },
@@ -50,12 +60,13 @@ enum Action {
     ///
     /// The request has to be signed where the CA is. The key stays here.
     Request {
-        /// Names and IP addresses by which leaders reach this agent, without a
-        /// port. For an agent only
+        /// Names and IP addresses by which others reach this agent or server,
+        /// without a port. Not for clients
         #[arg(value_name = "ADDRESS")]
         addresses: Vec<Address>,
 
-        /// What this machine is
+        /// Whom the certificate is for. server is for the APIs and metrics of
+        /// leaders and tests, all others but agent are clients
         #[arg(long = "as", value_name = "KIND", default_value = "agent", value_parser = kind())]
         kind: Kind,
     },
@@ -67,12 +78,13 @@ enum Action {
         /// The request. The certificate gets the same name, but ends with .crt
         file: PathBuf,
 
-        /// What the machine with the key is. The request does not decide this
+        /// Whom the certificate is for, which decides what its owner may do. The
+        /// request does not
         #[arg(long = "as", value_name = "KIND", value_parser = kind())]
         kind: Kind,
 
-        /// What the machine or its leader is called. Default for an agent: its
-        /// first address
+        /// What the machine, person or program is called. Default for an agent or
+        /// a server: its first address
         #[arg(long)]
         name: Option<Name>,
 
@@ -94,16 +106,6 @@ fn kind() -> impl TypedValueParser<Value = Kind> {
         .map(|word| word.parse().expect("one of KINDS"))
 }
 
-fn help_on_places() -> String {
-    format!(
-        "Directory with the certificates of this machine. Default: that of the variable {}, or \
-         else the first of ~/{} and {} that exists",
-        Places::VARIABLE,
-        Places::OF_THE_USER,
-        Places::OF_THE_MACHINE,
-    )
-}
-
 fn help_on_lifetimes() -> String {
     let longest = KINDS.map(|kind| format!("{} for {kind}", Lifetime::longest(kind)));
     format!(
@@ -115,15 +117,15 @@ fn help_on_lifetimes() -> String {
 impl Args {
     /// What can be said without looking at any file.
     pub fn check(&self) -> Result<()> {
-        if let Action::Sign {
-            kind: Kind::Leader,
-            name: None,
-            ..
-        } = self.action
-        {
-            bail!("a leader needs a --name, for example that of its machine or of a person");
+        match self.action {
+            Action::Sign {
+                kind, name: None, ..
+            } if kind.usage() == Usage::Client => bail!(
+                "a certificate of kind {kind} needs a --name, for example that of a machine or a \
+                 person"
+            ),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn run(self) -> Result<String> {
@@ -138,13 +140,13 @@ impl Args {
             Action::Init {
                 cluster: false,
                 ca: None,
-            } => try_out(&places.for_new_files()?, now),
+            } => try_out(&places.for_new_files()?, now, &directory),
             Action::Init { cluster: _, ca } => {
                 let dir = places.for_new_files()?;
                 init(&dir, ca.as_deref(), now, &directory)
             }
             Action::Request { addresses, kind } => {
-                request(&places.for_new_files()?, kind, &addresses)
+                request(&places.for_new_files()?, kind, &addresses, &directory)
             }
             Action::Sign {
                 file,
@@ -188,17 +190,21 @@ fn fill(dir: &Dir, ca: &Ca, kinds: &[Kind], now: SystemTime) -> Result<()> {
     })
 }
 
-/// Everything for a test on this machine.
-fn try_out(dir: &Dir, now: SystemTime) -> Result<String> {
-    fill(dir, &Ca::new(Scope::ThisMachine, now)?, &KINDS, now)?;
+/// Everything for a test on this machine. `directory` is the option that says where.
+fn try_out(dir: &Dir, now: SystemTime, directory: &str) -> Result<String> {
+    let ca = Ca::new(Scope::ThisMachine, now)?;
+    fill(dir, &ca, &FOR_A_TRY_OUT, now)?;
+    const LOAD: &str = "--url http://localhost:8080 --rps 100 --duration 10s";
     Ok(format!(
         "The certificates in {} are only good for servers on this machine.\n\n\
-         An agent:\n  netanvil-cli agent --listen 127.0.0.1:9090 {}\n\
-         A test:\n  netanvil-cli leader --workers localhost:9090 {} --url http://localhost:8080 \
-         --rps 100 --duration 10s\n",
+         An agent, and a test that uses it:\n  \
+         netanvil-cli agent --listen 127.0.0.1:9090{directory}\n  \
+         netanvil-cli leader --workers localhost:9090{directory} {LOAD}\n\
+         A test with an API, and a request to it:\n  \
+         netanvil-cli test --api-port 8081{directory} {LOAD}\n  \
+         curl {} https://localhost:8081/status\n",
         dir.path().display(),
-        options(dir, Kind::Agent),
-        options(dir, Kind::Leader),
+        options_of_curl(dir, Kind::Operator),
     ))
 }
 
@@ -224,24 +230,26 @@ fn init(dir: &Dir, old: Option<&Path>, now: SystemTime, directory: &str) -> Resu
         writeln!(
             said,
             "The key in {} is not needed any more.\n\n\
-             What this CA has signed before stays valid. Agents without --trusted-san obey \
-             everybody who has a certificate of it for a client, or one that does not say what \
-             it is for. If these are not only your leaders, make a new CA instead:\n  \
-             netanvil-cli certs init --cluster --certs DIR",
+             Agents go on with the certificates that they have from it. Leaders need new ones, \
+             which say that they are for a leader: a client whose certificate does not say what \
+             it is may do nothing.",
             old.display()
         )?;
     }
     said += "\nOn each agent, with the names and addresses by which leaders reach it:\n  \
              netanvil-cli certs request ADDRESS...\n\
              On each machine with a leader:\n  netanvil-cli certs request --as leader\n\
-             Here, with a copy of the file that this makes, named after the agent or the leader:\n";
-    for kind in KINDS {
+             There as well, if it has an API or metrics, with its own names and addresses:\n  \
+             netanvil-cli certs request --as server ADDRESS...\n\
+             For each person who uses these APIs:\n  netanvil-cli certs request --as operator\n\
+             Here, with a copy of the file that this makes, named after its owner:\n";
+    for kind in FOR_A_TRY_OUT {
         writeln!(said, "  {}{directory}", command_to_sign(kind, None))?;
     }
     Ok(said)
 }
 
-fn request(dir: &Dir, kind: Kind, addresses: &[Address]) -> Result<String> {
+fn request(dir: &Dir, kind: Kind, addresses: &[Address], directory: &str) -> Result<String> {
     let fingerprint = dir.new_request(kind, addresses)?;
     let name = name_after(addresses).ok();
     let copy = match &name {
@@ -253,14 +261,31 @@ fn request(dir: &Dir, kind: Kind, addresses: &[Address]) -> Result<String> {
          Copy {} to the machine with the CA as {copy} and sign it there:\n  {}\n\
          This has to show the same key:\n  {fingerprint}\n\n\
          Then copy the certificate here as {}, and that of the CA as {}.\n\
-         Options for the {kind}:\n  {}\n",
+         {}\n",
         dir.key(kind).display(),
         dir.request(kind).display(),
         command_to_sign(kind, name.as_ref()),
         dir.certificate(kind).display(),
         dir.trusted().display(),
-        options(dir, kind),
+        how_to_use(dir, kind, directory),
     ))
+}
+
+/// What a certificate of this kind is good for, once it is in its place.
+fn how_to_use(dir: &Dir, kind: Kind, directory: &str) -> String {
+    let command = match kind {
+        Kind::Agent => "agent",
+        Kind::Leader => "leader --workers ...",
+        Kind::Server => "leader-server --workers ...",
+        // Everybody else uses the APIs.
+        _ => {
+            return format!(
+                "Use it like this:\n  curl {} ...",
+                options_of_curl(dir, kind)
+            )
+        }
+    };
+    format!("Use it like this:\n  netanvil-cli {command}{directory}")
 }
 
 /// For a copy of the request with a name of its own, as the requests of all
@@ -273,24 +298,14 @@ fn command_to_sign(kind: Kind, name: Option<&Name>) -> String {
     }
 }
 
-/// How an agent or a leader is told where its certificates are.
-fn options(dir: &Dir, kind: Kind) -> String {
+/// How other programs are told who they are.
+fn options_of_curl(dir: &Dir, kind: Kind) -> String {
     format!(
-        "--tls-ca {} --tls-cert {} --tls-key {}",
+        "--cacert {} --cert {} --key {}",
         quoted(&dir.trusted()),
         quoted(&dir.certificate(kind)),
         quoted(&dir.key(kind)),
     )
-}
-
-/// A path as a shell understands it.
-fn quoted(path: &Path) -> String {
-    let path = path.display().to_string();
-    let is_plain = |c: char| c.is_alphanumeric() || "/._-+:,@%".contains(c);
-    match !path.is_empty() && path.chars().all(is_plain) {
-        true => path,
-        false => format!("'{}'", path.replace('\'', r"'\''")),
-    }
 }
 
 /// A server is called like its first address if nobody has said otherwise.
@@ -359,8 +374,9 @@ fn describe(details: &Details, ca: &Ca, left_out: &[&str], others: &[Details]) -
     };
     line("valid until:", &format!("{}{limit}", utc(details.until)));
     line("key:", &details.key.to_string());
-    if kind.usage() == Usage::Client {
-        said += "  Whoever has this key controls every agent that trusts the CA.\n";
+    let rights = rights(*kind);
+    if !rights.is_empty() {
+        said += &format!("  Wherever this CA is trusted, whoever has this key can {rights}.\n");
     }
     if !left_out.is_empty() {
         let left_out = left_out.join(", ");
@@ -379,6 +395,12 @@ fn describe(details: &Details, ca: &Ca, left_out: &[&str], others: &[Details]) -
         said += &format!("    a certificate until {until} for {key}, serial number {serial}\n");
     }
     said
+}
+
+/// What somebody with a certificate of this kind can do. Nothing for services.
+fn rights(kind: Kind) -> String {
+    let rights = kind.permissions().iter().map(|p| p.what_for());
+    rights.collect::<Vec<_>>().join(", ")
 }
 
 fn addresses(details: &Details) -> String {
@@ -428,20 +450,18 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use netanvil_certs::PublicKey;
+    use netanvil_serve::Port;
 
     use super::*;
 
+    /// All others would find that theirs is of no use.
     #[test]
-    fn a_shell_gets_the_same_path_back() {
-        for (path, expected) in [
-            ("/etc/netanvil/ca.crt", "/etc/netanvil/ca.crt"),
-            ("certs", "certs"),
-            ("my certs", "'my certs'"),
-            ("~/certs", "'~/certs'"),
-            ("$HOME", "'$HOME'"),
-            ("it's", r"'it'\''s'"),
-        ] {
-            assert_eq!(quoted(Path::new(path)), expected);
+    fn everybody_who_counts_somewhere_can_get_a_certificate() {
+        let ports = [Port::Agent, Port::Test, Port::LeaderServer];
+        for kind in Kind::ALL {
+            let counts = ports.iter().any(|port| !port.permissions(*kind).is_empty());
+            let is_known = counts || kind.usage() == Usage::Server;
+            assert_eq!(KINDS.contains(kind), is_known, "{kind}");
         }
     }
 
@@ -476,7 +496,7 @@ mod tests {
 
         let [first_key, second_key] = ["first", "second"].map(key);
         let ann = "netanvil:leader:ann";
-        let power = "controls every agent";
+        let power = "control every agent";
         let (said, first) = sign(ann, &[], &first_key, start);
         assert!(said.contains(power), "{said}");
         assert!(!said.contains("already has"), "{said}");
@@ -536,6 +556,10 @@ mod tests {
             let (key, certificate) = (name(dir.key(kind)), name(dir.certificate(kind)));
             has(format!("_{key}_, _{certificate}_"));
             has(format!("_{}_", name(dir.request(kind))));
+            let rights = rights(kind);
+            if !rights.is_empty() {
+                has(format!("- *{kind}*: can {rights}. "));
+            }
         }
         for file in [dir.trusted(), dir.revoked()] {
             has(format!(" _{}_ ", name(file)));

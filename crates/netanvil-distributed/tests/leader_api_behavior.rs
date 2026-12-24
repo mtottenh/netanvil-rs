@@ -56,7 +56,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
     });
 
     let access = testing::access(Kind::Server);
-    let service = Service::bind(Port::Api, "127.0.0.1:0", access).unwrap();
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
     let addr = service.local_addr().unwrap().to_string();
     let server_state = state.clone();
     std::thread::spawn(move || {
@@ -66,9 +66,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
             .unwrap();
         let config = QueueConfig {
             workers: agent.iter().cloned().collect(),
-            tls: Some(testing::client(Kind::Leader, Kind::Agent)),
-            token: None,
-            allow_unencrypted_target_key: false,
+            credentials: testing::client(Kind::Leader, Kind::Agent),
             external_metrics_url: None,
             external_metrics_field: None,
             agents: server_state.agents.clone(),

@@ -2,6 +2,7 @@
 //! agent that gets the same test as a configuration, and how it reports a
 //! distributed test.
 
+mod clients;
 mod common;
 
 use std::collections::HashMap;
@@ -11,8 +12,11 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use clients::https;
 use common::OutputInTime;
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing::machine;
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
     ConnectionConfig, ConnectionPolicy, HttpVersion, ProtocolConfig, RateConfig, TestConfig,
@@ -27,7 +31,8 @@ fn alone() -> MutexGuard<'static, ()> {
 }
 
 fn start_agent() -> String {
-    let server = AgentServer::new("127.0.0.1:0", 1, None, Default::default()).unwrap();
+    let access = machine().access(Kind::Agent);
+    let server = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
     let addr = server.local_addr().unwrap().to_string();
     std::thread::spawn(move || server.run());
     addr
@@ -36,31 +41,33 @@ fn start_agent() -> String {
 /// The exit code if no request was answered.
 const NOT_PASSED: Option<i32> = Some(3);
 
-fn cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
+/// With the certificates of the running test.
+fn command(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_netanvil-cli"));
+    command
         .args(args)
+        .env("NETANVIL_CERTS", machine().dir().path())
         .env_remove("RUST_LOG")
-        .env_remove("NETANVIL_REDIS_PASSWORD")
-        .output_in_time()
-        .unwrap()
+        .env_remove("NETANVIL_REDIS_PASSWORD");
+    command
+}
+
+fn cli(args: &[&str]) -> Output {
+    command(args).output_in_time().unwrap()
 }
 
 /// Run a test on an agent and wait until it is over.
 fn run_on_agent(agent: &str, config: &TestConfig) {
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .unwrap();
+    let client = https(&machine().dir().files(Kind::Leader));
     let reply = client
-        .post(format!("http://{agent}/test/start"))
+        .post(format!("https://{agent}/test/start"))
         .json(config)
         .send()
         .unwrap();
     assert!(reply.status().is_success(), "{}", reply.text().unwrap());
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let info = client.get(format!("http://{agent}/info")).send().unwrap();
+        let info = client.get(format!("https://{agent}/info")).send().unwrap();
         let info: serde_json::Value = info.json().unwrap();
         if info["state"].as_str().unwrap().eq_ignore_ascii_case("idle") {
             return;
@@ -95,9 +102,8 @@ fn the_scheduler_argument_reaches_the_test() {
     let server = recording::http();
     let url = format!("http://{}/", server.addr);
     for (scheduler, expected) in [("constant", "ConstantRate"), ("poisson", "Poisson")] {
-        let output = Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
-            .args(["test", "--url", &url, "--duration", "100ms", "--cores", "1"])
-            .args(["--scheduler", scheduler])
+        let output = command(&["test", "--url", &url, "--duration", "100ms"])
+            .args(["--cores", "1", "--scheduler", scheduler])
             .env("RUST_LOG", "netanvil_runner=debug")
             .env("NO_COLOR", "1")
             .output_in_time()
@@ -467,15 +473,17 @@ fn the_leader_does_not_look_for_agents_behind_a_proxy() {
     let server = recording::http();
     let url = format!("http://{}/", server.addr);
     let worker = start_agent();
-    let output = Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
-        .args(["leader", "--workers", &worker, "--url", &url])
-        .args(["--rps", "20", "--duration", "1s", "--cores", "1"])
-        .env("http_proxy", "http://127.0.0.1:1")
-        .env("HTTP_PROXY", "http://127.0.0.1:1")
-        .env_remove("no_proxy")
-        .env_remove("NO_PROXY")
-        .output_in_time()
-        .unwrap();
+    let mut leader = command(&["leader", "--workers", &worker, "--url", &url]);
+    leader.args(["--rps", "20", "--duration", "1s", "--cores", "1"]);
+    for variable in ["http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
+        for name in [variable.to_string(), variable.to_uppercase()] {
+            match variable {
+                "no_proxy" => leader.env_remove(name),
+                _ => leader.env(name, "http://127.0.0.1:1"),
+            };
+        }
+    }
+    let output = leader.output_in_time().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(!server.requests().is_empty());
@@ -580,14 +588,13 @@ fn the_agent_command_sets_the_largest_limits_for_plugins() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let agent = port.local_addr().unwrap().to_string();
     drop(port);
-    let command = Command::new(env!("CARGO_BIN_EXE_netanvil-cli"))
-        .args(["agent", "--listen", &agent, "--cores", "1"])
+    let process = command(&["agent", "--listen", &agent, "--cores", "1"])
         .args(["--max-plugin-memory", "50"])
         .args(["--max-plugin-load-timeout", "3s"])
         .args(["--max-plugin-call-timeout", "300ms"])
         .env("RUST_LOG", "off")
         .spawn();
-    let _child = Child(command.unwrap());
+    let _child = Child(process.unwrap());
     let deadline = Instant::now() + Duration::from_secs(60);
     while std::net::TcpStream::connect(&agent).is_err() {
         assert!(Instant::now() < deadline, "the agent does not start");
@@ -681,8 +688,9 @@ fn drain_and_in_flight_limits_reach_the_agents() {
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
+/// The agent finds that it is no real key, and does not say what it is instead.
 #[test]
-fn a_private_key_is_only_sent_unencrypted_on_request() {
+fn a_damaged_private_key_is_not_shown() {
     let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let pem = |name: &str| {
@@ -692,37 +700,13 @@ fn a_private_key_is_only_sent_unencrypted_on_request() {
         path.to_str().unwrap().to_owned()
     };
     let (cert, key) = (pem("CERTIFICATE"), pem("PRIVATE KEY"));
-    let run = |worker: &str, more: &[&str]| {
-        let mut args = vec!["leader", "--workers", worker, "--duration", "1s"];
-        args.extend(["--url", "https://127.0.0.1:9/"]);
-        args.extend(["--target-cert", &cert, "--target-key", &key]);
-        args.extend(more);
-        let output = cli(&args);
-        assert!(!output.status.success());
-        String::from_utf8_lossy(&output.stderr).into_owned()
-    };
-
-    let agent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    agent.set_nonblocking(true).unwrap();
-    let addr = agent.local_addr().unwrap().to_string();
-    // A token does not encrypt anything.
-    let token = dir.path().join("token");
-    std::fs::write(&token, "example-for-agents").unwrap();
-    let token = ["--agent-token-file", token.to_str().unwrap()];
-    for more in [&[][..], &token] {
-        let stderr = run(&addr, more);
-        for expected in ["unencrypted", "--tls-key", "--allow-unencrypted-target-key"] {
-            assert!(stderr.contains(expected), "{stderr}");
-        }
-        assert!(agent.accept().is_err(), "the agent was contacted");
-    }
-    // Not all that encryption needs.
-    let stderr = run(&addr, &["--tls-ca", &cert]);
-    assert!(stderr.contains("--tls-key"), "{stderr}");
-    assert!(agent.accept().is_err(), "the agent was contacted");
-
-    // The agent gets it and finds that it is no real key.
-    let stderr = run(&start_agent(), &["--allow-unencrypted-target-key"]);
+    let worker = start_agent();
+    let mut args = vec!["leader", "--workers", &worker, "--duration", "1s"];
+    args.extend(["--url", "https://127.0.0.1:9/"]);
+    args.extend(["--target-cert", &cert, "--target-key", &key]);
+    let output = cli(&args);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("TLS settings for the target"), "{stderr}");
     assert!(!stderr.contains("c2VjcmV0"), "{stderr}");
 }

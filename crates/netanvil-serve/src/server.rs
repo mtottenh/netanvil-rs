@@ -1,7 +1,7 @@
 //! Accepting connections.
 
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,18 +17,20 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
+use crate::access::{listen, Rules};
 use crate::answer::{ApiResponse, Refused};
-use crate::guard::{absent, identify, require, sandbox, Guard, Peer};
+use crate::guard::{absent, admit, require, sandbox, Guard, Peer};
 use crate::limits::{Connections, Limits, Slot};
-use crate::{identity, listen_for_metrics, Access, Permission, Port, Token};
+use crate::{Access, Permission, Port};
 
 /// What a service answers to, and which permission a client needs for it. `S` is
 /// the state of the handlers.
 ///
-/// A route can only be added with a permission, except for [`health`](Self::health)
-/// and [`docs`](Self::docs), which are for everybody:
+/// A route can only be added with a permission:
 ///
 /// ```
 /// use axum::http::Method;
@@ -60,8 +62,7 @@ pub struct Routes<S = ()>(Vec<(Route, MethodRouter<S>)>);
 pub struct Route {
     pub method: Method,
     pub path: &'static str,
-    /// `None` if it is for everybody.
-    pub permission: Option<Permission>,
+    pub permission: Permission,
 }
 
 impl<S> Default for Routes<S> {
@@ -88,28 +89,28 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
             "{permission:?} is not enough for {method} {path}"
         );
         let filter = MethodFilter::try_from(method.clone()).expect("a usual method");
-        self.push(method, path, Some(permission), on(filter, handler))
+        self.push(method, path, permission, on(filter, handler))
     }
 
-    /// `GET /health`, for everybody. It says that somebody answers, and no more.
+    /// `GET /health`. It says that somebody answers, and no more.
     pub fn health(self) -> Self {
         let healthy = || std::future::ready(Json(ApiResponse::success()));
-        self.push(Method::GET, "/health", None, get(healthy))
+        self.add(Permission::ReadMetrics, Method::GET, "/health", healthy)
     }
 
-    /// `GET /docs`, an HTML page for everybody. Its scripts come from elsewhere, so
-    /// they cannot use the service.
+    /// `GET /docs`, an HTML page about the service. Its scripts come from elsewhere,
+    /// so they cannot use the service.
     pub fn docs(self, html: String) -> Self {
         let show = move || std::future::ready(Html(html.clone()));
         let page = get(show).layer(from_fn(sandbox));
-        self.push(Method::GET, "/docs", None, page)
+        self.push(Method::GET, "/docs", Permission::ReadTests, page)
     }
 
     fn push(
         mut self,
         method: Method,
         path: &'static str,
-        permission: Option<Permission>,
+        permission: Permission,
         handler: MethodRouter<S>,
     ) -> Self {
         let is_same = |(r, _): &(Route, _)| r.method == method && r.path == path;
@@ -128,11 +129,10 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         self.0.iter().map(|(route, _)| route.clone()).collect()
     }
 
-    /// Without everything that needs more than the permission to read metrics, and
-    /// without what is for everybody.
+    /// Without everything that needs more than the permission to read metrics.
     fn only_metrics(mut self) -> Self {
         self.0
-            .retain(|(route, _)| route.permission == Some(Permission::ReadMetrics));
+            .retain(|(route, _)| route.permission == Permission::ReadMetrics);
         self
     }
 
@@ -148,11 +148,9 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
 impl Routes {
     fn into_router(self, guard: Arc<Guard>) -> Router {
         let mut router = Router::new();
-        for (route, mut handler) in self.0 {
-            if let Some(needed) = route.permission {
-                let needed = (guard.clone(), needed);
-                handler = handler.route_layer(from_fn_with_state(needed, require));
-            }
+        for (route, handler) in self.0 {
+            let needed = (guard.clone(), route.permission);
+            let handler = handler.route_layer(from_fn_with_state(needed, require));
             router = router.route(route.path, handler);
         }
         let absent = |status, error: &'static str| {
@@ -167,36 +165,46 @@ impl Routes {
             .fallback(absent(StatusCode::NOT_FOUND, "not found"))
             // The guard has its own limit.
             .layer(DefaultBodyLimit::disable())
-            .layer(from_fn_with_state(guard.clone(), identify))
+            .layer(from_fn_with_state(guard.clone(), admit))
     }
 }
 
-/// A service that listens.
+/// A service that listens. It talks to nobody without a certificate.
 pub struct Service {
-    listener: TcpListener,
+    listener: std::net::TcpListener,
+    tls: TlsAcceptor,
     pub(crate) guard: Guard,
 }
 
 impl Service {
-    /// See [`Access::listen`].
+    /// Listen on an address, given as `port` or `address:port`. A port alone means
+    /// all interfaces.
     pub fn bind(port: Port, address: &str, access: Access) -> io::Result<Self> {
-        Ok(Self {
-            listener: access.listen(address)?,
-            guard: Guard::new(port, access, Limits::default()),
-        })
+        let rules = Rules {
+            port,
+            only_metrics: false,
+        };
+        Self::with_rules(rules, address, access)
     }
 
-    /// A service that has nothing but metrics, which clients can read without
-    /// credentials if there is no token.
-    pub fn bind_metrics(address: &str, token: Option<Token>) -> io::Result<Self> {
-        let access = Access {
-            metrics_token: token.clone(),
-            token,
-            ..Default::default()
+    /// The same for a service that has nothing but metrics.
+    pub fn bind_metrics(port: Port, address: &str, access: Access) -> io::Result<Self> {
+        let rules = Rules {
+            port,
+            only_metrics: true,
         };
+        Self::with_rules(rules, address, access)
+    }
+
+    fn with_rules(rules: Rules, address: &str, access: Access) -> io::Result<Self> {
         Ok(Self {
-            listener: listen_for_metrics(address)?,
-            guard: Guard::new(Port::Metrics, access, Limits::default()),
+            listener: listen(address)?,
+            tls: access.tls.into(),
+            guard: Guard {
+                rules,
+                allowed_hosts: access.allowed_hosts,
+                limits: Limits::default(),
+            },
         })
     }
 
@@ -207,11 +215,11 @@ impl Service {
     /// Answer requests. Has to be called in a tokio runtime, and only returns if
     /// it cannot start. A service for metrics has only those among `routes`.
     pub async fn serve(self, routes: Routes) -> io::Result<()> {
-        let routes = match self.guard.only_metrics() {
+        let routes = match self.guard.rules.only_metrics {
             true => routes.only_metrics(),
             false => routes,
         };
-        let listener = tokio::net::TcpListener::from_std(self.listener)?;
+        let listener = TcpListener::from_std(self.listener)?;
         let guard = Arc::new(self.guard);
         let router = routes.into_router(guard.clone());
         let connections = Connections::default();
@@ -226,9 +234,9 @@ impl Service {
                 }
             };
             let slot = connections.admit(client.ip(), &guard.limits);
-            let (router, guard) = (router.clone(), guard.clone());
+            let (tls, router, guard) = (self.tls.clone(), router.clone(), guard.clone());
             tokio::spawn(async move {
-                if let Err(e) = converse(stream, router, &guard, &slot).await {
+                if let Err(e) = converse(stream, &tls, router, &guard, &slot).await {
                     tracing::debug!(%client, "connection ended: {e}");
                 }
             });
@@ -241,40 +249,40 @@ impl Service {
 
 type Ended = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-/// Enough for the head of a usual request. Limits what a client without
-/// credentials can make the service keep in memory.
+/// Enough for the head of a usual request. Limits what a client can make the
+/// service keep in memory.
 const READ_BUFFER_BYTES: usize = 16 * 1024;
 
 /// Serve one connection.
 async fn converse(
-    stream: tokio::net::TcpStream,
+    stream: TcpStream,
+    tls: &TlsAcceptor,
     router: Router,
     guard: &Guard,
     slot: &Slot,
 ) -> Ended {
-    let mut peer = Peer {
-        place: Some(slot.place.clone()),
-        ..Default::default()
-    };
     let requests = async {
-        match &guard.access.tls {
-            Some(_) if !begins_with_tls(&stream).await? => {
-                // Closing the connection would leave the client guessing.
-                ask_for_tls(stream).await
-            }
-            Some(config) => {
-                let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
-                let stream = acceptor.accept(stream).await?;
-                peer.sans = Arc::new(identity::sans(stream.get_ref().1));
-                let caller = guard.caller(&peer.sans, None);
-                if !caller.is_nobody() {
-                    // If there is no room, the answer to the request says so.
-                    slot.place.prove(caller, &guard.limits);
-                }
-                answer(stream, router, peer, &guard.limits).await
-            }
-            None => answer(stream, router, peer, &guard.limits).await,
+        if !begins_with_tls(&stream).await? {
+            // Closing the connection would leave the client guessing.
+            return ask_for_tls(stream).await;
         }
+        let stream = match tls.accept(stream).into_fallible().await {
+            Ok(stream) => stream,
+            Err((why, stream)) => {
+                // The client has been told as well.
+                let _ = hang_up(stream).await;
+                return Err(why.into());
+            }
+        };
+        let certificates = stream.get_ref().1.peer_certificates();
+        let certificate = certificates.and_then(|all| all.first());
+        let peer = Peer {
+            caller: Arc::new(guard.rules.caller(certificate.map(|c| c.as_ref()))),
+            place: slot.place.clone(),
+        };
+        // If there is none, the answer to the request says so.
+        peer.has_room(&guard.limits);
+        answer(stream, router, peer, &guard.limits).await
     };
     let patience = async {
         tokio::time::sleep(guard.limits.unproven).await;
@@ -291,7 +299,7 @@ async fn converse(
 
 /// The first byte of a TLS connection says that this is a handshake. No HTTP
 /// method begins with it.
-async fn begins_with_tls(stream: &tokio::net::TcpStream) -> io::Result<bool> {
+async fn begins_with_tls(stream: &TcpStream) -> io::Result<bool> {
     let mut first = [0];
     let n = stream.peek(&mut first).await?;
     Ok(n == 0 || first[0] == 22)
@@ -299,10 +307,9 @@ async fn begins_with_tls(stream: &tokio::net::TcpStream) -> io::Result<bool> {
 
 /// Tell a client why it gets nothing here, whatever it asks for. Nothing of the
 /// request is kept.
-async fn ask_for_tls(mut stream: tokio::net::TcpStream) -> Ended {
-    const PATIENCE: Duration = Duration::from_secs(5);
-    let error = "this service only accepts TLS connections: use https and a client certificate \
-                 (a leader needs --tls-ca, --tls-cert and --tls-key)";
+async fn ask_for_tls(mut stream: TcpStream) -> Ended {
+    let error = "this service only accepts TLS connections from clients with a certificate: use \
+                 https and a certificate from 'netanvil-cli certs'";
     let body = serde_json::to_string(&ApiResponse::error(error))?;
     let answer = format!(
         "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
@@ -310,9 +317,14 @@ async fn ask_for_tls(mut stream: tokio::net::TcpStream) -> Ended {
         body.len()
     );
     stream.write_all(answer.as_bytes()).await?;
+    Ok(hang_up(stream).await?)
+}
+
+/// Close a connection. If something was unread then, the client could lose what it
+/// was told last.
+async fn hang_up(mut stream: TcpStream) -> io::Result<()> {
+    const PATIENCE: Duration = Duration::from_secs(5);
     stream.shutdown().await?;
-    // If something was unread when the connection is closed, the client could
-    // lose the answer.
     let mut unread = vec![0; 1024];
     let rest = async { while stream.read(&mut unread).await.is_ok_and(|n| n > 0) {} };
     let _ = tokio::time::timeout(PATIENCE, rest).await;

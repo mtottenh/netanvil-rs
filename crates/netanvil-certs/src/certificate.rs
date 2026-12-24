@@ -35,30 +35,39 @@ impl Details {
     pub(crate) fn read(der: &[u8]) -> Result<Self, String> {
         let mark =
             Mark::read(der)?.ok_or("the certificate has no mark, so it is not of netanvil")?;
-        let damaged = "the certificate is damaged";
-        let (_, certificate) = X509Certificate::from_der(der).map_err(|_| damaged)?;
+        let (_, certificate) = X509Certificate::from_der(der).map_err(|_| DAMAGED)?;
         let names = certificate.subject_alternative_name();
-        let names = names.map_err(|_| damaged)?;
+        let names = names.map_err(|_| DAMAGED)?;
         let names = names.iter().flat_map(|names| &names.value.general_names);
-        let uris = names.clone().filter_map(|name| match name {
+        let uris = names.filter_map(|name| match name {
             GeneralName::URI(uri) => Some(*uri),
-            _ => None,
-        });
-        let addresses = names.filter_map(|name| match name {
-            GeneralName::DNSName(name) => Some(Address::from_name(name)),
-            GeneralName::IPAddress(bytes) => Some(Address::from_ip(bytes)),
             _ => None,
         });
         Ok(Self {
             mark,
             login: Login::find(uris)?,
-            addresses: addresses.collect::<Result<_, _>>()?,
+            addresses: addresses(&certificate)?,
             serial: Serial::read(der)?,
             from: point_in_time(certificate.validity().not_before)?,
             until: point_in_time(certificate.validity().not_after)?,
             key: Fingerprint::of(certificate.public_key().raw),
         })
     }
+}
+
+const DAMAGED: &str = "the certificate is damaged";
+
+/// Where the owner of a certificate is, if that is a server.
+pub(crate) fn addresses(certificate: &X509Certificate) -> Result<Vec<Address>, String> {
+    let names = certificate.subject_alternative_name();
+    let names = names.map_err(|_| DAMAGED)?;
+    let names = names.iter().flat_map(|names| &names.value.general_names);
+    let addresses = names.filter_map(|name| match name {
+        GeneralName::DNSName(name) => Some(Address::from_name(name)),
+        GeneralName::IPAddress(bytes) => Some(Address::from_ip(bytes)),
+        _ => None,
+    });
+    addresses.collect()
 }
 
 pub(crate) fn point_in_time(time: ASN1Time) -> Result<SystemTime, String> {

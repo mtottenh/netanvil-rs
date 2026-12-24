@@ -3,8 +3,10 @@
 //!
 //! - Every example command goes through the parser of its program and through
 //!   what that program checks before it does anything on the network.
+//! - Every request to a service has a certificate that is good for it.
 //! - Every option of a command is in its manual page, and every option in a
 //!   manual page exists.
+//! - The tables say who may do what like the program does.
 //! - A block that names a file after its language, as in
 //!   ```` ```lua examples/x.lua ````, is that file, or a part of it if the name
 //!   is followed by `part`.
@@ -20,15 +22,16 @@
 //! indented block in a manual page. Anything else in Markdown that looks like
 //! code and mentions `netanvil-` or `curl` has to be in [`NOT_COMMANDS`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use clap::{CommandFactory, FromArgMatches};
-use netanvil_serve::Permission;
+use netanvil_certs::testing::Machine;
+use netanvil_serve::{Kind, Permission, Port};
 use netanvil_types::{RateConfig, SubmissionPolicy, TestConfig, TestSpec};
 
 use super::{Cli, Commands};
-use crate::access::is_local;
+use crate::access::Certificates;
 
 /// Examples that are expected to fail: those that are wrong on purpose, for
 /// instance to show an error, and those that are ahead of the program. Each has
@@ -477,32 +480,19 @@ fn lex(line: &str) -> Result<Vec<Vec<String>>, LexError> {
 /// Files that stand in for those of the examples.
 struct Fixtures {
     dir: tempfile::TempDir,
+    /// Has certificates of all kinds.
+    machine: Machine,
 }
 
 impl Fixtures {
     fn new() -> Self {
-        for name in ["AGENT", "API", "METRICS"] {
-            let variable = format!("NETANVIL_{name}_TOKEN");
-            assert!(
-                std::env::var_os(&variable).is_none(),
-                "{variable} is set, which changes what the examples do: unset it"
-            );
-        }
         let dir = tempfile::tempdir().unwrap();
-        let script = root().join("scripts/gen-certs.sh");
-        let made = std::process::Command::new("bash")
-            .arg(script)
-            .arg(dir.path())
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "gen-certs.sh failed: {made:?}");
-        for (name, token) in [("agent", 'a'), ("api", 'b'), ("metrics", 'c')] {
-            let token = token.to_string().repeat(32);
-            std::fs::write(dir.path().join(format!("{name}.token")), token).unwrap();
-        }
         std::fs::write(dir.path().join("text"), "text").unwrap();
         std::fs::write(dir.path().join("rate.json"), rate_config_example()).unwrap();
-        Self { dir }
+        Self {
+            dir,
+            machine: Machine::new(),
+        }
     }
 
     fn path(&self, name: &str) -> String {
@@ -512,22 +502,23 @@ impl Fixtures {
     /// What to give an option that names a file, so that it can be read. The
     /// files of the examples are those of the reader.
     fn stand_in(&self, command: &str, option: &str, value: &str) -> Option<String> {
-        // Agents and APIs are servers, the leader is their client.
-        let own = match command {
-            "leader" | "leader-server" => "leader",
-            _ => "agent-localhost",
+        let kind = match (command, option) {
+            ("agent", _) => Kind::Agent,
+            (_, "--api-tls-cert" | "--api-tls-key") => Kind::Server,
+            _ => Kind::Leader,
         };
+        let certs = self.machine.dir();
+        let certificate = match option {
+            "--certs" => Some(certs.path().into()),
+            "--tls-ca" | "--api-tls-ca" | "--target-ca" => Some(certs.trusted()),
+            "--tls-cert" | "--api-tls-cert" | "--target-cert" => Some(certs.certificate(kind)),
+            "--tls-key" | "--api-tls-key" | "--target-key" => Some(certs.key(kind)),
+            _ => None,
+        };
+        if let Some(path) = certificate {
+            return Some(path.to_str().unwrap().into());
+        }
         let name = match option {
-            "--agent-token-file" => "agent.token".into(),
-            "--api-token-file" => "api.token".into(),
-            "--metrics-token-file" => "metrics.token".into(),
-            "--tls-ca" | "--api-tls-ca" | "--target-ca" => "ca.crt".into(),
-            "--tls-cert" => format!("{own}.crt"),
-            "--tls-key" => format!("{own}.key"),
-            "--api-tls-cert" => "agent-localhost.crt".into(),
-            "--api-tls-key" => "agent-localhost.key".into(),
-            "--target-cert" => "leader.crt".into(),
-            "--target-key" => "leader.key".into(),
             "--payload-file" | "--redis-password-file" => "text".into(),
             "--rate-config" => "rate.json".into(),
             "--artifact-dir" => "artifacts".into(),
@@ -542,6 +533,23 @@ impl Fixtures {
         Some(self.path(&name))
     }
 
+    /// Files of an operator for a browser. It would ask for a password.
+    fn check_openssl(&self, args: &[&str]) -> Result<(), String> {
+        if !args.starts_with(&["pkcs12", "-export"]) {
+            return Err("the test does not know this use of openssl".into());
+        }
+        let output = std::process::Command::new("openssl")
+            .args(args)
+            .args(["-passout", "pass:example"])
+            .current_dir(self.machine.dir().path())
+            .output();
+        let output = output.map_err(|e| e.to_string())?;
+        match output.status.success() {
+            true => Ok(()),
+            false => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
+        }
+    }
+
     fn with_stand_ins(&self, words: &[String]) -> Vec<String> {
         let command = words.iter().skip(1).find(|w| !w.starts_with('-'));
         let command = command.map_or("", String::as_str);
@@ -550,6 +558,14 @@ impl Fixtures {
             if let Some(value) = self.stand_in(command, &words[i - 1], &words[i]) {
                 words[i] = value;
             }
+        }
+        // Without the option, the certificates are in the directory of the reader.
+        let has = |option: &str| words.iter().any(|word| word == option);
+        let is_service = ["agent", "leader", "leader-server"].contains(&command)
+            || command == "test" && has("--api-port");
+        if is_service && !has("--certs") {
+            let certs = self.machine.dir().path().to_str().unwrap();
+            words.extend(["--certs".into(), certs.into()]);
         }
         words
     }
@@ -585,6 +601,7 @@ fn check_command(words: &[String], fixtures: &Fixtures) -> Result<(), String> {
             _ => Ok(()),
         },
         "curl" => check_curl(&args),
+        "openssl" => fixtures.check_openssl(&args),
         "cargo" => check_cargo(&args),
         "man/build.sh" if args.is_empty() => Ok(()),
         "make" if args.starts_with(&["-C", "man"]) => check_make(&args[2..]),
@@ -601,22 +618,9 @@ fn check_command(words: &[String], fixtures: &Fixtures) -> Result<(), String> {
             }
             _ => Err("the test does not know this use of man".into()),
         },
-        "scripts/gen-certs.sh" => {
-            let names = args.strip_prefix(&["--new-ca"]).unwrap_or(&args);
-            match names.iter().find(|a| a.starts_with('-') || a.contains(':')) {
-                Some(bad) => Err(format!("gen-certs.sh does not take {bad}")),
-                None => Ok(()),
-            }
-        }
-        "openssl" if args == ["rand", "-hex", "32"] => Ok(()),
-        // What a certificate is for.
-        "openssl" if matches!(args[..], ["x509", "-noout", "-ext", "extendedKeyUsage", "-in", file] if file.ends_with(".crt")) => {
-            Ok(())
-        }
         "ln" if matches!(args[..], ["-s" | "-sf", _, _]) => Ok(()),
         "cp" if args.len() == 2 => Ok(()),
         "cd" if args.len() == 1 => Ok(()),
-        "umask" if args == ["077"] => Ok(()),
         "rustup" if args.starts_with(&["target", "add"]) => Ok(()),
         "python3" if args.starts_with(&["-m", "http.server"]) => Ok(()),
         _ => Err(format!(
@@ -667,45 +671,31 @@ fn check_cli(words: &[String]) -> Result<(), String> {
         Commands::Test {
             test,
             api_port,
-            api_token,
+            certs,
             cpus: _,
             output: _,
         } => {
             let spec = test.into_spec(given).map_err(failed)?;
-            crate::commands::test::check(spec, api_port.is_some(), &api_token)
-                .map_err(|f| failed(f.error))?;
-            if api_port.is_some() {
-                api_token.load().map_err(failed)?;
-            }
+            crate::commands::test::check(spec, api_port, certs).map_err(|f| failed(f.error))?;
         }
         Commands::Leader {
-            workers,
+            workers: _,
             test,
             _cpus: _,
             output: _,
-            agents,
-            allow_unencrypted_target_key,
+            certs,
+            files,
             metrics_port,
-            metrics_access,
         } => {
             let spec = test.into_spec(given).map_err(failed)?;
-            let checked = crate::commands::leader::check(
-                spec,
-                &workers,
-                agents,
-                allow_unencrypted_target_key,
-                metrics_port,
-                metrics_access,
-            )
-            .map_err(|f| failed(f.error))?;
-            let is_protected = checked.tls.is_some() || checked.token.is_some();
-            check_workers(&workers, is_protected)?;
+            crate::commands::leader::check(spec, certs, files, metrics_port)
+                .map_err(|f| failed(f.error))?;
         }
         Commands::Agent {
-            listen,
-            access,
-            metrics_access,
+            certs,
+            files,
             exposure,
+            listen: _,
             node_id: _,
             cores: _,
             metrics_port: _,
@@ -716,17 +706,16 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             max_plugin_load_timeout: _,
             max_plugin_call_timeout: _,
         } => {
-            let metrics_token = metrics_access.load().map_err(failed)?;
-            let access = access.load(exposure, metrics_token).map_err(failed)?;
-            check_listen(&access, &listen)?;
+            let certificates = Certificates::new(certs).map_err(failed)?;
+            certificates.agent(files, exposure).map_err(failed)?;
         }
         Commands::LeaderServer {
-            listen,
-            workers,
-            metrics_access,
-            agents,
-            access,
+            certs,
+            files,
+            api_files,
             exposure,
+            listen: _,
+            workers: _,
             results_dir: _,
             max_results: _,
             metrics_port: _,
@@ -734,66 +723,32 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             external_metrics_url: _,
             external_metrics_field: _,
         } => {
-            let metrics_token = metrics_access.load().map_err(failed)?;
-            let access = access
-                .load(exposure, metrics_token.clone())
+            let certificates = Certificates::new(certs).map_err(failed)?;
+            certificates
+                .leader_api(api_files, exposure)
                 .map_err(failed)?;
-            let (tls, token) = agents
-                .load(&workers, metrics_token.as_ref())
-                .map_err(failed)?;
-            check_listen(&access, &listen)?;
-            check_workers(&workers, tls.is_some() || token.is_some())?;
+            certificates.leader(files).map_err(failed)?;
         }
         Commands::Certs(args) => args.check().map_err(failed)?,
     }
     Ok(())
 }
 
-/// Agents without a token or certificates only accept leaders on their machine.
-fn check_workers(workers: &[String], is_protected: bool) -> Result<(), String> {
-    match workers.iter().find(|w| !is_local(w)) {
-        Some(remote) if !is_protected => Err(format!(
-            "the agent {remote} is on another machine, and would not listen for a leader \
-             without a token or certificates"
-        )),
-        _ => Ok(()),
-    }
-}
-
-/// Whether the service would be allowed to listen there.
-fn check_listen(access: &netanvil_serve::Access, listen: &str) -> Result<(), String> {
-    // Any free port will do, what counts is the address.
-    let address = match listen.rsplit_once(':') {
-        Some((host, _)) => format!("{host}:0"),
-        None => "0".into(),
-    };
-    use std::io::ErrorKind::{InvalidInput, PermissionDenied};
-    match access.listen(&address) {
-        // Other errors come from the address not being one of this machine.
-        Err(e) if matches!(e.kind(), PermissionDenied | InvalidInput) => Err(e.to_string()),
-        _ => Ok(()),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // API requests
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Api {
-    Control,
-    Agent,
-    Leader,
-}
-
 /// The services that have a route, and what it needs. A segment in braces stands
 /// for anything, and so does one that the documentation leaves open with `...` or
 /// `<...>`.
-fn services(method: &str, path: &str) -> Vec<(Api, Option<Permission>)> {
+fn services(method: &str, path: &str) -> Vec<(Port, Permission)> {
     let routes = [
-        (Api::Control, netanvil_api::server::route_list()),
-        (Api::Agent, netanvil_agent::server::route_list()),
-        (Api::Leader, netanvil_distributed::leader_api::route_list()),
+        (Port::Test, netanvil_api::server::route_list()),
+        (Port::Agent, netanvil_agent::server::route_list()),
+        (
+            Port::LeaderServer,
+            netanvil_distributed::leader_api::route_list(),
+        ),
     ];
     let is_open = |s: &str| s.starts_with('{') || s.starts_with('<') || s == "...";
     let same = |route: &str| {
@@ -807,15 +762,15 @@ fn services(method: &str, path: &str) -> Vec<(Api, Option<Permission>)> {
     };
     routes
         .iter()
-        .flat_map(|(api, routes)| routes.iter().map(move |route| (*api, route)))
+        .flat_map(|(port, routes)| routes.iter().map(move |route| (*port, route)))
         .filter(|(_, route)| route.method.as_str() == method && same(route.path))
-        .map(|(api, route)| (api, route.permission))
+        .map(|(port, route)| (port, route.permission))
         .collect()
 }
 
 fn check_curl(args: &[&str]) -> Result<(), String> {
-    let (mut method, mut url, mut body) = (None, None, None);
-    let (mut is_json, mut has_token, mut has_certificate) = (false, false, false);
+    let (mut method, mut url, mut body, mut is_json) = (None, None, None, false);
+    let (mut ca, mut certificate, mut key) = (None, None, None);
     let mut args = args.iter();
     while let Some(&arg) = args.next() {
         let mut value = || args.next().copied().ok_or(format!("{arg} needs a value"));
@@ -825,31 +780,35 @@ fn check_curl(args: &[&str]) -> Result<(), String> {
             "-H" => {
                 let header = value()?.to_ascii_lowercase();
                 is_json |= header == "content-type: application/json";
-                has_token |= header.starts_with("authorization: bearer ");
             }
-            "--cert" => has_certificate = value().map(|_| true)?,
-            "--key" | "--cacert" => drop(value()?),
+            "--cacert" => ca = Some(value()?),
+            "--cert" => certificate = Some(value()?),
+            "--key" => key = Some(value()?),
             "-s" | "-sS" | "-f" => {}
             _ if arg.starts_with("http") && url.is_none() => url = Some(arg),
             _ => return Err(format!("the test does not know the curl argument {arg}")),
         }
     }
     let url = url.ok_or("no URL")?;
-    let rest = url.split_once("://").ok_or("no scheme")?.1;
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let rest = url.strip_prefix("https://");
+    let (_, path) = rest.ok_or("no https")?.split_once('/').ok_or("no path")?;
     let path = format!("/{}", path.split('?').next().unwrap_or_default());
     let method = method.unwrap_or(if body.is_some() { "POST" } else { "GET" });
-    let services = services(method, &path);
+    let mut services = services(method, &path);
     if services.is_empty() {
         return Err(format!("no API has {method} {path}"));
     }
-    // Metrics can be for everybody, on a port of their own.
-    let is_open = |needed: &_| matches!(needed, None | Some(Permission::ReadMetrics));
-    let needs_credentials = !services.iter().any(|(_, needed)| is_open(needed));
-    if needs_credentials && !is_local(host) && !has_token && !has_certificate {
-        return Err(format!(
-            "{host} is another machine, where {path} needs a token or a certificate"
-        ));
+    let (Some(_), Some(certificate), Some(key)) = (ca, certificate, key) else {
+        return Err("a service needs --cacert, --cert and --key".into());
+    };
+    // The name of the file says what it is.
+    let name = certificate.strip_suffix(".crt");
+    let name = name.filter(|name| key == format!("{name}.key"));
+    let name = name.ok_or("--cert and --key have to be KIND.crt and KIND.key")?;
+    let kind: Kind = name.rsplit('/').next().unwrap_or_default().parse()?;
+    services.retain(|(port, needed)| port.permissions(kind).contains(needed));
+    if services.is_empty() {
+        return Err(format!("nobody of kind {kind} may use {method} {path}"));
     }
     let Some(body) = body else {
         return match method {
@@ -862,18 +821,18 @@ fn check_curl(args: &[&str]) -> Result<(), String> {
     }
     services
         .iter()
-        .try_for_each(|(api, _)| check_body(*api, &path, body))
+        .try_for_each(|(port, _)| check_body(*port, &path, body))
 }
 
-fn check_body(api: Api, path: &str, body: &str) -> Result<(), String> {
+fn check_body(port: Port, path: &str, body: &str) -> Result<(), String> {
     use netanvil_proto::messages::{
         PushSignalRequest, UpdateControllerRequest, UpdateMetadataRequest, UpdateRateRequest,
         UpdateTargetsRequest,
     };
     let last = path.rsplit('/').next().unwrap_or_default();
-    match (api, last) {
-        (Api::Leader, "tests") => check_json("TestSpec", body),
-        (Api::Agent, "start") => check_json("TestConfig", body),
+    match (port, last) {
+        (Port::LeaderServer, "tests") => check_json("TestSpec", body),
+        (Port::Agent, "start") => check_json("TestConfig", body),
         (_, "rate" | "hold") => {
             let request = parse::<UpdateRateRequest>(body)?;
             request.checked().map(drop).map_err(|e| e.to_string())
@@ -1161,17 +1120,54 @@ fn endpoints_in_the_documentation_exist() {
     report("endpoints do not exist", failures);
 }
 
+/// The tables under "Services and permissions", which are written by hand.
+#[test]
+fn everybody_can_do_what_the_documentation_says() {
+    let text = read("docs/architecture.md");
+    // The last cell of the row that begins with this.
+    let last_cell = |first: &str| {
+        let row = format!("| {first} |");
+        let row = text.lines().find(|line| line.starts_with(&row));
+        let row = row.unwrap_or_else(|| panic!("there is no row for {first}"));
+        let cells: Vec<_> = row.trim_matches(['|', ' ']).split(" | ").collect();
+        let mut kinds: Vec<_> = cells.last().unwrap().split(", ").collect();
+        kinds.sort();
+        kinds.join(", ")
+    };
+    let kinds = |counts: &dyn Fn(Port, Kind) -> bool, ports: &[Port]| {
+        let some = |kind: &&Kind| ports.iter().any(|port| counts(*port, **kind));
+        let some = Kind::ALL.iter().filter(some);
+        let mut kinds: Vec<_> = some.map(|kind| format!("`{kind}`")).collect();
+        kinds.sort();
+        kinds.join(", ")
+    };
+    let ports = [Port::Agent, Port::Test, Port::LeaderServer];
+    let all = Kind::ALL.iter().flat_map(|kind| kind.permissions());
+    for permission in all.collect::<HashSet<_>>() {
+        let has = |port: Port, kind| port.permissions(kind).contains(permission);
+        assert_eq!(
+            last_cell(&format!("`{permission:?}`")),
+            kinds(&has, &ports),
+            "{permission:?}"
+        );
+    }
+    let counts = |port: Port, kind| !port.permissions(kind).is_empty();
+    for (service, port) in [
+        ("`agent`", Port::Agent),
+        ("`leader-server`", Port::LeaderServer),
+        ("`test --api-port`, `leader --metrics-port`", Port::Test),
+    ] {
+        assert_eq!(last_cell(service), kinds(&counts, &[port]), "{service}");
+    }
+}
+
 /// Options that a manual page mentions which are those of another command.
 const OF_ANOTHER_COMMAND: &[(&str, &str, &str)] = &[
     ("man/netanvil-cli-leader.1.scd", "--artifact-dir", "agent"),
     ("man/netanvil-cli-leader.1.scd", "--cpu-layout", "agent"),
     ("man/netanvil-cli-leader.1.scd", "--node-id", "agent"),
-    ("man/netanvil-cli-certs.1.scd", "--tls-ca", "agent"),
-    ("man/netanvil-cli-certs.1.scd", "--tls-cert", "agent"),
-    ("man/netanvil-cli-certs.1.scd", "--tls-key", "agent"),
-    ("man/netanvil-cli-certs.1.scd", "--trusted-san", "agent"),
-    // Of an agent that is started in the examples.
-    ("man/netanvil-cli-certs.1.scd", "--listen", "agent"),
+    // It says who has to be reached by which address.
+    ("man/netanvil-cli-certs.1.scd", "--workers", "leader"),
 ];
 
 fn options(command: &clap::Command) -> BTreeSet<String> {
@@ -1191,7 +1187,9 @@ fn all_options(command: &clap::Command) -> BTreeSet<String> {
 /// The options that a page names, and whether it names a group like `--ramp-*`.
 fn named_options(text: &str) -> BTreeSet<(usize, String, bool)> {
     let mut named = BTreeSet::new();
-    for (i, line) in text.lines().enumerate() {
+    // `check_curl` knows the options of the others.
+    let is_ours = |line: &str| !line.trim_start().starts_with("curl ");
+    for (i, line) in text.lines().enumerate().filter(|(_, line)| is_ours(line)) {
         let line = unescape(line);
         for (start, _) in line.match_indices("--") {
             let before = line[..start].chars().next_back();

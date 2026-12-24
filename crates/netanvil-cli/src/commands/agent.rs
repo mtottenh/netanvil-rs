@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
@@ -6,7 +7,7 @@ use netanvil_agent::AgentServer;
 use netanvil_core::isolation;
 use netanvil_core::placement::{self, CpuClaim};
 
-use crate::access::{announce, explain, AgentAccess, Exposure, Kind, MetricsAccess};
+use crate::access::{self, Certificates, ClusterFiles, Exposure};
 use crate::cpu_args::CpuArgs;
 use crate::output::Failure;
 
@@ -16,8 +17,8 @@ pub fn run(
     node_id: Option<String>,
     cores: usize,
     metrics_port: Option<u16>,
-    access: AgentAccess,
-    metrics_access: MetricsAccess,
+    certs: Option<PathBuf>,
+    files: ClusterFiles,
     exposure: Exposure,
     cpus: CpuArgs,
     isolate_cpus: bool,
@@ -26,9 +27,7 @@ pub fn run(
     max_plugin_call_timeout: Duration,
 ) -> Result<(), Failure> {
     let artifact_dir = exposure.artifact_dir()?;
-    let metrics_token = metrics_access.load()?;
-    let has_metrics_token = metrics_token.is_some();
-    let access = access.load(exposure, metrics_token.clone())?;
+    access::refuse_tokens(&[access::AGENT_TOKEN, access::METRICS_TOKEN])?;
 
     // Before auto-detecting cores: a previous --isolate-cpus run may have
     // confined PID 1, and therefore this process, to one housekeeping core.
@@ -59,6 +58,8 @@ pub fn run(
         tracing::warn!("not isolating CPUs: {problem}");
     }
 
+    let access = Certificates::new(certs)?.agent(files, exposure)?;
+
     tracing::info!(
         cores,
         node_id = node_id.as_deref().unwrap_or("-"),
@@ -66,15 +67,15 @@ pub fn run(
         "starting agent"
     );
     let mut server = AgentServer::new(&listen, cores, node_id, access.clone())
-        .map_err(|e| explain(Kind::Agent, &listen, e))?;
+        .with_context(|| format!("cannot listen on {listen}"))?;
     let addr = server.local_addr().context("no address for the agent")?;
-    announce(Kind::Agent, &listen, addr, &access);
+    tracing::info!(%addr, "agent listening");
 
     if let Some(port) = metrics_port {
         let addr = server
-            .serve_metrics(&port.to_string(), metrics_token)
-            .context(format!("failed to serve metrics on port {port}"))?;
-        MetricsAccess::announce(addr, has_metrics_token);
+            .serve_metrics(&port.to_string(), access)
+            .with_context(|| format!("cannot listen on --metrics-port {port}"))?;
+        tracing::info!(%addr, "metrics listening");
     }
 
     if let Some(dir) = artifact_dir {

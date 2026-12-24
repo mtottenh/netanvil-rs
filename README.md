@@ -69,23 +69,68 @@ NetAnvil can scale a load test across multiple machines. A **leader** node
 orchestrates one or more **agent** nodes, distributing target RPS in proportion
 to each agent's CPU core count and aggregating metrics centrally.
 
-### Running agents
+### Trying it on one machine
 
-An agent runs whatever its leader sends, plugins included, so it only accepts
-others than programs on its own machine if they have a token or a certificate.
-Create a token once and copy it to every machine that takes part:
+Agents, leaders and everybody who uses them prove who they are with certificates
+(mTLS). This makes what you need to try everything on one machine, and prints the
+commands to go on with:
 
 ```sh
-(umask 077; openssl rand -hex 32 > netanvil.token)
+netanvil-cli certs init
 ```
+
+These certificates are of no use on other machines.
+
+### Certificates for a cluster
+
+Whoever has the key of the CA controls the whole cluster. So make it on a machine
+that is neither an agent nor a leader:
+
+```sh
+netanvil-cli certs init --cluster
+```
+
+Every other machine makes its own key, which never leaves it, and a request for a
+certificate:
+
+```sh
+# On each agent, with the names and addresses by which the leader reaches it
+netanvil-cli certs request 10.0.0.2
+# On the leader
+netanvil-cli certs request --as leader
+```
+
+Copy each request to the machine with the CA, under the name of its owner, and sign
+it there. This shows what the certificate will be good for, and asks first:
+
+```sh
+netanvil-cli certs sign 10.0.0.2.csr --as agent
+netanvil-cli certs sign 10.0.0.3.csr --as agent
+netanvil-cli certs sign leader1.csr --as leader --name leader1
+```
+
+Copy each result back to the machine with its key, together with `ca.crt`. The output
+of each command says where to, and netanvil-cli-certs(1) has the details, for example
+on how to renew certificates.
+
+| Kind | Who has it | What it is good for |
+|---|---|---|
+| `agent`, `server` | An agent, and the API of a leader or a test | Clients know that they talk to the right machine |
+| `leader` | The leader | Everything on every agent |
+| `operator` | People and programs that use the API of a leader or a test | Everything there |
+| `signal` | A program that measures something | Sending signals to a running test |
+| `metrics` | Prometheus | Reading metrics |
+
+### Running agents
 
 Start an agent on each worker machine:
 
 ```sh
-netanvil-cli agent --listen 9090 --agent-token-file netanvil.token
+netanvil-cli agent --listen 9090
 ```
 
-Agents expose an HTTP control API and wait for instructions from the leader.
+Agents wait for instructions from a leader. They run whatever it sends, plugins
+included, and nobody else can use them.
 Use `--node-id` to assign a human-readable name (defaults to `hostname:port`),
 `--cores N` to limit the number of I/O worker cores (0 = auto-detect), and
 `--cpu-layout` to choose the CPUs yourself.
@@ -94,7 +139,7 @@ Use `--node-id` to assign a human-readable name (defaults to `hostname:port`),
 
 ```sh
 netanvil-cli leader \
-  --workers 10.0.0.2:9090,10.0.0.3:9090 --agent-token-file netanvil.token \
+  --workers 10.0.0.2:9090,10.0.0.3:9090 \
   --url https://target.example.com \
   --rps 5000 --duration 60s
 ```
@@ -109,20 +154,17 @@ runs the controller and distributes the resulting rate across agents each tick.
 For repeated or API-driven tests, run the leader as a long-lived server:
 
 ```sh
-(umask 077; openssl rand -hex 32 > api.token)
-netanvil-cli leader-server --workers 10.0.0.2:9090,10.0.0.3:9090 \
-  --agent-token-file netanvil.token --api-token-file api.token \
-  --results-dir results
+netanvil-cli leader-server --workers 10.0.0.2:9090,10.0.0.3:9090 --results-dir results
 ```
 
-`api.token` is for those who may submit tests.
-Without it, the API is only available on the machine of the leader.
+Its API needs a certificate, too: `netanvil-cli certs request --as server ADDRESS...`.
+Whoever submits tests gets one with `netanvil-cli certs request --as operator`.
 
 Submit tests via the HTTP API:
 
 ```sh
-curl -X POST http://leader:8080/tests \
-  -H "Authorization: Bearer $(cat api.token)" \
+curl --cacert ca.crt --cert operator.crt --key operator.key \
+  -X POST https://leader:8080/tests \
   -H 'Content-Type: application/json' \
   -d '{"targets":["https://target.example.com"],"duration":"60s","rate":{"type":"Static","rps":5000}}'
 ```
@@ -147,57 +189,8 @@ Key API endpoints:
 | `/agents` | GET | List discovered agents |
 | `/health` | GET | Health check |
 
-### mTLS
-
-A token is sent unencrypted, so whoever can listen on the network can use it. All
-agents share it, so one that was taken over can control the others. Where that
-matters, use mutual TLS instead of it, or in addition:
-
-```sh
-# A CA, certificates for a leader, and for an agent at each of these addresses
-scripts/gen-certs.sh certs 10.0.0.2
-scripts/gen-certs.sh certs 10.0.0.3
-
-# Agent at 10.0.0.2
-netanvil-cli agent --listen 9090 --trusted-san leader \
-  --tls-ca certs/ca.crt --tls-cert certs/agent-10.0.0.2.crt --tls-key certs/agent-10.0.0.2.key
-
-# Leader
-netanvil-cli leader --workers 10.0.0.2:9090,10.0.0.3:9090 \
-  --tls-ca certs/ca.crt --tls-cert certs/leader.crt --tls-key certs/leader.key \
-  --url https://target.example.com --rps 1000 --duration 30s
-```
-
-Copy to each machine only what it needs:
-
-| Machine | Files |
-|---|---|
-| Agent at 10.0.0.2 | `ca.crt`, `agent-10.0.0.2.crt`, `agent-10.0.0.2.key` |
-| Leader | `ca.crt`, `leader.crt`, `leader.key` |
-| Nobody else | `ca.key`, which can make a leader of anybody. Keep it in a safe place, it is needed to add agents |
-
-To add an agent later, run the script again in the same directory with the names
-and addresses of that agent. The other machines keep their files. If an agent can
-be reached by several names, give all of them in one run. With `--new-ca` the
-script replaces everything, after which every machine needs new files; the old
-ones are kept in a subdirectory.
-
-`netanvil-cli certs` makes certificates, too, without the source and `openssl`.
-There, the key of an agent or a leader never leaves its machine. This makes
-everything for a try-out on one machine, and shows how to use it:
-
-```sh
-netanvil-cli certs init
-```
-
-See netanvil-cli-certs(1) for a cluster, and for going on with the CA of the script.
-
-Without TLS, everything in a test is readable on the way to the agents. That
-includes `Authorization` headers and Redis passwords for the target.
-
-The API of `leader-server` has the same options with the prefix `--api-tls-`.
-See [Security](docs/architecture.md#security) for who can do what, tokens for
-Prometheus, and what submitted tests may contain.
+See [Security](docs/architecture.md#security) for who can do what, and what
+submitted tests may contain.
 
 ### Rate distribution
 

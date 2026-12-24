@@ -2,8 +2,7 @@
 //!
 //! A certificate has one mark, `netanvil:KIND:NAME`, which is a URI among its
 //! alternative names. A CA has signed it, so nobody can give himself another
-//! one. `netanvil-certs` makes such certificates; the services do not look at
-//! the mark yet.
+//! one. `netanvil-certs` makes such certificates.
 
 use std::fmt;
 use std::str::FromStr;
@@ -165,15 +164,20 @@ impl Mark {
     /// Who a client is that has this certificate. It has to say that it is for a
     /// client, as `webpki` also accepts one that does not say what it is for.
     pub fn of_client(certificate: &[u8]) -> Result<Self, String> {
-        let mark = Self::read(certificate)?
-            .ok_or("the certificate does not say who has it. One from 'netanvil-cli certs' does")?;
+        let without = |what| {
+            format!(
+                "the certificate does not say {what}. One from 'netanvil-cli certs' does, and \
+                 'certs init --ca' can go on with the same CA"
+            )
+        };
+        let mark = Self::read(certificate)?.ok_or_else(|| without("who has it"))?;
         let certificate = parse(certificate)?;
         let usage = certificate
             .extended_key_usage()
             .map_err(|e| format!("the extended key usage of the certificate: {e}"))?;
         match usage.is_some_and(|usage| usage.value.client_auth) {
             true => Ok(mark),
-            false => Err("the certificate does not say that it is for a client".into()),
+            false => Err(without("that it is for a client")),
         }
     }
 }

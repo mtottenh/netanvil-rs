@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use crate::access::Caller;
 use crate::is_loopback;
 
 #[derive(Debug, Clone, Copy)]
@@ -19,7 +18,7 @@ pub(crate) struct Limits {
     pub connections_per_client: usize,
     /// For all others. They do not take places from those who have proven it.
     pub unproven_connections: usize,
-    /// How long a connection lasts without a successful authentication, and how
+    /// How long a connection lasts without a certificate that counts here, and how
     /// long the head of a request may take in any case.
     pub unproven: Duration,
     pub body: Duration,
@@ -166,7 +165,7 @@ impl Place {
     /// The client has proven who it is, and that is somebody. Returns `false` if
     /// there are too many of its kind already. A connection of a client that can
     /// only look makes room for one that can do more.
-    pub fn prove(&self, caller: Caller, limits: &Limits) -> bool {
+    pub fn prove(&self, can_change: bool, limits: &Limits) -> bool {
         let mut places = self.connections.0.lock().unwrap();
         let Places {
             unproven,
@@ -175,8 +174,7 @@ impl Place {
             ..
         } = &mut *places;
         let is_this = |o: &Open| o.number == self.number;
-        if let Some(known) = proven.iter_mut().find(|o| is_this(o)) {
-            known.can_change |= caller.can_change();
+        if proven.iter().any(is_this) {
             return true;
         }
         let Some(i) = unproven.iter().position(is_this) else {
@@ -188,7 +186,7 @@ impl Place {
         let has_too_many = !is_loopback(client) && count(proven, client) >= limit;
         if has_too_many || proven.len() >= limits.connections {
             let may_go = |o: &Open| {
-                let is_better = caller.can_change() && !o.can_change;
+                let is_better = can_change && !o.can_change;
                 is_better && (!has_too_many || o.client == client)
             };
             if !close_one(proven, random.hash_one(self.number), may_go) {
@@ -196,7 +194,7 @@ impl Place {
             }
         }
         let mut open = unproven.swap_remove(i);
-        open.can_change = caller.can_change();
+        open.can_change = can_change;
         proven.push(open);
         true
     }
@@ -237,10 +235,10 @@ impl Drop for Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Kind;
 
-    const OPERATOR: Caller = Caller::of(&[Kind::Operator]);
-    const METRICS: Caller = Caller::of(&[Kind::Metrics]);
+    // Whether they can change something.
+    const OPERATOR: bool = true;
+    const METRICS: bool = false;
 
     fn small() -> Limits {
         Limits {
@@ -329,9 +327,9 @@ mod tests {
     fn whoever_can_only_look_makes_room_for_others() {
         let limits = small();
         let connections = Connections::default();
-        let admit = |caller| {
+        let admit = |can_change| {
             let slot = connections.admit("127.0.0.1".parse().unwrap(), &limits);
-            let accepted = slot.place.prove(caller, &limits);
+            let accepted = slot.place.prove(can_change, &limits);
             (slot, accepted)
         };
         let metrics: Vec<_> = (0..5).map(|_| admit(METRICS)).collect();
@@ -344,15 +342,15 @@ mod tests {
         assert!(!admit(OPERATOR).1);
     }
 
-    /// Several clients can share a connection, if there is a proxy.
+    /// Each request asks for the place that the handshake has got already.
     #[test]
-    fn a_connection_counts_as_the_best_client_on_it() {
+    fn a_connection_takes_one_place() {
         let limits = small();
         let connections = Connections::default();
         let admit = || connections.admit("127.0.0.1".parse().unwrap(), &limits);
         let slots: Vec<_> = (0..5).map(|_| admit()).collect();
-        for caller in [METRICS, OPERATOR, METRICS] {
-            assert!(slots.iter().all(|slot| slot.place.prove(caller, &limits)));
+        for _ in 0..3 {
+            assert!(slots.iter().all(|slot| slot.place.prove(OPERATOR, &limits)));
         }
         assert!(!admit().place.prove(OPERATOR, &limits));
         assert!(slots.iter().all(is_open));

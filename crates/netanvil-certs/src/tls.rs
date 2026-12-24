@@ -2,11 +2,11 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use netanvil_serve::{Kind, Mark, Usage};
+use netanvil_serve::{Credentials, Kind, Mark, Usage};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{Resumption, WebPkiServerVerifier};
 use rustls::crypto::CryptoProvider;
@@ -14,16 +14,17 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, OtherError,
     RootCertStore, ServerConfig, SignatureScheme,
 };
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-use crate::certificate::{point_in_time, utc};
+use crate::certificate::{addresses, check_addresses, point_in_time, utc};
 use crate::files::{self, Rule};
 use crate::keys::has_passphrase;
-use crate::Error;
+use crate::{Details, Error};
 
 /// What one side of a connection needs, in PEM form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,15 +40,14 @@ impl Files {
     /// For a service of this kind. Nobody can talk to it without a certificate of a
     /// CA that it trusts. What such a client may do is not decided here.
     pub fn server(&self, kind: Kind, now: SystemTime) -> Result<Arc<ServerConfig>, Error> {
-        let Identity { cas, chain, key } = self.read(kind, now)?;
+        let own = self.check(self.read()?, kind, now)?;
         let provider = provider();
-        let clients = Clients::new(cas, &provider).map_err(Error::file(&self.trusted))?;
+        let clients = Clients::new(&own.cas, &provider).map_err(Error::file(&self.trusted))?;
         let mut config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?
             .with_client_cert_verifier(Arc::new(clients))
-            .with_single_cert(chain, key)
-            .map_err(|e| self.unusable(e))?;
+            .with_cert_resolver(Arc::new(SingleCertAndKey::from(own.certificate)));
         // A client that comes back would keep the certificate of its last visit,
         // without another look at it.
         config.session_storage = Arc::new(NoServerSessionStorage {});
@@ -57,121 +57,234 @@ impl Files {
 
     /// For a client of this kind. It only talks to services of the kind `server`
     /// with a certificate of a CA that it trusts.
-    pub fn client(
-        &self,
-        kind: Kind,
-        server: Kind,
-        now: SystemTime,
-    ) -> Result<Arc<ClientConfig>, Error> {
-        let Identity { cas, chain, key } = self.read(kind, now)?;
+    pub fn client(&self, kind: Kind, server: Kind, now: SystemTime) -> Result<Credentials, Error> {
+        let own = self.check(self.read()?, kind, now)?;
         let provider = provider();
-        let servers = Servers::new(server, cas, &provider).map_err(Error::file(&self.trusted))?;
+        let servers = Servers::new(server, &own.cas, &provider);
+        let servers = servers.map_err(Error::file(&self.trusted))?;
         let mut config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(servers))
-            .with_client_auth_cert(chain, key)
-            .map_err(|e| self.unusable(e))?;
+            .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(own.certificate)));
         config.resumption = Resumption::disabled();
-        Ok(Arc::new(config))
-    }
-
-    fn unusable(&self, error: rustls::Error) -> Error {
-        Error::file(&self.key)(match error {
-            rustls::Error::InconsistentKeys(_) => {
-                format!("this is not the key of {}", self.certificate.display())
-            }
-            _ => format!("cannot use this key: {error}"),
+        Ok(Credentials {
+            tls: Arc::new(config),
+            until: own.until,
         })
     }
 
-    /// Read everything. What the other side would not accept is an error that says
-    /// why.
-    fn read(&self, kind: Kind, now: SystemTime) -> Result<Identity, Error> {
+    fn read(&self) -> Result<Content, Error> {
         for path in [&self.trusted, &self.certificate, &self.key] {
             files::check_dir(files::above(path))?;
         }
-        let read_ca = |der| {
-            let validity = Validity::of(&der)?;
-            Ok(TrustedCa { der, validity })
-        };
-        let cas = certificates(&self.trusted)?.into_iter().map(read_ca);
-        let cas: Vec<_> = cas
-            .collect::<Result<_, String>>()
+        Ok(Content {
+            trusted: files::read(&self.trusted, Rule::Trusted)?,
+            certificate: files::read(&self.certificate, Rule::Trusted)?,
+            key: files::read(&self.key, Rule::Secret)?,
+        })
+    }
+
+    /// Whether this can be used. The paths are for errors.
+    pub(crate) fn check(
+        &self,
+        content: Content,
+        kind: Kind,
+        now: SystemTime,
+    ) -> Result<Identity, Error> {
+        let cas = certificates(&content.trusted)
+            .and_then(|all| {
+                all.into_iter()
+                    .map(TrustedCa::read)
+                    .collect::<Result<Vec<_>, _>>()
+            })
             .map_err(Error::file(&self.trusted))?;
         // Others may be there for later, or still.
-        let checked = cas.iter().map(|ca| ca.validity.check("the CA", now));
+        let checked = cas.iter().map(|ca| {
+            let remedy = "everybody needs a certificate of a new CA (netanvil-cli certs init)";
+            ca.validity.check("the CA", now, remedy)
+        });
         checked
             .reduce(|one, other| one.or(other))
             .unwrap_or(Ok(()))
             .map_err(Error::file(&self.trusted))?;
 
-        let chain = certificates(&self.certificate)?;
-        check_own(&chain[0], kind, now).map_err(Error::file(&self.certificate))?;
-        let key = files::read(&self.key, Rule::Secret)?;
-        let key = PrivateKeyDer::from_pem_slice(&key).map_err(|_| {
-            Error::file(&self.key)(match has_passphrase(&key) {
+        let certificate = Error::file(&self.certificate);
+        let chain = certificates(&content.certificate).map_err(&certificate)?;
+        let until = check_own(&chain[0], kind, now).map_err(&certificate)?;
+        let key = PrivateKeyDer::from_pem_slice(&content.key).map_err(|_| {
+            Error::file(&self.key)(match has_passphrase(&content.key) {
                 true => "it has a passphrase, but nobody can be asked for it".into(),
                 false => "there is no private key in it".into(),
             })
         })?;
-        Ok(Identity { cas, chain, key })
+        let certificate = CertifiedKey::from_der(chain, key, &provider()).map_err(|e| {
+            Error::file(&self.key)(match e {
+                rustls::Error::InconsistentKeys(_) => format!(
+                    "this is not the key of {}, which was signed for another request",
+                    self.certificate.display()
+                ),
+                _ => format!("cannot use this key: {e}"),
+            })
+        })?;
+        Ok(Identity {
+            cas,
+            certificate,
+            until,
+        })
     }
 }
 
 /// What is in [`Files`]. It has no `Debug`, because of the key.
-struct Identity {
-    /// At least one.
-    cas: Vec<TrustedCa>,
-    chain: Vec<CertificateDer<'static>>,
-    key: PrivateKeyDer<'static>,
+pub(crate) struct Content {
+    pub trusted: Vec<u8>,
+    pub certificate: Vec<u8>,
+    pub key: Vec<u8>,
 }
 
-struct TrustedCa {
-    der: CertificateDer<'static>,
+/// One side of a connection.
+pub(crate) struct Identity {
+    /// Whom it trusts. At least one.
+    pub cas: Vec<TrustedCa>,
+    /// Its own certificate, with the key.
+    pub certificate: CertifiedKey,
+    /// When that ends.
+    pub until: SystemTime,
+}
+
+pub(crate) struct TrustedCa {
+    pub der: CertificateDer<'static>,
     validity: Validity,
 }
 
-/// All certificates in a file, which are at least one.
-fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, Error> {
-    let pem = files::read(path, Rule::Trusted)?;
-    let all: Result<Vec<_>, _> = CertificateDer::pem_slice_iter(&pem).collect();
+impl TrustedCa {
+    /// With the key of anything else, its owner could sign for others.
+    pub fn read(der: CertificateDer<'static>) -> Result<Self, String> {
+        if !is_ca(&der)? {
+            return Err("there is a certificate in it that is not that of a CA".into());
+        }
+        let validity = Validity::of(&der)?;
+        Ok(Self { der, validity })
+    }
+}
+
+/// Whether a certificate says that its owner may sign others.
+pub(crate) fn is_ca(certificate: &CertificateDer) -> Result<bool, String> {
+    Ok(parse(certificate)?.is_ca())
+}
+
+fn parse<'a>(certificate: &'a CertificateDer) -> Result<X509Certificate<'a>, String> {
+    let (_, certificate) =
+        X509Certificate::from_der(certificate).map_err(|_| "a certificate is damaged")?;
+    Ok(certificate)
+}
+
+/// Whether everybody who trusts these CAs believes a certificate: that of a client,
+/// or of a server at each of its addresses. In the `chain`, those between it and the
+/// CA come after it, if there are any.
+pub(crate) fn believe(
+    cas: &[TrustedCa],
+    chain: &[CertificateDer],
+    details: &Details,
+    now: SystemTime,
+) -> Result<(), String> {
+    let kind = details.mark.kind;
+    // Without an address, there would be nothing to ask for.
+    check_addresses(kind, &details.addresses)?;
+    let (certificate, others) = chain.split_first().ok_or("there is no certificate")?;
+    let now = now
+        .duration_since(UNIX_EPOCH)
+        .map(UnixTime::since_unix_epoch)
+        .map_err(|_| "the clock of this machine is wrong")?;
+    let provider = provider();
+    let verified = match kind.usage() {
+        Usage::Client => {
+            let clients = Clients::new(cas, &provider)?;
+            clients
+                .verify_client_cert(certificate, others, now)
+                .map(drop)
+        }
+        Usage::Server => {
+            let servers = Servers::new(kind, cas, &provider)?;
+            details.addresses.iter().try_for_each(|address| {
+                let name = address.as_server_name();
+                let verified = servers.verify_server_cert(certificate, others, &name, &[], now);
+                verified.map(drop)
+            })
+        }
+    };
+    verified.map_err(|e| match e {
+        rustls::Error::InvalidCertificate(
+            CertificateError::UnknownIssuer | CertificateError::BadSignature,
+        ) => "another CA has signed it".into(),
+        e => e.to_string(),
+    })
+}
+
+/// All certificates in a text, which are at least one.
+pub(crate) fn certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
+    let all: Result<Vec<_>, _> = CertificateDer::pem_slice_iter(pem).collect();
     match all {
         Ok(all) if !all.is_empty() => Ok(all),
-        Ok(_) => Err(Error::file(path)("there is no certificate in it".into())),
-        Err(e) => Err(Error::file(path)(format!("a certificate is damaged: {e}"))),
+        Ok(_) => Err("there is no certificate in it".into()),
+        Err(e) => Err(format!("a certificate is damaged: {e}")),
     }
 }
 
-/// Whether the own certificate is one that the other side accepts.
-fn check_own(certificate: &CertificateDer, kind: Kind, now: SystemTime) -> Result<(), String> {
+/// Whether the other side accepts the own certificate, and until when.
+fn check_own(
+    certificate: &CertificateDer,
+    kind: Kind,
+    now: SystemTime,
+) -> Result<SystemTime, String> {
+    if let Some(mark) = Mark::read(certificate)? {
+        check_kind(&mark, kind).map_err(|wrong| {
+            format!("{wrong}. To ask for one: netanvil-cli certs request --as {kind}")
+        })?;
+    }
     match kind.usage() {
-        Usage::Client => check_kind(&Mark::of_client(certificate)?, kind)?,
+        Usage::Client => drop(Mark::of_client(certificate)?),
         Usage::Server => drop(mark_of_server(certificate, kind)?),
     }
-    Validity::of(certificate)?.check("this certificate", now)
+    let validity = Validity::of(certificate)?;
+    let remedy = "have its request signed again where the CA is. netanvil-cli-certs(1) says how";
+    validity.check("this certificate", now, remedy)?;
+    Ok(validity.until)
 }
 
-/// Who a server of this kind is. With the key of an agent, nobody can pose as
-/// something else at the same address. `None` is an agent whose certificate is from
-/// before there were marks.
+/// Who a server is that should be one of this kind. `None` is an agent whose
+/// certificate is from before there were marks.
 fn mark_of_server(certificate: &CertificateDer, kind: Kind) -> Result<Option<Mark>, String> {
     match Mark::read(certificate)? {
-        Some(mark) => check_kind(&mark, kind).map(|()| Some(mark)),
-        None if kind == Kind::Agent => Ok(None),
-        None => Err(format!(
-            "it does not say that it is of kind {kind}. One from 'netanvil-cli certs' does"
+        None if kind != Kind::Agent => Err(format!(
+            "this certificate does not say that it is of kind {kind}. One from 'netanvil-cli \
+             certs' does"
         )),
+        mark => Ok(mark),
     }
 }
 
+/// What to say about a server that somebody has reached by an address which is not
+/// in its certificate.
+fn not_at(name: &str, certificate: &CertificateDer) -> String {
+    let is_for = match parse(certificate).and_then(|c| addresses(&c)) {
+        Ok(all) if !all.is_empty() => format!("is for {}, and not", crate::list(&all)),
+        _ => "is not".into(),
+    };
+    format!(
+        "its certificate {is_for} for {name}. Reach it by an address in its certificate, or have \
+         one with this address signed for it"
+    )
+}
+
+/// With the key of an agent, nobody can pose as something else at the same address.
 fn check_kind(mark: &Mark, kind: Kind) -> Result<(), String> {
     if mark.kind == kind {
         return Ok(());
     }
     Err(format!(
-        "it is of kind {} ({}), but has to be one of kind {kind}",
+        "this certificate is of kind {} ({}), but has to be one of kind {kind}",
         mark.kind, mark.name
     ))
 }
@@ -185,20 +298,22 @@ struct Validity {
 
 impl Validity {
     fn of(certificate: &CertificateDer) -> Result<Self, String> {
-        let (_, certificate) =
-            X509Certificate::from_der(certificate).map_err(|_| "a certificate is damaged")?;
+        let certificate = parse(certificate)?;
         Ok(Self {
             from: point_in_time(certificate.validity().not_before)?,
             until: point_in_time(certificate.validity().not_after)?,
         })
     }
 
-    fn check(&self, what: &str, now: SystemTime) -> Result<(), String> {
-        if (self.from..self.until).contains(&now) {
-            return Ok(());
-        }
+    /// Say what is wrong. The `remedy` is for one that has ended.
+    fn check(&self, what: &str, now: SystemTime, remedy: &str) -> Result<(), String> {
+        let advice = match now {
+            now if now < self.from => "check the clock of this machine",
+            now if now >= self.until => remedy,
+            _ => return Ok(()),
+        };
         Err(format!(
-            "{what} is valid from {} until {}, but here it is {}",
+            "{what} is valid from {} until {}, but here it is {}: {advice}",
             utc(self.from),
             utc(self.until),
             utc(now)
@@ -235,13 +350,13 @@ struct Trusted<V: ?Sized>(Vec<(Validity, Arc<V>)>);
 
 impl<V: ?Sized> Trusted<V> {
     fn new<E: fmt::Display>(
-        cas: Vec<TrustedCa>,
+        cas: &[TrustedCa],
         verifier: impl Fn(Arc<RootCertStore>) -> Result<Arc<V>, E>,
     ) -> Result<Self, String> {
-        let each = cas.into_iter().map(|ca| {
+        let each = cas.iter().map(|ca| {
             let mut roots = RootCertStore::empty();
             roots
-                .add(ca.der)
+                .add(ca.der.clone())
                 .map_err(|e| format!("this CA cannot be used: {e}"))?;
             let verifier = verifier(Arc::new(roots));
             let verifier = verifier.map_err(|e| format!("this CA cannot be used: {e}"))?;
@@ -286,7 +401,7 @@ struct Clients {
 }
 
 impl Clients {
-    fn new(cas: Vec<TrustedCa>, provider: &Arc<CryptoProvider>) -> Result<Self, String> {
+    fn new(cas: &[TrustedCa], provider: &Arc<CryptoProvider>) -> Result<Self, String> {
         let trusted: Trusted<dyn ClientCertVerifier> = Trusted::new(cas, |roots| {
             WebPkiClientVerifier::builder_with_provider(roots, provider.clone()).build()
         })?;
@@ -358,11 +473,7 @@ struct Servers {
 }
 
 impl Servers {
-    fn new(
-        kind: Kind,
-        cas: Vec<TrustedCa>,
-        provider: &Arc<CryptoProvider>,
-    ) -> Result<Self, String> {
+    fn new(kind: Kind, cas: &[TrustedCa], provider: &Arc<CryptoProvider>) -> Result<Self, String> {
         Ok(Self {
             kind,
             trusted: Trusted::new(cas, |roots| {
@@ -373,15 +484,16 @@ impl Servers {
     }
 
     fn check_mark(&self, certificate: &CertificateDer, name: &str) -> Result<(), String> {
-        let mark = mark_of_server(certificate, self.kind)
-            .map_err(|e| format!("the certificate of {name}: {e}"))?;
-        if mark.is_none() && self.unmarked.lock().unwrap().insert(name.into()) {
-            tracing::warn!(
-                "the certificate of {name} only says that it is for this address, and not that it \
-                 is for an agent. One from 'netanvil-cli certs' says both"
-            );
-        }
-        Ok(())
+        let Some(mark) = mark_of_server(certificate, self.kind)? else {
+            if self.unmarked.lock().unwrap().insert(name.into()) {
+                tracing::warn!(
+                    "the certificate of {name} only says that it is for this address, and not \
+                     that it is for an agent. One from 'netanvil-cli certs' says both"
+                );
+            }
+            return Ok(());
+        };
+        check_kind(&mark, self.kind)
     }
 }
 
@@ -391,10 +503,16 @@ impl fmt::Debug for Servers {
     }
 }
 
-/// For `rustls`, which has no error for this.
+/// For what `rustls` has no error, or none that helps.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-struct WrongKind(String);
+struct WrongServer(String);
+
+impl From<WrongServer> for rustls::Error {
+    fn from(why: WrongServer) -> Self {
+        OtherError(Arc::new(why)).into()
+    }
+}
 
 impl ServerCertVerifier for Servers {
     fn verify_server_cert(
@@ -405,11 +523,17 @@ impl ServerCertVerifier for Servers {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        let name = server_name.to_str();
         let verified = self.trusted.verify(now, |ca| {
             ca.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        });
+        let verified = verified.map_err(|e| match e {
+            rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            ) => WrongServer(not_at(&name, end_entity)).into(),
+            e => e,
         })?;
-        self.check_mark(end_entity, &server_name.to_str())
-            .map_err(|e| OtherError(Arc::new(WrongKind(e))))?;
+        self.check_mark(end_entity, &name).map_err(WrongServer)?;
         Ok(verified)
     }
 

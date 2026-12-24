@@ -5,21 +5,24 @@ mod common;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::*;
 use netanvil_certs::{Ca, Files, Scope};
 use netanvil_serve::Kind;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, SanType};
+use rustls::client::ResolvesClientCert;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::sign::CertifiedKey;
 use rustls::time_provider::TimeProvider;
 use rustls::version::{TLS12, TLS13};
 use rustls::{
     ClientConfig, ClientConnection, ConnectionCommon, HandshakeKind, RootCertStore, ServerConfig,
-    ServerConnection, SideData, SupportedProtocolVersion,
+    ServerConnection, SideData, SignatureScheme, SupportedProtocolVersion,
 };
+use x509_parser::prelude::{FromDer, X509Certificate};
 use ExtendedKeyUsagePurpose::{ClientAuth, ServerAuth};
 
 /// A clock that stands still.
@@ -41,7 +44,7 @@ fn server_at(files: &Files, kind: Kind, time: SystemTime) -> Arc<ServerConfig> {
 }
 
 fn client_at(files: &Files, kind: Kind, server: Kind, time: SystemTime) -> Arc<ClientConfig> {
-    let mut config = (*files.client(kind, server, now()).unwrap()).clone();
+    let mut config = (*files.client(kind, server, now()).unwrap().tls).clone();
     config.time_provider = Arc::new(At(time));
     config.into()
 }
@@ -200,9 +203,22 @@ fn a_leader_and_an_agent_know_each_other() {
         let seen = connected.client.peer_certificates().map(<[_]>::to_vec);
         assert_eq!(seen, of(Kind::Agent));
     }
-    let error = connect(&leader, &agent, "agent.example").err().unwrap();
-    assert!(error.starts_with("client: "), "{error}");
-    assert!(error.contains("agent.example"), "{error}");
+    for address in ["agent.example", "10.0.0.2"] {
+        let error = connect(&leader, &agent, address).err().unwrap();
+        assert!(error.starts_with("client: "), "{error}");
+        let expected = format!("is for localhost, 127.0.0.1, ::1, and not for {address}. Reach it");
+        assert!(error.contains(&expected), "{error}");
+    }
+    // One without any, as it was usual once.
+    let mut old = params(&[], &[ServerAuth]);
+    old.subject_alt_names.clear();
+    let old = Forger::with(&machine).files_of("old", old);
+    let error = connect(&leader, &self::agent(&old), "localhost");
+    let error = error.err().unwrap();
+    assert!(
+        error.contains("certificate is not for localhost"),
+        "{error}"
+    );
 }
 
 /// Whatever it says about itself.
@@ -261,6 +277,35 @@ fn a_service_wants_a_certificate_of_its_ca() {
     }
 }
 
+/// So that a browser only offers those that would do.
+#[test]
+fn a_service_says_whose_certificates_it_wants() {
+    #[derive(Debug, Default)]
+    struct Asked(Mutex<Vec<Vec<u8>>>);
+
+    impl ResolvesClientCert for Asked {
+        fn resolve(&self, cas: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+            let mut asked = self.0.lock().unwrap();
+            asked.extend(cas.iter().map(|ca| ca.to_vec()));
+            None
+        }
+
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    let machine = Machine::new(Scope::ThisMachine, &[Kind::Agent]);
+    let agent = agent(&machine.dir.files(Kind::Agent));
+    let asked = Arc::new(Asked::default());
+    let mut client = (*anybody(&machine, None)).clone();
+    client.client_auth_cert_resolver = asked.clone();
+    assert!(connect(&client.into(), &agent, "localhost").is_err());
+    let ca = machine.trusted();
+    let (_, ca) = X509Certificate::from_der(&ca).unwrap();
+    assert_eq!(*asked.0.lock().unwrap(), [ca.subject().as_raw()]);
+}
+
 /// With the key of an agent, nobody can pose as a leader at the same address.
 #[test]
 fn a_client_wants_a_server_of_the_right_kind() {
@@ -315,13 +360,14 @@ fn a_ca_that_has_ended_vouches_for_nobody() {
         [by_agent, connect(&leader, &agent, "localhost").map(drop)]
     };
     assert_eq!(connect_at(end - DAY / 2), [Ok(()), Ok(())]);
-    for time in [end, end + DAY] {
+    for (time, reason) in [
+        (start - DAY, "not valid yet"),
+        (end, "expired"),
+        (end + DAY, "expired"),
+    ] {
         for (refused, side) in connect_at(time).into_iter().zip(["server: ", "client: "]) {
             let error = refused.unwrap_err();
-            assert!(
-                error.starts_with(side) && error.contains("expired"),
-                "{error}"
-            );
+            assert!(error.starts_with(side) && error.contains(reason), "{error}");
         }
     }
 
@@ -332,6 +378,7 @@ fn a_ca_that_has_ended_vouches_for_nobody() {
         let together = orders.map(|i| both[i].clone()).concat();
         write(&new.dir.trusted(), &together);
         let files = new.dir.files(Kind::Agent);
+        assert!(files.server(Kind::Agent, end + DAY).is_ok());
         for (time, is_good) in [(end - DAY / 2, true), (end + DAY, false)] {
             let agent = server_at(&files, Kind::Agent, time);
             let new_leader = leader(&new.dir.files(Kind::Leader));
@@ -369,6 +416,14 @@ fn nothing_is_kept_of_an_earlier_session() {
         assert_eq!(kinds(&ours), [HandshakeKind::Full, HandshakeKind::Full]);
         assert_eq!(kinds(&usual), [HandshakeKind::Full, HandshakeKind::Resumed]);
     }
+    // Nor does a leader look at a certificate only once.
+    let leader = leader(&machine.dir.files(Kind::Leader));
+    for _ in 0..2 {
+        let mut connected = connect(&leader, &usual, "localhost").unwrap();
+        transfer(&mut connected.server, &mut connected.client).unwrap();
+        let kind = connected.client.handshake_kind();
+        assert_eq!(kind, Some(HandshakeKind::Full));
+    }
 }
 
 #[test]
@@ -398,6 +453,16 @@ fn what_cannot_work_is_said_at_the_start() {
     let secret = path("secret", secret);
     let open = path("open", &std::fs::read_to_string(&good.key).unwrap());
     std::fs::set_permissions(&open, PermissionsExt::from_mode(0o644)).unwrap();
+    // Everybody can change these.
+    let [any_ca, any_certificate] = [
+        ("any-ca", &good.trusted),
+        ("any-certificate", &good.certificate),
+    ]
+    .map(|(name, from)| {
+        let path = path(name, &std::fs::read_to_string(from).unwrap());
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o666)).unwrap();
+        path
+    });
     let mut ended = params(&["netanvil:agent:a"], &[ServerAuth]);
     ended.not_before = (now() - 2 * DAY).into();
     ended.not_after = (now() - DAY).into();
@@ -420,10 +485,17 @@ fn what_cannot_work_is_said_at_the_start() {
         (trust(&empty), "empty", "no certificate in it"),
         (trust(&damaged), "damaged", "is damaged"),
         (trust(&nonsense), "nonsense", "is damaged"),
+        (trust(&good.certificate), "agent.crt", "not that of a CA"),
         (
             trust(&ended_ca.dir.trusted()),
             "ca.crt",
             "the CA is valid from",
+        ),
+        (trust(&any_ca), "any-ca", "others can change it"),
+        (
+            show(&any_certificate),
+            "any-certificate",
+            "others can change it",
         ),
         (show(&missing), "missing", "No such file"),
         (show(&empty), "empty", "no certificate in it"),

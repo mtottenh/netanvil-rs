@@ -7,13 +7,16 @@ use std::process::Command;
 
 use common::OutputInTime;
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing::machine;
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording;
 use serde_json::Value;
 
 #[test]
 fn a_test_whose_plugin_does_not_stop_has_a_result_but_does_not_pass() {
     netanvil_plugin::watchdog::set_interrupting(false);
-    let agent = AgentServer::new("127.0.0.1:0", 1, None, Default::default()).unwrap();
+    let access = machine().access(Kind::Agent);
+    let agent = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
     let workers = agent.local_addr().unwrap().to_string();
     std::thread::spawn(move || agent.run());
     let dir = tempfile::tempdir().unwrap();
@@ -35,6 +38,7 @@ fn a_test_whose_plugin_does_not_stop_has_a_result_but_does_not_pass() {
         .args(["--rps", "20", "--duration", "3s", "--output", "json"])
         // How long everybody waits for the thread.
         .args(["--drain-timeout", "0s", "--plugin-load-timeout", "2s"])
+        .env("NETANVIL_CERTS", machine().dir().path())
         .env("RUST_LOG", "off")
         .output_in_time()
         .unwrap();

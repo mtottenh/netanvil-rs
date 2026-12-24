@@ -1,4 +1,5 @@
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -52,21 +53,20 @@ enum Commands {
         #[command(flatten)]
         output: output::OutputArgs,
 
-        /// Enable HTTP control API on this port (e.g. 8080). Allows mid-test
-        /// rate changes, target updates, and live metrics via curl. Only
-        /// reachable from this machine unless a token is configured.
+        /// Enable HTTP control API on this port (e.g. 8080), on all interfaces.
+        /// Allows mid-test rate changes, target updates, and live metrics via
+        /// curl, to those who have a certificate.
         #[arg(long)]
         api_port: Option<u16>,
 
-        #[command(flatten)]
-        api_token: access::ApiToken,
+        #[arg(long, value_name = "DIR", requires = "api_port", help = access::help_on_places())]
+        certs: Option<PathBuf>,
     },
 
     /// Run as a remotely controllable agent node
     Agent {
         /// Address to listen on: a port (9090) or addr:port (10.0.0.2:9090).
-        /// When only a port is given, binds to all interfaces if a token or
-        /// certificates are configured, and to 127.0.0.1 otherwise.
+        /// When only a port is given, binds to all interfaces.
         #[arg(long, default_value = "9090")]
         listen: String,
 
@@ -99,18 +99,16 @@ enum Commands {
         #[arg(long, value_name = "DURATION", default_value = "5s", value_parser = parse_duration)]
         max_plugin_call_timeout: Duration,
 
-        /// Plain HTTP port for Prometheus metrics scraping, on all interfaces.
-        /// When running with mTLS, Prometheus can scrape this port
-        /// without client certificates. Only serves metrics. Requires the
-        /// metrics token if there is one.
+        /// Another port for Prometheus metrics scraping, on all interfaces.
+        /// Only serves metrics. Clients need a certificate there as well.
         #[arg(long)]
         metrics_port: Option<u16>,
 
-        #[command(flatten)]
-        access: access::AgentAccess,
+        #[arg(long, value_name = "DIR", help = access::help_on_places())]
+        certs: Option<PathBuf>,
 
         #[command(flatten)]
-        metrics_access: access::MetricsAccess,
+        files: access::ClusterFiles,
 
         #[command(flatten)]
         exposure: access::Exposure,
@@ -141,29 +139,23 @@ enum Commands {
         #[command(flatten)]
         output: output::OutputArgs,
 
+        #[arg(long, value_name = "DIR", help = access::help_on_places())]
+        certs: Option<PathBuf>,
+
         #[command(flatten)]
-        agents: access::AgentCredentials,
+        files: access::ClusterFiles,
 
-        /// Send the private key of --target-key to the agents even if the
-        /// connections to them are not encrypted (no --tls-ca, --tls-cert and
-        /// --tls-key), so that anyone on the network can read it
-        #[arg(long)]
-        allow_unencrypted_target_key: bool,
-
-        /// Port for the leader's Prometheus metrics endpoint.
-        /// Exposes aggregated metrics at /metrics/prometheus for single-target scraping.
+        /// Port for the leader's Prometheus metrics endpoint, on all interfaces.
+        /// Exposes aggregated metrics at /metrics/prometheus for single-target
+        /// scraping, to clients with a certificate.
         #[arg(long)]
         metrics_port: Option<u16>,
-
-        #[command(flatten)]
-        metrics_access: access::MetricsAccess,
     },
 
     /// Run as a persistent leader daemon with HTTP API and test queue
     LeaderServer {
         /// Listen address of the HTTP API: a port (8080) or addr:port.
-        /// When only a port is given, binds to all interfaces if a token or
-        /// certificates are configured, and to 127.0.0.1 otherwise.
+        /// When only a port is given, binds to all interfaces.
         #[arg(long, default_value = "8080")]
         listen: String,
 
@@ -179,20 +171,20 @@ enum Commands {
         #[arg(long, default_value = "100")]
         max_results: usize,
 
-        /// Port for the dedicated Prometheus metrics endpoint.
+        /// Port for the dedicated Prometheus metrics endpoint, on all interfaces.
         /// Exposes the same aggregated metrics as one-shot mode,
         /// so Prometheus config is identical regardless of leader mode.
         #[arg(long)]
         metrics_port: Option<u16>,
 
-        #[command(flatten)]
-        metrics_access: access::MetricsAccess,
+        #[arg(long, value_name = "DIR", help = access::help_on_places())]
+        certs: Option<PathBuf>,
 
         #[command(flatten)]
-        agents: access::AgentCredentials,
+        files: access::ClusterFiles,
 
         #[command(flatten)]
-        access: access::ApiAccess,
+        api_files: access::ApiFiles,
 
         #[command(flatten)]
         exposure: access::Exposure,
@@ -211,7 +203,7 @@ enum Commands {
         external_metrics_field: Option<String>,
     },
 
-    /// Make certificates for agents and leaders
+    /// Make the certificates that every service and its clients need
     Certs(commands::certs::Args),
 }
 
@@ -263,6 +255,10 @@ fn main() -> ExitCode {
     let (cli, matches) = match parsed {
         Ok(parsed) => parsed,
         Err(e) => {
+            let e = match access::about_old_option(&e) {
+                Some(text) => Cli::command().error(e.kind(), text),
+                None => e,
+            };
             // Includes --help and --version, which are no errors.
             let _ = e.print();
             if !e.use_stderr() {
@@ -321,13 +317,13 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             cpus,
             output,
             api_port,
-            api_token,
+            certs,
         } => commands::test::run(
             test.into_spec(given).map_err(Failure::usage)?,
             cpus,
             output,
             api_port,
-            api_token,
+            certs,
         ),
 
         Commands::Agent {
@@ -339,8 +335,8 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             max_plugin_load_timeout,
             max_plugin_call_timeout,
             metrics_port,
-            access,
-            metrics_access,
+            certs,
+            files,
             exposure,
             cpus,
             isolate_cpus,
@@ -353,8 +349,8 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
                 node_id,
                 cores,
                 metrics_port,
-                access,
-                metrics_access,
+                certs,
+                files,
                 exposure,
                 cpus,
                 isolate_cpus,
@@ -370,18 +366,16 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             test,
             _cpus: _,
             output,
-            agents,
-            allow_unencrypted_target_key,
+            certs,
+            files,
             metrics_port,
-            metrics_access,
         } => commands::leader::run(
             workers,
             test.into_spec(given).map_err(Failure::usage)?,
             output,
-            agents,
-            allow_unencrypted_target_key,
+            certs,
+            files,
             metrics_port,
-            metrics_access,
         ),
 
         Commands::LeaderServer {
@@ -390,9 +384,9 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             results_dir,
             max_results,
             metrics_port,
-            metrics_access,
-            agents,
-            access,
+            certs,
+            files,
+            api_files,
             exposure,
             no_submitted_metrics_url,
             external_metrics_url,
@@ -404,9 +398,9 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
                 results_dir,
                 max_results,
                 metrics_port,
-                metrics_access,
-                agents,
-                access,
+                certs,
+                files,
+                api_files,
                 exposure,
                 no_submitted_metrics_url,
                 external_metrics_url,
@@ -485,17 +479,13 @@ mod tests {
         let cli = Cli::command();
         for (name, own) in [
             ("test", &["output"][..]),
-            ("test", &["api_port", "api_token_file"]),
+            ("test", &["api_port", "certs"]),
             ("test", &["cpu_layout"]),
             // Only to say where it belongs.
             ("leader", &["cpu_layout"]),
             ("leader", &["output"]),
             ("leader", &["workers", "tls_ca", "tls_cert", "tls_key"]),
-            (
-                "leader",
-                &["agent_token_file", "allow_unencrypted_target_key"],
-            ),
-            ("leader", &["metrics_port", "metrics_token_file"]),
+            ("leader", &["metrics_port", "certs"]),
         ] {
             let command = cli.find_subcommand(name).unwrap();
             let all = options(command);
@@ -507,7 +497,7 @@ mod tests {
         let count = |name| options(cli.find_subcommand(name).unwrap()).len() - shared.len();
         assert_eq!(
             (count("test"), count("leader")),
-            (4, 10),
+            (4, 8),
             "a new option of its own?"
         );
     }
@@ -515,5 +505,95 @@ mod tests {
     #[test]
     fn the_commands_are_consistent() {
         Cli::command().debug_assert();
+    }
+
+    /// Whether these arguments are accepted, or what is said about them. `T` stands
+    /// for a target and `W` for a list of agents.
+    fn parse(line: &str) -> Result<(), clap::Error> {
+        let words = line.split(' ').flat_map(|word| match word {
+            "T" => vec!["--url", "http://t/"],
+            "W" => vec!["--workers", "a:1"],
+            word => vec![word],
+        });
+        let words = ["netanvil-cli"].into_iter().chain(words);
+        Cli::try_parse_from(words).map(drop)
+    }
+
+    #[test]
+    fn files_of_certificates_are_given_together() {
+        for (command, prefix) in [
+            ("agent", "tls"),
+            ("leader W T", "tls"),
+            ("leader-server W", "tls"),
+            ("leader-server W", "api-tls"),
+        ] {
+            for given in 0..8 {
+                let names = ["ca", "cert", "key"].map(|name| format!("--{prefix}-{name}"));
+                let is_given = |i: usize| given & (1 << i) != 0;
+                let options: String = (0..3)
+                    .filter(|i| is_given(*i))
+                    .map(|i| format!(" {} x.pem", names[i]))
+                    .collect();
+                match parse(&format!("{command}{options}")) {
+                    Ok(()) => assert!(given == 0 || given == 7, "{command}{options}"),
+                    Err(e) => {
+                        // Only what is missing is named, apart from the usage.
+                        let error = e.to_string();
+                        let (error, _) = error.split_once("Usage:").unwrap();
+                        for (i, name) in names.iter().enumerate() {
+                            let named = error.contains(&format!(" {name} "));
+                            assert_eq!(named, !is_given(i), "{command}{options}: {error}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(parse("test T --api-port 1 --certs x").is_ok());
+        assert!(parse("test T --certs x").is_err(), "it has no effect");
+    }
+
+    /// Whoever upgrades finds out what to do.
+    #[test]
+    fn options_that_are_gone_say_what_there_is_instead() {
+        let services = ["agent", "leader-server W"];
+        let leaders = ["leader W T", "leader-server W"];
+        for (option, commands, advice) in [
+            (
+                "--agent-token-file x",
+                &["agent", "leader W T"][..],
+                "certs",
+            ),
+            ("--agent-token-file=x", &leaders, "certs"),
+            (
+                "--api-token-file x",
+                &["test T", "leader-server W"],
+                "certs",
+            ),
+            ("--metrics-token-file x", &["leader W T"], "certs"),
+            ("--metrics-token-file x", &services, "certs"),
+            (
+                "--allow-unauthenticated-remote-control",
+                &services,
+                "certs init",
+            ),
+            ("--trusted-san x", &["agent"], "--as leader"),
+            ("--api-trusted-san=x", &["leader-server W"], "--as operator"),
+            (
+                "--allow-unencrypted-target-key",
+                &["leader W T"],
+                "are encrypted",
+            ),
+        ] {
+            for command in commands {
+                let line = format!("{command} {option}");
+                let said = access::about_old_option(&parse(&line).unwrap_err());
+                let said = said.unwrap_or_else(|| panic!("nothing about {line}"));
+                assert!(said.contains(advice), "{line}: {said}");
+            }
+        }
+        for other in ["agent --unknown", "agent --listen", "agent --cores x"] {
+            let error = parse(other).unwrap_err();
+            assert_eq!(access::about_old_option(&error), None, "{other}");
+        }
     }
 }

@@ -11,11 +11,10 @@ use netanvil_distributed::{
     CancelResult, LeaderMetricsState, NotSent, QueueConfig, ResultStore, TestId, TestInfo,
     TestQueue, TestSpec, TestStatus,
 };
-use netanvil_serve::{Kind, Token};
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
     PluginConfig, PluginType, RateConfig, ResponseSignalConfig, SubmissionPolicy, TestConfig,
-    TlsClientConfig,
 };
 
 /// Every test has a spinning timer thread at real-time priority. If there are few
@@ -54,6 +53,17 @@ fn run_scheduler(queue: &TestQueue, agents: &[&str]) {
     std::mem::forget(kill);
 }
 
+fn queue_config(agents: &[&str]) -> QueueConfig {
+    QueueConfig {
+        workers: agents.iter().map(|a| a.to_string()).collect(),
+        credentials: testing::client(Kind::Leader, Kind::Agent),
+        external_metrics_url: None,
+        external_metrics_field: None,
+        agents: Arc::new(Mutex::new(Vec::new())),
+        leader_metrics: LeaderMetricsState::new(),
+    }
+}
+
 /// The scheduler ends like a process that is killed as soon as something is
 /// sent: whatever it was doing is not finished.
 fn run_until_killed(
@@ -63,29 +73,7 @@ fn run_until_killed(
     tokio::sync::oneshot::Sender<()>,
     std::thread::JoinHandle<()>,
 ) {
-    run_with(queue, queue_config(agents))
-}
-
-fn queue_config(agents: &[&str]) -> QueueConfig {
-    QueueConfig {
-        workers: agents.iter().map(|a| a.to_string()).collect(),
-        tls: Some(testing::client(Kind::Leader, Kind::Agent)),
-        token: None,
-        allow_unencrypted_target_key: false,
-        external_metrics_url: None,
-        external_metrics_field: None,
-        agents: Arc::new(Mutex::new(Vec::new())),
-        leader_metrics: LeaderMetricsState::new(),
-    }
-}
-
-fn run_with(
-    queue: &TestQueue,
-    config: QueueConfig,
-) -> (
-    tokio::sync::oneshot::Sender<()>,
-    std::thread::JoinHandle<()>,
-) {
+    let config = queue_config(agents);
     let (kill, killed) = tokio::sync::oneshot::channel();
     let scheduler = queue.clone();
     let thread = std::thread::spawn(move || {
@@ -138,7 +126,7 @@ fn steps(steps: &[(u64, f64)]) -> RateConfig {
 /// Somebody else with the certificate of a leader.
 fn another_client() -> reqwest::Client {
     let certificate = testing::client(Kind::Leader, Kind::Agent);
-    let client = reqwest::Client::builder().use_preconfigured_tls((*certificate).clone());
+    let client = reqwest::Client::builder().use_preconfigured_tls((*certificate.tls).clone());
     client.no_proxy().build().unwrap()
 }
 
@@ -631,41 +619,6 @@ fn the_leader_judges_the_result_of_all_agents() {
         let actual = verdict.criteria[1].actual;
         assert_eq!(actual, Some(result.total_requests as f64));
     }
-}
-
-#[test]
-fn a_leader_does_not_send_private_keys_unencrypted() {
-    let agent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    agent.set_nonblocking(true).unwrap();
-    let addr = agent.local_addr().unwrap().to_string();
-    let dir = tempfile::tempdir().unwrap();
-    let leader = open_queue(dir.path());
-    let mut test = config(&recording::http(), RateConfig::Static { rps: 1.0 });
-    test.targets = vec!["https://127.0.0.1:1/".into()];
-    let key = "-----BEGIN PRIVATE KEY-----\nexample";
-    let cert = "-----BEGIN CERTIFICATE-----\nexample";
-    test.tls_client = Some(TlsClientConfig {
-        client_cert: Some(cert.into()),
-        client_key: Some(key.into()),
-        ..Default::default()
-    });
-    let id = leader.enqueue_config(test, "key".into()).unwrap();
-    // A token does not hide anything.
-    let token = Token::new("example-for-agents").unwrap();
-    let queue_config = QueueConfig {
-        tls: None,
-        token: Some(token),
-        ..queue_config(&[&addr])
-    };
-    std::mem::forget(run_with(&leader, queue_config).0);
-    let info = wait_for(&leader, &id);
-    assert_eq!(info.status, TestStatus::Failed);
-    let error = info.error.unwrap();
-    assert!(
-        error.contains("unencrypted") && !error.contains("example"),
-        "{error}"
-    );
-    assert!(agent.accept().is_err(), "the agent was contacted");
 }
 
 #[test]

@@ -11,7 +11,7 @@ netanvil-cli-agent - run a remotely controllable netanvil agent node
 # DESCRIPTION
 
 Runs the node as a worker that accepts test commands from a netanvil leader
-over HTTP. The agent exposes an RPC-style API used by *netanvil-cli-leader*(1)
+over HTTPS. The agent exposes an RPC-style API used by *netanvil-cli-leader*(1)
 and *netanvil-cli-leader-server*(1) to start/stop tests, push plugins, and
 stream metrics.
 
@@ -30,18 +30,16 @@ A test that was started by hand, with *POST /test/start*, can be changed while i
 sends requests. The endpoints are those of the control API of *netanvil-cli-test*(1).
 Without such a test, they are refused with status 409.
 
-Whoever controls an agent can run code and generate load on its machine. An
-agent without credentials therefore only accepts connections from its own
-machine. To accept a leader elsewhere, give both of them a token or certificates,
-see *AUTHENTICATION*.
+Whoever controls an agent can run code and generate load on its machine. So an
+agent does not start without certificates, and only obeys clients with one for a
+leader. See *CERTIFICATES*.
 
 # OPTIONS
 
 *--listen* _ADDR_
 	Listen address: a bare port (_9090_) or _addr:port_ (_10.0.0.2:9090_).
-	When only a port is given, the agent binds to all interfaces if a token
-	or certificates are configured, and to _127.0.0.1_ otherwise. Another
-	address than a loopback one is an error without them. Default: _9090_.
+	When only a port is given, the agent binds to all interfaces. Default:
+	_9090_.
 
 *--node-id* _ID_
 	Human-readable identifier for metrics labels and logging. Must be
@@ -110,100 +108,67 @@ see *AUTHENTICATION*.
 	then names of new files in it, which are removed if the test does not
 	start. Without this option, tests that have one are refused.
 
-# AUTHENTICATION
+# CERTIFICATES
 
-With a token, a leader has to know the same secret. It is sent unencrypted, so
-whoever can listen on the network can use it. An agent that was taken over can
-use it to control all others with the same token. Certificates have neither
-problem. Create a token with:
+Leader and agent show each other a certificate, and the connection is encrypted
+(mTLS). *netanvil-cli-certs*(1) makes these certificates. The agent has the
+certificate _agent.crt_ with the key _agent.key_, and accepts clients whose
+certificate is signed by the CA in _ca.crt_ and says that they are
 
-	(umask 077; openssl rand -hex 32 > netanvil.token)
+- a _leader_, which can do everything here except reading metrics, or
+- for _metrics_, which can do only that.
 
-With certificates (mTLS), leader and agent authenticate each other and the
-connection is encrypted. *netanvil-cli-certs*(1) and *scripts/gen-certs.sh* in the
-source create some, and more when agents are added later. If
-both are configured, a leader needs both.
+Everybody else is refused, also with a certificate of the same CA. So the key of
+one agent is of no use at another, and people need the API of a leader, which
+records what they do. The certificates of *netanvil-cli-certs*(1) are read at the start.
+Restart the agent for new ones.
 
-*--agent-token-file* _PATH_
-	File with the token, which has at least 16 characters. Without this
-	option, the environment variable _NETANVIL_AGENT_TOKEN_ is used if it is
-	set.
+*--certs* _DIR_
+	Directory with these files. The default is the one in the variable
+	_NETANVIL_CERTS_, or else the first of these that exists:
+	_~/.config/netanvil_ and _/etc/netanvil_.
 
-*--allow-unauthenticated-remote-control*
-	Accept anybody who can reach the listen address. Only for networks where
-	you trust everybody.
+*--tls-ca* _PATH_, *--tls-cert* _PATH_, *--tls-key* _PATH_
+	CA, certificate and key (PEM) if they have other names or are somewhere
+	else. It is an error if only some of the three are given.
 
 *--allowed-host* _NAMES_
-	Comma-separated list of names by which clients address this agent. As a
-	protection against web pages, an agent without credentials refuses
-	requests to other names than _localhost_ and that of the machine. IP
-	addresses are always accepted. Web pages from these hosts may use the
-	agent. Requests that came through a proxy are refused as well.
-
-mTLS needs all three of *--tls-ca*, *--tls-cert*, and *--tls-key*. It is an error
-if only some of them are given.
-
-*--tls-ca* _PATH_
-	Path to the CA certificate PEM. Used to verify leader certificates.
-
-*--tls-cert* _PATH_
-	Path to this agent's certificate PEM.
-
-*--tls-key* _PATH_
-	Path to this agent's private key PEM.
-
-*--trusted-san* _NAMES_
-	Comma-separated list of names in leader certificates. Only clients whose
-	certificate is for one of these host names or IP addresses may use
-	the agent. The case of host names does not matter; there are no
-	wildcards, and names of other kinds in the certificate do not count.
-	Without this option, every certificate of the CA is good for that, unless
-	it is for servers only. Requires TLS to be enabled. Example value:
-	_leader.test.example.com,backup-leader.test.example.com_. Not for
-	certificates of *netanvil-cli-certs*(1), which have no such names. If that
-	command has made the CA, all of them are for servers only, except those for
-	leaders.
+	Comma-separated list of host names. Web pages from these hosts may use the
+	agent from the browser of somebody with a certificate for it. All others
+	are refused.
 
 # METRICS OPTIONS
 
 *--metrics-port* _PORT_
-	Plain HTTP port for Prometheus metrics scraping, on all interfaces.
-	Exposes only _/metrics_ and _/metrics/prometheus_, to everybody unless
-	there is a metrics token. They show the ID of this agent, which contains
-	its host name unless *--node-id* is used. Omit to disable.
-
-*--metrics-token-file* _PATH_
-	File with a token that is only good for reading metrics, on both ports.
-	Without this option, the environment variable _NETANVIL_METRICS_TOKEN_ is
-	used if it is set. It must differ from the token of the agent.
+	Another port for Prometheus, on all interfaces, with nothing but
+	_/metrics_ and _/metrics/prometheus_. Clients need a certificate for
+	_metrics_ here as well. Omit to disable.
 
 # ENVIRONMENT
 
-*NETANVIL_AGENT_TOKEN*, *NETANVIL_METRICS_TOKEN*
-	Tokens, if the options for their files are not used.
-	Prefer the file: all child processes inherit the variable, and
-	service managers and crash reports show it.
+*NETANVIL_CERTS*
+	Directory with the certificates if there is no *--certs*.
 
 *RUST_LOG*
 	Log verbosity. See *netanvil-cli*(1).
 
 # EXAMPLES
 
-Agent for a leader on the same machine, default port:
+Agent on the default port, with certificates from one of the usual directories:
 
 	netanvil-cli agent
 
 Agent on a specific interface with 16 workers:
 
-	netanvil-cli agent --listen 10.0.0.2:9090 --agent-token-file netanvil.token --cores 16 --isolate-cpus
+	netanvil-cli agent --listen 10.0.0.2:9090 --cores 16 --isolate-cpus
 
-Agent with mTLS and a Prometheus scrape port:
+Agent with a port of its own for Prometheus:
 
-	netanvil-cli agent --listen 0.0.0.0:9090 --tls-ca /etc/netanvil/ca.pem --tls-cert /etc/netanvil/agent.pem --tls-key /etc/netanvil/agent.key --trusted-san leader.internal --metrics-port 9100
+	netanvil-cli agent --metrics-port 9100
 
 Under a typical systemd unit, _ExecStart_ would be:
 
-	/usr/bin/netanvil-cli agent --listen 0.0.0.0:9090 --isolate-cpus --tls-ca /etc/netanvil/ca.pem --tls-cert /etc/netanvil/agent.pem --tls-key /etc/netanvil/agent.key --trusted-san leader.internal
+	/usr/bin/netanvil-cli agent --certs /etc/netanvil --isolate-cpus
 
 # SEE ALSO
 

@@ -22,7 +22,8 @@ fn alone() -> MutexGuard<'static, ()> {
 
 struct Agent {
     url: String,
-    client: reqwest::blocking::Client,
+    leader: reqwest::blocking::Client,
+    monitoring: reqwest::blocking::Client,
     /// `at_ms` of the latest report, which every request confirms.
     heard: Cell<u64>,
 }
@@ -32,14 +33,20 @@ fn start_agent() -> Agent {
     let server = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
     let url = format!("https://{}", server.local_addr().unwrap());
     std::thread::spawn(move || server.run());
-    let certificate = testing::client(Kind::Leader, Kind::Agent);
-    let client = reqwest::blocking::Client::builder()
-        .use_preconfigured_tls((*certificate).clone())
-        .no_proxy()
-        .build()
-        .unwrap();
-    let heard = Cell::new(0);
-    Agent { url, client, heard }
+    let client = |kind| {
+        let certificate = testing::client(kind, Kind::Agent);
+        reqwest::blocking::Client::builder()
+            .use_preconfigured_tls((*certificate.tls).clone())
+            .no_proxy()
+            .build()
+            .unwrap()
+    };
+    Agent {
+        url,
+        leader: client(Kind::Leader),
+        monitoring: client(Kind::Metrics),
+        heard: Cell::new(0),
+    }
 }
 
 fn test_ref(id: &str) -> TestRef {
@@ -52,7 +59,7 @@ fn test_ref(id: &str) -> TestRef {
 impl Agent {
     fn send(&self, method: &str, path: &str, body: &impl Serialize) -> (u16, Value) {
         let reply = self
-            .client
+            .leader
             .request(method.parse().unwrap(), format!("{}{path}", self.url))
             .json(body)
             .send()
@@ -161,7 +168,7 @@ impl Agent {
     /// Every counter that Prometheus sees, histograms included.
     fn counters(&self) -> BTreeMap<String, f64> {
         let url = format!("{}/metrics/prometheus", self.url);
-        let text = self.client.get(url).send().unwrap().text().unwrap();
+        let text = self.monitoring.get(url).send().unwrap().text().unwrap();
         let samples = text.lines().filter(|line| !line.starts_with('#'));
         samples
             .map(|line| line.rsplit_once(' ').unwrap())
@@ -171,7 +178,7 @@ impl Agent {
     }
 
     fn is_idle(&self) -> bool {
-        let info = self.client.get(format!("{}/info", self.url)).send();
+        let info = self.leader.get(format!("{}/info", self.url)).send();
         let info: Value = info.unwrap().json().unwrap();
         info["state"] == "Idle"
     }
@@ -632,7 +639,7 @@ fn a_leader_of_another_version_is_told() {
         error.contains("9.9.9") && error.contains(RELEASE),
         "{error}"
     );
-    let info = agent.client.get(format!("{}/info", agent.url)).send();
+    let info = agent.leader.get(format!("{}/info", agent.url)).send();
     let info: NodeDescription = info.unwrap().json().unwrap();
     assert_eq!(info.protocol_version, PROTOCOL_VERSION);
     assert!(!info.instance.is_empty());
@@ -797,7 +804,7 @@ fn an_agent_says_whose_test_it_is_busy_with() {
     let _alone = alone();
     let (agent, server) = (start_agent(), recording::http());
     let busy_with = || {
-        let info = agent.client.get(format!("{}/info", agent.url)).send();
+        let info = agent.leader.get(format!("{}/info", agent.url)).send();
         let info: NodeDescription = info.unwrap().json().unwrap();
         info.busy_with
     };

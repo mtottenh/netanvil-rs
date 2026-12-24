@@ -2511,7 +2511,6 @@ dependencies = [
  "netanvil-serve",
  "netanvil-test-servers",
  "netanvil-types",
- "rcgen",
  "reqwest",
  "rustls",
  "serde",
@@ -2700,8 +2699,6 @@ version = "0.1.36"
 dependencies = [
  "netanvil-metrics",
  "netanvil-types",
- "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "utoipa",
@@ -2763,7 +2760,6 @@ name = "netanvil-serve"
 version = "0.1.36"
 dependencies = [
  "axum",
- "hostname",
  "hyper",
  "hyper-util",
  "libc",
@@ -2771,8 +2767,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "subtle",
- "tempfile",
  "tokio",
  "tokio-rustls",
  "tower",

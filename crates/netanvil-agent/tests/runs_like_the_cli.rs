@@ -37,7 +37,7 @@ impl Agent {
         std::thread::spawn(move || server.run());
         let certificate = testing::client(Kind::Leader, Kind::Agent);
         let client = reqwest::blocking::Client::builder()
-            .use_preconfigured_tls((*certificate).clone())
+            .use_preconfigured_tls((*certificate.tls).clone())
             .no_proxy()
             .timeout(Duration::from_secs(60))
             .build()

@@ -125,9 +125,7 @@ fn on_a_cluster(config: TestConfig, load: Load, push: bool) -> Seen {
     });
     let queue_config = QueueConfig {
         workers: agents.collect(),
-        tls: Some(testing::client(Kind::Leader, Kind::Agent)),
-        token: None,
-        allow_unencrypted_target_key: false,
+        credentials: testing::client(Kind::Leader, Kind::Agent),
         external_metrics_url: None,
         external_metrics_field: None,
         agents: Default::default(),

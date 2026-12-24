@@ -37,4 +37,3 @@ tokio = { workspace = true, features = ["test-util", "macros"] }
 axum = { workspace = true }
 tracing-subscriber = { workspace = true }
 tempfile = "3"
-rcgen = "0.13"

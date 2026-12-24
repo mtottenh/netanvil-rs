@@ -24,6 +24,7 @@ mod error;
 mod health;
 mod oneshot;
 mod pool;
+mod ports;
 mod reader;
 mod reclaim;
 mod reuse;

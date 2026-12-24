@@ -1178,31 +1178,35 @@ fn steps_while_polling(due_in_ms: &[u64]) -> (Vec<Duration>, Duration) {
     let last_before = |due: &Instant| steps.iter().rev().find(|step| *step < due).copied();
     let waits = due[1..]
         .iter()
-        .map(|due| last_before(due).map_or(Duration::MAX, |step| *due - step))
+        .map(|due| last_before(due).map_or(Duration::from_secs(1), |step| *due - step))
         .collect();
     let polled = snapshots.iter().map(|s| s.spin_ns).sum();
     (waits, Duration::from_nanos(polled))
 }
 
-/// A worker polls for the last 50 us before a request is due, at first. That must
-/// not keep responses waiting. A run in which it did not poll for long enough says
-/// nothing, so there is another one.
+/// A worker polls before a request is due, for as long as is left after it woke up.
+/// That must not keep responses waiting. If it did, the other task could make its
+/// last step only before the polling, so each wait would be as long as that. With
+/// shorter ones, some steps came in between, however fast the machine is.
+///
+/// If the thread loses its CPU, either can be longer by chance. So there are up to
+/// 200 runs, and a few of them have to be good: a worker that blocks had one at
+/// most, and one that does not had more than 40.
 #[test]
 #[cfg(target_os = "linux")]
 fn completions_are_handled_while_the_worker_polls_for_a_due_time() {
     // So soon that no shortage of CPUs can have stopped it from polling.
     let due_in_ms = [2, 3, 4, 5, 6, 7, 8];
+    let mut good = 0;
     let mut seen = Vec::new();
     for _ in 0..200 {
-        let (mut waits, polled) = steps_while_polling(&due_in_ms);
-        waits.sort();
-        let typical = waits[waits.len() / 2];
-        // If the worker had blocked for all this time, most waits would be longer.
-        let share = polled / due_in_ms.len() as u32;
-        if share > Duration::from_micros(35) && typical < Duration::from_micros(15) {
+        let (waits, polled) = steps_while_polling(&due_in_ms);
+        let waited: Duration = waits.iter().sum();
+        good += u32::from(waited < polled * 2 / 3);
+        if good == 8 {
             return;
         }
-        seen.push((share, typical));
+        seen.push((polled, waited));
     }
     panic!("other tasks waited, or this machine is too busy to tell: {seen:?}");
 }

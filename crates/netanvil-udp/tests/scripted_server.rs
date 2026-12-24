@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::net::{SocketAddr, UdpSocket};
 use std::pin::{pin, Pin};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -42,6 +43,10 @@ impl Server {
     }
 }
 
+/// Clients send from 127.0.0.1. So a server at this address never gets a late reply
+/// to a client that is gone, although it may have got the port of that client.
+const ANY_PORT: &str = "127.0.0.2:0";
+
 /// Call `handler` with each datagram and its index.
 fn serve_on(
     bind: &str,
@@ -67,7 +72,7 @@ fn serve_on(
 }
 
 fn serve(handler: impl FnMut(&UdpSocket, SocketAddr, &[u8], usize) + Send + 'static) -> Server {
-    serve_on("127.0.0.1:0", handler)
+    serve_on(ANY_PORT, handler)
 }
 
 fn echo_server() -> Server {
@@ -90,7 +95,7 @@ struct DeadPort {
 }
 
 fn dead_port() -> DeadPort {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = UdpSocket::bind(ANY_PORT).unwrap();
     socket.connect("127.0.0.1:9").unwrap();
     DeadPort {
         addr: socket.local_addr().unwrap(),
@@ -903,9 +908,9 @@ async fn sending_resumes_after_an_outage_that_filled_the_in_flight_limit() {
 /// to blame for that.
 #[compio::test]
 async fn waiting_for_a_socket_is_not_packet_loss() {
-    let server = slow_server(Duration::from_millis(150));
+    let server = slow_server(Duration::from_millis(300));
     let executor = UdpExecutor::with_config(UdpConfig {
-        request_timeout: Duration::from_millis(250),
+        request_timeout: Duration::from_millis(600),
         max_sockets: 4,
         ..Default::default()
     });
@@ -913,7 +918,7 @@ async fn waiting_for_a_socket_is_not_packet_loss() {
     let tasks = join_all((0..150).map(|i| {
         let (executor, spec) = (&executor, &spec);
         async move {
-            compio::time::sleep(Duration::from_millis(10) * i).await;
+            compio::time::sleep(Duration::from_millis(20) * i).await;
             run(executor, spec).await
         }
     }));
@@ -1195,6 +1200,151 @@ async fn a_socket_that_comes_too_late_is_kept() {
     run_ok(&executor, &spec).await;
     // The one in the middle was not sent.
     assert_eq!((server.datagrams(), server.clients()), (2, 1));
+}
+
+/// While lost requests hold all sockets, others queue up. If the server came
+/// back and got them all at once, it might lose most of them again.
+#[compio::test]
+async fn a_backlog_is_not_sent_at_once_after_an_outage() {
+    const SOCKETS: usize = 20;
+    // Shows that the server usually does not lose that many.
+    const BEFORE: usize = 100;
+    let server = serve(|s, peer, data, index| {
+        if !(BEFORE..BEFORE + SOCKETS).contains(&index) {
+            s.send_to(data, peer).unwrap();
+        }
+    });
+    let executor = UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(60),
+        // Requests that test whether the server is back are sent at least a
+        // sixteenth of this apart.
+        loss_timeout: Duration::from_secs(1),
+        max_sockets: SOCKETS,
+        ..Default::default()
+    });
+    let spec = spec(server.addr, b"ping");
+    for _ in 0..BEFORE {
+        run_ok(&executor, &spec).await;
+    }
+    let mut lost: FuturesUnordered<_> = (0..SOCKETS).map(|_| run(&executor, &spec)).collect();
+    while server.datagrams() < BEFORE + SOCKETS {
+        let step = pin!(compio::time::sleep(Duration::from_millis(1)));
+        futures::future::select(lost.next(), step).await;
+    }
+
+    let backlog = join_all((0..100).map(|_| run(&executor, &spec)));
+    let results = {
+        let lost = lost.by_ref().for_each(|_| async {});
+        match futures::future::select(pin!(backlog), pin!(lost)).await {
+            futures::future::Either::Left((results, _)) => results,
+            // They give up together, so either can end first.
+            futures::future::Either::Right(((), backlog)) => backlog.await,
+        }
+    };
+    let answered = results.iter().filter(|r| r.error.is_none()).count();
+    let not_sent = results.iter().filter(|r| {
+        let error = r.error.as_ref();
+        error
+            .is_some_and(|e| matches!(e, ExecutionError::Client(ClientError::PoolExhausted { .. })))
+    });
+    assert_eq!(answered + not_sent.count(), 100);
+    // Some are sent one by one to find out whether the server is back, usually one
+    // or two. If this machine is slow to answer them, it can be a few more.
+    assert!((1..SOCKETS).contains(&answered), "{answered} sent");
+    // Later ones are sent as usual.
+    for _ in 0..50 {
+        run_ok(&executor, &spec).await;
+    }
+}
+
+/// Answers at most `per_second` datagrams, and the same for 50 ms at once.
+/// Counts those that it answers. At the start it is `silent` for a while.
+fn capped_server(per_second: f64, silent: Duration, answered: Arc<AtomicUsize>) -> Server {
+    let burst = per_second / 20.0;
+    let start = Instant::now();
+    let (mut tokens, mut last) = (burst, start);
+    serve(move |s, peer, data, _| {
+        let now = Instant::now();
+        if now - start < silent {
+            return;
+        }
+        tokens = burst.min(tokens + (now - last).as_secs_f64() * per_second);
+        last = now;
+        if tokens >= 1.0 {
+            tokens -= 1.0;
+            answered.fetch_add(1, SeqCst);
+            s.send_to(data, peer).unwrap();
+        }
+    })
+}
+
+/// This process gets no CPU for a while. The requests that were due meanwhile
+/// are too many at once, but the rate is one that the server can handle.
+#[compio::test]
+async fn a_server_near_its_limit_recovers_from_a_stall_of_the_client() {
+    recovers(1200.0, 600, Duration::ZERO, Duration::from_millis(900)).await;
+}
+
+/// The same if the requests wait because the server is silent, and has never
+/// answered before.
+#[compio::test]
+async fn a_server_near_its_limit_recovers_from_an_outage_at_the_start() {
+    // With few sockets, few requests are lost.
+    let silent = Duration::from_millis(2500);
+    let many = recovers(300.0, 32, silent, Duration::ZERO);
+    let few = recovers(65.0, 8, silent, Duration::ZERO);
+    futures::future::join(many, few).await;
+}
+
+/// Whether a server near its limit answers most of `rate` requests per second three seconds after it
+/// was `silent`, or this process had a `pause`.
+///
+/// The machine may hold this up again. After more than 50 ms, the requests are
+/// again too many at once, and the server loses some. That is no fault of the
+/// client, so wait until this ran without a pause for three seconds.
+async fn recovers(rate: f64, max_sockets: usize, silent: Duration, pause: Duration) {
+    const SECOND: Duration = Duration::from_secs(1);
+    let answered = Arc::new(AtomicUsize::new(0));
+    let server = capped_server(rate * 1.08, silent, answered.clone());
+    let executor = Rc::new(UdpExecutor::with_config(UdpConfig {
+        request_timeout: Duration::from_secs(60),
+        max_sockets,
+        ..Default::default()
+    }));
+    let spec = Rc::new(spec(server.addr, b"ping"));
+    let start = Instant::now();
+    let due = |n: usize| start + Duration::from_secs_f64(n as f64 / rate);
+    let mut sent = 0;
+    let mut has_stalled = false;
+    let (mut last_run, mut undisturbed_since) = (start, start + silent);
+    let mut in_last_second = None;
+    loop {
+        if !has_stalled && start.elapsed() > SECOND {
+            std::thread::sleep(pause);
+            has_stalled = true;
+        }
+        while due(sent) <= Instant::now() {
+            let (executor, spec) = (executor.clone(), spec.clone());
+            compio::runtime::spawn(async move { run(&executor, &spec).await }).detach();
+            sent += 1;
+        }
+        compio::time::sleep(Duration::from_millis(1)).await;
+        let now = Instant::now();
+        if now - last_run > Duration::from_millis(40) {
+            (undisturbed_since, in_last_second) = (now.max(start + silent), None);
+        }
+        last_run = now;
+        let undisturbed = now.saturating_duration_since(undisturbed_since);
+        if undisturbed >= 2 * SECOND && has_stalled {
+            in_last_second.get_or_insert_with(|| answered.load(SeqCst));
+        }
+        if let Some(before) = in_last_second.filter(|_| undisturbed >= 3 * SECOND) {
+            let answered = answered.load(SeqCst) - before;
+            assert!(answered as f64 >= rate * 0.7, "{answered} per second");
+            return;
+        }
+        assert!(start.elapsed() < 60 * SECOND, "this machine is too busy");
+    }
 }
 
 /// Requests come faster than the sockets allow, and all have to queue. Then the

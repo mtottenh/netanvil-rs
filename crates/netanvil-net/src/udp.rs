@@ -1,6 +1,7 @@
 //! Sockets for UDP requests that need one of their own.
 
 use std::cell::Cell;
+use std::io;
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::rc::Rc;
@@ -15,10 +16,17 @@ use crate::connect::{close_socket, ConnectOptions};
 use crate::error::classify_connect;
 use crate::health::{probe_datagram, SocketState};
 use crate::pool::{Checkout, Closing, Lease, Pool, PoolConfig, Reusable};
+use crate::ports::{is_recently_closed, note_closed};
 use crate::reclaim::{Reclaimer, Waiting};
 
 /// Fits the usual limit of 1024 file descriptors on machines with a few cores.
 pub const DEFAULT_MAX_SOCKETS: usize = 128;
+
+/// How many ports to look at for one that was not in use recently. If sockets are
+/// opened and closed so fast that nearly all were, that only costs time, so there
+/// are fewer tries after each failure.
+const PORT_TRIES: usize = 8;
+const MIN_PORT_TRIES: usize = 2;
 
 /// Largest datagram UDP can carry.
 pub const MAX_DATAGRAM: usize = 65535;
@@ -26,6 +34,7 @@ pub const MAX_DATAGRAM: usize = 65535;
 /// A connected UDP socket for one request at a time.
 pub struct ExclusiveSocket {
     pub socket: UdpSocket,
+    port: u16,
     /// The requests to the same target that wait for a reply.
     pub waiting: Rc<Waiting>,
     surplus_replies: Rc<Cell<u64>>,
@@ -42,6 +51,7 @@ impl Reusable for ExclusiveSocket {
     }
 
     fn close(self) -> Option<Closing> {
+        note_closed(self.port);
         close_socket(self.socket)
     }
 }
@@ -56,6 +66,7 @@ pub struct UdpSockets {
     reclaimer: Reclaimer,
     loss_timeout: Duration,
     surplus_replies: Rc<Cell<u64>>,
+    port_tries: Cell<usize>,
 }
 
 impl UdpSockets {
@@ -76,6 +87,7 @@ impl UdpSockets {
             reclaimer: Reclaimer::new(loss_timeout),
             loss_timeout,
             surplus_replies: Rc::default(),
+            port_tries: Cell::new(PORT_TRIES),
         }
     }
 
@@ -97,7 +109,9 @@ impl UdpSockets {
     /// Get a socket that no other request uses, waiting for one if necessary.
     ///
     /// Fails with [`ClientError::PoolExhausted`] if that took so long that a
-    /// reply is not to be expected before the request times out.
+    /// reply is not to be expected before the request times out, or if so many
+    /// requests have piled up behind lost ones that the target could not cope
+    /// with all of them at once.
     pub async fn acquire(
         &self,
         target: SocketAddr,
@@ -107,12 +121,41 @@ impl UdpSockets {
             Checkout::Reused(lease) => return Ok(lease),
             Checkout::Vacant(vacancy) => vacancy,
         };
-        let socket = self.connect.udp_socket(target);
+        let (socket, port) = self.open(target).map_err(classify_connect)?;
         Ok(vacancy.fill(ExclusiveSocket {
-            socket: socket.map_err(classify_connect)?,
+            socket,
+            port,
             waiting: self.reclaimer.waiting(target),
             surplus_replies: self.surplus_replies.clone(),
         }))
+    }
+
+    /// A new socket. If another one with the same port was closed recently, a late
+    /// reply to that would be taken for the reply to the next request on this.
+    fn open(&self, target: SocketAddr) -> io::Result<(UdpSocket, u16)> {
+        let open = || -> io::Result<_> {
+            let socket = self.connect.udp_socket(target)?;
+            let port = socket.local_addr()?.port();
+            Ok((socket, port))
+        };
+        let mut found = open()?;
+        if !is_recently_closed(found.1) {
+            return Ok(found);
+        }
+        // The kernel would offer them again if they were closed at once.
+        let tries = self.port_tries.get();
+        let mut rejected = Vec::with_capacity(tries);
+        for _ in 1..tries {
+            // Without another port or file, the first one has to do.
+            let Ok(other) = open() else { break };
+            rejected.push(std::mem::replace(&mut found, other));
+            if !is_recently_closed(found.1) {
+                self.port_tries.set(PORT_TRIES.min(2 * tries));
+                return Ok(found);
+            }
+        }
+        self.port_tries.set(MIN_PORT_TRIES.max(tries / 2));
+        Ok(found)
     }
 
     /// A reply arrived, so it may be clear by now that others will not. Give
@@ -160,7 +203,7 @@ impl UdpSockets {
             let until = start + patience * self.loss_timeout;
             if let Ok(checkout) = timeout_at(until, acquire.as_mut()).await {
                 attempt.dequeued();
-                if attempt.can_be_answered(&requests) {
+                if attempt.can_be_answered(&requests) && !requests.turns_away(start) {
                     if requests.selects_sample(attempt.timeout(), Instant::now()) {
                         self.pool.serve_newest_next(&target);
                     }
@@ -174,5 +217,36 @@ impl UdpSockets {
             waiting = self.pool.waiting();
         }
         Err(ClientError::PoolExhausted { limit }.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[compio::test]
+    async fn new_sockets_avoid_ports_that_were_closed_recently() {
+        for port in (1..=u16::MAX).step_by(2) {
+            note_closed(port);
+        }
+        let sockets = UdpSockets::new(Default::default(), 0, Duration::from_secs(1));
+        // As after failures. It has to search longer again now.
+        sockets.port_tries.set(MIN_PORT_TRIES);
+        let open = |_| sockets.open("127.0.0.1:9".parse().unwrap()).unwrap();
+        let opened: Vec<_> = (0..200).map(open).collect();
+        // Half of them if it did not look.
+        let avoided = opened.iter().filter(|(_, port)| port % 2 == 1).count();
+        assert!(avoided < 30, "{avoided}");
+    }
+
+    #[compio::test]
+    async fn a_closed_socket_is_noted() {
+        let sockets = UdpSockets::new(Default::default(), 0, Duration::from_secs(1));
+        let target = "127.0.0.1:9".parse().unwrap();
+        let attempt = Attempt::start();
+        let mut lease = sockets.acquire(target, &attempt).await.unwrap();
+        let port = lease.conn().socket.local_addr().unwrap().port();
+        drop(lease);
+        assert!(is_recently_closed(port));
     }
 }

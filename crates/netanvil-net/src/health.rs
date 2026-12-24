@@ -7,7 +7,7 @@ use std::os::fd::{AsRawFd, RawFd};
 pub enum SocketState {
     /// Nothing to read, no pending error.
     Quiet,
-    /// Unread data (for UDP, a datagram).
+    /// Unread data, or a datagram.
     Readable,
     /// Closed by the peer, or carrying a pending error.
     Dead,
@@ -20,6 +20,16 @@ pub enum SocketState {
 pub fn probe(socket: &impl AsRawFd) -> SocketState {
     match peek(socket.as_raw_fd()) {
         Ok(0) => SocketState::Dead,
+        Ok(_) => SocketState::Readable,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => SocketState::Quiet,
+        Err(_) => SocketState::Dead,
+    }
+}
+
+/// The same for a UDP socket, where a datagram can be empty and nothing says
+/// that the peer is gone.
+pub fn probe_datagram(socket: &impl AsRawFd) -> SocketState {
+    match peek(socket.as_raw_fd()) {
         Ok(_) => SocketState::Readable,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => SocketState::Quiet,
         Err(_) => SocketState::Dead,

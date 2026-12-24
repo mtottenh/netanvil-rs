@@ -30,7 +30,7 @@ Multiple *--url* arguments select round-robin across targets.
 	sent as it is.
 
 *--http-version* _VERSION_
-	_1.1_ (default), _2_ (h2 over TLS), _2c_ (h2 cleartext), or _auto_ (ALPN
+	_1.1_, _2_ (h2 over TLS), _2c_ (h2 cleartext), or _auto_ (ALPN
 	negotiation). Default: _1.1_. With _2_, a server that does not agree to
 	HTTP/2 is an error. All HTTP/2 requests of a core to one target share a
 	connection.
@@ -40,7 +40,9 @@ Multiple *--url* arguments select round-robin across targets.
 	_-H 'Authorization: Bearer abc123'_.
 
 *--connection-policy* _POLICY_
-	_keepalive_ (default): reuse connections across requests. _always-new_:
+	Default: _keepalive_.
+
+	_keepalive_: reuse connections across requests. _always-new_:
 	open a fresh connection per request and close it afterwards. _no-reuse_:
 	open a fresh connection per request and leave the old ones open, which
 	needs a high file descriptor limit and cannot be combined with
@@ -61,7 +63,7 @@ Multiple *--url* arguments select round-robin across targets.
 	- _uniform:50,200_
 	- _normal:100,20_ (mean, stddev)
 
-	Omit for unlimited lifetime. The last request on an HTTP/1.1 connection
+	Default: unlimited. The last request on an HTTP/1.1 connection
 	has a _Connection: close_ header. HTTP/2 requests share a connection until
 	it has carried this many, and later ones share the next. A connection
 	carries fewer if *--persistent-ratio* is below _1_, if the server closes
@@ -83,8 +85,8 @@ Multiple *--url* arguments select round-robin across targets.
 	Compare the body of each response with its Content-MD5 header.
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _5s_ for UDP and DNS, where a lost
-	datagram leaves nothing else to end the request, otherwise _30s_.
+	Per-request timeout. Default: _30s_ for HTTP, TCP and Redis, _5s_ for
+	UDP and DNS. With these two, nothing else tells that a datagram got lost.
 
 *--connect-timeout* _DURATION_
 	Limit on opening a connection: name resolution, TCP connect and TLS
@@ -100,8 +102,8 @@ Multiple *--url* arguments select round-robin across targets.
 
 *--dns-mode* _MODE_
 	Which addresses of the target to connect to: _v4_ or _v6_ only, or
-	_prefer-v4_ or _prefer-v6_ to try those first. Default: all, in the
-	order of the resolver.
+	_prefer-v4_ or _prefer-v6_ to try those first. Default: as resolved
+	(all, in the order of the resolver).
 
 *--target-ca* _PATH_
 	PEM file with the CA certificates to trust for https:// targets, instead
@@ -314,9 +316,9 @@ from the test.
 
 *--udp-max-sockets* _N_
 	Maximum number of sockets per core with _raw_ matching. Default: the
-	core's share of half the open files limit (*ulimit -n*) or of nine tenths
-	of the local ports (_net.ipv4.ip_local_port_range_), whichever is less, at
-	most 4096.
+	core's share of half the open files limit or of nine tenths of the local
+	ports, at most _4096_ (see *ulimit -n* and
+	_net.ipv4.ip\_local\_port\_range_). Whichever is less counts.
 
 *--udp-loss-timeout* _DURATION_
 	How long a request can count on getting its reply when there is no room
@@ -390,7 +392,9 @@ body of the requests.
 TCP targets support pluggable framing:
 
 *--framing* _MODE_
-	- *raw*: no framing (default). A response ends after as many bytes as
+	Default: _raw_.
+
+	- *raw*: no framing. A response ends after as many bytes as
 	  were sent, so this only suits echo servers.
 	- *length-prefix:1*, *length-prefix:2*, *length-prefix:4*: prefix each
 	  frame with a big-endian length of 1, 2, or 4 bytes.
@@ -403,7 +407,7 @@ TCP targets support pluggable framing:
 
 *--delimiter* _BYTES_
 	Delimiter for *delimiter* framing. Backslash escapes accepted
-	(_\r\n_, _\n_, _\0_). Default: _\r\n_.
+	(_\\r\\n_, _\\n_, _\\0_). Default: _\\r\\n_.
 
 # SIZE DISTRIBUTIONS
 

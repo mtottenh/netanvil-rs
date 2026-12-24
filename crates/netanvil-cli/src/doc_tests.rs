@@ -4,7 +4,9 @@
 //! - Every example command goes through the parser of its program and through
 //!   what that program checks before it does anything on the network.
 //! - Every option of a command is in its manual page, and every option in a
-//!   manual page exists.
+//!   manual page exists. The default that a page gives for an option is that of
+//!   the program, and so are the limits that are
+//!   given in prose.
 //! - A block that names a file after its language, as in
 //!   ```` ```lua examples/x.lua ````, is that file, or a part of it if the name
 //!   is followed by `part`.
@@ -20,11 +22,17 @@
 //! indented block in a manual page. Anything else in Markdown that looks like
 //! code and mentions `netanvil-` or `curl` has to be in [`NOT_COMMANDS`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use clap::{CommandFactory, FromArgMatches};
-use netanvil_types::{PluginType, Protocol, RateConfig, SubmissionPolicy, TestConfig, TestSpec};
+use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
+use netanvil_core::controller::autotune::{MIN_INTERVALS, MIN_LIMIT};
+use netanvil_types::{
+    InFlightCap, PluginLimits, PluginType, Protocol, RateConfig, SubmissionPolicy, TestConfig,
+    TestSpec, CONTROL_INTERVALS, MAX_DURATION,
+};
 
 use super::{Cli, Commands};
 use crate::access::is_local;
@@ -1220,14 +1228,16 @@ fn description(page: &str) -> impl Iterator<Item = &str> {
     page.lines().take_while(|line| *line != "# EXAMPLES")
 }
 
-/// Whether a line is the heading of an entry for the option, alone or among
-/// others, as in `*--a* _N_, *--b* _N_`. A sentence that begins with an option
-/// goes on in words, and is no heading.
+/// Whether a line is the heading of an entry, for one option or for several, as
+/// in `*--a* _N_, *--b* _N_`. A sentence that begins with an option goes on in
+/// words, and is no heading.
+fn is_heading(line: &str) -> bool {
+    line.starts_with("*-") && line.ends_with(['*', '_', ')'])
+}
+
 fn has_entry(page: &str, option: &str) -> bool {
     let entry = format!("*{option}*");
-    description(page).any(|line| {
-        line.starts_with("*-") && line.ends_with(['*', '_', ')']) && unescape(line).contains(&entry)
-    })
+    description(page).any(|line| is_heading(line) && unescape(line).contains(&entry))
 }
 
 /// Whether the option is in an indented list, such as `*TCP*: *--a*, *--b*`.
@@ -1323,6 +1333,129 @@ fn manual_pages_name_all_options_and_no_others() {
     report("problems with options in manual pages", failures);
 }
 
+/// The options of a command and of its subcommands that have a default, which is
+/// known to the parser or said in the help. Subcommands can have different ones.
+fn defaults(command: &clap::Command) -> BTreeMap<String, BTreeSet<String>> {
+    let mut all: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    for arg in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
+        let known = arg.get_default_values().iter();
+        let known: Vec<_> = known.map(|value| value.to_string_lossy()).collect();
+        let help = arg.get_help().map(|help| help.to_string());
+        let help = help.unwrap_or_default();
+        let said = help.split_once("[default: ");
+        let default = match said.and_then(|(_, rest)| rest.split_once(']')) {
+            Some((said, _)) => said.to_string(),
+            None if arg.get_action().takes_values() && !known.is_empty() => known.join(" "),
+            None => continue,
+        };
+        if let Some(long) = arg.get_long() {
+            all.entry(format!("--{long}")).or_default().insert(default);
+        }
+    }
+    for (option, values) in command.get_subcommands().flat_map(defaults) {
+        all.entry(option).or_default().extend(values);
+    }
+    all
+}
+
+/// The entries of a manual page that are about a single option: its name, and
+/// the text in one line without emphasis.
+fn entries(page: &str) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut is_inside = false;
+    for line in description(page) {
+        if is_heading(line) {
+            let named = named_options(line);
+            // Such as `*--a*, *--b*`.
+            is_inside = named.len() == 1;
+            entries.extend(
+                named
+                    .into_iter()
+                    .take(1)
+                    .filter(|_| is_inside)
+                    .map(|(_, option, _)| (option, String::new())),
+            );
+        } else if is_inside && (line.starts_with('\t') || line.is_empty()) {
+            let (_, text) = entries.last_mut().unwrap();
+            text.push_str(&unescape(line.trim_start()).replace(['_', '*'], ""));
+            text.push(' ');
+        } else {
+            is_inside = false;
+        }
+    }
+    entries
+}
+
+/// What an entry says after `Default: `, up to the end of the sentence.
+fn stated_default(entry: &str) -> Option<&str> {
+    let (_, rest) = entry.split_once("Default: ")?;
+    rest.split_once(". ").map(|(stated, _)| stated.trim_end())
+}
+
+#[test]
+fn manual_pages_give_the_defaults_of_the_program() {
+    let mut cli = Cli::command();
+    cli.build();
+    let mut pages = vec![(
+        "man/netanvil-test-server.1.scd".to_string(),
+        defaults(&netanvil_test_servers::cli::command()),
+    )];
+    for command in cli.get_subcommands().filter(|c| c.get_name() != "help") {
+        let page = format!("man/netanvil-cli-{}.1.scd", command.get_name());
+        pages.push((page, defaults(command)));
+    }
+    let mut failures = Vec::new();
+    for (page, defaults) in &pages {
+        // What a page leaves to another is in that one.
+        let is_for_tests = defaults.contains_key("--rate-mode");
+        let more = REFERENCES.iter().filter(|_| is_for_tests);
+        let files = std::iter::once(page.as_str()).chain(more.copied());
+        let stated: Vec<_> = files
+            .flat_map(|file| {
+                let entries = entries(&read(file)).into_iter();
+                entries.map(move |(option, text)| (file.to_string(), option, text))
+            })
+            .collect();
+        for (option, defaults) in defaults {
+            let found = stated.iter().filter(|(_, name, _)| name == option);
+            let mut found: Vec<_> = found.collect();
+            // One of `leader` that has an entry together with others.
+            if found.is_empty() && has_entry(&read(page), option) {
+                let test = "man/netanvil-cli-test.1.scd";
+                assert!(entries(&read(test)).iter().any(|(name, _)| name == option));
+                continue;
+            }
+            found.retain(|(file, _, text)| {
+                let default = stated_default(text);
+                let is_right = default.is_some_and(|stated| {
+                    let is_it = |d: &String| {
+                        let rest = stated.strip_prefix(d.replace(['_', '*'], "").as_str());
+                        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(" ("))
+                    };
+                    defaults.iter().any(is_it)
+                });
+                if !is_right {
+                    failures.push(format!(
+                        "{file}, {option}: the default is {defaults:?}, not {default:?}"
+                    ));
+                }
+                is_right
+            });
+            if found.is_empty() {
+                failures.push(format!("{page}, {option}: no default, it is {defaults:?}"));
+            }
+        }
+        for (file, option, text) in &stated {
+            if let (None, Some(default)) = (defaults.get(option), stated_default(text)) {
+                failures.push(format!("{file}, {option}: there is no default {default}"));
+            }
+        }
+    }
+    failures.sort();
+    failures.dedup();
+    report("wrong defaults", failures);
+}
+
 /// The entry of an option in a manual page: its indented lines.
 fn entry(page: &str, option: &str) -> String {
     let start = format!("*{option}*");
@@ -1400,4 +1533,146 @@ fn lists_of_protocols_and_plugin_types_are_complete() {
         failures.extend(missing.map(|item| format!("{place}: {item} is missing")));
     }
     report("incomplete lists", failures);
+}
+
+/// The row of a table that has this in its first or in another column.
+fn row(file: &str, cell: &str) -> String {
+    let text = read(file);
+    let mut found = text
+        .lines()
+        .filter(|l| l.starts_with('|') && l.contains(cell));
+    let row = found.next();
+    row.unwrap_or_else(|| panic!("{file}: no row with {cell:?}"))
+        .into()
+}
+
+/// Where the documentation gives a limit in words, it is that of the program.
+#[test]
+fn limits_in_the_documentation_are_those_of_the_program() {
+    let seconds = |limits: RangeInclusive<u64>| limits.end() / 1000;
+    let load = seconds(PluginLimits::LOAD_TIMEOUT_MS);
+    let call = seconds(PluginLimits::CALL_TIMEOUT_MS);
+    let (memory, most_memory) = PluginLimits::MEMORY_MB.into_inner();
+    let default = PluginLimits::default();
+    let (agent_load, agent_call) = (
+        MAX_PLUGIN_LOAD_TIMEOUT.as_secs(),
+        MAX_PLUGIN_CALL_TIMEOUT.as_secs(),
+    );
+    let (interval, most_interval) = CONTROL_INTERVALS.into_inner();
+    let (interval, most_interval) = (interval.as_secs(), most_interval.as_secs());
+    let (in_flight, most_in_flight) = InFlightCap::AUTO.into_inner();
+    let timeout = |p: Protocol| p.facts().default_request_timeout.as_secs();
+    let (lossy, other) = (timeout(Protocol::Udp), timeout(Protocol::Http));
+    let days = MAX_DURATION.as_secs() / (24 * 60 * 60);
+
+    let plugins = "docs/plugins.md";
+    let architecture = "docs/architecture.md";
+    let rate = "man/netanvil-rate-control.7.scd";
+    let mut places = vec![
+        (
+            plugins,
+            row(plugins, "`--plugin-load-timeout`"),
+            vec![
+                format!("| {} s |", default.load_timeout().as_secs()),
+                format!("up to {load} s"),
+            ],
+        ),
+        (
+            plugins,
+            row(plugins, "`--plugin-call-timeout`"),
+            vec![
+                format!("| {} s |", default.call_timeout().as_secs()),
+                format!("up to {call} s"),
+            ],
+        ),
+        (
+            plugins,
+            row(plugins, "`--plugin-memory`"),
+            vec![
+                format!("| {} MiB |", default.memory_mb),
+                format!("{memory} to {most_memory} MiB"),
+            ],
+        ),
+        (
+            plugins,
+            paragraph(plugins, "The operator of an agent can lower"),
+            vec![
+                format!("(default {agent_load} s)"),
+                format!("({agent_call} s)"),
+            ],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "Each worker limits its concurrent requests."),
+            vec![format!("between {in_flight} and {most_in_flight}")],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "The **coordinator** runs"),
+            vec![format!("({interval} to {most_interval} seconds)")],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "Over UDP, a request whose"),
+            vec![format!("{lossy} seconds by default instead of {other}")],
+        ),
+        (
+            rate,
+            entry(&read(rate), "--control-interval"),
+            vec![format!("from {interval}s to {most_interval}s")],
+        ),
+        (
+            rate,
+            entry(&read(rate), "--autotune-duration"),
+            vec![
+                format!("to {MIN_INTERVALS} control intervals"),
+                format!("to {}s", MIN_LIMIT.as_secs()),
+            ],
+        ),
+        (
+            rate,
+            paragraph(rate, "Durations are limited"),
+            vec![format!("limited to {days} days")],
+        ),
+        (
+            "man/netanvil-cli-leader.1.scd",
+            paragraph("man/netanvil-cli-leader.1.scd", "Agents refuse tests"),
+            vec![format!("_{agent_load}s_, _{agent_call}s_")],
+        ),
+    ];
+    for page in [
+        "man/netanvil-cli-test.1.scd",
+        "man/netanvil-cli-leader.1.scd",
+    ] {
+        let entry = |option: &str| entry(&read(page), option);
+        places.extend([
+            (
+                page,
+                entry("--plugin-load-timeout"),
+                vec![format!("at most _{load}s_")],
+            ),
+            (
+                page,
+                entry("--plugin-call-timeout"),
+                vec![format!("at most _{call}s_")],
+            ),
+            (
+                page,
+                entry("--plugin-memory"),
+                vec![format!("_{memory}_ to _{most_memory}_")],
+            ),
+            (
+                page,
+                entry("--max-in-flight"),
+                vec![format!("between {in_flight} and {most_in_flight}")],
+            ),
+        ]);
+    }
+    let mut failures = Vec::new();
+    for (file, text, expected) in places {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let missing = expected.iter().filter(|limit| !text.contains(*limit));
+        failures.extend(missing.map(|limit| format!("{file}: not {limit:?}: {text}")));
+    }
+    report("wrong limits", failures);
 }

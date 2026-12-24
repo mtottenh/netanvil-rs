@@ -385,8 +385,8 @@ are part of its reports.
 
 Each worker limits its concurrent requests. Requests beyond the limit are
 dropped and counted, which bounds memory when a target stops answering. The
-default allows for rate × request timeout / workers, but at least 1,024 and at
-most 4,096 per worker. A stalled HTTP request takes about 40 KB, so that is up
+default allows for rate × request timeout / workers, but between 1024 and 4096 per
+worker. A stalled HTTP request takes about 40 KB, so that is up
 to 170 MB per worker. If the rate can be changed from outside, the upper bound
 applies. `unlimited` turns the limit off.
 
@@ -1208,6 +1208,9 @@ JSON of POST /tests   ───────────────►    │   
 Tests enforce what the compiler cannot. They go through all arguments and all
 fields, and fail for an argument that changes nothing, and for a field that no
 argument reaches and that is not on a short list of exceptions with the reason.
+The defaults of the arguments have to be those of the configuration, and the
+manual pages have to give the same ones. Limits are constants next to the type that
+they are for, and the help is built from them.
 
 **Options without effect are errors.** An option that does not apply to the
 protocol, the rate mode or the connection policy of the test is refused, since

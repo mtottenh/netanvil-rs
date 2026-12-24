@@ -77,11 +77,11 @@ for both together.
 	Test duration. Default: _10s_.
 
 *--rate-mode* _MODE_
-	_static_, _step_, _adaptive_. See
+	_static_, _step_ or _adaptive_. Default: _static_. See
 	*netanvil-rate-control*(7).
 
 *--scheduler* _DISCIPLINE_
-	_constant_ (default), _poisson_ or _poisson:SEED_. See
+	_constant_, _poisson_ or _poisson:SEED_. Default: _constant_. See
 	*netanvil-rate-control*(7).
 
 Rate-mode flags are documented in full in *netanvil-rate-control*(7):
@@ -101,7 +101,8 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 	*--cpu-layout* in *netanvil-cli-agent*(1).
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _5s_ for UDP and DNS, otherwise _30s_.
+	Per-request timeout. Default: _30s_ for HTTP, TCP and Redis, _5s_ for
+	UDP and DNS.
 
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core of each agent: _auto_, _unlimited_
@@ -195,7 +196,7 @@ the address in *--workers*.
 # OBSERVABILITY OPTIONS
 
 *--output* _FORMAT_
-	_text_ (default) or _json_. Both go to stdout. See *netanvil-cli*(1).
+	_text_ or _json_. Default: _text_. Both go to stdout. See *netanvil-cli*(1).
 
 *--event-log-dir* _NAME_
 	Log every request (Arrow IPC) on the agents. This is the name of a new

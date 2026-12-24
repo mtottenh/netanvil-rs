@@ -24,22 +24,31 @@ use netanvil_types::{
 };
 use serde_json::json;
 
+use super::attainment::{Attainment, Miss};
 use super::autotune::{fallback_gains, simc_gains, Gains, LoopTiming, Progress, StepTest};
 use super::constraint::{Constraint, ConstraintClass, EvalContext, Evaluation, RateRequest};
 use super::growth::growth_ticks;
 use super::metric::{MetricSource, Reading};
 use super::smoothing::Smoother;
+use super::wrong_way::Bound;
 
 /// Bounds of the relative error, so that one extreme value has limited effect.
 const MIN_ERROR: f64 = -2.0;
 const MAX_ERROR: f64 = 1.0;
-/// Metric relative to target below which autotuning just lets the rate grow.
+/// Part of the way to the target, from the lowest value of the metric, up to
+/// which autotuning just lets the rate grow.
 const APPROACH_FROM: f64 = 0.5;
-/// Range in which the step test starts. It has to run near the setpoint because
-/// the slope of a latency curve depends strongly on the load.
+/// Part of the way from which the step test starts. It has to run near the
+/// setpoint because the slope of a latency curve depends strongly on the load.
 const TEST_FROM: f64 = 0.7;
+/// Metric relative to target up to which the step test starts.
 const TEST_UP_TO: f64 = 1.15;
+/// How much higher the rate is for the next step test if the metric did not
+/// depend on the rate in the last one.
+const FLAT_STEP: f64 = 1.5;
 const MAX_TEST_ATTEMPTS: u32 = 3;
+/// Outages look like overshoots, so allow for some.
+const MAX_OVERSHOOTS: u32 = 4;
 /// Strongest and gentlest cut when the rate overshoots before the gains are
 /// known.
 const OVERSHOOT_CUT: (f64, f64) = (0.5, 0.8);
@@ -56,6 +65,8 @@ const TYPICAL_ELASTICITY: f64 = 2.0;
 /// The metric begins to fall after the dead time. It has mostly followed after
 /// this many times as long.
 const SETTLING: f64 = 1.5;
+/// How long the arbiter may take to reach a rate, at least.
+const GOAL_PATIENCE: Duration = POLICY_TICK.saturating_mul(20);
 /// Metric relative to target that is too much even for a single noisy window.
 const FAR_BEYOND: f64 = 1.5;
 /// Limit of the metric relative to target while the gains are not known. Higher
@@ -64,6 +75,10 @@ const MAX_OVERSHOOT: f64 = 10.0;
 /// Where to go after an overshoot, relative to the rate that is estimated to
 /// have hit the target.
 const BELOW_CROSSING: f64 = 0.95;
+/// Part of the way to the target below which a metric is as good as it gets.
+const SATURATED: f64 = 0.1;
+/// That is only known if it was measured at a rate this much lower.
+const MUCH_LOWER: f64 = 0.7;
 /// Drop of the metric from its peak that is the effect of a cut and not noise.
 const FALLEN: f64 = 0.9;
 /// Longest time between two cuts of an overshoot that does not recede.
@@ -102,14 +117,48 @@ enum Mode {
 struct Approach {
     /// Measured delay, zero until there was an overshoot.
     delay: Duration,
+    /// Lowest smoothed metric relative to the target. If it is high, that alone
+    /// does not mean that the rate is near the right one.
+    lowest: Option<f64>,
+    /// The rate from which it started.
+    first_rate: Option<f64>,
+    /// No step test below this rate, as the metric does not depend on it there.
+    flat_until: f64,
     /// When the metric went past the target.
     crossed: Option<Instant>,
     overshoot: Option<Overshoot>,
+    /// The rate that made the metric go past the target, unless it turned out to
+    /// be fine since.
+    too_high: Option<f64>,
+    /// How many there were.
+    overshoots: u32,
     /// After an overshoot: the highest rate to go to, before looking at the
     /// metric again.
-    goal: Option<f64>,
+    goal: Option<Goal>,
     /// When the rate last changed.
     moved: Option<Instant>,
+    /// The rate up to which it may grow until the next value. A signal need not
+    /// have one in every window.
+    grow_to: Option<f64>,
+}
+
+impl Approach {
+    /// Where the way to the target begins.
+    fn start(&self) -> f64 {
+        self.lowest.unwrap_or(0.0).clamp(0.0, 0.95)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Goal {
+    rate: f64,
+    /// Chosen because the metric was still far away from the target.
+    up: bool,
+    /// From there, continue as if nothing had happened.
+    last: bool,
+    /// It counts as reached from then on. The lowest permitted rate may be
+    /// higher.
+    until: Instant,
 }
 
 struct Overshoot {
@@ -119,9 +168,18 @@ struct Overshoot {
     next_cut: Instant,
     wait: Duration,
     peak: f64,
+    /// Requests got no answer at all.
+    unanswered: bool,
     /// Median of the latest windows. The configured smoothing may be slow, which
     /// would add to the measured delay.
     recent: Smoother,
+}
+
+struct Measured {
+    target: f64,
+    gains: Gains,
+    /// Gains that are low enough at any target.
+    cautious: Gains,
 }
 
 /// Output of the last evaluation, until the applied rate is known.
@@ -139,8 +197,8 @@ pub struct SetpointConstraint {
     target: f64,
     /// `None` until autotuning has ended.
     gains: Option<Gains>,
-    /// Gains were derived from the target and must follow when it changes.
-    auto: bool,
+    /// The gains that were measured, which must follow when the target changes.
+    measured: Option<Measured>,
     mode: Mode,
     approach: Approach,
     test_limit: Duration,
@@ -150,6 +208,13 @@ pub struct SetpointConstraint {
     q_applied: Option<f64>,
     proposal: Option<Proposal>,
     last_severity: f64,
+    /// Latest value of the metric as it was read.
+    last_value: f64,
+    /// The rate that is applied, unless it is held or no window was evaluated yet,
+    /// and whether it cannot go further.
+    applied: Option<f64>,
+    bound: Option<Bound>,
+    attainment: Attainment,
     now: Instant,
 }
 
@@ -175,7 +240,7 @@ impl SetpointConstraint {
             smoother,
             interval,
             target: config.target,
-            auto: gains.is_none(),
+            measured: None,
             gains,
             mode,
             approach: Approach::default(),
@@ -185,13 +250,17 @@ impl SetpointConstraint {
             q_applied: None,
             proposal: None,
             last_severity: 0.0,
+            last_value: 0.0,
+            applied: None,
+            bound: None,
+            attainment: Attainment::default(),
             now,
         }
     }
 
     fn timing(&self) -> LoopTiming {
         LoopTiming {
-            interval: self.interval.as_secs_f64(),
+            interval: self.source.spacing(self.interval).as_secs_f64(),
             filter_time_constant: self.smoother.time_constant(),
             filter_dead_time: self.smoother.dead_time(),
         }
@@ -213,6 +282,11 @@ impl SetpointConstraint {
     /// at or near the target.
     fn finish_tuning(&mut self, ctx: &EvalContext, gains: Gains, rate: Option<f64>) {
         self.gains = Some(gains);
+        self.measured = Some(Measured {
+            target: self.target,
+            gains,
+            cautious: self.cautious_gains(ctx, self.approach.delay.saturating_sub(self.interval)),
+        });
         self.mode = match rate {
             Some(rate) => Mode::Returning {
                 rate,
@@ -222,6 +296,22 @@ impl SetpointConstraint {
             None => Mode::Tuned,
         };
         self.reset_history();
+    }
+
+    /// Factor for gains that were measured at another target.
+    ///
+    /// The closer a queue is to its capacity, the more its latency depends on
+    /// the rate: relative to the target, about in proportion to the target. The
+    /// same goes for how much of something is left. Other metrics react the same
+    /// way everywhere, and gains that are too low only make the rate follow more
+    /// slowly. So a target that needs a higher rate lowers the gains, and one
+    /// that needs a lower rate does not raise them.
+    fn ease(&self, measured_at: f64) -> f64 {
+        let further = match self.source.direction() {
+            SignalDirection::HigherIsWorse => self.target / measured_at,
+            SignalDirection::LowerIsWorse => measured_at / self.target,
+        };
+        1.0 / further.max(1.0)
     }
 
     /// The rate or the target changed, or the signal was lost, while it was
@@ -236,6 +326,63 @@ impl SetpointConstraint {
         self.approach.crossed = None;
         self.approach.overshoot = None;
         self.approach.goal = None;
+        self.approach.grow_to = None;
+    }
+
+    /// The error in the sense of the control law: positive if the rate may rise.
+    fn error(&self, ratio: f64) -> f64 {
+        match self.source.direction() {
+            SignalDirection::HigherIsWorse => 1.0 - ratio,
+            SignalDirection::LowerIsWorse => ratio - 1.0,
+        }
+        .clamp(MIN_ERROR, MAX_ERROR)
+    }
+
+    /// Why the rate at the end of the test need not be the right one.
+    fn not_there(&self) -> Option<String> {
+        let rate = self.applied?;
+        let (id, target) = (&self.id, self.target);
+        let miss = self.attainment.miss(id);
+        if let Some(Miss::Worse { error, was_better }) = miss {
+            let hint = match was_better {
+                true => "",
+                false => "; it may be out of reach even without load",
+            };
+            return Some(format!(
+                "the setpoint '{id}' was not reached: at the end, at {rate:.0} rps, the metric was \
+                 {:.0}% worse than the target of {target} on average{hint}",
+                100.0 * error
+            ));
+        }
+        if self.bound == Some(Bound::Highest) {
+            return None;
+        }
+        match miss {
+            Some(Miss::Better {
+                error,
+                kept_by: Some(other),
+            }) => Some(format!(
+                "limit '{other}' kept the rate below what the setpoint '{id}' would allow: at the \
+                 end, at {rate:.0} rps, the metric was {:.0}% better than the target of {target} \
+                 on average",
+                100.0 * error
+            )),
+            _ if matches!(self.mode, Mode::Approach | Mode::Testing(_)) => Some(format!(
+                "the gains of the setpoint '{id}' were still being tuned at the end; the rate of \
+                 {rate:.0} rps may be far below the right one"
+            )),
+            Some(Miss::Better { error, .. }) => Some(format!(
+                "the setpoint '{id}' was not reached: at the end, the metric was {:.0}% better than \
+                 the target of {target} on average; the rate of {rate:.0} rps may be too low",
+                100.0 * error
+            )),
+            _ => None,
+        }
+    }
+
+    fn cautious_gains(&self, ctx: &EvalContext, dead_time: Duration) -> Gains {
+        let known = ctx.delay.saturating_sub(self.interval);
+        fallback_gains(known, dead_time.max(known), &self.timing())
     }
 
     fn give_up_tuning(
@@ -245,7 +392,7 @@ impl SetpointConstraint {
         dead_time: Duration,
         base_rate: Option<f64>,
     ) {
-        let gains = fallback_gains(dead_time, &self.timing());
+        let gains = self.cautious_gains(ctx, dead_time);
         tracing::warn!(
             constraint = %self.id,
             reason,
@@ -256,9 +403,18 @@ impl SetpointConstraint {
         self.finish_tuning(ctx, gains, base_rate);
     }
 
+    /// There is no rate at which the metric stays near the target for long enough
+    /// to measure anything, which is typical for queues.
+    fn give_up_steep(&mut self, ctx: &EvalContext, rate: f64) {
+        let reason = "the metric hardly changes before it goes past the target";
+        let dead_time = self.approach.delay.saturating_sub(self.interval);
+        self.approach.goal = None;
+        self.give_up_tuning(ctx, reason, dead_time, Some(rate));
+    }
+
     /// Time until the smoothed metric shows a change, as far as known.
     fn delay(&self, ctx: &EvalContext) -> Duration {
-        (ctx.delay + self.smoother.lag()).max(self.approach.delay)
+        (ctx.delay + self.signal_lag()).max(self.approach.delay)
     }
 
     /// Advance the step test by one window.
@@ -271,6 +427,7 @@ impl SetpointConstraint {
             .delay
             .max(self.approach.delay)
             .saturating_sub(self.interval);
+        let start = self.approach.start();
         let Mode::Testing(test) = &mut self.mode else {
             return None;
         };
@@ -281,18 +438,31 @@ impl SetpointConstraint {
         };
         let waited = test.waited(ctx.now);
         let base_rate = test.has_stepped().then_some(test.base_rate());
+        let (test_base, before_step) = (test.base_rate(), test.before_step());
         match progress {
             Progress::Running { rate } => return Some(RateRequest::Track(rate)),
             Progress::Done(model) => {
+                let after_step = test.after_step(&model);
                 let rate = test.target_rate(&model);
-                let gains = simc_gains(&model, &self.timing());
+                let mut gains = simc_gains(&model, &self.timing());
+                // If the metric fell to where it always is at low rates, it may
+                // have done so long before the end of the step. Then the response
+                // is steeper than it looks.
+                let after = self.beyond_target(after_step);
+                let first_rate = self.approach.first_rate.unwrap_or(ctx.rate);
+                let known_from_below = first_rate < MUCH_LOWER * ctx.rate;
+                if known_from_below && after < start + SATURATED * (1.0 - start) {
+                    let cautious = self.cautious_gains(ctx, dead_time);
+                    gains.kp = gains.kp.min(cautious.kp);
+                    gains.ki = gains.ki.min(cautious.ki);
+                }
                 tracing::info!(constraint = %self.id, ?model, ?gains, "autotuning complete");
                 self.finish_tuning(ctx, gains, Some(rate));
             }
             Progress::Interrupted(reason) if self.attempts + 1 < MAX_TEST_ATTEMPTS => {
-                // Holding the rate for the baseline costs nothing, so that part
-                // may be repeated as often as necessary.
-                self.attempts += u32::from(base_rate.is_some());
+                // A queue near its capacity never holds still, so interruptions
+                // before the step count as well.
+                self.attempts += 1;
                 tracing::info!(constraint = %self.id, reason, "autotuning interrupted, will retry");
                 self.mode = Mode::Approach;
                 self.reset_history();
@@ -300,6 +470,25 @@ impl SetpointConstraint {
             // Whatever interrupted the test may still be going on, so there is
             // no going back to its rate.
             Progress::Interrupted(reason) => self.give_up_tuning(ctx, reason, dead_time, None),
+            // The metric is as good as it gets, and the target is close to that.
+            // It will respond at a higher rate. If it did get worse on the way,
+            // it does respond, but slowly.
+            Progress::Flat
+                if self.beyond_target(before_step) < start + APPROACH_FROM * (1.0 - start) =>
+            {
+                self.approach.flat_until = ctx.rate.max(test_base) * FLAT_STEP;
+                tracing::info!(
+                    constraint = %self.id,
+                    next_test_from = self.approach.flat_until,
+                    "the metric does not depend on the rate yet"
+                );
+                self.mode = Mode::Approach;
+                self.reset_history();
+            }
+            Progress::Flat => {
+                let reason = "the metric does not respond to the rate";
+                self.give_up_tuning(ctx, reason, dead_time.max(waited / 2), base_rate)
+            }
             Progress::Failed(reason) => {
                 // The response may just be later or slower than the test could
                 // wait for.
@@ -347,6 +536,14 @@ impl SetpointConstraint {
         let (raw, smoothed) = (self.beyond_target(raw), self.beyond_target(smoothed));
         // The unsmoothed value shows a steep rise earlier.
         let ahead = raw.max(smoothed);
+        if ahead < 1.0 && self.approach.too_high.is_some_and(|r| ctx.rate > r * 1.1) {
+            self.approach.too_high = None;
+        }
+        self.approach.first_rate.get_or_insert(ctx.rate);
+        let lowest = self.approach.lowest.unwrap_or(smoothed).min(smoothed);
+        self.approach.lowest = Some(lowest);
+        let start = self.approach.start();
+        let on_the_way = |value: f64| (value - start) / (1.0 - start);
         if ahead >= 1.0 {
             self.approach.crossed.get_or_insert(ctx.now);
         } else if self.approach.overshoot.is_none() {
@@ -359,28 +556,61 @@ impl SetpointConstraint {
             return Some(self.recover(ctx, raw));
         }
 
+        self.approach.grow_to = None;
         let delay = self.delay(ctx);
+        let too_flat = ahead < 1.0 && ctx.rate < 0.99 * self.approach.flat_until;
         if let Some(goal) = self.approach.goal {
+            let Goal { rate, up, .. } = goal;
             // There was an overshoot. Only the metric that belongs to the
             // present rate counts, and what it shows until then is old news.
-            let reached = (ctx.rate / goal - 1.0).abs() < 0.01;
-            if !reached && (ctx.rate > goal || ahead < 1.0) {
-                return Some(RateRequest::Track(goal));
+            let reached = (ctx.rate / rate - 1.0).abs() < 0.01 || ctx.now >= goal.until;
+            if !reached && (ctx.rate > rate || ahead < 1.0) {
+                return Some(RateRequest::Track(rate));
             }
+            if goal.last && on_the_way(ahead) < TEST_FROM {
+                self.approach.goal = None;
+                return Some(RateRequest::Hold);
+            }
+            // Smoothing hides a rise, not that everything is still fine.
+            let wait = match on_the_way(ahead) < TEST_FROM {
+                true => ctx.delay.max(self.approach.delay),
+                false => delay,
+            };
             let moved = self.approach.moved;
-            if moved.is_some_and(|t| ctx.now.duration_since(t) < delay) {
+            if moved.is_some_and(|t| ctx.now.duration_since(t) < wait) {
+                return Some(RateRequest::Hold);
+            }
+            if up && smoothed > TEST_UP_TO {
+                // One step that no moderate reaction would take past the target.
+                let crossed = self.approach.crossed.unwrap_or(ctx.now);
+                let rate = ctx.history.rate_before(crossed, ctx.delay);
+                let rate = rate.unwrap_or(ctx.rate) * BELOW_CROSSING;
+                self.give_up_steep(ctx, rate);
                 return Some(RateRequest::Hold);
             }
             let step = if smoothed > TEST_UP_TO {
                 -smoothed.ln() / TYPICAL_ELASTICITY
-            } else if ahead < TEST_FROM {
+            } else if on_the_way(ahead) < TEST_FROM || too_flat {
                 (-ahead.max(0.01).ln() / MAX_ELASTICITY).max(MIN_RETURN_STEP)
             } else {
                 return Some(self.start_test(ctx));
             };
-            let goal = ctx.rate * step.clamp(-MAX_RETURN_STEP, MAX_RETURN_STEP).exp();
-            self.approach.goal = Some(goal);
-            return Some(RateRequest::Track(goal));
+            let mut rate = ctx.rate * step.clamp(-MAX_RETURN_STEP, MAX_RETURN_STEP).exp();
+            if let Some(too_high) = self
+                .approach
+                .too_high
+                .filter(|r| step > 0.0 && ctx.rate < *r)
+            {
+                // Not much beyond what was too much before.
+                rate = rate.min(too_high * 1.05);
+            }
+            self.approach.goal = Some(Goal {
+                rate,
+                up: step > 0.0,
+                last: false,
+                until: ctx.now + GOAL_PATIENCE.max(delay * 3),
+            });
+            return Some(RateRequest::Track(rate));
         }
         if smoothed > TEST_UP_TO || ahead > FAR_BEYOND {
             self.approach.overshoot = Some(Overshoot {
@@ -388,18 +618,46 @@ impl SetpointConstraint {
                 next_cut: ctx.now,
                 wait: delay * 2,
                 peak: 0.0,
+                unanswered: false,
                 recent: Smoother::new(&SmootherConfig::Median { size: 3 }, POLICY_TICK),
             });
             return Some(self.recover(ctx, raw));
         }
-        if smoothed >= TEST_FROM || raw >= 1.0 {
+        if raw >= 1.0 || on_the_way(smoothed) >= TEST_FROM && !too_flat {
             return Some(self.start_test(ctx));
         }
 
-        let near = ((ahead - APPROACH_FROM) / (TEST_FROM - APPROACH_FROM)).clamp(0.0, 1.0);
+        let near = (on_the_way(ahead) - APPROACH_FROM) / (TEST_FROM - APPROACH_FROM);
+        let near = if too_flat { 0.0 } else { near.clamp(0.0, 1.0) };
         let pace = APPROACH_PACE * (1.0 - 0.8 * near);
+        self.approach.grow_to = Some(ctx.rate * pace.exp());
+        Some(self.grow(ctx, pace, delay))
+    }
+
+    /// Grow by `pace` in ln(rate) per `delay`.
+    fn grow(&self, ctx: &EvalContext, pace: f64, delay: Duration) -> RateRequest {
         let step = pace * growth_ticks(ctx.dt) * POLICY_TICK.as_secs_f64() / delay.as_secs_f64();
-        Some(RateRequest::Track(ctx.rate * step.exp()))
+        RateRequest::Track(ctx.rate * step.exp())
+    }
+
+    /// The metric has no value in this window, but is not lost.
+    fn bridge_gap(&mut self, ctx: &EvalContext) -> RateRequest {
+        // A running step test tolerates missing windows.
+        if let Some(request) = self.run_test(ctx, None) {
+            return request;
+        }
+        match (&self.mode, self.approach.goal, self.approach.grow_to) {
+            (Mode::Returning { rate, .. }, ..) => RateRequest::Track(*rate),
+            (Mode::Approach, ..) if self.approach.overshoot.is_some() => RateRequest::Hold,
+            (Mode::Approach, Some(goal), _) => RateRequest::Track(goal.rate),
+            (Mode::Approach, None, Some(limit)) if ctx.rate < limit => {
+                match self.grow(ctx, APPROACH_PACE, self.delay(ctx)) {
+                    RateRequest::Track(rate) => RateRequest::Track(rate.min(limit)),
+                    other => other,
+                }
+            }
+            _ => RateRequest::Hold,
+        }
     }
 
     fn start_test(&mut self, ctx: &EvalContext) -> RateRequest {
@@ -409,7 +667,7 @@ impl SetpointConstraint {
             ctx.now,
             // The test looks at the metric before smoothing.
             ctx.delay.max(self.approach.delay),
-            self.interval,
+            self.source.spacing(self.interval),
             self.test_limit,
         ));
         RateRequest::Hold
@@ -418,21 +676,59 @@ impl SetpointConstraint {
     /// The rate went past the target: cut it, and learn from the time until the
     /// metric falls which rate would have been right.
     fn recover(&mut self, ctx: &EvalContext, raw: f64) -> RateRequest {
+        let assumed = self.delay(ctx);
         let Some(overshoot) = &mut self.approach.overshoot else {
             return RateRequest::Hold;
         };
         let recent = overshoot.recent.smooth(raw);
         overshoot.peak = overshoot.peak.max(recent);
+        overshoot.unanswered |= self.last_value.is_infinite();
+        if overshoot.cut_at.is_none() && recent < 1.0 {
+            // It ended without a cut for it, as an outage does that made another
+            // constraint cut the rate.
+            self.approach.overshoot = None;
+            self.approach.crossed = None;
+            self.smoother.reset();
+            self.smoother.smooth(raw);
+            return RateRequest::Hold;
+        }
         if let Some(cut_at) = overshoot.cut_at {
             if recent < overshoot.peak * FALLEN {
+                // How long a target is down is not the delay of the metric.
                 let delay = ctx.now.duration_since(cut_at);
-                self.approach.delay = delay.mul_f64(SETTLING);
+                let measured = !overshoot.unanswered;
+                let delay = if measured { delay } else { assumed };
+                if measured {
+                    self.approach.delay = delay.mul_f64(SETTLING);
+                } else {
+                    // It would take a while to come down from there.
+                    self.smoother.reset();
+                    self.smoother.smooth(raw);
+                }
                 let crossing_rate = self
                     .approach
                     .crossed
                     .and_then(|t| ctx.history.rate_before(t, delay));
-                self.approach.goal = Some(crossing_rate.unwrap_or(ctx.rate) * BELOW_CROSSING);
+                // After an outage from the start on, nothing is known yet.
+                self.approach.goal = match (crossing_rate, measured) {
+                    (None, false) => None,
+                    (rate, _) => Some(Goal {
+                        rate: rate.unwrap_or(ctx.rate) * BELOW_CROSSING,
+                        up: false,
+                        last: !measured,
+                        until: ctx.now + GOAL_PATIENCE.max(delay * 3),
+                    }),
+                };
                 self.approach.overshoot = None;
+                self.approach.overshoots += 1;
+                if measured {
+                    self.approach.too_high = crossing_rate;
+                }
+                if self.approach.overshoots >= MAX_OVERSHOOTS {
+                    let rate = crossing_rate.unwrap_or(ctx.rate) * BELOW_CROSSING;
+                    self.give_up_steep(ctx, rate);
+                    return RateRequest::Hold;
+                }
                 tracing::info!(
                     constraint = %self.id,
                     delay_secs = delay.as_secs_f64(),
@@ -445,6 +741,9 @@ impl SetpointConstraint {
         if ctx.now < overshoot.next_cut {
             return RateRequest::Hold;
         }
+        // At the lowest rate the arbiter cannot cut. The failures so far must not
+        // count any longer than after a cut.
+        self.source.rate_was_cut();
         let (strongest, gentlest) = OVERSHOOT_CUT;
         RateRequest::Cut((1.0 / raw).clamp(strongest, gentlest))
     }
@@ -454,18 +753,15 @@ impl SetpointConstraint {
         let Some(gains) = self.gains else {
             return RateRequest::Hold;
         };
-        let error = match self.source.direction() {
-            SignalDirection::HigherIsWorse => 1.0 - ratio,
-            SignalDirection::LowerIsWorse => ratio - 1.0,
-        }
-        .clamp(MIN_ERROR, MAX_ERROR);
+        let error = self.error(ratio);
         // The metric need not have a value in every window.
+        let longest_gap = MAX_GAP.max(self.source.spacing(self.interval));
         let (slope, dt) = match self.last_error {
             Some((at, last)) if at < ctx.now => {
                 let gap = ctx.now.duration_since(at);
                 (
                     (error - last) / gap.as_secs_f64(),
-                    gap.min(MAX_GAP).as_secs_f64().max(ctx.dt),
+                    gap.min(longest_gap).as_secs_f64().max(ctx.dt),
                 )
             }
             _ => (0.0, ctx.dt),
@@ -490,7 +786,7 @@ impl Constraint for SetpointConstraint {
     }
 
     fn signal_lag(&self) -> Duration {
-        self.smoother.lag()
+        self.source.lag(&self.smoother, self.interval)
     }
 
     fn evaluate(&mut self, ctx: &EvalContext) -> Evaluation {
@@ -498,6 +794,7 @@ impl Constraint for SetpointConstraint {
         self.now = ctx.now;
         let raw = match self.source.read(ctx, None) {
             Reading::Value(value) => {
+                self.last_value = value;
                 // Bound the value to where the error saturates anyway.
                 let most = match self.gains {
                     Some(_) => 1.0 - MIN_ERROR,
@@ -506,10 +803,8 @@ impl Constraint for SetpointConstraint {
                 (value / self.target).clamp(0.0, most)
             }
             Reading::Gap => {
-                // A running step test tolerates missing windows.
-                let request = self.run_test(ctx, None).unwrap_or(RateRequest::Hold);
                 return Evaluation {
-                    request,
+                    request: self.bridge_gap(ctx),
                     ..Evaluation::hold_without_data(self.last_severity)
                 };
             }
@@ -517,10 +812,15 @@ impl Constraint for SetpointConstraint {
                 self.smoother.reset();
                 self.reset_history();
                 self.abort_test();
-                return super::lost_signal(behavior, LOST_SIGNAL_CUT);
+                self.attainment.interrupt();
+                let retreat = self.source.retreat(self.target);
+                return super::lost_signal(behavior, ctx.rate, retreat, LOST_SIGNAL_CUT);
             }
         };
+        self.smoother
+            .set_interval(self.source.spacing(self.interval));
         let smoothed = self.smoother.smooth(raw);
+        self.attainment.observe(self.error(smoothed), ctx.dt);
         self.last_severity = match self.source.direction() {
             SignalDirection::HigherIsWorse => smoothed,
             SignalDirection::LowerIsWorse => 1.0 / smoothed.max(0.1),
@@ -548,6 +848,7 @@ impl Constraint for SetpointConstraint {
         if let Some(overshoot) = &mut self.approach.overshoot {
             // The arbiter may have reasons not to cut, or cut on its own.
             if applied < 0.95 * before {
+                self.source.rate_was_cut();
                 overshoot.cut_at.get_or_insert(self.now);
                 overshoot.next_cut = self.now + overshoot.wait;
                 overshoot.wait = overshoot.wait.mul_f64(1.5).min(MAX_WAIT);
@@ -565,11 +866,37 @@ impl Constraint for SetpointConstraint {
         self.q_applied = Some(proposal.q - remembered);
     }
 
+    fn decided(&mut self, rate: f64, by: Option<&str>, bound: Option<Bound>, dt: Duration) {
+        self.source.check_direction(bound, dt, self.target);
+        self.bound = bound;
+        self.applied = Some(rate);
+        self.attainment.decided_by(by, dt.as_secs_f64());
+    }
+
+    fn on_pause(&mut self) {
+        self.source.pause();
+        self.attainment.interrupt();
+        self.applied = None;
+    }
+
     fn on_resume(&mut self, now: Instant) {
         self.source.restart(now);
         self.smoother.reset();
         self.reset_history();
         self.abort_test();
+    }
+
+    fn observe_warmup(&mut self, ctx: &EvalContext) {
+        self.source.watch(ctx);
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        let mut warnings = self.source.warnings();
+        // One about the signal explains it already.
+        if !self.source.explains_a_miss() {
+            warnings.extend(self.not_there());
+        }
+        warnings
     }
 
     fn state(&self) -> Vec<(String, f64)> {
@@ -609,15 +936,25 @@ impl Constraint for SetpointConstraint {
             "set_target" => {
                 let target = super::positive_number(params, "target")?;
                 let previous = std::mem::replace(&mut self.target, target);
-                if let (true, Some(gains)) = (self.auto, self.gains.as_mut()) {
-                    // The measured gain was relative to the old target.
-                    gains.kp *= target / previous;
-                    gains.ki *= target / previous;
+                if let Some(measured) = &self.measured {
+                    let ease = self.ease(measured.target);
+                    let follow = |gain: f64, cautious: f64| (gain * ease).max(gain.min(cautious));
+                    self.gains = Some(Gains {
+                        kp: follow(measured.gains.kp, measured.cautious.kp),
+                        ki: follow(measured.gains.ki, measured.cautious.ki),
+                        kd: 0.0,
+                    });
                 }
+                self.attainment = Attainment::default();
                 // The smoother holds values relative to the old target.
                 self.smoother.reset();
                 self.reset_history();
                 self.abort_test();
+                // The delay is still the same.
+                self.approach = Approach {
+                    delay: self.approach.delay,
+                    ..Approach::default()
+                };
                 Ok(json!({
                     "ok": true,
                     "previous_target": previous,
@@ -629,7 +966,7 @@ impl Constraint for SetpointConstraint {
                 let ki = super::positive_number(params, "ki")?;
                 let kd = super::non_negative_number(params, "kd")?;
                 self.gains = Some(Gains { kp, ki, kd });
-                self.auto = false;
+                self.measured = None;
                 self.mode = Mode::Tuned;
                 self.reset_history();
                 Ok(json!({

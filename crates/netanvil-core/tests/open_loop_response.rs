@@ -36,7 +36,8 @@ fn replay(config: &Value, p99_ms: &[f64]) -> Vec<f64> {
         .map(|ms| {
             clock.advance(interval);
             let summary = MetricsSummary {
-                total_requests: 100,
+                // The target answers whatever it is asked.
+                total_requests: controller.current_rate() as u64,
                 latency_p50_ns: Some((ms * 0.5e6) as u64),
                 latency_p90_ns: Some((ms * 0.9e6) as u64),
                 latency_p99_ns: Some((ms * 1e6) as u64),

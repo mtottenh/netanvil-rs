@@ -530,7 +530,8 @@ for one feedback delay between cuts. There are two kinds of constraints:
   starting from the rate that was actually applied. It therefore has no
   integral that could wind up while another constraint is in control. Gains are
   configured, or derived from the response to a step of the rate near the
-  setpoint (SIMC rules).
+  setpoint (SIMC rules). If there is none that could be measured, as is common
+  with queues, the gains are cautious ones.
 
 The error, timeout and drop fractions are judged by an exact binomial test on as
 many recent windows as it takes to be conclusive (`evidence.rs`). At a few
@@ -543,14 +544,23 @@ contain are `None` in `MetricsSummary`: a controller holds the rate through shor
 gaps and never raises it without evidence that the target is healthy.
 `ControlTiming` tells it how old measurements are and how long a request may take.
 `tests/closed_loop_control.rs` and `tests/closed_loop_robustness.rs` run the
-controllers against simulated targets, and `tests/any_valid_config.rs` checks
+controllers against smooth models of targets. `tests/queue_control.rs`, here and in
+netanvil-distributed, runs them against a queue that is simulated request by
+request. The smooth models hide what is hard about queues, so a change of the
+control law has to pass both. `tests/any_valid_config.rs` checks
 random configurations with random metrics.
 
 External signals can feed into the rate controller via two paths: a pull-based
 HTTP poller (`--response-signal`) or push-based delivery through `PUT /signal`
 on the control API. Both inject named values into `MetricsSummary` for
 constraints with an external metric. A pushed value stays current for 9 seconds
-(`SignalStore`).
+(`SignalStore`). What counts as an answer of a polled endpoint is decided by
+`read_answer` for both pollers. A signal that is missing for long holds the rate
+unless its constraint says otherwise, and one that comes less often than there are
+control ticks is judged by its own pace (`presence.rs`). A signal that moves away
+from its goal while the rate goes to a bound leads to a warning, as its direction
+may be wrong (`wrong_way.rs`). `RateController::warnings` brings such warnings into
+the notes of the verdict.
 
 ## Saturation detection
 

@@ -3,6 +3,8 @@
 
 #![allow(dead_code)] // each test binary uses a part
 
+pub mod queue;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -287,6 +289,24 @@ pub fn latency_limit(limit_ms: f64, max: f64, extra: Value) -> Value {
         all[key] = value.clone();
     }
     let mut config = adaptive(10.0, max, 100.0, constraints, all);
+    config["Adaptive"]
+        .as_object_mut()
+        .unwrap()
+        .remove("initial_rps");
+    config
+}
+
+/// What the command line builds for this limit or setpoint.
+pub fn by_default(constraint: Value) -> Value {
+    let catastrophic = |id, metric| threshold(id, json!(metric), 0.01, json!({}));
+    let constraints = json!([
+        catastrophic("timeout", "TimeoutFraction"),
+        catastrophic("inflight", "InFlightDropFraction"),
+        constraint,
+        threshold("error_rate", json!("ErrorRate"), 5.0, json!({})),
+    ]);
+    let warmup = json!({ "warmup": { "rps": 100.0, "duration": secs(10.0) } });
+    let mut config = adaptive(10.0, 10_000.0, 100.0, constraints, warmup);
     config["Adaptive"]
         .as_object_mut()
         .unwrap()

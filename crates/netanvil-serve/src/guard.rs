@@ -1,10 +1,12 @@
 //! What happens to a request before its handler sees it.
 
-use std::error::Error;
+use std::future::poll_fn;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::body::{to_bytes, Body};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::uri::Authority;
@@ -19,6 +21,15 @@ use crate::{Access, Role};
 
 /// Largest accepted body. A test can contain a plugin.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// How much is received of a larger body, only to say that it is too large.
+const MAX_DISCARDED_BYTES: usize = 4 * MAX_BODY_BYTES;
+
+/// How long a client may pause while that is received.
+const LONGEST_PAUSE: Duration = Duration::from_secs(1);
+
+/// Memory that is taken for a body before any of it is there.
+const FIRST_BYTES: usize = 64 * 1024;
 
 /// What is known about a connection. Part of each of its requests.
 #[derive(Clone, Default)]
@@ -222,13 +233,24 @@ pub(crate) async fn identify(
         }
     }
     request.extensions_mut().insert(role);
-    let mut response = next.run(request).await;
+    let mut response = in_our_form(next.run(request).await);
     if is_stranger {
         // They get no time to spare.
         let close = HeaderValue::from_static("close");
         response.headers_mut().insert(header::CONNECTION, close);
     }
     response
+}
+
+/// The router itself refuses a method that a path does not have, without a body.
+/// It adds the methods that there are, in the header `Allow`.
+fn in_our_form(response: Response) -> Response {
+    let has_body = response.headers().contains_key(header::CONTENT_TYPE);
+    if response.status() != StatusCode::METHOD_NOT_ALLOWED || has_body {
+        return response;
+    }
+    let error = "this path does not have this method";
+    Refused::new(StatusCode::METHOD_NOT_ALLOWED, error).into_response()
 }
 
 /// Let only clients pass that have the role.
@@ -283,26 +305,76 @@ async fn read_body(request: Request, limits: &Limits) -> Result<Request, Refused
         let message = format!("the body is larger than {MAX_BODY_BYTES} bytes");
         Refused::new(StatusCode::PAYLOAD_TOO_LARGE, message)
     };
-    let (parts, body) = request.into_parts();
+    let (parts, mut body) = request.into_parts();
     let length = parts.headers.get(header::CONTENT_LENGTH);
     let length = length.and_then(|l| l.to_str().ok()?.parse::<usize>().ok());
     if length.is_some_and(|length| length > MAX_BODY_BYTES) {
+        // A client that asks first has sent nothing yet.
+        if !parts.headers.get(header::EXPECT).is_some_and(is_continue) {
+            discard(body, limits.body).await;
+        }
         return Err(too_large());
     }
-    match tokio::time::timeout(limits.body, to_bytes(body, MAX_BODY_BYTES)).await {
-        Ok(Ok(bytes)) => Ok(Request::from_parts(parts, Body::from(bytes))),
-        Ok(Err(e)) => Err(match e.source() {
-            Some(cause) if cause.to_string().contains("length limit") => too_large(),
-            _ => Refused::new(
-                StatusCode::BAD_REQUEST,
-                format!("the body is incomplete: {e}"),
-            ),
-        }),
+    let receive = async {
+        let mut received = Vec::with_capacity(length.unwrap_or(0).min(FIRST_BYTES));
+        while let Some(data) = next_data(&mut body).await {
+            let data = data.map_err(|e| {
+                let message = format!("the body is incomplete: {e}");
+                Some(Refused::new(StatusCode::BAD_REQUEST, message))
+            })?;
+            if received.len() + data.len() > MAX_BODY_BYTES {
+                return Err(None);
+            }
+            received.extend_from_slice(&data);
+        }
+        Ok(received)
+    };
+    match tokio::time::timeout(limits.body, receive).await {
+        Ok(Ok(received)) => Ok(Request::from_parts(parts, Body::from(received))),
+        Ok(Err(Some(refused))) => Err(refused),
+        Ok(Err(None)) => {
+            discard(body, limits.body).await;
+            Err(too_large())
+        }
         Err(_) => Err(Refused::new(
             StatusCode::REQUEST_TIMEOUT,
             "the body took too long",
         )),
     }
+}
+
+fn is_continue(expect: &HeaderValue) -> bool {
+    expect.as_bytes().eq_ignore_ascii_case(b"100-continue")
+}
+
+async fn next_data(body: &mut Body) -> Option<Result<Bytes, axum::Error>> {
+    loop {
+        let frame = poll_fn(|cx| HttpBody::poll_frame(Pin::new(&mut *body), cx)).await?;
+        match frame.map(|frame| frame.into_data()) {
+            Ok(Ok(data)) => return Some(Ok(data)),
+            // Trailers.
+            Ok(Err(_)) => {}
+            Err(e) => return Some(Err(e)),
+        }
+    }
+}
+
+/// Receive the rest of a body that is refused. Many clients only look at the
+/// answer when they have sent everything, and if the connection is closed before,
+/// they lose it. Gives up on one that takes too long, sends too much or pauses.
+async fn discard(mut body: Body, patience: Duration) {
+    let all = async {
+        let mut left = MAX_DISCARDED_BYTES;
+        while let Ok(Some(Ok(data))) =
+            tokio::time::timeout(LONGEST_PAUSE, next_data(&mut body)).await
+        {
+            left = left.saturating_sub(data.len());
+            if left == 0 {
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(patience, all).await;
 }
 
 /// Keep the scripts of a page away from the service that it describes.

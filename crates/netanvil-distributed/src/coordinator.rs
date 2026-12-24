@@ -435,7 +435,15 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     ///
     /// Returns when the agents are free again or cannot be reached.
     pub async fn run(&mut self) -> Result<DistributedTestResult> {
-        self.connect().await?;
+        if let Err(e) = self.connect().await {
+            if !self.cancelled {
+                return Err(e);
+            }
+            // Whoever has cancelled the test may not know that it could not run.
+            let mut result = self.result(Duration::ZERO);
+            result.error = Some(e.to_string());
+            return Ok(result);
+        }
         let started = match self.bring_up().await {
             Ok(started) => started,
             Err(e) => {

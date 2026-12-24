@@ -1468,6 +1468,43 @@ async fn a_cancelled_test_stops_the_agents_and_keeps_its_result() {
         .await;
 }
 
+/// The leader does not know yet that the test could not run.
+#[tokio::test(start_paused = true)]
+async fn a_test_can_be_cancelled_while_the_leader_looks_for_its_agents() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let deaf = Fake {
+                delay: 100.0,
+                ..agent("b")
+            };
+            for cancels in [false, true] {
+                let cluster = Cluster::of(&[agent("a"), deaf.clone()]);
+                let leader = coordinator(&cluster, config(3600));
+                if cancels {
+                    later(&leader, 1.0, |commands| {
+                        commands.send(LeaderCommand::Cancel).unwrap();
+                    });
+                }
+                let before = Instant::now();
+                let seen = run(&cluster, leader).await;
+                assert!(before.elapsed() < secs(6.0));
+                let error = match cancels {
+                    true => {
+                        assert!(seen.result().cancelled);
+                        assert_eq!(seen.result().counts.requests, 0);
+                        seen.result().error.clone().unwrap()
+                    }
+                    false => seen.error(),
+                };
+                assert!(error.contains("1 of 2 agents cannot take part"), "{error}");
+                assert!(error.contains("b:1: no answer within 5s"), "{error}");
+                assert!(cluster.get("a").config.is_none(), "it has got the test");
+            }
+        })
+        .await;
+}
+
 /// Whoever cancels it does not know that nothing is left to cut off, unless they
 /// do it again.
 #[tokio::test(start_paused = true)]

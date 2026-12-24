@@ -248,17 +248,19 @@ fn every_certificate_has_a_number_of_its_own() {
 fn the_oldest_certificate_comes_first() {
     let machine = Machine::new(Scope::Cluster, &[]);
     let (ca, key) = (machine.dir.ca().unwrap(), some_key());
-    // Two of them are of the same second, whose names decide then.
-    for (name, seconds) in [("b", 2), ("a", 2), ("0", 3), ("c", 1)] {
-        let mark = format!("netanvil:leader:{name}").parse().unwrap();
+    // For most of them it is the same second, so their names decide.
+    for (seconds, names) in [(2, "fbdaec"), (3, "0"), (1, "z")] {
         let then = now() + Duration::from_secs(seconds);
-        let certificate = ca.sign(mark, &[], &key, None, then).unwrap();
-        let to = machine.tmp.path().join(name);
-        machine.dir.issue(certificate, &to).unwrap();
+        for name in names.chars().map(String::from) {
+            let mark = format!("netanvil:leader:{name}").parse().unwrap();
+            let certificate = ca.sign(mark, &[], &key, None, then).unwrap();
+            let to = machine.tmp.path().join(name);
+            machine.dir.issue(certificate, &to).unwrap();
+        }
     }
     let issued = machine.issued().into_iter();
-    let names: Vec<_> = issued.map(|one| one.mark.name.to_string()).collect();
-    assert_eq!(names, ["c", "a", "b", "0"]);
+    let names: String = issued.map(|one| one.mark.name.to_string()).collect();
+    assert_eq!(names, "zabcdef0");
 }
 
 #[test]

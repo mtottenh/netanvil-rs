@@ -89,13 +89,13 @@ impl User {
 
     /// A CA in the directory `foreign`, as somebody could have it who does not
     /// use this program.
-    fn have_foreign_ca(&self) {
+    fn have_foreign_ca(&self, scope: &str) {
         let other = Self::new();
-        other.succeed("init --cluster --certs cluster");
+        other.succeed(&format!("init {scope} --certs made"));
         fs::create_dir(self.path("foreign")).unwrap();
         for name in ["ca.crt", "ca.key"] {
             let to = self.path("foreign").join(name);
-            fs::copy(other.path("cluster/ca").join(name), to).unwrap();
+            fs::copy(other.path("made/ca").join(name), to).unwrap();
         }
     }
 
@@ -359,11 +359,27 @@ fn a_cluster_with_certificates_of_the_script_goes_on() {
     }
 }
 
+/// Whoever goes on with one for a single machine is told that it stays one.
+#[test]
+fn a_ca_that_is_taken_over_keeps_its_limits() {
+    for (scope, is_limited) in [("", true), ("--cluster", false)] {
+        let user = User::new();
+        user.have_foreign_ca(scope);
+        let said = user.succeed("init --ca foreign --certs adopted");
+        let limits = said.contains("only good for servers on this machine");
+        assert_eq!(limits, is_limited, "{said}");
+        user.succeed("request agent.example --certs agent");
+        let sign = "sign agent/agent.csr --as agent --yes --certs adopted";
+        let (code, _, stderr) = user.certs(sign);
+        assert_eq!(code != 0, is_limited, "{stderr}");
+    }
+}
+
 #[test]
 fn files_are_private_whatever_the_umask_is() {
     for umask in [0, 0o022, 0o777] {
         let user = User::new();
-        user.have_foreign_ca();
+        user.have_foreign_ca("--cluster");
         let first = user.contents();
         let mut before = first.clone();
         for args in [
@@ -406,7 +422,7 @@ fn files_are_private_whatever_the_umask_is() {
 #[test]
 fn nothing_is_replaced() {
     let user = User::new();
-    user.have_foreign_ca();
+    user.have_foreign_ca("--cluster");
     for args in [
         "init",
         "init --cluster --certs cluster",
@@ -445,21 +461,23 @@ fn without_a_terminal_signing_needs_yes() {
 
     // An answer that nobody has typed is none, and nor is one to a question that
     // nobody has seen.
-    let mut command = user.command(&format!("certs {sign}"));
-    let mut process = command
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // It may have ended before.
-    let _ = process.stdin.take().unwrap().write_all(b"y\n");
-    let output = process.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let (_terminal, side) = terminal();
-    let mut command = user.command(&format!("certs {sign}"));
-    let (code, _, stderr) = finish(command.stdin(side));
-    assert_eq!(code, 1, "{stderr}");
-    assert_eq!(user.contents(), before);
+    for is_typed in [false, true] {
+        let (mut person, side) = terminal();
+        let mut command = user.command(&format!("certs {sign}"));
+        match is_typed {
+            true => command.stdin(side).stderr(Stdio::null()),
+            false => command.stdin(Stdio::piped()).stderr(side),
+        };
+        let mut process = Running(command.spawn().unwrap());
+        let answered = match process.0.stdin.take() {
+            Some(mut pipe) => pipe.write_all(b"y\n"),
+            None => person.write_all(b"y\n"),
+        };
+        let status = process.0.wait().unwrap();
+        // It may have ended before the answer.
+        assert_eq!(status.code(), Some(1), "{is_typed}: {status}, {answered:?}");
+        assert_eq!(user.contents(), before);
+    }
 
     user.succeed(&format!("{sign} --yes"));
     assert_eq!(user.succeed("list --certs cluster").lines().count(), 2);

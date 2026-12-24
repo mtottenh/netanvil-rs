@@ -480,6 +480,10 @@ mod tests {
         let (said, first) = sign(ann, &[], &first_key, start);
         assert!(said.contains(power), "{said}");
         assert!(!said.contains("already has"), "{said}");
+        assert!(!said.contains("left out"), "{said}");
+        let said = describe(&first, &ca, &["attributes", "a name of its own"], &[]);
+        let left_out = "which is left out: attributes, a name of its own.";
+        assert!(said.contains(left_out), "{said}");
         let agent = ["ann".parse().unwrap()];
         let (said, _) = sign("netanvil:agent:ann", &agent, &second_key, start);
         assert!(!said.contains(power), "{said}");
@@ -505,11 +509,14 @@ mod tests {
         let (said, _) = sign("netanvil:leader:bob", &[], &first_key, start + days(2));
         assert!(!said.contains("already has"), "{said}");
 
-        // All of these have ended by then.
+        // All of these have ended by then, and the list says so.
         let last_days = ca.until() - days(10);
         let (said, _) = sign(ann, &[], &first_key, last_days);
         assert!(!said.contains("already has"), "{said}");
         assert!(said.contains("when the CA ends"), "{said}");
+        let said = list(&dir, last_days).unwrap();
+        let count = |state| said.lines().filter(|line| line.contains(state)).count();
+        assert_eq!((count("  ended "), count("  until ")), (5, 1), "{said}");
     }
 
     /// That is written by hand.

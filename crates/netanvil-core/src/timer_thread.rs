@@ -230,8 +230,9 @@ pub const HANDOUT_LEAD: Duration = Duration::from_millis(1);
 /// the lead would be used up before a round has begun.
 const ROUND: Duration = Duration::from_micros(250);
 
-/// What a round costs the timer thread, and each request in it. Measured, and
-/// generous: other machines are slower.
+/// What a round costs the timer thread, and each request in it. That was about 10
+/// us and 150 ns with one worker. A request costs more here because other machines
+/// are slower, and because more workers have to be woken up more often.
 const ROUND_COST: Duration = Duration::from_micros(10);
 const REQUEST_COST: Duration = Duration::from_nanos(500);
 

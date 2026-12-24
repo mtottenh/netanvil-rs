@@ -38,7 +38,7 @@ impl Request {
         request.map_err(|e| format!("cannot make a request: {e}"))
     }
 
-    /// Read a request in PEM form. Whoever has made it has the key.
+    /// The same from a file.
     pub fn read(path: &Path) -> Result<Self, Error> {
         let pem = files::read_untrusted(path)?;
         Self::from_pem(&pem).map_err(Error::file(path))
@@ -49,7 +49,8 @@ impl Request {
         Ok(check_addresses(kind, &self.addresses)?)
     }
 
-    fn from_pem(pem: &[u8]) -> Result<Self, String> {
+    /// Read a request in PEM form. Whoever has made it has the key.
+    pub fn from_pem(pem: &[u8]) -> Result<Self, String> {
         let der: CertificateSigningRequestDer = one(pem, "certificate request")?;
         let request = match X509CertificationRequest::from_der(&der) {
             Ok((&[], request)) => request,

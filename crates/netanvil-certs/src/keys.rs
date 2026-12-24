@@ -1,12 +1,18 @@
 //! Keys and numbers.
 
 use std::fmt;
+use std::str::FromStr;
 
 use rcgen::{KeyPair, PublicKeyData, SubjectPublicKeyInfo};
 use ring::digest::{digest, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::PrivateKeyDer;
+
+use crate::Error;
+
+/// In front of a fingerprint.
+const SHA256_IS: &str = "sha256:";
 
 /// The key of whoever a certificate is for. It has no `Debug`, as that of
 /// `rcgen` would show it.
@@ -81,23 +87,81 @@ impl PublicKeyData for PublicKey {
     }
 }
 
-/// The SHA-256 of a public key. People can compare it to find out whether two
-/// machines talk about the same key.
+/// The SHA-256 of something, such as a public key. People can compare it to find
+/// out whether two machines talk about the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fingerprint([u8; 32]);
 
 impl Fingerprint {
-    pub(crate) fn of(der: &[u8]) -> Self {
-        let hash = digest(&SHA256, der);
+    pub fn of(bytes: &[u8]) -> Self {
+        let hash = digest(&SHA256, bytes);
         Self(hash.as_ref().try_into().expect("32 bytes"))
     }
 }
 
 impl fmt::Display for Fingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("sha256:")?;
-        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+        f.write_str(SHA256_IS)?;
+        to_hex(&self.0, f)
     }
+}
+
+impl FromStr for Fingerprint {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let bytes = text.strip_prefix(SHA256_IS).and_then(from_hex);
+        bytes.map(Self).ok_or_else(|| {
+            format!("{text:?} is not a fingerprint: it is {SHA256_IS} with 64 hexadecimal digits")
+        })
+    }
+}
+
+/// A random number. Nobody else has the same, and nobody can guess it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Id([u8; 16]);
+
+impl Id {
+    pub fn new() -> Result<Self, Error> {
+        Ok(Self(random()?))
+    }
+}
+
+impl fmt::Display for Id {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        to_hex(&self.0, f)
+    }
+}
+
+impl FromStr for Id {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let bytes = from_hex(text).map(Self);
+        bytes.ok_or_else(|| format!("{text:?} is not an ID: it has 32 hexadecimal digits"))
+    }
+}
+
+fn to_hex(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    bytes.iter().try_for_each(|b| write!(f, "{b:02x}"))
+}
+
+/// Only what `to_hex` writes, so there is one text for each number.
+fn from_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let digit = |b: &u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    if (pairs.len(), rest) != (N, &[]) {
+        return None;
+    }
+    let mut bytes = [0; N];
+    for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
+        *byte = digit(high)? << 4 | digit(low)?;
+    }
+    Some(bytes)
 }
 
 /// Bytes that nobody can guess.
@@ -167,5 +231,42 @@ mod tests {
     #[test]
     fn random_numbers_differ() {
         assert_ne!(random::<16>().unwrap(), random::<16>().unwrap());
+        assert_ne!(Id::new().unwrap(), Id::new().unwrap());
+    }
+
+    /// Otherwise two texts could be the same number, but look different in a list.
+    #[test]
+    fn each_number_is_written_in_one_way() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(id.parse::<Id>().unwrap().to_string(), id);
+        let fingerprint = format!("sha256:{}", id.repeat(2));
+        let read: Fingerprint = fingerprint.parse().unwrap();
+        assert_eq!(read.to_string(), fingerprint);
+        // As `sha256sum` shows it for nothing.
+        let nothing = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(Fingerprint::of(b"").to_string(), nothing);
+
+        for bad in [
+            "",
+            &id[..30],
+            &id[..31],
+            &format!("{id}0"),
+            &format!("{id}00"),
+        ] {
+            assert!(bad.parse::<Id>().is_err(), "{bad}");
+        }
+        for (digit, bad) in [("a", "A"), ("a", "g"), ("0", "+"), ("0", " "), ("01", "é")] {
+            let id = id.replacen(digit, bad, 1);
+            assert!(id.parse::<Id>().is_err(), "{id}");
+            let fingerprint = fingerprint.replacen(digit, bad, 1);
+            assert!(fingerprint.parse::<Fingerprint>().is_err(), "{fingerprint}");
+        }
+        for bad in [
+            &fingerprint[7..],
+            &fingerprint[..70],
+            &fingerprint.to_uppercase(),
+        ] {
+            assert!(bad.parse::<Fingerprint>().is_err(), "{bad}");
+        }
     }
 }

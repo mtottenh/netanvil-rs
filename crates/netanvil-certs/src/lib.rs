@@ -8,6 +8,8 @@
 //! - A [`Lifetime`] can be shortened, but not extended.
 //! - A [`Dir`] has all files of a machine. Nothing in it is ever replaced, and
 //!   what others could have changed is not used.
+//! - A [`UserCa`] signs for those who log in at a leader. It has nothing to do
+//!   with the CA of the cluster.
 //!
 //! The time is a parameter everywhere, so that tests can choose it.
 
@@ -15,10 +17,11 @@ mod address;
 mod ca;
 mod certificate;
 mod dir;
-mod files;
+pub mod files;
 mod keys;
 mod lifetime;
 mod request;
+mod user_ca;
 
 use std::path::PathBuf;
 
@@ -26,9 +29,10 @@ pub use address::Address;
 pub use ca::{Ca, Scope};
 pub use certificate::{utc, Details, Draft};
 pub use dir::{Dir, Places};
-pub use keys::{Fingerprint, PublicKey};
+pub use keys::{Fingerprint, Id, PublicKey};
 pub use lifetime::Lifetime;
 pub use request::Request;
+pub use user_ca::{Login, UserCa};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

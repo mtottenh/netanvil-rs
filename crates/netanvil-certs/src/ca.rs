@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use netanvil_serve::{Kind, Mark, Usage};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateRevocationListParams, CidrSubnet,
-    DistinguishedName, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, KeyUsagePurpose,
-    NameConstraints, SanType, SerialNumber,
+    DistinguishedName, DnType, DnValue, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
+    KeyUsagePurpose, NameConstraints, SanType, SerialNumber,
 };
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::WebPkiServerVerifier;
@@ -21,7 +21,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::certificate::{check_addresses, utc, Details, Draft};
 use crate::keys::{one, random, to_pem, PrivateKey, PublicKey};
-use crate::{Address, Error, Lifetime};
+use crate::{Address, Error, Lifetime, Login, UserCa};
 
 /// Certificates are valid from a little earlier on, for machines whose clock is
 /// slow.
@@ -76,13 +76,22 @@ impl Ca {
             Scope::ThisMachine => "netanvil try-out CA",
             Scope::Cluster => "netanvil CA",
         };
+        let until = now + Lifetime::CA.as_duration();
+        Self::self_signed(what, scope.limits(), now, until)
+    }
+
+    pub(crate) fn self_signed(
+        what: &str,
+        limits: Option<NameConstraints>,
+        now: SystemTime,
+        until: SystemTime,
+    ) -> Result<Self, Error> {
         // Lists of revoked certificates are found by the name of their CA.
         let id = u32::from_be_bytes(random()?);
-        let until = now + Lifetime::CA.as_duration();
         let mut params = params(&format!("{what} {id:08x}"), now, until)?;
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        params.name_constraints = scope.limits();
+        params.name_constraints = limits;
         let key = PrivateKey::new()?;
         let issuer = params.self_signed(&key.0).map_err(cannot_sign)?;
         Ok(Self {
@@ -107,6 +116,10 @@ impl Ca {
         })
     }
 
+    pub(crate) fn certificate(&self) -> &CertificateDer<'static> {
+        &self.certificate
+    }
+
     pub(crate) fn certificate_pem(&self) -> String {
         to_pem("CERTIFICATE", &self.certificate)
     }
@@ -118,6 +131,13 @@ impl Ca {
     /// Whether it can only vouch for servers on this machine.
     pub fn is_for_this_machine(&self) -> bool {
         self.issuer.params().name_constraints == Scope::ThisMachine.limits()
+    }
+
+    /// Whether it is a [`UserCa`].
+    pub(crate) fn is_for_users(&self) -> bool {
+        let name = &self.issuer.params().distinguished_name;
+        let name = name.get(&DnType::CommonName);
+        matches!(name, Some(DnValue::Utf8String(name)) if name.starts_with(UserCa::NAME))
     }
 
     /// When its certificate ends, and with it all that it has signed.
@@ -144,6 +164,27 @@ impl Ca {
                  netanvil-cli certs init --cluster --certs DIR"
             )));
         }
+        let lifetime = Lifetime::of(mark.kind, lifetime)?;
+        let wanted = Wanted {
+            mark,
+            login: None,
+            addresses,
+            key,
+            until: now + lifetime.as_duration(),
+        };
+        self.issue(wanted, now)
+    }
+
+    /// Sign a certificate that has been checked: whether this CA is there for
+    /// such an owner, and how long it can be valid.
+    pub(crate) fn issue(&self, wanted: Wanted, now: SystemTime) -> Result<Draft, Error> {
+        let Wanted {
+            mark,
+            login,
+            addresses,
+            key,
+            until,
+        } = wanted;
         // `webpki` does not look at the dates of a CA that it trusts.
         let from: SystemTime = self.issuer.params().not_before.into();
         if now < from || self.until() <= now {
@@ -154,19 +195,20 @@ impl Ca {
                 utc(now)
             )));
         }
-        let lifetime = Lifetime::of(mark.kind, lifetime)?;
         // It would be of no use afterwards.
-        let until = self.until().min(now + lifetime.as_duration());
+        let until = self.until().min(until);
 
         // The form is always the same. Some programs take a common name for a
         // host name if it looks like one, which this never does.
         let name = format!("netanvil {} {}", mark.kind, mark.name);
         let mut params = params(&name, now, until)?;
-        let uri = mark.to_string().try_into().map_err(cannot_sign)?;
-        params.subject_alt_names = vec![SanType::URI(uri)];
-        params
-            .subject_alt_names
-            .extend(addresses.iter().map(Address::san));
+        let uris = [Some(mark.to_string()), login.as_ref().map(Login::to_string)];
+        for uri in uris.into_iter().flatten() {
+            let uri = uri.try_into().map_err(cannot_sign)?;
+            params.subject_alt_names.push(SanType::URI(uri));
+        }
+        let addresses_in_it = addresses.iter().map(Address::san);
+        params.subject_alt_names.extend(addresses_in_it);
         params.is_ca = IsCa::ExplicitNoCa;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![match mark.kind.usage() {
@@ -179,7 +221,8 @@ impl Ca {
             .map_err(cannot_sign)?;
 
         let details = Details::read(certificate.der())?;
-        if (&details.mark, &details.addresses[..]) != (&mark, addresses) {
+        let says = (&details.mark, &details.login, &details.addresses[..]);
+        if says != (&mark, &login, addresses) {
             return Err(Error::Refused("the certificate says something else".into()));
         }
         self.verify(certificate.der(), &details, now)?;
@@ -261,6 +304,16 @@ impl Ca {
         self.sign(mark, &[], &key, Some("1m".parse()?), now)?;
         Ok(())
     }
+}
+
+/// What a certificate has to say.
+pub(crate) struct Wanted<'a> {
+    pub mark: Mark,
+    /// Only if it is for somebody who has logged in.
+    pub login: Option<Login>,
+    pub addresses: &'a [Address],
+    pub key: &'a PublicKey,
+    pub until: SystemTime,
 }
 
 /// Whether this is a CA, and one that `rcgen` can sign for.

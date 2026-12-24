@@ -1,7 +1,7 @@
 //! Reading and writing the files that decide who can do what.
 //!
-//! Nothing is ever replaced, and a file is there completely or not at all. What
-//! others could have read or changed is not used.
+//! A file is there completely or not at all, and only [`replace`] touches one that
+//! exists. What others could have read or changed is not used.
 
 use std::ffi::CString;
 use std::fs::{DirBuilder, File, Metadata, OpenOptions, Permissions};
@@ -25,7 +25,7 @@ const UNFINISHED: &str = ".netanvil-new-";
 /// What nobody else may do with a file or directory. Only root and the user of
 /// this process are not somebody else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Rule {
+pub enum Rule {
     /// Read or change it: a key.
     Secret,
     /// Change it: whom we trust.
@@ -97,7 +97,7 @@ impl Rule {
 }
 
 /// The content of a key, or of something that says whom we trust.
-pub(crate) fn read(path: &Path, rule: Rule) -> Result<Vec<u8>, Error> {
+pub fn read(path: &Path, rule: Rule) -> Result<Vec<u8>, Error> {
     let file = OpenOptions::new()
         .read(true)
         // A pipe would let us wait for somebody who writes into it.
@@ -127,7 +127,7 @@ fn read_all(file: File, path: &Path) -> Result<Vec<u8>, Error> {
 }
 
 /// Whether nobody else decides which files are in a directory.
-pub(crate) fn check_dir(path: &Path) -> Result<(), Error> {
+pub fn check_dir(path: &Path) -> Result<(), Error> {
     let metadata = path.metadata().map_err(Error::io(path))?;
     let read_only = is_read_only(path).map_err(Error::io(path))?;
     let checked = Rule::Directory { read_only }.check_metadata(&metadata);
@@ -148,7 +148,7 @@ fn is_read_only(dir: &Path) -> io::Result<bool> {
 }
 
 /// Whether there is something with this name, even if it leads nowhere.
-pub(crate) fn exists(path: &Path) -> Result<bool, Error> {
+pub fn exists(path: &Path) -> Result<bool, Error> {
     match path.symlink_metadata() {
         Ok(_) => Ok(true),
         Err(e) if is_missing(&e) => Ok(false),
@@ -165,6 +165,43 @@ pub(crate) fn is_missing(error: &io::Error) -> bool {
 
 /// Write a new file for this user only, whatever the umask is.
 pub(crate) fn create(path: &Path, content: impl AsRef<[u8]>) -> Result<(), Error> {
+    let file = unfinished_file(path, content.as_ref())?;
+    let created = file.persist_noclobber(path);
+    created.map_err(|e| Error::io(path)(e.error))?;
+    sync_dir(above(path))
+}
+
+/// Write a file for this user only, whether it exists already or not. Whoever
+/// reads it at the same time gets all of the old content or all of the new one.
+pub fn replace(path: &Path, content: impl AsRef<[u8]>) -> Result<(), Error> {
+    let file = unfinished_file(path, content.as_ref())?;
+    file.persist(path).map_err(|e| Error::io(path)(e.error))?;
+    sync_dir(above(path))
+}
+
+/// Wait until nobody else changes a file, and let others wait until the result is
+/// dropped. Without this, one of two changes at the same time would be lost.
+pub fn lock(path: &Path) -> Result<File, Error> {
+    // Not the file itself, as `replace` puts another one in its place. It stays,
+    // because others may already wait for it.
+    let path = path.with_extension("lock");
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(FOR_ITS_OWNER)
+        .open(&path)
+        .map_err(Error::io(&path))?;
+    lock.lock().map_err(Error::io(&path))?;
+    Ok(lock)
+}
+
+/// A file that is deleted again unless it gets the name for which it was made.
+fn unfinished_file(path: &Path, content: &[u8]) -> Result<tempfile::NamedTempFile, Error> {
+    if content.len() as u64 > MAX_BYTES {
+        // Nobody could read it again.
+        return Err(Error::file(path)("it would be too large".into()));
+    }
     let error = Error::io(path);
     let mut file = tempfile::Builder::new()
         .prefix(UNFINISHED)
@@ -172,11 +209,10 @@ pub(crate) fn create(path: &Path, content: impl AsRef<[u8]>) -> Result<(), Error
         .map_err(&error)?;
     file.as_file()
         .set_permissions(Permissions::from_mode(FOR_ITS_OWNER))
-        .and_then(|()| file.write_all(content.as_ref()))
+        .and_then(|()| file.write_all(content))
         .and_then(|()| file.as_file().sync_all())
         .map_err(&error)?;
-    file.persist_noclobber(path).map_err(|e| error(e.error))?;
-    sync_dir(above(path))
+    Ok(file)
 }
 
 /// Create a directory for this user only, whatever the umask is.
@@ -255,7 +291,7 @@ pub(crate) fn sync_dir(path: &Path) -> Result<(), Error> {
 }
 
 /// The directory in which something is.
-pub(crate) fn above(path: &Path) -> &Path {
+pub fn above(path: &Path) -> &Path {
     match path.parent() {
         Some(above) if !above.as_os_str().is_empty() => above,
         _ => Path::new("."),
@@ -400,9 +436,14 @@ mod tests {
         assert!(read(&large, Rule::Trusted).is_ok());
         assert!(read_untrusted(&large).is_ok());
         let larger = dir.path().join("larger");
-        create(&larger, vec![0; MAX_BYTES as usize + 1]).unwrap();
+        let content = vec![0; MAX_BYTES as usize + 1];
+        std::fs::write(&larger, &content).unwrap();
+        std::fs::set_permissions(&larger, Permissions::from_mode(0o600)).unwrap();
         assert!(read(&larger, Rule::Trusted).is_err());
         assert!(read_untrusted(&larger).is_err());
+        // So nobody can write one either.
+        assert!(replace(&large, &content).is_err());
+        assert!(read(&large, Rule::Trusted).is_ok());
     }
 
     /// Nobody has to write into it for this to end.
@@ -443,6 +484,41 @@ mod tests {
         create_dir(&other).unwrap();
         assert!(matches!(publish(&other, &full), Err(Error::Exists(_))));
         assert_eq!(std::fs::read(full.join("file")).unwrap(), b"first");
+    }
+
+    #[test]
+    fn one_can_be_replaced_as_a_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        replace(&path, "first").unwrap();
+        // Now others can read it.
+        std::fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        let mut old = File::open(&path).unwrap();
+        replace(&path, "the second").unwrap();
+        assert_eq!(read(&path, Rule::Secret).unwrap(), b"the second");
+        let mut content = String::new();
+        old.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "first");
+
+        // If there is no way to do it, nothing is left behind.
+        create_dir(&dir.path().join("dir")).unwrap();
+        assert!(replace(&dir.path().join("dir"), "third").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn whoever_changes_a_file_waits_for_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.json");
+        let first = lock(&path).unwrap();
+        let second = File::open(dir.path().join("users.lock")).unwrap();
+        assert!(second.try_lock().is_err());
+        // Another file has another lock.
+        lock(&dir.path().join("other.json")).unwrap();
+        drop(first);
+        second.lock().unwrap();
+        let mode = second.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, FOR_ITS_OWNER);
     }
 
     #[test]

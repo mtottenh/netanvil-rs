@@ -9,12 +9,14 @@ use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
 
 use crate::keys::one;
-use crate::{Address, Fingerprint};
+use crate::{Address, Fingerprint, Login};
 
 /// What a certificate says about its owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Details {
     pub mark: Mark,
+    /// If it comes from a login.
+    pub login: Option<Login>,
     /// Where a server is. Clients have none.
     pub addresses: Vec<Address>,
     pub serial: Serial,
@@ -25,7 +27,8 @@ pub struct Details {
 }
 
 impl Details {
-    pub(crate) fn from_pem(pem: &[u8]) -> Result<Self, String> {
+    /// Of the only certificate in a text in PEM form.
+    pub fn from_pem(pem: &[u8]) -> Result<Self, String> {
         Self::read(&one::<CertificateDer>(pem, "certificate")?)
     }
 
@@ -37,6 +40,10 @@ impl Details {
         let names = certificate.subject_alternative_name();
         let names = names.map_err(|_| damaged)?;
         let names = names.iter().flat_map(|names| &names.value.general_names);
+        let uris = names.clone().filter_map(|name| match name {
+            GeneralName::URI(uri) => Some(*uri),
+            _ => None,
+        });
         let addresses = names.filter_map(|name| match name {
             GeneralName::DNSName(name) => Some(Address::from_name(name)),
             GeneralName::IPAddress(bytes) => Some(Address::from_ip(bytes)),
@@ -44,6 +51,7 @@ impl Details {
         });
         Ok(Self {
             mark,
+            login: Login::find(uris)?,
             addresses: addresses.collect::<Result<_, _>>()?,
             serial: Serial::read(der)?,
             from: point_in_time(certificate.validity().not_before)?,
@@ -82,6 +90,13 @@ pub struct Draft {
 impl Draft {
     pub fn details(&self) -> &Details {
         &self.details
+    }
+
+    /// Get the certificate, in PEM form, after `record` has written down whose it
+    /// is. If that fails, nobody gets it.
+    pub fn record<E>(self, record: impl FnOnce(&Details) -> Result<(), E>) -> Result<String, E> {
+        record(&self.details)?;
+        Ok(self.pem)
     }
 }
 

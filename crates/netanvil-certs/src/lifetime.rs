@@ -33,8 +33,28 @@ impl Lifetime {
         }
     }
 
+    /// Of a certificate that the owner has got by logging in at a leader, or
+    /// `None` for those who cannot do that.
+    pub const fn by_login(kind: Kind) -> Option<Self> {
+        match kind {
+            // Agents do not trust those who have logged in, and nobody can log in
+            // as a server.
+            Kind::Agent | Kind::Server | Kind::Leader => None,
+            // One login a day.
+            Kind::Viewer | Kind::Operator => Some(Self::hours(24)),
+            // Longer than nearly every job.
+            Kind::Submitter => Some(Self::hours(8)),
+            // They have a timer for it, and somebody has to notice if it fails.
+            Kind::Metrics | Kind::Signal => Some(Self::days(30)),
+        }
+    }
+
     const fn days(days: u64) -> Self {
-        Self(Duration::from_secs(days * DAY))
+        Self::hours(24 * days)
+    }
+
+    const fn hours(hours: u64) -> Self {
+        Self(Duration::from_secs(hours * HOUR))
     }
 
     /// The life of a certificate for which somebody wants this one, which can be
@@ -157,6 +177,16 @@ mod tests {
         }
         for program in [Kind::Metrics, Kind::Signal] {
             assert_eq!(days(program), 30);
+        }
+
+        let hours = |kind| Some(Lifetime::by_login(kind)?.as_duration().as_secs() / HOUR);
+        assert_eq!(hours(Kind::Viewer), Some(24));
+        assert_eq!(hours(Kind::Operator), Some(24));
+        assert_eq!(hours(Kind::Submitter), Some(8));
+        assert_eq!(hours(Kind::Metrics), Some(30 * 24));
+        assert_eq!(hours(Kind::Signal), Some(30 * 24));
+        for nobody in [Kind::Agent, Kind::Server, Kind::Leader] {
+            assert_eq!(hours(nobody), None);
         }
     }
 }

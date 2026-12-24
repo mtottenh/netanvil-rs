@@ -1080,7 +1080,8 @@ netanvil-dns            DNS executor with wire-format codec.
 netanvil-redis          Redis executor (RESP protocol).
 netanvil-events         Per-request Arrow IPC event logging.
 netanvil-serve          How network services listen, authenticate and limit clients.
-netanvil-certs          Certificates of a cluster: CA, requests, lifetimes, files.
+netanvil-certs          Certificates: CAs of a cluster and of a leader's users,
+                        requests, lifetimes, files.
 netanvil-api            Control API of a running test (axum).
 netanvil-distributed    Distributed coordinator (HTTP-based multi-node).
 netanvil-plugin         Plugin system core (WASM, Rhai, Hybrid Lua).

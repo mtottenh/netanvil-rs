@@ -67,11 +67,7 @@ impl Machine {
 
     /// The CA in the hands of somebody who does not use this program.
     pub fn stolen(&self) -> (rcgen::Certificate, KeyPair) {
-        let key = std::fs::read(self.dir.of_ca().join("ca.key")).unwrap();
-        let key = PrivatePkcs8KeyDer::from_pem_slice(&key).unwrap();
-        let key = KeyPair::try_from(&key).unwrap();
-        let params = CertificateParams::from_ca_cert_der(&self.trusted()).unwrap();
-        (params.self_signed(&key).unwrap(), key)
+        stolen(&self.dir.of_ca())
     }
 
     /// A new directory with nothing but the certificate and the key of the CA, as
@@ -107,6 +103,15 @@ impl Machine {
     pub fn issued(&self) -> Vec<Details> {
         self.dir.issued().unwrap()
     }
+}
+
+/// The CA in this directory.
+pub fn stolen(ca: &Path) -> (rcgen::Certificate, KeyPair) {
+    let key = std::fs::read(ca.join("ca.key")).unwrap();
+    let key = PrivatePkcs8KeyDer::from_pem_slice(&key).unwrap();
+    let key = KeyPair::try_from(&key).unwrap();
+    let params = CertificateParams::from_ca_cert_der(&certificate(&ca.join("ca.crt"))).unwrap();
+    (params.self_signed(&key).unwrap(), key)
 }
 
 pub fn dir(path: &Path) -> Dir {

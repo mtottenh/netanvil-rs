@@ -192,7 +192,10 @@ impl Dir {
 
     fn fill(&self, ca: &Ca, kinds: &[Kind], now: SystemTime) -> Result<(), Error> {
         let list = ca.empty_list(now)?;
-        ca.write(&self.of_ca(), &list)?;
+        files::create_dir(&self.of_ca())?;
+        files::create_dir(&self.issued_dir())?;
+        ca.write(&self.of_ca())?;
+        files::create(&self.of_ca().join(LIST), &list)?;
         files::create(&self.trusted(), ca.certificate_pem())?;
         files::create(&self.revoked(), &list)?;
         for kind in kinds {
@@ -294,6 +297,18 @@ impl Ca {
     }
 
     fn read(dir: &Path) -> Result<Self, Error> {
+        let ca = Self::read_any(dir)?;
+        match ca.is_for_users() {
+            // Its key is on a machine that many can reach.
+            true => Err(Error::file(dir)(
+                "this CA is only for the users of a leader, and must not be that of a cluster"
+                    .into(),
+            )),
+            false => Ok(ca),
+        }
+    }
+
+    pub(crate) fn read_any(dir: &Path) -> Result<Self, Error> {
         files::check_dir(dir)?;
         let [certificate, key] = Self::files(dir);
         let secret = files::read(&key, Rule::Secret)?;
@@ -301,13 +316,11 @@ impl Ca {
         Self::from_pem(&public, &secret).map_err(Error::file(dir))
     }
 
-    fn write(&self, dir: &Path, list: &str) -> Result<(), Error> {
+    /// Write what `read` reads.
+    pub(crate) fn write(&self, dir: &Path) -> Result<(), Error> {
         let [certificate, key] = Self::files(dir);
-        files::create_dir(dir)?;
-        files::create_dir(&dir.join(ISSUED))?;
         files::create(&key, self.key_pem())?;
-        files::create(&certificate, self.certificate_pem())?;
-        files::create(&dir.join(LIST), list)
+        files::create(&certificate, self.certificate_pem())
     }
 
     fn files(dir: &Path) -> [PathBuf; 2] {

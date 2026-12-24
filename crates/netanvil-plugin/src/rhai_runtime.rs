@@ -32,7 +32,9 @@ use netanvil_types::PluginLimits;
 use crate::allocated::allocated;
 use crate::callbacks::Callbacks;
 use crate::error::{shorten, PluginError, Result};
-use crate::spec::{wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder};
+use crate::spec::{
+    wrong_part, wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
+};
 use crate::stack::with_large_stack;
 use crate::types::ResponseConfig;
 use crate::watchdog::Watch;
@@ -144,6 +146,7 @@ impl<S: PluginSpec> RhaiGenerator<S> {
     /// Create a new RhaiGenerator from Rhai source code.
     pub fn with_setup(script: &str, setup: PluginSetup<S>) -> Result<Self> {
         let mut script = Script::parse(script, setup.limits(), setup.targets())?;
+        script.check_signatures()?;
         if !script.defines("generate", 1) {
             return Err(PluginError::Rhai("script must define generate(ctx)".into()));
         }
@@ -231,6 +234,28 @@ impl Script {
         self.ast
             .iter_functions()
             .any(|f| f.name == name && f.params.len() == parameters)
+    }
+
+    /// A function that the plugin is called by, but with another number of
+    /// parameters, would never be called.
+    fn check_signatures(&self) -> Result<()> {
+        for (name, signature, parameters) in [
+            ("generate", "generate(ctx)", 1),
+            ("init", "init(targets)", 1),
+            ("update_targets", "update_targets(targets)", 1),
+            ("on_response", "on_response(result)", 1),
+            ("response_config", "response_config()", 0),
+        ] {
+            let other = self.ast.iter_functions().find(|f| f.name == name);
+            if let Some(other) = other.filter(|_| !self.defines(name, parameters)) {
+                return Err(PluginError::Rhai(format!(
+                    "{name}() has to be {signature}; the number of its parameters is {}, \
+                     not {parameters}",
+                    other.params.len()
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Start the script from the beginning.
@@ -536,7 +561,7 @@ fn text(budget: &mut Budget, value: &Dynamic) -> Result<Option<String>> {
 fn list<T>(
     budget: &mut Budget,
     value: &Dynamic,
-    element: impl Fn(&mut Budget, &Dynamic) -> Result<Option<T>>,
+    mut element: impl FnMut(&mut Budget, &Dynamic) -> Result<Option<T>>,
 ) -> Result<Option<Vec<T>>> {
     let Ok(array) = value.as_array_ref() else {
         return Ok(None);
@@ -576,21 +601,36 @@ impl OutputFields for RhaiFields<'_> {
     fn pairs(&mut self, key: &'static str) -> Result<Option<Vec<(String, String)>>> {
         let expected = "an array of [name, value] arrays, or a map of names to strings";
         self.field(key, expected, |budget, value| {
+            // What is wrong, for the message.
+            let mut part = None;
             // The keys of a map are sorted.
-            if let Ok(map) = value.as_map_ref() {
+            let pairs = if let Ok(map) = value.as_map_ref() {
                 let entries = map.iter().map(|(name, value)| {
                     budget.take(0)?;
                     budget.take(name.len())?;
-                    Ok(text(budget, value)?.map(|value| (name.to_string(), value)))
+                    let value = text(budget, value)?;
+                    if value.is_none() {
+                        part = Some(format!("the value of '{name}'"));
+                    }
+                    Ok(value.map(|value| (name.to_string(), value)))
                 });
-                return entries.collect();
+                entries.collect::<Result<Option<_>>>()?
+            } else {
+                let mut at = 0;
+                list(budget, value, |budget, pair| {
+                    let pair = list(budget, pair, text)?;
+                    let pair = pair.and_then(|p| <[String; 2]>::try_from(p).ok());
+                    if pair.is_none() {
+                        part = Some(format!("entry [{at}]"));
+                    }
+                    at += 1;
+                    Ok(pair.map(Into::into))
+                })?
+            };
+            match (pairs, part) {
+                (None, Some(part)) => Err(wrong_part(key, expected, Some(part))),
+                (pairs, _) => Ok(pairs),
             }
-            list(budget, value, |budget, pair| {
-                let pair = list(budget, pair, text)?;
-                Ok(pair
-                    .and_then(|p| <[String; 2]>::try_from(p).ok())
-                    .map(Into::into))
-            })
         })
     }
 

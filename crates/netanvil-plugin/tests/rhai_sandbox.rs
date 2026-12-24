@@ -521,3 +521,51 @@ fn a_field_that_nothing_reads_is_an_error() {
     // `()` is how to leave a field out.
     run(r#"#{ url: "http://a/", body: () }"#).unwrap();
 }
+
+#[test]
+fn the_message_says_which_header_is_wrong() {
+    for (headers, part) in [
+        (r#"#{ a: "1", b: 2 }"#, "the value of 'b'"),
+        (r#"[["a", "1"], ["b"]]"#, "entry [1]"),
+        (r#"[["a", "1"], ()]"#, "entry [1]"),
+    ] {
+        let error = headers_of(headers).expect_err(headers);
+        let expected = format!("; {part} is something else");
+        assert!(error.contains(&expected), "{headers}: {error}");
+    }
+}
+
+#[test]
+fn a_function_with_another_number_of_parameters_is_an_error() {
+    let generate = "fn generate(ctx) { #{ url: \"http://a/\" } }";
+    for (functions, expected) in [
+        (
+            "fn generate() {}",
+            "generate() has to be generate(ctx); the number of its parameters is 0, not 1",
+        ),
+        (
+            "fn generate(a, b) {}",
+            "generate(ctx); the number of its parameters is 2",
+        ),
+        ("fn init(a, b) {}", "init() has to be init(targets)"),
+        (
+            "fn update_targets() {}",
+            "has to be update_targets(targets)",
+        ),
+        ("fn on_response() {}", "has to be on_response(result)"),
+        ("fn response_config(x) {}", "has to be response_config()"),
+    ] {
+        let script = match functions.starts_with("fn generate") {
+            true => functions.to_string(),
+            false => format!("{generate} {functions}"),
+        };
+        let error = load_with(&script, LIMITS)
+            .err()
+            .expect(functions)
+            .to_string();
+        assert!(error.contains(expected), "{functions}: {error}");
+    }
+    // Another function of the same name beside the right one is the script's own.
+    let both = format!("{generate} fn init(t) {{}} fn init(a, b) {{}}");
+    load_with(&both, LIMITS).unwrap();
+}

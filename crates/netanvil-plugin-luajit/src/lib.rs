@@ -21,7 +21,7 @@ use netanvil_plugin::callbacks::Callbacks;
 use netanvil_plugin::error::{PluginError, Result};
 use netanvil_plugin::hybrid::{GeneratorConfig, WeightedPattern};
 use netanvil_plugin::spec::{
-    wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
+    wrong_part, wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
 };
 use netanvil_plugin::types::ResponseConfig;
 use netanvil_types::PluginLimits;
@@ -241,10 +241,12 @@ impl<'a> LuaFields<'a> {
     }
 
     /// The elements of a list: a table with the keys 1 to n and no others.
-    /// `None` for anything else, and if `element` returns that. Without
+    /// `None` for anything else, and if `element` returns that; an error if
+    /// some of the keys are missing. `name` is that of the field. Without
     /// metamethods, which could make it endless.
     fn list<T: FromLua, U>(
         &mut self,
+        name: &str,
         list: &LuaTable,
         mut element: impl FnMut(&mut Self, T) -> Result<Option<U>>,
     ) -> Result<Option<Vec<U>>> {
@@ -256,7 +258,16 @@ impl<'a> LuaFields<'a> {
             let element = element(fields, value)?;
             Ok(element.map(|e| elements.push(key, e)).is_some())
         })?;
-        Ok(elements.finish().filter(|_| complete))
+        if !complete {
+            return Ok(None);
+        }
+        match elements.finish() {
+            Ok(elements) => Ok(Some(elements)),
+            Err(Some(gap)) => Err(PluginError::InvalidResponse(format!(
+                "'{name}' has a gap (nil) at position {gap}"
+            ))),
+            Err(None) => Ok(None),
+        }
     }
 
     /// A `{name, value}` pair. As `list`, without collecting one.
@@ -273,6 +284,35 @@ impl<'a> LuaFields<'a> {
             Ok(slot.is_some())
         })?;
         Ok(name.zip(value).filter(|_| complete))
+    }
+
+    /// The first part of a table of pairs that is wrong by itself. Only for the
+    /// message, after reading the table has failed.
+    fn wrong_pair(&mut self, table: &LuaTable) -> Option<String> {
+        let mut wrong = None;
+        // Stops with an error at the part that is found.
+        let _ = table.for_each(|key: LuaValue, value: LuaValue| {
+            wrong = match (key, value) {
+                (LuaValue::Integer(at), LuaValue::Table(pair)) => match self.pair(&pair) {
+                    Ok(None) => Some(format!("entry {at}")),
+                    _ => None,
+                },
+                (LuaValue::Integer(at), _) => Some(format!("entry {at}")),
+                (
+                    LuaValue::String(_),
+                    LuaValue::String(_) | LuaValue::Integer(_) | LuaValue::Number(_),
+                ) => None,
+                (LuaValue::String(name), _) => {
+                    Some(format!("the value of '{}'", name.to_string_lossy()))
+                }
+                _ => None,
+            };
+            match wrong {
+                Some(_) => Err(LuaError::runtime("found")),
+                None => Ok(()),
+            }
+        });
+        wrong
     }
 
     /// Call `entry` for every entry of a table until it returns false, and say
@@ -323,16 +363,18 @@ impl<T> Sequence<T> {
         }
     }
 
-    /// The elements by key, which have to be 1 to n.
-    fn finish(mut self) -> Option<Vec<T>> {
+    /// The elements by key, which have to be 1 to n. Fails with the first key
+    /// that is missing, or with `None` if there is one below 1.
+    fn finish(mut self) -> std::result::Result<Vec<T>, Option<i64>> {
         self.others.sort_unstable_by_key(|(key, _)| *key);
         for (key, element) in self.others {
-            if key != self.in_order.len() as i64 + 1 {
-                return None;
+            let next = self.in_order.len() as i64 + 1;
+            if key != next {
+                return Err((key > next).then_some(next));
             }
             self.in_order.push(element);
         }
-        Some(self.in_order)
+        Ok(self.in_order)
     }
 }
 
@@ -384,7 +426,7 @@ impl OutputFields for LuaFields<'_> {
             return Ok(None);
         };
         // As `LuaString`, numbers are strings.
-        match self.list(&list, Self::text)? {
+        match self.list(key, &list, Self::text)? {
             Some(strings) => Ok(Some(strings)),
             None => Err(wrong_type(key, expected)),
         }
@@ -395,9 +437,14 @@ impl OutputFields for LuaFields<'_> {
         let Some(table) = self.get::<LuaTable>(key, expected)? else {
             return Ok(None);
         };
-        let first = table.raw_get::<LuaValue>(1);
-        let pairs = if first.is_ok_and(|first| !first.is_nil()) {
-            self.list(&table, |fields, pair: LuaTable| fields.pair(&pair))?
+        // With a second entry alone, it is a list that lacks the first.
+        let is_list = [1, 2].into_iter().any(|at| {
+            table
+                .raw_get::<LuaValue>(at)
+                .is_ok_and(|entry| !entry.is_nil())
+        });
+        let pairs = if is_list {
+            self.list(key, &table, |fields, pair: LuaTable| fields.pair(&pair))?
         } else {
             // A map, or a table with nothing in it.
             let mut map = Vec::new();
@@ -413,7 +460,7 @@ impl OutputFields for LuaFields<'_> {
         };
         match pairs {
             Some(pairs) => Ok(Some(pairs)),
-            None => Err(wrong_type(key, expected)),
+            None => Err(wrong_part(key, expected, self.wrong_pair(&table))),
         }
     }
 
@@ -454,7 +501,7 @@ pub fn config_from_lua(script: &str, limits: PluginLimits) -> Result<GeneratorCo
             .get::<LuaTable>("url_patterns", expected)?
             .ok_or_else(|| PluginError::Lua("missing url_patterns".into()))?;
         let url_patterns = fields
-            .list(&list, |fields, entry: LuaTable| {
+            .list("url_patterns", &list, |fields, entry: LuaTable| {
                 let mut entry = LuaFields::new(&entry, fields.budget.split());
                 let pattern = entry
                     .string("pattern")?

@@ -135,6 +135,10 @@ payload and size are errors, as such a test would transfer nothing.
 HTTP methods in lower case, such as `--method get`, are errors. They were sent as
 they are, and `get` is not `GET` for a server.
 
+Over HTTP/1.1, a request without a body has no `Content-Length: 0` any more, except
+for `POST`, `PUT` and `PATCH`. Over HTTP/2, `OPTIONS`, `TRACE` and methods of your
+own still carry it.
+
 ### Plugins
 
 - **Plugins have limits**: 10 seconds to load, 1 second for each call and 128 MiB of
@@ -154,12 +158,18 @@ they are, and `get` is not `GET` for a server.
   generator error, which counts as failed for `--require`.
 - **What a plugin gets wrong is an error, not ignored.** That is a field that does not
   exist, such as `header` for `headers`, in a request, in `response_config()`, and in
-  the configuration of a hybrid plugin. A `url` has to begin with `http://` or
-  `https://`. The message names the field.
+  the configuration of a hybrid plugin. A `url`, and every URL pattern of a hybrid
+  plugin, has to begin with `http://` or `https://`. The message names the field,
+  and in `headers` also the header or the entry.
+- **A list with a gap is an error in Lua**, such as `{ a, nil, b }`, which an
+  expression like `cond and x or nil` in the middle of a list gives. It used to end
+  at the gap. This applies to lists of headers, of `args` of Redis and of URL
+  patterns. Add entries with `table.insert` instead.
+- A Rhai plugin that defines `generate`, `init`, `update_targets`, `on_response` or
+  `response_config` only with another number of parameters no longer loads. Such a
+  function was never called.
 - `headers` can also be a map, such as `{ ["X-User"] = "1" }`. Requests with such a
   table were sent without these headers.
-- A request without a body has no `Content-Length: 0` any more, except for `POST`,
-  `PUT` and `PATCH`.
 - `weight` in hybrid plugins has an effect. All patterns were used equally often.
 - A plugin that does not stop costs the test its success, but no longer its result:
   see `stuck_threads`.

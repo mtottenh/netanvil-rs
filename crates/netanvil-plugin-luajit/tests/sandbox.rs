@@ -1266,8 +1266,6 @@ fn headers_of_the_wrong_shape_are_an_error() {
         "{ { 'a', '1' }, b = '2' }",
         "{ b = '2', { 'a', '1' } }",
         // Not a list.
-        "{ [1] = { 'a', '1' }, [3] = { 'b', '2' } }",
-        "{ [2] = { 'a', '1' } }",
         "{ { 'a' } }",
         "{ { 'a', '1', '2' } }",
         "{ { 'a', '1', q = 2 } }",
@@ -1352,4 +1350,62 @@ fn the_hybrid_configuration_takes_a_table_of_headers() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("unknown field 'weigth'"), "{error}");
+}
+
+#[test]
+fn a_list_with_a_gap_is_an_error_that_says_where() {
+    for (headers, position) in [
+        ("{ { 'a', '1' }, nil, { 'c', '1' } }", 2),
+        (
+            "{ { 'a', '1' }, { 'b', '1' }, false and { 'x', '' } or nil, { 'd', '1' } }",
+            3,
+        ),
+        ("{ nil, { 'b', '1' } }", 1),
+        ("{ [1] = { 'a', '1' }, [3] = { 'b', '2' } }", 2),
+        ("{ [2] = { 'a', '1' } }", 1),
+    ] {
+        let error = headers_of(headers).expect_err(headers);
+        let expected = format!("'headers' has a gap (nil) at position {position}");
+        assert!(error.contains(&expected), "{headers}: {error}");
+    }
+    // Nothing is missing before a nil at the end.
+    assert_eq!(
+        headers_of("{ { 'a', '1' }, nil }").unwrap(),
+        pairs(&[("a", "1")])
+    );
+}
+
+#[test]
+fn the_message_says_which_header_is_wrong() {
+    for (headers, part) in [
+        ("{ a = '1', ['X-B'] = true }", "the value of 'X-B'"),
+        ("{ { 'a', '1' }, { 'b' } }", "entry 2"),
+        ("{ { 'a', '1' }, 'b: 1' }", "entry 2"),
+    ] {
+        let error = headers_of(headers).expect_err(headers);
+        let expected = format!("; {part} is something else");
+        assert!(error.contains(&expected), "{headers}: {error}");
+    }
+}
+
+#[test]
+fn a_redis_request_is_read() {
+    let generate = |table: &str| {
+        let script = format!("function generate() return {table} end");
+        let targets = ["127.0.0.1:6379".to_string()];
+        let mut generator =
+            LuaJitGenerator::<netanvil_types::RedisRequestSpec>::new(&script, &targets).unwrap();
+        generator.generate(&context()).map_err(|e| e.to_string())
+    };
+    let spec =
+        generate("{ command = 'SET', args = { 'k', 1 }, target = '127.0.0.1:6380' }").unwrap();
+    assert_eq!(spec.command, "SET");
+    assert_eq!(spec.args, ["k", "1"]);
+    let error = generate("{ command = 'SET', args = { 'k', nil, 'v' } }").unwrap_err();
+    assert!(
+        error.contains("'args' has a gap (nil) at position 2"),
+        "{error}"
+    );
+    let error = generate("{ command = 'GET', key = 'k' }").unwrap_err();
+    assert!(error.contains("unknown field 'key'"), "{error}");
 }

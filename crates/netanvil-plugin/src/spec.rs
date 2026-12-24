@@ -98,6 +98,17 @@ pub fn wrong_type(key: &str, expected: &str) -> PluginError {
     PluginError::InvalidResponse(format!("'{key}' must be {expected}"))
 }
 
+/// As `wrong_type`, for a field of which one part is at fault. `part` says
+/// which one, if that is known.
+pub fn wrong_part(key: &str, expected: &str, part: Option<String>) -> PluginError {
+    match part {
+        Some(part) => PluginError::InvalidResponse(format!(
+            "'{key}' must be {expected}; {part} is something else"
+        )),
+        None => wrong_type(key, expected),
+    }
+}
+
 fn missing(key: &str) -> PluginError {
     PluginError::InvalidResponse(format!("missing '{key}'"))
 }
@@ -125,6 +136,10 @@ pub struct Asked {
 
 impl Asked {
     pub fn ask(&mut self, name: &'static str) {
+        assert!(
+            self.count < self.names.len(),
+            "a request has more fields than `Asked` has room for: enlarge `Asked::names`"
+        );
         self.names[self.count] = name;
         self.count += 1;
     }

@@ -30,8 +30,8 @@ pub struct WorkerWindow {
     /// does not count, as it says little.
     pub response_p99_ns: Option<u64>,
     pub service_p99_ns: Option<u64>,
-    /// How many requests that p99 is about.
-    samples: u64,
+    /// How many requests they are about.
+    pub samples: u64,
     /// `None` if it has not reported.
     pub in_flight: Option<u64>,
     /// 0 = unlimited.

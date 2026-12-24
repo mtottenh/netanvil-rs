@@ -542,8 +542,11 @@ fn client_signals(
     let too_few = attempted + tolerance < 0.9 * load.expected;
 
     let requests = metrics.total_requests();
-    let late = is_late(requests, metrics.total_delay_count_over_1ms())
-        && (info.scheduling_delay_mean_ns > 5_000_000 || info.delayed_request_ratio > 0.10);
+    let late = is_late(
+        requests,
+        metrics.total_delay_count_over_1ms(),
+        metrics.total_delay_sum_ns(),
+    );
     let too_busy =
         info.backpressure_ratio > 0.01 || never_started(load, metrics) as f64 > 0.05 * attempted;
     let counts = metrics.counts();
@@ -561,11 +564,16 @@ fn client_signals(
     ])
 }
 
-/// Whether enough requests started late to conclude anything. Among a few, one
-/// hiccup of the machine makes a tenth of them late.
-fn is_late(requests: u64, delayed: u64) -> bool {
+/// Whether a worker, or all of them together, starts its requests late: 5 ms on
+/// average, or more than a tenth of them by a millisecond. `delayed` is how many.
+///
+/// Among a few requests, one hiccup of the machine makes a tenth of them late, so
+/// that says nothing.
+pub fn is_late(requests: u64, delayed: u64, delay_sum_ns: u64) -> bool {
     const MIN_DELAYED: u64 = 10;
+    let mean_ns = delay_sum_ns.checked_div(requests).unwrap_or(0);
     delayed >= MIN_DELAYED.min(requests.div_ceil(2)).max(3)
+        && (mean_ns > 5_000_000 || ratio(delayed, requests) > 0.10)
 }
 
 fn present<S, const N: usize>(signals: [(S, bool); N]) -> Vec<S> {

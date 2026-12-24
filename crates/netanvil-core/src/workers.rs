@@ -3,6 +3,7 @@
 //! The coordinator merges the reports of the workers and forgets which was whose.
 //! While somebody is interested, it also adds them up for each worker.
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use netanvil_metrics::WorkerWindow;
@@ -16,6 +17,10 @@ pub struct WorkersUpdate<'a> {
     pub length: Duration,
     /// Requests that were due in this time, from the rate that was in force.
     pub due: f64,
+    /// Those that the timer thread has handed to the workers, and those that it
+    /// dropped because it was itself too late.
+    pub handed_out: u64,
+    pub missed: u64,
     pub workers: &'a [WorkerWindow],
     /// For how long each of them has not reported, if that is too long.
     pub silent: &'a [Option<Duration>],
@@ -39,7 +44,10 @@ pub(crate) struct WorkersWatch {
     is_interested: bool,
     since: Instant,
     windows: Vec<WorkerWindow>,
-    /// What the timer thread had dropped for each worker at the last tick.
+    /// What the timer thread had counted at the last tick: all that it handed out
+    /// and dropped, and what it dropped for each worker.
+    handed_out: u64,
+    all_dropped: u64,
     dropped: Vec<u64>,
 }
 
@@ -50,6 +58,8 @@ impl WorkersWatch {
             observer,
             since: start,
             windows: vec![WorkerWindow::default(); num_workers],
+            handed_out: 0,
+            all_dropped: 0,
             dropped: vec![0; num_workers],
         }
     }
@@ -66,9 +76,16 @@ impl WorkersWatch {
         if !was_interested && !self.is_interested {
             return;
         }
+        let since = |last: &mut u64, total: u64| total - std::mem::replace(last, total);
+        let handed_out = since(
+            &mut self.handed_out,
+            timer.dispatched.load(Ordering::Relaxed),
+        );
+        let all_dropped = since(&mut self.all_dropped, timer.dropped.load(Ordering::Relaxed));
+        let mut for_workers = 0;
         for (worker, last) in self.dropped.iter_mut().enumerate() {
-            let total = timer.dropped_by(worker);
-            self.windows[worker].dropped = total - std::mem::replace(last, total);
+            self.windows[worker].dropped = since(last, timer.dropped_by(worker));
+            for_workers += self.windows[worker].dropped;
         }
         if was_interested {
             let workers = 0..self.windows.len();
@@ -76,6 +93,9 @@ impl WorkersWatch {
             self.observer.update(&WorkersUpdate {
                 length: now.saturating_duration_since(self.since),
                 due: saturation.due_in_last_tick(),
+                handed_out,
+                // Counted one after the other, so the sum can be ahead.
+                missed: all_dropped.saturating_sub(for_workers),
                 workers: &self.windows,
                 silent: &silent,
             });
@@ -98,9 +118,12 @@ mod tests {
     #[derive(Clone, Default)]
     struct Curious {
         is_interested: Rc<Cell<bool>>,
-        /// Requests and drops by worker, those silent, and requests that were due.
-        told: Rc<RefCell<Vec<(Vec<u64>, Vec<u64>, Vec<bool>, f64)>>>,
+        /// Requests and drops by worker, those silent, and requests that were due,
+        /// handed out and missed.
+        told: Rc<RefCell<Vec<Told>>>,
     }
+
+    type Told = (Vec<u64>, Vec<u64>, Vec<bool>, (f64, u64, u64));
 
     impl WorkersObserver for Curious {
         fn is_interested(&self) -> bool {
@@ -114,7 +137,7 @@ mod tests {
                 workers.clone().map(|w| w.counts.requests).collect(),
                 workers.map(|w| w.dropped).collect(),
                 update.silent.iter().map(Option::is_some).collect(),
-                update.due.round(),
+                (update.due.round(), update.handed_out, update.missed),
             ));
         }
     }
@@ -140,6 +163,13 @@ mod tests {
             }
             for _ in 0..dropped {
                 timer.count_drop_by(1);
+                timer.count_drops(1, now);
+            }
+            let sent: u64 = reports.iter().map(|(_, requests)| requests).sum();
+            timer.dispatched.fetch_add(sent, Ordering::Relaxed);
+            // The timer thread itself is late once.
+            if sent == 50 {
+                timer.count_drops(4, now);
             }
             let nothing = AggregateMetrics::new();
             saturation.tick(now, &nothing, &nothing, &timer, 100.0);
@@ -163,9 +193,9 @@ mod tests {
         assert_eq!(
             *curious.told.borrow(),
             [
-                (vec![63, 20], vec![0, 2], vec![false, false], 100.0),
-                (vec![50, 0], vec![0, 0], vec![false, false], 100.0),
-                (vec![40, 0], vec![0, 0], vec![false, true], 100.0),
+                (vec![63, 20], vec![0, 2], vec![false; 2], (100.0, 83, 0)),
+                (vec![50, 0], vec![0, 0], vec![false; 2], (100.0, 50, 4)),
+                (vec![40, 0], vec![0, 0], vec![false, true], (100.0, 40, 0)),
             ]
         );
     }

@@ -2109,8 +2109,10 @@ mod tests {
 
     #[test]
     fn drain_timeout_follows_the_request_timeout_up_to_a_cap() {
-        let mut config = TestConfig::default();
-        config.timeout = Some(Duration::from_secs(2));
+        let mut config = TestConfig {
+            timeout: Some(Duration::from_secs(2)),
+            ..Default::default()
+        };
         assert_eq!(
             config.effective_drain_timeout(),
             Duration::from_millis(2250)

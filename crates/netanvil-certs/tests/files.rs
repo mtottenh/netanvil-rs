@@ -3,10 +3,11 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 
 use common::*;
+use netanvil_certs::files::{self, Rule};
 use netanvil_certs::{Address, Ca, Error, Request, Scope};
 use netanvil_serve::Kind;
 
@@ -303,4 +304,56 @@ fn a_ca_that_others_can_change_or_read_is_not_used() {
     assert!(machine.dir.init(&new_ca(), &OWN, now()).is_err());
     assert!(machine.dir.new_request(Kind::Leader, &[]).is_err());
     assert_eq!(fs::read_dir(machine.dir.path()).unwrap().count(), 0);
+}
+
+/// Whoever can replace something on the way decides what is read in the end.
+#[test]
+fn a_link_is_only_as_good_as_all_directories_on_its_way() {
+    let tmp = tempfile::tempdir().unwrap();
+    let at = |path: &str| tmp.path().join(path);
+    for dir in ["secret", "secret/..1", "shared", "own"] {
+        fs::create_dir(at(dir)).unwrap();
+        chmod(&at(dir), 0o755);
+    }
+    fs::write(at("secret/..1/ca.crt"), "a CA").unwrap();
+    // As Kubernetes makes them.
+    symlink("..1", at("secret/..data")).unwrap();
+    symlink("..data/ca.crt", at("secret/ca.crt")).unwrap();
+    symlink("../secret/ca.crt", at("shared/ca.crt")).unwrap();
+    symlink(at("shared/ca.crt"), at("own/ca.crt")).unwrap();
+
+    let all = ["secret", "shared", "own"];
+    let read = |dir: &str| files::read(&at(dir).join("ca.crt"), Rule::Trusted);
+    for dir in all {
+        assert_eq!(read(dir).unwrap(), b"a CA", "{dir}");
+    }
+    for (unsafe_dir, seen_as, concerns) in [
+        ("secret/..1", "secret/..data", &all[..]),
+        ("secret", "secret", &["shared", "own"]),
+        ("shared", "shared", &["own"]),
+    ] {
+        chmod(&at(unsafe_dir), 0o777);
+        for dir in all {
+            let result = read(dir);
+            if !concerns.contains(&dir) {
+                assert_eq!(result.unwrap(), b"a CA", "{dir}");
+                continue;
+            }
+            let error = result.unwrap_err().to_string();
+            let file = at(dir).join("ca.crt");
+            assert!(error.starts_with(file.to_str().unwrap()), "{error}");
+            // Links are named as they are written.
+            assert!(error.contains(seen_as), "{error}");
+            assert!(error.contains("its mode is 0777"), "{error}");
+        }
+        chmod(&at(unsafe_dir), 0o755);
+    }
+
+    fs::remove_file(at("secret/..data")).unwrap();
+    let error = read("own").unwrap_err().to_string();
+    assert!(error.contains("No such file"), "{error}");
+    fs::remove_file(at("secret/ca.crt")).unwrap();
+    symlink(at("own/ca.crt"), at("secret/ca.crt")).unwrap();
+    let error = read("own").unwrap_err().to_string();
+    assert!(error.contains("Too many levels"), "{error}");
 }

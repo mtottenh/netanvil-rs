@@ -252,10 +252,11 @@ _.netanvil-new-\*_
 
 New files belong to the user who runs the command, so do this as the user of the
 service or the client. A service does not start if others can read its key, or change
-its certificate, that of the CA, or the directory. A key that belongs to root may be
-readable for a group, so that it can be shared with the user of a service, and then the
-next one is for the same group. All can read the certificates that *install* writes, as
-they are not secret.
+its certificate, that of the CA, or the directory. If one of the files is a symbolic
+link, that also applies to the directory where it leads. A key that belongs to root may
+be readable for a group, so that it can be shared with the user of a service, and then
+the next one is for the same group. All can read the certificates that *install*
+writes, as they are not secret.
 
 # USE WITH OTHER PROGRAMS
 

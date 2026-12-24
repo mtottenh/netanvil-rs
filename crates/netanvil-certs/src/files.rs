@@ -16,6 +16,9 @@ use crate::Error;
 /// None of these files is nearly as large.
 const MAX_BYTES: u64 = 1024 * 1024;
 
+/// How many symbolic links are followed one after the other. As many as by Linux.
+const MAX_LINKS: usize = 40;
+
 const FOR_ITS_OWNER: u32 = 0o600;
 /// For what is no secret. A service can get its key by way of a group, and needs its
 /// certificate as well.
@@ -100,7 +103,11 @@ impl Rule {
 }
 
 /// The content of a key, or of something that says whom we trust.
+///
+/// It can be behind symbolic links. [`check_dir`] is for the directory of the first
+/// name, which also matters if the file is missing.
 pub fn read(path: &Path, rule: Rule) -> Result<Vec<u8>, Error> {
+    check_links(path)?;
     let file = OpenOptions::new()
         .read(true)
         // A pipe would let us wait for somebody who writes into it.
@@ -127,6 +134,25 @@ fn read_all(file: File, path: &Path) -> Result<Vec<u8>, Error> {
         true => Err(Error::file(path)("it is too large".into())),
         false => Ok(content),
     }
+}
+
+/// Whether nobody else decides where a symbolic link leads in the end. Whoever can
+/// replace its target can also put another link there, so the directory of each one
+/// counts.
+fn check_links(path: &Path) -> Result<(), Error> {
+    let mut place = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let target = match place.read_link() {
+            Ok(target) => target,
+            // It is something else.
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Ok(()),
+            Err(e) => return Err(Error::io(path)(e)),
+        };
+        place = above(&place).join(target);
+        check_dir(above(&place))
+            .map_err(|e| Error::file(path)(format!("this is a link to another directory. {e}")))?;
+    }
+    Err(Error::io(path)(io::Error::from_raw_os_error(libc::ELOOP)))
 }
 
 /// Whether nobody else decides which files are in a directory.

@@ -395,8 +395,10 @@ impl Coordinator {
             if !self.warmup_ended {
                 wake_at = wake_at.min(self.measure_from);
             }
-            if let Some(change) = self.control.next_change() {
-                wake_at = wake_at.min(change);
+            if let Some(time) = self.control.until_next_change() {
+                // None if it is too far away to be represented.
+                let change = Instant::now().checked_add(time);
+                wake_at = change.map_or(wake_at, |change| wake_at.min(change));
             }
             let commands = self.external_command_rx.as_ref();
             match self.threads.sleep_until(wake_at, commands)? {

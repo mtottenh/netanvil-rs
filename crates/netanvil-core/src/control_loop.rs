@@ -1,7 +1,7 @@
 //! What the coordinator of a single node and that of several have in common:
 //! asking the rate controller, unless somebody has taken over.
 
-use std::time::Instant;
+use std::time::Duration;
 
 use netanvil_types::{ControllerView, HoldCommand, HoldState, MetricsSummary, RateController};
 
@@ -11,9 +11,9 @@ pub struct ControlLoop {
     controller: Option<Box<dyn RateController>>,
     hold: HoldState,
     rate: f64,
-    /// When somebody has given a command that can change the rate, until that has
-    /// taken effect.
-    commanded: Option<Instant>,
+    /// Somebody has given a command that can change the rate, and that has not
+    /// taken effect yet.
+    commanded: bool,
 }
 
 impl Default for ControlLoop {
@@ -22,7 +22,7 @@ impl Default for ControlLoop {
             controller: None,
             hold: HoldState::Released,
             rate: 0.0,
-            commanded: None,
+            commanded: false,
         }
     }
 }
@@ -32,7 +32,7 @@ impl ControlLoop {
     pub fn start(&mut self, controller: Box<dyn RateController>) {
         self.rate = controller.current_rate();
         self.controller = Some(controller);
-        self.commanded = None;
+        self.commanded = false;
         self.apply_hold();
     }
 
@@ -41,25 +41,23 @@ impl ControlLoop {
         self.rate
     }
 
-    /// When to call [`update`](Self::update) at the latest, even without new
-    /// measurements.
-    pub fn next_change(&self) -> Option<Instant> {
+    /// In how much time to call [`update`](Self::update) at the latest, even
+    /// without new measurements. Each coordinator and the controller may have a
+    /// clock of their own, so this is not a point in time.
+    pub fn until_next_change(&self) -> Option<Duration> {
         let controller = self.controller.as_ref()?;
-        let scheduled = match self.hold {
+        match self.hold {
+            _ if self.commanded => Some(Duration::ZERO),
             HoldState::Held { .. } => None,
-            // `None` also if it is too far away to be represented.
-            HoldState::Released => controller
-                .until_next_change()
-                .and_then(|time| Instant::now().checked_add(time)),
-        };
-        self.commanded.into_iter().chain(scheduled).min()
+            HoldState::Released => controller.until_next_change(),
+        }
     }
 
     /// Decide on the rate. Without new measurements it stays the same, unless
     /// a command or a schedule changes it. A controller does not see what happens
     /// during a hold.
     pub fn update(&mut self, summary: Option<&MetricsSummary>) -> f64 {
-        let commanded = self.commanded.take().is_some();
+        let commanded = std::mem::take(&mut self.commanded);
         if let (HoldState::Released, Some(controller)) = (&self.hold, &mut self.controller) {
             self.rate = match summary {
                 Some(summary) => controller.update(summary).target_rps,
@@ -82,7 +80,7 @@ impl ControlLoop {
 
     /// Takes effect with the next update.
     pub fn hold(&mut self, command: HoldCommand) {
-        self.commanded = Some(Instant::now());
+        self.commanded = true;
         match command {
             HoldCommand::Hold(rps) => {
                 tracing::info!(rps, "rate hold engaged");
@@ -126,7 +124,7 @@ impl ControlLoop {
         match &mut self.controller {
             Some(controller) => {
                 let answer = controller.apply_update(action, params)?;
-                self.commanded = Some(Instant::now());
+                self.commanded = true;
                 Ok(answer)
             }
             None => Err("the test has not started yet".into()),
@@ -187,8 +185,6 @@ pub fn override_signals(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use netanvil_types::RateDecision;
 
@@ -255,15 +251,15 @@ mod tests {
     #[test]
     fn a_scheduled_change_needs_no_measurements_but_waits_for_the_end_of_a_hold() {
         let mut control = ControlLoop::default();
-        assert_eq!(control.next_change(), None);
+        assert_eq!(control.until_next_change(), None);
         control.start(Box::new(Scheduled(Some(Duration::ZERO))));
         control.hold(HoldCommand::Hold(5.0));
         assert_eq!(control.update(None), 5.0);
-        assert_eq!(control.next_change(), None);
+        assert_eq!(control.until_next_change(), None);
         control.hold(HoldCommand::Release);
-        assert!(control.next_change().unwrap() <= Instant::now());
+        assert!(control.until_next_change() == Some(Duration::ZERO));
         assert_eq!(control.update(None), 7.0);
-        assert_eq!(control.next_change(), None);
+        assert_eq!(control.until_next_change(), None);
         assert_eq!(control.update(None), 7.0);
     }
 
@@ -279,11 +275,9 @@ mod tests {
         let mut control = ControlLoop::default();
         control.start(Box::new(controller));
         std::thread::sleep(Duration::from_millis(5));
-        let now = Instant::now();
-        assert!(control.next_change().unwrap() >= now + secs(5));
+        assert_eq!(control.until_next_change(), Some(secs(5)));
         clock.advance(secs(4));
-        let change = control.next_change().unwrap();
-        assert!(change >= now + secs(1) && change < now + secs(5));
+        assert_eq!(control.until_next_change(), Some(secs(1)));
     }
 
     /// All that change the rate without a look at measurements.
@@ -292,14 +286,14 @@ mod tests {
         use crate::controller::StaticRateController;
         let mut control = ControlLoop::default();
         control.hold(HoldCommand::Hold(5.0));
-        assert_eq!(control.next_change(), None, "it has not started");
+        assert_eq!(control.until_next_change(), None, "it has not started");
         control.start(Box::new(StaticRateController::new(100.0)));
-        assert_eq!(control.next_change(), None);
+        assert_eq!(control.until_next_change(), None);
         let mut check = |command: &dyn Fn(&mut ControlLoop), rate| {
             command(&mut control);
-            assert!(control.next_change().unwrap() <= Instant::now());
+            assert!(control.until_next_change() == Some(Duration::ZERO));
             assert_eq!(control.update(None), rate);
-            assert_eq!(control.next_change(), None);
+            assert_eq!(control.until_next_change(), None);
         };
         check(&|c| c.hold(HoldCommand::Release), 100.0);
         let set_rate = |rps: f64| {
@@ -313,7 +307,7 @@ mod tests {
         check(&set_rate(300.0), 0.0);
         check(&|c| c.hold(HoldCommand::Release), 300.0);
         assert!(control.reconfigure("no", &serde_json::json!({})).is_err());
-        assert_eq!(control.next_change(), None);
+        assert_eq!(control.until_next_change(), None);
     }
 
     #[test]

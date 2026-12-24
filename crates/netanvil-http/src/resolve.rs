@@ -221,11 +221,16 @@ mod tests {
         }
     }
 
+    async fn soon<T>(result: impl Future<Output = T>) -> T {
+        let result = compio::time::timeout(Duration::from_secs(60), result).await;
+        result.expect("the test hangs")
+    }
+
     #[compio::test]
     async fn blocking_work_shares_as_few_threads_as_possible() {
         let threads = Threads::default();
         for i in 0..50 {
-            assert_eq!(threads.run(named(move || i)).await, Ok(i));
+            assert_eq!(soon(threads.run(named(move || i))).await, Ok(i));
         }
         assert_eq!(threads_alive(), 1);
 
@@ -235,13 +240,13 @@ mod tests {
             let all = all.clone();
             threads.run(named(move || all.wait().is_leader()))
         };
-        let results = join_all((0..5).map(|_| together())).await;
+        let results = soon(join_all((0..5).map(|_| together()))).await;
         assert_eq!(results.iter().filter(|r| **r == Ok(true)).count(), 1);
         assert_eq!(threads_alive(), 5);
 
         // One that fails is replaced when needed.
         assert!(threads.run(|| panic!("on purpose")).await.is_err());
-        let results = join_all((0..5).map(|_| together())).await;
+        let results = soon(join_all((0..5).map(|_| together()))).await;
         assert!(results.iter().all(Result::is_ok));
 
         drop(threads);

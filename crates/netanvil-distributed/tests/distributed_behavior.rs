@@ -161,7 +161,10 @@ fn distributed_stop_terminates_all_agents() {
 
     let (done, result) = std::sync::mpsc::channel();
     let agents = vec![agent.clone()];
-    std::thread::spawn(move || done.send(run(agents, config)));
+    std::thread::spawn(move || {
+        // Nobody listens any more if the run took too long.
+        let _ = done.send(run(agents, config));
+    });
     // Ample even for a busy machine. What ran too long shows in the count.
     let result = result
         .recv_timeout(Duration::from_secs(120))

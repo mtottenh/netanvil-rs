@@ -18,10 +18,11 @@ pub async fn accept_targets(protocol: Protocol, targets: Vec<String>) -> Result<
         .map_err(|e| e.to_string())
 }
 
+/// Why the body of a request cannot be used.
+pub type Refusal = (axum::http::StatusCode, axum::Json<ApiResponse>);
+
 /// Check the body of a rate or hold request: 0 pauses the load.
-pub fn accept_rate(
-    request: &UpdateRateRequest,
-) -> Result<f64, (axum::http::StatusCode, axum::Json<ApiResponse>)> {
+pub fn accept_rate(request: &UpdateRateRequest) -> Result<f64, Refusal> {
     match check_rps("rps", request.rps) {
         Ok(()) => Ok(request.rps),
         Err(e) => Err((
@@ -35,7 +36,7 @@ pub fn accept_rate(
 pub fn accept_headers(
     protocol: Protocol,
     headers: Vec<(String, String)>,
-) -> Result<Vec<(String, String)>, (axum::http::StatusCode, axum::Json<ApiResponse>)> {
+) -> Result<Vec<(String, String)>, Refusal> {
     match check_headers(protocol, &headers) {
         Ok(()) => Ok(headers),
         Err(e) => Err((

@@ -720,7 +720,10 @@ fn a_cancelled_test_does_not_run_later_whether_that_can_be_stored_or_not() {
     let info = leader.get_info(&id).unwrap();
     assert_eq!(info.status, TestStatus::Cancelled);
     assert!(info.not_stored.is_some());
-    assert_eq!(leader.cancel(&id), CancelResult::AlreadyDone);
+    assert_eq!(
+        leader.cancel(&id),
+        CancelResult::AlreadyDone(TestStatus::Cancelled)
+    );
     assert!(ids(&open_queue(dir.path())).is_empty());
 
     // Its file can neither be replaced nor removed.

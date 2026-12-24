@@ -357,7 +357,7 @@ impl TestQueue {
             return CancelResult::Stopping;
         }
         match inner.info(id) {
-            Some(_) => CancelResult::AlreadyDone,
+            Some(info) => CancelResult::AlreadyDone(info.status),
             None => CancelResult::NotFound,
         }
     }
@@ -657,8 +657,8 @@ pub enum CancelResult {
     NotForGood(String),
     /// Test is running; stop signal sent (will complete shortly).
     Stopping,
-    /// Test has already completed/failed/cancelled.
-    AlreadyDone,
+    /// Test has already ended, like this.
+    AlreadyDone(TestStatus),
     /// No test with this ID.
     NotFound,
 }

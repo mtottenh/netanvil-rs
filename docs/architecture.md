@@ -731,7 +731,7 @@ which does not compile if one is added without a decision.
 | Field | On an agent | On a leader |
 |-------|-------------|-------------|
 | `event_log.output_dir` | Name of a new directory in `--artifact-dir`; refused without that flag | Only a name; the agents create it |
-| `control_trace` | Name of a new file in `--artifact-dir`, likewise | The same |
+| `control_trace` | Name of a new file in `--artifact-dir`, likewise. Removed at the end if the test made no decision, as one that is shorter than the control interval | The same |
 | `tls_client.client_cert`, `client_key`, `ca_cert` | PEM text only, no paths. Not repeated in answers and logs | The same. Private keys are not stored |
 | `external_metrics_url` | `http` without a user name, polled by the agent | `http` or `https`, polled by the leader |
 | `plugin.source` | The code itself, never a path | Passed on |

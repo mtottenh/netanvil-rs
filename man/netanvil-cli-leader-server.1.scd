@@ -68,6 +68,10 @@ result and exits with status 0. Queued tests run when it is started again. A sec
 time, it exits at once with status 1, and the agents stop when they notice that it
 is gone.
 
+systemd kills a service that takes longer to stop than _TimeoutStopSec=_, 90 seconds
+by default. The running test then counts as failed, and its result is lost. Make it
+at least 15 seconds longer than the longest drain timeout of your tests.
+
 # ACCESS TO THE API
 
 Whoever can use the API can run plugins and generate load on all agents. With a

@@ -473,9 +473,9 @@ async fn cancel_test(
         CancelResult::Stopping => {
             Json(serde_json::json!({"ok": true, "action": "stopping"})).into_response()
         }
-        CancelResult::AlreadyDone => (
+        CancelResult::AlreadyDone(status) => (
             StatusCode::CONFLICT,
-            Json(serde_json::json!({"ok": false, "error": "test already completed"})),
+            Json(serde_json::json!({"ok": false, "error": format!("test already {status}")})),
         )
             .into_response(),
         CancelResult::NotFound => (

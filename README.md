@@ -87,7 +87,8 @@ netanvil-cli agent --listen 9090 --agent-token-file netanvil.token
 
 Agents expose an HTTP control API and wait for instructions from the leader.
 Use `--node-id` to assign a human-readable name (defaults to `hostname:port`),
-and `--cores N` to limit the number of I/O worker cores (0 = auto-detect).
+`--cores N` to limit the number of I/O worker cores (0 = auto-detect), and
+`--cpu-layout` to choose the CPUs yourself.
 
 ### Running a one-shot test from the leader
 
@@ -196,7 +197,7 @@ example, three agents with 4, 8, and 4 cores receiving a total target of
 1000 RPS would get 250, 500, and 250 RPS respectively.
 
 An agent that cannot keep up gets less, and the others more. If an agent stops
-answering for about three control intervals, the remaining agents absorb its
+answering for about 10 seconds, the remaining agents absorb its
 share of the load, and the test is reported as failed together with its result.
 
 ## Documentation

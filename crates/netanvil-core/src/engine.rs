@@ -12,6 +12,7 @@ use compio::runtime::{Runtime, RuntimeBuilder};
 use netanvil_metrics::{
     AggregateMetrics, CpuAffinityCounters, HdrMetricsCollector, HealthCounters, TcpHealthCounters,
 };
+use netanvil_topology::{pin_current_thread, CpuId};
 use netanvil_types::{
     EventRecorder, MetricsSnapshot, NetAnvilError, NoopEventRecorder, RateConfig, RequestExecutor,
     RequestScheduler, Result, SchedulerConfig, TestConfig,
@@ -24,8 +25,9 @@ use crate::coordinator::{Coordinator, ProgressUpdate, LIMIT_CHECK_INTERVAL};
 use crate::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use crate::in_flight::InFlightLimit;
 use crate::io_worker::{io_worker_loop, panic_message, IoWorkerConfig, WorkerMetrics};
-use crate::isolation::{self, AffinityGuard, CoreLayout, CpuClaim};
+use crate::isolation::AffinityGuard;
 use crate::limits::Limits;
+use crate::placement::{self, CoreLayout, CpuClaim};
 use crate::result::TestResult;
 use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
 use crate::signal::{make_signal_source, HttpSignalPoller};
@@ -33,9 +35,6 @@ use crate::timer_thread::{
     timer_loop_with_permit, SendPermit, TimerStats, TimerThreadHandle, WorkerLink,
     FIRE_CHANNEL_CAPACITY,
 };
-
-/// Lower limit for the control interval.
-const MIN_CONTROL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long workers may take to build their request pipelines.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -267,8 +266,8 @@ where
         // so that threads started by libraries stay off the hot cores.
         let _restore_affinity = AffinityGuard::save();
         if let Some(cpu) = plan.layout().coordinator {
-            if !isolation::pin_current_thread(cpu) {
-                tracing::debug!(cpu, "failed to pin coordinator");
+            if let Err(e) = pin_current_thread(cpu) {
+                tracing::debug!(%cpu, "failed to pin coordinator: {e}");
             }
         }
 
@@ -404,20 +403,20 @@ struct Plan {
     spin: bool,
 }
 
+impl Drop for Plan {
+    fn drop(&mut self) {
+        self.cpus.test_ended();
+    }
+}
+
 impl Plan {
     fn new(config: &TestConfig, rate_can_be_overridden: bool) -> Result<Self> {
-        let control_interval = config.control_interval.max(MIN_CONTROL_INTERVAL);
-        if control_interval != config.control_interval {
-            tracing::warn!(
-                control_interval_ms = config.control_interval.as_millis(),
-                "control_interval below 1s floor, clamping to 1s"
-            );
-        }
-        warn_if_too_short_for_adaptive(config, control_interval);
+        let control_interval = config.control_interval;
+        warn_if_too_short_for_adaptive(config);
 
-        let num_workers = isolation::worker_count(config.num_cores);
-        let cpus = Arc::new(CpuClaim::new(num_workers));
-        tracing::info!(layout = ?cpus.layout(), "thread pinning layout");
+        let num_workers = placement::worker_count(config.num_cores);
+        let cpus = Arc::new(CpuClaim::new(num_workers)?);
+        tracing::info!("{}", cpus.describe());
 
         let rate_ceiling = (!rate_can_be_overridden).then(|| config.rate_ceiling());
         let in_flight_limit = config.connections.max_in_flight_per_core.resolve(
@@ -437,7 +436,8 @@ impl Plan {
             warmup: planned_warmup(config)?,
             in_flight_limit,
             // The kernel stops all threads if they use more than the quota.
-            spin: config.spin && isolation::cpu_quota().map_or(true, |cpus| cpus > num_workers),
+            spin: config.spin
+                && crate::isolation::cpu_quota().map_or(true, |cpus| cpus > num_workers),
         })
     }
 
@@ -471,17 +471,18 @@ fn planned_warmup(config: &TestConfig) -> Result<Duration> {
 
 /// Slow-start consumes about half the test. Autotuning looks at the starting
 /// point and at the response for 12 s each, or for at least 5 ticks.
-fn warn_if_too_short_for_adaptive(config: &TestConfig, control_interval: Duration) {
+fn warn_if_too_short_for_adaptive(config: &TestConfig) {
     if !matches!(config.rate, RateConfig::Adaptive { .. }) {
         return;
     }
     let duration = config.duration.as_secs_f64();
-    let exploration = (10.0 * control_interval.as_secs_f64()).max(24.0);
+    let control_interval = config.control_interval.as_secs_f64();
+    let exploration = (10.0 * control_interval).max(24.0);
     let steady_state = duration / 2.0 - exploration;
     if steady_state < duration * 0.25 {
         tracing::warn!(
             duration_secs = duration,
-            control_interval_secs = control_interval.as_secs_f64(),
+            control_interval_secs = control_interval,
             steady_state_secs = steady_state.max(0.0),
             "test may be too short for PID to reach steady state; \
              consider increasing duration or reducing control_interval (minimum 1s)"
@@ -641,12 +642,13 @@ where
     Ok((handles, links))
 }
 
-fn prepare_worker_thread(core_id: usize, cpu: Option<usize>) {
+fn prepare_worker_thread(core_id: usize, cpu: Option<CpuId>) {
     match cpu {
-        Some(cpu) if !isolation::pin_current_thread(cpu) => {
-            tracing::warn!(core_id, cpu, "failed to pin I/O worker");
+        Some(cpu) => {
+            if let Err(e) = pin_current_thread(cpu) {
+                tracing::warn!(core_id, %cpu, "failed to pin I/O worker: {e}");
+            }
         }
-        Some(_) => {}
         None => tracing::warn!(core_id, "not enough free CPUs, not pinning I/O worker"),
     }
 
@@ -750,10 +752,8 @@ fn take_early_commands(
     commands: &mut Vec<WorkerCommand>,
 ) -> Result<()> {
     for command in commands_rx.into_iter().flat_map(|rx| rx.try_iter()) {
-        if matches!(command, WorkerCommand::Stop) {
-            return Err(NetAnvilError::Engine(
-                "stopped before the test started".into(),
-            ));
+        if matches!(command, WorkerCommand::Stop | WorkerCommand::StopNow) {
+            return Err(NetAnvilError::StoppedEarly);
         }
         commands.push(command);
     }
@@ -864,10 +864,10 @@ fn spawn_timer(
 }
 
 /// Returns the breaks the thread has to take.
-fn prepare_timer_thread(cpu: Option<usize>) -> Breaks {
+fn prepare_timer_thread(cpu: Option<CpuId>) -> Breaks {
     if let Some(cpu) = cpu {
-        if !isolation::pin_current_thread(cpu) {
-            tracing::warn!(cpu, "failed to pin timer thread");
+        if let Err(e) = pin_current_thread(cpu) {
+            tracing::warn!(%cpu, "failed to pin timer thread: {e}");
         }
     }
 

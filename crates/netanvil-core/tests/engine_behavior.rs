@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::{http_test, run_test};
 use netanvil_core::{Report, WorkerCommand};
+use netanvil_topology::{affinity, set_affinity, CpuSet, Thread};
 use netanvil_types::{
     ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HoldCommand, HttpRequestSpec,
     NetAnvilError, RateConfig, RequestContext, RequestExecutor, RequestGenerator, TestConfig,
@@ -139,7 +140,7 @@ fn engine_runs_constant_rate_test_with_correct_request_count() {
         "expected ~{expected} requests, got {} (bounds: {lower}..{upper})",
         result.total_requests
     );
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     assert!(
         result.request_rate > 100.0,
         "rate too low: {}",
@@ -188,7 +189,11 @@ fn engine_tracks_errors() {
     let result = run_test(config, |_| ErrorExecutor).unwrap();
 
     assert!(result.total_requests > 50);
-    assert_eq!(result.total_requests, result.total_errors);
+    assert_eq!(
+        result.total_requests, result.total_errors,
+        "{:?}",
+        result.counts
+    );
     assert_eq!(result.error_rate, Some(1.0));
     // Nothing that failed has a latency.
     assert_eq!((result.latency_p99, result.service_time_max), (None, None));
@@ -253,6 +258,59 @@ fn engine_step_rate_changes_throughput() {
     );
 }
 
+/// Not only when the next window ends, which here is the end of the test.
+#[test]
+fn steps_take_effect_at_their_time() {
+    let secs = Duration::from_secs;
+    let config = TestConfig {
+        duration: secs(3),
+        control_interval: secs(3),
+        rate: RateConfig::Step {
+            steps: vec![(secs(0), 50.0), (secs(1), 500.0), (secs(2), 50.0)],
+        },
+        ..one_second_at(1.0)
+    };
+    let result = run_test(config, |_| MockExecutor::instant()).unwrap();
+    // Without the first change until the end there would be 150, and without the
+    // second 1050. A change that is a tenth of a second late, as on a busy
+    // machine, makes a difference of 45.
+    let requests = result.total_requests;
+    assert!((400..=800).contains(&requests), "{requests}");
+    // That is also what is considered to have been due.
+    let achieved = result.saturation.rate_achievement;
+    assert!((0.7..1.4).contains(&achieved), "{achieved}");
+}
+
+#[test]
+fn commands_do_not_wait_for_the_end_of_a_window() {
+    let config = TestConfig {
+        duration: Duration::from_secs(60),
+        control_interval: Duration::from_secs(60),
+        ..one_second_at(0.0)
+    };
+    let (tx, rx) = flume::unbounded();
+    let (ready_tx, ready_rx) = flume::bounded(1);
+    let sender = std::thread::spawn(move || {
+        ready_rx.recv().unwrap();
+        for (rps, millis) in [(100.0, 1000), (0.0, 1000)] {
+            tx.send(WorkerCommand::Hold(netanvil_types::HoldCommand::Hold(rps)))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(millis));
+        }
+        tx.send(WorkerCommand::Stop).unwrap();
+    });
+    let start = std::time::Instant::now();
+    let result = http_test(config, |_| MockExecutor::instant())
+        .external_commands(rx)
+        .ready_signal(ready_tx)
+        .run()
+        .unwrap();
+    sender.join().unwrap();
+    let requests = result.total_requests;
+    assert!((80..=110).contains(&requests), "{requests}");
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
 // ---------------------------------------------------------------------------
 // Shutdown accounting
 // ---------------------------------------------------------------------------
@@ -294,6 +352,48 @@ fn unfinished_requests_are_reported_as_abandoned() {
     .unwrap();
     assert_eq!(result.total_requests, 0);
     assert_eq!(result.abandoned_requests, 100);
+}
+
+#[test]
+fn only_an_immediate_stop_ends_the_wait_for_unfinished_requests() {
+    for (commands, latency, waits) in [
+        // A leader repeats a stop if it gets no answer.
+        (vec![WorkerCommand::Stop, WorkerCommand::Stop], 2, true),
+        (
+            vec![WorkerCommand::Stop, WorkerCommand::StopNow],
+            3600,
+            false,
+        ),
+        // While requests are being sent.
+        (vec![WorkerCommand::StopNow], 3600, false),
+    ] {
+        let config = TestConfig {
+            drain_timeout: Some(Duration::from_secs(3600)),
+            ..an_hour_at(100.0)
+        };
+        let (tx, rx) = flume::unbounded();
+        let (ready_tx, ready_rx) = flume::bounded(1);
+        let sender = std::thread::spawn(move || {
+            ready_rx.recv().unwrap();
+            for command in commands {
+                std::thread::sleep(Duration::from_millis(500));
+                tx.send(command).unwrap();
+            }
+        });
+        let start = Instant::now();
+        let result = http_test(config, move |_| {
+            MockExecutor::with_latency(Duration::from_secs(latency))
+        })
+        .external_commands(rx)
+        .ready_signal(ready_tx)
+        .run()
+        .unwrap();
+        sender.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(20));
+        assert!(result.incomplete.is_some());
+        let (finished, abandoned) = (result.total_requests, result.abandoned_requests);
+        assert_eq!((finished > 0, abandoned > 0), (waits, !waits), "{result:?}");
+    }
 }
 
 #[test]
@@ -422,23 +522,24 @@ fn threads_end_if_the_calling_thread_panics() {
 
 #[test]
 fn the_calling_thread_keeps_its_cpu_affinity() {
-    let before = netanvil_core::isolation::allowed_cpus();
+    let before = affinity(Thread::Current).unwrap();
     let config = TestConfig {
         num_cores: 1,
         ..one_second_at(10.0)
     };
     run_test(config, |_| MockExecutor::instant()).unwrap();
-    assert_eq!(netanvil_core::isolation::allowed_cpus(), before);
+    assert_eq!(affinity(Thread::Current).unwrap(), before);
 }
 
 #[test]
 fn all_threads_stay_on_the_allowed_cpus() {
     // Affinity is per thread; do not disturb the test runner's.
     std::thread::spawn(|| {
-        let cpu = *netanvil_core::isolation::allowed_cpus().last().unwrap();
-        assert!(netanvil_core::isolation::pin_current_thread(cpu));
+        let cpu = affinity(Thread::Current).unwrap().iter().last().unwrap();
+        let only = CpuSet::from_iter([cpu]);
+        set_affinity(Thread::Current, &only).unwrap();
         run_test(one_second_at(10.0), move |_| {
-            assert_eq!(netanvil_core::isolation::allowed_cpus(), [cpu]);
+            assert_eq!(affinity(Thread::Current).unwrap(), only);
             MockExecutor::instant()
         })
         .unwrap();
@@ -953,7 +1054,7 @@ fn a_server_that_stalls_halfway_is_noticed_during_and_after_the_test() {
     .run()
     .unwrap();
 
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     assert_eq!(result.saturation.server_signals, [ServerSignal::Unfinished]);
     assert_ne!(result.saturation.assessment, SaturationAssessment::Healthy);
     let ticks = seen.borrow();
@@ -1024,7 +1125,7 @@ fn tests_that_run_at_the_same_time_use_different_cpus() {
                 let (tx, rx) = flume::unbounded();
                 run_test(one_second_at(10.0), move |_| {
                     all_have_started.wait();
-                    tx.send(netanvil_core::isolation::allowed_cpus()).unwrap();
+                    tx.send(affinity(Thread::Current).unwrap()).unwrap();
                     MockExecutor::instant()
                 })
                 .unwrap();
@@ -1032,14 +1133,15 @@ fn tests_that_run_at_the_same_time_use_different_cpus() {
             })
         })
         .collect();
-    if netanvil_core::isolation::allowed_cpus().len() == 1 {
+    if affinity(Thread::Current).unwrap().len() == 1 {
         return;
     }
     let mut pinned = HashSet::new();
     for test in tests {
         // Those without a CPU of their own may use all.
-        if let [cpu] = test.join().unwrap()[..] {
-            assert!(pinned.insert(cpu), "two tests on CPU {cpu}");
+        let cpus = test.join().unwrap();
+        if cpus.len() == 1 {
+            assert!(pinned.insert(cpus.to_string()), "two tests on CPU {cpus}");
         }
     }
 }

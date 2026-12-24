@@ -292,7 +292,7 @@ struct CourseArgs {
     #[arg(long, value_parser = duration)]
     drain_timeout: Option<String>,
 
-    /// How often the rate is adjusted, at least 1s
+    /// How often the rate is adjusted, from 1s to 60s
     #[arg(long, default_value = "3s", value_parser = duration)]
     control_interval: String,
 }

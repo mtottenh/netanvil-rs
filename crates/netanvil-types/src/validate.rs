@@ -7,11 +7,9 @@ use crate::config::{
     SetpointConstraintConfig, SmootherConfig, ThresholdConstraintConfig, ThresholdSource,
 };
 use crate::error::NetAnvilError;
+use crate::validation::MAX_DURATION;
 use crate::POLICY_TICK;
 
-/// Longest duration accepted anywhere in a rate configuration. Adding a few of
-/// these to an `Instant` cannot overflow.
-const MAX_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 /// Largest number accepted. Products of a few of these are still finite.
 const MAX_NUMBER: f64 = 1e15;
 /// Smallest weight of a new sample in a moving average. The average then takes

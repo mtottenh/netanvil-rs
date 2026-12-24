@@ -2544,6 +2544,7 @@ dependencies = [
  "netanvil-runner",
  "netanvil-serve",
  "netanvil-test-servers",
+ "netanvil-topology",
  "netanvil-types",
  "reqwest",
  "rustls",
@@ -2561,19 +2562,20 @@ version = "0.1.36"
 dependencies = [
  "axum",
  "compio",
- "core_affinity",
  "flume 0.11.1",
  "hdrhistogram",
  "http",
  "libc",
  "netanvil-http",
  "netanvil-metrics",
+ "netanvil-topology",
  "netanvil-types",
  "rand 0.8.8",
  "rand_distr",
  "serde",
  "serde_json",
  "slab",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2654,9 +2656,11 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "io-uring",
  "libc",
  "netanvil-metrics",
  "netanvil-net",
+ "netanvil-topology",
  "netanvil-types",
  "rand 0.8.8",
  "rcgen",
@@ -2692,6 +2696,7 @@ dependencies = [
  "compio",
  "libc",
  "netanvil-sampling",
+ "netanvil-topology",
  "netanvil-types",
  "rand 0.8.8",
  "socket2",
@@ -2792,6 +2797,7 @@ dependencies = [
  "netanvil-redis",
  "netanvil-tcp",
  "netanvil-test-servers",
+ "netanvil-topology",
  "netanvil-types",
  "netanvil-udp",
  "postcard",
@@ -2855,11 +2861,11 @@ version = "0.1.36"
 dependencies = [
  "clap",
  "compio",
- "core_affinity",
  "flume 0.11.1",
  "libc",
  "netanvil-core",
  "netanvil-tcp",
+ "netanvil-topology",
  "netanvil-types",
  "netanvil-udp",
  "rand 0.8.8",
@@ -2868,6 +2874,15 @@ dependencies = [
  "socket2",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "netanvil-topology"
+version = "0.1.36"
+dependencies = [
+ "libc",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

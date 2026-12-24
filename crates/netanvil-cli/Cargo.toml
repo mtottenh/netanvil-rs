@@ -36,6 +36,7 @@ v8 = ["netanvil-runner/v8"]
 
 [dev-dependencies]
 netanvil-test-servers = { workspace = true }
+netanvil-topology = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 mlua = { version = "0.10", features = ["luajit", "vendored", "send"] }
 tempfile = "3"

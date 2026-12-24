@@ -62,6 +62,8 @@ pub(crate) struct Test {
     pub progress: Progress,
     /// Why this node ended the test, if it did so on its own account.
     abandoned_because: Option<String>,
+    /// The engine was told to stop.
+    stopping: bool,
     /// Limits of this machine that matter for the test.
     pub warnings: Vec<String>,
     /// Present once finished.
@@ -191,19 +193,36 @@ impl Test {
             return;
         }
         if self.loading {
-            // A leader knows that it has stopped the test. Whoever started one
-            // by hand still waits for it.
-            let error = match self.owner {
-                Some(_) => None,
-                None => Some("stopped before the test started".into()),
-            };
             self.finish(Outcome {
-                error,
+                error: self.stopped_early(),
                 ..Default::default()
             });
         } else {
+            self.stopping = true;
             let _ = self.commands.send(WorkerCommand::Stop);
         }
+    }
+
+    /// End the test for somebody at this node, who may do so whoever has started
+    /// it. If it is ending already, it does not wait for the requests in flight
+    /// any longer. A leader may just repeat a command whose answer was lost, so
+    /// it does not get that from [`stop`](Self::stop).
+    pub fn stop_locally(&mut self) {
+        let ends_already = self.stopping || self.phase == TestPhase::Draining;
+        match self.owner {
+            Some(_) => self.abandon("stopped through the agent's own API"),
+            None => self.stop(),
+        }
+        if ends_already {
+            let _ = self.commands.send(WorkerCommand::StopNow);
+        }
+    }
+
+    /// What to report if the test was stopped before it started. A leader knows
+    /// that it has done so. Whoever started a test by hand still waits for it.
+    fn stopped_early(&self) -> Option<String> {
+        let by_hand = self.owner.is_none();
+        by_hand.then(|| NetAnvilError::StoppedEarly.to_string())
     }
 
     /// Like [`stop`](Self::stop), but the test counts as failed.
@@ -419,6 +438,7 @@ impl Agent {
                 last_seq: 0,
                 progress: progress.clone(),
                 abandoned_because: None,
+                stopping: false,
                 warnings: Vec::new(),
                 outcome: None,
             });
@@ -505,7 +525,7 @@ impl Agent {
             ),
             Err(e) => tracing::error!("test failed: {e}"),
         }
-        let (outcome, error) = match result {
+        let (mut outcome, error) = match result {
             Ok(result) => (
                 Outcome {
                     result: Some(result),
@@ -523,6 +543,9 @@ impl Agent {
             ),
         };
         if let Some(test) = self.lock().unfinished(number) {
+            if matches!(error, Some(NetAnvilError::StoppedEarly)) {
+                outcome.error = test.stopped_early();
+            }
             if let Some(result) = &outcome.result {
                 test.warnings.clone_from(&result.warnings);
             }

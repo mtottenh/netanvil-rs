@@ -799,8 +799,8 @@ NMI:          7          8   Non-maskable interrupts
         assert!(machine.allows_real_time().is_some());
         assert!(!machine.cpu_groups().is_empty());
         assert!(machine.port_rest(ip("192.0.2.77")).is_some());
-        let cpu = netanvil_core::isolation::allowed_cpus()[0];
-        assert!(machine.interrupts_on(cpu).is_some());
+        let cpu = netanvil_core::isolation::allowed_cpus().first().unwrap();
+        assert!(machine.interrupts_on(cpu.0).is_some());
         assert_eq!(machine.is_own_v4(Ipv4Addr::LOCALHOST), Some(true));
     }
 }

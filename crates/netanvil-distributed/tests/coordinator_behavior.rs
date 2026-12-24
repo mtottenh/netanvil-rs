@@ -557,14 +557,23 @@ fn coordinator(cluster: &Cluster, config: TestConfig) -> Coordinator {
 }
 
 fn coordinator_of(leader_id: &str, cluster: &Cluster, config: TestConfig) -> Coordinator {
+    let mut leader = scheduled_of(leader_id, cluster, config);
+    leader.set_rate_controller(Box::new(StaticRateController::new(100.0)));
+    leader
+}
+
+/// A coordinator with the rate that the configuration says.
+fn scheduled(cluster: &Cluster, config: TestConfig) -> Coordinator {
+    scheduled_of("l", cluster, config)
+}
+
+fn scheduled_of(leader_id: &str, cluster: &Cluster, config: TestConfig) -> Coordinator {
     let addrs = cluster.0.borrow().keys().cloned().collect();
     let test = TestRef {
         test_id: "t".into(),
         leader_id: leader_id.into(),
     };
-    let mut leader = DistributedCoordinator::new(cluster.clone(), addrs, config, test);
-    leader.set_rate_controller(Box::new(StaticRateController::new(100.0)));
-    leader
+    DistributedCoordinator::new(cluster.clone(), addrs, config, test)
 }
 
 /// What happened during a run.
@@ -632,6 +641,97 @@ async fn the_clock_starts_when_every_agent_is_ready() {
         assert!(node.addr.starts_with(&node.id.0), "{}", node.addr);
     }
     assert_eq!(seen.highest_rate(), 100.0);
+}
+
+/// Agents get a new rate when it is due, not when the leader asks how they are
+/// doing. One that does not answer delays that for the others by a second.
+#[tokio::test(start_paused = true)]
+async fn steps_take_effect_at_their_time() {
+    let steps = [(0.0, 50.0), (0.5, 500.0), (2.0, 100.0), (4.2, 200.0)];
+    let rate = netanvil_types::RateConfig::Step {
+        steps: steps.map(|(at, rps)| (secs(at), rps)).into(),
+    };
+    let silent = Fake {
+        silent: 2.5..100.0,
+        ..agent("b")
+    };
+    for (second, delay) in [(agent("b"), 0.0), (silent, 0.8)] {
+        let cluster = Cluster::of(&[agent("a"), second]);
+        let config = TestConfig {
+            rate: rate.clone(),
+            ..config(6)
+        };
+        run(&cluster, scheduled(&cluster, config)).await;
+        let a = cluster.get("a");
+        let mut changes: Vec<(f64, f64)> = Vec::new();
+        for (at, rps) in &a.rates {
+            if changes.last().map_or(true, |(_, last)| last != rps) {
+                let at = at.duration_since(a.started.unwrap());
+                changes.push((at.as_secs_f64(), *rps));
+            }
+        }
+        assert_eq!(changes.len(), 4, "{changes:?}");
+        for ((at, rps), (due, total)) in changes.iter().zip(steps) {
+            assert_eq!(*rps, total / 2.0, "{changes:?}");
+            let late = if due > 4.0 { delay } else { 0.0 };
+            assert!((at - due - late).abs() < 0.01, "{changes:?}");
+        }
+    }
+}
+
+/// The leader looks after its agents however often the rate changes.
+#[tokio::test(start_paused = true)]
+async fn agents_are_watched_while_the_rate_changes_all_the_time() {
+    let steps = |every: f64, interval, duration| TestConfig {
+        rate: netanvil_types::RateConfig::Step {
+            steps: (0..(duration as f64 / every) as u32)
+                .map(|i| (secs(every) * i, 100.0 + f64::from(i % 2)))
+                .collect(),
+        },
+        control_interval: Duration::from_secs(interval),
+        ..config(duration)
+    };
+
+    // The next change is due before the leader gives up on the last.
+    let silent = Fake {
+        silent: 2.0..1000.0,
+        ..agent("b")
+    };
+    for (every, interval) in [(1.0, 1), (0.05, 1), (1.0, 3), (0.05, 3)] {
+        let cluster = Cluster::of(&[agent("a"), silent.clone()]);
+        let config = steps(every, interval, 30);
+        let seen = run(&cluster, scheduled(&cluster, config)).await;
+        let status: Vec<_> = seen.result().nodes.iter().map(|n| n.status).collect();
+        let case = format!("steps of {every}s, interval of {interval}s");
+        assert_eq!(status, [NodeStatus::Completed, NodeStatus::Lost], "{case}");
+        // The other one has taken over, after 16 seconds at the latest.
+        assert!(seen.rates[180] >= 100.0, "{case}: {}", seen.rates[180]);
+    }
+
+    // The same with an agent that only takes longer to answer than a step.
+    let distant = Fake {
+        delay: 0.06,
+        refused: 10.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), distant.clone()]);
+    let config = steps(0.05, 1, 30);
+    let seen = run(&cluster, scheduled(&cluster, config.clone())).await;
+    assert_eq!(seen.result().error, None);
+    let requests = seen.result().counts.requests;
+    assert!((2995..=3035).contains(&requests), "{requests}");
+
+    // Limits are checked as well: 50 errors are reached after 5 seconds.
+    let config = TestConfig {
+        autostop_threshold: Some(50),
+        ..config
+    };
+    let cluster = Cluster::of(&[agent("a"), distant]);
+    let before = Instant::now();
+    let seen = run(&cluster, scheduled(&cluster, config)).await;
+    assert_eq!(seen.result().error, None);
+    let took = before.elapsed().as_secs_f64();
+    assert!((5.0..8.0).contains(&took), "{took}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1501,6 +1601,43 @@ async fn the_total_rate_holds_when_only_answers_are_lost_or_late() {
     assert_eq!(seen.result().error, None);
     assert_eq!(seen.result().counts.requests, 3000);
     assert_eq!(seen.highest_rate(), 100.0);
+}
+
+/// How long an answer may take does not depend on the control interval.
+#[tokio::test(start_paused = true)]
+async fn agents_on_a_slow_link_take_part_with_a_short_control_interval() {
+    let short = |secs| TestConfig {
+        control_interval: Duration::from_secs(1),
+        ..config(secs)
+    };
+    // While one of them does not answer, there is less time for the others. The
+    // slower the link, the sooner its lease ends.
+    for (delay, mute) in [(0.4, 10.0..13.0), (0.9, 0.0..0.0)] {
+        let distant = |id| Fake { delay, ..agent(id) };
+        let hiccup = Fake {
+            mute,
+            ..distant("c")
+        };
+        let cluster = Cluster::of(&[distant("a"), distant("b"), hiccup]);
+        let seen = run(&cluster, coordinator(&cluster, short(30))).await;
+        let result = seen.result();
+        assert_eq!(result.error, None, "{delay}");
+        assert_eq!(result.counts.requests, 3000, "{delay}");
+    }
+
+    // One that is gone is still replaced soon: after its lease of 5 seconds, the
+    // two rounds that had begun and the one that finds out.
+    let gone = Fake {
+        silent: 10.0..1000.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), gone]);
+    run(&cluster, coordinator(&cluster, short(30))).await;
+    let a = cluster.get("a");
+    let since = |at: Instant| (at - a.started.unwrap()).as_secs_f64();
+    let (took_over, _) = a.rates.iter().find(|(_, rps)| *rps == 100.0).unwrap();
+    let took_over = since(*took_over);
+    assert!((15.0..18.5).contains(&took_over), "{took_over}");
 }
 
 /// Nobody is without supervision for minutes because the controller is slow.

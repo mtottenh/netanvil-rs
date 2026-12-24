@@ -73,7 +73,7 @@ graph TB
         HEAP["Min-heap of<br/>per-worker schedulers"]
     end
 
-    subgraph workers["I/O Workers (cores 1..N, compio)"]
+    subgraph workers["I/O Workers (one CPU each, compio)"]
         W0["Worker 0"]
         W1["Worker 1"]
         WN["Worker N"]
@@ -89,7 +89,7 @@ graph TB
 ```
 
 The **coordinator** runs on the main thread as a synchronous loop with one tick
-per control interval (at least 1 second). Each tick it drains metrics snapshots from workers, feeds a
+per control interval (1 to 60 seconds). Each tick it drains metrics snapshots from workers, feeds a
 `MetricsSummary` to the rate controller, and sends the resulting target RPS to
 the timer thread. It also handles external commands (from the control API or
 distributed leader) and computes saturation assessments. The coordinator holds
@@ -100,7 +100,22 @@ The **timer thread** runs without an async runtime. It owns one
 of each. It sleeps on its command channel until shortly before the next request
 is due and spins for the rest, so dispatch is precise and commands still take
 effect immediately at low rates. All commands that are waiting are taken
-together, and of several rates only the last one counts. When a request is due, it sends a
+together, and of several rates only the last one counts.
+
+From about 20,000 requests/s in total, the time between two requests is too short
+to sleep, and the thread would spin without pause. If it has real-time priority
+(`SCHED_FIFO`, which needs `CAP_SYS_NICE`), Linux does not allow that: per CPU,
+such threads get 95% of each second by default, and then nothing for the
+remaining 50 ms. So the timer thread takes breaks of 100 us, for a share of 10%
+of the time (twice what the kernel wants; `Breaks` in `breaks.rs`). Requests that
+become due during a break are sent up to about 120 us late, or twice that if the
+break before was overdue. This is part of their latency, like every delay between
+the intended and the actual time. The share
+follows a lower `sched_rt_runtime_us` or control group limit. Below 50%, and
+without the right to real-time priority, the thread uses nice -20 and takes no
+breaks. Each timer thread keeps its own account.
+
+When a request is due, the timer thread sends a
 `ScheduledRequest` through a bounded channel (capacity 1024, roughly 10 ms of
 buffering at 100K RPS). If the channel is full, the request is dropped and an
 atomic counter is incremented — the coordinator reads this counter each tick
@@ -153,13 +168,87 @@ that the client did not achieve.
 
 ### Threads and CPUs
 
-The CPUs the process may use (its affinity mask) are assigned in order: the
-first to the timer thread, then one per I/O worker, then one to the coordinator.
-CPUs in use by another test in the same process are left out. Processes do not
-know of each other: to run two at the same time, for example two agents, give
-each its own CPUs with `taskset` or a container.
-Threads that do not get a CPU of their own are not pinned. The calling thread
-gets its original affinity back when the test ends.
+`netanvil-topology` reads from `/sys/devices` which CPUs are threads of one physical
+core, and which last-level cache (usually L3), NUMA domain, socket and kind each
+core belongs to. Linux and `numactl` call a NUMA domain a *node*. Kinds of cores
+differ in speed, like the performance and efficiency cores of a laptop. There is no
+order between these groups: some servers have several L3 caches in a NUMA domain,
+others several NUMA domains on one L3 cache.
+
+`placement.rs` decides from this what runs where. It only assigns CPUs that the
+process may use (its affinity mask):
+
+1. The timer thread gets a physical core of the fastest kind for itself. Another
+   thread on this core would slow the timer down, and with it the start of every
+   request. That is why a core that also has CPUs that the process may not use,
+   because of `taskset` for example, is only taken if there is no other one of
+   this kind: somebody else may run there. The log mentions it then. What remains
+   is decided by the number of unused cores on the same L3 cache, which are good
+   for workers.
+2. The I/O workers get one core each: the fastest kind first, and within a kind
+   the closest cores to the timer first. These are the ones on the same L3 cache,
+   then those with the shortest distance between NUMA domains, as stated by the
+   firmware, and then those in the same socket.
+3. Workers that are left get the second threads of these cores, in the same
+   order. A CPU that shares its core with a busy one is worth less than a whole
+   core that is slower or farther away.
+4. The coordinator gets one of the slowest CPUs that are left. It hardly needs any
+   time, but threads that it or a library starts run there as well and, with
+   `--isolate-cpus`, everything else on the machine. That is why it is not put next
+   to the timer.
+5. If more threads are asked for, the CPUs next to the timer are used after all.
+   Threads for which there is nothing left are not pinned.
+
+By default there is one worker for each CPU that is not needed for the timer's
+core or the coordinator, second threads included. Limits for connections and
+requests in flight apply per worker, so one worker per physical core would halve
+them. On a machine with 8 cores and 16 CPUs that makes 13 workers, one less than
+if the timer shared its core. If the timer's core is more than a quarter of the
+CPUs, it is too much to give up: then only two CPUs are left to timer and
+coordinator, and the coordinator is the one that runs next to the timer. A CPU
+quota (cgroup) lowers the number further.
+
+All workers get the same share of the rate, so the slowest one sets the limit for
+all. Slow cores get workers by default only if that raises this limit, which is the
+number of workers times the speed of the slowest one. Efficiency cores do, but the
+two low-power cores of some laptops do not. The log says which CPUs are left out
+for this reason, and which value of `--cores` keeps to the fastest cores.
+
+Every test logs its layout, for example:
+
+```
+CPU layout: timer=0:workers=1-8:coordinator=9
+  L3 cache of CPUs 0-2,48-50, NUMA domain 0, socket 0: timer 0, workers 1-2
+  L3 cache of CPUs 3-5,51-53, NUMA domain 0, socket 0: workers 3-5
+  L3 cache of CPUs 6-8,54-56, NUMA domain 1, socket 0: workers 6-8
+  L3 cache of CPUs 9-11,57-59, NUMA domain 1, socket 0: coordinator 9
+  not used: 48, on the physical core of the timer
+```
+
+The first line has the format of `--cpu-layout`, which replaces the layout for all
+tests of a process. A layout that is not possible is an error. It is not part of
+the test configuration, because it is about one machine, not about the test. So
+`test` and `agent` have this option, and `leader` says that it belongs to the
+agents.
+
+If it is not known which CPUs share a core, each counts as one. The fastest kind
+still comes first, and within a kind the order is numeric, because most machines
+number the second threads last. Anything else that is not known counts as far away.
+The log says what is not known and why. In a virtual machine, all of this is only as
+good as what the hypervisor makes up.
+
+Other programs, and threads that this one has started before the test (control
+API, writer of the event log), may still run on any CPU, unless an agent keeps
+them away with `--isolate-cpus`.
+
+CPUs in use by another test in the same process are left out, and so are those next
+to its timer, unless there are no others. A core of its own is then worth more for
+the timer than a fast one: it gets a slow core rather than one on which another test
+runs. With `--cpu-layout`, a test waits a few seconds for threads of the one before,
+and fails if its CPUs are still in use. Processes do not know of each other: to run
+two at the same time, for example two agents, give each its own CPUs with `taskset`,
+`--cpu-layout` or a container. The calling thread gets its original affinity back
+when the test ends.
 
 ### Life of a test
 
@@ -250,9 +339,9 @@ counted for each server, however many names it has. That can need DNS. It is onl
 asked if the ports for one address are not enough for all requests together, and
 for two seconds at most: a warning must not delay a test or its result.
 
-The check for workers in another NUMA domain than the network device says nothing
-yet, because the runner does not know which cores belong to one. Linux calls such
-a domain a node, which is an agent here.
+Workers in another NUMA domain than the network device are only worth a warning if
+that domain has a physical core for each of them, one for the timer thread and one
+for the coordinator. Nothing is said if it is not known which CPUs share a core.
 
 Warnings are logged and are part of the result. An agent does not find the rate in
 its configuration, so `prepare` tells it separately what to expect. Its warnings
@@ -770,6 +859,27 @@ cancels the test, waits for the agents and prints the result, or stores it if it
 a daemon. A second signal ends it without waiting, and the agents by their lease. A
 daemon that was killed also stops them when it is back, before its next test.
 
+**Changes of the rate.** A rate controller with a schedule says when its output
+changes next (`RateController::next_change`). Both coordinators wake up at that time and
+only apply the rate; the window of the measurements goes on. On one node, the
+timer thread has the new rate within about a millisecond. In a cluster, agents do
+not know the schedule: each changes its rate when the request of the leader
+arrives. How late that is depends on:
+
+- the latency of the network, for every change. Agents differ by as much as their
+  latencies do.
+- agents that do not answer. The leader handles one round of requests at a time,
+  and waits at most a second for the answers. A change that is due during a round
+  waits for its end, and reports go first, so it can be late by two seconds for
+  all agents. If several are due by then, only the latest is made. The leader gives
+  up an agent that does not answer at all. One that always takes almost a second is
+  fine, so it delays the changes for all agents throughout the test.
+- lost requests. The rate is sent again after each report, so an agent that has
+  missed a change gets it with the next one, normally within 3 seconds.
+
+The start has the same uncertainty: the schedule begins when the leader tells the
+agents to start.
+
 **Phases.** `preparing`, `ready`, `running`, `draining`, `finished`. An agent is
 ready once every I/O worker has built its generator, so the time that a plugin
 takes to load is not part of the test. The leader's clock starts when all agents
@@ -782,8 +892,10 @@ then, and the report carries the reason. A finished test does not occupy the age
 its result stays available until the next one is prepared.
 
 **Deadlines.** The leader talks to all agents at once and gives each exchange at
-most a third of the time between two reports. A slow agent costs the others that long per
-tick and no more. How long agents may load (30 seconds) and drain (the drain
+most a second while the test runs. It does not depend on the control interval, since the
+network does not either. An agent that does not answer costs the others two of
+them per tick and no more: with an interval below two seconds, ticks are then further apart
+until its lease ends. How long agents may load (30 seconds) and drain (the drain
 timeout, about 10 seconds by default) bounds the waits before and after the
 load. The leader starts the next queued test only when every agent that it
 started has finished or can no longer be reached.
@@ -886,6 +998,12 @@ belongs to a leader, it refuses to change the test: the leader would overwrite a
 rate, and its result would not tell that an agent had other targets or headers.
 `POST /stop` always works.
 
+A test that was stopped waits for its requests in flight until the drain timeout,
+which may be long, and so does one whose leader is gone. `POST /stop` during that time
+ends the test at once; the requests count as abandoned. The API of `netanvil-cli
+test` does the same when it is called for the second time. A leader only repeats a stop
+because it got no answer, so that never shortens the wait.
+
 ## Test options
 
 A test can be started in four ways: `netanvil-cli test`, `netanvil-cli leader`,
@@ -986,6 +1104,9 @@ netanvil-types          Traits, data types, TestConfig parsing and validation.
 netanvil-proto          Leader/agent messages and mTLS setup.
 netanvil-sampling       Distribution sampling.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
+netanvil-topology       Cores and their kinds, last-level caches, NUMA domains and
+                        sockets of this machine; affinity masks and pinning.
+                        Facts only, no policy.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
 netanvil-net            Connection layer shared by TCP, UDP, DNS and Redis. Its
@@ -1014,6 +1135,7 @@ Dependencies flow in one direction:
 
 ```text
 types ── metrics ── core
+topology ── core, http, test-servers
            └─────── proto
 core, protocol crates, plugin crates, events ── runner
 core, proto, serve ── api
@@ -1021,6 +1143,12 @@ runner, api, proto, serve ── agent
 core, metrics, proto, serve ── distributed
 everything ── cli
 ```
+
+`netanvil-topology` depends on no other crate of the workspace and on no async
+runtime. It is the only place that reads the topology or changes the affinity of
+a thread. It knows nothing about timers and workers: what runs where is decided in
+`netanvil-core` (`placement.rs`). Other crates can test with recorded and made-up
+machines by enabling its feature `testing` in their dev-dependencies.
 
 `netanvil-distributed` must not depend on `runner` or on any protocol or plugin
 crate: the leader only validates and forwards a test. `cargo tree -p

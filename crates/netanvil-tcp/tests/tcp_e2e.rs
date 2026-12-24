@@ -44,8 +44,8 @@ fn test_tcp_echo_raw() {
     assert!(result.total_requests > 0, "expected some requests, got 0");
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors, got {}",
-        result.total_errors
+        "expected 0 errors, got {:?}",
+        result.counts
     );
 }
 
@@ -85,8 +85,8 @@ fn test_tcp_echo_delimiter() {
     assert!(result.total_requests > 0, "expected some requests, got 0");
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors, got {}",
-        result.total_errors
+        "expected 0 errors, got {:?}",
+        result.counts
     );
 }
 
@@ -204,8 +204,8 @@ fn test_tcp_rr_mode() {
     );
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors in RR mode, got {}",
-        result.total_errors
+        "expected 0 errors in RR mode, got {:?}",
+        result.counts
     );
     // RR mode should have received response bytes
     assert!(
@@ -253,8 +253,8 @@ fn test_tcp_sink_mode() {
     );
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors in SINK mode, got {}",
-        result.total_errors
+        "expected 0 errors in SINK mode, got {:?}",
+        result.counts
     );
 }
 
@@ -297,8 +297,8 @@ fn test_tcp_source_mode() {
     );
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors in SOURCE mode, got {}",
-        result.total_errors
+        "expected 0 errors in SOURCE mode, got {:?}",
+        result.counts
     );
     assert!(
         result.total_bytes_received > 0,
@@ -351,7 +351,7 @@ fn test_tcp_pool_connection_reuse() {
     );
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors with pooled connections, got {}",
-        result.total_errors
+        "expected 0 errors with pooled connections, got {:?}",
+        result.counts
     );
 }

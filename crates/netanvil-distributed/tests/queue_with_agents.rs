@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
 use netanvil_distributed::{
-    CancelResult, LeaderMetricsState, QueueConfig, ResultStore, TestId, TestInfo, TestQueue,
-    TestSpec, TestStatus,
+    CancelResult, LeaderMetricsState, NotSent, QueueConfig, ResultStore, TestId, TestInfo,
+    TestQueue, TestSpec, TestStatus,
 };
 use netanvil_serve::Token;
 use netanvil_test_servers::recording::{self, Recording};
@@ -867,4 +867,38 @@ fn response_signals_and_throughput_reach_the_leader() {
     assert!(result.throughput_recv_mbps.unwrap() > 0.0);
     assert!(result.service_time_p99_ms > Some(0.0));
     assert!(result.latency_p99_ms >= result.latency_p50_ms);
+}
+
+/// Also before the coordinator knows that it is cancelled: here, it waits for an
+/// agent that does not answer.
+#[test]
+fn a_cancelled_test_takes_no_changes_from_then_on() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let agent = silent.local_addr().unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let queue = open_queue(dir.path());
+    let test = TestConfig {
+        targets: vec!["http://127.0.0.1:1/".into()],
+        ..Default::default()
+    };
+    let id = queue.enqueue_config(test, "test".into()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client = async {
+            while queue.get_info(&id).unwrap().status != TestStatus::Running {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(queue.send_hold(&id, 5.0), Ok(()));
+            // The scheduler has no turn in between.
+            assert!(matches!(queue.cancel(&id), CancelResult::Stopping));
+            assert_eq!(queue.send_hold(&id, 5.0), Err(NotSent::Ending));
+        };
+        tokio::select! {
+            _ = queue.run_scheduler(queue_config(&[&agent])) => unreachable!(),
+            done = tokio::time::timeout(Duration::from_secs(20), client) => done.unwrap(),
+        }
+    });
 }

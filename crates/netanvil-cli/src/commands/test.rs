@@ -8,7 +8,9 @@ use netanvil_api::{ControlServer, SharedState, TestSide};
 use netanvil_core::report::ProgressLine;
 use netanvil_runner::Hooks;
 use netanvil_serve::Access;
-use netanvil_types::{NetAnvilError, PluginType, ProtocolConfig, RateConfig, TestConfig, TestSpec};
+use netanvil_types::{
+    MetricsSource, NetAnvilError, PluginType, ProtocolConfig, RateConfig, TestConfig, TestSpec,
+};
 
 use crate::access::{warn_unencrypted, ApiToken};
 use crate::cpu_args::CpuArgs;
@@ -66,6 +68,11 @@ pub(crate) fn check(
     api_token: &ApiToken,
 ) -> Result<TestConfig, Failure> {
     let config = spec.into_config().map_err(Failure::usage)?;
+    // Below, an error would not name the option.
+    if let Some(source) = &config.external_metrics {
+        MetricsSource::parse_for_node(&source.url)
+            .map_err(|e| Failure::usage(anyhow::anyhow!("--external-metrics-url: {e}")))?;
+    }
     config.validate().map_err(Failure::usage)?;
     super::check_signals(&config, has_api).map_err(Failure::usage)?;
     if !has_api {

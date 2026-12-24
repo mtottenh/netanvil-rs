@@ -283,11 +283,11 @@ fn arguments_that_would_be_ignored_or_cannot_work_are_wrong() {
         ),
         (
             format!("test --external-metrics-url http://me:c2VjcmV0@127.0.0.1:1/ {field}"),
-            "--external-metrics-url): a user name or password is not supported",
+            "--external-metrics-url: a user name or password is not supported",
         ),
         (
             format!("test --external-metrics-url https://127.0.0.1:1/ {field}"),
-            "only http:// is supported",
+            "--external-metrics-url: only http:// is supported",
         ),
         (
             "test --control-interval 999ms".into(),

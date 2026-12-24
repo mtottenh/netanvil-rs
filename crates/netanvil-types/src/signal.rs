@@ -57,13 +57,18 @@ impl MetricsSource {
 
     /// The URL if a node can ask it: over plain HTTP, without a password.
     pub fn url_for_node(&self) -> Result<Url> {
-        let url = parse(&self.url).map_err(invalid)?;
+        Self::parse_for_node(&self.url).map_err(invalid)
+    }
+
+    /// Like [`url_for_node`](Self::url_for_node), with errors like those of
+    /// [`check_url`](Self::check_url).
+    pub fn parse_for_node(url: &str) -> std::result::Result<Url, String> {
+        let url = parse(url)?;
         if url.scheme() != "http" {
-            return Err(invalid("only http:// is supported".into()));
+            return Err("only http:// is supported".into());
         }
         if !url.username().is_empty() || url.password().is_some() {
-            let message = "a user name or password is not supported";
-            return Err(invalid(message.into()));
+            return Err("a user name or password is not supported".into());
         }
         Ok(url)
     }

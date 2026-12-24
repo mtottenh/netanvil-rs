@@ -15,6 +15,7 @@ use netanvil_distributed::{
 };
 use netanvil_serve::{Audit, Caller, Kind, Permission, Port, Service, Who};
 use netanvil_test_servers::recording;
+use netanvil_types::spec::HIDDEN;
 use netanvil_types::{PluginConfig, PluginType};
 use serde_json::{json, Value};
 use tokio::task::{spawn_local, LocalSet};
@@ -173,6 +174,8 @@ async fn a_change_needs_the_owner_or_an_operator() {
                     assert!(error.contains(&format!("yours is of kind {kind} ({name})")));
                 }
             }
+            // This is only for tests without an owner, and asks nobody.
+            assert_eq!(queue.cancel_own(id), CancelResult::NotFound);
             assert_eq!(json!(queue.get_info(id)), before);
         }
 
@@ -186,6 +189,8 @@ async fn a_change_needs_the_owner_or_an_operator() {
             assert_eq!(queue.send_hold(&waiting, 5.0, by), Err(NotSent::NotRunning));
         }
         assert_eq!(queue.cancel(&waiting, &owner), Ok(CancelResult::Cancelled));
+        let stopped_by = queue.get_info(&waiting).unwrap().stopped_by;
+        assert_eq!(stopped_by.as_ref(), Some(owner.who()));
         assert_eq!(queue.cancel(&running, &owner), Ok(CancelResult::Stopping));
     };
     LocalSet::new().run_until(test).await;
@@ -503,6 +508,46 @@ async fn only_the_owner_and_operators_see_what_a_test_sends() {
                     assert!(answers.contains(word), "{who}: {word}");
                 }
             }
+        }
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+/// An agent can quote the plugin in what it says about its part of the test.
+#[tokio::test]
+async fn an_error_in_a_result_is_only_for_whoever_sees_the_plugin() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(dir.path());
+        run(&queue, &agent());
+        let spec = TestSpec {
+            plugin: lua("function generate(ctx) return { url = 'http://127.0.0.1:1/' } end"),
+            duration: "1s".into(),
+            ..spec()
+        };
+        let olga = caller(Kind::Operator, "olga");
+        let id = queue.enqueue(spec, &olga).unwrap();
+        until(&queue, &id, TestStatus::is_final).await;
+        let file = dir.path().join(format!("{id}.json"));
+        let mut entry: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let error = &mut entry["result"]["nodes"][0]["error"];
+        assert_eq!(*error, json!(null));
+        *error = json!("word-in-plugin");
+        std::fs::write(&file, entry.to_string()).unwrap();
+
+        let addr = serve(&open(dir.path()), Audit::default());
+        let path = format!("/tests/{id}/result");
+        for (kind, sees_it) in [
+            (Kind::Viewer, false),
+            (Kind::Submitter, false),
+            (Kind::Operator, true),
+        ] {
+            let client = Client::new(kind, "x");
+            let (status, answer) = client.ask(&addr, "GET", &path, json!(null)).await;
+            assert_eq!(status, 200, "{answer}");
+            assert_eq!(answer.contains("word-in-plugin"), sees_it, "{kind}");
+            // That there was one can be known.
+            assert_eq!(answer.contains(HIDDEN), !sees_it, "{kind}: {answer}");
         }
     };
     LocalSet::new().run_until(test).await;

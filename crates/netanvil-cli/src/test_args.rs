@@ -528,6 +528,17 @@ const RULES: &[(For, &[&str])] = &[
         For::TcpModes(&[TcpTestMode::RR, TcpTestMode::CRR]),
         &["error_rate"],
     ),
+    // The mode crr is all about new connections.
+    (
+        For::TcpModes(&[
+            TcpTestMode::Echo,
+            TcpTestMode::RR,
+            TcpTestMode::Sink,
+            TcpTestMode::Source,
+            TcpTestMode::Bidir,
+        ]),
+        &["connection_policy", "persistent_ratio", "conn_lifetime"],
+    ),
     (For::Together("event_log_dir"), &["event_sample_rate"]),
     (
         For::Together("plugin"),
@@ -1237,6 +1248,11 @@ mod tests {
             "tcp://a:1",
             "tcp://a:1 --delimiter x",
         ),
+        (
+            "--framing delimiter",
+            "tcp://a:1",
+            "tcp://a:1 --max-response-bytes 5",
+        ),
         ("--payload x", "tcp://a:1", "tcp://a:1 --no-response"),
         ("", "udp://a:1", "udp://a:1 --no-response"),
         ("--payload x", "tcp://a:1", "tcp://a:1 --mode rr"),
@@ -1615,7 +1631,7 @@ mod tests {
         ("--payload-file @file", "", "http tcp udp"),
         ("--no-response", "", "tcp udp"),
         ("--framing length-prefix:2", "", "tcp"),
-        ("--delimiter x", "--framing delimiter", "tcp"),
+        ("--delimiter y", "--framing delimiter", "tcp"),
         ("--max-response-bytes 5", "--framing length-prefix:2", "tcp"),
         ("--mode maerts", "", "tcp"),
         ("--request-size 5", "--mode rr", "tcp"),
@@ -1681,13 +1697,21 @@ mod tests {
         ("--payload-hex 00", "echo rr crr stream bidir"),
         ("--payload-file @file", "echo rr crr stream bidir"),
         ("--framing length-prefix:2", "echo"),
-        ("--framing delimiter --delimiter x", "echo"),
+        ("--framing delimiter --delimiter y", "echo"),
         ("--max-response-bytes 5 --framing delimiter", "echo"),
         ("--no-response", "echo"),
         ("--request-size 5", "rr crr stream bidir"),
         ("--response-size 5", "rr crr maerts bidir"),
         ("--latency-us 5", "rr crr maerts"),
         ("--error-rate 5", "rr crr"),
+        (
+            "--connection-policy keep-alive",
+            "echo rr stream maerts bidir",
+        ),
+        (
+            "--connection-policy mixed --conn-lifetime fixed:5",
+            "echo rr stream maerts bidir",
+        ),
         ("--timeout 5s", "echo rr crr stream maerts bidir"),
     ];
 
@@ -2041,10 +2065,10 @@ mod tests {
 
     #[test]
     fn tcp_options() {
-        let options = tcp("--payload-hex 00ff --framing delimiter --delimiter \\x00");
+        let options = tcp("--payload-hex 00ff --framing delimiter --delimiter \\x01");
         assert_eq!(options.payload, [0, 0xff]);
         assert!(options.request_size.is_zero() && options.response_size.is_zero());
-        assert_eq!(options.framing, TcpFraming::Delimiter(vec![0]));
+        assert_eq!(options.framing, TcpFraming::Delimiter(vec![1]));
         let options = tcp("--payload-hex 00ff --mode crr");
         assert_eq!(options.mode, TcpTestMode::CRR);
         assert_eq!(options.request_size, ValueDistribution::Fixed(2));

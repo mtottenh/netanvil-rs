@@ -198,7 +198,8 @@ of its own and only cost throughput.
 	different size. See *--request-size* and *--response-size*.
 
 *crr*
-	Like *rr*, with a new connection for each request.
+	Like *rr*, with a new connection for each request. This leaves nothing to
+	*--connection-policy* and *--conn-lifetime*, which are errors here.
 
 *stream*
 	Write-only: each request sends *--request-size* bytes. Measures outbound
@@ -369,7 +370,8 @@ from the test.
 	  that, above all if few sockets are used again and again. The loss of a
 	  network that duplicates datagrams can only be measured with _sequenced_
 	  matching.
-	- _sequenced_: datagrams start with an 8-byte sequence number, which the
+	- _sequenced_: datagrams start with an 8-byte sequence number (so payloads
+	  can have up to 65499 bytes), which the
 	  server has to return at the start of its reply, as an echo server
 	  does. Needs only one socket per target, and recognises late and
 	  duplicate replies.
@@ -474,8 +476,9 @@ TCP targets support pluggable framing:
 	- *fixed:N*: every frame is exactly _N_ bytes. Shorter payloads are padded
 	  with zeros.
 
-	Requests whose payload the framing cannot represent fail: longer than the
-	length prefix or the fixed size allows, or containing the delimiter.
+	A payload that the framing cannot represent is an error: longer than the
+	length prefix or the fixed size allows, or containing the delimiter. If a
+	plugin returns one, only that request fails.
 
 *--delimiter* _BYTES_
 	Delimiter for *delimiter* framing. Backslash escapes accepted

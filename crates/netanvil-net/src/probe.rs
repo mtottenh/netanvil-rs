@@ -143,6 +143,9 @@ impl Drop for Probe {
 
 #[cfg(test)]
 mod tests {
+    use rand::rngs::SmallRng;
+    use rand::{Rng, SeedableRng};
+
     use super::*;
 
     const TIMEOUT: Duration = Duration::from_secs(1);
@@ -202,6 +205,22 @@ mod tests {
             let needed = replies.probes.time_to_reply(TIMEOUT, start + ms(3000));
             assert_eq!(needed, ms(250));
         }
+    }
+
+    /// The other requests can still be answered in time. This is what so many
+    /// probes are for: with 5, it would look slow for a tenth of the time.
+    #[test]
+    fn a_target_that_is_slow_for_some_requests_does_not_look_slow() {
+        let mut random = SmallRng::seed_from_u64(0);
+        let (replies, start) = (Rc::<ReplyTimes>::default(), Instant::now());
+        let mut looked_slow = 0;
+        for i in 0..10_000 {
+            let now = start + ms(i);
+            let took = ms(if random.gen_bool(0.25) { 500 } else { 5 });
+            Probe::start(&replies, now - took).unwrap().answered(now);
+            looked_slow += u32::from(replies.probes.time_to_reply(TIMEOUT, now) > ms(100));
+        }
+        assert!(looked_slow < 400, "{looked_slow} of 10000");
     }
 
     #[test]

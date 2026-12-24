@@ -45,6 +45,13 @@ impl RateHistory {
         last.map(|(end, _)| *end)
     }
 
+    /// The lowest rate applied after `time`, also before the start.
+    pub fn lowest_since(&self, time: Instant) -> Option<f64> {
+        let windows = self.windows.iter().rev();
+        let rates = windows.take_while(|(end, _)| *end > time);
+        rates.map(|(_, rate)| *rate).min_by(f64::total_cmp)
+    }
+
     /// The metrics are only going to show what happens after `now`.
     pub fn start_over(&mut self, now: Instant) {
         self.start = Some(now);
@@ -76,6 +83,9 @@ mod tests {
         assert_eq!(history.last_above(5.0), None);
         assert_eq!(history.last_above(4.5), Some(start + secs(15)));
         assert_eq!(history.last_above(1.5), Some(start + secs(18)));
+
+        assert_eq!(history.lowest_since(start + secs(12)), Some(2.0));
+        assert_eq!(history.lowest_since(start + secs(18)), None);
 
         history.start_over(start + secs(18));
         assert_eq!(history.rate_before(start + secs(18), secs(100)), None);

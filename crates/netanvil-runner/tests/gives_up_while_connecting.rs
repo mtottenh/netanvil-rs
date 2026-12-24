@@ -128,7 +128,7 @@ async fn requests_given_up_while_connecting_leave_no_sockets() {
         };
         let spec = TcpRequestSpec {
             target,
-            payload: b"ping".to_vec(),
+            payload: "ping".into(),
             framing: TcpFraming::Raw,
             expect_response,
             response_max_bytes: 1024,
@@ -165,7 +165,7 @@ async fn requests_given_up_while_connecting_leave_no_sockets() {
         };
         let spec = UdpRequestSpec {
             target: udp_target,
-            payload: b"ping".to_vec(),
+            payload: "ping".into(),
             expect_response,
             response_max_bytes: 1024,
         };

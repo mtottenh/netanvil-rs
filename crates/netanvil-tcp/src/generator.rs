@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 
+use bytes::Bytes;
 use netanvil_sampling::{SampleOutput, Sampler};
 use netanvil_types::distribution::ValueDistribution;
 use netanvil_types::target::Targets;
@@ -22,7 +23,7 @@ fn sampler<T: SampleOutput>(dist: &ValueDistribution<T>) -> Sampler<T> {
 /// normal, exponential, log-normal, pareto, zipf, or weighted distributions).
 pub struct SimpleTcpGenerator {
     targets: Vec<SocketAddr>,
-    payload: Vec<u8>,
+    payload: Bytes,
     framing: TcpFraming,
     expect_response: bool,
     response_max_bytes: usize,
@@ -38,13 +39,13 @@ pub struct SimpleTcpGenerator {
 impl SimpleTcpGenerator {
     pub fn new(
         targets: Vec<SocketAddr>,
-        payload: Vec<u8>,
+        payload: impl Into<Bytes>,
         framing: TcpFraming,
         expect_response: bool,
     ) -> Self {
         Self {
             targets,
-            payload,
+            payload: payload.into(),
             framing,
             expect_response,
             response_max_bytes: 65536,

@@ -5,7 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use netanvil_distributed::{
     LeaderApiState, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue,
 };
-use netanvil_serve::Service;
+use netanvil_serve::{Port, Service};
 use netanvil_types::SubmissionPolicy;
 
 use crate::access::{
@@ -46,8 +46,8 @@ pub fn run(
     );
 
     // Nothing else is touched if somebody else could use the leader.
-    let api =
-        Service::bind(&listen, access.clone()).map_err(|e| explain(Kind::LeaderApi, &listen, e))?;
+    let api = Service::bind(Port::Api, &listen, access.clone())
+        .map_err(|e| explain(Kind::LeaderApi, &listen, e))?;
     let metrics = metrics_port
         .map(|port| MetricsAccess::listen(port, metrics_token))
         .transpose()?;

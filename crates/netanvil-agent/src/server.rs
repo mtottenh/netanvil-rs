@@ -18,11 +18,13 @@ use axum::Json;
 use netanvil_core::TestResult;
 use netanvil_types::{NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig};
 
-use netanvil_api::control::{self, Controls, Purpose, RunningTest};
+use netanvil_api::control::{self, Controls, Needed, Purpose, RunningTest};
 use netanvil_api::SharedState;
 use netanvil_proto::cluster::{NodeDescription, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::*;
-use netanvil_serve::{Access, ApiResponse, JsonBody, Refused, Role, Route, Routes, Service, Token};
+use netanvil_serve::{
+    Access, ApiResponse, JsonBody, Permission, Port, Refused, Route, Routes, Service, Token,
+};
 
 use crate::cluster;
 use crate::lifecycle::{Agent, Outcome, StartError};
@@ -54,7 +56,7 @@ impl AgentServer {
         node_id: Option<String>,
         access: Access,
     ) -> std::io::Result<Self> {
-        let service = Service::bind(bind_addr, access)?;
+        let service = Service::bind(Port::Agent, bind_addr, access)?;
         let addr = service.local_addr()?;
         let id = NodeId(node_id.unwrap_or_else(|| default_id(addr.port())));
         id.check()
@@ -138,15 +140,21 @@ impl AgentServer {
 
 /// What an agent answers to.
 pub fn route_list() -> Vec<Route> {
-    routes().list().to_vec()
+    routes().list()
 }
 
+/// Whoever uses an agent can use all of it, except that others can read metrics.
 fn routes() -> Routes<Agent> {
-    use Role::Control;
-    let routes = control::routes()
-        .add(Control, Method::POST, "/test/start", post_test_start)
-        .add(Control, Method::GET, "/test/result", get_test_result)
-        .add(Control, Method::GET, "/info", get_info);
+    let drive = Permission::DriveAgent;
+    let needed = Needed {
+        look: drive,
+        signal: drive,
+        change: drive,
+    };
+    let routes = control::routes(needed)
+        .add(drive, Method::POST, "/test/start", post_test_start)
+        .add(drive, Method::GET, "/test/result", get_test_result)
+        .add(drive, Method::GET, "/info", get_info);
     cluster::add_to(routes)
 }
 

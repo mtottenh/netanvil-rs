@@ -400,7 +400,7 @@ fn steady_loss_turns_few_requests_away() {
             let sent = u64::from(rate) * SECONDS * turned_away.len() as u64;
             let accepted = match percent {
                 ..=20 => 0,
-                ..=30 => sent * 2 / 100,
+                21..=30 => sent * 2 / 100,
                 _ => sent * 8 / 100,
             };
             let case = format!("{percent} %, {rate}/s, {sockets} sockets");

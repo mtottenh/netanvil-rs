@@ -84,7 +84,9 @@ impl StreamReader {
             if left == 0 {
                 return Ok(());
             }
-            self.fill(stream, left).await?;
+            // With room for the end of a line, which often follows and would
+            // otherwise take a read of its own.
+            self.fill(stream, left + 2).await?;
         }
     }
 

@@ -258,10 +258,11 @@ protocol than that of the target, unless it is given with its default value.
 
 	The log also has the requests of the warmup (*--warmup*), which the results
 	leave out. They have _true_ in the column _warmup_, so leave out those rows
-	before calculating percentiles to compare with the results. Requests without
-	an end are not in the log: those that were not sent, and those that were
-	abandoned because they were unfinished at the end. The results have the
-	number of the latter as _abandoned\_requests_ ("Abandoned" in text). That
+	before calculating percentiles to compare with the results. A request that
+	failed is in the log as an error, also if its connection was refused. Not
+	in it are requests that were never started, such as those dropped at the
+	in-flight limit, and those that were abandoned because they were
+	unfinished at the end. The results have the number of the latter as _abandoned\_requests_ ("Abandoned" in text). That
 	does not include requests of the warmup.
 
 	If the disk

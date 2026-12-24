@@ -500,6 +500,12 @@ where
                 }
                 let mut clock = now;
                 for _ in 0..MAX_BATCH {
+                    // It may have arrived since the late ones were abandoned.
+                    let late = || Instant::now() - HANDOUT_LEAD;
+                    if abandon_late && inbox.next_due().is_some_and(|due| due < late()) {
+                        self.abandon_next(&mut inbox, &mut unstarted);
+                        continue;
+                    }
                     let Some(request) = inbox.try_due(&mut clock) else {
                         break;
                     };

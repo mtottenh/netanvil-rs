@@ -632,12 +632,15 @@ impl App {
         None
     }
 
-    /// Text that was pasted. It is no answer to anything, and no key.
+    /// Text that was pasted. It is no answer to anything, and no key, but it is typed
+    /// where something can be typed.
     pub fn paste(&mut self, text: &str) {
-        if self.typing {
+        let text = text.chars().filter(|c| !c.is_control());
+        if let Some(Question::Hold(typed)) = &mut self.question {
+            typed.extend(text.take(MAX_RATE.saturating_sub(typed.len())));
+        } else if self.typing {
             let filter = self.typed_filter();
-            let text = text.chars().filter(|c| !c.is_control());
-            filter.extend(text.take(MAX_FILTER));
+            filter.extend(text.take(MAX_FILTER.saturating_sub(filter.len())));
         }
     }
 

@@ -13,9 +13,10 @@ is wrong, worst first. *Enter* opens the agent or thread that has the trouble an
 why it has it and what helps, *l* shows its log, and *Esc* goes back.
 
 The view only looks at the test. With *test*, its thread has the lowest priority and
-stays away from the CPUs of the threads that measure. The test never waits for it or for
-the terminal, not even after Ctrl-S. After the view, the usual output is on the terminal:
-warnings and errors, the last 1000 other lines of the log, and the result.
+stays away from the CPUs of the threads that measure, if there is any other. The test
+never waits for it or for the terminal, not even after Ctrl-S. After the view, the usual
+output is on the terminal: warnings and errors, the last 1000 other lines of the log, and
+the result.
 
 There are new figures once per *--control-interval*, and with *leader* at least every 3
 seconds. How old they are is at the top right.
@@ -89,12 +90,13 @@ short, or that only some of the threads had, can be missing there.
 # KEYS
 
 *Up*, *Down*, *PgUp*, *PgDn*, *Home*, *End*
-	Choose something in a list.
+	Choose something in a list. *k*, *j*, *g* and *G* are the same as *Up*, *Down*,
+	*Home* and *End*.
 
 *Enter*
 	Open it.
 
-*Esc*
+*Esc*, *Backspace*
 	One step back. Never leaves the view.
 
 *1* to *6*, *Tab*
@@ -151,6 +153,9 @@ short, or that only some of the threads had, can be missing there.
 
 *Ctrl-C*
 	See below.
+
+*Ctrl-\\*
+	End the program at once, as without the view. There is no result.
 
 *Ctrl-Z*
 	Stop the process, with everything it does: the test stands still, and requests

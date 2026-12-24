@@ -427,6 +427,12 @@ fn pasted_text_is_text() {
     press(&mut app, "2 /");
     app.paste("lg-0\x1b1\n");
     assert_eq!(app.filter, "lg-01");
+    // Enter is not part of it, whatever it contains.
+    press(&mut app, "enter h");
+    app.paste("1.5k\ny");
+    assert_eq!(app.question, Some(Question::Hold("1.5ky".into())));
+    let pressed = press(&mut app, "backspace enter");
+    assert_eq!(pressed, [Action::Tell(vec![Command::Hold(1500.0)])]);
 }
 
 #[test]

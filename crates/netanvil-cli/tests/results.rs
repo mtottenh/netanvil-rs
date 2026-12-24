@@ -1831,6 +1831,13 @@ fn a_wrong_value_is_only_repeated_if_it_cannot_be_secret() {
             "needs quotes",
         ),
         (format!("{test} --urk {secret}"), "'--urk'"),
+        (
+            format!("{test} --no-spin={secret}"),
+            "'...' for '--no-spin'",
+        ),
+        (secret.to_string(), "unrecognized subcommand '...'"),
+        (format!("tests{secret}"), "unrecognized subcommand '...'"),
+        ("tets".into(), "unrecognized subcommand 'tets'"),
         (format!("{test} --payload-hex {secret}"), "invalid hex"),
         (
             format!("test --url htps://a/?key={secret}"),

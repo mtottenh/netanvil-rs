@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -300,7 +301,7 @@ fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().collect();
     let output = OutputFormat::of(&arguments);
     let parsed = Cli::command()
-        .try_get_matches_from(arguments)
+        .try_get_matches_from(&arguments)
         .and_then(|matches| Ok((Cli::from_arg_matches(&matches)?, matches)));
     let (cli, matches) = match parsed {
         Ok(parsed) => parsed,
@@ -309,7 +310,7 @@ fn main() -> ExitCode {
                 Some(text) => Cli::command().error(e.kind(), text),
                 None => e,
             };
-            hide_secret(&mut e);
+            hide_secret(&mut e, &arguments);
             // Includes --help and --version, which are no errors.
             let _ = e.print();
             if !e.use_stderr() {
@@ -359,14 +360,28 @@ const SECRET_OPTIONS: [&str; 8] = [
     "--redis-arg",
 ];
 
-/// clap repeats a value that is wrong, and errors end up in logs.
-fn hide_secret(error: &mut clap::Error) {
+/// clap repeats what it does not understand, and errors end up in logs.
+fn hide_secret(error: &mut clap::Error, arguments: &[OsString]) {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
+    const HIDDEN: &str = "...";
+    let hide = |error: &mut clap::Error, kind| {
+        error.insert(kind, ContextValue::String(HIDDEN.into()));
+    };
+    if let Some(ContextValue::String(given)) = error.get(ContextKind::InvalidSubcommand) {
+        // A name that is similar to one of ours can only be a typing error.
+        let is_similar = error.get(ContextKind::SuggestedSubcommand).is_some();
+        if !is_similar || !given.chars().all(is_in_names) {
+            hide(error, ContextKind::InvalidSubcommand);
+            error.remove(ContextKind::Suggested);
+        }
+    }
     let Some(ContextValue::String(option)) = error.get(ContextKind::InvalidArg) else {
         return;
     };
     let is_similar = error.get(ContextKind::SuggestedArg).is_some();
-    if error.kind() == ErrorKind::UnknownArgument && !is_option_name(option, is_similar) {
+    if error.kind() == ErrorKind::UnknownArgument
+        && (!is_option_name(option, is_similar) || can_be_value(option, arguments))
+    {
         let tip = if option.starts_with('-') {
             // As in `--payload '-----BEGIN PRIVATE KEY-----'`.
             "a value that begins with '-' has to follow a '=', as in --payload=-1"
@@ -374,17 +389,45 @@ fn hide_secret(error: &mut clap::Error) {
             // The rest of a value without quotes, as in `--header Authorization: Bearer x`.
             "a value that contains a space needs quotes around it"
         };
-        error.insert(ContextKind::InvalidArg, ContextValue::String("...".into()));
+        hide(error, ContextKind::InvalidArg);
         let tips = ContextValue::StyledStrs(vec![tip.into()]);
         error.insert(ContextKind::Suggested, tips);
+        // It would say what the argument looks like.
+        error.remove(ContextKind::SuggestedArg);
         return;
     }
     // For example `--header <HEADER>`.
     let name = option.split([' ', '=']).next().unwrap_or_default();
-    if SECRET_OPTIONS.contains(&name) && error.get(ContextKind::InvalidValue).is_some() {
-        let hidden = ContextValue::String("...".into());
-        error.insert(ContextKind::InvalidValue, hidden);
+    // Another kind of error is not about the value, but about that there is one, as in
+    // `--no-spin=VALUE`. Then it was meant for something else.
+    let is_wrong = matches!(
+        error.kind(),
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation
+    );
+    if (SECRET_OPTIONS.contains(&name) || !is_wrong)
+        && error.get(ContextKind::InvalidValue).is_some()
+    {
+        hide(error, ContextKind::InvalidValue);
     }
+}
+
+/// Whether an argument that is not known was meant as the value of an option that can
+/// have a secret, or follows `--`.
+fn can_be_value(unknown: &str, arguments: &[OsString]) -> bool {
+    let arguments: Vec<_> = arguments.iter().map(|a| a.to_string_lossy()).collect();
+    let end_of_options = arguments.iter().position(|a| a == "--");
+    arguments.iter().enumerate().skip(1).any(|(i, argument)| {
+        // clap leaves out what follows a `=` or the first letter.
+        argument.starts_with(unknown)
+            && (end_of_options.is_some_and(|end| end < i)
+                || arguments[i - 1] == "-H"
+                || SECRET_OPTIONS.contains(&&*arguments[i - 1]))
+    })
+}
+
+/// The letters in the names of options and commands.
+fn is_in_names(c: char) -> bool {
+    c.is_ascii_lowercase() || c == '-'
 }
 
 /// Whether an argument that is not known can only be a mistyped option. That of an
@@ -397,10 +440,9 @@ fn is_option_name(argument: &str, is_similar: bool) -> bool {
             && letters.next().is_some_and(|c| c.is_ascii_alphabetic())
             && letters.next().is_none();
     };
-    let is_ours = |c: char| c.is_ascii_lowercase() || c == '-';
     let is_usual = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
     name.starts_with(|c: char| c.is_ascii_alphabetic())
-        && (name.chars().all(is_ours) || is_similar && name.chars().all(is_usual))
+        && (name.chars().all(is_in_names) || is_similar && name.chars().all(is_usual))
 }
 
 /// To stderr, since stdout is for the result.
@@ -672,8 +714,9 @@ mod tests {
     fn an_argument_is_only_repeated_if_it_is_the_name_of_an_option() {
         let said = |args: &[&str]| {
             let args = [&["netanvil-cli", "test", "--url", "http://t/"], args].concat();
-            let mut error = Cli::try_parse_from(args).err().unwrap();
-            hide_secret(&mut error);
+            let arguments: Vec<OsString> = args.into_iter().map(Into::into).collect();
+            let mut error = Cli::try_parse_from(&arguments).err().unwrap();
+            hide_secret(&mut error, &arguments);
             error.to_string()
         };
         for args in [
@@ -684,9 +727,19 @@ mod tests {
             &["-H", "--token: S3CRET"],
             &["-H", "--method: S3CRET"],
             &["-H", "-S3CRET"],
+            // These look like options.
+            &["--payload", "--s-3cret"],
+            &["--payload", "--durationS3CRET"],
+            &["--payload", "--duration-s-3cret=x"],
+            &["-H", "--s-3cret"],
+            &["--", "--s-3cret"],
+            &["--", "--payload"],
+            &["-S3CRET"],
+            // This takes no value.
+            &["--no-spin=S3CRET"],
         ] {
             let error = said(args);
-            assert!(!error.contains("3CRET"), "{error}");
+            assert!(!error.to_lowercase().contains("3cret"), "{error}");
             assert!(!error.to_lowercase().contains("token"), "{error}");
         }
         let error = said(&["--payload", "-----BEGIN PRIVATE KEY-----"]);

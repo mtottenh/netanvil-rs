@@ -130,6 +130,11 @@ fn a_ca_of_a_company_can_be_used() {
         ),
         (&["-newkey", "ed25519"], "/O=Müller/CN=CA"),
         (&["-newkey", "rsa:2048"], "/CN=Example CA"),
+        // Nor with this padding.
+        (
+            &["-newkey", "rsa:2048", "-sigopt", "rsa_padding_mode:pss"],
+            "/CN=Example CA",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         make(
@@ -338,6 +343,59 @@ fn a_ca_below_another_one_is_not_taken_over() {
         write("leader.crt", leader.pem());
         let refused = openssl_verify(&path("ca.crt"), &path("leader.crt"), &[]).unwrap_err();
         assert!(refused.contains("issuer certificate"), "{refused}");
+    }
+}
+
+/// Not all these signatures can be checked here.
+#[test]
+fn a_new_key_that_the_old_one_has_signed_is_another_ca() {
+    let rsa = ["-newkey", "rsa:2048"];
+    let ed25519 = ["-newkey", "ed25519"];
+    let pss = &["-sigopt", "rsa_padding_mode:pss"][..];
+    for (old, new, padding) in [
+        (&EC[..], &rsa[..], &[][..]),
+        (&EC, &ed25519, &[]),
+        (&rsa, &EC, &[]),
+        (&rsa, &EC, pss),
+        (&rsa, &ed25519, pss),
+        (&ed25519, &rsa, &[]),
+    ] {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let name = ["-subj", "/CN=Example CA"];
+        make(first.path(), old, &name);
+        adopt(first.path()).unwrap();
+
+        let path = |dir: &Path, name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let [ca, ca_key] = ["ca.crt", "ca.key"].map(|name| path(first.path(), name));
+        let [certificate, key, request, extensions] =
+            ["ca.crt", "ca.key", "ca.csr", "ca.ext"].map(|name| path(second.path(), name));
+        fs::write(&extensions, "basicConstraints=critical,CA:true").unwrap();
+        let ask = ["req", "-new", "-nodes", "-keyout", &key, "-out", &request];
+        let output = openssl(&[&ask, &name[..], new].concat());
+        assert!(output.status.success(), "{output:?}");
+        let sign = [
+            "x509",
+            "-req",
+            "-in",
+            &request,
+            "-CA",
+            &ca,
+            "-CAkey",
+            &ca_key,
+            "-days",
+            "100",
+            "-extfile",
+            &extensions,
+            "-out",
+            &certificate,
+        ];
+        let output = openssl(&[&sign, padding].concat());
+        assert!(output.status.success(), "{output:?}");
+        let error = error(second.path());
+        assert!(
+            error.contains("another CA has signed this one"),
+            "{old:?} for {new:?}: {error}"
+        );
     }
 }
 

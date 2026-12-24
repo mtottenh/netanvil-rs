@@ -24,6 +24,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use clap::{CommandFactory, FromArgMatches};
+use netanvil_serve::Permission;
 use netanvil_types::{RateConfig, SubmissionPolicy, TestConfig, TestSpec};
 
 use super::{Cli, Commands};
@@ -785,9 +786,10 @@ enum Api {
     Leader,
 }
 
-/// The services that have a route. A segment in braces stands for anything, and
-/// so does one that the documentation leaves open with `...` or `<...>`.
-fn services(method: &str, path: &str) -> Vec<(Api, netanvil_serve::Role)> {
+/// The services that have a route, and what it needs. A segment in braces stands
+/// for anything, and so does one that the documentation leaves open with `...` or
+/// `<...>`.
+fn services(method: &str, path: &str) -> Vec<(Api, Option<Permission>)> {
     let routes = [
         (Api::Control, netanvil_api::server::route_list()),
         (Api::Agent, netanvil_agent::server::route_list()),
@@ -807,7 +809,7 @@ fn services(method: &str, path: &str) -> Vec<(Api, netanvil_serve::Role)> {
         .iter()
         .flat_map(|(api, routes)| routes.iter().map(move |route| (*api, route)))
         .filter(|(_, route)| route.method.as_str() == method && same(route.path))
-        .map(|(api, route)| (api, route.role))
+        .map(|(api, route)| (api, route.permission))
         .collect()
 }
 
@@ -841,9 +843,9 @@ fn check_curl(args: &[&str]) -> Result<(), String> {
     if services.is_empty() {
         return Err(format!("no API has {method} {path}"));
     }
-    let needs_credentials = services
-        .iter()
-        .all(|(_, role)| *role == netanvil_serve::Role::Control);
+    // Metrics can be for everybody, on a port of their own.
+    let is_open = |needed: &_| matches!(needed, None | Some(Permission::ReadMetrics));
+    let needs_credentials = !services.iter().any(|(_, needed)| is_open(needed));
     if needs_credentials && !is_local(host) && !has_token && !has_certificate {
         return Err(format!(
             "{host} is another machine, where {path} needs a token or a certificate"

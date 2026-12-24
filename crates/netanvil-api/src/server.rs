@@ -4,11 +4,11 @@ use std::net::SocketAddr;
 
 use netanvil_core::WorkerCommand;
 use netanvil_proto::TestStatus;
-use netanvil_serve::{Access, Refused, Route, Routes, Service};
+use netanvil_serve::{Access, Permission, Port, Refused, Route, Routes, Service};
 use utoipa::OpenApi;
 use utoipa_scalar::Scalar;
 
-use crate::control::{self, ControlApiDoc, Controls, Purpose, RunningTest};
+use crate::control::{self, ControlApiDoc, Controls, Needed, Purpose, RunningTest};
 use crate::state::SharedState;
 
 /// Handle to a running control server. Drop to shut down.
@@ -84,7 +84,7 @@ impl ControlServer {
         access: Access,
         shared_state: SharedState,
     ) -> std::io::Result<(Self, TestSide)> {
-        let service = Service::bind(bind_addr, access)?;
+        let service = Service::bind(Port::Api, bind_addr, access)?;
         let (command_tx, commands) = flume::unbounded();
         let (ending, signals) = (shared_state.clone(), shared_state.clone());
         let test = TestSide {
@@ -135,10 +135,16 @@ impl ControlServer {
 
 /// What the control API answers to.
 pub fn route_list() -> Vec<Route> {
-    routes().list().to_vec()
+    routes().list()
 }
 
 fn routes() -> Routes<ControlState> {
+    let needed = Needed {
+        look: Permission::ReadTests,
+        signal: Permission::PushSignal,
+        // The clients of the API do not have to be those who have started the test.
+        change: Permission::ControlAnyTest,
+    };
     let docs = Scalar::new(ControlApiDoc::openapi()).to_html();
-    control::routes().page("/docs", docs)
+    control::routes(needed).docs(docs)
 }

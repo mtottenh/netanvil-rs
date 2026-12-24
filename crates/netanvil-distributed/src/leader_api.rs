@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use netanvil_proto::{
     HoldResponse, PushSignalRequest, ReleaseResponse, UpdateControllerRequest, UpdateRateRequest,
 };
-use netanvil_serve::{ApiResponse, JsonBody, Refused, Role, Route, Routes, Service};
+use netanvil_serve::{ApiResponse, JsonBody, Permission, Refused, Route, Routes, Service};
 use netanvil_types::ControllerView;
 use utoipa::OpenApi;
 use utoipa_scalar::Scalar;
@@ -51,43 +51,34 @@ pub struct LeaderApiDoc;
 
 /// What the API of a leader daemon answers to.
 pub fn route_list() -> Vec<Route> {
-    routes().list().to_vec()
+    routes().list()
 }
 
 fn routes() -> Routes<Arc<LeaderApiState>> {
-    use Role::{Control, Metrics, Nobody};
+    let metrics = Permission::ReadMetrics;
+    let look = Permission::ReadTests;
+    let submit = Permission::SubmitTest;
+    let signal = Permission::PushSignal;
+    // Nobody knows who has submitted a test, so each is one of somebody else.
+    let change = Permission::ControlAnyTest;
+    let (prometheus, controller) = ("/metrics/prometheus", "/tests/{id}/controller");
     Routes::default()
-        .add(Nobody, Method::GET, "/health", health)
-        .page("/docs", Scalar::new(LeaderApiDoc::openapi()).to_html())
-        .add(
-            Metrics,
-            Method::GET,
-            "/metrics/prometheus",
-            prometheus_metrics,
-        )
-        .add(Control, Method::POST, "/tests", create_test)
-        .add(Control, Method::GET, "/tests", list_tests)
-        .add(Control, Method::GET, "/tests/{id}", get_test)
-        .add(Control, Method::DELETE, "/tests/{id}", cancel_test)
-        .add(Control, Method::GET, "/tests/{id}/result", get_result)
-        .add(Control, Method::GET, "/tests/{id}/metrics", get_metrics)
-        .add(Control, Method::PUT, "/tests/{id}/rate", put_rate)
-        .add(Control, Method::PUT, "/tests/{id}/signal", put_signal)
-        .add(Control, Method::PUT, "/tests/{id}/hold", put_hold)
-        .add(Control, Method::DELETE, "/tests/{id}/hold", delete_hold)
-        .add(
-            Control,
-            Method::GET,
-            "/tests/{id}/controller",
-            get_controller,
-        )
-        .add(
-            Control,
-            Method::PUT,
-            "/tests/{id}/controller",
-            put_controller,
-        )
-        .add(Control, Method::GET, "/agents", list_agents)
+        .health()
+        .docs(Scalar::new(LeaderApiDoc::openapi()).to_html())
+        .add(metrics, Method::GET, prometheus, prometheus_metrics)
+        .add(look, Method::GET, "/tests", list_tests)
+        .add(look, Method::GET, "/tests/{id}", get_test)
+        .add(look, Method::GET, "/tests/{id}/result", get_result)
+        .add(look, Method::GET, "/tests/{id}/metrics", get_metrics)
+        .add(look, Method::GET, controller, get_controller)
+        .add(look, Method::GET, "/agents", list_agents)
+        .add(submit, Method::POST, "/tests", create_test)
+        .add(signal, Method::PUT, "/tests/{id}/signal", put_signal)
+        .add(change, Method::DELETE, "/tests/{id}", cancel_test)
+        .add(change, Method::PUT, "/tests/{id}/rate", put_rate)
+        .add(change, Method::PUT, "/tests/{id}/hold", put_hold)
+        .add(change, Method::DELETE, "/tests/{id}/hold", delete_hold)
+        .add(change, Method::PUT, controller, put_controller)
 }
 
 type Answer<T> = Result<Json<T>, Refused>;
@@ -114,10 +105,6 @@ struct ListTestsQuery {
 }
 
 // --- Handlers ---------------------------------------------------------------
-
-async fn health() -> Json<Value> {
-    Json(json!({"ok": true}))
-}
 
 async fn prometheus_metrics(State(state): State<Arc<LeaderApiState>>) -> impl IntoResponse {
     leader_server::handle_prometheus(State(state.leader_metrics.clone())).await

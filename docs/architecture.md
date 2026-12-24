@@ -799,23 +799,34 @@ has no token. What a plugin may do within an agent is described in
 [plugins.md](plugins.md). Somebody with valid credentials can exhaust the
 resources of an agent or a leader; that is close to what the program is for.
 
-### Services and roles
+### Services and permissions
 
 All services are run by `netanvil-serve`, so the rules are the same everywhere
-and there is one place to check them.
+and there is one place to check them. A route can only be added together with the
+permission that a client needs for it:
 
-| Role | May | Obtained by |
-|------|-----|-------------|
-| none | `GET /health` and `/docs` | |
-| metrics | also `GET /metrics` and `/metrics/prometheus` | metrics token |
-| control | everything | client certificate, token, or both if both are configured |
+| Permission | For | Who has it |
+|------------|-----|------------|
+| none | `GET /health` and `/docs` | Everybody |
+| `ReadMetrics` | `GET /metrics` and `/metrics/prometheus` of every service | Whoever knows the metrics token, or controls the service |
+| `ReadTests` | Everything else that can be read in the API of a leader or a test | Whoever controls that API |
+| `PushSignal` | `PUT .../signal` there | The same |
+| `SubmitTest` | `POST /tests` | The same |
+| `ControlAnyTest` | All other changes there, up to ending a test | The same |
+| `DriveAgent` | Everything on an agent except its metrics | Whoever controls that agent |
 
-A route can only be added together with its method and role, and each service can
-list its routes. A test compares these lists with a table and tries every route
-with every role. Unknown paths need the control role.
+Control of a service is obtained by a client certificate, a token, or both if both
+are configured. There are no credentials for only a part of an API yet. Control of
+an agent gives no permission in an API, and the other way round.
 
-| Service | Token of the control role | Certificates |
-|---------|---------------------------|--------------|
+`Kind::permissions` in `netanvil-serve` has the only list of who may do what, and
+no other code asks who a client is. Each service can list its routes. Tests compare
+all this with tables that are written by hand, and try every route with every
+token. On a path that does not exist, or with a method that it does not have,
+whoever may do nothing is refused like everywhere else, and all others are told so.
+
+| Service | Token for control | Certificates |
+|---------|-------------------|--------------|
 | `agent` | `--agent-token-file` | `--tls-*`, `--trusted-san` |
 | `leader`, `leader-server` towards agents | the same `--agent-token-file` | `--tls-*` |
 | API of `leader-server` | `--api-token-file` | `--api-tls-*`, `--api-trusted-san` |
@@ -928,11 +939,11 @@ script is not of the same origin as the API.
 
 | What | Limit |
 |------|-------|
-| Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, a client with the control role takes the place of one that can only read metrics, and any other gets status 503. A certificate that is accepted counts from the end of the handshake |
+| Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, a client that can change something takes the place of one that can only read, and any other gets status 503. A certificate that is accepted counts from the end of the handshake |
 | Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, a random one of them has to make room for the new one |
 | Head of a request | 16 KB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
-| Body | Not read before authentication; then 64 MB within 60 seconds. Never read for metrics |
+| Body | Not read before authentication; then 64 MB within 60 seconds. Never read from clients that can only read something |
 
 So connections that somebody opens and leaves open keep nobody out. Opening new ones
 all the time still can, if it is fast enough: with *n* places, *r* new connections per
@@ -994,7 +1005,7 @@ command line can still name any path, since that is the user's own.
 agents cannot reach. Whoever submits a test can make it send `GET` requests there.
 They cannot choose the method, headers or body, redirects are not followed, at
 most 1 MB is read, and all they learn is one number from a JSON object. This is
-accepted for somebody with the control role. An operator who does not want it can
+accepted for somebody who may submit tests. An operator who does not want it can
 turn it off with `--no-submitted-metrics-url`; the URL from the leader's own
 command line works regardless.
 

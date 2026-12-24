@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use netanvil_agent::AgentServer;
-use netanvil_distributed::{DistributedCoordinator, DistributedTestResult, HttpNodeClient};
+use netanvil_distributed::{
+    DistributedCoordinator, DistributedTestResult, HttpNodeClient, NodeClient,
+};
 use netanvil_proto::cluster::TestRef;
 use netanvil_types::{ConnectionConfig, DnsProtocolConfig, ProtocolConfig, RateConfig, TestConfig};
 
@@ -148,31 +150,34 @@ fn distributed_test_with_two_agents() {
     );
 }
 
+/// The run ends when its time is up, and leaves no agent busy.
 #[test]
 fn distributed_stop_terminates_all_agents() {
     let (target_addr, _server_count) = start_target_server();
 
     let agent = start_agent();
 
-    // Short test — verify the coordinator stops within the duration
     let config = make_test_config(target_addr, 100.0, 8);
 
-    let before = std::time::Instant::now();
-    let result = run(vec![agent], config);
-    let elapsed = before.elapsed();
+    let (done, result) = std::sync::mpsc::channel();
+    let agents = vec![agent.clone()];
+    std::thread::spawn(move || {
+        // Nobody listens any more if the run took too long.
+        let _ = done.send(run(agents, config));
+    });
+    // Ample even for a busy machine. What ran too long shows in the count.
+    let result = result
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the run did not end");
 
-    // Should complete in roughly 3 seconds (not 60)
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "distributed test should complete within duration, took {:?}",
-        elapsed
-    );
+    // 100 requests a second for 8 seconds: one that went on would send more.
+    let requests = result.counts.requests;
+    assert!((101..=802).contains(&requests), "{requests} requests");
 
-    assert!(
-        result.counts.requests > 100,
-        "should have generated requests, got {}",
-        result.counts.requests
-    );
+    let client = HttpNodeClient::new(None, None).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let description = rt.block_on(client.describe(&agent)).unwrap();
+    assert_eq!(description.busy_with, None);
 }
 
 #[test]

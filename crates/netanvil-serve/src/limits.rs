@@ -1,17 +1,23 @@
-//! Limits for clients that have not proven yet who they are.
+//! Limits for connections, in particular of clients that have not proven yet who
+//! they are.
 
-use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::is_loopback;
+use tokio::sync::Notify;
+
+use crate::{is_loopback, Role};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
+    /// For clients that have proven who they are.
     pub connections: usize,
     /// Does not apply to loopback, where a reverse proxy may be.
     pub connections_per_client: usize,
+    /// For all others. They do not take places from those who have proven it.
+    pub unproven_connections: usize,
     /// How long a connection lasts without a successful authentication, and how
     /// long the head of a request may take in any case.
     pub unproven: Duration,
@@ -23,33 +29,117 @@ impl Default for Limits {
         Self {
             connections: 256,
             connections_per_client: 64,
+            unproven_connections: unproven_connections(descriptor_limit()),
             unproven: Duration::from_secs(30),
             body: Duration::from_secs(60),
         }
     }
 }
 
-/// Counts the open connections.
+impl Limits {
+    /// One address other than loopback cannot take the places of all others.
+    fn unproven_per_client(&self) -> usize {
+        (self.unproven_connections / 4).max(1)
+    }
+}
+
+/// The more there are, the longer each one lasts while somebody opens new ones.
+/// But the descriptors are also needed for the connections to the target.
+fn unproven_connections(descriptors: u64) -> usize {
+    (descriptors / 4).clamp(1, 4096) as usize
+}
+
+fn descriptor_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the pointer is to a valid, writable struct.
+    match unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } {
+        0 => limit.rlim_cur,
+        _ => 1024,
+    }
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct Connections(Arc<Mutex<HashMap<IpAddr, usize>>>);
+pub(crate) struct Connections(Arc<Mutex<Places>>);
+
+#[derive(Default)]
+struct Places {
+    unproven: Vec<Open>,
+    proven: Vec<Open>,
+    /// No number is used twice.
+    next: u64,
+    random: RandomState,
+}
+
+struct Open {
+    number: u64,
+    client: IpAddr,
+    role: Role,
+    close: Arc<Notify>,
+}
 
 impl Connections {
-    /// `None` if there are too many already.
-    pub fn admit(&self, ip: IpAddr, limits: &Limits) -> Option<Slot> {
+    /// If there are too many unproven connections already, a random one of them
+    /// has to make room.
+    ///
+    /// Nobody can keep others out with connections that stay open, or by
+    /// opening new ones slowly. But a client that needs the time `t` to prove
+    /// who it is loses its place with a probability of `1 - exp(-r * t / n)` if
+    /// others open `r` connections per second and there are `n` places. Whoever
+    /// can open many thousands per second can still keep most clients out,
+    /// until they stop. It is not the oldest connection that has to go, because
+    /// then every client would be out after `n` new connections.
+    pub fn admit(&self, ip: IpAddr, limits: &Limits) -> Slot {
         let client = client(ip);
-        let mut open = self.0.lock().unwrap();
-        let total: usize = open.values().sum();
-        let own = open.get(&client).copied().unwrap_or(0);
-        let too_many = own >= limits.connections_per_client && !is_loopback(client);
-        if total >= limits.connections || too_many {
-            return None;
+        let mut places = self.0.lock().unwrap();
+        let number = places.next;
+        places.next += 1;
+        let limit = limits.unproven_per_client();
+        let has_too_many = !is_loopback(client) && count(&places.unproven, client) >= limit;
+        if has_too_many || places.unproven.len() >= limits.unproven_connections {
+            // Whoever has too many only takes from its own.
+            let Places {
+                unproven, random, ..
+            } = &mut *places;
+            close_one(unproven, random.hash_one(number), |o| {
+                !has_too_many || o.client == client
+            });
         }
-        open.insert(client, own + 1);
-        Some(Slot {
-            connections: self.clone(),
+        let close = Arc::<Notify>::default();
+        places.unproven.push(Open {
+            number,
             client,
-        })
+            role: Role::Nobody,
+            close: close.clone(),
+        });
+        let connections = self.clone();
+        Slot {
+            place: Place {
+                connections,
+                number,
+            },
+            close,
+        }
     }
+}
+
+fn count(open: &[Open], client: IpAddr) -> usize {
+    open.iter().filter(|o| o.client == client).count()
+}
+
+/// Close one of those that `may_go`. Returns whether there was one.
+fn close_one(open: &mut Vec<Open>, random: u64, may_go: impl Fn(&Open) -> bool) -> bool {
+    let number = open.iter().filter(|o| may_go(o)).count();
+    if number == 0 {
+        return false;
+    }
+    let chosen = (random % number as u64) as usize;
+    let mut candidates = (0..open.len()).filter(|&i| may_go(&open[i]));
+    let i = candidates.nth(chosen).expect("counted");
+    open.swap_remove(i).close.notify_one();
+    true
 }
 
 /// Whoever has one IPv6 address usually has all in the same /64.
@@ -63,19 +153,77 @@ fn client(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Stands for an open connection.
+#[derive(Clone)]
+pub(crate) struct Place {
+    connections: Connections,
+    number: u64,
+}
+
+impl Place {
+    /// The client has proven that it has this role, which is more than
+    /// [`Role::Nobody`]. Returns `false` if there are too many of its kind
+    /// already. A connection of a client with a lower role makes room.
+    pub fn prove(&self, role: Role, limits: &Limits) -> bool {
+        let mut places = self.connections.0.lock().unwrap();
+        let Places {
+            unproven,
+            proven,
+            random,
+            ..
+        } = &mut *places;
+        let is_this = |o: &Open| o.number == self.number;
+        if let Some(known) = proven.iter_mut().find(|o| is_this(o)) {
+            known.role = known.role.max(role);
+            return true;
+        }
+        let Some(i) = unproven.iter().position(is_this) else {
+            // It has just been closed.
+            return false;
+        };
+        let client = unproven[i].client;
+        let limit = limits.connections_per_client;
+        let has_too_many = !is_loopback(client) && count(proven, client) >= limit;
+        if has_too_many || proven.len() >= limits.connections {
+            let may_go = |o: &Open| o.role < role && (!has_too_many || o.client == client);
+            if !close_one(proven, random.hash_one(self.number), may_go) {
+                return false;
+            }
+        }
+        let mut open = unproven.swap_remove(i);
+        open.role = role;
+        proven.push(open);
+        true
+    }
+
+    pub fn is_proven(&self) -> bool {
+        let places = self.connections.0.lock().unwrap();
+        places.proven.iter().any(|o| o.number == self.number)
+    }
+}
+
 /// An open connection, until it is dropped.
 pub(crate) struct Slot {
-    connections: Connections,
-    client: IpAddr,
+    pub place: Place,
+    close: Arc<Notify>,
+}
+
+impl Slot {
+    /// Returns when the connection has to make room for another one.
+    pub async fn lost(&self) {
+        self.close.notified().await;
+    }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut open = self.connections.0.lock().unwrap();
-        if let Some(count) = open.get_mut(&self.client) {
-            *count -= 1;
-            if *count == 0 {
-                open.remove(&self.client);
+        let mut places = self.place.connections.0.lock().unwrap();
+        let Places {
+            unproven, proven, ..
+        } = &mut *places;
+        for open in [unproven, proven] {
+            if let Some(i) = open.iter().position(|o| o.number == self.place.number) {
+                open.swap_remove(i);
             }
         }
     }
@@ -85,15 +233,29 @@ impl Drop for Slot {
 mod tests {
     use super::*;
 
-    #[test]
-    fn connections_are_limited_per_client_and_in_total() {
-        let limits = Limits {
+    fn small() -> Limits {
+        Limits {
             connections: 5,
             connections_per_client: 2,
+            unproven_connections: 8,
             ..Default::default()
-        };
+        }
+    }
+
+    fn is_open(slot: &Slot) -> bool {
+        let places = slot.place.connections.0.lock().unwrap();
+        let mut all = places.unproven.iter().chain(&places.proven);
+        all.any(|o| o.number == slot.place.number)
+    }
+
+    #[test]
+    fn proven_connections_are_limited_per_client_and_in_total() {
+        let limits = small();
         let connections = Connections::default();
-        let admit = |ip: &str| connections.admit(ip.parse().unwrap(), &limits);
+        let admit = |ip: &str| {
+            let slot = connections.admit(ip.parse().unwrap(), &limits);
+            slot.place.prove(Role::Control, &limits).then_some(slot)
+        };
         let first = admit("192.0.2.1");
         let _second = admit("::ffff:192.0.2.1");
         assert!(first.is_some() && admit("192.0.2.1").is_none());
@@ -105,19 +267,78 @@ mod tests {
         let _last = admit("2001:db8:0:1::1").unwrap();
         assert!(admit("192.0.2.2").is_none(), "more than five");
         drop(_v6);
+        // Loopback is only limited in total.
         let _local: Vec<_> = (0..2).map(|_| admit("127.0.0.1").unwrap()).collect();
-        assert_eq!(connections.0.lock().unwrap().len(), 3);
+        assert!(admit("127.0.0.1").is_none());
+        let places = connections.0.lock().unwrap();
+        assert_eq!((places.proven.len(), places.unproven.len()), (5, 0));
     }
 
     #[test]
-    fn loopback_is_only_limited_in_total() {
+    fn unproven_connections_only_take_places_from_each_other() {
+        let limits = small();
         let connections = Connections::default();
-        let limits = Limits::default();
-        let local = "127.0.0.1".parse().unwrap();
-        let open: Vec<_> = (0..256)
-            .map_while(|_| connections.admit(local, &limits))
-            .collect();
-        assert_eq!(open.len(), 256);
-        assert!(connections.admit(local, &limits).is_none());
+        let admit = |ip: &str| connections.admit(ip.parse().unwrap(), &limits);
+        let trusted = admit("192.0.2.1");
+        assert!(trusted.place.prove(Role::Metrics, &limits));
+        let others: Vec<_> = (2..8).map(|i| admit(&format!("192.0.2.{i}"))).collect();
+        // One client gets two of the eight places.
+        let own: Vec<_> = (0..50).map(|_| admit("192.0.2.9")).collect();
+        assert!(others.iter().all(is_open));
+        assert_eq!(own.iter().filter(|slot| is_open(slot)).count(), 2);
+        assert!(is_open(&own[49]), "the new one is not the one that goes");
+
+        let local: Vec<_> = (0..500).map(|_| admit("127.0.0.1")).collect();
+        assert_eq!(local.iter().filter(|slot| is_open(slot)).count(), 8);
+        assert!(!others.iter().any(is_open) && is_open(&trusted));
+        // Whoever was closed cannot come back.
+        assert!(!others[0].place.prove(Role::Control, &limits));
+        assert!(local[499].place.prove(Role::Control, &limits));
+    }
+
+    /// With the oldest one, nobody would be left who has seen that many others.
+    #[test]
+    fn a_random_connection_makes_room() {
+        let limits = Limits {
+            unproven_connections: 100,
+            ..Default::default()
+        };
+        let connections = Connections::default();
+        let admit = || connections.admit("127.0.0.1".parse().unwrap(), &limits);
+        let rounds = 2000;
+        let survived = (0..rounds).filter(|_| {
+            let honest = admit();
+            let _others: Vec<_> = (0..150).map(|_| admit()).collect();
+            is_open(&honest)
+        });
+        // Each round begins with no connection, so 51 have to make room: 60%.
+        let survived = survived.count() as f64 / rounds as f64;
+        assert!((0.53..0.67).contains(&survived), "{survived}");
+    }
+
+    #[test]
+    fn a_higher_role_gets_the_place_of_a_lower_one() {
+        let limits = small();
+        let connections = Connections::default();
+        let admit = |role| {
+            let slot = connections.admit("127.0.0.1".parse().unwrap(), &limits);
+            let accepted = slot.place.prove(role, &limits);
+            (slot, accepted)
+        };
+        let metrics: Vec<_> = (0..5).map(|_| admit(Role::Metrics)).collect();
+        assert!(!admit(Role::Metrics).1);
+        let control: Vec<_> = (0..5).map(|_| admit(Role::Control)).collect();
+        assert!(control
+            .iter()
+            .all(|(slot, accepted)| *accepted && is_open(slot)));
+        assert!(!metrics.iter().any(|(slot, _)| is_open(slot)));
+        assert!(!admit(Role::Control).1);
+    }
+
+    #[test]
+    fn most_descriptors_are_left_for_the_test() {
+        for (descriptors, expected) in [(1024, 256), (1 << 20, 4096), (u64::MAX, 4096), (0, 1)] {
+            assert_eq!(unproven_connections(descriptors), expected);
+        }
     }
 }

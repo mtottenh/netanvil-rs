@@ -19,7 +19,7 @@ use crate::error::{PluginError, Result};
 /// Describes the request generation pattern declaratively.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeneratorConfig {
-    /// URL patterns with optional weight for weighted random selection.
+    /// URL patterns, each used in proportion to its weight.
     /// Patterns support `{seq}`, `{core_id}`, `{request_id}` placeholders.
     pub url_patterns: Vec<WeightedPattern>,
     /// HTTP method to use.
@@ -44,8 +44,9 @@ pub struct HybridGenerator {
     config: GeneratorConfig,
     method: http::Method,
     counter: u64,
-    /// Cumulative weights for weighted selection.
-    cumulative_weights: Vec<f64>,
+    /// How far each pattern is behind its share of the requests so far. The
+    /// sum is always zero.
+    lag: Vec<f64>,
     total_weight: f64,
 }
 
@@ -69,34 +70,33 @@ impl HybridGenerator {
             )));
         }
 
-        let mut cumulative = Vec::with_capacity(config.url_patterns.len());
-        let mut total = 0.0;
-        for p in &config.url_patterns {
-            total += p.weight;
-            cumulative.push(total);
+        let total_weight: f64 = config.url_patterns.iter().map(|p| p.weight).sum();
+        if !total_weight.is_finite() {
+            return Err(PluginError::Init("the weights are too large".into()));
         }
 
         Ok(Self {
+            lag: vec![0.0; config.url_patterns.len()],
             config,
             method,
             counter: 0,
-            cumulative_weights: cumulative,
-            total_weight: total,
+            total_weight,
         })
     }
 
-    /// Select a URL pattern index based on counter (deterministic round-robin
-    /// weighted selection using modular arithmetic).
-    fn select_pattern(&self) -> usize {
-        if self.config.url_patterns.len() == 1 {
-            return 0;
+    /// Select the pattern that is furthest behind its share. The order is
+    /// fixed, every prefix of it has the right proportions, and equal weights
+    /// take turns.
+    fn select_pattern(&mut self) -> usize {
+        let mut selected = 0;
+        for (i, pattern) in self.config.url_patterns.iter().enumerate() {
+            self.lag[i] += pattern.weight;
+            if self.lag[i] > self.lag[selected] {
+                selected = i;
+            }
         }
-        // Simple round-robin for equal weights, weighted for unequal
-        let position = (self.counter as f64 % self.total_weight) + 0.5;
-        self.cumulative_weights
-            .iter()
-            .position(|&w| position <= w)
-            .unwrap_or(0)
+        self.lag[selected] -= self.total_weight;
+        selected
     }
 
     /// Expand placeholders in a pattern string.
@@ -137,9 +137,6 @@ impl RequestGenerator for HybridGenerator {
     }
 }
 
-// `config_from_lua()` is provided by `netanvil-plugin-luajit` and `netanvil-plugin-lua54`
-// crates, which can parse hybrid configuration scripts using their respective Lua runtimes.
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +160,66 @@ mod tests {
         assert!(HybridGenerator::new(config("GET", &[])).is_err());
         assert!(HybridGenerator::new(config("GET", &[1.0, 0.0])).is_err());
         assert!(HybridGenerator::new(config("GET", &[f64::NAN])).is_err());
+        assert!(HybridGenerator::new(config("GET", &[f64::MAX, f64::MAX])).is_err());
+    }
+
+    /// The patterns a generator uses for its first `n` requests.
+    fn selection(weights: &[f64], n: usize) -> Vec<usize> {
+        let config = GeneratorConfig {
+            url_patterns: weights
+                .iter()
+                .enumerate()
+                .map(|(i, &weight)| WeightedPattern {
+                    pattern: i.to_string(),
+                    weight,
+                })
+                .collect(),
+            method: "GET".into(),
+            headers: vec![],
+            body_template: None,
+        };
+        let mut generator = HybridGenerator::new(config).unwrap();
+        let now = std::time::Instant::now();
+        let context = RequestContext {
+            request_id: 0,
+            intended_time: now,
+            sent_time: now,
+            actual_time: now,
+            dispatch_time: now,
+            core_id: 0,
+            is_sampled: false,
+            session_id: None,
+        };
+        (0..n)
+            .map(|_| generator.generate(&context).unwrap().url.parse().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn requests_follow_the_weights() {
+        assert_eq!(selection(&[1.0, 1.0, 1.0], 6), [0, 1, 2, 0, 1, 2]);
+        assert_eq!(selection(&[3.0, 1.0], 8), [0, 0, 1, 0, 0, 0, 1, 0]);
+
+        // The scale of the weights does not matter.
+        for scale in [1e-9, 0.1, 1.0, 1e9] {
+            for weights in [
+                &[0.5, 0.5][..],
+                &[0.7, 0.2, 0.1],
+                &[0.25, 0.75],
+                &[5.0, 0.01],
+            ] {
+                let scaled: Vec<f64> = weights.iter().map(|w| w * scale).collect();
+                let used = selection(&scaled, 1000);
+                let total: f64 = weights.iter().sum();
+                for (i, weight) in weights.iter().enumerate() {
+                    let count = used.iter().filter(|&&u| u == i).count() as f64;
+                    let expected = weight / total * 1000.0;
+                    assert!(
+                        (count - expected).abs() <= 1.0,
+                        "{weights:?} x {scale}: {count} instead of {expected}"
+                    );
+                }
+            }
+        }
     }
 }

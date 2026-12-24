@@ -131,6 +131,8 @@ impl Peer {
         };
         // SAFETY: `poll` is one valid entry. The descriptor is open: the stream
         // that owns the socket takes it out of here when it is dropped.
+        //
+        // If the call fails (-1), the connection counts as open.
         unsafe { libc::poll(&mut poll, 1, 0) == 1 }
     }
 }

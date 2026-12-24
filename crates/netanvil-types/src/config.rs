@@ -487,21 +487,81 @@ impl std::fmt::Display for Protocol {
 pub struct PluginConfig {
     /// Which plugin runtime to use.
     pub plugin_type: PluginType,
-    /// Plugin source: script text (for Lua/hybrid) or WASM binary bytes.
+    /// Plugin source: script text or WASM binary bytes.
     /// Base64 text in JSON; an array of numbers is accepted as well.
     #[serde(with = "crate::parse::base64_string")]
     pub source: Vec<u8>,
+    /// What each instance of the plugin may use.
+    #[serde(default)]
+    pub limits: PluginLimits,
+}
+
+/// Resource limits of one plugin instance. Every core has its own instance.
+///
+/// A plugin that exceeds a limit while it is loading fails the test. Later,
+/// it produces no request for that slot of the schedule, which counts as a
+/// generator error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PluginLimits {
+    /// Time to run the script and its `init` function.
+    pub load_timeout_ms: u64,
+    /// Time for one call of `generate`, `on_response` or `update_targets`.
+    pub call_timeout_ms: u64,
+    /// Memory for the plugin's own data, in MiB. A single request must not
+    /// be larger than an eighth of this.
+    pub memory_mb: u32,
+}
+
+impl Default for PluginLimits {
+    fn default() -> Self {
+        Self {
+            load_timeout_ms: 10_000,
+            call_timeout_ms: 1_000,
+            memory_mb: 128,
+        }
+    }
+}
+
+impl PluginLimits {
+    pub fn load_timeout(&self) -> Duration {
+        Duration::from_millis(self.load_timeout_ms)
+    }
+
+    pub fn call_timeout(&self) -> Duration {
+        Duration::from_millis(self.call_timeout_ms)
+    }
+
+    /// The longest that a worker is out of reach because of its plugin. After
+    /// the last look at its commands, it can deliver responses, generate a
+    /// request and deliver again. A plugin that was interrupted in one of these
+    /// is loaded again for the next.
+    pub fn longest_step(&self) -> Duration {
+        self.load_timeout() + 3 * self.call_timeout()
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.memory_mb as usize * 1024 * 1024
+    }
+
+    /// The largest request the plugin may produce.
+    pub fn request_bytes(&self) -> usize {
+        self.memory_bytes() / 8
+    }
 }
 
 /// Available plugin runtime types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PluginType {
-    /// Lua config script → native Rust hot path. Zero per-request overhead.
+    /// Lua script that runs once and describes the requests; native Rust
+    /// generates them. HTTP only.
     Hybrid,
-    /// LuaJIT per-request generator. ~2μs per call.
+    /// Lua per-request generator.
     Lua,
-    /// WASM module per-request generator. ~2.7μs per call.
+    /// WASM module per-request generator.
     Wasm,
+    /// Rhai per-request generator.
+    Rhai,
     /// V8 JavaScript per-request generator. Requires the `v8` feature flag.
     Js,
 }

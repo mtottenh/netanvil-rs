@@ -1,5 +1,6 @@
 use std::io::IsTerminal;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
 
@@ -15,6 +16,7 @@ mod target_args;
 mod test_args;
 
 use output::{Failure, OutputFormat, USAGE};
+use parsing::parse_duration;
 
 /// Build version string: "0.1.14 (abc1234)" or "0.1.14 (abc1234-dirty)".
 pub const VERSION: &str = concat!(
@@ -70,12 +72,32 @@ enum Commands {
 
         /// Human-readable node identifier for metrics labels and logging.
         /// Defaults to <hostname>:<port> if not specified.
-        #[arg(long)]
+        #[arg(long, value_parser = node_id)]
         node_id: Option<String>,
 
         /// Number of worker cores (0 = auto-detect)
         #[arg(long, default_value = "0")]
         cores: usize,
+
+        /// Accept JavaScript plugins. Only for agents that get their tests
+        /// from people you trust: the limits of these plugins can be evaded.
+        /// Needs a build with --features v8.
+        #[arg(long)]
+        allow_js_plugins: bool,
+
+        /// Most memory in MiB that a test may allow each instance of its plugin
+        /// (one per core). Default: half of the memory divided by the number
+        /// of cores, at least 128 and at most 2048.
+        #[arg(long, value_name = "MIB")]
+        max_plugin_memory: Option<u32>,
+
+        /// Longest --plugin-load-timeout that a test may ask for
+        #[arg(long, value_name = "DURATION", default_value = "30s", value_parser = parse_duration)]
+        max_plugin_load_timeout: Duration,
+
+        /// Longest --plugin-call-timeout that a test may ask for
+        #[arg(long, value_name = "DURATION", default_value = "5s", value_parser = parse_duration)]
+        max_plugin_call_timeout: Duration,
 
         /// Plain HTTP port for Prometheus metrics scraping, on all interfaces.
         /// When running with mTLS, Prometheus can scrape this port
@@ -107,7 +129,7 @@ enum Commands {
     /// Run as distributed test leader, coordinating agent nodes
     Leader {
         /// Agent addresses (host:port), comma-separated
-        #[arg(long, required = true, value_delimiter = ',')]
+        #[arg(long, required = true, value_delimiter = ',', value_parser = agent_address)]
         workers: Vec<String>,
 
         #[command(flatten)]
@@ -146,7 +168,7 @@ enum Commands {
         listen: String,
 
         /// Agent addresses (host:port), comma-separated
-        #[arg(long, value_delimiter = ',', required = true)]
+        #[arg(long, required = true, value_delimiter = ',', value_parser = agent_address)]
         workers: Vec<String>,
 
         /// Directory for storing test results
@@ -192,6 +214,34 @@ enum Commands {
 
 fn metrics_url(url: &str) -> Result<String, String> {
     netanvil_types::check_metrics_url(url).map(|()| url.into())
+}
+
+/// One of `--workers`. A mistake would otherwise show when a test begins.
+fn agent_address(text: &str) -> Result<String, String> {
+    const EXPECTED: &str = "has to be HOST:PORT, as in agent1:9090 or [2001:db8::1]:9090";
+    if text.is_empty() {
+        return Err(format!("there is a comma too many: each agent {EXPECTED}"));
+    }
+    let wrong = || format!("each agent {EXPECTED}");
+    let (host, port) = text.rsplit_once(':').ok_or_else(wrong)?;
+    let is_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_');
+    let is_host = match host.strip_prefix('[') {
+        Some(ip) => ip
+            .strip_suffix(']')
+            .is_some_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok()),
+        None => !host.is_empty() && host.chars().all(is_name),
+    };
+    let is_port =
+        port.chars().all(|c| c.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0);
+    match is_host && is_port {
+        true => Ok(text.into()),
+        false => Err(wrong()),
+    }
+}
+
+fn node_id(text: &str) -> Result<String, String> {
+    netanvil_types::NodeId(text.into()).check()?;
+    Ok(text.into())
 }
 
 fn main() -> ExitCode {
@@ -281,6 +331,10 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             listen,
             node_id,
             cores,
+            allow_js_plugins,
+            max_plugin_memory,
+            max_plugin_load_timeout,
+            max_plugin_call_timeout,
             metrics_port,
             access,
             metrics_access,
@@ -288,6 +342,9 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             cpus,
             isolate_cpus,
         } => {
+            if allow_js_plugins {
+                netanvil_runner::allow_js_plugins().map_err(Failure::usage)?;
+            }
             commands::agent::run(
                 listen,
                 node_id,
@@ -298,6 +355,9 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
                 exposure,
                 cpus,
                 isolate_cpus,
+                max_plugin_memory,
+                max_plugin_load_timeout,
+                max_plugin_call_timeout,
             )?;
             Ok(ExitCode::SUCCESS)
         }
@@ -362,6 +422,54 @@ mod tests {
     fn options(command: &clap::Command) -> BTreeSet<String> {
         let options = command.get_arguments();
         options.map(|arg| arg.get_id().to_string()).collect()
+    }
+
+    #[test]
+    fn agents_are_given_with_host_and_port() {
+        for address in [
+            "agent1:9090",
+            "10.0.0.2:1",
+            "[::1]:9090",
+            "a_b.example:65535",
+        ] {
+            assert_eq!(agent_address(address), Ok(address.into()));
+        }
+        for address in [
+            "",
+            "agent1",
+            ":9090",
+            "agent1:",
+            "agent1:0",
+            "agent1:99999",
+            "agent1:+1",
+            " agent1:9090",
+            "agent1:9090 ",
+            "http://agent1:9090",
+            "agent1:9090/",
+            "user@agent1:9090",
+            "::1:9090",
+            "[agent1]:9090",
+        ] {
+            assert!(agent_address(address).is_err(), "{address:?}");
+        }
+        for command in ["leader", "leader-server"] {
+            for workers in ["a:1,,b:1", "a:1,", "a:1, b:1"] {
+                let args = [
+                    "netanvil-cli",
+                    command,
+                    "--workers",
+                    workers,
+                    "--url",
+                    "http://t/",
+                ];
+                let args = &args[..if command == "leader" { 6 } else { 4 }];
+                let error = Cli::try_parse_from(args).err().unwrap().to_string();
+                assert!(error.contains("HOST:PORT"), "{error}");
+            }
+        }
+        let args = ["netanvil-cli", "agent", "--node-id", "a\"b"];
+        let error = Cli::try_parse_from(args).err().unwrap().to_string();
+        assert!(error.contains("node ID"), "{error}");
     }
 
     /// What describes the test itself has to be the same for both.

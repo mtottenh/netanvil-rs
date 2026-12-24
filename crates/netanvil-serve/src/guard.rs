@@ -2,7 +2,6 @@
 
 use std::error::Error;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
@@ -15,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 
 use crate::identity::San;
-use crate::limits::Limits;
+use crate::limits::{Limits, Place};
 use crate::{Access, Role};
 
 /// Largest accepted body. A test can contain a plugin.
@@ -26,9 +25,9 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) struct Peer {
     /// Names in the client's certificate.
     pub sans: Arc<Vec<San>>,
-    /// Whether a request of this connection had the credentials it needed, or
-    /// may control a service for which the operator requires none.
-    pub proven: Arc<AtomicBool>,
+    /// Proven by a certificate or a request that gives it a role, or on a service
+    /// that everybody may control.
+    pub place: Option<Place>,
 }
 
 pub(crate) struct Guard {
@@ -220,7 +219,13 @@ pub(crate) async fn identify(
     // Of an open service for metrics, every client is a stranger.
     let is_stranger = guard.only_metrics && !guard.access.is_protected();
     if role > Role::Nobody && !is_stranger {
-        peer.proven.store(true, Ordering::Relaxed);
+        let place = peer.place.as_ref();
+        if place.is_some_and(|place| !place.prove(role, &guard.limits)) {
+            return refuse(refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many connections: close some that are not used, or try again later",
+            ));
+        }
     }
     request.extensions_mut().insert(role);
     let mut response = next.run(request).await;

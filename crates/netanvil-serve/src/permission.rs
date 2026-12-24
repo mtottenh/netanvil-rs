@@ -1,0 +1,57 @@
+//! What clients may do.
+
+use crate::Kind;
+
+/// What a client needs for a route. Everything asks for permissions, and only the
+/// table in [`Kind::permissions`] knows who has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Permission {
+    /// Read metrics: how fast a test is and how it goes, but not what it does.
+    ReadMetrics,
+    /// See tests with everything that is in them, their results, and the agents.
+    ReadTests,
+    /// Report the value of a signal by which the rate of a test is controlled.
+    PushSignal,
+    /// Submit tests, also with plugins.
+    SubmitTest,
+    /// Change, stop and cancel tests, whoever has submitted them.
+    ControlAnyTest,
+    /// Use an agent.
+    DriveAgent,
+}
+
+impl Permission {
+    /// Whether it is only for looking at something.
+    pub(crate) const fn only_reads(self) -> bool {
+        match self {
+            Self::ReadMetrics | Self::ReadTests => true,
+            Self::PushSignal | Self::SubmitTest | Self::ControlAnyTest | Self::DriveAgent => false,
+        }
+    }
+}
+
+impl Kind {
+    /// What such a client may do, wherever it is let in.
+    pub const fn permissions(self) -> &'static [Permission] {
+        use Permission::*;
+        match self {
+            // They answer, and never ask.
+            Self::Agent | Self::Server => &[],
+            // Not more: whoever uses a leader's API is a person or a program with a
+            // certificate of its own.
+            Self::Leader => &[DriveAgent],
+            Self::Metrics => &[ReadMetrics],
+            Self::Viewer => &[ReadMetrics, ReadTests],
+            Self::Signal => &[PushSignal],
+            Self::Submitter => &[ReadMetrics, ReadTests, SubmitTest],
+            // Not `DriveAgent`: behind the back of a leader nothing would be recorded.
+            Self::Operator => &[
+                ReadMetrics,
+                ReadTests,
+                PushSignal,
+                SubmitTest,
+                ControlAnyTest,
+            ],
+        }
+    }
+}

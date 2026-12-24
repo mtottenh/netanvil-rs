@@ -14,10 +14,11 @@ use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
+use crate::access::Caller;
 use crate::answer::Refused;
 use crate::identity::San;
 use crate::limits::{Limits, Place};
-use crate::{Access, Role};
+use crate::{Access, Permission, Port};
 
 /// Largest accepted body. A test can contain a plugin.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -36,23 +37,21 @@ const FIRST_BYTES: usize = 64 * 1024;
 pub(crate) struct Peer {
     /// Names in the client's certificate.
     pub sans: Arc<Vec<San>>,
-    /// Proven by a certificate or a request that gives it a role, or on a service
-    /// that everybody may control.
+    /// Proven by a certificate or a request that stands for somebody, or on a
+    /// service that everybody may control.
     pub place: Option<Place>,
 }
 
 pub(crate) struct Guard {
+    pub port: Port,
     pub access: Access,
     pub limits: Limits,
-    /// Whether clients can only read metrics, so that it does not matter who
-    /// they are and how they found the service.
-    pub only_metrics: bool,
     /// The names of this machine.
     names: Vec<String>,
 }
 
 impl Guard {
-    pub fn new(access: Access, limits: Limits, only_metrics: bool) -> Self {
+    pub fn new(port: Port, access: Access, limits: Limits) -> Self {
         let own = hostname::get()
             .ok()
             .and_then(|name| name.into_string().ok());
@@ -63,11 +62,22 @@ impl Guard {
             name.make_ascii_lowercase();
         }
         Self {
+            port,
             access,
             limits,
-            only_metrics,
             names,
         }
+    }
+
+    /// Whom a client with this certificate and token stands for.
+    pub fn caller(&self, sans: &[San], token: Option<&str>) -> Caller {
+        self.access.caller(self.port, sans, token)
+    }
+
+    /// Whether clients can only read metrics, so that it does not matter who they
+    /// are and how they found the service.
+    pub fn only_metrics(&self) -> bool {
+        self.port == Port::Metrics
     }
 
     /// Whether somebody who means this service would call it that.
@@ -93,7 +103,7 @@ impl Guard {
                 "exactly one valid Host is required",
             )
         })?;
-        if !self.access.is_protected() && !self.only_metrics && !self.knows(&host) {
+        if !self.access.is_protected() && !self.only_metrics() && !self.knows(&host) {
             let host = host.host();
             return Err(Refused::new(
                 StatusCode::FORBIDDEN,
@@ -136,7 +146,7 @@ impl Guard {
     /// Whether nothing but its address protects this service.
     fn is_open_only_here(&self) -> bool {
         let anybody = self.access.allow_unauthenticated_remote_control;
-        !self.access.is_protected() && !self.only_metrics && !anybody
+        !self.access.is_protected() && !self.only_metrics() && !anybody
     }
 
     fn is_allowed(&self, host: &str) -> bool {
@@ -151,9 +161,6 @@ fn refuse(refused: Refused) -> Response {
     // The rest of the request has not been read.
     let headers = response.headers_mut();
     headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
-    if status == StatusCode::METHOD_NOT_ALLOWED {
-        headers.insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
-    }
     if status == StatusCode::UNAUTHORIZED {
         let scheme = HeaderValue::from_static("Bearer");
         headers.insert(header::WWW_AUTHENTICATE, scheme);
@@ -212,28 +219,28 @@ pub(crate) async fn identify(
     if let Err(e) = guard.check_browser(&request) {
         return refuse(e);
     }
-    if guard.only_metrics && !is_read_only(request.method()) {
-        return refuse(not_read_only());
+    if guard.only_metrics() && !is_read_only(request.method()) {
+        return not_read_only();
     }
     let peer = request
         .extensions()
         .get::<Peer>()
         .cloned()
         .unwrap_or_default();
-    let role = guard.access.role(&peer.sans, bearer(request.headers()));
+    let caller = guard.caller(&peer.sans, bearer(request.headers()));
     // Of an open service for metrics, every client is a stranger.
-    let is_stranger = guard.only_metrics && !guard.access.is_protected();
-    if role > Role::Nobody && !is_stranger {
+    let is_stranger = guard.only_metrics() && !guard.access.is_protected();
+    if !caller.is_nobody() && !is_stranger {
         let place = peer.place.as_ref();
-        if place.is_some_and(|place| !place.prove(role, &guard.limits)) {
+        if place.is_some_and(|place| !place.prove(caller, &guard.limits)) {
             return refuse(Refused::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "too many connections: close some that are not used, or try again later",
             ));
         }
     }
-    request.extensions_mut().insert(role);
-    let mut response = in_our_form(next.run(request).await);
+    request.extensions_mut().insert(caller);
+    let mut response = next.run(request).await;
     if is_stranger {
         // They get no time to spare.
         let close = HeaderValue::from_static("close");
@@ -242,33 +249,32 @@ pub(crate) async fn identify(
     response
 }
 
-/// The router itself refuses a method that a path does not have, without a body.
-/// It adds the methods that there are, in the header `Allow`.
-fn in_our_form(response: Response) -> Response {
-    let has_body = response.headers().contains_key(header::CONTENT_TYPE);
-    if response.status() != StatusCode::METHOD_NOT_ALLOWED || has_body {
-        return response;
-    }
-    let error = "this path does not have this method";
-    Refused::new(StatusCode::METHOD_NOT_ALLOWED, error).into_response()
+fn not_read_only() -> Response {
+    let message = "metrics can only be read, with GET or HEAD";
+    let mut response = refuse(Refused::new(StatusCode::METHOD_NOT_ALLOWED, message));
+    let methods = HeaderValue::from_static("GET, HEAD");
+    response.headers_mut().insert(header::ALLOW, methods);
+    response
 }
 
-/// Let only clients pass that have the role.
+/// Who has sent it, according to [`identify`].
+fn caller(request: &Request) -> Caller {
+    let caller = request.extensions().get::<Caller>();
+    caller.copied().unwrap_or_default()
+}
+
+/// Let only those pass who have the permission.
 pub(crate) async fn require(
-    State((guard, needed)): State<(Arc<Guard>, Role)>,
+    State((guard, needed)): State<(Arc<Guard>, Permission)>,
     request: Request,
     next: Next,
 ) -> Response {
-    let role = request.extensions().get::<Role>().copied();
-    let role = role.unwrap_or(Role::Nobody);
-    if role < needed {
-        return refuse(missing(&guard, role, &request));
+    let caller = caller(&request);
+    if !caller.may(needed) {
+        return refuse(missing(&guard, caller, &request));
     }
     if is_read_only(request.method()) {
         return next.run(request).await;
-    }
-    if needed < Role::Control {
-        return refuse(not_read_only());
     }
     match read_body(request, &guard.limits).await {
         Ok(request) => next.run(request).await,
@@ -276,18 +282,34 @@ pub(crate) async fn require(
     }
 }
 
-fn not_read_only() -> Refused {
-    let message = "metrics can only be read, with GET or HEAD";
-    Refused::new(StatusCode::METHOD_NOT_ALLOWED, message)
+/// Say that something is not there. Whoever may do nothing is refused as anywhere
+/// else.
+pub(crate) async fn absent(guard: Arc<Guard>, request: Request, answer: Refused) -> Response {
+    let caller = caller(&request);
+    if caller.is_nobody() {
+        return refuse(missing(&guard, caller, &request));
+    }
+    if is_read_only(request.method()) {
+        return answer.into_response();
+    }
+    // Whoever can only look has no reason to send anything.
+    if !caller.can_change() {
+        return refuse(answer);
+    }
+    match read_body(request, &guard.limits).await {
+        Ok(_) => answer.into_response(),
+        Err(e) => refuse(e),
+    }
 }
 
-/// Why a client has no higher role.
-fn missing(guard: &Guard, role: Role, request: &Request) -> Refused {
+/// Why a client may not do this.
+fn missing(guard: &Guard, caller: Caller, request: &Request) -> Refused {
     let access = &guard.access;
     let has_token = bearer(request.headers())
         .is_some_and(|given| access.token.as_ref().is_some_and(|t| t.matches(given)));
     tracing::debug!(path = request.uri().path(), "request without permission");
-    if role == Role::Metrics {
+    if !caller.is_nobody() {
+        // All other credentials are good for everything that a service has.
         return Refused::new(StatusCode::FORBIDDEN, "this token is only for metrics");
     }
     if access.token.is_some() && !has_token {

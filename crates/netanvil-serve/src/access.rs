@@ -5,14 +5,57 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::Arc;
 
 use crate::identity::San;
-use crate::Token;
+use crate::{Kind, Permission, Token};
 
-/// What a client may do. Each role includes the ones before it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Role {
-    Nobody,
+/// What a service is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Port {
+    /// An agent.
+    Agent,
+    /// The API of a test, or of a leader with all its tests.
+    Api,
+    /// Nothing but metrics.
     Metrics,
-    Control,
+}
+
+impl Port {
+    /// Whom the credentials for control stand for.
+    const fn control(self) -> Caller {
+        Caller::of(match self {
+            // They are good for its metrics as well.
+            Self::Agent => &[Kind::Leader, Kind::Metrics],
+            Self::Api => &[Kind::Operator],
+            Self::Metrics => &[Kind::Metrics],
+        })
+    }
+}
+
+/// Who has sent a request, as far as its credentials tell. By default nobody.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Caller(&'static [Kind]);
+
+impl Caller {
+    pub const fn of(kinds: &'static [Kind]) -> Self {
+        Self(kinds)
+    }
+
+    fn permissions(self) -> impl Iterator<Item = Permission> {
+        self.0.iter().flat_map(|kind| kind.permissions()).copied()
+    }
+
+    pub fn may(self, permission: Permission) -> bool {
+        self.permissions().any(|p| p == permission)
+    }
+
+    /// Whether it may do nothing at all.
+    pub fn is_nobody(self) -> bool {
+        self.permissions().next().is_none()
+    }
+
+    /// Whether it may do more than look at something.
+    pub fn can_change(self) -> bool {
+        self.permissions().any(|p| !p.only_reads())
+    }
 }
 
 /// Who may use a service. By default everybody who can reach it, which is only
@@ -40,8 +83,8 @@ impl Access {
         self.tls.is_some() || self.token.is_some()
     }
 
-    /// The role of a client with this certificate and token.
-    pub(crate) fn role(&self, sans: &[San], token: Option<&str>) -> Role {
+    /// Whom a client with this certificate and token stands for at a port.
+    pub(crate) fn caller(&self, port: Port, sans: &[San], token: Option<&str>) -> Caller {
         let is = |secret: &Token| token.is_some_and(|given| secret.matches(given));
         let trusted = self.tls.is_none()
             || self.trusted_sans.is_empty()
@@ -50,11 +93,11 @@ impl Access {
                 .iter()
                 .any(|name| sans.contains(&San::parse(name)));
         if trusted && self.token.as_ref().is_none_or(is) {
-            Role::Control
+            port.control()
         } else if self.metrics_token.as_ref().is_some_and(is) {
-            Role::Metrics
+            Caller::of(&[Kind::Metrics])
         } else {
-            Role::Nobody
+            Caller::default()
         }
     }
 
@@ -192,13 +235,44 @@ mod tests {
     }
 
     #[test]
-    fn each_token_gives_its_role() {
+    fn each_token_stands_for_somebody() {
         let access = with_token();
-        let role = |token| access.role(&[], token);
-        assert_eq!(role(Some("example-for-control")), Role::Control);
-        assert_eq!(role(Some("example-for-metrics")), Role::Metrics);
-        assert_eq!(role(Some("example-for-nothing")), Role::Nobody);
-        assert_eq!(role(None), Role::Nobody);
-        assert_eq!(Access::default().role(&[], None), Role::Control);
+        for (port, control) in [
+            (Port::Agent, &[Kind::Leader, Kind::Metrics][..]),
+            (Port::Api, &[Kind::Operator]),
+            (Port::Metrics, &[Kind::Metrics]),
+        ] {
+            let caller = |token| access.caller(port, &[], token);
+            assert_eq!(caller(Some("example-for-control")), Caller::of(control));
+            let metrics = Caller::of(&[Kind::Metrics]);
+            assert_eq!(caller(Some("example-for-metrics")), metrics);
+            for wrong in [None, Some("example-for-nothing")] {
+                assert!(caller(wrong).is_nobody());
+            }
+            let open = Access::default().caller(port, &[], None);
+            assert_eq!(open, Caller::of(control));
+        }
+    }
+
+    /// Whoever controls one of them cannot do the same with the other.
+    #[test]
+    fn a_caller_has_the_permissions_of_its_kinds() {
+        let (agent, api) = (Port::Agent.control(), Port::Api.control());
+        for (permission, by_agent, by_api) in [
+            (Permission::ReadMetrics, true, true),
+            (Permission::ReadTests, false, true),
+            (Permission::PushSignal, false, true),
+            (Permission::SubmitTest, false, true),
+            (Permission::ControlAnyTest, false, true),
+            (Permission::DriveAgent, true, false),
+        ] {
+            assert_eq!(agent.may(permission), by_agent, "{permission:?}");
+            assert_eq!(api.may(permission), by_api, "{permission:?}");
+            assert!(!Caller::default().may(permission));
+        }
+        // The certificate of a server is good for no request.
+        assert!(Caller::of(&[Kind::Agent, Kind::Server]).is_nobody());
+        assert!(agent.can_change() && api.can_change());
+        assert!(!Caller::of(&[Kind::Metrics, Kind::Viewer]).can_change());
     }
 }

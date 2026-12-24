@@ -17,7 +17,8 @@ use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::RootCertStore;
 use time::OffsetDateTime;
-use x509_parser::prelude::{FromDer, X509Certificate, X509Error};
+use x509_parser::der_parser::oid;
+use x509_parser::prelude::{AlgorithmIdentifier, FromDer, X509Certificate, X509Error};
 
 use crate::certificate::{check_addresses, utc, Details, Draft};
 use crate::keys::{one, random, to_pem, PrivateKey, PublicKey};
@@ -332,10 +333,16 @@ fn check_ca(certificate: &CertificateDer, key: &PrivateKey) -> Result<(), String
         return Err("the certificate and the key of the CA do not belong together".into());
     }
     // With a new key, a CA can keep its name and sign this with the old one.
-    let by_another_key = matches!(
-        ca.verify_signature(None),
-        Err(X509Error::SignatureVerificationError)
-    );
+    let by_another_key = match ca.verify_signature(None) {
+        Ok(()) => false,
+        Err(X509Error::SignatureVerificationError) => true,
+        // It cannot be checked here. But a key only makes signatures of its type.
+        Err(_) => {
+            let used = type_of_key(&ca.signature_algorithm);
+            let own = type_of_key(&ca.public_key().algorithm);
+            used.zip(own).is_some_and(|(used, own)| used != own)
+        }
+    };
     if ca.issuer().as_raw() != ca.subject().as_raw() || by_another_key {
         return Err(
             "another CA has signed this one. OpenSSL, and with it curl, only trusts the first CA \
@@ -358,6 +365,19 @@ fn check_ca(certificate: &CertificateDer, key: &PrivateKey) -> Result<(), String
         );
     }
     Ok(())
+}
+
+/// RSA, an elliptic curve or Ed25519, whatever is done with such a key. The numbers
+/// of the algorithms begin with that of the type.
+fn type_of_key(algorithm: &AlgorithmIdentifier) -> Option<usize> {
+    let types = [
+        oid!(1.2.840 .113549 .1 .1),
+        oid!(1.2.840 .10045),
+        oid!(1.3.101 .112),
+    ];
+    types
+        .iter()
+        .position(|t| algorithm.algorithm.starts_with(t))
 }
 
 /// What all certificates have in common.

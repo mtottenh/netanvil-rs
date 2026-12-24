@@ -717,7 +717,8 @@ script is not of the same origin as the API.
 So connections that somebody opens and leaves open keep nobody out. Opening new ones
 all the time still can, if it is fast enough: with *n* places, *r* new connections per
 second and a client that needs the time *t* to prove who it is, that client gets
-through with a probability of about e^(-r·t/n). With 4096 places and 100 ms, that is
+through with a probability of about e^(-r·t/n). A TLS handshake
+takes several round trips. With 4096 places and *t* = 100 ms, that is
 98% at 1000 connections per second, 30% at 50,000. Connections that are already
 proven stay open. An unproven connection costs 6 KB and at most about 70 KB, so all
 of them together need up to 300 MB. Whoever can send that much can also occupy the CPU or the network
@@ -828,7 +829,8 @@ refuse fields that they do not know. All nodes should run the same release.
 **Trust.** What an agent says ends up on the terminal and in the calculations of the
 leader. Control characters in its words are escaped (`netanvil_types::text`) before
 they get into errors, logs and reports. A report with an impossible time or rate
-counts as none, so such an agent is given up like one that is silent, and a result
+counts as none, and so does one about another test, so such an agent is given up
+like one that is silent, and a result
 that is less than the last report counts as missing.
 
 **Order.** `start` and `rate` carry increasing sequence numbers, and an agent

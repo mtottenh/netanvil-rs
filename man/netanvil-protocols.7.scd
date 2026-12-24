@@ -478,6 +478,12 @@ TCP targets support pluggable framing:
 	Delimiter for *delimiter* framing. Backslash escapes accepted
 	(_\\r\\n_, _\\n_, _\\0_). Default: _\\r\\n_.
 
+*--max-response-bytes* _N_
+	For *length-prefix* and *delimiter*: a longer response is an error.
+	Default: _134217728_ (128 MiB). Responses are discarded while they arrive,
+	so long ones take no memory. The limit finds servers that use another
+	framing: text taken for a 4-byte length is longer than the default.
+
 # SIZE DISTRIBUTIONS
 
 *--request-size* and *--response-size* accept either a bare integer or

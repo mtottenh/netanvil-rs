@@ -273,6 +273,10 @@ struct PayloadArgs {
     #[arg(long, default_value = r"\r\n")]
     delimiter: String,
 
+    /// Largest response of a TCP server, for length-prefix and delimiter framing
+    #[arg(long, value_name = "N", default_value_t = TcpProtocolConfig::default().max_response_bytes)]
+    max_response_bytes: usize,
+
     /// Don't wait for a response of a TCP or UDP server
     #[arg(long)]
     no_response: bool,
@@ -486,7 +490,7 @@ const RULES: &[(For, &[&str])] = &[
     ),
     (
         For::TcpModes(&[TcpTestMode::Echo]),
-        &["framing", "delimiter", "no_response"],
+        &["framing", "delimiter", "max_response_bytes", "no_response"],
     ),
     (
         For::TcpModes(&[
@@ -568,6 +572,7 @@ const RULES: &[(For, &[&str])] = &[
         &[
             "framing",
             "delimiter",
+            "max_response_bytes",
             "mode",
             "request_size",
             "response_size",
@@ -949,6 +954,7 @@ impl PayloadArgs {
             request_size,
             response_size,
             expect_response: !self.no_response,
+            max_response_bytes: self.max_response_bytes,
             latency_us: self.latency_us,
             error_rate: self.error_rate,
         })
@@ -1610,6 +1616,7 @@ mod tests {
         ("--no-response", "", "tcp udp"),
         ("--framing length-prefix:2", "", "tcp"),
         ("--delimiter x", "--framing delimiter", "tcp"),
+        ("--max-response-bytes 5", "--framing length-prefix:2", "tcp"),
         ("--mode maerts", "", "tcp"),
         ("--request-size 5", "--mode rr", "tcp"),
         ("--response-size 5", "--mode rr", "tcp"),
@@ -1675,6 +1682,7 @@ mod tests {
         ("--payload-file @file", "echo rr crr stream bidir"),
         ("--framing length-prefix:2", "echo"),
         ("--framing delimiter --delimiter x", "echo"),
+        ("--max-response-bytes 5 --framing delimiter", "echo"),
         ("--no-response", "echo"),
         ("--request-size 5", "rr crr stream bidir"),
         ("--response-size 5", "rr crr maerts bidir"),

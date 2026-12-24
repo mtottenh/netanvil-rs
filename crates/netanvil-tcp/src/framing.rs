@@ -130,7 +130,13 @@ pub async fn read_framed<S: AsyncRead>(
         TcpFraming::Raw => reader.skip(stream, sent, progress).await,
         TcpFraming::Delimiter(delimiter) => {
             let skip = reader.skip_until(stream, delimiter, max_bytes, progress);
-            skip.await
+            skip.await.map_err(|e| match e.kind() {
+                io::ErrorKind::InvalidData => io::Error::new(
+                    e.kind(),
+                    format!("{e}; check --delimiter, or raise --max-response-bytes"),
+                ),
+                _ => e,
+            })
         }
         TcpFraming::LengthPrefixed { width } => {
             let header = reader.take(stream, *width as usize).await?;
@@ -140,7 +146,10 @@ pub async fn read_framed<S: AsyncRead>(
             if len > max_bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("response of {len} bytes exceeds the limit of {max_bytes}"),
+                    format!(
+                        "response of {len} bytes exceeds the limit of {max_bytes}; \
+                         check --framing, or raise --max-response-bytes"
+                    ),
                 ));
             }
             reader.skip(stream, len, progress).await

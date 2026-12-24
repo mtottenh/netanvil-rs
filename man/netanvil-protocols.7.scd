@@ -187,8 +187,9 @@ A request that was sent after a wait and timed out counts as a timeout of the
 target if it had at least half of *--timeout* and as much as other requests
 needed, or if the target has answered later requests. Otherwise it counts as a
 client-side error. If the target has answered nothing for one and a half times
-*--timeout*, all requests that waited count as timeouts of the target, whether they
-got a connection or not. All of this also applies to Redis.
+*--timeout*, or longer if its replies take more than a quarter of *--timeout*, all
+requests that waited count as timeouts of the target, whether they got a connection
+or not. All of this also applies to Redis.
 
 Running out of local
 ports or file descriptors is reported as a client-side error as well.

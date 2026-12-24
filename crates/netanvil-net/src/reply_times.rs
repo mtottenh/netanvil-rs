@@ -200,8 +200,12 @@ impl ReplyTimes {
     /// Others had all of their `timeout` meanwhile. When the first of them times
     /// out, a target that is just slow has been silent for that long too. So this
     /// takes longer, and does not depend on which of both is noticed first.
+    ///
+    /// If requests had to wait, they may not have had enough time for a slow
+    /// target. Then one with [more time](Self::selects_sample) must have failed.
     pub(crate) fn is_dead(&self, timeout: Duration, now: Instant) -> bool {
-        self.silence(now) >= timeout.saturating_add(timeout / 2)
+        let margin = (timeout / 2).max(2 * self.slowest_reply());
+        self.silence(now) >= timeout.saturating_add(margin)
     }
 
     /// How long the target has answered nothing although it was sent requests.

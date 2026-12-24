@@ -309,15 +309,28 @@ mod tests {
     /// never got a connection, as the target kept all of them busy.
     #[test]
     fn a_target_that_answers_nothing_is_to_blame() {
-        for (silent, is_blamed) in [(1100, false), (1600, true)] {
+        for (slowest, silent, is_blamed) in [
+            (0, 1100, false),
+            (0, 1600, true),
+            // Those that had to wait before may not have had enough time.
+            (400, 1600, false),
+            (400, 1900, true),
+        ] {
             let target = Rc::<ReplyTimes>::default();
+            if slowest > 0 {
+                target.reply_took(slowest * MS, Instant::now() - silent * MS);
+            }
             target.sent(Instant::now() - silent * MS);
             for left in [Some(Instant::now()), None] {
                 let wait = wait(950 * MS, 10 * MS);
                 let queue = wait.queue.get().unwrap();
                 wait.queue.set(Some(Queue { left, ..queue }));
                 wait.replies.replace(Some(target.clone()));
-                assert_eq!(!wait.was_cut_short(), is_blamed, "{silent} {left:?}");
+                assert_eq!(
+                    !wait.was_cut_short(),
+                    is_blamed,
+                    "{slowest} {silent} {left:?}"
+                );
             }
         }
     }

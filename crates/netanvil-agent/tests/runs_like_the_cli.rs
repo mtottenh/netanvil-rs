@@ -1,6 +1,7 @@
 //! What an agent accepts, and that it runs a configuration the same way as
 //! the runner does when the CLI calls it.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
@@ -251,14 +252,40 @@ fn slow_plugin(server: &Recording, seconds: f64) -> TestConfig {
     }
 }
 
+/// A test whose plugin does not finish loading until `release` exists. It
+/// creates `loaded` when it does.
+fn stuck_plugin(server: &Recording, release: &Path, loaded: &Path) -> TestConfig {
+    let script = format!(
+        "repeat local file = io.open('{}') until file
+        io.open('{}', 'w'):close()
+        function generate(ctx) return {{{{ url = 'http://{}/' }}}} end",
+        release.display(),
+        loaded.display(),
+        server.addr
+    );
+    TestConfig {
+        plugin: lua(&script),
+        ..config("http", server, None)
+    }
+}
+
 #[test]
 fn a_test_that_takes_too_long_to_start_is_abandoned() {
     let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
-    server.set_start_timeout(Duration::from_millis(200));
+    // Also the limit for the second test, which needs a fraction of a second on
+    // an idle machine. The first one cannot start however long this is.
+    server.set_start_timeout(Duration::from_secs(15));
     let agent = Agent::serve(server);
     let target = recording::http();
+    let marker = |name| {
+        let name = format!("abandoned-start-{}-{name}", std::process::id());
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = std::fs::remove_file(&path);
+        path
+    };
+    let (release, loaded) = (marker("release"), marker("loaded"));
 
-    let (status, error) = agent.start_test(&slow_plugin(&target, 1.0));
+    let (status, error) = agent.start_test(&stuck_plugin(&target, &release, &loaded));
     assert_eq!(status, 500);
     assert!(error.contains("timed out"), "{error}");
     // The plugin is still loading, but the node is free.
@@ -269,10 +296,14 @@ fn a_test_that_takes_too_long_to_start_is_abandoned() {
     // Neither the end of the loading nor the next test revives it.
     let next = recording::http();
     assert_eq!(agent.start_test(&config("http", &next, None)).0, 200);
+    std::fs::write(&release, "").unwrap();
+    wait_until("the abandoned plugin is loaded", || loaded.exists());
     std::thread::sleep(Duration::from_secs(1));
     agent.finish();
     assert!(!next.requests().is_empty());
     assert!(target.requests().is_empty());
+    std::fs::remove_file(release).unwrap();
+    std::fs::remove_file(loaded).unwrap();
 }
 
 /// The configuration has been loaded once, and now each I/O worker loads it.

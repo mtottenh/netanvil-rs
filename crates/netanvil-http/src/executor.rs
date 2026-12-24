@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +24,7 @@ use netanvil_types::{
 
 use crate::config::{CaptureHeaders, HttpConfig};
 use crate::connect::{Connector, Endpoint, TlsSetup};
+use crate::deadline::Deadlines;
 use crate::error;
 use crate::observed::ObserveConfig;
 use crate::pool::{Checkout, Conn, HttpRequest, Origin, Retry, SendFailure};
@@ -54,6 +56,7 @@ pub struct HttpExecutor {
     reuse: Rc<ReusePolicy>,
     origins: RefCell<HashMap<OriginKey, Rc<Origin>>>,
     urls: RefCell<HashMap<String, Rc<Target>>>,
+    deadlines: Rc<Deadlines>,
     tasks: Rc<Tasks>,
 }
 
@@ -104,6 +107,7 @@ impl HttpExecutor {
         let tasks = Rc::<Tasks>::default();
         Self {
             connector: Connector::new(config.clone(), tls, observe, tasks.clone()),
+            deadlines: Deadlines::new(config.request_timeout),
             reuse: Rc::new(ReusePolicy::new(config.connection_policy.clone())),
             config,
             origins: RefCell::default(),
@@ -352,10 +356,13 @@ impl RequestExecutor for HttpExecutor {
 
     async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
         let progress = Progress::new();
-        let timeout = self.config.request_timeout;
-        let error = match compio::time::timeout(timeout, self.run(spec, &progress)).await {
+        let result = {
+            let run = pin!(self.run(spec, &progress));
+            self.deadlines.limit(&self.tasks, run).await
+        };
+        let error = match result {
             Ok(result) => result.err(),
-            Err(_elapsed) => Some(progress.timed_out(timeout)),
+            Err(_elapsed) => Some(progress.timed_out(self.config.request_timeout)),
         };
         progress.into_result(context, error)
     }
@@ -389,7 +396,8 @@ fn build_request(spec: &HttpRequestSpec) -> Result<HttpRequest, ExecutionError> 
 }
 
 fn parse_headers(headers: &[(String, String)]) -> Result<HeaderMap, ExecutionError> {
-    let mut map = HeaderMap::with_capacity(headers.len() + 1);
+    // Room for the headers that `address` adds.
+    let mut map = HeaderMap::with_capacity(headers.len() + 2);
     for (name, value) in headers {
         let invalid = |why: String| error::invalid_request(format!("header '{name}': {why}"));
         let parsed_name =
@@ -456,4 +464,31 @@ fn with_authority(uri: &Uri, host: &HeaderValue) -> Result<Uri, ExecutionError> 
 fn text(name: &HeaderName, value: &HeaderValue) -> (String, String) {
     let value = String::from_utf8_lossy(value.as_bytes());
     (name.as_str().to_owned(), value.into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Otherwise, the end of the executor would not wait for them.
+    #[compio::test]
+    async fn sockets_of_connections_are_known_to_the_tasks() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let executor = HttpExecutor::new();
+        let target = executor.target(&url).unwrap();
+        let progress = Progress::new();
+        let connect = executor
+            .connector
+            .connect(&target.origin.endpoint, &progress);
+        let (stream, _is_h2) = connect.await.unwrap();
+        assert_eq!(executor.tasks.sockets().released_by(stream), 1);
+    }
+
+    #[test]
+    fn requests_are_limited_to_the_configured_time() {
+        let timeout = Duration::from_millis(1234);
+        let executor = HttpExecutor::with_timeout(timeout);
+        assert_eq!(executor.deadlines.duration(), timeout);
+    }
 }

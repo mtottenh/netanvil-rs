@@ -36,6 +36,23 @@ impl LeaderMetricsState {
         *self.inner.lock().unwrap() = Some(progress.clone());
     }
 
+    /// No test runs any more. The counters stay until the next one starts, but
+    /// nothing has a rate or a latency.
+    pub fn test_ended(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(last) = &mut *inner else { return };
+        last.window = Default::default();
+        last.target_rps = 0.0;
+        last.active_nodes = 0;
+        last.controller_state.clear();
+        for node in &mut last.per_node {
+            node.active = false;
+            node.current_rps = 0.0;
+            node.target_rps = 0.0;
+            node.latency_p99_ns = None;
+        }
+    }
+
     pub fn snapshot(&self) -> Option<DistributedProgressUpdate> {
         self.inner.lock().unwrap().clone()
     }
@@ -303,6 +320,30 @@ mod tests {
             assert!(body.lines().any(|l| l == line), "{line} not in {body}");
         }
         assert!(!body.contains("netanvil_latency_p90_seconds{"), "unknown");
+    }
+
+    #[test]
+    fn after_a_test_only_the_counters_remain() {
+        let state = LeaderMetricsState::new();
+        state.test_ended();
+        assert!(state.snapshot().is_none());
+        state.update(&make_progress());
+        state.test_ended();
+        let body = format_prometheus(&state.snapshot().unwrap());
+        for line in [
+            "netanvil_requests_total{node_id=\"leader\"} 5000",
+            "netanvil_node_requests_total{node_id=\"agent-1\"} 2400",
+            "netanvil_request_rate{node_id=\"leader\"} 0.0",
+            "netanvil_target_rps{node_id=\"leader\"} 0.0",
+            "netanvil_active_nodes{node_id=\"leader\"} 0",
+            "netanvil_node_request_rate{node_id=\"agent-1\"} 0.0",
+            "netanvil_node_active{node_id=\"agent-1\"} 0",
+        ] {
+            assert!(body.lines().any(|l| l == line), "{line} not in {body}");
+        }
+        assert!(!body.contains("seconds{node_id=\"agent-1\"}"), "{body}");
+        assert!(!body.contains("latency_p99_seconds{"), "{body}");
+        assert!(!body.contains("netanvil_ceiling"), "{body}");
     }
 
     #[test]

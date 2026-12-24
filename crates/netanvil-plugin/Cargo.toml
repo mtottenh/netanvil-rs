@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Plugin system core: WASM runtime, Rhai scripting, hybrid config, shared types"
+description = "Plugin system core: WASM runtime, hybrid generator, resource limits, shared types"
 
 [dependencies]
 netanvil-types = { workspace = true }
@@ -20,10 +20,16 @@ tracing = { workspace = true }
 
 # WASM runtime
 wasmtime = "29"
-wasmtime-wasi = "29"
+# The versions that wasmtime uses itself.
+wasmparser = "0.221"
+wat = "1"
 
-# Rhai scripting
-rhai = "1.21"
+# Rhai scripting. Without modules there is nothing to import. Captured variables
+# would not count towards the limits.
+# Deeply nested values of Rhai need more than the usual stack of a thread.
+libc = { workspace = true }
+psm = "0.1"
+rhai = { version = "1.21", features = ["no_module", "no_closure", "no_custom_syntax"] }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }

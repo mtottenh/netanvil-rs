@@ -19,7 +19,9 @@ use axum::http::{header, Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use netanvil_core::WorkerCommand;
-use netanvil_types::{ControllerView, HoldCommand, NodeId, NodeInfo, SubmissionPolicy, TestConfig};
+use netanvil_types::{
+    ControllerView, HoldCommand, NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig,
+};
 
 use netanvil_api::handlers;
 use netanvil_proto::cluster::{NodeDescription, PROTOCOL_VERSION, RELEASE};
@@ -57,7 +59,11 @@ impl AgentServer {
         access: Access,
     ) -> std::io::Result<Self> {
         let service = Service::bind(bind_addr, access)?;
-        let agent = make_agent(service.local_addr()?, cores, node_id);
+        let addr = service.local_addr()?;
+        let id = NodeId(node_id.unwrap_or_else(|| default_id(addr.port())));
+        id.check()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let agent = Agent::new(id, addr.to_string(), cores, AGENT_START_TIMEOUT);
         Ok(Self {
             service,
             metrics: None,
@@ -86,6 +92,16 @@ impl AgentServer {
     /// Let tests create files in this directory.
     pub fn set_artifact_dir(&mut self, dir: PathBuf) {
         self.agent.policy = SubmissionPolicy::for_agent(Some(dir));
+    }
+
+    /// The most that a test may ask for as the limits of its plugin. By default,
+    /// the plugins on all cores can use half of the memory.
+    pub fn set_max_plugin_limits(&mut self, limits: PluginLimits) {
+        self.agent.lock().max_plugin_limits = limits;
+    }
+
+    pub fn max_plugin_limits(&self) -> PluginLimits {
+        self.agent.lock().max_plugin_limits
     }
 
     /// How long a test may take to start, [`AGENT_START_TIMEOUT`] by default.
@@ -187,12 +203,12 @@ fn commands(agent: &Agent) -> Result<flume::Sender<WorkerCommand>, Refused> {
     }
 }
 
-/// Same, for commands that change the rate. That of a leader's test is up to
-/// the leader, which would overwrite the change.
-fn rate_commands(agent: &Agent) -> Result<flume::Sender<WorkerCommand>, Refused> {
+/// Same, for commands that change the test. A leader's test is up to the leader:
+/// it would overwrite a rate, and its result would not tell about other changes.
+fn change_commands(agent: &Agent) -> Result<flume::Sender<WorkerCommand>, Refused> {
     match agent.lock().active_test() {
         Some(test) if test.owner.is_some() => Err(conflict(format!(
-            "the rate is set by the leader: this agent is running {}",
+            "only the leader can change this test: this agent is running {}",
             test.describe()
         ))),
         Some(test) => Ok(test.commands.clone()),
@@ -203,8 +219,12 @@ fn rate_commands(agent: &Agent) -> Result<flume::Sender<WorkerCommand>, Refused>
 // --- Handlers ---------------------------------------------------------------
 
 async fn get_status(State(state): State<Agent>) -> Json<TestStatus> {
-    let inner = state.lock();
-    Json(inner.shared_state.get_status())
+    let node = state.lock();
+    let mut status = node.shared_state.get_status();
+    if node.is_blocked() {
+        status.state = "stuck".into();
+    }
+    Json(status)
 }
 
 async fn get_metrics(State(state): State<Agent>) -> impl IntoResponse {
@@ -260,6 +280,7 @@ async fn post_test_start(
             StatusCode::CONFLICT,
             format!("test already running: {with}"),
         ),
+        Err(StartError::Blocked(e)) => (StatusCode::CONFLICT, e),
         Err(StartError::Rejected(e)) => (StatusCode::BAD_REQUEST, e),
         Err(StartError::Failed(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e),
     };
@@ -274,6 +295,10 @@ async fn get_test_result(State(state): State<Agent>) -> impl IntoResponse {
         (StatusCode::NOT_FOUND, body).into_response()
     };
     match node.test.as_ref().and_then(|t| t.outcome.as_ref()) {
+        // The test failed, but what is known of it may still help.
+        Some(Outcome {
+            result: Some(r), ..
+        }) if r.stuck_threads > 0 => Json(r).into_response(),
         Some(Outcome { error: Some(e), .. }) => missing(format!("the last test failed: {e}")),
         Some(Outcome {
             result: Some(r), ..
@@ -287,7 +312,7 @@ async fn put_rate(
     body: Result<Json<UpdateRateRequest>, JsonRejection>,
 ) -> impl IntoResponse {
     let rps = handlers::accept_rate(&json_or_error(body)?)?;
-    let tx = rate_commands(&state)?;
+    let tx = change_commands(&state)?;
     let _ = tx.send(WorkerCommand::UpdateRate(rps));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(ApiResponse::success()))
 }
@@ -297,7 +322,7 @@ async fn put_hold(
     body: Result<Json<UpdateRateRequest>, JsonRejection>,
 ) -> impl IntoResponse {
     let rps = handlers::accept_rate(&json_or_error(body)?)?;
-    let tx = rate_commands(&state)?;
+    let tx = change_commands(&state)?;
     let _ = tx.send(WorkerCommand::Hold(HoldCommand::Hold(rps)));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(serde_json::json!({
         "ok": true,
@@ -307,7 +332,7 @@ async fn put_hold(
 }
 
 async fn delete_hold(State(state): State<Agent>) -> impl IntoResponse {
-    let tx = rate_commands(&state)?;
+    let tx = change_commands(&state)?;
     let _ = tx.send(WorkerCommand::Hold(HoldCommand::Release));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(serde_json::json!({"ok": true, "resumed": true})))
 }
@@ -347,7 +372,7 @@ async fn put_controller(
                 .into_response()
         }
     };
-    let tx = match rate_commands(&state) {
+    let tx = match change_commands(&state) {
         Ok(tx) => tx,
         Err(e) => return e.into_response(),
     };
@@ -380,7 +405,7 @@ async fn put_targets(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    let tx = match commands(&state) {
+    let tx = match change_commands(&state) {
         Ok(tx) => tx,
         Err(e) => return e.into_response(),
     };
@@ -398,8 +423,16 @@ async fn put_headers(
     body: Result<Json<UpdateMetadataRequest>, JsonRejection>,
 ) -> impl IntoResponse {
     let body = json_or_error(body)?;
-    let tx = commands(&state)?;
-    let _ = tx.send(WorkerCommand::UpdateMetadata(body.headers));
+    let tx = change_commands(&state)?;
+    let (protocol, length) = {
+        let node = state.lock();
+        (
+            node.shared_state.protocol(),
+            node.shared_state.body_length(),
+        )
+    };
+    let headers = handlers::accept_headers(protocol, length, body.headers)?;
+    let _ = tx.send(WorkerCommand::UpdateMetadata(headers));
     Ok::<_, (StatusCode, Json<ApiResponse>)>(Json(ApiResponse::success()))
 }
 
@@ -418,11 +451,7 @@ async fn post_stop(State(state): State<Agent>) -> impl IntoResponse {
     let mut node = state.lock();
     match &mut node.test {
         Some(test) if !test.is_finished() => {
-            if test.owner.is_some() {
-                test.abandon("stopped through the agent's own API");
-            } else {
-                test.stop();
-            }
+            test.stop_locally();
             Ok(Json(ApiResponse::success()))
         }
         _ => Err(conflict("no test running")),
@@ -431,17 +460,9 @@ async fn post_stop(State(state): State<Agent>) -> impl IntoResponse {
 
 // --- Shared logic -----------------------------------------------------------
 
-fn make_agent(addr: SocketAddr, cores: usize, node_id: Option<String>) -> Agent {
-    let node_id = node_id.unwrap_or_else(|| {
-        let hostname = hostname::get()
-            .map(|h| h.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "unknown".into());
-        format!("{hostname}:{}", addr.port())
-    });
-    Agent::new(
-        NodeId(node_id),
-        addr.to_string(),
-        cores,
-        AGENT_START_TIMEOUT,
-    )
+fn default_id(port: u16) -> String {
+    let hostname = hostname::get()
+        .map(|h| h.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "unknown".into());
+    format!("{hostname}:{port}")
 }

@@ -10,9 +10,9 @@ use netanvil_distributed::{
 };
 use netanvil_serve::Token;
 use netanvil_types::{TestConfig, TestSpec, TlsConfig};
-use tokio::signal::unix::{signal, Signal, SignalKind};
 
 use crate::access::{AgentCredentials, MetricsAccess};
+use crate::commands::signals::Signals;
 use crate::output::{self, Failure, OutputArgs, Progress};
 
 pub fn run(
@@ -55,6 +55,14 @@ pub fn run(
 
     let leader_metrics = LeaderMetricsState::new();
 
+    // Single tokio runtime for scheduler + optional metrics + progress polling.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to create tokio runtime")?;
+    // From here on, signals cannot leave the directory behind.
+    let mut signals = rt.block_on(async { Signals::new() })?;
+
     // Temporary result store (one-shot mode doesn't persist to disk).
     let tmp_dir = tempfile::tempdir().context("failed to create temp dir for results")?;
     let store = ResultStore::open(tmp_dir.path(), 1).context("failed to open temp result store")?;
@@ -83,16 +91,9 @@ pub fn run(
     let result_queue = queue.clone();
     let result_test_id = test_id.clone();
 
-    // Single tokio runtime for scheduler + optional metrics + progress polling.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("failed to create tokio runtime")?;
-
     let was_interrupted = Cell::new(false);
     let interrupted_once = &was_interrupted;
-    let abandoned = rt.block_on(async move {
-        let mut signals = Signals::new()?;
+    let abandoned = rt.block_on(async {
         let scheduler = scheduler_queue.run_scheduler(queue_config);
         tokio::pin!(scheduler);
 
@@ -152,21 +153,21 @@ pub fn run(
             _ = progress_poll => false,
             _ = interrupted => true,
         };
-        signals.stop();
         shown.end();
-        anyhow::Ok(abandoned)
-    })?;
+        abandoned
+    });
+    let info = result_queue.get_info(&result_test_id);
+    let result = result_queue.get_result(&result_test_id);
+    if let Err(e) = tmp_dir.close() {
+        tracing::warn!("cannot remove temporary files: {e}");
+    }
+    signals.stop();
     if abandoned {
         return Err(anyhow!("interrupted; the agents may still be busy for a while").into());
     }
 
-    let info = result_queue.get_info(&result_test_id);
     let info = info.context("the test is not known any more")?;
-    let error = match info.status {
-        // The signal came too late to change anything.
-        TestStatus::Completed => None,
-        _ => info.error.map(|error| explain(&error, is_open)),
-    };
+    let error = info.error.map(|error| explain(&error, is_open));
     let error = match error {
         // Whoever stopped the test needs to know what else went wrong.
         Some(error) if was_interrupted.get() => {
@@ -182,7 +183,7 @@ pub fn run(
         error => error,
     };
     // A test that lost an agent has a result, too.
-    let Some(result) = result_queue.get_result(&result_test_id) else {
+    let Some(result) = result else {
         let error = error.unwrap_or_else(|| anyhow!("the test ended without a result"));
         return Err(error.into());
     };
@@ -236,37 +237,6 @@ pub(crate) fn check(
         token,
         metrics_token,
     })
-}
-
-/// What asks this program to end: Ctrl-C and `kill`.
-struct Signals([Signal; 2]);
-
-impl Signals {
-    fn new() -> anyhow::Result<Self> {
-        let of = |kind| signal(kind).context("cannot wait for signals");
-        Ok(Self([
-            of(SignalKind::interrupt())?,
-            of(SignalKind::terminate())?,
-        ]))
-    }
-
-    async fn next(&mut self) {
-        let [interrupt, terminate] = &mut self.0;
-        tokio::select! {
-            _ = interrupt.recv() => {},
-            _ = terminate.recv() => {},
-        }
-    }
-
-    /// Lets signals end this program again. Tokio keeps its handlers for good,
-    /// so without this, nobody could interrupt a write that blocks.
-    fn stop(self) {
-        for signal in [libc::SIGINT, libc::SIGTERM] {
-            // SAFETY: the default action runs no code of this program. Tokio
-            // does not need its handler, as nothing waits for signals any more.
-            unsafe { libc::signal(signal, libc::SIG_DFL) };
-        }
-    }
 }
 
 /// `is_open` is whether the agents were contacted without any credentials.

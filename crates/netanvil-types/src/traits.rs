@@ -173,6 +173,12 @@ pub trait RequestExecutor {
     /// before the limit is reached.
     fn set_in_flight_limit(&self, _limit: Option<usize>) {}
 
+    /// A request was dropped because of that limit. As long as none of the
+    /// running ones completes, this is all the executor hears, so one that can
+    /// end requests early to make room should do so now. Called for every
+    /// dropped request.
+    fn in_flight_limit_reached(&self) {}
+
     /// Return the packet counter source shared with this executor.
     /// Called once per I/O worker at setup time, not on the hot path.
     fn packet_counter_source(&self) -> Option<Self::PacketSource> {
@@ -326,6 +332,20 @@ pub type HttpTransformer = dyn RequestTransformer<Spec = HttpRequestSpec>;
 pub trait RateController {
     fn update(&mut self, summary: &MetricsSummary) -> RateDecision;
     fn current_rate(&self) -> f64;
+
+    /// When the rate changes next even if nothing is measured, as in a schedule.
+    /// The coordinator does not wait for the end of a window then, but calls
+    /// [`take_change`](Self::take_change) at that time, or at once if it has
+    /// passed. Default: never.
+    fn next_change(&self) -> Option<Instant> {
+        None
+    }
+
+    /// The new rate, if [`next_change`](Self::next_change) has passed. After
+    /// that, `next_change` is about the one after it.
+    fn take_change(&mut self) -> Option<f64> {
+        None
+    }
 
     /// Called when the coordinator stops holding the rate and hands control
     /// back. `rps` is the rate the workers were actually running at.

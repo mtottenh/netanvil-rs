@@ -14,7 +14,7 @@ netanvil-cli - high-performance network load testing
 thread-per-core architecture backed by io_uring via the compio async runtime.
 It supports HTTP/1.1, HTTP/2, TCP, UDP, DNS, and Redis targets, with pluggable
 rate control (static, step, adaptive constraint arbitration), plugin
-runtimes (Lua, WASM, JavaScript), and distributed execution across multiple
+runtimes (Lua, Rhai, WASM, JavaScript), and distributed execution across multiple
 agent nodes.
 
 Four operational modes are exposed as subcommands:
@@ -91,8 +91,10 @@ the measurements it has:
 
 *leader* stops its agents and writes the result when it is interrupted for the
 first time, with Ctrl-C or SIGTERM. The second time, it ends at once with only an
-_error_. A signal while it writes the result ends it without another word. *test*
-ends at once and writes nothing.
+_error_. A signal while it writes the result ends it without another word. One
+that arrives when the test is ending anyway, within about its last 40 milliseconds,
+can be too late to stop it: the result is then complete, and the exit status is that
+of a test that was not interrupted. *test* ends at once and writes nothing.
 
 # EXIT STATUS
 

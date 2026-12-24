@@ -6,7 +6,8 @@ netanvil-cli-leader - run a one-shot distributed netanvil test leader
 
 # SYNOPSIS
 
-*netanvil-cli* *leader* _--workers HOST:PORT,..._ _--url URL_ [_OPTIONS_]
+*netanvil-cli* *leader* _--workers HOST:PORT,..._ _--url URL_ [_OPTIONS_]++
+*netanvil-cli* *leader* _--workers HOST:PORT,..._ _--plugin PATH_ [_OPTIONS_]
 
 # DESCRIPTION
 
@@ -33,17 +34,38 @@ For a long-running daemon with an HTTP API and test queue, see
 	required. Example: _agent1:9090,agent2:9090,agent3:9090_.
 
 *--url* _URL_ (repeatable)
-	Target URL(s). Not required with a plugin. Scheme selects the protocol -- see
-	*netanvil-protocols*(7).
+	Target URL(s). Required unless *--plugin* is specified. Without *--url*,
+	the plugin has to return complete HTTP URLs of its own. Scheme selects the
+	protocol -- see *netanvil-protocols*(7).
 
 # PLUGIN OPTIONS
 
 *--plugin* _PATH_
-	Path to a plugin script (_.lua_, _.js_, _.wasm_). The plugin is read
+	Path to a plugin script (_.lua_, _.rhai_, _.js_, _.wasm_). The plugin is read
 	locally and pushed to every agent before the test starts.
 
 *--plugin-type* _TYPE_
-	_hybrid_, _lua_, _wasm_, _js_, or _auto_. Default: _auto_.
+	_hybrid_, _lua_, _rhai_, _wasm_, _js_, or _auto_. Default: _auto_. Agents only
+	accept _js_ if their operator allows it, see *netanvil-cli-agent*(1).
+
+*--plugin-load-timeout* _DURATION_
+	Time that loading the plugin, including its *init* function, may take, at
+	most _60s_. If it takes longer, the test does not start. Default: _10s_.
+
+*--plugin-call-timeout* _DURATION_
+	Time that a single call of a plugin function may take, at most _10s_. If
+	generating a request takes longer, the request is not sent and counts as
+	a generator error. Default: _1s_. Not for _hybrid_ plugins, which are only
+	called when they are loaded.
+
+*--plugin-memory* _MIB_
+	Memory for each instance of the plugin, of which there is one per core:
+	_16_ to _2048_. Default: _128_.
+
+Agents refuse tests that ask for more than their operator allows, by default
+_30s_, _5s_ and a share of the memory, see *netanvil-cli-agent*(1). An agent
+loads the plugin twice, to check it and then on its cores, and has 30 seconds
+for both together.
 
 # TEST DURATION AND RATE
 
@@ -213,17 +235,21 @@ test, no load is generated and the command names each such agent. An agent also
 rejects a test for which its machine has too few open files or local ports; see
 *LIMITS OF THE MACHINE* in *netanvil-cli*(1).
 
-An agent that fails during the test, or that does not answer for three and a
-half control intervals (10.5 seconds), is replaced by the others, which take
-over its load. The test then counts as failed: the command prints the result,
+An agent that fails during the test is replaced by the others, which take over
+its load. So is one that does not answer for 10.5 seconds, at the next attempt to
+reach it, up to 4 seconds later. With a *--control-interval* other than the default of
+3 seconds, the time without an answer is between 5 and 10.5 seconds: 5 with an
+interval of 1 second. Agents may be far away: an answer can take almost a
+second, whatever the interval. The test then counts as failed: the command prints the result,
 with the state of each agent, and exits with status 1.
 
 When it is interrupted with Ctrl-C or SIGTERM, *leader* stops the agents, waits for
 outstanding requests until *--drain-timeout*, prints the result and exits with
-status 1. A second time, it exits at once.
+status 1. A second time, it exits at once, but the agents still wait for these
+requests. *POST /stop* on an agent frees it earlier, see *netanvil-cli-agent*(1).
 
-Agents stop by themselves if the leader disappears: after three and a half control
-intervals (10.5 seconds), and then they wait for outstanding requests as well.
+Agents stop by themselves if the leader disappears: after the same time
+without contact (10.5 seconds by default), and then they wait for outstanding requests as well.
 
 # EXAMPLES
 

@@ -20,6 +20,9 @@ pub struct TestResult {
     /// and without the wait for the last responses.
     #[serde(serialize_with = "ser_duration_secs")]
     pub duration: Duration,
+    /// When the last of these requests was sent, in the same time as `duration`.
+    #[serde(skip)]
+    pub last_sent: Duration,
     /// Response time percentiles: from the intended send time to completion,
     /// including any delay inside the client. Only of requests that succeeded;
     /// `None` if none did.
@@ -56,7 +59,8 @@ pub struct TestResult {
     /// Requests that the load generator could not issue.
     pub client_errors: u64,
     /// Requests that were sent or queued, but had no outcome when the drain
-    /// timeout expired. Not part of `total_requests`.
+    /// timeout expired. Not part of `total_requests`. If there are
+    /// `stuck_threads`, this includes everything they have not reported.
     pub abandoned_requests: u64,
     /// Datagrams sent in UDP and DNS tests. 0 for other protocols.
     pub packets_sent: u64,
@@ -72,6 +76,10 @@ pub struct TestResult {
     /// Whether they would have been answered is not known. Each of these
     /// requests is an error of the client.
     pub packets_given_up: u64,
+    /// Replies more than there were requests, in UDP tests that match replies
+    /// by socket. Others like them may have been taken for the reply to a lost
+    /// datagram, which nobody notices.
+    pub packets_surplus: u64,
     /// The fraction of datagrams without a reply, among those that were
     /// answered, lost or given up. `None` if there are none, as in tests of
     /// other protocols.
@@ -96,6 +104,9 @@ pub struct TestResult {
     /// Requests missing in the event log, because it could not be written fast
     /// enough or at all.
     pub event_log_drops: u64,
+    /// Threads that did not stop in time and were left behind. If there are
+    /// any, the result lacks what they did since their last report.
+    pub stuck_threads: usize,
     /// Why this is not the complete result of the test that was asked for. Such
     /// a test has not passed.
     #[serde(rename = "error", skip_serializing_if = "Option::is_none")]
@@ -124,6 +135,7 @@ impl TestResult {
         total: &AggregateMetrics,
         duration: Duration,
         saturation: SaturationInfo,
+        stuck_threads: usize,
         incomplete: Option<String>,
     ) -> Self {
         let counts = total.counts();
@@ -139,6 +151,7 @@ impl TestResult {
             total_errors: counts.errors,
             generator_errors: counts.generator_errors,
             duration,
+            last_sent: Duration::ZERO,
             latency_p50: response(0.50),
             latency_p90: response(0.90),
             latency_p99: response(0.99),
@@ -158,6 +171,7 @@ impl TestResult {
             packets_received: packets.received,
             packets_lost: packets.lost,
             packets_given_up: packets.given_up,
+            packets_surplus: packets.surplus,
             packet_loss: packets.loss(),
             request_rate: counts.requests as f64 / secs,
             error_rate: counts.error_rate(),
@@ -168,6 +182,7 @@ impl TestResult {
             response_header_values: total.header_counts().clone(),
             md5_mismatches: counts.md5_mismatches,
             event_log_drops: counts.event_log_drops,
+            stuck_threads,
             incomplete,
             saturation,
             warnings: Vec::new(),
@@ -184,14 +199,16 @@ impl TestResult {
             received: self.packets_received,
             lost: self.packets_lost,
             given_up: self.packets_given_up,
+            surplus: self.packets_surplus,
         }
     }
 
     /// The generator failed every time, so the target was never involved.
+    /// Slots that nothing was generated for any more may have been abandoned.
     pub(crate) fn generated_nothing(&self) -> bool {
         self.generator_errors > 0
             && self.total_requests == 0
-            && self.abandoned_requests == 0
+            && self.saturation.in_flight_count == 0
             && self.saturation.in_flight_drops == 0
             && self.saturation.backpressure_drops == 0
     }

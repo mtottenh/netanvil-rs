@@ -17,7 +17,10 @@ use h2::Reason;
 use http::{Method, Request, Response};
 use hyper::body::Bytes;
 use netanvil_http::{HttpConfig, HttpExecutor};
-use netanvil_types::{ExecutionError, ExecutionResult, HttpRequestSpec, HttpVersion};
+use netanvil_types::{
+    check_headers, ExecutionError, ExecutionResult, HttpRequestSpec, HttpVersion, Protocol,
+    MAX_HEADERS,
+};
 
 type Reply = SendResponse<Bytes>;
 
@@ -112,7 +115,10 @@ fn requests_wait_for_streams_across_connections() {
         tokio::time::sleep(Duration::from_millis(2)).await;
         ok(reply).await
     };
-    for (method, body) in [(Method::GET, None), (Method::POST, Some(vec![1; 5000]))] {
+    for (method, body) in [
+        (Method::GET, None),
+        (Method::POST, Some(vec![1; 5000].into())),
+    ] {
         let server = Server::new(10, 50, answer);
         block_on(async {
             let executor = executor(20_000);
@@ -268,6 +274,40 @@ fn a_connection_that_answers_some_requests_is_kept() {
         }
     });
     assert_eq!(server.accepted(), 1);
+}
+
+/// The most headers that the configuration accepts, among them a content-length
+/// for the body, over both versions of the protocol.
+#[test]
+fn accepted_headers_can_be_sent() {
+    let mut headers = vec![("content-length".to_string(), "3".to_string())];
+    headers.extend((1..MAX_HEADERS).map(|i| (format!("x-{i}"), "1".to_string())));
+    check_headers(Protocol::Http, &headers, Some(3)).unwrap();
+
+    let h2 = Server::new(10, usize::MAX, |_, reply| ok(reply));
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let log = heads.clone();
+    let h1 = raw_server(move |_, mut stream| {
+        while let Some(head) = read_request(&stream) {
+            log.lock().unwrap().push(head);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        }
+    });
+    block_on(async {
+        let h1_executor = HttpExecutor::with_timeout(Duration::from_secs(10));
+        for (executor, url) in [(executor(10_000), h2.url()), (h1_executor, h1.url())] {
+            let mut spec = get(url);
+            spec.method = Method::POST;
+            spec.body = Some(Bytes::from_static(b"abc"));
+            spec.headers = headers.clone();
+            assert_ok(&send(&executor, spec).await);
+        }
+    });
+    let seen = h2.seen.lock().unwrap();
+    assert_eq!(seen[0].headers().len(), MAX_HEADERS);
+    // The request line, the host and the configured ones.
+    let head = &heads.lock().unwrap()[0];
+    assert_eq!(head.lines().count(), 2 + MAX_HEADERS);
 }
 
 #[test]

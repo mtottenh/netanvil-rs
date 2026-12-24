@@ -9,11 +9,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use netanvil_api::SharedState;
-use netanvil_core::{SendPermit, TestResult, WorkerCommand};
+use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
 use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
 use netanvil_runner::{Hooks, Machine};
-use netanvil_types::{NetAnvilError, NodeId, NodeState, PlannedLoad, SubmissionPolicy, TestConfig};
+use netanvil_types::{
+    NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, PluginLimits, SubmissionPolicy,
+    TestConfig,
+};
 
+use crate::capacity::{self, LoadingThread};
 use crate::progress::Progress;
 
 /// How long metrics stay visible after a test, for the last scrapes.
@@ -40,6 +44,10 @@ pub(crate) struct Node {
     pub test: Option<Test>,
     /// How many tests were started, which numbers them.
     tests_started: u64,
+    /// The most that a test may ask for.
+    pub max_plugin_limits: PluginLimits,
+    /// Threads of earlier tests that were ended while they were loading.
+    abandoned: Vec<LoadingThread>,
 }
 
 /// The latest test.
@@ -49,17 +57,21 @@ pub(crate) struct Test {
     pub owner: Option<Owner>,
     pub phase: TestPhase,
     /// The configuration is still being prepared, and the thread cannot be told
-    /// to stop: a plugin may never finish loading.
+    /// to stop: a plugin may take long to load.
     loading: bool,
+    /// Kept after the test was ended while it was loading.
+    thread: Option<LoadingThread>,
     pub workers: usize,
     pub commands: flume::Sender<WorkerCommand>,
     /// Lets the ready test begin. `None` if it begins by itself.
-    gate: Option<flume::Sender<()>>,
+    gate: Option<flume::Sender<Placement>>,
     /// Sequence number of the last rate command.
     pub last_seq: u64,
     pub progress: Progress,
     /// Why this node ended the test, if it did so on its own account.
     abandoned_because: Option<String>,
+    /// The engine was told to stop.
+    stopping: bool,
     /// Limits of this machine that matter for the test.
     pub warnings: Vec<String>,
     /// Present once finished.
@@ -101,8 +113,22 @@ impl Node {
     pub fn state(&self) -> NodeState {
         match self.active_test() {
             Some(_) => NodeState::Running,
+            None if self.is_blocked() => NodeState::Failed,
             None => NodeState::Idle,
         }
+    }
+
+    /// How many threads of earlier tests are still in the way, at least this long
+    /// after their test. They would take their cores from every other test.
+    fn stuck_threads(&self, since: Duration) -> usize {
+        let latest = self.test.as_ref().and_then(|t| t.thread.as_ref());
+        netanvil_core::leftover_threads(since)
+            + capacity::stuck(self.abandoned.iter().chain(latest))
+    }
+
+    /// Whether the node cannot take a test although it has none.
+    pub fn is_blocked(&self) -> bool {
+        self.active_test().is_none() && self.stuck_threads(THREAD_EXIT_TIMEOUT) > 0
     }
 
     /// The test that occupies this node.
@@ -189,19 +215,36 @@ impl Test {
             return;
         }
         if self.loading {
-            // A leader knows that it has stopped the test. Whoever started one
-            // by hand still waits for it.
-            let error = match self.owner {
-                Some(_) => None,
-                None => Some("stopped before the test started".into()),
-            };
             self.finish(Outcome {
-                error,
+                error: self.stopped_early(),
                 ..Default::default()
             });
         } else {
+            self.stopping = true;
             let _ = self.commands.send(WorkerCommand::Stop);
         }
+    }
+
+    /// End the test for somebody at this node, who may do so whoever has started
+    /// it. If it is ending already, it does not wait for the requests in flight
+    /// any longer. A leader may just repeat a command whose answer was lost, so
+    /// it does not get that from [`stop`](Self::stop).
+    pub fn stop_locally(&mut self) {
+        let ends_already = self.stopping || self.phase == TestPhase::Draining;
+        match self.owner {
+            Some(_) => self.abandon("stopped through the agent's own API"),
+            None => self.stop(),
+        }
+        if ends_already {
+            let _ = self.commands.send(WorkerCommand::StopNow);
+        }
+    }
+
+    /// What to report if the test was stopped before it started. A leader knows
+    /// that it has done so. Whoever started a test by hand still waits for it.
+    fn stopped_early(&self) -> Option<String> {
+        let by_hand = self.owner.is_none();
+        by_hand.then(|| NetAnvilError::StoppedEarly.to_string())
     }
 
     /// Like [`stop`](Self::stop), but the test counts as failed.
@@ -216,11 +259,12 @@ impl Test {
     }
 
     /// Let the ready test begin. False if it is not waiting for that.
-    pub fn begin(&mut self) -> bool {
+    pub fn begin(&mut self, placement: Placement) -> bool {
         if self.phase != TestPhase::Ready {
             return false;
         }
-        let begun = self.gate.take().is_some_and(|gate| gate.send(()).is_ok());
+        let gate = self.gate.take();
+        let begun = gate.is_some_and(|gate| gate.send(placement).is_ok());
         if begun {
             self.phase = TestPhase::Running;
         }
@@ -232,6 +276,8 @@ impl Test {
 pub(crate) enum StartError {
     /// By whom.
     Busy(String),
+    /// Threads of earlier tests are still running.
+    Blocked(String),
     /// The configuration cannot be run on this node.
     Rejected(String),
     /// The configuration is fine but the test did not come up.
@@ -269,6 +315,8 @@ impl Agent {
                 shared_state,
                 test: None,
                 tests_started: 0,
+                max_plugin_limits: capacity::default_plugin_limits(cores),
+                abandoned: Vec::new(),
             })),
             start_timeout,
             policy: SubmissionPolicy::for_agent(None),
@@ -288,6 +336,7 @@ impl Agent {
     pub async fn start(&self, config: TestConfig) -> Result<(), StartError> {
         config.validate()?;
         self.policy.check(&config)?;
+        self.wait_until_free().await;
         let load = config.planned_load();
         let launched = self.launch(config, load, None)?;
         let mut guard = AbandonOnDrop {
@@ -319,6 +368,19 @@ impl Agent {
         });
         tokio::spawn(self.clone().watch_lease(number));
         Ok(())
+    }
+
+    /// Give the threads of earlier tests a chance to end. A test that starts after
+    /// that does not wait again for their CPUs: it is refused if any are left.
+    pub async fn wait_until_free(&self) {
+        let deadline = Instant::now() + THREAD_EXIT_TIMEOUT;
+        let in_the_way = || {
+            let node = self.lock();
+            node.active_test().is_none() && node.stuck_threads(Duration::ZERO) > 0
+        };
+        while in_the_way() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// End test `number` when its lease does.
@@ -390,38 +452,57 @@ impl Agent {
         };
 
         let permit = owner.as_ref().map(|o| o.permit.clone());
-        let (number, shared_state) = {
+        let (number, shared_state, artifacts) = {
             let mut node = self.lock();
             if let Some(test) = node.active_test() {
                 return Err(StartError::Busy(test.describe()));
             }
-            self.policy.create_artifacts(&mut config)?;
+            let stuck = node.stuck_threads(Duration::ZERO);
+            if stuck > 0 {
+                return Err(StartError::Blocked(format!(
+                    "{stuck} threads of earlier tests do not stop, probably because of their \
+                     plugins; restart the agent if this does not change"
+                )));
+            }
             // Override auto-detect with the core count computed at startup: CPU
             // isolation may since have restricted this process to one core.
             if config.num_cores == 0 {
                 config.num_cores = node.cores;
             }
+            capacity::check_plugin_limits(&config, &node.max_plugin_limits, node.cores)
+                .map_err(StartError::Rejected)?;
+            // Last, so that a refused test leaves nothing behind.
+            let artifacts = self.policy.create_artifacts(&mut config)?;
+            let latest = node.test.as_mut().and_then(|test| test.thread.take());
+            node.abandoned.extend(latest);
+            node.abandoned.retain(LoadingThread::is_running);
             node.tests_started += 1;
             node.shared_state = SharedState::new();
             node.shared_state.set_node_id(node.id.0.clone());
-            node.shared_state.set_protocol(config.protocol_kind());
+            node.shared_state.set_test(&config);
             node.test = Some(Test {
                 number: node.tests_started,
                 owner,
                 phase: TestPhase::Preparing,
                 loading: true,
+                thread: None,
                 workers: config.num_cores,
                 commands: command_tx,
                 gate: gate_tx,
                 last_seq: 0,
                 progress: progress.clone(),
                 abandoned_because: None,
+                stopping: false,
                 warnings: Vec::new(),
                 outcome: None,
             });
-            (node.tests_started, node.shared_state.clone())
+            (node.tests_started, node.shared_state.clone(), artifacts)
         };
 
+        let load_timeout = config
+            .plugin
+            .as_ref()
+            .map_or(Duration::ZERO, |plugin| plugin.limits.load_timeout());
         let agent = self.clone();
         let run = move || {
             let (recorder, signals) = (std::rc::Rc::new(progress.recorder()), shared_state.clone());
@@ -451,6 +532,7 @@ impl Agent {
             let begin_run = |warnings: &[String]| match agent.lock().unfinished(number) {
                 Some(test) => {
                     test.loading = false;
+                    test.thread = None;
                     test.warnings = warnings.to_vec();
                     true
                 }
@@ -461,7 +543,11 @@ impl Agent {
             if let Ok(result) = &result {
                 shared_state.complete(result);
             }
-            agent.record_outcome(number, result, &error_tx);
+            // Before anybody knows that they can try again.
+            drop(artifacts);
+            if !agent.record_outcome(number, result, &error_tx) {
+                return;
+            }
             // Gone at once if the next test starts earlier.
             std::thread::sleep(METRICS_LINGER);
             shared_state.reset_metrics();
@@ -469,15 +555,24 @@ impl Agent {
         let spawned = std::thread::Builder::new()
             .name("netanvil-agent-test".into())
             .spawn(run);
-        if let Err(e) = spawned {
-            let error = format!("spawn test thread: {e}");
-            if let Some(test) = self.lock().unfinished(number) {
-                test.finish(Outcome {
-                    error: Some(error.clone()),
-                    ..Default::default()
-                });
+        match spawned {
+            Ok(thread) => {
+                let mut node = self.lock();
+                let test = node.test.as_mut();
+                if let Some(test) = test.filter(|t| t.number == number && t.loading) {
+                    test.thread = Some(LoadingThread::new(thread, load_timeout));
+                }
             }
-            return Err(StartError::Failed(error));
+            Err(e) => {
+                let error = format!("spawn test thread: {e}");
+                if let Some(test) = self.lock().unfinished(number) {
+                    test.finish(Outcome {
+                        error: Some(error.clone()),
+                        ..Default::default()
+                    });
+                }
+                return Err(StartError::Failed(error));
+            }
         }
         Ok(Launched {
             number,
@@ -486,12 +581,13 @@ impl Agent {
         })
     }
 
+    /// False if the test was ended while it was loading.
     fn record_outcome(
         &self,
         number: u64,
         result: netanvil_types::Result<TestResult>,
         error_tx: &flume::Sender<NetAnvilError>,
-    ) {
+    ) -> bool {
         match &result {
             Ok(r) => tracing::info!(
                 total_requests = r.total_requests,
@@ -500,9 +596,15 @@ impl Agent {
             ),
             Err(e) => tracing::error!("test failed: {e}"),
         }
-        let (outcome, error) = match result {
+        let (mut outcome, error) = match result {
             Ok(result) => (
                 Outcome {
+                    error: (result.stuck_threads > 0).then(|| {
+                        format!(
+                            "{} threads did not stop, so the result is incomplete",
+                            result.stuck_threads
+                        )
+                    }),
                     result: Some(result),
                     ..Default::default()
                 },
@@ -517,16 +619,26 @@ impl Agent {
                 Some(e),
             ),
         };
-        if let Some(test) = self.lock().unfinished(number) {
-            if let Some(result) = &outcome.result {
-                test.warnings.clone_from(&result.warnings);
+        let current = match self.lock().unfinished(number) {
+            Some(test) => {
+                test.loading = false;
+                test.thread = None;
+                if matches!(error, Some(NetAnvilError::StoppedEarly)) {
+                    outcome.error = test.stopped_early();
+                }
+                if let Some(result) = &outcome.result {
+                    test.warnings.clone_from(&result.warnings);
+                }
+                test.finish(outcome);
+                true
             }
-            test.finish(outcome);
-        }
+            None => false,
+        };
         // Only now, so that a client told of a failure finds the node idle.
         if let Some(e) = error {
             let _ = error_tx.send(e);
         }
+        current
     }
 }
 

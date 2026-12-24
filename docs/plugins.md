@@ -1,7 +1,12 @@
 # Plugin System
 
-netanvil-rs supports four plugin types for custom request generation, ranging
+netanvil-rs supports several plugin types for custom request generation, ranging
 from zero-overhead declarative configuration to full per-request programmability.
+Lua is the one to start with: LuaJIT compiles the scripts to machine code while they
+run, so that they are easy to write and fast at once.
+
+**New here?** [Write your first plugin](#write-your-first-plugin), step by step, in
+Lua or in WASM.
 
 ## Quick Start
 
@@ -14,43 +19,466 @@ netanvil-cli test --url http://api.example.com --plugin generator.lua
 netanvil-cli test --url dns://8.8.8.8:53 --plugin dns_enumeration.lua
 netanvil-cli test --url tcp://echo-server:7000 --plugin tcp_generator.lua
 
-# WASM: compiled module (Rust, C, Go, etc.) (any protocol)
+# Rhai: per-request scripting, with a syntax like Rust (any protocol)
+netanvil-cli test --url http://api.example.com --plugin generator.rhai
+
+# WASM: compiled module, for example from Rust (any protocol)
 netanvil-cli test --url http://api.example.com --plugin generator.wasm
 
-# Rhai: Rust-native scripting (any protocol)
-netanvil-cli test --url udp://syslog:514 --plugin syslog_generator.rhai --plugin-type rhai
+# JavaScript: V8, only in builds with `--features v8` (any protocol)
+netanvil-cli test --url http://api.example.com --plugin generator.js
 ```
 
-The `--plugin-type` flag accepts `hybrid`, `lua`, `rhai`, or `wasm`. If omitted,
-it is auto-detected from the file extension (`.lua` defaults to per-request Lua,
-`.wasm` to WASM, `.rhai` to Rhai).
+The `--plugin-type` flag accepts `hybrid`, `lua`, `rhai`, `wasm`, or `js`. If
+omitted, it is auto-detected from the file extension (`.lua` defaults to
+per-request Lua, `.rhai` to Rhai, `.wasm` to WASM, `.js` to JavaScript).
+
+`--url` and `--plugin` belong together: the plugin gets the URLs in `init`. An
+HTTP plugin that returns complete URLs of its own can do without `--url`.
 
 The protocol is auto-detected from the `--url` scheme: `http://` or `https://`
 for HTTP, `dns://` for DNS, `tcp://` for TCP, `udp://` for UDP. The plugin's
 `generate()` function must return a table matching the detected protocol (see
 [Multi-Protocol Plugins](#multi-protocol-plugins) below).
 
+---
+
+## Write Your First Plugin
+
+The same plugin in Lua and in WASM: the users of a small shop. Nine requests in
+ten look at an item under `/items/`, the tenth is a `POST` to `/orders` with a
+JSON body, every one names its user in a header, and if the server hands out a
+session token, it is sent back. Both need `netanvil-cli` on your `PATH`; see
+[the README](../README.md) for how to build it.
+
+To try it out, start a web server in a second terminal. Any will do; this one
+comes with Python and prints every request that arrives:
+
+```sh
+python3 -m http.server 8000 --bind 127.0.0.1
+```
+
+It has none of the shop's pages and answers 404 and 501. `--error-threshold 0`
+in the commands below counts those as answers instead of errors. Leave the
+option out against a real server.
+
+### In Lua
+
+Save this as `shop.lua` in an empty directory:
+
+```lua examples/lua-plugin/shop.lua
+-- A first Lua plugin: the users of a small shop.
+--
+-- Nine requests in ten look at an item, the tenth orders one. If the server
+-- hands out a session token, all further requests carry it.
+
+local base  -- the URL of the shop
+local token -- the session token, once the server has sent one
+
+-- Called once on every core, with the values of --url.
+function init(targets)
+    base = targets[1]:gsub("/$", "")
+end
+
+-- Called for every request. Returns the request to send.
+function generate(ctx)
+    local user = ctx.request_id % 1000
+    local item = ctx.request_id % 50
+
+    local headers = { { "X-User", "user-" .. user } }
+    if token then
+        table.insert(headers, { "Authorization", "Bearer " .. token })
+    end
+
+    if ctx.request_id % 10 == 9 then
+        table.insert(headers, { "Content-Type", "application/json" })
+        return {
+            method = "POST",
+            url = base .. "/orders",
+            headers = headers,
+            body = string.format('{"user":%d,"item":%d}', user, item),
+        }
+    end
+
+    return { method = "GET", url = base .. "/items/" .. item, headers = headers }
+end
+
+-- Optional: called with the result of every request.
+function on_response(result)
+    -- Names of response headers are in lower case.
+    local new = result.headers and result.headers["x-session-token"]
+    if new then
+        token = new
+    end
+end
+```
+
+Check it with a few requests on one core:
+
+```sh
+netanvil-cli test --url http://127.0.0.1:8000 --plugin shop.lua --cores 1 --rps 5 --duration 2s --error-threshold 0
+```
+
+The web server shows requests for `/items/0`, `/items/1` and so on, and a
+`POST` to `/orders` as the tenth. The result ends with `PASSED`. Then run the real
+test, against your own server (Python's cannot keep up with it):
+
+```sh
+netanvil-cli test --url http://your-server:8080 --plugin shop.lua --rps 500 --duration 30s
+```
+
+Three mistakes that are easy to make:
+
+1. **Headers as a map.** `headers = { ["X-User"] = "1" }` sends *no* headers, and
+   nothing says so. It has to be a list of pairs: `{ { "X-User", "1" } }`.
+   (Headers that `on_response` receives are a map, by name in lower case.)
+2. **`require`, `io`, `os.getenv`.** Scripts reach
+   [nothing outside of themselves](#limits-and-access). The test does not start:
+   `attempt to call global 'require' (a nil value)`. Build JSON with
+   `string.format`, and put data into the script.
+3. **The wrong shape.** `body` has to be a string, not a table
+   (`'body' must be a string`), and `url` has to be there (`missing 'url'`) and
+   be complete: `base .. "/items"`, not `"/items"`, which fails only when the
+   request is sent, as a client-side failure. What `generate` cannot produce is
+   [counted and logged](#errors), not sent.
+
+To run it on [agents](#distributed-mode), use `leader` with the same options. The
+script only has to exist where the leader runs, but the URL has to be reachable
+from the agents. To try it on one machine, start an agent in another terminal:
+
+```sh
+netanvil-cli agent --listen 127.0.0.1:9090
+```
+
+```sh
+netanvil-cli leader --workers 127.0.0.1:9090 --url http://127.0.0.1:8000 --plugin shop.lua --rps 5 --duration 2s --error-threshold 0
+```
+
+Every core of every agent has its own `token`, and numbers its requests from 0,
+so the same users appear on every agent.
+
+### In WASM, written in Rust
+
+A WASM plugin is more work: it exchanges bytes with the host through its
+[binary interface](#wasm-plugin-1), and has to be compiled. Take it if you need
+Rust crates, or more speed. Once:
+
+```sh
+rustup target add wasm32-wasip1
+```
+
+Then create a library:
+
+```sh
+cargo new --lib shop-plugin
+cd shop-plugin
+```
+
+Replace `Cargo.toml` with
+
+```toml examples/wasm-plugin/Cargo.toml
+[package]
+name = "shop-plugin"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Keeps the crate out of any workspace around it.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+```
+
+and `src/lib.rs` with
+
+```rust examples/wasm-plugin/src/lib.rs
+//! A first WASM plugin: the users of a small shop.
+//!
+//! Nine requests in ten look at an item, the tenth orders one. If the server
+//! hands out a session token, all further requests carry it.
+
+use std::cell::RefCell;
+
+use serde::Serialize;
+
+/// The request to send. The host reads the fields in this order, as postcard
+/// stores no names.
+#[derive(Serialize)]
+struct Request {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+}
+
+/// What `on_response` reads of the data that follows the 40 fixed bytes of a
+/// response: the error and the headers. The body comes after them.
+type ErrorAndHeaders = (Option<String>, Vec<(String, String)>);
+
+/// Everything the plugin keeps between calls.
+struct Plugin {
+    /// The host writes the arguments of a call here.
+    input: Vec<u8>,
+    /// The host reads the request from here.
+    output: Vec<u8>,
+    base: String,
+    token: Option<String>,
+}
+
+thread_local! {
+    // A module runs on a single thread, so there is one of these per instance.
+    static PLUGIN: RefCell<Plugin> = RefCell::new(Plugin {
+        // Never resized, so that its address stays the same.
+        input: vec![0; 65536],
+        output: Vec::new(),
+        base: String::new(),
+        token: None,
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn get_input_buf_ptr() -> *mut u8 {
+    PLUGIN.with_borrow_mut(|plugin| plugin.input.as_mut_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn get_output_buf_ptr() -> *const u8 {
+    PLUGIN.with_borrow(|plugin| plugin.output.as_ptr())
+}
+
+/// Called once, with the values of `--url`. 0 means success.
+#[no_mangle]
+pub extern "C" fn init(input_len: u32) -> u32 {
+    update_targets(input_len)
+}
+
+#[no_mangle]
+pub extern "C" fn update_targets(input_len: u32) -> u32 {
+    PLUGIN.with_borrow_mut(|plugin| {
+        let input = &plugin.input[..input_len as usize];
+        match postcard::from_bytes::<Vec<String>>(input) {
+            Ok(targets) if !targets.is_empty() => {
+                plugin.base = targets[0].trim_end_matches('/').to_string();
+                0
+            }
+            _ => 1,
+        }
+    })
+}
+
+/// Called for every request. Returns the length of the encoded request.
+#[no_mangle]
+pub extern "C" fn generate(_input_len: u32) -> u32 {
+    PLUGIN.with_borrow_mut(|plugin| {
+        // The input begins with the number of the request.
+        let request_id = u64::from_le_bytes(plugin.input[..8].try_into().unwrap());
+        let user = request_id % 1000;
+        let item = request_id % 50;
+
+        let mut headers = vec![("X-User".to_string(), format!("user-{user}"))];
+        if let Some(token) = &plugin.token {
+            headers.push(("Authorization".to_string(), format!("Bearer {token}")));
+        }
+
+        let request = if request_id % 10 == 9 {
+            headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            Request {
+                method: "POST".to_string(),
+                url: format!("{}/orders", plugin.base),
+                headers,
+                body: Some(format!(r#"{{"user":{user},"item":{item}}}"#).into_bytes()),
+            }
+        } else {
+            Request {
+                method: "GET".to_string(),
+                url: format!("{}/items/{item}", plugin.base),
+                headers,
+                body: None,
+            }
+        };
+
+        plugin.output = postcard::to_allocvec(&request).expect("a request can be encoded");
+        plugin.output.len() as u32
+    })
+}
+
+/// Optional: what `on_response` wants to see. 1 = headers, 2 = body.
+#[no_mangle]
+pub extern "C" fn response_config() -> u32 {
+    1
+}
+
+/// Optional: called with the result of every request.
+#[no_mangle]
+pub extern "C" fn on_response(input_len: u32) -> u32 {
+    PLUGIN.with_borrow_mut(|plugin| {
+        let input = &plugin.input[..input_len as usize];
+        // Bit 1 of byte 10 says that headers, body or an error follow.
+        if input[10] & 2 == 0 {
+            return 0;
+        }
+        let Ok((_, headers)) = postcard::from_bytes::<ErrorAndHeaders>(&input[40..]) else {
+            return 1;
+        };
+        for (name, value) in headers {
+            // Names of response headers are in lower case.
+            if name == "x-session-token" {
+                plugin.token = Some(value);
+            }
+        }
+        0
+    })
+}
+```
+
+Build it, check it with the web server from above, and then run it against your
+own server:
+
+```sh
+cargo build --release --target wasm32-wasip1
+netanvil-cli test --url http://127.0.0.1:8000 --plugin target/wasm32-wasip1/release/shop_plugin.wasm --cores 1 --rps 5 --duration 2s --error-threshold 0
+netanvil-cli test --url http://your-server:8080 --plugin target/wasm32-wasip1/release/shop_plugin.wasm --rps 500 --duration 30s
+```
+
+The requests of the check are the same as with Lua, and so is the result.
+
+Three mistakes that are easy to make:
+
+1. **No module, or an incomplete one.** Without `crate-type = ["cdylib"]` there is
+   no `.wasm` file (its name has `_` for `-`). A function without `#[no_mangle]`
+   is not exported: `missing generate: failed to find function export`.
+2. **Panics.** An `unwrap` that fails shows as
+   ``wasm trap: wasm `unreachable` instruction executed``, without the message:
+   output of a module is discarded. The module is then loaded again, so it has
+   forgotten its token and everything else.
+3. **Fields in another order.** [postcard](https://docs.rs/postcard) stores no
+   names. With `url` before `method` in `Request`, every request fails with
+   `invalid HTTP method 'http://...'`.
+
+On agents it runs like the Lua script: give `leader` the `.wasm` file.
+
+---
+
 ## Plugin Types at a Glance
 
-| Capability                        | Hybrid       | Lua (LuaJIT)  | Rhai            | WASM (wasmtime) |
-|-----------------------------------|--------------|----------------|-----------------|-----------------|
-| Protocol support                  | HTTP only    | All | All | All |
-| Per-call overhead                 | ~576ns       | ~2.1us         | ~4.2us          | ~878ns          |
-| Max RPS/core                      | 50K+         | ~40K           | ~20K            | ~100K+          |
-| Conditional logic per request     | No           | Yes            | Yes             | Yes             |
-| Stateful across requests          | Counter only | Yes (globals)  | Yes (scope)     | Yes (globals)   |
-| Dynamic HTTP method per request   | No           | Yes            | Yes             | Yes             |
-| Dynamic headers per request       | No           | Yes            | Yes             | Yes             |
-| Session simulation                | No           | Yes            | Yes             | Yes             |
-| External data (files, tables)     | No           | Yes            | Limited         | Yes             |
-| Language                          | Lua (config) | Lua 5.1        | Rhai (Rust-like)| Any -> WASM     |
-| Sandboxing                        | N/A          | None           | Partial (no I/O)| Full (WASI)     |
-| Debugging                         | Easy         | print() + logs | print() + logs  | Limited         |
+| Capability                      | Hybrid       | Lua           | Rhai          | WASM           | JavaScript    |
+|---------------------------------|--------------|---------------|---------------|----------------|---------------|
+| Protocol support                | HTTP only    | All           | All           | All            | All           |
+| Conditional logic per request   | No           | Yes           | Yes           | Yes            | Yes           |
+| Stateful across requests        | Counter only | Yes (globals) | Yes (globals) | Yes (globals)  | Yes (globals) |
+| Dynamic HTTP method per request | No           | Yes           | Yes           | Yes            | Yes           |
+| Dynamic headers per request     | No           | Yes           | Yes           | Yes            | Yes           |
+| Session simulation              | No           | Yes           | Yes           | Yes            | Yes           |
+| Language                        | Lua (config) | Lua 5.1 or [5.4](#lua-54) | Rhai | Rust, C -> WASM | JavaScript    |
+| Runs as                         | Native code  | Machine code (LuaJIT) | Interpreted | Machine code | Machine code |
+| Confined to its own data        | Yes          | Yes           | Yes           | Yes            | Yes           |
+| Time and memory limits hold for malicious plugins | Memory only | Memory only | Yes, see below | Yes | No |
+| Debugging                       | Easy         | `print` to the log | `print` to the log | Limited | Limited |
+| Availability                    | Always       | Always        | Always        | Always         | `--features v8` |
+
+## Limits and Access
+
+Whoever can submit a test chooses its plugin, so plugins are treated as
+untrusted code. What is guaranteed depends on the runtime:
+
+- **WASM**: a plugin reaches nothing outside of its instance, and all limits
+  hold.
+- **Lua and hybrid**: a plugin reaches nothing outside of its instance, and the
+  memory limit holds. The time limit stops every endless loop and all library
+  functions, but not a script that was built to evade it: a single table
+  operation can take many seconds then, and occupies its core until it is done.
+- **Rhai**: a plugin reaches nothing outside of its instance, and both limits
+  hold. They are checked between the operations of a script, so a single
+  operation can exceed the memory limit for a moment.
+- **JavaScript**: see [below](#javascript).
+
+If a plugin does not stop, the test still ends and its result is kept. All requests
+that these threads did not report count as abandoned. The result has an `error`
+with the number of threads, so the test has not passed, and `test` and `leader` end
+with exit code 1. An agent then refuses new tests until those
+threads have ended, and says so in `/info` and `/status`; if they do not end, it
+has to be restarted.
+
+Every core runs its own instance of the plugin, with these limits:
+
+| Limit | Default | Allowed | CLI option | In the test configuration |
+|-------|---------|---------|------------|---------------------------|
+| Loading: running the script, `init`, `response_config`, `configure` | 10 s | up to 60 s | `--plugin-load-timeout` | `plugin.limits.load_timeout_ms` |
+| One call of `generate`, `on_response` or `update_targets` (not for hybrid plugins, where there are none) | 1 s | up to 10 s | `--plugin-call-timeout` | `plugin.limits.call_timeout_ms` |
+| Memory of the instance | 128 MiB | 16 to 2048 MiB | `--plugin-memory` | `plugin.limits.memory_mb` |
+
+The operator of an agent can lower what tests may ask for with
+`--max-plugin-load-timeout` (default 30 s), `--max-plugin-call-timeout` (5 s) and
+`--max-plugin-memory`. By default, the plugins on all cores together can use half
+of the machine's memory. An agent refuses tests that ask for more.
+
+The memory limit counts what the plugin asks for. The process needs more than that
+for each instance, because memory is handed out in larger pieces: about a third more
+with Lua, and up to half more with a limit of 16 MiB. Allow for that when planning
+the memory of a machine: a limit of 256 MiB on eight cores can take 2.7 GiB.
+
+A single request can be at most an eighth as large as the memory limit.
+
+All but hybrid plugins are loaded twice: once to check them, and then on every core.
+The cores have 30 seconds for that, even if the limit is higher. Agents have 30 seconds
+for both together.
+
+A plugin that exceeds a limit while it is loading fails the start of the test.
+Later, the call is stopped and counts as a [generator error](#errors). What
+happens to the plugin's own state depends on the runtime:
+
+- **Lua**, **Rhai** and **JavaScript** keep it, and the next call goes on with whatever
+  the stopped one left behind. JavaScript that has run out of memory is loaded
+  again with the current targets, and so is a Rhai script that ran out of memory
+  because its variables fill more than half of it.
+- **WASM** modules are always loaded again with the current targets, also after
+  a trap such as a Rust panic.
+
+If loading again fails, all further calls fail.
+
+All the responses that are delivered between two requests share the time limit of
+one call. A failure in `on_response` or `update_targets` is reported in place of
+the next request.
+
+These limits do not cover the compilation of a WASM module. Instead, modules that
+would take more than a few seconds to compile are refused: those of many
+megabytes, with tens of thousands of functions, or with single functions that
+combine very many loops, branches and variables. A process compiles one module at
+a time.
+
+Plugins cannot reach anything outside of their instance:
+
+| Runtime | Available | Not available |
+|---------|-----------|---------------|
+| Lua, hybrid | `string`, `table`, `math`, `bit`, `coroutine`, `os.time`, `os.clock`, `os.date`, `os.difftime`, `print` (to the log, up to 1000 lines) | `io`, the rest of `os`, `require` and `package`, `load`, `loadstring`, `loadfile`, `dofile`, `string.dump`, bytecode, `debug`, `ffi`, `jit`, `getfenv`, `setfenv`, `newproxy` |
+| Lua 5.4 | As above, without `bit`, and with `utf8`, `string.pack` and `table.move` | As above; also `coroutine.close` and the metamethod `__gc` |
+| Rhai | The language and its standard functions, `print` (to the log, up to 1000 lines) | `import`, `eval`, `sleep`, `curry`, closures that capture variables |
+| WASM | WASI clocks and random numbers; empty arguments and environment; output is discarded | Files, sockets, waiting, threads, all imports that are not from WASI |
+| JavaScript | The language itself | Files, network, timers, modules, `WebAssembly`, `SharedArrayBuffer`, `Atomics`, resizable `ArrayBuffer`s |
+
+A plugin's requests can go to any address, not only to the configured targets.
+
+### JavaScript
+
+**JavaScript is not safe for scripts from people you do not trust.** V8 does not
+interrupt all of its built-in functions, and it ends the whole process when a
+single operation needs more memory than it supports. The limits catch mistakes
+but not attacks. An agent therefore refuses JavaScript plugins unless it is
+started with `--allow-js-plugins`.
 
 ## Multi-Protocol Plugins
 
-Plugins are not limited to HTTP. Lua, Rhai, and WASM plugins can generate
-requests for any supported protocol: HTTP, DNS, TCP, UDP, and Redis. The protocol is
+Plugins are not limited to HTTP. All but hybrid plugins can generate requests for
+any supported protocol: HTTP, DNS, TCP, UDP, and Redis. The protocol is
 determined by the `--url` scheme, and the plugin's `generate()` function must
 return a table (or struct) matching that protocol.
 
@@ -70,10 +498,10 @@ table shape to expect from the plugin:
 The same plugin script can only target one protocol per test run. A Lua plugin
 that returns DNS tables will not work if `--url` is `http://...`.
 
-### Return Table Shapes (Lua / Rhai)
+### Return Table Shapes
 
 **HTTP:**
-```lua
+```lua fragment
 return {
     method = "GET",                     -- HTTP method (default: "GET")
     url = "http://example.com/path",    -- full URL (required)
@@ -83,7 +511,7 @@ return {
 ```
 
 **DNS:**
-```lua
+```lua fragment
 return {
     query_name = "www.example.com",     -- domain to query (required)
     query_type = "A",                   -- A, AAAA, MX, CNAME, TXT, NS, SOA, PTR, SRV, ANY (default: --dns-query-type)
@@ -93,21 +521,21 @@ return {
 ```
 
 **TCP:**
-```lua
+```lua fragment
 return {
     payload = "PING\r\n",              -- bytes to send (default: --payload)
 }
 ```
 
 **UDP:**
-```lua
+```lua fragment
 return {
     payload = "PING\r\n",              -- bytes to send (default: --payload)
 }
 ```
 
 **Redis:**
-```lua
+```lua fragment
 return {
     command = "SET",                   -- command name (required)
     args = {"key", "value"},           -- list of strings (optional)
@@ -121,8 +549,9 @@ test configuration (`--url` and CLI flags).
 
 DNS, TCP, UDP and Redis requests go to the `--url` targets in turn. A plugin can
 send a request elsewhere by also returning `target = "HOST:PORT"`. A host name is
-looked up the first time it is used, which blocks that core for the duration of
-the lookup, so prefer IP addresses.
+looked up the first time it is used. That blocks the core, for at most the time
+limit of one call; if the address is not known by then, requests to that name
+fail until it is. Prefer IP addresses.
 
 A target is always one address. If a name has several, the first IPv4 address is
 used, or the first one if there is no IPv4 address. To spread load over all of
@@ -146,12 +575,21 @@ requests and errors of the target: "Not generated" in the results,
 `netanvil_generator_errors_total` in Prometheus. The reason is logged, at a
 decreasing rate if it keeps happening. There is no fallback request.
 
+What this means for the outcome of `test` and `leader`:
+
+| What happens | Exit code |
+|--------------|-----------|
+| The plugin cannot be loaded, exceeds a limit while it is loading, or is refused by an agent | 2 |
+| `generate` fails every time | 1, as there is nothing to judge |
+| `generate` fails or exceeds a limit sometimes | 0. These requests count as failed for `--require`, so `--require 'error-rate < 1'` or `--require 'generator-errors <= 0'` makes it 3 |
+| The plugin does not stop | 1 |
+
 ### Protocol Support by Plugin Type
 
 | Plugin type | HTTP | DNS | TCP | UDP | Redis |
 |-------------|------|-----|-----|-----|-------|
 | Hybrid      | Yes  | No  | No  | No  | No    |
-| Lua (LuaJIT)| Yes  | Yes | Yes | Yes | Yes   |
+| Lua         | Yes  | Yes | Yes | Yes | Yes   |
 | Rhai        | Yes  | Yes | Yes | Yes | Yes   |
 | WASM        | Yes  | Yes | Yes | Yes | Yes   |
 | JavaScript  | Yes  | Yes | Yes | Yes | Yes   |
@@ -163,11 +601,85 @@ they all accept the same fields.
 
 ### Distributed Mode
 
-In distributed mode, the leader embeds the plugin script/module in the test
-configuration sent to agents. Each agent instantiates the plugin locally and
-uses it to generate requests for whatever protocol the test targets. No special
-configuration is needed — if the plugin works in standalone mode, it works in
-distributed mode.
+All types of plugins run on agents too, with the protocols in the table above. The
+leader sends the plugin along with the test, so the file only has to exist where the
+leader is started. `leader` has the same options for plugins as `test`:
+
+```bash
+netanvil-cli leader --workers agent1:9090,agent2:9090 \
+  --agent-token-file netanvil.token \
+  --url http://api.example.com --plugin generator.lua \
+  --rps 20000 --duration 60s
+```
+
+In a test for a leader daemon (`POST /tests`), `source` is the file in Base64, and
+`plugin_type` is `Hybrid`, `Lua`, `Rhai`, `Wasm` or `Js`:
+
+```json TestSpec
+{
+  "targets": ["http://api.example.com"],
+  "duration": "60s",
+  "rate": { "type": "Static", "rps": 20000 },
+  "plugin": {
+    "plugin_type": "Rhai",
+    "source": "Zm4gZ2VuZXJhdGUoY3R4KSB7ICN7IHVybDogdGFyZ2V0c1swXSB9IH0=",
+    "limits": { "call_timeout_ms": 500 }
+  }
+}
+```
+
+A plugin that works in a local test can still be refused by an agent, or behave
+differently there:
+
+|                         | Local test | Agent |
+|-------------------------|------------|-------|
+| JavaScript              | Needs a build with `--features v8` | Also needs `--allow-js-plugins` |
+| Version of Lua          | That of the build | That of the agent's build |
+| `--plugin-load-timeout` | Up to 60 s | Up to 30 s, or `--max-plugin-load-timeout` |
+| `--plugin-call-timeout` | Up to 10 s | Up to 5 s, or `--max-plugin-call-timeout` |
+| `--plugin-memory`       | Up to 2048 MiB | Up to a share of the memory, or `--max-plugin-memory` |
+| Time to load the plugin [twice](#limits-and-access) | 30 s for the second time | 30 s for both |
+| `update_targets`        | Called after `PUT /targets` | Only called after `PUT /targets` on the agent itself. A leader cannot change the targets of a running test |
+
+If an agent refuses the plugin, the test does not start on the others either, and the
+leader shows which agent it was and why.
+
+Every core of every agent has its own instance of the plugin, and these know nothing of
+each other. What to consider when writing one:
+
+- **State** is not shared. Variables, counters and pools exist once for each instance.
+  On two agents with four cores each, eight instances begin with the first user of a
+  pool. An instance only counts its own requests and only gets the responses to
+  those. If requests should change at the same time everywhere, use the time instead
+  of a counter, for example `os.time()`. The clocks of the agents have to agree then.
+- **IDs** repeat. `ctx.request_id` and `ctx.core_id` start at 0 on every agent, and so
+  do `{request_id}`, `{core_id}` and `{seq}` of hybrid plugins. Nothing tells a plugin
+  which agent it runs on. Where IDs have to be unique in the whole test, add a random
+  number:
+
+  ```lua
+  local instance = string.format("%08x", math.random(0, 2^32 - 1))
+
+  function generate(ctx)
+      return {
+          url = "http://api.example.com/",
+          headers = {{"X-Request-ID", instance .. "-" .. ctx.request_id}},
+      }
+  end
+  ```
+
+- **Random numbers** differ between all instances in Lua, JavaScript and WASM. In
+  hybrid plugins, `configure` runs once for each agent, so a random number in a
+  pattern differs between agents but not between their cores. A script that calls
+  `math.randomseed` with a fixed value or `ctx.core_id` sends the same requests from
+  all agents. Rhai has no random numbers, so the agents send the same there.
+- **Files** cannot be read by any plugin, on whatever machine. Data such as a pool of
+  users has to be in the script.
+- **Names** of targets are looked up by every agent itself, and `localhost` is its own
+  machine.
+
+What a plugin prints, and why it failed to generate a request, is in the log of the
+agent. The leader only shows the number of generator errors.
 
 ---
 
@@ -176,7 +688,7 @@ distributed mode.
 The hybrid plugin is the **fastest** option but is **HTTP-only**. A Lua script
 runs **once** at setup to produce a declarative `GeneratorConfig`. The hot path
 then executes in pure native Rust — no scripting engine is invoked per request.
-For DNS, TCP, or UDP protocols, use Lua, Rhai, or WASM plugins instead.
+For DNS, TCP, or UDP protocols, use Lua or WASM plugins instead.
 
 ### What It Can Do
 
@@ -227,13 +739,15 @@ netanvil-cli test --url http://api.example.com \
 
 This generates requests like:
 ```
-POST /users/42?          {"id":42,"seq":0,"core":0}
-POST /users/43?          {"id":43,"seq":1,"core":0}
-POST /users/44?          {"id":44,"seq":2,"core":0}
-POST /items/3?           {"id":45,"seq":3,"core":0}    <- weight 1:3 ratio
+POST /users/42           {"id":42,"seq":0,"core":0}
+POST /users/43           {"id":43,"seq":1,"core":0}
+POST /items/2            {"id":44,"seq":2,"core":0}    <- one in four
+POST /users/45           {"id":45,"seq":3,"core":0}
 ```
 
-75% of requests hit `/users`, 25% hit `/items`. All use POST with the same
+Weights are relative and can be any positive numbers. The patterns alternate in a
+fixed order that keeps to the proportions at all times. 75% of requests hit
+`/users`, 25% hit `/items`. All use POST with the same
 headers. The body varies only through placeholder expansion.
 
 ### Where Hybrid Falls Short
@@ -249,9 +763,52 @@ Hybrid cannot do any of these. You need Lua or WASM.
 
 ## Lua Plugin (LuaJIT)
 
-The Lua plugin runs a `generate(ctx)` function **on every request**. It has
-full access to Lua's standard library, can maintain arbitrary state, and can
-implement complex request generation logic.
+The Lua plugin runs a `generate(ctx)` function **on every request**. It can
+maintain arbitrary state and implement complex request generation logic.
+The language is Lua 5.1 with the extensions of LuaJIT, such as the `bit` library.
+
+LuaJIT compiles the parts of a script that run often to machine code. That makes
+Lua a choice for more than putting strings together: a script can compute hashes,
+checksums or random distributions for every request. The time limit applies to
+compiled code as well, on agents as in local tests:
+
+| Generator | LuaJIT | The same, interpreted |
+|-----------|--------|-----------------------|
+| Counter in the URL                               | 1.0 us | 1.1 us  |
+| `api_load_test.lua`: URL, JSON body, three headers | 2.5 us | 2.7 us  |
+| `session_generator.lua`: login, browse, buy      | 4.3 us | 5.4 us  |
+| Strings: `format`, `gsub`, `concat` in a loop    | 3.2 us | 4.5 us  |
+| SHA-256 of 256 bytes, written in Lua             | 4.3 us | 57 us   |
+| Loop with 100,000 iterations                     | 54 us  | 1029 us |
+
+The times are for one request, including its conversion for the executor. They
+are the best of several runs on a shared virtual machine; busy runs took up to
+twice as long.
+
+Because of the limits, two things are slower than in LuaJIT itself:
+
+- **Pattern functions on long strings.** The native `find`, `match`, `gmatch` and
+  `gsub` cannot be interrupted. They are used where they are quick: for strings of up
+  to 100,000 bytes, or 2,000 bytes if the pattern has one repetition (`*`, `+`,
+  `-`, `?`, `%b`), and fewer with more of them. Beyond that, and for `gsub` with a
+  function or a table with a metatable, slower replacements take over. `gsub` takes
+  4 to 7 times as long then. Fill in a large template with several calls for its
+  parts, or split it once and use `table.concat`.
+- **Tables that a loop creates and drops again.** LuaJIT can often do without
+  creating them, but would not survive running out of memory then, so this is
+  switched off. Each such table costs about 0.15 us. Only scripts that create very
+  many for each request notice: a loop that adds up 100 vectors with a new table for
+  each sum takes about 16 us instead of 1.5 us. Reuse tables, or use local variables.
+
+A script that exceeds the memory limit gets an error, which it can catch. The
+garbage collector and the compiler of LuaJIT may exceed the limit for a moment,
+because they do not cope with errors: by at most about a sixth of the limit and
+the size of one compiled trace. The compiled code itself does not count. It is at most
+512 KiB for each instance.
+
+LuaJIT has to be built with the options and the additional code in
+`third_party/luajit-src`. With MSVC that is not possible, and the build says so;
+Lua 5.4 can be used there.
 
 ### What It Can Do (Beyond Hybrid)
 
@@ -262,15 +819,34 @@ implement complex request generation logic.
 - **External data at init**: load user pools, URL lists, or test data from
   tables defined in the script
 - **String manipulation**: format, concatenate, pattern-match on URLs and bodies
-- **Math/randomness**: Lua's `math.random()` for probabilistic workloads
+- **Math/randomness**: Lua's `math.random()` for probabilistic workloads. Every
+  core starts with a different random seed. A script that calls
+  `math.randomseed` itself, for repeatable runs, should include `ctx.core_id`;
+  otherwise all cores send the same requests. With several agents, they still do on
+  [every agent](#distributed-mode)
 
 ### Limitations
 
-- **No filesystem/network access at runtime** (by convention — Lua _can_ do
-  this but it would block the hot path and destroy performance)
+- **No filesystem or network access**: see [Limits and Access](#limits-and-access)
 - **No true parallelism**: each core gets its own Lua VM; they don't share state
-- **~2.1us overhead per call**: 10x slower than hybrid, but still well within
-  the 20us budget at 50K RPS
+- **More overhead per request than hybrid and WASM**: see [Performance](#performance)
+
+### Lua 5.4
+
+A build can contain Lua 5.4 in place of LuaJIT, for scripts that need its integers,
+bitwise operators or `utf8` library:
+
+```bash
+cargo build --release --no-default-features --features lua54
+```
+
+`lua` and `hybrid` plugins then run in Lua 5.4, with the same functions, limits and
+restrictions. A program cannot contain both, because they define the same C
+functions, and all agents of a test should be built alike. Lua 5.4 only
+interprets: typical generators take 1 to 3.5 times as long as in LuaJIT, and the loop
+above 19 times. Scripts written for LuaJIT may need changes, because there is no
+`bit` library, no `unpack` (it is `table.unpack`), and `/` always yields a float:
+`"/item/" .. 4 / 2` is `/item/2.0`. The integer division is `//`.
 
 ### Example: Session Simulation with User Pool
 
@@ -278,16 +854,23 @@ This example demonstrates capabilities that are **impossible** with the hybrid
 plugin: rotating user IDs, conditional HTTP methods, dynamic auth headers, and
 multi-step session flows.
 
-```lua
--- session_generator.lua
--- Simulates realistic user sessions: login -> browse -> purchase
+```lua crates/netanvil-plugin/examples/scripts/session_generator.lua
+-- Session simulation generator for netanvil-rs.
+--
+-- Demonstrates capabilities IMPOSSIBLE with the hybrid plugin:
+-- - Mixed HTTP methods (GET/POST) based on conditional logic
+-- - Per-user Authorization headers rotating through a user pool
+-- - Multi-step session flows (login -> browse -> purchase)
+-- - Dynamic URL paths computed from internal state
+--
+-- Usage:
+--   netanvil-cli test --url http://api.example.com --plugin session_generator.lua
 
 local targets = {}
 local counter = 0
 
 -- State that persists across calls (per-core, not shared between cores)
 local user_pool = {}
-local session_step = {}  -- tracks where each "session" is in its flow
 
 function init(target_list)
     targets = target_list
@@ -325,7 +908,6 @@ function generate(ctx)
         )
     elseif roll <= 7 then
         -- Step 2: Browse products (GET) -- no body
-        -- Dynamic path based on state: IMPOSSIBLE in hybrid.
         local product_id = (counter * 7 + user.id) % 50000
         method = "GET"
         path = "/api/v1/products/" .. product_id
@@ -350,13 +932,15 @@ function generate(ctx)
             {"Content-Type", "application/json"},
             -- Dynamic per-user auth header: IMPOSSIBLE in hybrid.
             {"Authorization", "Bearer " .. user.token},
-            -- Per-request correlation ID
             {"X-Request-ID", tostring(ctx.request_id)},
-            -- Custom header with computed value
             {"X-Session-Step", tostring(roll)},
         },
         body = body
     }
+end
+
+function update_targets(new_targets)
+    targets = new_targets
 end
 ```
 
@@ -364,16 +948,6 @@ end
 netanvil-cli test --url http://api.example.com \
   --plugin session_generator.lua \
   --rps 40000 --duration 120s --cores 4
-```
-
-This generates a realistic mixed workload:
-```
-POST /api/v1/auth/login        Authorization: Bearer tok-00007a69  {"username":"user-1",...}
-GET  /api/v1/products/3847     Authorization: Bearer tok-0000f4d2  (no body)
-GET  /api/v1/products/9182     Authorization: Bearer tok-00016e3b  (no body)
-POST /api/v1/orders            Authorization: Bearer tok-0001e7a4  {"user_id":4,...}
-GET  /api/v1/products/22491    Authorization: Bearer tok-000260d9  (no body)
-...
 ```
 
 **Key things hybrid cannot do here:**
@@ -389,19 +963,36 @@ Lua plugins work with non-HTTP protocols too. This example generates DNS queries
 across a set of subdomains with weighted query type distribution — useful for
 testing DNS server performance under varied query patterns.
 
-```lua
--- dns_enumeration.lua
--- Usage: netanvil-cli test --url dns://8.8.8.8:53 --plugin dns_enumeration.lua
+```lua crates/netanvil-plugin/examples/scripts/dns_enumeration.lua
+-- dns_enumeration.lua: DNS subdomain enumeration load test
+--
+-- Generates DNS queries across a configurable set of subdomains and query
+-- types. Useful for testing DNS server performance under varied query
+-- patterns — authoritative servers, resolvers, or caching layers.
+--
+-- The plugin cycles through subdomain prefixes and query types, producing
+-- a realistic mix of A, AAAA, MX, and TXT lookups across the domain space.
+--
+-- Usage:
+--   netanvil-cli test --url dns://8.8.8.8:53 --plugin dns_enumeration.lua
 
 local counter = 0
 
+-- Subdomain prefixes to cycle through. Edit for your test scenario.
 local subdomains = {
     "www", "api", "cdn", "mail", "smtp", "imap", "ns1", "ns2",
     "staging", "dev", "beta", "auth", "login", "dashboard",
     "static", "assets", "media", "img", "video", "docs",
+    "status", "metrics", "grafana", "kibana", "elastic",
+    "db", "redis", "cache", "queue", "worker",
 }
 
-local domains = { "example.com", "example.org", "example.net" }
+-- Base domains to query against.
+local domains = {
+    "example.com",
+    "example.org",
+    "example.net",
+}
 
 -- Query type distribution: realistic mix weighted toward A records.
 local query_types = {
@@ -428,6 +1019,7 @@ end
 function generate(ctx)
     counter = counter + 1
 
+    -- Select subdomain and domain via round-robin
     local sub = subdomains[((counter - 1) % #subdomains) + 1]
     local domain = domains[((counter - 1) % #domains) + 1]
     local fqdn = sub .. "." .. domain
@@ -457,407 +1049,111 @@ netanvil-cli test --url dns://8.8.8.8:53 \
   --rps 20000 --duration 60s --cores 4
 ```
 
-This generates a varied DNS workload:
-```
-A     www.example.com         RD=1  DO=0
-AAAA  api.example.org         RD=1  DO=0
-A     cdn.example.net         RD=1  DO=0
-MX    mail.example.com        RD=1  DO=0
-A     smtp.example.org        RD=1  DO=0
-TXT   imap.example.net        RD=1  DO=0
-```
-
 The plugin returns DNS-shaped tables instead of HTTP-shaped ones. The `--url
 dns://...` scheme tells netanvil-rs to use the DNS executor, and the plugin's
 return table is interpreted as `{query_name, query_type, recursion, dnssec}`.
 
 ---
 
+## Rhai Plugin
+
+[Rhai](https://rhai.rs/book/) is a scripting language with a syntax like that of
+Rust. The functions are the same as in Lua. `targets` (the URLs) and `counter`
+(0 at first) exist from the start:
+
+```rhai
+let paths = ["/users", "/items"];
+
+fn generate(ctx) {
+    let url = targets[counter % targets.len()] + paths[counter % paths.len()];
+    counter += 1;
+    #{ method: "GET", url: url, headers: [["X-Request-ID", "" + ctx.request_id]] }
+}
+```
+
+- Variables that are declared outside of functions keep their values between calls.
+  `generate`, `on_response` and the other functions that are called from outside can
+  use and change them. Functions that those call cannot, and need arguments.
+- Closures cannot capture variables.
+- Rhai interprets its scripts and is by far the slowest runtime for computations:
+  the loop in the [comparison above](#lua-plugin-luajit) takes 15 ms.
+- A string can be as long as 1/64 of the memory limit (2 MiB by default). Arrays,
+  maps and blobs can have 10,000 elements, including those of nested ones, so
+  binary payloads are limited to 10,000 bytes. A script can be 1 MiB long.
+- `on_response` gets the body as a string. Bytes that are not UTF-8 are replaced.
+
+---
+
 ## WASM Plugin
 
-The WASM plugin loads a pre-compiled WebAssembly module and calls its
-`generate()` function on every request. The module can be written in **any
-language** that compiles to WASM (Rust, C, C++, Go, AssemblyScript, Zig).
+The WASM plugin loads a compiled WebAssembly module and calls its `generate()`
+function on every request. [Write Your First Plugin](#in-wasm-written-in-rust)
+shows how to write one in Rust. Other languages work if they produce a core
+module with the [exports and the binary layout](#wasm-plugin-1), that imports
+nothing but WASI and needs no start-up call:
 
-### What It Can Do (Beyond Lua)
+- **Rust** is what the examples and tests use, built for `wasm32-wasip1`.
+- **C** works when built without the standard library
+  (`clang --target=wasm32 -nostdlib -Wl,--no-entry`); this has been tried once
+  by hand, and is not tested.
+- **Go** does not work: its modules have to be started with `_initialize`, which
+  the host does not call, and trap at once.
+- Other languages have not been tried.
 
-Everything Lua can do, plus:
+### When to Use It Instead of Lua
 
-- **Any language**: write plugins in Rust, C, Go, AssemblyScript — not just Lua
-- **Full sandboxing**: WASM runs in an isolated memory space with no host access
-  unless explicitly granted. Safe for untrusted plugins.
-- **Compiled performance**: complex logic (crypto, compression, parsing) runs
-  at near-native speed inside the WASM VM
-- **Deterministic execution**: no GC pauses, no JIT warmup surprises
-- **Large data structures**: WASM linear memory can hold hash maps, bloom
-  filters, or pre-computed lookup tables efficiently
-- **Library ecosystem**: use any Rust/C library that compiles to wasm32-wasip1
+- **Rust crates** that compile to `wasm32-wasip1`: cryptography, serialization,
+  compression
+- **Compiled speed** without a garbage collector
+- **Large data structures** in linear memory, up to `--plugin-memory`
 
 ### Limitations
 
 - **Harder development workflow**: write code, compile to `.wasm`, then load
-- **Debugging is harder**: no `print()` equivalent without WASI stdout wiring
-- **Binary protocol overhead**: ~878ns per call (postcard encoding + WASM call transitions)
-- **Binary size**: ~40KB for a minimal plugin (includes allocator and postcard)
+- **Debugging is harder**: output of the module is discarded
+- **Binary size**: about 50 KB for the examples (with allocator and postcard)
 
-### Example: HMAC-Signed Requests with Bloom Filter Dedup
+### Example: Signed Requests
 
-This example demonstrates capabilities that are **difficult or impossible in
-Lua**: cryptographic HMAC signing, a bloom filter for deduplication, and
-leveraging Rust's full standard library and crate ecosystem.
+[`examples/wasm-plugin-hmac`](../examples/wasm-plugin-hmac) signs the body of
+every request with HMAC-SHA256, using the `hmac` and `sha2` crates. Its exports
+are those of the first plugin; what differs is the signing:
 
-```rust
-// wasm_generator/src/lib.rs
-// Compile: cargo build --target wasm32-wasip1 --release
-//
-// This generator:
-// 1. Produces unique request IDs using a bloom filter (avoids duplicates)
-// 2. Signs each request body with HMAC-SHA256
-// 3. Implements a state machine for multi-phase load testing
-//
-// These capabilities are difficult in Lua (no crypto stdlib, no bloom filter)
-// and impossible in hybrid mode.
-
-use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-
-/// 24-byte context received from the host via shared memory.
-/// Must match the host's RawContext layout exactly.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct RawContext {
-    request_id: u64,
-    core_id: u32,
-    flags: u8,       // bit 0: is_sampled, bit 1: has_session_id
-    _pad: [u8; 3],
-    session_id: u64,
+```rust examples/wasm-plugin-hmac/src/lib.rs part
+/// The HMAC-SHA256 of the message, in hex.
+fn sign(key: &[u8], message: &[u8]) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes keys of any length");
+    mac.update(message);
+    let tag = mac.finalize().into_bytes();
+    tag.iter().map(|byte| format!("{byte:02x}")).collect()
 }
-const _: () = assert!(core::mem::size_of::<RawContext>() == 24);
+```
 
-#[derive(Serialize)]
-struct HttpRequestSpec {
-    method: String,
-    url: String,
-    headers: Vec<(String, String)>,
-    body: Option<Vec<u8>>,
-}
+and its use in `generate`:
 
-// --- Bloom filter for request deduplication ---
-
-struct BloomFilter {
-    bits: Vec<u64>,
-    num_hashes: usize,
-}
-
-impl BloomFilter {
-    fn new(size_bits: usize, num_hashes: usize) -> Self {
-        Self {
-            bits: vec![0u64; (size_bits + 63) / 64],
-            num_hashes,
-        }
-    }
-
-    fn insert(&mut self, item: u64) {
-        for i in 0..self.num_hashes {
-            let hash = self.hash(item, i as u64);
-            let idx = hash as usize % (self.bits.len() * 64);
-            self.bits[idx / 64] |= 1 << (idx % 64);
-        }
-    }
-
-    fn might_contain(&self, item: u64) -> bool {
-        for i in 0..self.num_hashes {
-            let hash = self.hash(item, i as u64);
-            let idx = hash as usize % (self.bits.len() * 64);
-            if self.bits[idx / 64] & (1 << (idx % 64)) == 0 {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn hash(&self, item: u64, seed: u64) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        item.hash(&mut hasher);
-        seed.hash(&mut hasher);
-        hasher.finish()
-    }
-}
-
-// --- Simple HMAC-SHA256 (using basic hash, not cryptographic in this example) ---
-
-fn hmac_sign(key: &[u8], message: &[u8]) -> String {
-    let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
-    message.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
-}
-
-// --- Test phases ---
-
-#[derive(Clone, Copy)]
-enum Phase {
-    Warmup,     // gentle ramp: only GETs
-    Steady,     // mixed read/write
-    Spike,      // burst of writes to stress the system
-}
-
-// --- Global state ---
-
-static mut COUNTER: u64 = 0;
-static mut TARGETS: Vec<String> = Vec::new();
-static mut OUTPUT_BUF: Vec<u8> = Vec::new();
-static mut INITIALIZED: bool = false;
-static mut BLOOM: Option<BloomFilter> = None;
-static mut PHASE_THRESHOLDS: (u64, u64) = (1000, 5000); // warmup until 1K, spike at 5K
-static mut SIGNING_KEY: Vec<u8> = Vec::new();
-
-const INPUT_BUF_SIZE: usize = 65536;
-static mut INPUT_BUF: [u8; INPUT_BUF_SIZE] = [0u8; INPUT_BUF_SIZE];
-
-#[no_mangle]
-pub extern "C" fn get_input_buf_ptr() -> *mut u8 {
-    unsafe { INPUT_BUF.as_mut_ptr() }
-}
-
-#[no_mangle]
-pub extern "C" fn get_output_buf_ptr() -> *const u8 {
-    unsafe { OUTPUT_BUF.as_ptr() }
-}
-
-#[no_mangle]
-pub extern "C" fn init(input_len: u32) -> u32 {
-    unsafe {
-        let input = &INPUT_BUF[..input_len as usize];
-        match postcard::from_bytes::<Vec<String>>(input) {
-            Ok(targets) => {
-                TARGETS = targets;
-                COUNTER = 0;
-                INITIALIZED = true;
-                // 1M-bit bloom filter, 3 hash functions
-                BLOOM = Some(BloomFilter::new(1_000_000, 3));
-                SIGNING_KEY = b"netanvil-rs-test-key-2024".to_vec();
-                0
-            }
-            Err(_) => 1,
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn generate(input_len: u32) -> u32 {
-    unsafe {
-        if !INITIALIZED || TARGETS.is_empty() {
-            return 0;
-        }
-
-        // Read 24-byte binary context directly (zero deserialization).
-        if (input_len as usize) < core::mem::size_of::<RawContext>() {
-            return 0;
-        }
-        let ctx = &*(INPUT_BUF.as_ptr() as *const RawContext);
-
-        COUNTER += 1;
-        let counter = COUNTER;
-
-        // Determine test phase based on request count.
-        // This kind of state machine is impossible in hybrid mode.
-        let phase = if counter < PHASE_THRESHOLDS.0 {
-            Phase::Warmup
-        } else if counter >= PHASE_THRESHOLDS.1 {
-            Phase::Spike
-        } else {
-            Phase::Steady
+```rust examples/wasm-plugin-hmac/src/lib.rs part
+        let body = format!(r#"{{"order":{request_id}}}"#);
+        let request = Request {
+            method: "POST".to_string(),
+            url: format!("{}/orders", plugin.base),
+            headers: vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("X-Signature".to_string(), sign(KEY, body.as_bytes())),
+            ],
+            body: Some(body.into_bytes()),
         };
-
-        // Generate a unique entity ID, checking bloom filter for collisions.
-        // Lua has no bloom filter; you'd need to maintain a huge table.
-        let bloom = BLOOM.as_mut().unwrap();
-        let mut entity_id = (counter * 31 + ctx.core_id as u64 * 1_000_000) % 10_000_000;
-        while bloom.might_contain(entity_id) {
-            entity_id = entity_id.wrapping_add(1);
-        }
-        bloom.insert(entity_id);
-
-        let (method, path, body_str) = match phase {
-            Phase::Warmup => {
-                // Warmup: only reads
-                ("GET", format!("/api/v1/entities/{entity_id}"), None)
-            }
-            Phase::Steady => {
-                // Steady: 70% reads, 30% writes
-                if counter % 10 < 7 {
-                    ("GET", format!("/api/v1/entities/{entity_id}"), None)
-                } else {
-                    let body = format!(
-                        r#"{{"entity_id":{entity_id},"value":"data-{counter}","core":{}}}"#,
-                        ctx.core_id
-                    );
-                    ("PUT", format!("/api/v1/entities/{entity_id}"), Some(body))
-                }
-            }
-            Phase::Spike => {
-                // Spike: 90% writes to stress the write path
-                let body = format!(
-                    r#"{{"entity_id":{entity_id},"burst":true,"seq":{counter}}}"#
-                );
-                ("POST", "/api/v1/entities".to_string(), Some(body))
-            }
-        };
-
-        // HMAC-sign the body (or path for GETs).
-        // Crypto is natural in Rust/WASM; very painful in Lua.
-        let sign_payload = body_str.as_deref().unwrap_or(&path);
-        let signature = hmac_sign(&SIGNING_KEY, sign_payload.as_bytes());
-
-        let target_idx = (counter as usize) % TARGETS.len();
-        let url = format!("{}{}", TARGETS[target_idx], path);
-
-        let mut headers = vec![
-            ("Content-Type".to_string(), "application/json".to_string()),
-            ("X-Request-ID".to_string(), format!("{}", ctx.request_id)),
-            // HMAC signature header: trivial in Rust, painful in Lua
-            ("X-Signature".to_string(), signature),
-            // Phase indicator for server-side analysis
-            ("X-Test-Phase".to_string(), match phase {
-                Phase::Warmup => "warmup",
-                Phase::Steady => "steady",
-                Phase::Spike  => "spike",
-            }.to_string()),
-        ];
-
-        if let Some(ref body) = body_str {
-            headers.push(("Content-Length".to_string(), body.len().to_string()));
-        }
-
-        let spec = HttpRequestSpec {
-            method: method.to_string(),
-            url,
-            headers,
-            body: body_str.map(|s| s.into_bytes()),
-        };
-
-        OUTPUT_BUF = postcard::to_allocvec(&spec).unwrap_or_default();
-        OUTPUT_BUF.len() as u32
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn update_targets(input_len: u32) -> u32 {
-    unsafe {
-        let input = &INPUT_BUF[..input_len as usize];
-        match postcard::from_bytes::<Vec<String>>(input) {
-            Ok(targets) if !targets.is_empty() => { TARGETS = targets; 0 }
-            _ => 1,
-        }
-    }
-}
 ```
 
-```bash
-# Compile once
-cd wasm_generator && cargo build --target wasm32-wasip1 --release
-
-# Run
-netanvil-cli test --url http://api.example.com \
-  --plugin target/wasm32-wasip1/release/wasm_generator.wasm \
-  --rps 35000 --duration 300s --cores 8
+```sh
+cargo build --release --target wasm32-wasip1 --manifest-path examples/wasm-plugin-hmac/Cargo.toml
+netanvil-cli test --url http://api.example.com --plugin examples/wasm-plugin-hmac/target/wasm32-wasip1/release/signed_requests_plugin.wasm --rps 1000 --duration 30s
 ```
 
-This generates a phased workload:
-```
-Phase: warmup (requests 0-999)
-  GET  /api/v1/entities/31       X-Signature: a1b2c3...  X-Test-Phase: warmup
+A key in a module can be read by whoever has the module, and leaders send modules
+to their agents. Use keys that are made for tests.
 
-Phase: steady (requests 1000-4999)
-  GET  /api/v1/entities/8847     X-Signature: d4e5f6...  X-Test-Phase: steady
-  GET  /api/v1/entities/12003    X-Signature: 78a9b0...  X-Test-Phase: steady
-  PUT  /api/v1/entities/15291    X-Signature: c1d2e3...  X-Test-Phase: steady
-                                 {"entity_id":15291,"value":"data-1502",...}
-
-Phase: spike (requests 5000+)
-  POST /api/v1/entities          X-Signature: f4a5b6...  X-Test-Phase: spike
-                                 {"entity_id":19847,"burst":true,"seq":5001}
-```
-
-**Key things only WASM can do well here:**
-- Bloom filter for deduplication (Lua would need a huge table, hybrid impossible)
-- HMAC signing of request bodies (no crypto in Lua stdlib)
-- Multi-phase state machine with different read/write ratios per phase
-- Written in Rust with full access to `std` and crate ecosystem
-- Sandboxed: the plugin cannot access the host filesystem or network
-
-### Building a WASM Plugin from Scratch
-
-A minimal template is provided at `examples/wasm-plugin/`. To create your own:
-
-**1. Create a new crate:**
-
-```bash
-cargo new --lib my-plugin
-cd my-plugin
-```
-
-**2. Configure `Cargo.toml`:**
-
-```toml
-[lib]
-crate-type = ["cdylib"]
-
-[dependencies]
-serde = { version = "1", features = ["derive"] }
-postcard = { version = "1", default-features = false, features = ["alloc"] }
-
-[profile.release]
-opt-level = "s"
-lto = true
-```
-
-**3. Implement the required exports in `src/lib.rs`:**
-
-Your module must export five C-ABI functions: `get_input_buf_ptr`,
-`get_output_buf_ptr`, `init`, `generate`, and `update_targets`. See the
-template at `examples/wasm-plugin/src/lib.rs` for the full implementation.
-
-The key function is `generate()`:
-
-```rust
-#[no_mangle]
-pub extern "C" fn generate(input_len: u32) -> u32 {
-    unsafe {
-        // Read 24-byte binary context (zero deserialization).
-        let ctx = &*(INPUT_BUF.as_ptr() as *const RawContext);
-
-        // Build your request spec.
-        let spec = HttpRequestSpec {
-            method: "GET".to_string(),
-            url: format!("{}?id={}", TARGETS[0], ctx.request_id),
-            headers: vec![],
-            body: None,
-        };
-
-        // Encode with postcard and return length.
-        OUTPUT_BUF = postcard::to_allocvec(&spec).unwrap_or_default();
-        OUTPUT_BUF.len() as u32
-    }
-}
-```
-
-**4. Build:**
-
-```bash
-rustup target add wasm32-wasip1   # one-time setup
-cargo build --target wasm32-wasip1 --release
-```
-
-**5. Run:**
-
-```bash
-netanvil-cli test --url http://your-target:8080 \
-  --plugin target/wasm32-wasip1/release/my_plugin.wasm \
-  --rps 1000 --duration 30s
-```
+[`examples/wasm-plugin-response`](../examples/wasm-plugin-response) is a second
+example of `on_response`.
 
 ---
 
@@ -870,7 +1166,7 @@ Is the protocol HTTP?
   |                        |
   |                        No --> Use native generator (no plugin needed)
   |                        |
-  |                        Yes --> Do you need crypto or non-Lua languages?
+  |                        Yes --> Do you need Rust crates or compiled speed?
   |                                  |
   |                                  No --> Use LUA
   |                                  |
@@ -880,7 +1176,7 @@ Is the protocol HTTP?
                    |
                    No --> Use HYBRID (fastest, simplest)
                    |
-                   Yes --> Do you need crypto, complex data structures, or non-Lua languages?
+                   Yes --> Do you need Rust crates or large data structures?
                              |
                              No --> Use LUA (easiest to write, fast enough)
                              |
@@ -904,27 +1200,34 @@ Is the protocol HTTP?
 | HMAC-signed requests                              | WASM        |
 | Bloom filter / HyperLogLog deduplication         | WASM        |
 | Protocol buffer serialization                     | WASM        |
-| Plugin written in Go, C, or Zig                   | WASM        |
-| Untrusted third-party plugin                      | WASM        |
+| Plugin written in Rust or C                       | WASM        |
 | DNS with custom binary payload construction      | WASM        |
 | TCP with protocol-specific binary framing        | WASM        |
+| Checksums, hashes or statistics per request      | Lua or WASM |
+| Script with the syntax and types of Rust         | Rhai        |
 | Multi-phase test (warmup -> steady -> spike)     | Lua or WASM |
 
 ## Performance
 
-Benchmarked with `cargo bench -p netanvil-plugin`:
+Time to generate one HTTP request with a URL, two headers and a JSON body, measured
+with `cargo bench -p netanvil-plugin` on a shared virtual machine. Expect other
+absolute numbers elsewhere; the order is what matters.
 
-| Plugin type | Per-call overhead | Relative to native | Budget used (20us) |
-|-------------|-------------------|--------------------|---------------------|
-| Native Rust | 203ns             | 1x                 | 1.0%                |
-| Hybrid      | 603ns             | 3.0x               | 3.0%                |
-| WASM        | 878ns             | 4.3x               | 4.4%                |
-| LuaJIT      | 2.06us            | 10.1x              | 10.3%               |
-| Rhai        | 4.2us             | 20.7x              | 21.0%               |
+| Plugin type  | Per request |
+|--------------|-------------|
+| Native Rust  | 0.3 us      |
+| Hybrid       | 0.7 us      |
+| WASM         | 1.2 us      |
+| Lua (LuaJIT) | 2.3 us      |
+| Lua 5.4      | 3 us        |
+| Rhai         | 4.8 us      |
 
-All plugin types leave >79% of the per-request budget for actual protocol execution
-(HTTP, DNS, TCP, or UDP). Benchmarks measure generation overhead only; actual
-protocol execution latency varies by protocol.
+Lua 5.4 was measured in a separate run with the same script, and JavaScript with
+`cargo bench -p netanvil-plugin-v8`, where it took about 10% longer than WASM. A
+core can therefore generate more than 400,000 requests per second in LuaJIT.
+
+What the plugin itself does comes on top. Benchmarks measure generation overhead
+only; actual protocol execution latency varies by protocol.
 
 ## Plugin API Reference
 
@@ -932,10 +1235,10 @@ protocol execution latency varies by protocol.
 
 Must define a `configure()` function returning a table:
 
-```lua
+```lua fragment
 function configure()
     return {
-        method = "GET",                    -- HTTP method (required)
+        method = "GET",                    -- HTTP method (default: "GET")
         url_patterns = {                   -- at least one (required)
             { pattern = "http://...", weight = 1.0 },
         },
@@ -947,47 +1250,55 @@ function configure()
 end
 ```
 
-### Lua Plugin (LuaJIT / Lua 5.4)
+### Lua Plugin
 
-Must define a `generate(ctx)` function. Optionally define `init(targets)` and
-`update_targets(targets)`.
+Must define a `generate(ctx)` function. The others are optional.
 
-```lua
+```lua fragment
 function init(targets)         -- called once with target URLs
 function generate(ctx)         -- called per request, must return spec table
 function update_targets(new)   -- called when targets change mid-test
+function on_response(result)   -- called with the result of each request
+function response_config()     -- returns { headers = bool, body = bool }: what on_response needs
 ```
 
-**ctx fields:** `request_id` (u64), `core_id` (int), `is_sampled` (bool), `session_id` (int or nil)
+**result fields** of `on_response`: `request_id`, `status` (nil without a
+response), `latency_ms`, `bytes_sent`, `response_size`, `error` (nil or a
+message), `headers` (a table by name, with names in lower case) and `body`. The
+last two are there if `response_config` asks for them; without that function,
+the headers are.
 
-`request_id` is unique, but the cores take turns in one numbering, so on one core
-`ctx.request_id % N` can pick the same target every time. Count with a variable
-of your own to rotate through targets.
+**ctx fields:** `request_id` (u64), `core_id` (int), `is_sampled` (bool), `session_id` (int or nil).
+The last two are not used yet: they are always `false` and `nil`.
+
+`request_id` is unique on one machine, but [not between agents](#distributed-mode). The
+cores take turns in one numbering, so on one core `ctx.request_id % N` can pick the
+same target every time. Count with a variable of your own to rotate through targets.
 
 **Return table** (shape depends on protocol detected from `--url`):
 
 HTTP (`http://`, `https://`):
-```lua
+```lua fragment
 { method = "GET", url = "http://...", headers = {{"K","V"}}, body = nil }
 ```
 
 DNS (`dns://`):
-```lua
+```lua fragment
 { query_name = "example.com", query_type = "A", recursion = true, dnssec = false }
 ```
 
 TCP (`tcp://`):
-```lua
+```lua fragment
 { payload = "PING\r\n" }
 ```
 
 UDP (`udp://`):
-```lua
+```lua fragment
 { payload = "PING\r\n" }
 ```
 
 Redis (`redis://`):
-```lua
+```lua fragment
 { command = "GET", args = {"key"} }
 ```
 
@@ -995,16 +1306,23 @@ All but HTTP also accept `target = "HOST:PORT"`.
 
 ### Rhai Plugin
 
-Must define a `generate(ctx)` function. The script receives `targets` and
-`counter` as global scope variables.
-
-**ctx fields:** same as Lua (`request_id`, `core_id`, `is_sampled`, `session_id`)
-
-**Return map:** same shapes as Lua above, using Rhai object map syntax.
+The same functions, arguments and results as in Lua, with object maps and arrays in
+place of tables. `init` is optional here too, because the script has `targets`:
 
 ```rhai
 fn generate(ctx) {
-    #{ method: "GET", url: `http://example.com/${ctx.request_id}`, headers: [], body: () }
+    #{ method: "GET", url: `http://example.com/${ctx.request_id}`, headers: [["K", "V"]] }
+}
+```
+
+### JavaScript Plugin
+
+The same functions, arguments and results as in Lua, with objects and arrays in
+place of tables:
+
+```js
+function generate(ctx) {
+    return { method: "GET", url: `http://example.com/${ctx.request_id}`, headers: [["K", "V"]] };
 }
 ```
 
@@ -1020,6 +1338,18 @@ generate(input_len: i32) -> i32      -- generate request, returns output byte le
 update_targets(input_len: i32) -> i32 -- update targets with postcard-encoded list
 ```
 
+These are optional:
+
+```
+get_input_buf_len() -> i32           -- size of the input buffer (default: 65536)
+on_response(input_len: i32) -> i32   -- receives the result of a request
+response_config() -> i32             -- what on_response needs: bit 0 = headers, bit 1 = body
+```
+
+The host never writes more than `get_input_buf_len()` bytes. If a target list
+does not fit, loading or updating fails; a response that does not fit is an error
+like any other failure of `on_response`.
+
 **Binary protocol:**
 
 - **Context** (host -> guest): 24-byte `#[repr(C)]` struct written directly to the
@@ -1027,7 +1357,7 @@ update_targets(input_len: i32) -> i32 -- update targets with postcard-encoded li
 
   | Offset | Type   | Field        | Description                              |
   |--------|--------|--------------|------------------------------------------|
-  | 0      | u64    | request_id   | Unique request ID; workers take turns, so see core_id for the core  |
+  | 0      | u64    | request_id   | Unique on this machine, not between agents; workers take turns |
   | 8      | u32    | core_id      | Which core is executing (0-based)        |
   | 12     | u8     | flags        | Bit 0: is_sampled, Bit 1: has_session_id |
   | 13     | [u8;3] | _pad         | Alignment padding                        |
@@ -1044,10 +1374,29 @@ update_targets(input_len: i32) -> i32 -- update targets with postcard-encoded li
   | TCP, UDP | `payload: Vec<u8>, payload_str: Option<String>` (the text wins if both are set) |
   | Redis    | `command: String, args: Vec<String>`                                       |
 
-  A `target: Option<String>` may follow the fields of any protocol but HTTP. A
-  guest that does not need it can end the output before it.
+  A `target: Option<String>` may follow the fields of any protocol but HTTP.
+
+  postcard has no field names, so fields can only be left out at the end. The
+  output may end after any of the fields that follow the required ones, which are
+  `method` and `url`, `query_name`, `payload`, and `command`. What is missing
+  gets the same default as in Lua. Bytes after the last field are an error.
+
+- **Response** (host -> guest, for `on_response`): 40 bytes, little-endian,
+  and then, if bit 1 of the flags is set, a `postcard`-encoded
+  `(Option<String>, Vec<(String, String)>, Option<Vec<u8>>)`: the error, the
+  headers (names in lower case) and the body.
+
+  | Offset | Type   | Field         | Description                                   |
+  |--------|--------|---------------|-----------------------------------------------|
+  | 0      | u64    | request_id    | As in the context                             |
+  | 8      | u16    | status        | 0 without a response                          |
+  | 10     | u8     | flags         | Bit 0: an error, Bit 1: more data follows     |
+  | 11     | [u8;5] | _pad          | Alignment padding                             |
+  | 16     | u64    | latency_ns    | Time the request took                         |
+  | 24     | u64    | bytes_sent    |                                               |
+  | 32     | u64    | response_size |                                               |
 
 - **Target lists** (init/update_targets): `postcard`-encoded `Vec<String>`.
 
-See `examples/wasm-plugin/` for a minimal template, or `crates/netanvil-plugin/guest-wasm/`
-for the reference implementation.
+See [`examples/wasm-plugin/`](../examples/wasm-plugin) for the plugin of the
+guide.

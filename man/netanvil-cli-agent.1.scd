@@ -19,8 +19,11 @@ A single agent binary can host any number of tests sequentially. When running
 in distributed mode, agents typically span multiple machines and the leader
 fans out identical test configurations to each. An agent runs one test at a
 time and refuses commands of anybody but the leader that started it, except for
-*POST /stop*. If it hears nothing from that leader for a few control intervals,
-it ends the test.
+*POST /stop*. If it hears nothing from that leader for 10.5 seconds, or for
+5 with a control interval of 1 second, it ends the test. As after *POST /stop*,
+it still waits for requests in flight until the drain timeout of the test, and is not free
+before that. *POST /stop* during that time ends the test at once, unless a call of its
+plugin does not return: then it waits for the time limits of the plugin.
 
 Whoever controls an agent can run code and generate load on its machine. An
 agent without credentials therefore only accepts connections from its own
@@ -37,8 +40,8 @@ see *AUTHENTICATION*.
 
 *--node-id* _ID_
 	Human-readable identifier for metrics labels and logging. Must be
-	different for each agent of a leader. Defaults to _<hostname>:<port>_ if
-	not specified.
+	different for each agent of a leader, and have no quotes, backslashes or
+	line breaks. Defaults to _<hostname>:<port>_ if not specified.
 
 *--cores* _N_
 	Number of I/O worker cores. _0_ = one for each available CPU, except for
@@ -63,6 +66,31 @@ see *AUTHENTICATION*.
 	error if the process may not use one of the CPUs, or if a test needs more
 	workers. Applies to all tests of this agent.
 
+*--allow-js-plugins*
+	Accept JavaScript plugins. An error in builds without the *v8* feature. A
+	malicious JavaScript plugin can block or crash the agent. Use this only
+	if you trust everybody who can submit tests to it.
+
+	The other plugins cannot exceed their memory limit or reach anything
+	outside of their own data. WASM and Rhai plugins cannot exceed their time
+	limit either, but a Lua plugin that was built for it can block its cores. The
+	agent then keeps the result of the test, reports the state _Failed_, and
+	refuses new tests until the plugin has stopped or the agent is
+	restarted.
+
+*--max-plugin-memory* _MIB_
+	Most memory that a test may allow each instance of its plugin, of which
+	there is one per core. Tests that ask for more are refused. Default: half
+	of the memory divided by the number of cores, at least _128_ and at most
+	_2048_.
+
+*--max-plugin-load-timeout* _DURATION_
+	Longest time that a test may allow its plugin for loading. Default: _30s_.
+
+*--max-plugin-call-timeout* _DURATION_
+	Longest time that a test may allow a single call of its plugin. Default:
+	_5s_.
+
 *--isolate-cpus*
 	Migrate non-essential system threads off hot-path CPU cores before
 	starting workers. Shields timer and I/O worker cores from scheduling
@@ -74,8 +102,8 @@ see *AUTHENTICATION*.
 *--artifact-dir* _DIR_
 	Directory in which submitted tests may create files, which is created if
 	necessary. The _control_trace_ and _event_log.output_dir_ of a test are
-	then names of new files in it. Without this option, tests that have one
-	are refused.
+	then names of new files in it, which are removed if the test does not
+	start. Without this option, tests that have one are refused.
 
 # AUTHENTICATION
 

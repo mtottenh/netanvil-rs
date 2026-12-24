@@ -42,8 +42,8 @@ fn test_dns_query_a_record() {
     assert!(result.total_requests > 0, "expected some requests, got 0");
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors, got {}",
-        result.total_errors
+        "expected 0 errors, got {:?}",
+        result.counts
     );
 }
 
@@ -85,7 +85,7 @@ fn test_dns_multiple_domains() {
     .expect("test run failed");
 
     assert!(result.total_requests > 0);
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
 }
 
 #[test]
@@ -122,7 +122,11 @@ fn test_dns_no_server_timeout() {
     .expect("test run failed");
 
     assert!(result.total_requests > 0);
-    assert_eq!(result.total_errors, result.total_requests);
+    assert_eq!(
+        result.total_errors, result.total_requests,
+        "{:?}",
+        result.counts
+    );
 }
 
 #[test]
@@ -177,7 +181,7 @@ fn test_dns_lua_plugin() {
     );
     assert_eq!(
         result.total_errors, 0,
-        "expected 0 errors with Lua DNS plugin, got {}",
-        result.total_errors
+        "expected 0 errors with Lua DNS plugin, got {:?}",
+        result.counts
     );
 }

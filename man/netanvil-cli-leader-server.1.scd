@@ -17,8 +17,7 @@ executes them in sequence against a fixed pool of agents, and persists results
 to disk.
 
 This mode is intended for long-running deployments (systemd service, container
-workload) where an external scheduler or UI drives test execution. A web-based
-report viewer reads from *--results-dir* to render per-test summaries.
+workload) where an external scheduler or UI drives test execution.
 
 # REQUIRED OPTIONS
 
@@ -41,7 +40,10 @@ report viewer reads from *--results-dir* to render per-test summaries.
 	contain credentials. After a restart, the daemon runs the tests that were still queued
 	and marks one that was running as failed. The file _leader-id_ lets it
 	recognize and end that test on the agents, so two daemons must not share
-	a directory. Default: _/opt/netanvil-rs/results_.
+	a directory. If a test cannot be stored, for example because the disk is
+	full, it is not accepted or not started. The result of one that was
+	already running is only kept until the daemon ends, and _not_stored_ in
+	the answers of the API says why. Default: _/opt/netanvil-rs/results_.
 
 *--max-results* _N_
 	Maximum number of completed results to retain. Older results are
@@ -57,6 +59,18 @@ report viewer reads from *--results-dir* to render per-test summaries.
 	Refuse tests that have an _external_metrics_url_. The leader would poll
 	it, so a submitter could reach what only the leader can, although all that
 	is made of the answer is one number.
+
+# SIGNALS
+
+When it is interrupted with Ctrl-C or SIGTERM, *leader-server* cancels the running
+test, waits for outstanding requests until the test's drain timeout, stores the
+result and exits with status 0. Queued tests run when it is started again. A second
+time, it exits at once with status 1, and the agents stop when they notice that it
+is gone.
+
+systemd kills a service that takes longer to stop than _TimeoutStopSec=_, 90 seconds
+by default. The running test then counts as failed, and its result is lost. Make it
+at least 15 seconds longer than the longest drain timeout of your tests.
 
 # ACCESS TO THE API
 
@@ -152,7 +166,8 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   the test to its end.
 - *GET /tests/{id}* -- fetch the status and metrics of a specific test. For a
   test that failed, _error_ says why, for example which agent rejected it.
-- *DELETE /tests/{id}* -- cancel a queued test or abort a running one.
+- *DELETE /tests/{id}* -- cancel a queued test or abort a running one. An error
+  means that a cancelled test may run when the daemon is started again.
 - *GET /tests/{id}/result* -- fetch the result, also that of a test which was
   cancelled or during which an agent failed. It has the state of each agent
   with _warnings_ about the limits of its machine (see *netanvil-cli*(1)), and in

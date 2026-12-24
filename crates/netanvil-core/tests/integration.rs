@@ -6,11 +6,15 @@ mod common;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::run_test;
+use netanvil_core::{GenericTestBuilder, WorkerCommand};
 use netanvil_http::HttpExecutor;
-use netanvil_types::{ConnectionConfig, RateConfig, SchedulerConfig, TestConfig};
+use netanvil_types::{
+    ConnectionConfig, GenerateError, HttpRequestSpec, RateConfig, RequestContext, RequestGenerator,
+    SchedulerConfig, TestConfig,
+};
 
 // ---------------------------------------------------------------------------
 // Test server
@@ -40,6 +44,32 @@ impl TestServer {
 
     fn captured_meta(&self) -> Vec<(String, String, Vec<(String, String)>)> {
         self.state.captured_meta.lock().unwrap().clone()
+    }
+}
+
+/// Listen on any free port. Load tests elsewhere on the machine can have all of
+/// them in use or waiting, for a minute after a connection closes.
+async fn bind_loopback() -> tokio::net::TcpListener {
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(120);
+    let mut waiting = false;
+    loop {
+        match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                if !waiting {
+                    eprintln!("test server: no port is free, waiting for one");
+                    waiting = true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            listener => {
+                let listener = listener.expect("bind the test server");
+                if waiting {
+                    eprintln!("test server: got a port after {:?}", started.elapsed());
+                }
+                return listener;
+            }
+        }
     }
 }
 
@@ -130,14 +160,15 @@ fn start_test_server() -> TestServer {
                 )
                 .with_state(server_state);
 
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = bind_loopback().await;
             let addr = listener.local_addr().unwrap();
             addr_tx.send(addr).unwrap();
             axum::serve(listener, app).await.unwrap();
         });
     });
 
-    let addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Longer than binding may take.
+    let addr = addr_rx.recv_timeout(Duration::from_secs(150)).unwrap();
     std::thread::sleep(Duration::from_millis(50));
 
     TestServer {
@@ -166,33 +197,34 @@ fn make_config(server: &TestServer, rps: f64, duration: Duration, cores: usize) 
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Every request of the schedule is sent and recorded once, however late a slow
+/// machine gets to it: 200 per second for 3 seconds. So few fit into the queues
+/// that none has to be dropped.
 #[test]
 fn full_pipeline_generates_load_at_target_rate() {
     let server = start_test_server();
-    let config = make_config(&server, 200.0, Duration::from_secs(3), 2);
+    let mut config = make_config(&server, 200.0, Duration::from_secs(3), 2);
+    config.connections.request_timeout = Some(Duration::from_secs(60));
+    config.drain_timeout = Some(Duration::from_secs(60));
 
     let result = run_test(config, |_| {
-        HttpExecutor::with_timeout(Duration::from_secs(10))
+        HttpExecutor::with_timeout(Duration::from_secs(60))
     })
     .unwrap();
 
-    let expected = 600u64; // 200 RPS * 3s
-    let lower = (expected as f64 * 0.70) as u64;
-    let upper = (expected as f64 * 1.30) as u64;
-
+    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.abandoned_requests, 0);
+    assert_eq!(result.saturation.backpressure_drops, 0);
+    assert_eq!(result.saturation.in_flight_drops, 0);
     assert!(
-        result.total_requests >= lower && result.total_requests <= upper,
-        "expected ~{expected} requests, got {} (bounds: {lower}..{upper})",
+        (598..=602).contains(&result.total_requests),
+        "expected 600 requests, got {}",
         result.total_requests
     );
-    assert_eq!(result.total_errors, 0);
-
-    // Server-side count should approximately match client-side count
-    let server_count = server.request_count();
-    assert!(
-        server_count >= lower && server_count <= upper,
-        "server saw {server_count} requests, expected ~{expected}"
-    );
+    assert_eq!(server.request_count(), result.total_requests);
+    let histograms = &result.histograms;
+    assert_eq!(histograms.response_time.len(), result.total_requests);
+    assert_eq!(histograms.service_time.len(), result.total_requests);
 }
 
 #[test]
@@ -227,13 +259,52 @@ fn rate_accuracy_across_core_counts() {
     }
 }
 
+/// Notes when each request was due, and stops the test once enough requests
+/// have followed each other at the rate of the second step.
+struct ScheduleRecorder {
+    inner: Box<dyn RequestGenerator<Spec = HttpRequestSpec>>,
+    last: Option<Instant>,
+    /// The time each request was due and since the one before, on its core.
+    gaps: Arc<Mutex<Vec<(Instant, Duration)>>>,
+    stop: flume::Sender<WorkerCommand>,
+}
+
+/// Whether `gap` is what a core has at `rps` in total, shared by two cores.
+fn is_gap_at(gap: Duration, rps: f64) -> bool {
+    gap.abs_diff(Duration::from_secs_f64(2.0 / rps)) < Duration::from_micros(10)
+}
+
+impl RequestGenerator for ScheduleRecorder {
+    type Spec = HttpRequestSpec;
+
+    fn generate(&mut self, context: &RequestContext) -> Result<Self::Spec, GenerateError> {
+        if let Some(last) = self.last.replace(context.intended_time) {
+            let mut gaps = self.gaps.lock().unwrap();
+            gaps.push((context.intended_time, context.intended_time - last));
+            if gaps
+                .iter()
+                .filter(|(_, gap)| is_gap_at(*gap, 300.0))
+                .count()
+                == 100
+            {
+                let _ = self.stop.send(WorkerCommand::Stop);
+            }
+        }
+        self.inner.generate(context)
+    }
+}
+
+/// Looks at when requests were due, not at how many a machine manages to send
+/// in a given time: a busy one changes the rate late.
 #[test]
 fn step_rate_changes_throughput() {
     let server = start_test_server();
 
     let config = TestConfig {
         targets: vec![format!("http://{}/", server.addr)],
-        duration: Duration::from_secs(4),
+        // Stopped long before, unless the second step never comes. A busy
+        // machine can keep the control loop waiting for a minute.
+        duration: Duration::from_secs(240),
         rate: RateConfig::Step {
             steps: vec![
                 (Duration::from_secs(0), 100.0),
@@ -249,20 +320,57 @@ fn step_rate_changes_throughput() {
         ..Default::default()
     };
 
-    let result = run_test(config, |_| {
-        HttpExecutor::with_timeout(Duration::from_secs(10))
-    })
+    let gaps: Arc<Mutex<Vec<(Instant, Duration)>>> = Arc::default();
+    let (stop, commands) = flume::unbounded();
+    let recorded = gaps.clone();
+    let generators =
+        netanvil_http::generator_factory(config.targets.clone(), http::Method::GET, None);
+    let result = GenericTestBuilder::new(
+        config,
+        |_| HttpExecutor::with_timeout(Duration::from_secs(10)),
+        Box::new(move |core| {
+            Box::new(ScheduleRecorder {
+                inner: generators(core),
+                last: None,
+                gaps: recorded.clone(),
+                stop: stop.clone(),
+            }) as Box<dyn RequestGenerator<Spec = HttpRequestSpec>>
+        }),
+        netanvil_http::transformer_factory(vec![]),
+    )
+    .external_commands(commands)
+    .run()
     .unwrap();
 
-    // 2s at 100 + 2s at 300 = 200 + 600 = 800
-    let expected = 800u64;
-    let lower = (expected as f64 * 0.55) as u64;
-    let upper = (expected as f64 * 1.45) as u64;
-
+    let mut gaps = gaps.lock().unwrap().clone();
+    // Everything that was due was sent and recorded once. Each core's first
+    // request has no gap.
+    let generated = gaps.len() as u64 + 2;
+    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.abandoned_requests, 0);
+    assert_eq!(result.total_requests, generated);
+    assert_eq!(server.request_count(), generated);
+    assert_eq!(result.histograms.response_time.len(), generated);
+    gaps.sort();
+    let slow = gaps
+        .iter()
+        .filter(|(_, gap)| is_gap_at(*gap, 100.0))
+        .count();
+    let fast: Vec<_> = gaps
+        .iter()
+        .filter(|(_, gap)| is_gap_at(*gap, 300.0))
+        .collect();
+    assert!(slow >= 50, "only {slow} requests at the first rate");
     assert!(
-        result.total_requests >= lower && result.total_requests <= upper,
-        "expected ~{expected} requests with step rate, got {} (bounds: {lower}..{upper})",
-        result.total_requests
+        fast.len() >= 100,
+        "only {} requests at the second rate",
+        fast.len()
+    );
+    // The first request was due one gap after the start.
+    let early = fast[0].0 - gaps[0].0;
+    assert!(
+        early >= Duration::from_millis(1900),
+        "the rate changed {early:?} after the first requests"
     );
 }
 
@@ -292,7 +400,8 @@ fn error_endpoint_tracks_errors() {
     // With default error_status_threshold=400, HTTP 500s count as errors
     assert_eq!(
         result.total_requests, result.total_errors,
-        "all requests to /error should be counted as errors"
+        "all requests to /error should be counted as errors: {:?}",
+        result.counts
     );
     assert!(
         result.error_rate > Some(0.9),
@@ -334,14 +443,33 @@ fn latency_reflects_server_delay() {
     );
 }
 
+/// Holds up its worker once, as a client that cannot keep up would.
+struct StallingGenerator {
+    inner: Box<dyn RequestGenerator<Spec = HttpRequestSpec>>,
+    generated: u64,
+}
+
+impl RequestGenerator for StallingGenerator {
+    type Spec = HttpRequestSpec;
+
+    fn generate(&mut self, context: &RequestContext) -> Result<Self::Spec, GenerateError> {
+        self.generated += 1;
+        if self.generated == 100 {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        self.inner.generate(context)
+    }
+}
+
+/// Every check is either a lower bound that a slower machine only exceeds more,
+/// or compares with the server's delay, far above what a request takes.
 #[test]
 fn coordinated_omission_detected_with_intermittent_delays() {
+    const DELAY: Duration = Duration::from_millis(200);
     let server = start_test_server();
 
-    // Hit the /intermittent endpoint which delays every 20th request by 200ms.
-    // At 200 RPS, a 200ms stall means ~40 requests pile up behind it.
-    // Without CO correction, p99 would be ~200ms.
-    // With CO correction, those 40 queued requests show their true wait time.
+    // /intermittent delays every 20th request by DELAY. The client itself also
+    // stalls once, for a second, in which 200 requests become due.
     let config = TestConfig {
         targets: vec![format!("http://{}/intermittent", server.addr)],
         duration: Duration::from_secs(3),
@@ -355,23 +483,66 @@ fn coordinated_omission_detected_with_intermittent_delays() {
         ..Default::default()
     };
 
-    let result = run_test(config, |_| {
-        HttpExecutor::with_timeout(Duration::from_secs(10))
-    })
+    let generators =
+        netanvil_http::generator_factory(config.targets.clone(), http::Method::GET, None);
+    let result = GenericTestBuilder::new(
+        config,
+        |_| HttpExecutor::with_timeout(Duration::from_secs(10)),
+        Box::new(move |core| {
+            Box::new(StallingGenerator {
+                inner: generators(core),
+                generated: 0,
+            }) as Box<dyn RequestGenerator<Spec = HttpRequestSpec>>
+        }),
+        netanvil_http::transformer_factory(vec![]),
+    )
+    .run()
     .unwrap();
 
     assert!(result.total_requests > 300);
-    // p50 should be fast (most requests are instant)
+    assert_eq!(result.total_errors, 0);
+    let response = &result.histograms.response_time;
+    let service = &result.histograms.service_time;
+    let delay = DELAY.as_nanos() as u64;
+    // Each request once: no more than were due, and one sample of each kind.
     assert!(
-        result.latency_p50.unwrap() < Duration::from_millis(50),
-        "p50 should be fast for non-delayed requests: {:?}",
-        result.latency_p50
+        result.total_requests <= 601,
+        "{} requests",
+        result.total_requests
     );
-    // p99 should reflect the periodic delays + queue buildup
+    assert_eq!(response.len(), result.total_requests, "response samples");
+    assert_eq!(service.len(), result.total_requests, "service samples");
+    assert_eq!(
+        server.request_count(),
+        result.total_requests,
+        "missing results"
+    );
+
+    // The server's delays show in the high percentiles: every delayed answer
+    // took at least that long.
+    let slow = service
+        .iter_recorded()
+        .filter(|v| v.value_iterated_to() >= delay);
+    let slow: u64 = slow.map(|v| v.count_at_value()).sum();
+    assert!(slow >= result.total_requests / 20, "{slow} slow requests");
     assert!(
-        result.latency_p99 > Some(Duration::from_millis(10)),
-        "p99 should show impact of periodic delays: {:?}",
+        result.latency_p99 >= Some(DELAY),
+        "{:?}",
         result.latency_p99
+    );
+
+    // The delay is not added to the others. Only the fastest answer is looked
+    // at: a busy machine alone can delay almost every request for longer than
+    // the server does.
+    let fastest = Duration::from_nanos(service.min());
+    assert!(fastest < DELAY, "even the fastest answer took {fastest:?}");
+
+    // The requests due while the client stalled count their waiting time, which
+    // is half a second on average for a third of all requests.
+    let waited = Duration::from_nanos((response.mean() - service.mean()).max(0.0) as u64);
+    assert!(
+        waited >= Duration::from_millis(100),
+        "latency counts only {waited:?} of waiting on average"
     );
 }
 
@@ -411,7 +582,7 @@ fn poisson_scheduler_generates_load_at_target_rate() {
         "poisson: expected ~{expected} requests, got {} (bounds: {lower}..{upper})",
         result.total_requests
     );
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
 }
 
 #[test]
@@ -526,7 +697,8 @@ fn error_threshold_zero_ignores_http_errors() {
     // With threshold=0, HTTP 500 responses are NOT counted as errors
     assert_eq!(
         result.total_errors, 0,
-        "with threshold=0, HTTP errors should not be counted"
+        "with threshold=0, HTTP errors should not be counted: {:?}",
+        result.counts
     );
 }
 
@@ -558,8 +730,8 @@ fn error_threshold_500_only_counts_server_errors() {
     // 404 < 500, so no errors with this threshold
     assert_eq!(
         result.total_errors, 0,
-        "404 should not be an error with threshold=500, but got {} errors",
-        result.total_errors
+        "404 should not be an error with threshold=500, but got {:?}",
+        result.counts
     );
 }
 
@@ -590,6 +762,7 @@ fn error_threshold_default_counts_4xx_and_5xx() {
     assert!(result.total_requests > 50);
     assert_eq!(
         result.total_requests, result.total_errors,
-        "all 404 requests should be errors with default threshold=400"
+        "all 404 requests should be errors with default threshold=400: {:?}",
+        result.counts
     );
 }

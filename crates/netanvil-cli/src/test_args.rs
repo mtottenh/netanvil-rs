@@ -14,14 +14,15 @@ use clap::ArgMatches;
 
 use netanvil_types::parse::parse_duration;
 use netanvil_types::{
-    Criterion, DnsProtocolConfig, DnsQueryType, EventLogOutput, PluginType, Protocol,
-    ProtocolConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig, SchedulerConfig,
-    TcpFraming, TcpProtocolConfig, TcpTestMode, TestSpec, UdpMatching, UdpProtocolConfig,
-    ValueDistribution,
+    Criterion, DnsProtocolConfig, DnsQueryType, EventLogOutput, PluginConfig, PluginLimits,
+    PluginType, Protocol, ProtocolConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig,
+    SchedulerConfig, TcpFraming, TcpProtocolConfig, TcpTestMode, TestSpec, UdpMatching,
+    UdpProtocolConfig, ValueDistribution,
 };
 
 use crate::parsing::{
-    distribution, duration, load_plugin, parse_header, parse_response_signal, parse_scheduler,
+    detect_plugin_type, distribution, duration, parse_header, parse_response_signal,
+    parse_scheduler,
 };
 use crate::rate_args::{RateArgs, RateMode};
 use crate::target_args::TargetArgs;
@@ -35,18 +36,6 @@ pub struct TestArgs {
     #[arg(long, required_unless_present = "plugin", num_args = 1..)]
     url: Vec<String>,
 
-    /// Path to a plugin script (.lua, .js) or WASM module (.wasm).
-    /// The plugin generates the requests.
-    #[arg(long)]
-    plugin: Option<String>,
-
-    /// Plugin type: "hybrid" (Lua config → native hot path),
-    /// "lua" (LuaJIT per-request), "wasm" (WASM per-request),
-    /// or "js" (V8 JavaScript, requires --features v8).
-    /// Auto-detected from file extension if omitted.
-    #[arg(long, default_value = "auto", requires = "plugin")]
-    plugin_type: String,
-
     /// Test duration (e.g. "10s", "1m", "500ms")
     #[arg(long, default_value = "10s", value_parser = duration)]
     duration: String,
@@ -59,6 +48,9 @@ pub struct TestArgs {
     /// the same intervals in every test
     #[arg(long, default_value = "constant", value_parser = parse_scheduler)]
     scheduler: SchedulerConfig,
+
+    #[command(flatten)]
+    plugin: PluginArgs,
 
     #[command(flatten)]
     rate: RateArgs,
@@ -86,6 +78,34 @@ pub struct TestArgs {
 
     #[command(flatten)]
     records: RecordArgs,
+}
+
+#[derive(clap::Args)]
+#[command(next_help_heading = "Plugin that generates the requests")]
+struct PluginArgs {
+    /// Path to a plugin script (.lua, .rhai, .js) or WASM module (.wasm)
+    #[arg(long, value_name = "PATH")]
+    plugin: Option<String>,
+
+    /// Plugin type: "hybrid" (Lua configuration, native generator),
+    /// "lua" (Lua per request), "wasm" (WASM per request),
+    /// "rhai" (Rhai per request), or "js" (V8 JavaScript, requires --features v8).
+    /// Auto-detected from file extension if omitted.
+    #[arg(long, value_name = "TYPE", default_value = "auto")]
+    plugin_type: String,
+
+    /// Time that loading the plugin and its init function may take, at most 60s
+    #[arg(long, value_name = "DURATION", default_value = "10s", value_parser = parse_duration)]
+    plugin_load_timeout: Duration,
+
+    /// Time that a single call of a plugin function may take, at most 10s.
+    /// A request whose generation takes longer is not sent
+    #[arg(long, value_name = "DURATION", default_value = "1s", value_parser = parse_duration)]
+    plugin_call_timeout: Duration,
+
+    /// Memory in MiB for each instance of the plugin (one per core), 16 to 2048
+    #[arg(long, value_name = "MIB", default_value_t = 128)]
+    plugin_memory: u32,
 }
 
 #[derive(clap::Args)]
@@ -205,8 +225,8 @@ struct UdpArgs {
     #[arg(long, value_name = "N")]
     udp_max_sockets: Option<usize>,
 
-    /// Once all these sockets are taken, requests may be given up when they
-    /// have waited this long for a reply (e.g. "500ms")
+    /// When too many requests wait for replies, those that have waited this
+    /// long may be given up (e.g. "500ms")
     #[arg(long, value_name = "DURATION", default_value = "1s", value_parser = parse_duration)]
     udp_loss_timeout: Duration,
 }
@@ -287,7 +307,7 @@ struct CourseArgs {
     #[arg(long, value_parser = duration)]
     drain_timeout: Option<String>,
 
-    /// How often the rate is adjusted, at least 1s
+    /// How often the rate is adjusted, from 1s to 60s
     #[arg(long, default_value = "3s", value_parser = duration)]
     control_interval: String,
 }
@@ -404,6 +424,15 @@ const RULES: &[(For, &[&str])] = &[
     ),
     (For::Together("event_log_dir"), &["event_sample_rate"]),
     (
+        For::Together("plugin"),
+        &[
+            "plugin_type",
+            "plugin_load_timeout",
+            "plugin_call_timeout",
+            "plugin_memory",
+        ],
+    ),
+    (
         For::Protocols(HTTP),
         &[
             "header",
@@ -455,10 +484,7 @@ const RULES: &[(For, &[&str])] = &[
         For::Without("no_response"),
         &["udp_max_sockets", "udp_loss_timeout"],
     ),
-    (
-        For::With("udp_matching", "raw"),
-        &["udp_max_sockets", "udp_loss_timeout"],
-    ),
+    (For::With("udp_matching", "raw"), &["udp_max_sockets"]),
     (
         For::Protocols(&[Protocol::Http, Protocol::Tcp, Protocol::Udp]),
         &["payload", "payload_hex", "payload_file"],
@@ -529,7 +555,8 @@ fn check_effects(args: &TestArgs, given: &ArgMatches, protocol: Protocol) -> Res
     let command = <TestArgs as clap::Args>::augment_args(clap::Command::new(""));
     let is_given = |id: &str| differs_from_default(&command, given, id);
     let mode = args.rate.rate_mode;
-    let has_plugin = args.plugin.is_some();
+    let plugin_type = args.plugin.kind()?;
+    let has_plugin = plugin_type.is_some();
     let is_https = |url: &String| {
         let scheme = url.split_once("://").map(|(scheme, _)| scheme);
         scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
@@ -572,6 +599,12 @@ fn check_effects(args: &TestArgs, given: &ArgMatches, protocol: Protocol) -> Res
         if let Some(id) = ids.iter().find(|id| is_given(id)) {
             bail!("{} {problem}", flag(id));
         }
+    }
+    if plugin_type == Some(PluginType::Hybrid) && is_given("plugin_call_timeout") {
+        bail!(
+            "--plugin-call-timeout has no effect with a hybrid plugin, which is only called when \
+             it is loaded"
+        );
     }
     if mode == RateMode::Step && is_given("rps") {
         bail!("--rps has no effect with --rate-mode step, where --steps has the rates");
@@ -636,13 +669,9 @@ impl TestArgs {
             .url
             .first()
             .map_or(Protocol::Http, |t| Protocol::from_target(t));
-        let has_plugin = self.plugin.is_some();
         check_effects(&self, given, protocol)?;
-        let plugin = self
-            .plugin
-            .as_ref()
-            .map(|path| load_plugin(path, &self.plugin_type))
-            .transpose()?;
+        let plugin = self.plugin.load()?;
+        let has_plugin = plugin.is_some();
         // Others may leave out the payload, and then get this one.
         if matches!(&plugin, Some(p) if p.plugin_type == PluginType::Wasm) {
             ensure!(
@@ -715,6 +744,32 @@ impl TestArgs {
         };
         self.target.apply(&mut spec)?;
         Ok(spec)
+    }
+}
+
+impl PluginArgs {
+    fn kind(&self) -> Result<Option<PluginType>> {
+        let path = self.plugin.as_deref();
+        path.map(|path| detect_plugin_type(path, &self.plugin_type))
+            .transpose()
+    }
+
+    /// Read the plugin into the form that is embedded in the configuration.
+    fn load(&self) -> Result<Option<PluginConfig>> {
+        let (Some(path), Some(plugin_type)) = (&self.plugin, self.kind()?) else {
+            return Ok(None);
+        };
+        let source = std::fs::read(path).context(format!("failed to read plugin: {path}"))?;
+        tracing::info!(plugin = %path, ?plugin_type, size = source.len(), "loaded plugin");
+        Ok(Some(PluginConfig {
+            plugin_type,
+            source,
+            limits: PluginLimits {
+                load_timeout_ms: self.plugin_load_timeout.as_millis().try_into()?,
+                call_timeout_ms: self.plugin_call_timeout.as_millis().try_into()?,
+                memory_mb: self.plugin_memory,
+            },
+        }))
     }
 }
 
@@ -909,6 +964,21 @@ mod tests {
             "http://a",
             "http://a --plugin-type hybrid",
         ),
+        (
+            "--plugin @plugin.lua",
+            "http://a",
+            "http://a --plugin-load-timeout 5s",
+        ),
+        (
+            "--plugin @plugin.lua",
+            "http://a",
+            "http://a --plugin-call-timeout 50ms",
+        ),
+        (
+            "--plugin @plugin.lua",
+            "http://a",
+            "http://a --plugin-memory 64",
+        ),
         // Rate.
         ("", "http://a", "http://a --rps 5"),
         ("", "http://a", "http://a --rate-mode adaptive"),
@@ -1039,6 +1109,11 @@ mod tests {
         ("", "udp://a:1", "udp://a:1 --udp-matching sequenced"),
         ("", "udp://a:1", "udp://a:1 --udp-max-sockets 5"),
         ("", "udp://a:1", "udp://a:1 --udp-loss-timeout 5s"),
+        (
+            "--udp-matching sequenced",
+            "udp://a:1",
+            "udp://a:1 --udp-loss-timeout 5s",
+        ),
         // DNS.
         (
             "",
@@ -1349,6 +1424,26 @@ mod tests {
             "--event-log-dir a",
             "http tcp udp dns redis",
         ),
+        (
+            "--plugin-type rhai",
+            "--plugin @file",
+            "http tcp udp dns redis",
+        ),
+        (
+            "--plugin-load-timeout 5s",
+            "--plugin @plugin.lua",
+            "http tcp udp dns redis",
+        ),
+        (
+            "--plugin-call-timeout 5s",
+            "--plugin @plugin.lua",
+            "http tcp udp dns redis",
+        ),
+        (
+            "--plugin-memory 64",
+            "--plugin @plugin.lua",
+            "http tcp udp dns redis",
+        ),
         ("--method PUT", "", "http"),
         ("--header X-A:1", "", "http"),
         ("--error-threshold 500", "", "http"),
@@ -1528,7 +1623,7 @@ mod tests {
             .map(|(option, _, _)| id(option));
         let listed: BTreeSet<_> = listed.collect();
         for option in Command::command().get_arguments() {
-            let always = ["url", "plugin", "plugin_type", "rate_mode"];
+            let always = ["url", "plugin", "rate_mode"];
             let id = option.get_id().as_str();
             assert!(
                 option.is_hide_set() || always.contains(&id) || listed.contains(id),
@@ -1586,6 +1681,8 @@ mod tests {
         for args in [
             "tcp://a:1 --payload x --method GET --error-threshold 400 --http-version 1.1",
             "http://a --plugin @plugin.lua --method GET",
+            "http://a --plugin-type auto --plugin-load-timeout 10s --plugin-memory 128",
+            "http://a --plugin @plugin.lua --plugin-type hybrid --plugin-call-timeout 1000ms",
             "dns://a:1 --connection-policy keepalive --mode echo --framing raw",
             "http://a --min-rps 10 --ramp-multiplier 3 --baseline-floor 4.00",
             "http://a --event-sample-rate 1",
@@ -1595,7 +1692,7 @@ mod tests {
             "redis://a:1 --dns-query-type a --health-sample-rate 0",
             // The same time in other units.
             "http://a --udp-loss-timeout 1000ms",
-            "udp://a:1 --udp-matching sequenced --udp-loss-timeout 1.0s",
+            "dns://a:1 --udp-loss-timeout 1.0s",
             "udp://a:1 --no-response --udp-loss-timeout 1",
         ] {
             config(&files.line(&format!("--url {args}")));
@@ -1652,6 +1749,26 @@ mod tests {
             ("http://a --rate-mode adaptive --rps 0", "--rps must be"),
             ("http://a --event-sample-rate 0.5", "--event-log-dir"),
             (
+                "http://a --plugin-type rhai",
+                "--plugin-type has no effect without --plugin",
+            ),
+            (
+                "http://a --plugin-load-timeout 5s",
+                "--plugin-load-timeout has no effect without --plugin",
+            ),
+            (
+                "http://a --plugin-call-timeout 5s",
+                "--plugin-call-timeout has no effect without --plugin",
+            ),
+            (
+                "http://a --plugin-memory 64",
+                "--plugin-memory has no effect without --plugin",
+            ),
+            (
+                "http://a --plugin @plugin.lua --plugin-type hybrid --plugin-call-timeout 5s",
+                "--plugin-call-timeout has no effect with a hybrid plugin",
+            ),
+            (
                 "tcp://a:1 --mode rr --plugin @plugin.lua",
                 "needs --response-size",
             ),
@@ -1674,10 +1791,6 @@ mod tests {
                 "no effect with --mode STREAM",
             ),
             ("tcp://a:1 --mode maerts --response-size 0", "maerts/source"),
-            (
-                "udp://a:1 --udp-matching sequenced --udp-loss-timeout 5s",
-                "--udp-loss-timeout has no effect without --udp-matching raw",
-            ),
         ] {
             let files = Files::new();
             let (args, _) = files.args(&("", args, ""));
@@ -1733,6 +1846,14 @@ mod tests {
             let name = id.replace('_', "-");
             assert_eq!(option.and_then(|arg| arg.get_long()), Some(&name[..]));
         }
+    }
+
+    /// The command line and JSON have the same defaults.
+    #[test]
+    fn plugins_have_the_default_limits() {
+        let files = Files::new();
+        let config = config(&files.line("--url http://a --plugin @plugin.lua"));
+        assert_eq!(config.plugin.unwrap().limits, PluginLimits::default());
     }
 
     fn tcp(args: &str) -> TcpProtocolConfig {

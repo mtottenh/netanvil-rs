@@ -5,11 +5,12 @@
 //! with the same message. Checks that need the network, the file system or a
 //! plugin runtime happen when the runner prepares the test.
 
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use crate::config::{
-    ConnectionConfig, ConnectionPolicy, ConstraintConfig, HttpVersion, MetricRef, PluginType,
-    Protocol, ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpMatching,
+    ConnectionConfig, ConnectionPolicy, ConstraintConfig, HttpVersion, MetricRef, PluginLimits,
+    PluginType, Protocol, ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpMatching,
     UdpProtocolConfig,
 };
 use crate::error::{NetAnvilError, Result};
@@ -17,12 +18,15 @@ use crate::target::{check_target, without_credentials};
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
 /// Upper bound on configured durations. Far beyond any real test, and small
-/// enough that adding it to an `Instant` cannot overflow.
-const MAX_DURATION: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+/// enough that adding a few of them to an `Instant` cannot overflow.
+pub const MAX_DURATION: Duration = Duration::from_secs(365 * 24 * 3600);
 
-/// The coordinator reacts to commands once per interval, so this is also the
-/// longest that stopping a test can take.
-const MAX_CONTROL_INTERVAL: Duration = Duration::from_secs(60);
+/// The control intervals that a test may have. Agents report on windows of one
+/// second, so a leader would find nothing new more often than that. The upper
+/// limit is there because the progress and metrics of a running test are only
+/// updated once per interval.
+const CONTROL_INTERVALS: RangeInclusive<Duration> =
+    Duration::from_secs(1)..=Duration::from_secs(60);
 
 /// More than any machine has CPUs. Whether there are enough CPUs is not checked:
 /// a leader does not know those of its agents, and tests may want to share them.
@@ -47,8 +51,15 @@ fn check_duration(name: &str, d: Duration) -> Result<()> {
     if d.is_zero() {
         return fail(format!("{name} must be greater than zero"));
     }
+    check_not_too_long(name, d)
+}
+
+/// Refuse durations above [`MAX_DURATION`].
+pub fn check_not_too_long(name: &str, d: Duration) -> Result<()> {
     if d > MAX_DURATION {
-        return fail(format!("{name} is too large: {d:?}"));
+        return fail(format!(
+            "{name} must not be longer than 365 days, got {d:?}"
+        ));
     }
     Ok(())
 }
@@ -73,6 +84,24 @@ fn check_fraction(name: &str, v: f64) -> Result<()> {
     }
 }
 
+/// The upper bounds matter because an agent runs whatever is submitted to it.
+fn check_plugin_limits(limits: &PluginLimits) -> Result<()> {
+    let check = |name, value: u64, allowed: std::ops::RangeInclusive<u64>| {
+        if allowed.contains(&value) {
+            Ok(())
+        } else {
+            fail(format!(
+                "plugin.limits.{name} must be between {} and {}, got {value}",
+                allowed.start(),
+                allowed.end()
+            ))
+        }
+    };
+    check("load_timeout_ms", limits.load_timeout_ms, 1..=60_000)?;
+    check("call_timeout_ms", limits.call_timeout_ms, 1..=10_000)?;
+    check("memory_mb", limits.memory_mb.into(), 16..=2048)
+}
+
 impl TestConfig {
     /// Check the configuration, returning an error that names the offending
     /// field and value.
@@ -87,12 +116,34 @@ impl TestConfig {
             );
         }
         check_duration("duration", self.duration)?;
-        check_duration("control_interval", self.control_interval)?;
-        if self.control_interval > MAX_CONTROL_INTERVAL {
+        if !CONTROL_INTERVALS.contains(&self.control_interval) {
             return fail(format!(
-                "control_interval must not exceed {MAX_CONTROL_INTERVAL:?}, got {:?}",
+                "control_interval must be between {:?} and {:?}, got {:?}",
+                CONTROL_INTERVALS.start(),
+                CONTROL_INTERVALS.end(),
                 self.control_interval
             ));
+        }
+        for (name, option, limit) in [
+            ("max_requests", "--max-requests", self.max_requests),
+            (
+                "autostop_threshold",
+                "--max-errors",
+                self.autostop_threshold,
+            ),
+            (
+                "refusestop_threshold",
+                "--max-refused",
+                self.refusestop_threshold,
+            ),
+            ("target_bytes", "--max-bytes", self.target_bytes),
+        ] {
+            // It would be reached before the first request.
+            if limit == Some(0) {
+                return fail(format!(
+                    "{name} ({option}) must be at least 1; leave it out for no limit"
+                ));
+            }
         }
         if self.num_cores > MAX_CORES {
             return fail(format!(
@@ -101,10 +152,11 @@ impl TestConfig {
                 self.num_cores
             ));
         }
+        if let Some(d) = self.drain_timeout {
+            check_not_too_long("drain_timeout", d)?;
+        }
         if let Some(d) = self.warmup_duration {
-            if d > MAX_DURATION {
-                return fail(format!("warmup_duration is too large: {d:?}"));
-            }
+            check_not_too_long("warmup_duration", d)?;
             if !d.is_zero() && d >= self.duration {
                 return fail(format!(
                     "warmup_duration of {d:?} leaves nothing to measure in a test of {:?}",
@@ -134,6 +186,15 @@ impl TestConfig {
                 return fail(format!(
                     "hybrid plugins only support HTTP, but the test protocol is {protocol}"
                 ));
+            }
+            check_plugin_limits(&plugin.limits)?;
+            if plugin.plugin_type == PluginType::Hybrid
+                && plugin.limits.call_timeout_ms != PluginLimits::default().call_timeout_ms
+            {
+                return fail(
+                    "plugin.limits.call_timeout_ms has no effect with a hybrid plugin, which is \
+                     only called when it is loaded",
+                );
             }
         }
 
@@ -247,6 +308,14 @@ impl TestConfig {
         Ok(())
     }
 
+    /// How long the body of every request is, or `None` if a plugin decides.
+    pub fn body_length(&self) -> Option<usize> {
+        match self.plugin {
+            Some(_) => None,
+            None => Some(self.body.as_ref().map_or(0, |body| body.0.len())),
+        }
+    }
+
     fn validate_http(&self) -> Result<()> {
         check_method(&self.method)?;
         if self.plugin.is_some() && self.method != TestConfig::default().method {
@@ -261,14 +330,7 @@ impl TestConfig {
                 return fail(format!("invalid response header name '{name}'"));
             }
         }
-        for (name, value) in &self.headers {
-            if name.parse::<http::HeaderName>().is_err() {
-                return fail(format!("invalid header name '{name}'"));
-            }
-            if value.parse::<http::HeaderValue>().is_err() {
-                return fail(format!("invalid value for header '{name}'"));
-            }
-        }
+        check_headers(Protocol::Http, &self.headers, self.body_length())?;
         if self.bandwidth_limit_bps == Some(0) {
             return fail("bandwidth_limit_bps must be greater than zero");
         }
@@ -332,7 +394,7 @@ impl TestConfig {
             ),
         ];
         if let Some((name, _)) = http_only.iter().find(|(_, is_set)| *is_set) {
-            return fail(format!("{name} is only supported for HTTP"));
+            return only_http(name);
         }
         let keeps_alive = matches!(connections.connection_policy, ConnectionPolicy::KeepAlive);
         let connectionless = matches!(options.kind(), Protocol::Udp | Protocol::Dns);
@@ -356,20 +418,20 @@ impl TestConfig {
                     return fail("udp: max_sockets must be at least 1");
                 }
                 check_duration("udp: loss_timeout", udp.loss_timeout)?;
-                // Both are about sockets that wait for a reply of their own.
-                let reason = match udp.matching {
-                    _ if !udp.expect_response => "without expect_response",
-                    UdpMatching::Sequenced => "with sequenced matching",
-                    UdpMatching::Raw => return Ok(()),
-                };
-                let default = UdpProtocolConfig::default();
-                let ignored = [
-                    ("max_sockets", udp.max_sockets.is_some()),
-                    ("loss_timeout", udp.loss_timeout != default.loss_timeout),
-                ];
-                match ignored.iter().find(|(_, is_set)| *is_set) {
-                    Some((name, _)) => fail(format!("udp: {name} has no effect {reason}")),
-                    None => Ok(()),
+                // Both are about waiting for replies, and the first is about
+                // sockets that wait for a reply of their own.
+                let has_limit = udp.max_sockets.is_some();
+                let has_timeout = udp.loss_timeout != UdpProtocolConfig::default().loss_timeout;
+                let no_effect = |name, reason| fail(format!("udp: {name} has no effect {reason}"));
+                match (udp.expect_response, udp.matching) {
+                    (false, _) if has_limit => no_effect("max_sockets", "without expect_response"),
+                    (false, _) if has_timeout => {
+                        no_effect("loss_timeout", "without expect_response")
+                    }
+                    (true, UdpMatching::Sequenced) if has_limit => {
+                        no_effect("max_sockets", "with sequenced matching")
+                    }
+                    _ => Ok(()),
                 }
             }
             ProtocolConfig::Dns(dns) => {
@@ -398,6 +460,72 @@ pub fn check_metrics_url(url: &str) -> std::result::Result<(), String> {
 
 /// Methods are case-sensitive, so `get` is not GET but a method that hardly any
 /// server knows.
+fn only_http<T>(name: &str) -> Result<T> {
+    fail(format!("{name} is only supported for HTTP"))
+}
+
+/// The most headers that can be configured. A request holds a few more at most,
+/// far below what the client can store.
+pub const MAX_HEADERS: usize = 1000;
+
+/// Check headers to be added to every request of a test, whether it is about to
+/// start or already running. `body_length` is that of every request, or `None`
+/// if a plugin decides it.
+pub fn check_headers(
+    protocol: Protocol,
+    headers: &[(String, String)],
+    body_length: Option<usize>,
+) -> Result<()> {
+    if protocol != Protocol::Http && !headers.is_empty() {
+        return only_http("headers");
+    }
+    if headers.len() > MAX_HEADERS {
+        return fail(format!(
+            "{} headers are more than the {MAX_HEADERS} that are supported",
+            headers.len()
+        ));
+    }
+    let mut lengths = 0;
+    for (name, value) in headers {
+        let Ok(name) = name.parse::<http::HeaderName>() else {
+            return fail(format!("invalid header name '{name}'"));
+        };
+        if value.parse::<http::HeaderValue>().is_err() {
+            return fail(format!("invalid value for header '{name}'"));
+        }
+        // With HTTP/2, the host becomes part of the address.
+        if name == http::header::HOST && value.parse::<http::uri::Authority>().is_err() {
+            return fail(format!("invalid value for header 'host': '{value}'"));
+        }
+        if name == http::header::CONTENT_LENGTH {
+            lengths += 1;
+            check_content_length(value, body_length)?;
+        }
+    }
+    if lengths > 1 {
+        return fail("header 'content-length' is given more than once");
+    }
+    Ok(())
+}
+
+/// A length that does not fit the body fails every request with HTTP/2, and
+/// with HTTP/1 leaves the server waiting or cuts the body short.
+fn check_content_length(value: &str, body_length: Option<usize>) -> Result<()> {
+    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    let Some(length) = digits.then(|| value.parse::<usize>().ok()).flatten() else {
+        return fail(format!(
+            "invalid value for header 'content-length': '{value}'"
+        ));
+    };
+    match body_length {
+        Some(body) if body != length => fail(format!(
+            "header 'content-length' is {length}, but the body of each request has {body} bytes; \
+             without the header, the right one is sent where one is needed"
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn check_method(method: &str) -> Result<()> {
     const COMMON: [&str; 9] = [
         "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH",
@@ -540,6 +668,47 @@ mod tests {
             c.targets = vec!["tcp://127.0.0.1:9".into()];
             c.protocol = Some(ProtocolConfig::Tcp(options));
         })
+    }
+
+    #[test]
+    fn headers_that_would_fail_every_request_are_refused() {
+        let check = |headers: &[(&str, &str)], body| {
+            let owned = |(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+            let headers: Vec<_> = headers.iter().map(owned).collect();
+            check_headers(Protocol::Http, &headers, body)
+        };
+        for host in ["example.org", "example.org:81", "[::1]:80"] {
+            check(&[("Host", host)], Some(0)).unwrap();
+        }
+        for host in ["a b", "", "a/b"] {
+            check(&[("host", host)], Some(0)).unwrap_err();
+        }
+        check(&[("Content-Length", "0")], Some(0)).unwrap();
+        check(&[("content-length", "3")], Some(3)).unwrap();
+        check(&[("content-length", "3")], None).unwrap();
+        for value in ["5", "abc", "+3", "", "99999999999999999999999"] {
+            check(&[("content-length", value)], Some(3)).unwrap_err();
+        }
+        check(&[("content-length", "abc")], None).unwrap_err();
+        check(&[("content-length", "3"), ("Content-Length", "3")], Some(3)).unwrap_err();
+        check(&vec![("x", "1"); MAX_HEADERS], Some(0)).unwrap();
+        check(&vec![("x", "1"); MAX_HEADERS + 1], Some(0)).unwrap_err();
+    }
+
+    /// The start of a test checks against its own body.
+    #[test]
+    fn a_configured_content_length_has_to_fit_the_configured_body() {
+        let length = |body: Option<&str>, length: &str| {
+            with(|c| {
+                c.method = "POST".into();
+                c.body = body.map(|body| RequestBody(body.into()));
+                c.headers = vec![("content-length".into(), length.into())];
+            })
+        };
+        length(Some("abc"), "3").unwrap();
+        length(None, "0").unwrap();
+        length(Some("abc"), "5").unwrap_err();
+        length(None, "5").unwrap_err();
     }
 
     #[track_caller]
@@ -715,21 +884,43 @@ mod tests {
     }
 
     #[test]
+    fn limits_that_are_reached_from_the_start_are_refused() {
+        type Limit = fn(&mut TestConfig) -> &mut Option<u64>;
+        let limits: [(Limit, &str); 4] = [
+            (|c| &mut c.max_requests, "max_requests"),
+            (|c| &mut c.autostop_threshold, "autostop_threshold"),
+            (|c| &mut c.refusestop_threshold, "refusestop_threshold"),
+            (|c| &mut c.target_bytes, "target_bytes"),
+        ];
+        for (limit, name) in limits {
+            rejects(with(|c| *limit(c) = Some(0)), name);
+            with(|c| *limit(c) = Some(1)).unwrap();
+        }
+    }
+
+    #[test]
     fn durations_and_rates() {
         rejects(with(|c| c.duration = Duration::ZERO), "duration");
-        rejects(with(|c| c.duration = Duration::MAX), "duration");
-        rejects(
-            with(|c| c.control_interval = Duration::ZERO),
-            "control_interval",
-        );
+        let day = Duration::from_secs(24 * 3600);
+        with(|c| c.duration = 365 * day).unwrap();
+        with(|c| c.drain_timeout = Some(365 * day)).unwrap();
+        for too_long in [366 * day, Duration::MAX] {
+            rejects(with(|c| c.duration = too_long), "duration");
+            rejects(with(|c| c.drain_timeout = Some(too_long)), "drain_timeout");
+        }
         rejects(
             with(|c| c.connections.request_timeout = Some(Duration::ZERO)),
             "request_timeout",
         );
-        rejects(
-            with(|c| c.control_interval = Duration::from_secs(300_000_000)),
-            "control_interval",
-        );
+        for millis in [0, 999, 60_001, 300_000_000_000] {
+            rejects(
+                with(|c| c.control_interval = Duration::from_millis(millis)),
+                "control_interval must be between 1s and 60s",
+            );
+        }
+        for secs in [1, 60] {
+            with(|c| c.control_interval = Duration::from_secs(secs)).unwrap();
+        }
         rejects(with(|c| c.num_cores = 100_000), "num_cores");
         rejects(
             with(|c| c.warmup_duration = Some(c.duration)),
@@ -805,6 +996,7 @@ mod tests {
         let plugin = PluginConfig {
             plugin_type: PluginType::Wasm,
             source: source.clone(),
+            limits: PluginLimits::default(),
         };
         let json = serde_json::to_string(&plugin).unwrap();
         assert!(json.len() < source.len() * 3 / 2, "{}", json.len());
@@ -824,8 +1016,23 @@ mod tests {
             Some(PluginConfig {
                 plugin_type,
                 source: source.to_vec(),
+                limits: PluginLimits::default(),
             })
         };
+        for (limits, name) in [
+            (r#"{"load_timeout_ms": 60001}"#, "load_timeout_ms"),
+            (r#"{"call_timeout_ms": 0}"#, "call_timeout_ms"),
+            (r#"{"call_timeout_ms": 10001}"#, "call_timeout_ms"),
+            (r#"{"memory_mb": 15}"#, "memory_mb"),
+            (r#"{"memory_mb": 2049}"#, "memory_mb"),
+        ] {
+            let limits: PluginLimits = serde_json::from_str(limits).unwrap();
+            let config = with(|c| {
+                c.plugin = plugin(PluginType::Lua, b"x");
+                c.plugin.as_mut().unwrap().limits = limits;
+            });
+            rejects(config, name);
+        }
         rejects(with(|c| c.plugin = plugin(PluginType::Lua, b"")), "empty");
         rejects(
             with(|c| c.plugin = plugin(PluginType::Lua, b"\xff")),
@@ -841,6 +1048,13 @@ mod tests {
                 c.plugin = plugin(PluginType::Hybrid, b"x");
             }),
             "hybrid",
+        );
+        rejects(
+            with(|c| {
+                c.plugin = plugin(PluginType::Hybrid, b"x");
+                c.plugin.as_mut().unwrap().limits.call_timeout_ms = 5;
+            }),
+            "call_timeout_ms has no effect with a hybrid plugin",
         );
         with(|c| {
             c.targets.clear();
@@ -1026,6 +1240,11 @@ mod tests {
                 (UdpMatching::Raw, false, "without expect_response"),
                 (UdpMatching::Sequenced, false, "without expect_response"),
             ] {
+                if expect_response && name == "loss_timeout" {
+                    // Too many can wait for replies on a single socket as well.
+                    udp(edit, matching, expect_response).unwrap();
+                    continue;
+                }
                 let expected = format!("udp: {name} has no effect {reason}");
                 rejects(udp(edit, matching, expect_response), &expected);
                 // As if it had not been given.
@@ -1045,6 +1264,7 @@ mod tests {
                 c.plugin = plugin.then(|| PluginConfig {
                     plugin_type: PluginType::Lua,
                     source: b"x".to_vec(),
+                    limits: Default::default(),
                 });
             })
         };

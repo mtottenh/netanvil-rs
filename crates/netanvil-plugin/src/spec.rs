@@ -8,31 +8,71 @@
 //! Socket protocols need an address. A plugin may return its own `target`;
 //! when it does not, the configured targets are used round-robin.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use netanvil_sampling::Sampler;
 use netanvil_types::{
-    target::{resolve_target, Targets},
-    DnsProtocolConfig, DnsQueryType, DnsRequestSpec, HttpRequestSpec, Protocol, ProtocolSpec,
-    RedisProtocolConfig, RedisRequestSpec, TcpProtocolConfig, TcpRequestSpec, UdpProtocolConfig,
-    UdpRequestSpec, ValueDistribution,
+    target::{check_target, resolve_target, Targets},
+    DnsProtocolConfig, DnsQueryType, DnsRequestSpec, HttpRequestSpec, PluginLimits, Protocol,
+    ProtocolSpec, RedisProtocolConfig, RedisRequestSpec, TcpProtocolConfig, TcpRequestSpec,
+    UdpProtocolConfig, UdpRequestSpec, ValueDistribution,
 };
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
 use serde::de::DeserializeOwned;
 
 use crate::error::{PluginError, Result};
-use crate::types::{
-    PluginDnsSpec, PluginHttpRequestSpec, PluginRedisSpec, PluginTcpSpec, PluginUdpSpec,
-};
+use crate::types::PluginHttpRequestSpec;
 
 const RESPONSE_MAX_BYTES: usize = 65536;
 
 /// Upper bound on remembered plugin-supplied host names, so that a script
 /// generating names cannot grow the cache without limit.
 const MAX_CACHED_NAMES: usize = 4096;
+
+/// Upper bound on the length of a target. A host name has at most 253 bytes.
+const MAX_TARGET_BYTES: usize = 300;
+
+/// Upper bound on unfinished lookups per generator.
+const MAX_WAITING_LOOKUPS: usize = 16;
+
+/// What a list element costs besides its text. Many tiny elements would
+/// otherwise take far more memory here than they do in the plugin.
+const ELEMENT_BYTES: usize = 32;
+
+/// Limits what a plugin can make the host copy. A script can return a huge
+/// list that refers to the same string over and over.
+pub struct Budget(usize);
+
+impl Budget {
+    pub fn new(bytes: usize) -> Self {
+        Self(bytes)
+    }
+
+    /// Hand the rest to a nested value. It has to be handed back.
+    pub fn split(&mut self) -> Self {
+        Self(std::mem::take(&mut self.0))
+    }
+
+    /// Pay for a list element or field with `len` bytes of text.
+    pub fn take(&mut self, len: usize) -> Result<()> {
+        match self.0.checked_sub(len.saturating_add(ELEMENT_BYTES)) {
+            Some(left) => {
+                self.0 = left;
+                Ok(())
+            }
+            None => Err(PluginError::InvalidResponse(
+                "the request is too large; a request may use up to an eighth of the plugin's \
+                 memory limit"
+                    .into(),
+            )),
+        }
+    }
+}
 
 /// Reads named fields of the value a script's `generate()` returned.
 ///
@@ -74,7 +114,7 @@ pub trait PluginSpec: ProtocolSpec + Sized + 'static {
     /// Per-core state for applying defaults.
     type Defaults;
 
-    fn defaults(config: Self::Config, targets: Vec<SocketAddr>) -> Self::Defaults;
+    fn defaults(config: Self::Config, targets: TargetPicker) -> Self::Defaults;
 
     fn replace_targets(defaults: &mut Self::Defaults, targets: Vec<SocketAddr>);
 
@@ -82,7 +122,7 @@ pub trait PluginSpec: ProtocolSpec + Sized + 'static {
     fn read(fields: &mut impl OutputFields) -> Result<Self::Output>;
 
     /// Decode the output of a WASM guest.
-    fn decode(bytes: &[u8]) -> Result<Self::Output>;
+    fn decode(fields: &mut PostcardFields<'_>) -> Result<Self::Output>;
 
     fn build(output: Self::Output, defaults: &mut Self::Defaults) -> Result<Self>;
 }
@@ -92,6 +132,7 @@ pub trait PluginSpec: ProtocolSpec + Sized + 'static {
 pub struct PluginSetup<S: PluginSpec> {
     targets: Targets,
     config: S::Config,
+    limits: PluginLimits,
 }
 
 impl<S: PluginSpec> Clone for PluginSetup<S> {
@@ -99,6 +140,7 @@ impl<S: PluginSpec> Clone for PluginSetup<S> {
         Self {
             targets: self.targets.clone(),
             config: self.config.clone(),
+            limits: self.limits,
         }
     }
 }
@@ -110,7 +152,17 @@ impl<S: PluginSpec> PluginSetup<S> {
             targets: Targets::resolve(targets.to_vec(), S::PROTOCOL)
                 .map_err(|e| PluginError::Init(e.to_string()))?,
             config,
+            limits: PluginLimits::default(),
         })
+    }
+
+    pub fn with_limits(mut self, limits: PluginLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn limits(&self) -> PluginLimits {
+        self.limits
     }
 
     /// The configured targets as the user wrote them, for `init()`.
@@ -120,23 +172,54 @@ impl<S: PluginSpec> PluginSetup<S> {
 }
 
 /// Converts the output of one generator's `generate()` calls.
+///
+/// Reading the output is separate from building the request, because reading
+/// can run plugin code and has to be covered by its time limit, while building
+/// may wait for a host name.
 pub struct SpecBuilder<S: PluginSpec> {
     defaults: S::Defaults,
+    request_bytes: usize,
 }
 
 impl<S: PluginSpec> SpecBuilder<S> {
     pub fn new(setup: PluginSetup<S>) -> Self {
+        let limits = setup.limits;
+        let targets = TargetPicker::new(
+            S::PROTOCOL,
+            setup.targets.addrs().to_vec(),
+            limits.call_timeout(),
+        );
         Self {
-            defaults: S::defaults(setup.config, setup.targets.addrs().to_vec()),
+            defaults: S::defaults(setup.config, targets),
+            request_bytes: limits.request_bytes(),
         }
     }
 
-    pub fn from_fields(&mut self, fields: &mut impl OutputFields) -> Result<S> {
-        S::build(S::read(fields)?, &mut self.defaults)
+    /// The budget for reading one request.
+    pub fn budget(&self) -> Budget {
+        Budget(self.request_bytes)
     }
 
-    pub fn from_postcard(&mut self, bytes: &[u8]) -> Result<S> {
-        S::build(S::decode(bytes)?, &mut self.defaults)
+    pub fn build(&mut self, output: S::Output) -> Result<S> {
+        S::build(output, &mut self.defaults)
+    }
+
+    /// Decode the output of a WASM guest.
+    pub fn decode(&self, bytes: &[u8]) -> Result<S::Output> {
+        let mut budget = self.budget();
+        budget.take(bytes.len())?;
+        let mut fields = PostcardFields {
+            rest: bytes,
+            budget,
+        };
+        let output = S::decode(&mut fields)?;
+        if !fields.rest.is_empty() {
+            return Err(PluginError::InvalidResponse(format!(
+                "{} unexpected trailing bytes",
+                fields.rest.len()
+            )));
+        }
+        Ok(output)
     }
 
     /// Switch to new targets. An empty list changes nothing.
@@ -150,19 +233,17 @@ impl<S: PluginSpec> SpecBuilder<S> {
 /// Picks the address of each request: the plugin's own target if it gave one,
 /// otherwise the configured targets in turn.
 pub struct TargetPicker {
-    protocol: Protocol,
     targets: Vec<SocketAddr>,
     next: usize,
-    names: HashMap<String, std::result::Result<SocketAddr, String>>,
+    names: NameCache,
 }
 
 impl TargetPicker {
-    fn new(protocol: Protocol, targets: Vec<SocketAddr>) -> Self {
+    fn new(protocol: Protocol, targets: Vec<SocketAddr>, lookup_timeout: Duration) -> Self {
         Self {
-            protocol,
             targets,
             next: 0,
-            names: HashMap::new(),
+            names: NameCache::new(protocol, lookup_timeout, resolve_target),
         }
     }
 
@@ -173,7 +254,10 @@ impl TargetPicker {
 
     fn pick(&mut self, own: Option<String>) -> Result<SocketAddr> {
         if let Some(own) = own {
-            return self.lookup(own);
+            return match SocketAddr::from_str(&own) {
+                Ok(addr) if addr.port() != 0 => Ok(addr),
+                _ => self.names.lookup(own),
+            };
         }
         if self.targets.is_empty() {
             return Err(PluginError::InvalidResponse(
@@ -184,24 +268,120 @@ impl TargetPicker {
         self.next = self.next.wrapping_add(1);
         Ok(target)
     }
+}
 
-    /// Host names are resolved on first use and remembered, failures
-    /// included, because resolution blocks the worker.
+type Resolve = fn(&str, Protocol) -> netanvil_types::Result<SocketAddr>;
+
+/// The addresses of the host names a plugin has used as targets.
+///
+/// Names are looked up on first use and remembered, failures included. The
+/// system resolver can take many seconds and cannot be interrupted, so it runs
+/// on a thread of its own and the worker waits only for a limited time.
+struct NameCache {
+    protocol: Protocol,
+    timeout: Duration,
+    resolve: Resolve,
+    known: HashMap<String, std::result::Result<SocketAddr, String>>,
+    waiting: HashSet<String>,
+    /// Started when the first name is used.
+    resolver: Option<Resolver>,
+}
+
+struct Resolver {
+    names: mpsc::Sender<String>,
+    results: mpsc::Receiver<(String, std::result::Result<SocketAddr, String>)>,
+}
+
+impl Resolver {
+    /// The thread ends after the cache is dropped.
+    fn start(protocol: Protocol, resolve: Resolve) -> Result<Self> {
+        let (names, requested) = mpsc::channel::<String>();
+        let (found, results) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("netanvil-plugin-dns".into())
+            .spawn(move || {
+                for name in requested {
+                    let result = resolve(&name, protocol).map_err(|e| e.to_string());
+                    if found.send((name, result)).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| PluginError::InvalidResponse(format!("cannot look up names: {e}")))?;
+        Ok(Self { names, results })
+    }
+}
+
+impl NameCache {
+    fn new(protocol: Protocol, timeout: Duration, resolve: Resolve) -> Self {
+        Self {
+            protocol,
+            timeout,
+            resolve,
+            known: HashMap::new(),
+            waiting: HashSet::new(),
+            resolver: None,
+        }
+    }
+
     fn lookup(&mut self, target: String) -> Result<SocketAddr> {
-        if let Ok(addr) = SocketAddr::from_str(&target) {
-            if addr.port() != 0 {
-                return Ok(addr);
-            }
+        if let Some(result) = self.known.get(&target) {
+            return result.clone().map_err(PluginError::InvalidResponse);
         }
-        let protocol = self.protocol;
-        if self.names.len() >= MAX_CACHED_NAMES && !self.names.contains_key(&target) {
-            self.names.clear();
+        if target.len() > MAX_TARGET_BYTES {
+            return Err(PluginError::InvalidResponse(
+                "the target is too long".into(),
+            ));
         }
-        self.names
-            .entry(target)
-            .or_insert_with_key(|t| resolve_target(t, protocol).map_err(|e| e.to_string()))
-            .clone()
-            .map_err(PluginError::InvalidResponse)
+        check_target(&target, self.protocol)
+            .map_err(|e| PluginError::InvalidResponse(e.to_string()))?;
+        while self.receive(Duration::ZERO) {}
+        if !self.known.contains_key(&target) && !self.waiting.contains(&target) {
+            self.request(&target)?;
+            let deadline = Instant::now() + self.timeout;
+            while !self.known.contains_key(&target)
+                && self.receive(deadline.saturating_duration_since(Instant::now()))
+            {}
+        }
+        match self.known.get(&target) {
+            Some(result) => result.clone().map_err(PluginError::InvalidResponse),
+            None => Err(PluginError::InvalidResponse(format!(
+                "the address of target '{target}' is not known yet"
+            ))),
+        }
+    }
+
+    fn request(&mut self, target: &str) -> Result<()> {
+        if self.waiting.len() >= MAX_WAITING_LOOKUPS {
+            return Err(PluginError::InvalidResponse(format!(
+                "cannot look up target '{target}': too many lookups are unfinished"
+            )));
+        }
+        if self.resolver.is_none() {
+            self.resolver = Some(Resolver::start(self.protocol, self.resolve)?);
+        }
+        let resolver = self.resolver.as_ref().expect("started above");
+        resolver.names.send(target.into()).map_err(|_| {
+            PluginError::InvalidResponse(format!("cannot look up target '{target}'"))
+        })?;
+        self.waiting.insert(target.into());
+        Ok(())
+    }
+
+    /// Take one result if it arrives in time.
+    fn receive(&mut self, timeout: Duration) -> bool {
+        let Some(resolver) = &self.resolver else {
+            return false;
+        };
+        let Ok((name, result)) = resolver.results.recv_timeout(timeout) else {
+            return false;
+        };
+        self.waiting.remove(&name);
+        if self.known.len() >= MAX_CACHED_NAMES {
+            self.known.clear();
+        }
+        self.known.insert(name, result);
+        true
     }
 }
 
@@ -209,22 +389,40 @@ fn decode_error(e: postcard::Error) -> PluginError {
     PluginError::InvalidResponse(format!("postcard: {e}"))
 }
 
-/// Decode `T` followed by an optional `target`. Postcard is positional, so
-/// the target trails the original layout: guests that predate it end after
-/// `T` and keep working.
-fn decode_with_target<T: DeserializeOwned>(bytes: &[u8]) -> Result<(T, Option<String>)> {
-    let (output, rest) = postcard::take_from_bytes::<T>(bytes).map_err(decode_error)?;
-    if rest.is_empty() {
-        return Ok((output, None));
+/// Reads the output of a WASM guest: the fields of the protocol one after the
+/// other, each in postcard encoding.
+///
+/// The encoding has no field names, so optional fields can only be left out at
+/// the end. That is also how fields can be added without breaking guests.
+pub struct PostcardFields<'a> {
+    rest: &'a [u8],
+    budget: Budget,
+}
+
+impl PostcardFields<'_> {
+    fn next<T: DeserializeOwned>(&mut self) -> Result<Option<T>> {
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        let (value, rest) = postcard::take_from_bytes(self.rest).map_err(decode_error)?;
+        self.rest = rest;
+        Ok(Some(value))
     }
-    let (target, rest) = postcard::take_from_bytes::<Option<String>>(rest).map_err(decode_error)?;
-    if !rest.is_empty() {
-        return Err(PluginError::InvalidResponse(format!(
-            "{} unexpected trailing bytes",
-            rest.len()
-        )));
+
+    fn required<T: DeserializeOwned>(&mut self, key: &str) -> Result<T> {
+        self.next()?.ok_or_else(|| missing(key))
     }
-    Ok((output, target))
+
+    /// A list, empty if it is left out.
+    fn list<T: DeserializeOwned>(&mut self) -> Result<Vec<T>> {
+        let len = self.next::<u64>()?.unwrap_or(0);
+        let mut list = Vec::new();
+        for _ in 0..len {
+            self.budget.take(0)?;
+            list.push(self.required("list element")?);
+        }
+        Ok(list)
+    }
 }
 
 impl PluginSpec for HttpRequestSpec {
@@ -233,7 +431,7 @@ impl PluginSpec for HttpRequestSpec {
     type Output = PluginHttpRequestSpec;
     type Defaults = ();
 
-    fn defaults(_: (), _: Vec<SocketAddr>) {}
+    fn defaults(_: (), _: TargetPicker) {}
 
     fn replace_targets(_: &mut (), _: Vec<SocketAddr>) {}
 
@@ -246,8 +444,13 @@ impl PluginSpec for HttpRequestSpec {
         })
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self::Output> {
-        postcard::from_bytes(bytes).map_err(decode_error)
+    fn decode(fields: &mut PostcardFields<'_>) -> Result<Self::Output> {
+        Ok(PluginHttpRequestSpec {
+            method: fields.required("method")?,
+            url: fields.required("url")?,
+            headers: fields.list()?,
+            body: fields.next()?.flatten(),
+        })
     }
 
     fn build(output: Self::Output, _: &mut ()) -> Result<Self> {
@@ -255,7 +458,7 @@ impl PluginSpec for HttpRequestSpec {
     }
 }
 
-/// TCP output: payload bytes and the plugin's own target.
+/// TCP and UDP output: payload bytes and the plugin's own target.
 pub struct PayloadOutput {
     payload: Option<Vec<u8>>,
     target: Option<String>,
@@ -266,6 +469,15 @@ impl PayloadOutput {
         Ok(Self {
             payload: fields.bytes("payload")?,
             target: fields.string("target")?,
+        })
+    }
+
+    fn decode(fields: &mut PostcardFields<'_>) -> Result<Self> {
+        let bytes: Vec<u8> = fields.required("payload")?;
+        let text: Option<String> = fields.next()?.flatten();
+        Ok(Self {
+            payload: Some(text.map_or(bytes, String::into_bytes)),
+            target: fields.next()?.flatten(),
         })
     }
 }
@@ -287,10 +499,10 @@ impl PluginSpec for TcpRequestSpec {
     type Output = PayloadOutput;
     type Defaults = TcpDefaults;
 
-    fn defaults(config: TcpProtocolConfig, targets: Vec<SocketAddr>) -> TcpDefaults {
+    fn defaults(config: TcpProtocolConfig, targets: TargetPicker) -> TcpDefaults {
         let valid = "distribution was validated with the config";
         TcpDefaults {
-            targets: TargetPicker::new(Self::PROTOCOL, targets),
+            targets,
             request_size: (config.request_size != ValueDistribution::Fixed(0))
                 .then(|| Sampler::new(&config.request_size).expect(valid)),
             response_size: Sampler::new(&config.response_size).expect(valid),
@@ -307,12 +519,8 @@ impl PluginSpec for TcpRequestSpec {
         PayloadOutput::read(fields)
     }
 
-    fn decode(bytes: &[u8]) -> Result<PayloadOutput> {
-        let (output, target) = decode_with_target::<PluginTcpSpec>(bytes)?;
-        Ok(PayloadOutput {
-            payload: Some(output.into_payload()),
-            target,
-        })
+    fn decode(fields: &mut PostcardFields<'_>) -> Result<PayloadOutput> {
+        PayloadOutput::decode(fields)
     }
 
     fn build(output: PayloadOutput, defaults: &mut TcpDefaults) -> Result<Self> {
@@ -353,8 +561,8 @@ impl PluginSpec for UdpRequestSpec {
     type Output = PayloadOutput;
     type Defaults = (TargetPicker, UdpProtocolConfig);
 
-    fn defaults(config: UdpProtocolConfig, targets: Vec<SocketAddr>) -> Self::Defaults {
-        (TargetPicker::new(Self::PROTOCOL, targets), config)
+    fn defaults(config: UdpProtocolConfig, targets: TargetPicker) -> Self::Defaults {
+        (targets, config)
     }
 
     fn replace_targets((picker, _): &mut Self::Defaults, targets: Vec<SocketAddr>) {
@@ -365,12 +573,8 @@ impl PluginSpec for UdpRequestSpec {
         PayloadOutput::read(fields)
     }
 
-    fn decode(bytes: &[u8]) -> Result<PayloadOutput> {
-        let (output, target) = decode_with_target::<PluginUdpSpec>(bytes)?;
-        Ok(PayloadOutput {
-            payload: Some(output.into_payload()),
-            target,
-        })
+    fn decode(fields: &mut PostcardFields<'_>) -> Result<PayloadOutput> {
+        PayloadOutput::decode(fields)
     }
 
     fn build(output: PayloadOutput, (picker, config): &mut Self::Defaults) -> Result<Self> {
@@ -398,8 +602,8 @@ impl PluginSpec for DnsRequestSpec {
     type Output = DnsOutput;
     type Defaults = (TargetPicker, DnsProtocolConfig);
 
-    fn defaults(config: DnsProtocolConfig, targets: Vec<SocketAddr>) -> Self::Defaults {
-        (TargetPicker::new(Self::PROTOCOL, targets), config)
+    fn defaults(config: DnsProtocolConfig, targets: TargetPicker) -> Self::Defaults {
+        (targets, config)
     }
 
     fn replace_targets((picker, _): &mut Self::Defaults, targets: Vec<SocketAddr>) {
@@ -416,14 +620,13 @@ impl PluginSpec for DnsRequestSpec {
         })
     }
 
-    fn decode(bytes: &[u8]) -> Result<DnsOutput> {
-        let (output, target) = decode_with_target::<PluginDnsSpec>(bytes)?;
+    fn decode(fields: &mut PostcardFields<'_>) -> Result<DnsOutput> {
         Ok(DnsOutput {
-            query_name: output.query_name,
-            query_type: Some(output.query_type),
-            recursion: Some(output.recursion),
-            dnssec: output.dnssec,
-            target,
+            query_name: fields.required("query_name")?,
+            query_type: fields.next()?,
+            recursion: fields.next()?,
+            dnssec: fields.next()?.unwrap_or(false),
+            target: fields.next()?.flatten(),
         })
     }
 
@@ -446,7 +649,8 @@ impl PluginSpec for DnsRequestSpec {
 
 /// Redis output before defaults.
 pub struct RedisOutput {
-    command: PluginRedisSpec,
+    command: String,
+    args: Vec<String>,
     target: Option<String>,
 }
 
@@ -458,8 +662,8 @@ impl PluginSpec for RedisRequestSpec {
 
     /// Authentication and database selection belong to the connection, so the
     /// executor handles them; a plugin always names its command.
-    fn defaults(_: RedisProtocolConfig, targets: Vec<SocketAddr>) -> TargetPicker {
-        TargetPicker::new(Self::PROTOCOL, targets)
+    fn defaults(_: RedisProtocolConfig, targets: TargetPicker) -> TargetPicker {
+        targets
     }
 
     fn replace_targets(picker: &mut TargetPicker, targets: Vec<SocketAddr>) {
@@ -468,24 +672,25 @@ impl PluginSpec for RedisRequestSpec {
 
     fn read(fields: &mut impl OutputFields) -> Result<RedisOutput> {
         Ok(RedisOutput {
-            command: PluginRedisSpec {
-                command: required(fields, "command")?,
-                args: fields.strings("args")?.unwrap_or_default(),
-            },
+            command: required(fields, "command")?,
+            args: fields.strings("args")?.unwrap_or_default(),
             target: fields.string("target")?,
         })
     }
 
-    fn decode(bytes: &[u8]) -> Result<RedisOutput> {
-        let (command, target) = decode_with_target(bytes)?;
-        Ok(RedisOutput { command, target })
+    fn decode(fields: &mut PostcardFields<'_>) -> Result<RedisOutput> {
+        Ok(RedisOutput {
+            command: fields.required("command")?,
+            args: fields.list()?,
+            target: fields.next()?.flatten(),
+        })
     }
 
     fn build(output: RedisOutput, picker: &mut TargetPicker) -> Result<Self> {
         Ok(RedisRequestSpec {
             target: picker.pick(output.target)?,
-            command: output.command.command,
-            args: output.command.args,
+            command: output.command,
+            args: output.args,
         })
     }
 }
@@ -500,45 +705,48 @@ mod tests {
         SpecBuilder::new(PluginSetup::new(&targets, config).unwrap())
     }
 
+    impl<S: PluginSpec> SpecBuilder<S> {
+        fn postcard(&mut self, bytes: &[u8]) -> Result<S> {
+            let output = self.decode(bytes)?;
+            self.build(output)
+        }
+    }
+
     fn encode(value: &impl Serialize) -> Vec<u8> {
         postcard::to_allocvec(value).unwrap()
     }
 
-    fn udp(payload: &[u8], payload_str: Option<&str>) -> PluginUdpSpec {
-        PluginUdpSpec {
-            payload: payload.to_vec(),
-            payload_str: payload_str.map(Into::into),
-        }
+    /// The wire form of a TCP or UDP request.
+    fn udp(payload: &[u8], payload_str: Option<&str>) -> (Vec<u8>, Option<String>) {
+        (payload.to_vec(), payload_str.map(Into::into))
     }
 
     #[test]
     fn invalid_postcard_is_an_error() {
         let bad = &[0xFF, 0xFF, 0xFF];
         let t = &["127.0.0.1:1"];
-        assert!(builder::<HttpRequestSpec>(&[], ())
-            .from_postcard(bad)
-            .is_err());
+        assert!(builder::<HttpRequestSpec>(&[], ()).postcard(bad).is_err());
         assert!(builder::<TcpRequestSpec>(t, Default::default())
-            .from_postcard(bad)
+            .postcard(bad)
             .is_err());
         assert!(builder::<DnsRequestSpec>(t, Default::default())
-            .from_postcard(bad)
+            .postcard(bad)
             .is_err());
         assert!(builder::<UdpRequestSpec>(t, Default::default())
-            .from_postcard(bad)
+            .postcard(bad)
             .is_err());
         assert!(builder::<RedisRequestSpec>(t, Default::default())
-            .from_postcard(bad)
+            .postcard(bad)
             .is_err());
     }
 
     #[test]
     fn postcard_payload_as_string_or_bytes() {
         let mut b = builder::<UdpRequestSpec>(&["127.0.0.1:1"], Default::default());
-        let spec = b.from_postcard(&encode(&udp(b"", Some("HELLO")))).unwrap();
+        let spec = b.postcard(&encode(&udp(b"", Some("HELLO")))).unwrap();
         assert_eq!(spec.payload, b"HELLO");
         assert!(spec.expect_response);
-        let spec = b.from_postcard(&encode(&udp(&[0xCA, 0xFE], None))).unwrap();
+        let spec = b.postcard(&encode(&udp(&[0xCA, 0xFE], None))).unwrap();
         assert_eq!(spec.payload, vec![0xCA, 0xFE]);
     }
 
@@ -547,7 +755,7 @@ mod tests {
         let mut b =
             builder::<UdpRequestSpec>(&["udp://127.0.0.1:1", "127.0.0.2:2"], Default::default());
         let bytes = encode(&udp(b"x", None));
-        let mut next = || b.from_postcard(&bytes).unwrap().target.to_string();
+        let mut next = || b.postcard(&bytes).unwrap().target.to_string();
         assert_eq!(next(), "127.0.0.1:1");
         assert_eq!(next(), "127.0.0.2:2");
         assert_eq!(next(), "127.0.0.1:1");
@@ -562,23 +770,23 @@ mod tests {
             (Some("udp://127.0.0.8:8"), "127.0.0.8:8"),
             (None, "127.0.0.1:1"),
         ] {
-            let spec = b.from_postcard(&own(given)).unwrap();
+            let spec = b.postcard(&own(given)).unwrap();
             assert_eq!(spec.target.to_string(), expected);
         }
-        let named = b.from_postcard(&own(Some("localhost:7"))).unwrap();
+        let named = b.postcard(&own(Some("localhost:7"))).unwrap();
         assert!(named.target.ip().is_loopback());
-        assert!(b.from_postcard(&own(Some("nonsense"))).is_err());
-        assert!(b.from_postcard(&own(Some("127.0.0.1:0"))).is_err());
+        assert!(b.postcard(&own(Some("nonsense"))).is_err());
+        assert!(b.postcard(&own(Some("127.0.0.1:0"))).is_err());
 
         let mut junk = own(None);
         junk.push(7);
-        assert!(b.from_postcard(&junk).is_err());
+        assert!(b.postcard(&junk).is_err());
     }
 
     #[test]
     fn no_target_at_all_is_an_error() {
         let mut b = builder::<UdpRequestSpec>(&[], Default::default());
-        assert!(b.from_postcard(&encode(&udp(b"x", None))).is_err());
+        assert!(b.postcard(&encode(&udp(b"x", None))).is_err());
     }
 
     #[test]
@@ -586,9 +794,9 @@ mod tests {
         let mut b = builder::<UdpRequestSpec>(&["127.0.0.1:1"], Default::default());
         let bytes = encode(&udp(b"x", None));
         b.update_targets(&[]);
-        assert_eq!(b.from_postcard(&bytes).unwrap().target.port(), 1);
+        assert_eq!(b.postcard(&bytes).unwrap().target.port(), 1);
         b.update_targets(&["127.0.0.2:3".parse().unwrap()]);
-        assert_eq!(b.from_postcard(&bytes).unwrap().target.port(), 3);
+        assert_eq!(b.postcard(&bytes).unwrap().target.port(), 3);
     }
 
     #[test]
@@ -602,45 +810,33 @@ mod tests {
             error_rate: Some(6),
             ..Default::default()
         };
-        let tcp = |len: usize| {
-            encode(&PluginTcpSpec {
-                payload: vec![1; len],
-                payload_str: None,
-            })
-        };
+        let tcp = |len: usize| encode(&udp(&vec![1; len], None));
         let mut b = builder::<TcpRequestSpec>(&["127.0.0.1:1"], config.clone());
-        let spec = b.from_postcard(&tcp(9)).unwrap();
+        let spec = b.postcard(&tcp(9)).unwrap();
         assert_eq!(spec.mode, config.mode);
         assert_eq!(spec.framing, config.framing);
         assert_eq!((spec.request_size, spec.response_size), (9, 77));
         assert!(!spec.expect_response);
         assert_eq!((spec.latency_us, spec.error_rate), (Some(5), Some(6)));
-        assert!(b.from_postcard(&tcp(70_000)).is_err());
+        assert!(b.postcard(&tcp(70_000)).is_err());
 
         let sized = TcpProtocolConfig {
             request_size: ValueDistribution::Fixed(4),
             ..config
         };
         let mut b = builder::<TcpRequestSpec>(&["127.0.0.1:1"], sized);
-        assert_eq!(b.from_postcard(&tcp(9)).unwrap().request_size, 4);
+        assert_eq!(b.postcard(&tcp(9)).unwrap().request_size, 4);
 
         let mut b = builder::<TcpRequestSpec>(&["127.0.0.1:1"], Default::default());
-        assert_eq!(b.from_postcard(&tcp(70_000)).unwrap().payload.len(), 70_000);
+        assert_eq!(b.postcard(&tcp(70_000)).unwrap().payload.len(), 70_000);
     }
 
     #[test]
     fn unknown_query_type_and_method_are_errors() {
         let mut dns = builder::<DnsRequestSpec>(&["127.0.0.1:53"], Default::default());
-        let query = |query_type: &str| {
-            encode(&PluginDnsSpec {
-                query_name: "a.example".into(),
-                query_type: query_type.into(),
-                recursion: true,
-                dnssec: false,
-            })
-        };
-        assert!(dns.from_postcard(&query("aaaa")).is_ok());
-        assert!(dns.from_postcard(&query("BOGUS")).is_err());
+        let query = |query_type: &str| encode(&("a.example", query_type, true, false));
+        assert!(dns.postcard(&query("aaaa")).is_ok());
+        assert!(dns.postcard(&query("BOGUS")).is_err());
 
         let mut web = builder::<HttpRequestSpec>(&[], ());
         let request = |method: &str| {
@@ -652,9 +848,134 @@ mod tests {
             })
         };
         assert_eq!(
-            web.from_postcard(&request("post")).unwrap().method,
+            web.postcard(&request("post")).unwrap().method,
             http::Method::POST
         );
-        assert!(web.from_postcard(&request("NOT A METHOD")).is_err());
+        assert!(web.postcard(&request("NOT A METHOD")).is_err());
+    }
+
+    #[test]
+    fn trailing_postcard_fields_are_optional() {
+        let t = &["127.0.0.1:1"];
+        let mut web = builder::<HttpRequestSpec>(&[], ());
+        let spec = web.postcard(&encode(&("PUT", "http://a/"))).unwrap();
+        assert_eq!(
+            (spec.method, spec.url.as_str()),
+            (http::Method::PUT, "http://a/")
+        );
+        assert!(spec.headers.is_empty() && spec.body.is_none());
+        let headers = vec![("a", "b"), ("c", "d")];
+        let spec = web
+            .postcard(&encode(&("PUT", "http://a/", headers)))
+            .unwrap();
+        assert_eq!(spec.headers[1], ("c".into(), "d".into()));
+        assert!(web.postcard(&encode(&"PUT")).is_err());
+
+        // What the guest leaves out comes from the configuration.
+        let config = DnsProtocolConfig {
+            query_type: DnsQueryType::MX,
+            recursion: false,
+            ..Default::default()
+        };
+        let mut dns = builder::<DnsRequestSpec>(t, config);
+        let spec = dns.postcard(&encode(&"a.example")).unwrap();
+        assert_eq!((spec.query_type, spec.recursion), (DnsQueryType::MX, false));
+        let spec = dns.postcard(&encode(&("a.example", "TXT"))).unwrap();
+        assert_eq!(
+            (spec.query_type, spec.recursion),
+            (DnsQueryType::TXT, false)
+        );
+        let spec = dns
+            .postcard(&encode(&("a.example", "TXT", true, true)))
+            .unwrap();
+        assert!(spec.recursion && spec.dnssec);
+
+        let mut udp = builder::<UdpRequestSpec>(t, Default::default());
+        assert_eq!(
+            udp.postcard(&encode(&b"xy".to_vec())).unwrap().payload,
+            b"xy"
+        );
+        let mut redis = builder::<RedisRequestSpec>(t, Default::default());
+        assert!(redis.postcard(&encode(&"PING")).unwrap().args.is_empty());
+
+        // A field that has begun must be complete.
+        let whole = encode(&("PUT", "http://a/", vec![("a", "b")], Some(b"body".to_vec())));
+        for len in 0..whole.len() {
+            let decoded = web.postcard(&whole[..len]);
+            let ends_after_a_field = [14, 19].contains(&len);
+            assert_eq!(decoded.is_ok(), ends_after_a_field, "{len}");
+        }
+    }
+
+    #[test]
+    fn requests_have_a_size_limit() {
+        let limits = PluginLimits {
+            memory_mb: 16,
+            ..Default::default()
+        };
+        let setup = PluginSetup::new(&[], ()).unwrap().with_limits(limits);
+        let mut web = SpecBuilder::<HttpRequestSpec>::new(setup);
+        let request = |body: usize| encode(&("PUT", "http://a/", 0u8, Some(vec![1u8; body])));
+        assert!(web.postcard(&request(1 << 20)).is_ok());
+        assert!(web.postcard(&request(2 << 20)).is_err());
+
+        // Two bytes per header here, but a hundred in memory.
+        let headers = |n: usize| encode(&("PUT", "http://a/", vec![("", ""); n]));
+        assert!(web.postcard(&headers(10_000)).is_ok());
+        assert!(web.postcard(&headers(100_000)).is_err());
+    }
+
+    /// The cache is on the host's side, where the plugin's memory limit does
+    /// not count.
+    #[test]
+    fn long_names_are_not_remembered() {
+        fn resolve(_: &str, _: Protocol) -> netanvil_types::Result<SocketAddr> {
+            Ok("127.0.0.1:1".parse().unwrap())
+        }
+        let mut names = NameCache::new(Protocol::Udp, Duration::from_secs(60), resolve);
+        let longest = "x".repeat(MAX_TARGET_BYTES - 2) + ":1";
+        assert!(names.lookup(longest.clone()).is_ok());
+        for i in 0..10 {
+            let error = names.lookup(format!("{i}{longest}")).unwrap_err();
+            assert!(error.to_string().contains("too long"), "{error}");
+        }
+        assert_eq!((names.known.len(), names.waiting.len()), (1, 0));
+    }
+
+    #[test]
+    fn slow_lookups_do_not_hold_up_the_worker() {
+        fn slow(name: &str, _: Protocol) -> netanvil_types::Result<SocketAddr> {
+            if name.starts_with("slow") {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Ok("127.0.0.1:1".parse().unwrap())
+        }
+        let timeout = Duration::from_millis(20);
+        let mut names = NameCache::new(Protocol::Udp, timeout, slow);
+        let patient = Duration::from_secs(60);
+        names.timeout = patient;
+        assert_eq!(names.lookup("fast:1".into()).unwrap().port(), 1);
+
+        names.timeout = timeout;
+        let start = Instant::now();
+        assert!(names.lookup("slow:1".into()).is_err());
+        // Known to be on its way, so these do not wait at all.
+        names.timeout = patient;
+        for _ in 0..100 {
+            assert!(names.lookup("slow:1".into()).is_err());
+        }
+        assert!(start.elapsed() < Duration::from_millis(400), "waited");
+        assert!(names.lookup("fast:1".into()).is_ok());
+
+        while names.lookup("slow:1".into()).is_err() {
+            assert!(start.elapsed() < patient);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        names.timeout = Duration::ZERO;
+        for i in 0..MAX_WAITING_LOOKUPS + 5 {
+            assert!(names.lookup(format!("slow{i}:1")).is_err());
+        }
+        assert!(names.waiting.len() <= MAX_WAITING_LOOKUPS);
     }
 }

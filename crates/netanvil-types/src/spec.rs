@@ -97,11 +97,11 @@ pub struct TestSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub response_signal_headers: Vec<ResponseSignalConfig>,
 
-    /// Stop after this many total requests.
+    /// Stop after this many total requests, at least 1.
     #[serde(default)]
     pub max_requests: Option<u64>,
 
-    /// Stop if error count exceeds this.
+    /// Stop after this many errors, at least 1.
     #[serde(default)]
     pub autostop_threshold: Option<u64>,
 
@@ -123,7 +123,7 @@ pub struct TestSpec {
     #[serde(default)]
     pub control_trace: Option<String>,
 
-    /// How often the rate is adjusted. Default: "3s".
+    /// How often the rate is adjusted, "1s" to "60s". Default: "3s".
     #[serde(default = "default_control_interval")]
     pub control_interval: String,
 
@@ -131,11 +131,11 @@ pub struct TestSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warmup_duration: Option<String>,
 
-    /// Stop if the count of refused or failed connections exceeds this.
+    /// Stop after this many refused or failed connections, at least 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusestop_threshold: Option<u64>,
 
-    /// Stop after this many bytes were received.
+    /// Stop after this many bytes were received, at least 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_bytes: Option<u64>,
 

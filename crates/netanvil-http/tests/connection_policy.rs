@@ -3,6 +3,8 @@
 mod common;
 
 use std::io::Write;
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -223,6 +225,129 @@ fn a_repeated_request_is_counted_on_its_new_connection() {
         }
     });
     assert_eq!(*log.lock().unwrap(), [(0, false), (1, false), (1, true)]);
+}
+
+/// Forwards connections to `server`, until told to close them.
+struct Relay {
+    addr: SocketAddr,
+    clients: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Relay {
+    fn to(server: SocketAddr) -> Self {
+        let clients = Arc::new(Mutex::new(vec![]));
+        let list = clients.clone();
+        let relay = raw_server(move |_, client| {
+            list.lock().unwrap().push(client.try_clone().unwrap());
+            let upstream = TcpStream::connect(server).unwrap();
+            let copy = |mut from: TcpStream, mut to: TcpStream| {
+                let _ = std::io::copy(&mut from, &mut to);
+                let _ = to.shutdown(Shutdown::Both);
+            };
+            let (from, to) = (upstream.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || copy(from, to));
+            copy(client, upstream);
+        });
+        Self {
+            addr: relay.addr,
+            clients,
+        }
+    }
+
+    fn hang_up(&self) {
+        for client in self.clients.lock().unwrap().drain(..) {
+            client.shutdown(Shutdown::Both).unwrap();
+        }
+    }
+}
+
+/// A worker that was held up does not know yet that the server has closed an
+/// idle connection. That must not cost a request.
+#[test]
+fn requests_do_not_fail_on_connections_closed_while_the_client_was_held_up() {
+    let certs = Certs::new();
+    for (https, version) in [
+        (false, HttpVersion::Http1),
+        (true, HttpVersion::Http1),
+        (false, HttpVersion::Http2c),
+        (true, HttpVersion::Http2),
+    ] {
+        let tls = https.then(|| certs.server(&["h2", "http/1.1"]));
+        let server = hello_server(tls);
+        let relay = Relay::to(server.addr);
+        let scheme = if https { "https" } else { "http" };
+        let spec = get(format!("{scheme}://localhost:{}/", relay.addr.port()));
+        block_on(async {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                http_version: version,
+                tls: certs.client(),
+                request_timeout: Duration::from_secs(10),
+                ..Default::default()
+            });
+            for connections in 1..=5 {
+                let result = send(&executor, spec.clone()).await;
+                assert!(result.error.is_none(), "{scheme} {version:?}: {result:?}");
+                assert_eq!(server.accepted(), connections, "{scheme} {version:?}");
+                // Back to the pool.
+                sleep_ms(20).await;
+                relay.hang_up();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+    }
+}
+
+/// The server closes each connection right after its answer. A busy worker sees
+/// the answer when the connection is long closed, but not yet that it is.
+#[test]
+fn requests_do_not_fail_on_connections_closed_after_the_answer() {
+    const TASKS: usize = 40;
+    const REQUESTS: usize = 5;
+    let server = raw_server(|_, mut client| {
+        read_request(&client);
+        // The answer leaves together with the end of the connection. If the
+        // server were interrupted in between, a request could be on its way
+        // when it closes, and that one has to fail.
+        socket2::SockRef::from(&client).set_tcp_cork(true).unwrap();
+        let _ = client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    });
+    let spec = get(server.url());
+    let failures = block_on(async {
+        let executor = Rc::new(HttpExecutor::new());
+        let tasks: Vec<_> = (0..TASKS)
+            .map(|_| {
+                let (executor, spec) = (executor.clone(), spec.clone());
+                compio::runtime::spawn(async move {
+                    let mut failures = Vec::new();
+                    for _ in 0..REQUESTS {
+                        failures.extend(send(&executor, spec.clone()).await.error);
+                    }
+                    failures
+                })
+            })
+            .collect();
+        let busy = compio::runtime::spawn(async {
+            loop {
+                // Meanwhile, the server answers and closes.
+                std::thread::sleep(Duration::from_millis(5));
+                sleep_ms(1).await;
+            }
+        });
+        let mut failures = Vec::new();
+        for task in tasks {
+            failures.extend(task.await.unwrap());
+        }
+        drop(busy);
+        failures
+    });
+    assert!(
+        failures.is_empty(),
+        "{} of {} requests failed: {:?}",
+        failures.len(),
+        TASKS * REQUESTS,
+        failures[0]
+    );
+    assert_eq!(server.accepted(), TASKS * REQUESTS);
 }
 
 // --- HTTP/2 ---

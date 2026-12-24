@@ -13,8 +13,12 @@ pub enum WorkerCommand {
     UpdateTargets(Targets),
     /// Replace the header list mid-test.
     UpdateMetadata(Vec<(String, String)>),
-    /// Gracefully stop the worker.
+    /// Stop sending, and wait for the requests in flight until the drain timeout.
+    /// Has no effect if that has already begun, so it can be repeated.
     Stop,
+    /// End the test without waiting for anything, even if it is only waiting for
+    /// the requests in flight. They are reported as abandoned.
+    StopNow,
     /// Hold or release the rate (coordinator-level override).
     Hold(HoldCommand),
     /// Update controller parameters. Response sent on the oneshot.
@@ -81,6 +85,9 @@ pub enum WorkerControl {
     UpdateTargets(Targets),
     /// Replace the header list.
     UpdateMetadata(Vec<(String, String)>),
+    /// Somebody wants the test to end now: abandon all requests that have not
+    /// been started, including those that still arrive. [`Self::Stop`] follows.
+    AbandonQueued,
     /// No more requests will be dispatched: finish the outstanding ones
     /// within the drain timeout, then exit.
     Stop,

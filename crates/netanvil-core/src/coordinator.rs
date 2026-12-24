@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use netanvil_metrics::AggregateMetrics;
@@ -52,6 +53,9 @@ pub struct Coordinator {
     reported: bool,
     /// Everything since the end of the warmup, for the results.
     total_aggregate: AggregateMetrics,
+    /// Requests of which a worker has reported the outcome, including those of
+    /// the warmup.
+    reported_requests: u64,
     test_duration: Duration,
     control_interval: Duration,
     start_time: Instant,
@@ -70,6 +74,12 @@ pub struct Coordinator {
     external_command_rx: Option<flume::Receiver<WorkerCommand>>,
     /// Set to true when an external Stop command is received.
     stopped: bool,
+}
+
+/// The number of dispatched requests whose outcome a snapshot reports.
+fn outcomes(snapshot: &MetricsSnapshot) -> u64 {
+    let counts = &snapshot.counts;
+    counts.requests + counts.generator_errors + counts.in_flight_drops + snapshot.abandoned_requests
 }
 
 /// Give a consumed snapshot back to its worker. Clearing the histograms here
@@ -112,6 +122,7 @@ impl Coordinator {
             tick_aggregate: AggregateMetrics::new(),
             reported: false,
             total_aggregate: AggregateMetrics::new(),
+            reported_requests: 0,
             test_duration,
             control_interval,
             start_time,
@@ -123,6 +134,12 @@ impl Coordinator {
             external_command_rx: None,
             stopped: false,
         }
+    }
+
+    /// Threads get this much longer to exit, because a single step of a worker
+    /// may take that long.
+    pub fn extend_exit_grace(&mut self, by: Duration) {
+        self.threads.extend_exit_grace(by);
     }
 
     /// Configure how long workers wait for outstanding requests after the test.
@@ -200,14 +217,13 @@ impl Coordinator {
     ///
     /// Fails if a worker or the timer thread fails: the remaining threads are
     /// stopped at once, because incomplete measurements would be misleading.
+    /// Threads that do not stop at the end are not worth losing everything for:
+    /// the result says that it is incomplete.
     pub fn run(&mut self) -> Result<TestResult> {
         let result = self.run_to_completion();
         if let Err(error) = &result {
             tracing::error!(%error, "test failed, stopping all threads");
-            let _ = self.timer_handle.command_tx.send(TimerCommand::Abort);
-            for worker in &self.io_workers {
-                let _ = worker.control_tx.send(WorkerControl::Abort);
-            }
+            abort(&self.timer_handle, &self.io_workers);
             self.threads.await_abort();
         }
         let workers = self.io_workers.iter_mut().map(|w| &mut w.thread);
@@ -275,17 +291,44 @@ impl Coordinator {
         if let Some(callback) = self.on_drain.take() {
             callback();
         }
-        self.threads.await_end(self.drain_timeout)?;
+        let (timer, workers) = (&self.timer_handle, &self.io_workers);
+        let commands = self.external_command_rx.as_ref();
+        self.threads
+            .await_end(self.drain_timeout, commands, |command| {
+                // It is too late for all others.
+                let stop_now = matches!(command, WorkerCommand::StopNow);
+                if stop_now {
+                    tracing::info!("not waiting for outstanding requests any longer");
+                    abort(timer, workers);
+                }
+                stop_now
+            })?;
+        let stuck = self.threads.running();
+        if stuck > 0 {
+            tracing::error!(count = stuck, "threads did not stop in time");
+            // For when they get to it.
+            abort(&self.timer_handle, &self.io_workers);
+        }
         self.collect();
         let stats = &self.timer_handle.stats;
-        let saturation = self.saturation.finish(&self.total_aggregate, stats);
+        if stuck > 0 {
+            // They do not report what they abandon.
+            let dispatched = stats.dispatched.load(Ordering::Relaxed);
+            let unreported = dispatched.saturating_sub(self.reported_requests);
+            self.total_aggregate.add_abandoned(unreported);
+        }
+        let total = &self.total_aggregate;
+        let saturation = self.saturation.finish(total, stats, stuck > 0);
         // Only now have the workers reported all starts.
         let warmup = self.measure_from - self.start_time;
         let measured_time = self.sending_time(stopped_at).saturating_sub(warmup);
         let incomplete = self.what_is_missing();
         let total = &self.total_aggregate;
-        let result = TestResult::new(total, measured_time, saturation, incomplete);
-        if result.generated_nothing() {
+        let mut result = TestResult::new(total, measured_time, saturation, stuck, incomplete);
+        let last_sent = total.last_start().unwrap_or(self.measure_from);
+        result.last_sent = last_sent.saturating_duration_since(self.measure_from);
+        // A stuck thread has not reported everything.
+        if result.generated_nothing() && stuck == 0 {
             return Err(NetAnvilError::Engine(format!(
                 "no request was sent: the generator failed all {} times",
                 result.generator_errors
@@ -312,6 +355,13 @@ impl Coordinator {
         if self.stopped {
             missing.push("the test was stopped before its end".into());
         }
+        let stuck = self.threads.running();
+        if stuck > 0 {
+            missing.push(format!(
+                "{stuck} threads did not stop, maybe because a plugin call does not return, so \
+                 what became of their last requests is not known"
+            ));
+        }
         let lost = self.total_aggregate.counts().event_log_drops;
         if lost > 0 {
             missing.push(format!("{lost} requests are missing in the event log"));
@@ -320,8 +370,10 @@ impl Coordinator {
         (!missing.is_empty()).then(|| missing.join("; "))
     }
 
-    /// Wait for the next tick, or fail as soon as a thread does. Returns early
-    /// with true if a limit is reached.
+    /// Wait for the next tick, or fail as soon as a thread does. Meanwhile,
+    /// commands and the schedule of the rate controller take effect. Returns
+    /// early with true if a limit is reached, and with false if a command has
+    /// stopped the test.
     fn wait_until(&mut self, deadline: Instant) -> Result<bool> {
         loop {
             let mut wake_at = deadline;
@@ -331,12 +383,27 @@ impl Coordinator {
             if !self.warmup_ended {
                 wake_at = wake_at.min(self.measure_from);
             }
-            self.threads.sleep_until(wake_at)?;
-            if !self.warmup_ended && self.measure_from <= wake_at {
+            if let Some(change) = self.control.next_change() {
+                wake_at = wake_at.min(change);
+            }
+            let commands = self.external_command_rx.as_ref();
+            match self.threads.sleep_until(wake_at, commands)? {
+                Some(Ok(command)) => {
+                    self.handle_external_command(command);
+                    if self.stopped {
+                        return Ok(false);
+                    }
+                }
+                Some(Err(_)) => self.external_command_rx = None,
+                None => {}
+            }
+            self.change_rate();
+            let now = Instant::now();
+            if !self.warmup_ended && self.measure_from <= now {
                 self.warmup_ended = true;
                 self.saturation.end_warmup(&self.timer_handle.stats);
             }
-            if wake_at >= deadline {
+            if now >= deadline {
                 return Ok(false);
             }
             self.collect();
@@ -359,6 +426,7 @@ impl Coordinator {
                     self.total_aggregate.merge(&snapshot);
                 }
                 self.saturation.observe(i, &snapshot);
+                self.reported_requests += outcomes(&snapshot);
                 self.reported = true;
                 recycle(worker, snapshot);
             }
@@ -469,15 +537,44 @@ impl Coordinator {
             WorkerCommand::UpdateMetadata(headers) => TimerCommand::UpdateMetadata(headers),
             WorkerCommand::Stop => {
                 self.stopped = true;
+                for worker in &self.io_workers {
+                    let _ = worker.control_tx.send(WorkerControl::AbandonQueued);
+                }
                 TimerCommand::Stop
+            }
+            WorkerCommand::StopNow => {
+                self.stopped = true;
+                self.drain_timeout = Duration::ZERO;
+                abort(&self.timer_handle, &self.io_workers);
+                return;
             }
         };
         let _ = self.timer_handle.command_tx.send(forward);
+    }
+
+    /// Apply a change of the rate that does not depend on measurements.
+    fn change_rate(&mut self) {
+        let previous = self.control.rate();
+        let rps = self.control.update(None);
+        if rps != previous {
+            tracing::info!(previous_rps = previous, new_rps = rps, "rate changed");
+            let now = Instant::now();
+            self.saturation.change_target(now, rps);
+            self.set_rate(rps, now);
+        }
     }
 
     /// The timer thread distributes the total rate to the workers.
     fn set_rate(&self, rps: f64, at: Instant) {
         let command = TimerCommand::UpdateRate { rps, at };
         let _ = self.timer_handle.command_tx.send(command);
+    }
+}
+
+/// Make all threads end without waiting for anything.
+fn abort(timer: &TimerThreadHandle, workers: &[IoWorkerHandle]) {
+    let _ = timer.command_tx.send(TimerCommand::Abort);
+    for worker in workers {
+        let _ = worker.control_tx.send(WorkerControl::Abort);
     }
 }

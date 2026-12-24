@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::{anyhow, Context};
 
 use netanvil_agent::AgentServer;
@@ -19,6 +21,9 @@ pub fn run(
     exposure: Exposure,
     cpus: CpuArgs,
     isolate_cpus: bool,
+    max_plugin_memory: Option<u32>,
+    max_plugin_load_timeout: Duration,
+    max_plugin_call_timeout: Duration,
 ) -> Result<(), Failure> {
     let artifact_dir = exposure.artifact_dir()?;
     let metrics_token = metrics_access.load()?;
@@ -75,6 +80,14 @@ pub fn run(
     if let Some(dir) = artifact_dir {
         server.set_artifact_dir(dir);
     }
+
+    let mut max = server.max_plugin_limits();
+    max.memory_mb = max_plugin_memory.unwrap_or(max.memory_mb);
+    let millis = |time: Duration| u64::try_from(time.as_millis()).map_err(Failure::usage);
+    max.load_timeout_ms = millis(max_plugin_load_timeout)?;
+    max.call_timeout_ms = millis(max_plugin_call_timeout)?;
+    tracing::info!(?max, "limits for plugins");
+    server.set_max_plugin_limits(max);
 
     if let Some(misc_core) = misc_core.filter(|_| isolate_cpus) {
         // The engine uses the same layout for its threads.

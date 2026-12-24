@@ -112,7 +112,7 @@ fn repeated_tests_leave_no_file_descriptors_open() {
             for _ in 0..3 {
                 let config = config(addr, protocol.clone());
                 let result = run(config, Hooks::default()).unwrap();
-                assert_eq!(result.total_errors, 0, "{name}");
+                assert_eq!(result.total_errors, 0, "{name}: {:?}", result.counts);
                 let unanswered = if answers { 0 } else { 40 };
                 assert_eq!(result.abandoned_requests, unanswered, "{name}");
                 assert_eq!(result.total_requests, 40 - unanswered, "{name}");

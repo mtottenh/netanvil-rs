@@ -140,7 +140,7 @@ fn engine_runs_constant_rate_test_with_correct_request_count() {
         "expected ~{expected} requests, got {} (bounds: {lower}..{upper})",
         result.total_requests
     );
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     assert!(
         result.request_rate > 100.0,
         "rate too low: {}",
@@ -189,7 +189,11 @@ fn engine_tracks_errors() {
     let result = run_test(config, |_| ErrorExecutor).unwrap();
 
     assert!(result.total_requests > 50);
-    assert_eq!(result.total_requests, result.total_errors);
+    assert_eq!(
+        result.total_requests, result.total_errors,
+        "{:?}",
+        result.counts
+    );
     assert_eq!(result.error_rate, Some(1.0));
     // Nothing that failed has a latency.
     assert_eq!((result.latency_p99, result.service_time_max), (None, None));
@@ -254,6 +258,59 @@ fn engine_step_rate_changes_throughput() {
     );
 }
 
+/// Not only when the next window ends, which here is the end of the test.
+#[test]
+fn steps_take_effect_at_their_time() {
+    let secs = Duration::from_secs;
+    let config = TestConfig {
+        duration: secs(3),
+        control_interval: secs(3),
+        rate: RateConfig::Step {
+            steps: vec![(secs(0), 50.0), (secs(1), 500.0), (secs(2), 50.0)],
+        },
+        ..one_second_at(1.0)
+    };
+    let result = run_test(config, |_| MockExecutor::instant()).unwrap();
+    // Without the first change until the end there would be 150, and without the
+    // second 1050. A change that is a tenth of a second late, as on a busy
+    // machine, makes a difference of 45.
+    let requests = result.total_requests;
+    assert!((400..=800).contains(&requests), "{requests}");
+    // That is also what is considered to have been due.
+    let achieved = result.saturation.rate_achievement;
+    assert!((0.7..1.4).contains(&achieved), "{achieved}");
+}
+
+#[test]
+fn commands_do_not_wait_for_the_end_of_a_window() {
+    let config = TestConfig {
+        duration: Duration::from_secs(60),
+        control_interval: Duration::from_secs(60),
+        ..one_second_at(0.0)
+    };
+    let (tx, rx) = flume::unbounded();
+    let (ready_tx, ready_rx) = flume::bounded(1);
+    let sender = std::thread::spawn(move || {
+        ready_rx.recv().unwrap();
+        for (rps, millis) in [(100.0, 1000), (0.0, 1000)] {
+            tx.send(WorkerCommand::Hold(netanvil_types::HoldCommand::Hold(rps)))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(millis));
+        }
+        tx.send(WorkerCommand::Stop).unwrap();
+    });
+    let start = std::time::Instant::now();
+    let result = http_test(config, |_| MockExecutor::instant())
+        .external_commands(rx)
+        .ready_signal(ready_tx)
+        .run()
+        .unwrap();
+    sender.join().unwrap();
+    let requests = result.total_requests;
+    assert!((80..=110).contains(&requests), "{requests}");
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
 // ---------------------------------------------------------------------------
 // Shutdown accounting
 // ---------------------------------------------------------------------------
@@ -295,6 +352,48 @@ fn unfinished_requests_are_reported_as_abandoned() {
     .unwrap();
     assert_eq!(result.total_requests, 0);
     assert_eq!(result.abandoned_requests, 100);
+}
+
+#[test]
+fn only_an_immediate_stop_ends_the_wait_for_unfinished_requests() {
+    for (commands, latency, waits) in [
+        // A leader repeats a stop if it gets no answer.
+        (vec![WorkerCommand::Stop, WorkerCommand::Stop], 2, true),
+        (
+            vec![WorkerCommand::Stop, WorkerCommand::StopNow],
+            3600,
+            false,
+        ),
+        // While requests are being sent.
+        (vec![WorkerCommand::StopNow], 3600, false),
+    ] {
+        let config = TestConfig {
+            drain_timeout: Some(Duration::from_secs(3600)),
+            ..an_hour_at(100.0)
+        };
+        let (tx, rx) = flume::unbounded();
+        let (ready_tx, ready_rx) = flume::bounded(1);
+        let sender = std::thread::spawn(move || {
+            ready_rx.recv().unwrap();
+            for command in commands {
+                std::thread::sleep(Duration::from_millis(500));
+                tx.send(command).unwrap();
+            }
+        });
+        let start = Instant::now();
+        let result = http_test(config, move |_| {
+            MockExecutor::with_latency(Duration::from_secs(latency))
+        })
+        .external_commands(rx)
+        .ready_signal(ready_tx)
+        .run()
+        .unwrap();
+        sender.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(20));
+        assert!(result.incomplete.is_some());
+        let (finished, abandoned) = (result.total_requests, result.abandoned_requests);
+        assert_eq!((finished > 0, abandoned > 0), (waits, !waits), "{result:?}");
+    }
 }
 
 #[test]
@@ -343,8 +442,7 @@ impl RequestGenerator for PanickingGenerator {
         Ok(HttpRequestSpec {
             method: http::Method::GET,
             url: "http://mock.test/".into(),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         })
     }
 }
@@ -452,6 +550,33 @@ fn all_threads_stay_on_the_allowed_cpus() {
 // ---------------------------------------------------------------------------
 // Setup
 // ---------------------------------------------------------------------------
+
+/// A number from a file under `/proc/self`.
+#[cfg(target_os = "linux")]
+fn proc_self(file: &str, name: &str) -> usize {
+    let text = std::fs::read_to_string(format!("/proc/self/{file}")).unwrap();
+    let line = text.lines().find_map(|line| line.strip_prefix(name));
+    let first = line.unwrap().split_whitespace().next().unwrap();
+    first.parse().unwrap_or(usize::MAX)
+}
+
+/// If the table of open files has to grow, whoever opens the next one waits for
+/// milliseconds.
+#[test]
+#[cfg(target_os = "linux")]
+fn there_is_room_for_all_sockets_before_the_test_starts() {
+    let mut config = one_second_at(10.0);
+    config.num_cores = 2;
+    // More than all other tests in this process have.
+    config.connections.max_in_flight_per_core = 3_000.into();
+    let allowed = proc_self("limits", "Max open files");
+    run_test(config, move |_| {
+        let room = proc_self("status", "FDSize:");
+        assert!(room >= allowed.min(2 * 3_000), "room for {room} files");
+        MockExecutor::instant()
+    })
+    .unwrap();
+}
 
 #[test]
 fn a_stop_during_setup_is_honoured_at_once() {
@@ -588,6 +713,7 @@ fn a_few_requests_have_the_rate_at_which_they_were_sent() {
     .unwrap();
     assert_eq!(result.total_requests, 3);
     assert_near(result.duration.as_secs_f64(), 0.75, 0.01);
+    assert_near(result.last_sent.as_secs_f64(), 0.5, 0.05);
     assert_near(result.request_rate, 4.0, 0.05);
     assert_near(result.saturation.rate_achievement, 1.0, 0.02);
 
@@ -671,8 +797,7 @@ impl<F: FnMut(u64) -> Result<(), GenerateError>> RequestGenerator for FnGenerato
         Ok(HttpRequestSpec {
             method: http::Method::GET,
             url: "http://mock.test/".into(),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         })
     }
 }
@@ -955,7 +1080,7 @@ fn a_server_that_stalls_halfway_is_noticed_during_and_after_the_test() {
     .run()
     .unwrap();
 
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     assert_eq!(result.saturation.server_signals, [ServerSignal::Unfinished]);
     assert_ne!(result.saturation.assessment, SaturationAssessment::Healthy);
     let ticks = seen.borrow();
@@ -977,8 +1102,7 @@ impl RequestGenerator for SlowGenerator {
         Ok(HttpRequestSpec {
             method: http::Method::GET,
             url: "http://localhost/".into(),
-            headers: vec![],
-            body: None,
+            ..Default::default()
         })
     }
 }

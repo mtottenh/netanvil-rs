@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use netanvil_metrics::LatencyHistograms;
 use netanvil_types::{
-    HeaderCounts, NodeInfo, PacketCounterDeltas, PlannedLoad, SaturationInfo, SignalValues,
-    TestConfig,
+    HeaderCounts, NodeInfo, PacketCounterDeltas, Placement, PlannedLoad, SaturationInfo,
+    SignalValues, TestConfig,
 };
 use serde::{Deserialize, Serialize};
 
+use netanvil_types::text::printable;
 pub use netanvil_types::Counts;
 
 /// Version of the messages in this module. Raise it with every change that an
@@ -20,7 +21,7 @@ pub use netanvil_types::Counts;
 ///
 /// That includes a new field anywhere in [`TestConfig`], as agents refuse fields
 /// that they do not know. With another version they say what is wrong.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// The release that this node belongs to. Only for people to read.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -66,7 +67,8 @@ pub struct TestRef {
 
 impl std::fmt::Display for TestRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "test {} of leader {}", self.test_id, self.leader_id)
+        let (test, leader) = (printable(&self.test_id), printable(&self.leader_id));
+        write!(f, "test {test} of leader {leader}")
     }
 }
 
@@ -103,8 +105,8 @@ impl NodeVersion {
             return Ok(());
         }
         let release = match self.release.as_str() {
-            "" => "an older release",
-            release => release,
+            "" => "an older release".into(),
+            release => printable(release),
         };
         Err(format!(
             "it runs {release} with version {} of the cluster protocol, this leader runs \
@@ -149,7 +151,15 @@ pub struct PrepareRequest {
     pub planned_load: PlannedLoad,
 }
 
-/// `start` and `rate`: generate load at this rate from now on.
+/// `start`: begin to generate load.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartRequest {
+    pub rate: RateRequest,
+    /// Which of the workers of all agents are those of this one.
+    pub placement: Placement,
+}
+
+/// `rate`: generate load at this rate from now on.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RateRequest {
     pub test: TestRef,
@@ -228,6 +238,74 @@ pub enum TestPhase {
     Finished,
 }
 
+/// More I/O workers than any machine has.
+const MAX_WORKERS: usize = 1 << 16;
+
+fn check_time(name: &str, secs: f64) -> Result<(), String> {
+    match Duration::try_from_secs_f64(secs) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(format!("{name} is not a time: {secs}")),
+    }
+}
+
+/// For rates and ratios.
+fn check_rates(name: &str, values: &[f64]) -> Result<(), String> {
+    match values.iter().find(|v| !v.is_finite() || **v < 0.0) {
+        None => Ok(()),
+        Some(value) => Err(format!("{name} cannot be {value}")),
+    }
+}
+
+fn check_saturation(s: &SaturationInfo) -> Result<(), String> {
+    let values = [
+        s.backpressure_ratio,
+        s.delayed_request_ratio,
+        s.rate_achievement,
+        s.cpu_affinity_ratio,
+        s.tcp_rtt_mean_ms,
+        s.tcp_rtt_max_ms,
+        s.tcp_retransmit_ratio,
+    ];
+    check_rates("saturation", &values)
+}
+
+impl TestReport {
+    /// Whether the leader can calculate with this.
+    pub fn check(&self) -> Result<(), String> {
+        if self.workers > MAX_WORKERS {
+            return Err(format!("no agent has {} workers", self.workers));
+        }
+        let Some(window) = &self.window else {
+            return Ok(());
+        };
+        check_time("elapsed_secs", window.elapsed_secs)?;
+        check_rates("target_rps", &[window.target_rps])?;
+        check_rates("current_rps", &[window.current_rps])?;
+        for signal in window.signals.values() {
+            check_time("last_at", signal.last_at)?;
+        }
+        check_saturation(&window.saturation)
+    }
+}
+
+impl NodeResult {
+    /// Whether the leader can calculate with this, and it is not less than what
+    /// the agent has `reported` before.
+    pub fn check(&self, reported: Option<&WindowReport>) -> Result<(), String> {
+        check_time("duration_secs", self.duration_secs)?;
+        check_time("last_sent_secs", self.last_sent_secs)?;
+        check_saturation(&self.saturation)?;
+        match reported {
+            Some(report) if self.counts.since(report.measured).is_none() => Err(format!(
+                "it is less than what was reported during the test, for example {} instead of \
+                 {} requests",
+                self.counts.requests, report.measured.requests
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Answer to `report`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestReport {
@@ -279,6 +357,9 @@ pub struct WindowReport {
     /// Belong to `measured`.
     #[serde(default, skip_serializing_if = "HeaderCounts::is_empty")]
     pub header_counts: HeaderCounts,
+    /// Belong to `measured`.
+    #[serde(default)]
+    pub packets: PacketCounterDeltas,
     pub target_rps: f64,
     /// Smoothed over a few windows.
     pub current_rps: f64,
@@ -311,6 +392,8 @@ pub struct NodeResult {
     /// How long requests were being sent. If the agent had used up all that it
     /// was allowed to send, until the next one would have been due.
     pub duration_secs: f64,
+    /// When the last request was sent, in the same time.
+    pub last_sent_secs: f64,
     pub counts: Counts,
     /// Requests without an outcome when the drain timeout expired.
     pub abandoned_requests: u64,

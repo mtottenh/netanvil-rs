@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,8 +13,9 @@ use netanvil_runner::{run, Hooks};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ConnectionConfig, DnsProtocolConfig, Protocol, ProtocolConfig, RateConfig, RedisProtocolConfig,
-    TcpProtocolConfig, TestConfig, UdpProtocolConfig,
+    ConnectionConfig, DnsProtocolConfig, InFlightCap, Protocol, ProtocolConfig, RateConfig,
+    RedisProtocolConfig, SaturationAssessment, TcpProtocolConfig, TestConfig, UdpMatching,
+    UdpProtocolConfig,
 };
 
 fn tcp() -> ProtocolConfig {
@@ -152,14 +153,24 @@ fn a_udp_server_that_drops_one_percent_shows_one_percent_loss() {
     let result = result_of(one_percent(with_timeout(config(&[addr], udp()))));
     assert_eq!(dropped.load(SeqCst), 10);
     assert_eq!(packets(&result), (1000, 990, 10));
-    assert_eq!((result.total_requests, result.total_errors), (1000, 10));
+    assert_eq!(
+        (result.total_requests, result.total_errors),
+        (1000, 10),
+        "{:?}",
+        result.counts
+    );
     assert_summary_says(&result, "1.00% (10 of 1000 datagrams got no reply)");
 
     // Still waited for at the end of the test.
     let (addr, _) = udp_dropping_every(100);
     let result = result_of(one_percent(config(&[addr], udp())));
     assert_eq!(packets(&result), (1000, 990, 10));
-    assert_eq!((result.total_requests, result.total_errors), (990, 0));
+    assert_eq!(
+        (result.total_requests, result.total_errors),
+        (990, 0),
+        "{:?}",
+        result.counts
+    );
     assert_eq!(result.abandoned_requests, 10);
     assert_summary_says(&result, "1.00% (10 of 1000 datagrams got no reply)");
 }
@@ -187,7 +198,12 @@ fn replies_that_arrive_during_the_drain_are_not_lost() {
         test.join().unwrap()
     });
     assert_eq!(packets(&result), (100, 100, 0));
-    assert_eq!((result.total_requests, result.total_errors), (100, 0));
+    assert_eq!(
+        (result.total_requests, result.total_errors),
+        (100, 0),
+        "{:?}",
+        result.counts
+    );
 }
 
 #[test]
@@ -203,7 +219,12 @@ fn a_silent_datagram_server_shows_total_loss() {
 
         let result = result_of(with_timeout(config));
         assert_eq!(packets(&result), (100, 0, 100));
-        assert_eq!((result.total_requests, result.total_errors), (100, 100));
+        assert_eq!(
+            (result.total_requests, result.total_errors),
+            (100, 100),
+            "{:?}",
+            result.counts
+        );
         assert_eq!(result.abandoned_requests, 0);
         assert_summary_says(&result, "100.00% (100 of 100 datagrams got no reply)");
     }
@@ -222,7 +243,12 @@ fn a_silent_stream_server_shows_up_in_the_result() {
         assert_summary_says(&result, "Error rate:              n/a\n");
 
         let result = result_of(with_timeout(config));
-        assert_eq!((result.total_requests, result.total_errors), (100, 100));
+        assert_eq!(
+            (result.total_requests, result.total_errors),
+            (100, 100),
+            "{:?}",
+            result.counts
+        );
         assert_eq!(result.latency_max, None);
     }
 }
@@ -249,7 +275,12 @@ fn timeouts_with_an_explanation_have_no_latency() {
     let (not_a_response, _) = udp_dropping_every(u64::MAX);
     for (addr, protocol) in [(incomplete, tcp()), (not_a_response, dns())] {
         let result = result_of(with_timeout(config(&[addr], protocol)));
-        assert_eq!((result.total_requests, result.total_errors), (100, 100));
+        assert_eq!(
+            (result.total_requests, result.total_errors),
+            (100, 100),
+            "{:?}",
+            result.counts
+        );
         assert_eq!(result.latency_max, None);
     }
 }
@@ -290,7 +321,7 @@ fn connections_to_removed_targets_are_closed_during_the_test() {
     let result = result_with(config, Hooks::new().commands(rx));
     let end = Instant::now();
     updates.join().unwrap();
-    assert_eq!(result.total_errors, 0);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
     assert!(!kept.requests().is_empty());
     let closed_at = closed_at.lock().unwrap().expect("never closed");
     assert!(end - closed_at > Duration::from_secs(1));
@@ -365,9 +396,69 @@ fn refused_connections_have_no_latency() {
     let (_reserved, addr) = closed_port();
     for protocol in [tcp(), redis()] {
         let result = result_of(config(&[addr], protocol));
-        assert_eq!((result.total_requests, result.total_errors), (100, 100));
+        assert_eq!(
+            (result.total_requests, result.total_errors),
+            (100, 100),
+            "{:?}",
+            result.counts
+        );
         assert_eq!(result.latency_max, None);
     }
+}
+
+/// Give this thread, and those that it starts, a network of their own. It has
+/// nothing but a loopback interface and the local ports from 40000 to 40015.
+fn enter_private_network() -> std::io::Result<()> {
+    let check = |result: libc::c_int| match result {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    };
+    let current = || std::fs::read_link("/proc/thread-self/ns/net");
+    let before = current()?;
+    // SAFETY: only concerns the calling thread.
+    check(unsafe { libc::unshare(libc::CLONE_NEWNET) })?;
+    // The next lines must not change the network of this machine.
+    assert_ne!(current()?, before);
+    std::fs::write("/proc/sys/net/ipv4/ip_local_port_range", "40000 40015")?;
+    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    // SAFETY: a zeroed request is valid, and the pointer is to it.
+    check(unsafe {
+        let mut up: libc::ifreq = std::mem::zeroed();
+        up.ifr_name[0] = b'l' as _;
+        up.ifr_name[1] = b'o' as _;
+        up.ifr_ifru.ifru_flags = libc::IFF_UP as _;
+        libc::ioctl(socket.as_raw_fd(), libc::SIOCSIFFLAGS, &up)
+    })
+}
+
+/// Far more requests wait for a reply than there are local ports. The target has
+/// nothing to do with that.
+#[test]
+fn a_lack_of_local_ports_is_an_error_of_the_client() {
+    let test = || {
+        if let Err(e) = enter_private_network() {
+            eprintln!("needs to be root, nothing is tested: {e}");
+            return;
+        }
+        // With another port for each, as closed TCP connections keep theirs.
+        for (port, protocol) in (9000..).zip([udp(), dns(), tcp(), redis()]) {
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let _udp = UdpSocket::bind(addr).unwrap();
+            let _tcp = TcpListener::bind(addr).unwrap();
+            let name = format!("{protocol:?}");
+            let result = result_of(with_timeout(config(&[addr], protocol)));
+            assert_eq!(result.total_errors, 100, "{name}");
+            assert_eq!(result.not_connected, 0, "{name}");
+            let (timeouts, limited) = (result.timeouts, result.client_errors);
+            assert!(
+                timeouts >= 16 && limited >= 16,
+                "{name} {timeouts} {limited}"
+            );
+            assert_eq!(timeouts + limited, 100, "{name}");
+        }
+    };
+    // Not on a thread that is used for other tests.
+    std::thread::spawn(test).join().unwrap();
 }
 
 #[test]
@@ -379,7 +470,12 @@ fn every_target_gets_its_own_requests() {
             rate: RateConfig::Static { rps: 180.0 },
             ..config(&addrs, protocol)
         });
-        assert_eq!((result.total_requests, result.total_errors), (90, 0));
+        assert_eq!(
+            (result.total_requests, result.total_errors),
+            (90, 0),
+            "{:?}",
+            result.counts
+        );
         for server in &servers {
             assert_eq!(server.requests().len(), 30);
             assert!(server.connections() >= 1);
@@ -393,7 +489,6 @@ fn every_target_gets_its_own_requests() {
 fn ipv6_targets_are_reached() {
     let loopback = SocketAddr::from((Ipv6Addr::LOCALHOST, 0));
     let Ok(socket) = UdpSocket::bind(loopback) else {
-        eprintln!("no IPv6 on this machine, nothing tested");
         return;
     };
     let udp_addr = socket.local_addr().unwrap();
@@ -424,6 +519,137 @@ fn ipv6_targets_are_reached() {
         (tcp_addr, redis()),
     ] {
         let result = result_of(config(&[addr], protocol));
-        assert_eq!((result.total_requests, result.total_errors), (100, 0));
+        assert_eq!(
+            (result.total_requests, result.total_errors),
+            (100, 0),
+            "{:?}",
+            result.counts
+        );
     }
+}
+
+/// Handles datagrams by `behaviour`: `None` drops one, otherwise the answer is
+/// sent after that time. All have to take equally long.
+fn udp_server(behaviour: impl Fn(Duration) -> Option<Duration> + Send + 'static) -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    let replies = socket.try_clone().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>, SocketAddr)>();
+    std::thread::spawn(move || {
+        for (due, reply, peer) in rx {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let _ = replies.send_to(&reply, peer);
+        }
+    });
+    std::thread::spawn(move || {
+        let mut buf = [0; 2048];
+        let mut start = None;
+        loop {
+            let (len, peer) = socket.recv_from(&mut buf).unwrap();
+            let now = Instant::now();
+            let Some(delay) = behaviour(now - *start.get_or_insert(now)) else {
+                continue;
+            };
+            // Marks a DNS query as answered.
+            if len > 12 {
+                buf[2] |= 0x80;
+            }
+            tx.send((now + delay, buf[..len].to_vec(), peer)).unwrap();
+        }
+    });
+    addr
+}
+
+/// Everything in flight is lost, up to the limit. The requests that wait for
+/// those replies until the timeout must not keep others from being sent.
+#[test]
+fn sending_resumes_soon_after_an_outage() {
+    let udp = |matching| {
+        ProtocolConfig::Udp(UdpProtocolConfig {
+            payload: b"ping".to_vec(),
+            matching,
+            ..Default::default()
+        })
+    };
+    for protocol in [udp(UdpMatching::Raw), udp(UdpMatching::Sequenced), dns()] {
+        let outage = Duration::from_millis(500)..Duration::from_millis(900);
+        let addr = udp_server(move |at| (!outage.contains(&at)).then_some(Duration::ZERO));
+        let result = result_of(TestConfig {
+            duration: Duration::from_secs(4),
+            rate: RateConfig::Static { rps: 500.0 },
+            connections: ConnectionConfig {
+                max_in_flight_per_core: InFlightCap::Limit(50.try_into().unwrap()),
+                request_timeout: Some(Duration::from_secs(30)),
+                ..Default::default()
+            },
+            drain_timeout: Some(Duration::ZERO),
+            ..config(&[addr], protocol.clone())
+        });
+        // The limit is reached within the outage. Until a second after its
+        // start, all of them could still be answered.
+        let dropped = result.saturation.in_flight_drops;
+        assert!(dropped > 100, "{protocol:?}: only {dropped} not sent");
+        // 450, or 1700 if nothing was sent afterwards. In between if this
+        // machine is busy, and requests come in bursts.
+        assert!(dropped < 1400, "{protocol:?}: {dropped} not sent");
+        assert!(result.packets_given_up >= 5, "{protocol:?}");
+    }
+}
+
+/// It decides when requests make room for others. With sequenced matching that is
+/// only a matter of the in-flight limit, as they share a socket.
+#[test]
+fn the_loss_timeout_applies_to_both_kinds_of_matching() {
+    let server = silent_udp();
+    let silent = server.local_addr().unwrap();
+    for matching in [UdpMatching::Raw, UdpMatching::Sequenced] {
+        for (loss_timeout_ms, has_effect) in [(100, true), (20_000, false)] {
+            let protocol = ProtocolConfig::Udp(UdpProtocolConfig {
+                payload: b"ping".to_vec(),
+                matching,
+                loss_timeout: Duration::from_millis(loss_timeout_ms),
+                ..Default::default()
+            });
+            let mut config = config(&[silent], protocol);
+            config.connections.max_in_flight_per_core = InFlightCap::Limit(20.try_into().unwrap());
+            let given_up = result_of(config).packets_given_up;
+            let case = format!("{matching:?}, {loss_timeout_ms} ms: {given_up}");
+            assert_eq!(given_up > 0, has_effect, "{case}");
+        }
+    }
+}
+
+/// The server answers everything, but takes most of the timeout. There are
+/// sockets for a third of the requests only.
+#[test]
+fn a_lack_of_sockets_is_not_blamed_on_the_server() {
+    let addr = udp_server(|_| Some(Duration::from_millis(150)));
+    let result = result_of(TestConfig {
+        duration: Duration::from_secs(3),
+        rate: RateConfig::Static { rps: 200.0 },
+        connections: ConnectionConfig {
+            request_timeout: Some(Duration::from_millis(250)),
+            ..Default::default()
+        },
+        ..config(
+            &[addr],
+            ProtocolConfig::Udp(UdpProtocolConfig {
+                payload: b"ping".to_vec(),
+                max_sockets: Some(10),
+                ..Default::default()
+            }),
+        )
+    });
+    assert!(result.total_errors > 200, "{}", result.total_errors);
+    assert_eq!(result.client_errors, result.total_errors);
+    assert_eq!(result.packets_lost, 0);
+    assert_eq!(
+        result.saturation.assessment,
+        SaturationAssessment::ClientSaturated,
+        "{:?}",
+        result.saturation
+    );
+    // 200 are possible.
+    let answered = result.total_requests - result.total_errors;
+    assert!(answered > 120, "only {answered}");
 }

@@ -8,9 +8,9 @@ use compio::buf::BufResult;
 use compio::io::AsyncWriteExt;
 use compio::net::TcpStream;
 use netanvil_net::{
-    classify_connect, classify_io, close_socket, probe, Attempt, BufferCache, Checkout, Closing,
-    ConnectOptions, Lease, Pool, PoolConfig, Reusable, ReusePolicy, SocketState, StreamReader,
-    Uses,
+    classify_connect, classify_io, close_socket, connect, probe, Attempt, BufferCache, Checkout,
+    Closing, ConnectOptions, Lease, Pool, PoolConfig, Reusable, ReusePolicy, SocketState,
+    StreamReader, Uses,
 };
 use netanvil_types::redis_spec::RedisRequestSpec;
 use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext};
@@ -184,18 +184,16 @@ impl RedisExecutor {
         };
 
         let connecting = Instant::now();
-        let stream = self
-            .config
-            .connect
-            .connect_tcp(target)
-            .await
-            .map_err(classify_connect)?;
-        attempt.connected(connecting.elapsed());
+        let stream = self.config.connect.tcp_socket(target);
         let mut lease = vacancy.fill(Conn {
-            stream,
+            stream: stream.map_err(classify_connect)?,
             reader: StreamReader::new(),
             uses: self.reuse.start(),
         });
+        connect(&lease.conn().stream, target)
+            .await
+            .map_err(classify_connect)?;
+        attempt.connected(connecting.elapsed());
         if let Some(password) = &self.config.password {
             self.set_up(lease.conn(), "AUTH", password.clone()).await?;
         }

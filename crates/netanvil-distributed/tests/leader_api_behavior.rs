@@ -225,6 +225,16 @@ fn create_test_with_unusable_settings_returns_400_and_queues_nothing() {
                 "rate": {"type": "Static", "rps": 1}}"#,
             "GE T",
         ),
+        (
+            r#"{"targets": ["http://x"], "duration": "10s", "control_interval": "999ms",
+                "rate": {"type": "Static", "rps": 1}}"#,
+            "control_interval",
+        ),
+        (
+            r#"{"targets": ["http://x"], "duration": "10s", "autostop_threshold": 0,
+                "rate": {"type": "Static", "rps": 1}}"#,
+            "autostop_threshold",
+        ),
     ] {
         let (status, reply) = post(&addr, "/tests", body);
         assert_eq!(status, 400, "{body}");
@@ -331,6 +341,26 @@ fn cancel_queued_test() {
 
     // Verify status updated.
     let (_, info) = get(&addr, &format!("/tests/{test_id}"));
+    assert_eq!(info["status"], "cancelled");
+    let (status, resp) = delete(&addr, &format!("/tests/{test_id}"));
+    assert_eq!(status, 409);
+    assert_eq!(resp["error"], "test already cancelled");
+}
+
+#[test]
+fn a_client_is_told_if_a_cancelled_test_can_run_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, _state) = serve_in(dir.path(), None);
+    let (_, body) = post(&addr, "/tests", &valid_spec_json());
+    let id = body["test"]["id"].as_str().unwrap();
+    // Its file can neither be replaced nor removed.
+    let file = dir.path().join(format!("{id}.json"));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let (status, body) = delete(&addr, &format!("/tests/{id}"));
+    assert_eq!(status, 500, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("started again"));
+    let (_, info) = get(&addr, &format!("/tests/{id}"));
     assert_eq!(info["status"], "cancelled");
 }
 
@@ -460,6 +490,7 @@ fn a_test_with_a_large_plugin_is_accepted() {
     let plugin = netanvil_types::PluginConfig {
         plugin_type: netanvil_types::PluginType::Lua,
         source,
+        limits: Default::default(),
     };
     let mut spec: serde_json::Value = serde_json::from_str(&valid_spec_json()).unwrap();
     spec["plugin"] = serde_json::to_value(plugin).unwrap();
@@ -498,6 +529,7 @@ fn a_result_that_cannot_be_stored_is_still_available() {
         let (status, body) = get(&addr, &format!("/tests/{id}/result"));
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["status"], "completed");
+        assert!(body["not_stored"].is_string(), "{body}");
         assert_eq!(
             body["result"]["total_requests"],
             server.requests().len() as u64

@@ -12,8 +12,7 @@ use netanvil_core::{TimerCommand, WorkerCommand, WorkerControl};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
     Counts, Criterion, ExecutionResult, HoldCommand, MetricsCollector, MetricsSnapshot,
-    MetricsSummary, NetAnvilError, RateController, RateDecision, SaturationAssessment,
-    TimingBreakdown,
+    MetricsSummary, RateController, RateDecision, SaturationAssessment, TimingBreakdown,
 };
 
 /// 100 rps until the first tick, then 1000.
@@ -160,6 +159,7 @@ fn the_summary_shows_that_a_server_never_answered() {
     let mut fake = fake(Duration::from_millis(10));
     let mut unanswered = snapshot(0);
     unanswered.abandoned_requests = 42;
+    unanswered.in_flight_count = 42;
     fake.metrics_tx.send(unanswered).unwrap();
     fake.thread_exits(None);
     fake.thread_exits(None);
@@ -219,14 +219,48 @@ fn a_failed_thread_aborts_all_others() {
 }
 
 #[test]
-fn a_thread_that_does_not_stop_is_an_error_after_one_grace_period() {
+fn a_thread_that_does_not_stop_costs_one_grace_period_but_not_the_result() {
     let mut fake = fake(Duration::from_millis(10));
+    let mut warmup = snapshot(7);
+    warmup.warmup = true;
+    fake.metrics_tx.send(warmup).unwrap();
+    let mut last = snapshot(5);
+    last.counts.generator_errors = 1;
+    last.abandoned_requests = 2;
+    fake.metrics_tx.send(last).unwrap();
+    // The other thread has not reported what became of 30 of them.
+    fake.timer_stats.dispatched.store(45, Relaxed);
     fake.thread_exits(None); // only one of two
     let start = Instant::now();
-    let error = fake.coordinator.run().unwrap_err();
-    assert!(matches!(error, NetAnvilError::Engine(_)), "{error}");
+    let result = fake.coordinator.run().unwrap();
     let elapsed = start.elapsed().as_secs_f64();
     assert!((5.0..8.0).contains(&elapsed), "{elapsed}");
+    assert_eq!(result.total_requests, 5);
+    assert_eq!(result.stuck_threads, 1);
+    assert_eq!(result.abandoned_requests, 32);
+    assert_eq!(
+        result.saturation.assessment,
+        SaturationAssessment::ClientSaturated
+    );
+    let error = result.incomplete.as_deref().unwrap();
+    assert!(error.starts_with("1 threads did not stop"), "{error}");
+    assert!(!result.judge(&[]).passed);
+    // It ends as soon as it gets the message.
+    let aborted = |c: WorkerControl| matches!(c, WorkerControl::Abort);
+    assert!(fake.control_rx.drain().any(aborted));
+}
+
+#[test]
+fn a_stop_command_reaches_busy_workers_directly() {
+    let mut fake = fake(Duration::from_secs(3600));
+    let (tx, rx) = flume::unbounded();
+    fake.coordinator.set_external_commands(rx);
+    fake.coordinator.tick();
+    assert!(fake.control_rx.is_empty());
+    tx.send(WorkerCommand::Stop).unwrap();
+    fake.coordinator.tick();
+    let message = fake.control_rx.try_recv();
+    assert!(matches!(message, Ok(WorkerControl::AbandonQueued)));
 }
 
 #[test]
@@ -441,6 +475,7 @@ fn the_summary_does_not_blame_the_server_for_the_in_flight_limit_alone() {
 
     // Not the only sign: raising the limit would not help.
     withheld.abandoned_requests = 500;
+    withheld.in_flight_count = 500;
     let summary = summary_of(withheld);
     assert!(!summary.contains("--max-in-flight"), "{summary}");
     assert!(summary.contains("SERVER SATURATED"), "{summary}");

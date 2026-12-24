@@ -39,12 +39,6 @@ pub(crate) type HttpRequest = Request<Full<Bytes>>;
 /// about them without telling either side.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Before a connection is used that was idle for at least this long, the kernel
-/// is asked whether the server has closed it. Its connection task knows only
-/// what the runtime has collected since, which is nothing if the worker was held
-/// up. For a shorter time, that is not worth a system call per request.
-const TRUSTED_IDLE_TIME: Duration = Duration::from_millis(1);
-
 /// Requests on an HTTP/2 connection that may be given up in a row, without a
 /// response to any request in between, before new ones get another connection.
 const MAX_UNANSWERED: u32 = 3;
@@ -240,24 +234,23 @@ impl Conn {
         }
     }
 
-    /// Whether a connection that was not in use can take a request. The server
-    /// may have closed it without the connection task knowing yet.
+    /// Whether a connection that was not in use can take a request.
+    ///
+    /// The kernel is asked whether the server has closed it, however short a
+    /// time ago the last response was processed: the connection task knows only
+    /// what the runtime has collected, and a busy worker processes a response
+    /// long after it arrived.
     fn is_reusable(&self) -> bool {
         if !self.is_ready() {
             return false;
         }
-        let is_trusted = match &self.sender {
-            Sender::H1(_) => {
-                let idle = self.idle_since.get().elapsed();
-                if idle >= IDLE_TIMEOUT {
-                    return false;
-                }
-                idle < TRUSTED_IDLE_TIME
-            }
-            // If others use it, it is not idle.
-            Sender::H2(_) => Rc::strong_count(&self.users) > 1,
-        };
-        is_trusted || !self.users.0.peer.has_closed()
+        match &self.sender {
+            Sender::H1(_) if self.idle_since.get().elapsed() >= IDLE_TIMEOUT => return false,
+            // Others use it, so its end is about to be noticed anyway.
+            Sender::H2(_) if Rc::strong_count(&self.users) > 1 => return true,
+            _ => {}
+        }
+        !self.users.0.peer.has_closed()
     }
 
     /// Another handle to the same connection, which only HTTP/2 allows.
@@ -513,8 +506,7 @@ impl Origin {
             let grant = self.wait(&self.queue).await;
             progress.dequeued();
             match grant {
-                // It was idle for no time at all, but may have closed before
-                // this request got to run.
+                // It may have closed before this request got to run.
                 Grant::Conn(conn) if conn.is_reusable() => {
                     return Ok(self.reuse(conn, asks_to_close))
                 }

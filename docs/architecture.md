@@ -1079,8 +1079,9 @@ netanvil-topology       Cores and their kinds, last-level caches, NUMA domains a
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
 netanvil-net            Connection layer shared by TCP, UDP, DNS and Redis. Its
-                        connection pool is used by TCP and Redis; HTTP only
-                        uses its error classification.
+                        connection pool is used by TCP and Redis; HTTP uses
+                        its error classification and its rule for reusing
+                        connections.
 netanvil-tcp            TCP executor with framing strategies.
 netanvil-udp            UDP executor with loss tracking.
 netanvil-dns            DNS executor with wire-format codec.

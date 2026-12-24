@@ -3,7 +3,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::{poll_fn, Future};
+use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::thread;
@@ -134,6 +136,7 @@ struct Threads {
     jobs: flume::Sender<Job>,
     /// For the threads yet to be started.
     waiting: flume::Receiver<Job>,
+    start: fn(flume::Receiver<Job>) -> io::Result<()>,
     started: Cell<usize>,
     /// Jobs whose result has not arrived.
     busy: Cell<usize>,
@@ -145,10 +148,23 @@ impl Default for Threads {
         Self {
             jobs,
             waiting,
+            start: start_thread,
             started: Cell::default(),
             busy: Cell::default(),
         }
     }
+}
+
+fn start_thread(jobs: flume::Receiver<Job>) -> io::Result<()> {
+    let work = move || {
+        for job in jobs {
+            // Who waits for it learns that there is no result. The thread stays
+            // for the others.
+            let _ = catch_unwind(AssertUnwindSafe(job));
+        }
+    };
+    let thread = thread::Builder::new().name("name-lookup".into());
+    thread.spawn(work).map(drop)
 }
 
 impl Threads {
@@ -158,12 +174,14 @@ impl Threads {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, String> {
         if self.busy.get() >= self.started.get() {
-            let waiting = self.waiting.clone();
-            thread::Builder::new()
-                .name("name-lookup".into())
-                .spawn(move || waiting.iter().for_each(|job| job()))
-                .map_err(|e| format!("cannot start a thread: {e}"))?;
-            self.started.set(self.started.get() + 1);
+            match (self.start)(self.waiting.clone()) {
+                Ok(()) => self.started.set(self.started.get() + 1),
+                Err(e) if self.started.get() == 0 => {
+                    return Err(format!("cannot start a thread: {e}"));
+                }
+                // The process has as many as it may. One of ours will be free.
+                Err(e) => tracing::debug!("a name lookup has to wait for a thread: {e}"),
+            }
         }
         let (tx, rx) = flume::bounded(1);
         let job = move || {
@@ -174,11 +192,7 @@ impl Threads {
         self.busy.set(self.busy.get() + 1);
         let result = rx.recv_async().await;
         self.busy.set(self.busy.get() - 1);
-        result.map_err(|_| {
-            // It panicked, and is gone.
-            self.started.set(self.started.get() - 1);
-            "the lookup failed".to_owned()
-        })
+        result.map_err(|_| "the lookup failed".to_owned())
     }
 }
 
@@ -244,7 +258,7 @@ mod tests {
         assert_eq!(results.iter().filter(|r| **r == Ok(true)).count(), 1);
         assert_eq!(threads_alive(), 5);
 
-        // One that fails is replaced when needed.
+        // One that panics is still there for the next.
         assert!(threads.run(|| panic!("on purpose")).await.is_err());
         let results = soon(join_all((0..5).map(|_| together()))).await;
         assert!(results.iter().all(Result::is_ok));
@@ -255,6 +269,42 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "threads stay");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[compio::test]
+    async fn work_waits_for_a_thread_if_no_more_can_be_started() {
+        thread_local! {
+            static LEFT: Cell<usize> = const { Cell::new(0) };
+        }
+        let threads = Threads {
+            start: |jobs| {
+                let left = LEFT.get().checked_sub(1);
+                LEFT.set(left.ok_or(io::ErrorKind::WouldBlock)?);
+                start_thread(jobs)
+            },
+            ..Default::default()
+        };
+        // There is none that could do it.
+        let error = soon(threads.run(|| ())).await.unwrap_err();
+        assert!(error.contains("cannot start a thread"), "{error}");
+
+        LEFT.set(1);
+        let slow = |i| {
+            threads.run(move || {
+                thread::sleep(Duration::from_millis(5));
+                assert_ne!(i, 0, "on purpose");
+                i
+            })
+        };
+        let results = soon(join_all((0..10).map(slow))).await;
+        assert!(results[0].is_err());
+        let results: Vec<_> = results[1..].iter().flatten().copied().collect();
+        assert_eq!(results, Vec::from_iter(1..10));
+
+        // More are started as soon as that is possible.
+        LEFT.set(2);
+        soon(join_all((1..10).map(slow))).await;
+        assert_eq!((LEFT.get(), threads.started.get()), (0, 3));
     }
 
     #[compio::test]

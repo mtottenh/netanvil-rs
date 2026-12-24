@@ -559,56 +559,100 @@ fn a_test_that_is_stopped_does_not_pass() {
     assert_eq!(result["verdict"]["passed"], false);
 }
 
+/// A test that has sent all its requests and waits for the answers.
+struct Waiting {
+    child: std::process::Child,
+    log: std::thread::JoinHandle<Vec<String>>,
+    stop: String,
+    client: reqwest::blocking::Client,
+}
+
+impl Waiting {
+    fn start(target: SocketAddr, options: &str) -> Self {
+        use std::io::{BufRead, BufReader};
+        let args = format!(
+            "test --url http://{target}/ --rps 50 --duration 1s --cores 1 --api-port 0 \
+             --output json {options}"
+        );
+        let mut child = cli(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+        let addr = log.find_map(|line| {
+            let line = line.unwrap();
+            let (_, addr) = line.split_once("control API listening addr=")?;
+            Some(addr.trim().to_owned())
+        });
+        let addr = addr.expect("the address of the API");
+        let log = std::thread::spawn(move || log.map_while(Result::ok).collect());
+        let client = reqwest::blocking::Client::builder().no_proxy().build();
+        let client = client.unwrap();
+        let hold = || {
+            let request = client.put(format!("http://{addr}/hold"));
+            let request = request.header("content-type", "application/json");
+            request.body(r#"{"rps": 50}"#).send().unwrap().status()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while hold() != 409 {
+            assert!(std::time::Instant::now() < deadline, "still sending");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Self {
+            child,
+            log,
+            stop: format!("http://{addr}/stop"),
+            client,
+        }
+    }
+
+    fn stop(&mut self) {
+        assert!(self.child.try_wait().unwrap().is_none(), "it did not wait");
+        let answer = self.client.post(&self.stop).send();
+        assert!(answer.unwrap().status().is_success());
+    }
+
+    fn end(mut self) -> Ended {
+        let since = std::time::Instant::now();
+        while self.child.try_wait().unwrap().is_none() {
+            if since.elapsed() > std::time::Duration::from_secs(20) {
+                self.child.kill().unwrap();
+                panic!("still waiting: {}", self.log.join().unwrap().join("\n"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Ended::new(self.child.wait_with_output().unwrap())
+    }
+}
+
 /// As at an agent, see `leader_commands.rs` there.
 #[test]
-fn a_test_that_waits_for_its_last_requests_ends_at_the_first_stop() {
-    use std::io::{BufRead, BufReader};
+fn a_test_that_waits_for_its_last_requests_ends_at_the_second_stop() {
     let _alone = alone();
     // Accepts connections, but never answers.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let args = format!(
-        "test --url http://{}/ --rps 50 --duration 1s --cores 1 --api-port 0 --output json \
-         --timeout 1h --drain-timeout 1h",
-        silent.local_addr().unwrap()
-    );
-    let mut child = cli(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
-    let addr = log.find_map(|line| {
-        let line = line.unwrap();
-        let (_, addr) = line.split_once("control API listening addr=")?;
-        Some(addr.trim().to_owned())
-    });
-    let addr = addr.expect("the address of the API");
-    let rest = std::thread::spawn(move || log.map_while(Result::ok).collect::<Vec<_>>());
-    let client = reqwest::blocking::Client::builder().no_proxy().build();
-    let client = client.unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let hold = || {
-        let request = client.put(format!("http://{addr}/hold"));
-        let request = request.header("content-type", "application/json");
-        request.body(r#"{"rps": 50}"#).send().unwrap().status()
-    };
-    while hold() != 409 {
-        assert!(std::time::Instant::now() < deadline, "still sending");
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    assert!(child.try_wait().unwrap().is_none(), "it did not wait");
-    let answer = client.post(format!("http://{addr}/stop")).send();
-    assert!(answer.unwrap().status().is_success());
-    let stopped = std::time::Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        if stopped.elapsed() > std::time::Duration::from_secs(20) {
-            child.kill().unwrap();
-            panic!("still waiting: {}", rest.join().unwrap().join("\n"));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let ended = Ended::new(child.wait_with_output().unwrap());
-    assert!(ended.json()["abandoned_requests"].as_u64().unwrap() > 0);
+    let addr = silent.local_addr().unwrap();
+    let mut test = Waiting::start(addr, "--timeout 1h --drain-timeout 1h");
+    test.stop();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    test.stop();
+    let result = test.end().json();
+    assert!(result["abandoned_requests"].as_u64().unwrap() > 0);
+}
+
+/// Whoever sends it cannot know whether the test has ended yet.
+#[test]
+fn a_stop_just_after_the_end_does_not_change_the_result() {
+    let _alone = alone();
+    let server = recording::http_after(std::time::Duration::from_secs(2));
+    let mut test = Waiting::start(server.addr, "--require error-rate<1");
+    test.stop();
+    let ended = test.end();
+    let result = ended.json();
+    assert_eq!(ended.code, 0, "{result}");
+    assert_eq!(result["abandoned_requests"], 0);
+    assert_eq!(result["total_requests"], server.requests().len());
 }
 
 /// Ends a leader with `signal` once its test runs. Returns how it ended and the

@@ -310,7 +310,11 @@ fn a_test_that_is_ending_takes_no_more_commands() {
     let (status, answer) = request(&addr, "GET", "/status", "");
     assert_eq!((status, &answer["state"]), (200, &"draining".into()));
 
-    // It is waiting already, so whoever stops it does not want to wait.
+    // Whoever stops it could not know that. The coordinator ignores the first
+    // command.
+    assert_eq!(request(&addr, "POST", "/stop", "").0, 200);
+    let command = commands.try_recv();
+    assert!(matches!(command, Ok(WorkerCommand::Stop)), "{command:?}");
     assert_eq!(request(&addr, "POST", "/stop", "").0, 200);
     let command = commands.try_recv();
     assert!(matches!(command, Ok(WorkerCommand::StopNow)), "{command:?}");

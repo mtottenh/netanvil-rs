@@ -32,9 +32,10 @@ impl Controls for ControlState {
     }
 
     fn stop(&self) -> Result<(), Refused> {
-        self.0.send(match self.0.shown.set_ending() {
-            false => WorkerCommand::Stop,
-            true => WorkerCommand::StopNow,
+        // The first one has no effect if the test has just come to its end.
+        self.0.send(match self.0.shown.ask_to_stop() {
+            true => WorkerCommand::Stop,
+            false => WorkerCommand::StopNow,
         })
     }
 }

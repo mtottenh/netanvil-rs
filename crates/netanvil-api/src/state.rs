@@ -28,6 +28,8 @@ struct SharedStateInner {
     pub body_length: Option<usize>,
     /// It sends no more requests, or has been told to stop.
     pub is_ending: bool,
+    /// Somebody has asked it to stop, before its end or after.
+    pub was_asked_to_stop: bool,
 }
 
 impl Default for SharedState {
@@ -70,10 +72,16 @@ impl SharedState {
             .unwrap_or(Protocol::Http)
     }
 
-    /// The test sends no more requests, or is told to stop. Returns whether that
-    /// was so already.
-    pub fn set_ending(&self) -> bool {
-        std::mem::replace(&mut self.inner.lock().unwrap().is_ending, true)
+    /// The test sends no more requests.
+    pub fn set_ending(&self) {
+        self.inner.lock().unwrap().is_ending = true;
+    }
+
+    /// Somebody asks the test to stop. Returns whether that is the first time.
+    pub(crate) fn ask_to_stop(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        inner.is_ending = true;
+        !std::mem::replace(&mut inner.was_asked_to_stop, true)
     }
 
     pub fn is_ending(&self) -> bool {

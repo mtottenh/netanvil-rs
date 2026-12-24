@@ -201,7 +201,7 @@ they accept and refuse, see [Control API](architecture.md#control-api).
 | A change of a test that waits for its last requests: `PUT /hold`, `PUT /rate`, `DELETE /hold`, `PUT /targets`, `PUT /headers`, `PUT /signal` | 200, without effect | 409 |
 | `GET` and `PUT /controller` during that time | 500 after a moment | 409 |
 | `GET /status` during that time | `running` | `draining` |
-| The first `POST /stop` during that time, with `test --api-port` | No effect, the second one ended the test | Ends the test at once |
+| The first `POST /stop` to an agent during that time | Ended the test at once, without waiting | No effect, only a second one ends the test at once. That is also so with `test --api-port` |
 | `PUT /signal` to an agent without a test, or with that of a leader | 200, without effect | 409 |
 | `PUT /tests/{id}/hold`, `rate`, `signal` and `controller`, `DELETE /tests/{id}/hold` and `GET /tests/{id}/controller` with an unknown ID | 409 | 404 |
 | A method that a path does not have | 405 without a body | 405 with the reason as JSON |

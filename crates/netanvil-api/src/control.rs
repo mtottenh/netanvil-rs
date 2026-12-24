@@ -56,8 +56,12 @@ pub trait Controls: Clone + Send + Sync + 'static {
         self.shown().get_status()
     }
 
-    /// End the test. If it is ending already, do not wait for its requests in
-    /// flight any longer.
+    /// End the test. If somebody has asked for that before, do not wait for its
+    /// requests in flight any longer.
+    ///
+    /// That the test is waiting for them is not enough: a client cannot know
+    /// whether its first request arrives just before the end or just after, and
+    /// must not spoil the result in one of the cases.
     fn stop(&self) -> Result<(), Refused>;
 }
 
@@ -319,8 +323,8 @@ async fn put_signal<C: Controls>(
     success()
 }
 
-/// Ends the test. The second time, or if it is waiting for its last requests
-/// already, it does not wait for them any longer.
+/// Ends the test, which then waits for its last requests. The second time, it
+/// does not wait for them any longer.
 #[utoipa::path(post, path = "/stop",
     responses((status = 200, body = ApiResponse), (status = 409, body = ApiResponse)),
     tag = "control")]

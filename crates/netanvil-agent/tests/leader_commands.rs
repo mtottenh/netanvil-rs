@@ -489,6 +489,13 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(agent.report("t").phase, TestPhase::Draining);
     }
+    // Nor does whoever stops it here know what the leader does.
+    let still_waits = || {
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!agent.is_idle(), "does not wait for its requests");
+    };
+    stop();
+    still_waits();
     stop();
     await_idle();
     assert!(agent.result("t").result.unwrap().abandoned_requests > 0);
@@ -506,7 +513,7 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
     stop();
     await_idle();
 
-    // One that has come to its end. The first stop is after that.
+    // One that has come to its end. Both are after that.
     test.duration = Duration::from_millis(500);
     let (status, body) = agent.send("POST", "/test/start", &test);
     assert_eq!(status, 200, "{body}");
@@ -515,12 +522,33 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
         assert!(Instant::now() < deadline, "still sending");
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(!agent.is_idle(), "does not wait for its requests");
+    stop();
+    still_waits();
     stop();
     await_idle();
     refuses_changes(&agent, "no test running");
     assert_ne!(state(), "draining");
     assert_eq!(agent.send("POST", "/stop", &json!({})).0, 409);
+}
+
+/// Whoever sends it cannot know whether the test has ended yet.
+#[test]
+fn a_stop_just_after_the_end_does_not_change_the_result() {
+    let _alone = alone();
+    let agent = start_agent();
+    let server = recording::http_after(Duration::from_secs(2));
+    let mut test = config(&server, 1);
+    test.rate = RateConfig::Static { rps: 20.0 };
+    assert_eq!(agent.prepare("t", LONG, &test), None);
+    agent.await_phase("t", TestPhase::Ready);
+    assert_eq!(agent.rate("start", "t", 1, 20.0), None);
+    agent.await_phase("t", TestPhase::Draining);
+    assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+    let outcome = agent.result("t");
+    assert_eq!(outcome.error, None);
+    let result = outcome.result.unwrap();
+    assert_eq!(result.abandoned_requests, 0);
+    assert_eq!(result.counts.requests, server.requests().len() as u64);
 }
 
 fn refuses_changes(agent: &Agent, why: &str) {

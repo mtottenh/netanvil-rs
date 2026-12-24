@@ -1,6 +1,6 @@
 //! What failed, since when, and who sees it: all agents, or only some.
 
-use netanvil_proto::live::{Kind, Node};
+use netanvil_proto::live::{Kind, Node, Phase};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -41,7 +41,15 @@ impl Page<'_> {
         };
         let (words, rest) = split(rest, 1);
         let meaning = Span::styled(format!("  {}", meaning_of(kind)), look.dim());
+        let used = meaning.width() as u16;
         clip(Line::from(meaning), words.width).render(words, buf);
+        // As in the result.
+        let since = "in total: after warm-up ";
+        let width = since.len() as u16;
+        if app.model.about.warmup.is_some() && words.width > used + width {
+            let since = Span::styled(since, look.dim());
+            since.render(from(words, words.width - width), buf);
+        }
         if rest.height < 4 {
             return;
         }
@@ -89,7 +97,9 @@ impl Page<'_> {
         } else {
             look.warn()
         };
-        let total = failed.map(|failed| failed.total as f64);
+        let is_counted = app.now().is_some_and(|now| now.phase != Phase::Warmup);
+        let total = failed.filter(|_| is_counted);
+        let total = total.map(|failed| failed.total as f64);
         vec![
             Line::from(Span::styled(name_of(kind), name)),
             number(look, per_sec, fmt::per_sec, is_there),

@@ -107,6 +107,29 @@ fn all_is_well() {
     compare("fine", &mut app("fine"), 80, 24);
 }
 
+/// Such numbers are those of the result, which does not count the warm-up.
+#[test]
+fn nothing_is_counted_during_the_warm_up() {
+    let rejected = |phase| {
+        let mut app = with("target", |now| {
+            now.phase = phase;
+            let failed = Failed {
+                per_sec: 5_000.0,
+                total: if phase == Phase::Warmup { 0 } else { 71 },
+            };
+            now.figures.failed = Some([(Kind::Rejected, failed)].into_iter().collect());
+        });
+        keys(&mut app, "4");
+        let screen = text(&draw(&mut app, 80, 24));
+        let row = screen.lines().find(|row| row.contains("rejected"));
+        let row = row.unwrap().split_whitespace().map(String::from);
+        assert!(screen.contains("in total: after warm-up"), "{screen}");
+        row.skip_while(|word| word != "rejected").nth(3).unwrap()
+    };
+    assert_eq!(rejected(Phase::Warmup), "–");
+    assert_eq!(rejected(Phase::Running), "71");
+}
+
 #[test]
 fn a_target_that_gives_up() {
     let mut app = app("target");
@@ -235,29 +258,6 @@ fn every_size_works() {
     assert!(line.starts_with("LATE 99.7k/s p99 "), "{line}");
 }
 
-#[test]
-fn everything_important_is_there_in_a_small_terminal() {
-    compare("small_40x8", &mut app("agents"), 40, 8);
-    compare("small_60x16", &mut app("agents"), 60, 16);
-}
-
-fn with(which: &str, change: impl Fn(&mut Snapshot)) -> App {
-    let app = app(which);
-    let mut now = app.model.history.back().unwrap().now.clone();
-    now.number += 1;
-    now.at += 1.0;
-    change(&mut now);
-    let mut app = app;
-    let arrived = app.clock + Duration::from_millis(100);
-    app.model.push(now, arrived);
-    app.clock = arrived;
-    app
-}
-
-#[test]
-fn very_large_numbers_do_not_break_the_columns() {
-    let mut app = with("worker", |now| {
-        let huge = |figures: &mut Figures| {
 /// The keys work there as well, so whoever presses one has to see what it asks.
 #[test]
 fn a_tiny_terminal_has_questions_too() {
@@ -295,6 +295,29 @@ fn a_tiny_terminal_has_questions_too() {
     assert_eq!(line(&mut nothing), "STARTING");
 }
 
+#[test]
+fn everything_important_is_there_in_a_small_terminal() {
+    compare("small_40x8", &mut app("agents"), 40, 8);
+    compare("small_60x16", &mut app("agents"), 60, 16);
+}
+
+fn with(which: &str, change: impl Fn(&mut Snapshot)) -> App {
+    let app = app(which);
+    let mut now = app.model.history.back().unwrap().now.clone();
+    now.number += 1;
+    now.at += 1.0;
+    change(&mut now);
+    let mut app = app;
+    let arrived = app.clock + Duration::from_millis(100);
+    app.model.push(now, arrived);
+    app.clock = arrived;
+    app
+}
+
+#[test]
+fn very_large_numbers_do_not_break_the_columns() {
+    let mut app = with("worker", |now| {
+        let huge = |figures: &mut Figures| {
             figures.asked = Some(9.876e14);
             figures.sent = Some(1e300);
             figures.done = Some(f64::INFINITY);

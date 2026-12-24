@@ -39,7 +39,8 @@ says where you are.
 	difference is time that they have waited in the client.
 
 *4* Failures
-	How many requests failed, for each reason, and which agents see that.
+	How many requests failed, for each reason, and which agents see that. Like the
+	result, the totals leave out the warm-up.
 
 *5* Control
 	The rate and its limits. In adaptive mode, which limit holds the rate back.

@@ -10,7 +10,7 @@
   dropped, busy          990T    100%      18447P all 12 agents
   not sent, limit        990T    100%      18447P all 12 agents
   not generated          990T    100%      18447P all 12 agents
-  The target answered with an error.
+  The target answered with an error.                    in total: after warm-up
 ─ rejected, per second ──── last 0:32 ─  ─ By agent, most first ─── per second ─
  1.2P ┤                                   lg-01         990T  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆
       ┤                               ▃   lg-02         990T  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆

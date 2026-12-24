@@ -558,16 +558,16 @@ fn put_headers_refuses_invalid_ones() {
             wait_for_header("x-old: 1");
 
             let refused = [
-                ("bad name", "1"),
-                ("x-bad-value", "a\nb"),
-                ("host", "a b"),
+                ("bad name", "1", "invalid header name (header 2)"),
+                ("x-bad-value", "a\nb", "x-bad-value"),
+                ("host", "a b", "host"),
                 // The requests of this test have no body.
-                ("content-length", "5"),
+                ("content-length", "5", "content-length"),
             ];
-            for (name, value) in refused {
+            for (name, value, expected) in refused {
                 let (status, body) = put(serde_json::json!([["x-fine", "1"], [name, value]]));
                 assert_eq!(status, 400, "{body}");
-                assert!(body.contains(name), "{body}");
+                assert!(body.contains(expected), "{body}");
             }
             let before = seen.requests().len();
             wait_for("further requests", &|requests| requests.len() > before + 20);

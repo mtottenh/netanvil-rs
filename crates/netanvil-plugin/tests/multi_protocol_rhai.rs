@@ -101,7 +101,7 @@ fn rhai_tcp_payload() {
     let mut gen = RhaiGenerator::<netanvil_types::TcpRequestSpec>::new(script, &targets).unwrap();
 
     let spec = gen.generate(&mock_ctx(1, 0)).unwrap();
-    assert_eq!(spec.payload, b"PING\r\n");
+    assert_eq!(spec.payload, &b"PING\r\n"[..]);
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn rhai_udp_payload() {
     let mut gen = RhaiGenerator::<netanvil_types::UdpRequestSpec>::new(script, &targets).unwrap();
 
     let spec = gen.generate(&mock_ctx(1, 0)).unwrap();
-    assert_eq!(spec.payload, b"HELLO");
+    assert_eq!(spec.payload, &b"HELLO"[..]);
 }
 
 #[test]

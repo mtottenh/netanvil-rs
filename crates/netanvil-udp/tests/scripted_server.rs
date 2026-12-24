@@ -114,7 +114,7 @@ fn executor(matching: UdpMatching, timeout_ms: u64) -> UdpExecutor {
 fn spec(target: SocketAddr, payload: &[u8]) -> UdpRequestSpec {
     UdpRequestSpec {
         target,
-        payload: payload.to_vec(),
+        payload: payload.to_vec().into(),
         expect_response: true,
         response_max_bytes: 65536,
     }
@@ -199,6 +199,15 @@ async fn payload_is_sent_as_is_unless_sequenced() {
         b"\0\0\0\0\0\0\0\x01query",
     ];
     assert_eq!(server.seen.lock().unwrap().datagrams, expected);
+
+    // Large payloads take another way to the socket.
+    let payload: Vec<u8> = (0..40_000).map(|i| (i % 251) as u8).collect();
+    run_ok(&raw, &spec(server.addr, &payload)).await;
+    let r = run_ok(&sequenced, &spec(server.addr, &payload)).await;
+    assert_eq!(r.bytes_sent, 40_008);
+    let seen = &server.seen.lock().unwrap().datagrams[3..];
+    assert!(seen[0] == payload);
+    assert!(seen[1] == [&2u64.to_be_bytes()[..], &payload].concat());
 }
 
 #[compio::test]

@@ -28,6 +28,8 @@
 //! 2..6    u32 BE  response_size   Payload bytes the server must answer with
 //! ```
 
+use netanvil_net::Message;
+
 use crate::spec::{TcpRequestSpec, TcpTestMode};
 
 /// Mode byte for request-response.
@@ -62,9 +64,9 @@ const HEADER_MIN: usize = 10;
 
 /// Append the size prefix that precedes each request on a connection opened
 /// with [`FLAG_PER_REQUEST_SIZES`].
-pub fn encode_request_sizes(buf: &mut Vec<u8>, request_size: u16, response_size: u32) {
-    buf.extend_from_slice(&request_size.to_be_bytes());
-    buf.extend_from_slice(&response_size.to_be_bytes());
+pub fn encode_request_sizes(message: &mut Message, request_size: u16, response_size: u32) {
+    message.copy(&request_size.to_be_bytes());
+    message.copy(&response_size.to_be_bytes());
 }
 
 /// Encode a protocol header from the spec.
@@ -127,12 +129,13 @@ pub fn encode_header(spec: &TcpRequestSpec, per_request_sizes: bool) -> Vec<u8> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
 
     #[test]
     fn encode_rr_header() {
         let spec = TcpRequestSpec {
             target: "127.0.0.1:9000".parse().unwrap(),
-            payload: vec![],
+            payload: Bytes::new(),
             framing: crate::spec::TcpFraming::Raw,
             expect_response: true,
             response_max_bytes: 0,
@@ -159,7 +162,7 @@ mod tests {
     fn encode_with_latency_injection() {
         let spec = TcpRequestSpec {
             target: "127.0.0.1:9000".parse().unwrap(),
-            payload: vec![],
+            payload: Bytes::new(),
             framing: crate::spec::TcpFraming::Raw,
             expect_response: true,
             response_max_bytes: 0,
@@ -180,7 +183,7 @@ mod tests {
     fn encode_with_both_injections() {
         let spec = TcpRequestSpec {
             target: "127.0.0.1:9000".parse().unwrap(),
-            payload: vec![],
+            payload: Bytes::new(),
             framing: crate::spec::TcpFraming::Raw,
             expect_response: true,
             response_max_bytes: 0,
@@ -205,7 +208,7 @@ mod tests {
     fn encode_echo_mode_panics() {
         let spec = TcpRequestSpec {
             target: "127.0.0.1:9000".parse().unwrap(),
-            payload: vec![],
+            payload: Bytes::new(),
             framing: crate::spec::TcpFraming::Raw,
             expect_response: false,
             response_max_bytes: 0,

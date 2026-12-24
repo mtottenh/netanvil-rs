@@ -42,6 +42,6 @@ mod tests {
         assert!(Lua54Generator::<UdpRequestSpec>::new("x = 1", &[]).is_err());
         // The language is that of Lua 5.4.
         let halves = generate("return {payload = _VERSION .. 7 // 2}").unwrap();
-        assert_eq!(halves.payload, *b"Lua 5.43");
+        assert_eq!(halves.payload, &b"Lua 5.43"[..]);
     }
 }

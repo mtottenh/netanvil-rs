@@ -8,6 +8,7 @@ license.workspace = true
 description = "Plugin system core: WASM runtime, hybrid generator, resource limits, shared types"
 
 [dependencies]
+bytes = "1"
 netanvil-types = { workspace = true }
 netanvil-sampling = { workspace = true }
 rand = { workspace = true }

@@ -564,7 +564,7 @@ fn unusable_headers_are_refused() {
         ..config("udp", &udp, Some(ProtocolConfig::Udp(Default::default())))
     };
     for (test, name, expected) in [
-        (http_test, "bad name", "bad name"),
+        (http_test, "bad name", "invalid header name (header 1)"),
         (udp_test, "x-fine", "only supported for HTTP"),
     ] {
         assert_eq!(agent.start_test(&test).0, 200);
@@ -732,4 +732,35 @@ fn the_event_log_is_written_by_an_agent() {
     agent.finish();
     let log = dir.path().join("events/events_core_0.arrow");
     assert!(std::fs::metadata(log).unwrap().len() > 0);
+}
+
+/// It may be a password or a key in the wrong place.
+#[test]
+fn an_error_about_a_test_names_the_field_and_not_its_value() {
+    let agent = Agent::start();
+    let url = "http://me:c2VjcmV0@a/";
+    let source = |url| serde_json::json!({"url": url, "field": "load"});
+    for (field, value) in [
+        ("external_metrics", url.into()),
+        ("external_metrics", source(url)),
+        ("external_metrics", source("http://me:c2VjcmV0@a:x/")),
+        ("headers", serde_json::json!(["Authorization: c2VjcmV0"])),
+        ("headers", serde_json::json!([["X-Api-Key", 8675309]])),
+        (
+            "header",
+            serde_json::json!([["Authorization: c2VjcmV0", ""]]),
+        ),
+    ] {
+        let mut test = serde_json::to_value(TestConfig::default()).unwrap();
+        test["targets"] = serde_json::json!(["http://127.0.0.1:1/"]);
+        test[if field == "header" { "headers" } else { field }] = value;
+        let (status, error) = agent.send("POST", "/test/start", &test);
+        assert_eq!(status, 400, "{error}");
+        assert!(error.replace(' ', "_").contains(field), "{error}");
+        assert!(
+            !error.contains("c2VjcmV0") && !error.contains("8675309"),
+            "{error}"
+        );
+        assert!(!error.contains("--"), "{error}");
+    }
 }

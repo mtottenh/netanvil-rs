@@ -165,7 +165,10 @@ pub struct TestConfig {
 pub struct RequestBody(pub Vec<u8>);
 
 #[derive(Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "expected a string, or an object with only `base64`"
+)]
 enum RawBody {
     Text(String),
     Binary(Base64),

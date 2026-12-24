@@ -811,7 +811,7 @@ build without it.
 | Somebody who may submit tests (`submitter`) | Generate any load | Trusted with that. But they can neither submit a plugin nor control the tests of others. A test cannot name files on the leader or an agent, and agents only obey leaders |
 | Somebody who may do everything at a leader (`operator`) | Run plugins on all agents, control every test | Trusted with that. The leader records what they do |
 | Somebody who listens on the network | Read and repeat what is sent | Everything is encrypted, and each connection proves anew who is there |
-| An agent that was taken over | Answer the leader with anything, use the credentials for the target in the tests that it gets | Size limits, no redirects. Its certificate is of no use as a client, so it can control nobody |
+| An agent that was taken over | Answer the leader with anything, use the credentials for the target in the tests that it gets | Size limits, no redirects. Its certificate is of no use as a client, so it can control nobody, and it cannot report in the name of another agent |
 | Another user of the leader's machine | Read files | Stored tests, which can contain credentials for the target, are only for the user who runs the leader. A key that others can read is refused |
 
 Not covered: what other programs of the same user do, as they can read its keys. What
@@ -921,6 +921,13 @@ is valid for this address and has the mark of an agent, so nobody can pose as an
 with the certificate of another service or person. An agent whose certificate has no
 mark at all is accepted with a warning. That way, the agents of a CA that was taken
 over can keep their files.
+
+What an agent calls itself (`--node-id`) proves nothing. A report belongs to the address
+that the leader has asked, and to the certificate there. During a test, answers from an
+address only count if the certificate has the same name as at the beginning. An agent
+that calls itself like another one, by the address or the name in the certificate of
+that, is refused before the test begins, because its results would look like those of the
+other.
 
 `netanvil-certs` makes the settings of rustls for both sides (`Files`). In addition to
 what webpki checks, it checks the dates of the CA. TLS sessions are not resumed,

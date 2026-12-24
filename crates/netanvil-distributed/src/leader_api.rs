@@ -375,6 +375,7 @@ async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<Value> {
             json!({
                 "id": a.id.0,
                 "addr": a.addr,
+                "certificate": a.certificate,
                 "cores": a.cores,
                 "state": match a.state {
                     Some(state) => format!("{state:?}"),

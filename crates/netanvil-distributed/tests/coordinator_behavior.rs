@@ -14,6 +14,7 @@ use netanvil_distributed::{
     NodeClient, NodeError, NodeStatus,
 };
 use netanvil_proto::cluster::*;
+use netanvil_serve::Name;
 use netanvil_types::{
     ControllerInfo, ControllerType, HoldCommand, MetricsSource, MetricsSummary, NetAnvilError,
     NodeId, NodeInfo, NodeState, PacketCounterDeltas, Placement, PluginConfig, PluginLimits,
@@ -27,6 +28,8 @@ use tokio::time::Instant;
 #[derive(Clone)]
 struct Fake {
     id: String,
+    /// The name in its certificate.
+    certificate: &'static str,
     instance: String,
     version: u32,
     workers: usize,
@@ -102,6 +105,7 @@ struct Fake {
 fn agent(id: &str) -> Fake {
     Fake {
         id: id.into(),
+        certificate: "agent",
         instance: format!("process {id}"),
         version: PROTOCOL_VERSION,
         workers: 1,
@@ -394,6 +398,11 @@ impl Cluster {
 }
 
 impl NodeClient for Cluster {
+    fn certificate(&self, addr: &str) -> Option<Name> {
+        let agents = self.0.borrow();
+        Some(agents.get(addr)?.certificate.parse().unwrap())
+    }
+
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
         self.deliver(addr, |a| {
             Ok(NodeDescription {
@@ -917,6 +926,27 @@ async fn agents_that_cannot_work_together_are_named() {
     let e = error(vec![agent("a"), agent("a")]).await;
     assert!(e.contains("host1:1: is the same agent as host0:1"), "{e}");
 
+    // What an agent calls itself proves nothing.
+    let named = |id: &str, certificate| Fake {
+        certificate,
+        ..agent(id)
+    };
+    for (first, second, thief, name, owner) in [
+        (("x:1", "x"), ("host0:1", "y"), 1, "host0:1", 0),
+        (("host1:1", "x"), ("y:1", "y"), 0, "host1:1", 1),
+        (("x:1", "x"), ("x", "y"), 1, "x", 0),
+        (("x:1", "x"), ("x:2", "y"), 1, "x:2", 0),
+        (("y:1", "x"), ("y:2", "y"), 0, "y:1", 1),
+    ] {
+        let agents = [first, second].map(|(id, certificate)| named(id, certificate));
+        let e = error(agents.into()).await;
+        let expected = format!(
+            "host{thief}:1: calls itself '{name}', but that is the name of the agent at \
+             host{owner}:1; use --node-id to change it"
+        );
+        assert!(e.contains(&expected), "{e}");
+    }
+
     let cluster = Cluster::of(&[agent("a")]);
     let test = TestRef {
         test_id: "t".into(),
@@ -929,6 +959,40 @@ async fn agents_that_cannot_work_together_are_named() {
         e.contains("1 of 2") && e.contains("off:1: connection refused"),
         "{e}"
     );
+}
+
+/// Not even if they share a machine, and its certificate.
+#[tokio::test(start_paused = true)]
+async fn agents_that_have_names_of_their_own_work_together() {
+    let named = |id: &str, certificate| Fake {
+        certificate,
+        ..agent(id)
+    };
+    // The address, what is there calls itself, and what its certificate says.
+    for agents in [
+        [("m:1", "m:1", "m"), ("m:2", "m:2", "m")],
+        [("m:1", "1f2e:1", "m"), ("n:1", "3d4c:1", "n")],
+        [("m:1", "left", "shared"), ("n:1", "right", "shared")],
+        [("m:1", "shared", "shared"), ("n:1", "right", "shared")],
+    ] {
+        let cluster = Cluster::default();
+        for (addr, id, certificate) in agents {
+            let agent = named(id, certificate);
+            cluster.0.borrow_mut().insert(addr.into(), agent);
+        }
+        let seen = run(&cluster, coordinator(&cluster, config(5))).await;
+        let result = seen.result();
+        assert_eq!(result.error, None, "{agents:?}");
+        let known: Vec<_> = result
+            .nodes
+            .iter()
+            .map(|node| {
+                let certificate = node.certificate.as_ref().unwrap();
+                (node.addr.as_str(), node.id.0.as_str(), certificate.as_str())
+            })
+            .collect();
+        assert_eq!(known, agents);
+    }
 }
 
 /// The lease lasts 10.5 seconds with a control interval of 3 seconds.

@@ -209,7 +209,7 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   _verdict_ whether the test has passed its _criteria_. A test that did not is
   _completed_ nevertheless.
 - *GET /agents* -- the agents as last seen, with _Idle_, _Running_ or
-  _Unreachable_ as _state_.
+  _Unreachable_ as _state_, and the name in the _certificate_ of each.
 - *GET /metrics/prometheus* -- Prometheus exposition format (if not routed to
   *--metrics-port*).
 

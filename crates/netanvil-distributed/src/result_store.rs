@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use netanvil_metrics::histogram::quantile_ns;
 use netanvil_proto::cluster::random_id;
+use netanvil_serve::Name;
 use netanvil_types::{
     ClientSignal, Criterion, HeaderCounts, LossRange, Measured, PacketCounterDeltas,
     SaturationAssessment, Verdict,
@@ -117,7 +118,14 @@ pub struct StoredTestResult {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredNodeResult {
+    /// What the agent calls itself.
     pub node_id: String,
+    /// Where the leader has reached it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
+    /// The name in the certificate that it has shown there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<Name>,
     /// `completed`, `failed` or `lost`.
     #[serde(default)]
     pub status: String,
@@ -228,6 +236,8 @@ impl StoredNodeResult {
         let response = |q| ms(quantile_ns(&r.histograms.response_time, q));
         Self {
             node_id: node.id.0.clone(),
+            addr: Some(node.addr.clone()),
+            certificate: node.certificate.clone(),
             status: match node.status {
                 NodeStatus::Completed => "completed",
                 NodeStatus::Failed => "failed",
@@ -588,6 +598,7 @@ pub(crate) mod tests {
         NodeOutcome {
             id: netanvil_types::NodeId("a".into()),
             addr: String::new(),
+            certificate: None,
             status: NodeStatus::Completed,
             error: None,
             warnings: Vec::new(),

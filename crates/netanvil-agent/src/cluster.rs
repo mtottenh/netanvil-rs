@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{Method, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_proto::cluster::*;
-use netanvil_serve::{without_values, Caller, Permission, Routes};
+use netanvil_serve::{route, without_values, Caller, Permission, Routes};
 use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -22,12 +22,12 @@ const MAX_LEASE: Duration = Duration::from_secs(3600);
 pub(crate) fn add_to(routes: Routes<Agent>) -> Routes<Agent> {
     let drive = Permission::DriveAgent;
     routes
-        .add(drive, Method::POST, "/cluster/prepare", prepare)
-        .add(drive, Method::POST, "/cluster/start", start)
-        .add(drive, Method::POST, "/cluster/rate", rate)
-        .add(drive, Method::POST, "/cluster/report", report)
-        .add(drive, Method::POST, "/cluster/stop", stop)
-        .add(drive, Method::POST, "/cluster/result", result)
+        .add(drive, route!(prepare))
+        .add(drive, route!(start))
+        .add(drive, route!(rate))
+        .add(drive, route!(report))
+        .add(drive, route!(stop))
+        .add(drive, route!(result))
 }
 
 struct Refused(RefusalCode, String);
@@ -76,6 +76,15 @@ fn addressed<'a>(node: &'a mut Node, test: &TestRef) -> Result<&'a mut Test, Ref
     }
 }
 
+/// Load a test and get ready to start it.
+#[utoipa::path(post, path = "/cluster/prepare",
+    request_body(content = Object, description = "For a leader of the same version"),
+    responses(
+        (status = 200),
+        (status = 400, body = Object, description = "What is wrong with the command"),
+        (status = 409, body = Object, description = "It does not fit what the agent is doing, or comes from another version"),
+    ),
+    tag = "cluster")]
 async fn prepare(
     State(agent): State<Agent>,
     caller: Caller,
@@ -151,6 +160,16 @@ fn wrong_phase(command: &str, test: &Test) -> Refused {
     Refused(RefusalCode::WrongPhase, message)
 }
 
+/// Start sending requests.
+#[utoipa::path(post, path = "/cluster/start",
+    request_body(content = Object, description = "For a leader of the same version"),
+    responses(
+        (status = 200),
+        (status = 400, body = Object, description = "What is wrong with the command"),
+        (status = 404, body = Object, description = "The agent does not run this test"),
+        (status = 409, body = Object, description = "It does not fit what the agent is doing, or comes from another version"),
+    ),
+    tag = "cluster")]
 async fn start(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
     let StartRequest {
         rate: request,
@@ -175,6 +194,16 @@ async fn start(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Va
     Ok(done())
 }
 
+/// Change the rate.
+#[utoipa::path(post, path = "/cluster/rate",
+    request_body(content = Object, description = "For a leader of the same version"),
+    responses(
+        (status = 200),
+        (status = 400, body = Object, description = "What is wrong with the command"),
+        (status = 404, body = Object, description = "The agent does not run this test"),
+        (status = 409, body = Object, description = "It does not fit what the agent is doing, or comes from another version"),
+    ),
+    tag = "cluster")]
 async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
     let request: RateRequest = parse(&body)?;
     let mut node = agent.lock();
@@ -189,6 +218,16 @@ async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Val
     Ok(done())
 }
 
+/// How the test is going. Also says that the leader still wants it.
+#[utoipa::path(post, path = "/cluster/report",
+    request_body(content = Object, description = "For a leader of the same version"),
+    responses(
+        (status = 200),
+        (status = 400, body = Object, description = "What is wrong with the command"),
+        (status = 404, body = Object, description = "The agent does not run this test"),
+        (status = 409, body = Object, description = "It does not fit what the agent is doing, or comes from another version"),
+    ),
+    tag = "cluster")]
 async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
     let request: ReportRequest = parse(&body)?;
     let mut node = agent.lock();
@@ -211,6 +250,16 @@ async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
     }))
 }
 
+/// End the test.
+#[utoipa::path(post, path = "/cluster/stop",
+    request_body(content = Object, description = "For a leader of the same version"),
+    responses(
+        (status = 200),
+        (status = 400, body = Object, description = "What is wrong with the command"),
+        (status = 404, body = Object, description = "The agent does not run this test"),
+        (status = 409, body = Object, description = "It does not fit what the agent is doing, or comes from another version"),
+    ),
+    tag = "cluster")]
 async fn stop(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
     let request: StopRequest = parse(&body)?;
     let mut node = agent.lock();
@@ -223,6 +272,16 @@ async fn stop(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Val
     Ok(done())
 }
 
+/// The result of a test that has ended.
+#[utoipa::path(post, path = "/cluster/result",
+    request_body(content = Object, description = "For a leader of the same version"),
+    responses(
+        (status = 200),
+        (status = 400, body = Object, description = "What is wrong with the command"),
+        (status = 404, body = Object, description = "The agent does not run this test"),
+        (status = 409, body = Object, description = "It does not fit what the agent is doing, or comes from another version"),
+    ),
+    tag = "cluster")]
 async fn result(State(agent): State<Agent>, body: Bytes) -> Answer<TestOutcome> {
     let request: TestRequest = parse(&body)?;
     let mut node = agent.lock();

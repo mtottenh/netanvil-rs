@@ -12,6 +12,7 @@ use netanvil_types::{
     SignalValues, TestConfig,
 };
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use netanvil_types::text::printable;
 pub use netanvil_types::Counts;
@@ -59,7 +60,7 @@ pub fn random_id() -> String {
 }
 
 /// Which test a message is about, and whose test that is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TestRef {
     pub test_id: String,
     pub leader_id: String,
@@ -73,7 +74,7 @@ impl std::fmt::Display for TestRef {
 }
 
 /// Answer to `GET /info`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct NodeDescription {
     #[serde(flatten)]
     pub node: NodeInfo,

@@ -1477,11 +1477,13 @@ network, so its tests draw every screen of made-up tests into a buffer. The CLI
 connects it with the three uses (`trait Source`).
 
 What counts as trouble is decided as in [saturation detection](#saturation-detection),
-but for each node and thread. Trouble that most workers of a node have in common is
-one problem of that node, and trouble of most nodes is one of the test: if all of them
-get rejected requests, that is the target, and if one of them gets no connections,
-that is this node. The first lines of the view show the worst that there is to say
-about the load, the target and the client.
+but for each node and thread. Three rules are only here: a rate is low below 99%, a
+target that has answered less than it got for three intervals is slow, and requests
+can wait for a [connection](#too-few-connections). Trouble that most workers of a node
+have in common is one problem of that node, and trouble of most nodes is one of the
+test: if all of them get rejected requests, that is the target, and if one of them
+gets no connections, that is this node. The first lines of the view show the worst
+that there is to say about the load, the target and the client.
 
 ### Why a thread is late
 
@@ -1511,11 +1513,18 @@ than 2% of the CPU of a thread that is late, or while somebody looks at a thread
 A request that waits for a free connection is in flight, and its wait is a part of the
 service time. So it looks as if the target were slow, although it may not even know of
 the request. The engine has no figure for this, and `live.rs` derives one: whatever is
-in flight beyond the connections that a worker may have waits for one (`Connections`).
-That is at least so many, because a connection can be free for a moment. It is not known
-for HTTP/2, UDP and DNS, nor with a plugin, which may send its requests to anywhere, and
-it is wrong if somebody gives a running test more or fewer targets. When the engine
-counts these requests, `Connections` can go.
+in flight beyond the connections that there can be waits for one (`Connections`).
+
+That is the least that can be true, and some of it stays unknown:
+
+- With several targets, nobody knows for which of them the requests wait. So the view
+  does not say how long these need, or how many connections would be enough.
+- A request that timed out may have had a connection or not. If some do while others
+  wait, the view says how many were sent at most.
+- Nothing is known for HTTP/2, UDP and DNS, nor with a plugin, which may send its
+  requests to anywhere.
+
+When the engine counts these requests, `Connections` can go.
 
 ### Out of the way of the test
 

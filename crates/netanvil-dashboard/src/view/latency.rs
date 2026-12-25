@@ -11,7 +11,7 @@ use super::chart::Chart;
 use super::parts::*;
 use super::Page;
 use crate::app::Item;
-use crate::findings::waits_for_connections;
+use crate::findings::{at_least, capital, waits_for_connections};
 use crate::fmt;
 use crate::model::Place;
 
@@ -97,7 +97,8 @@ impl Page<'_> {
         let waiting = f.waiting.zip(f.in_flight);
         let waiting = waiting.filter(|_| waits_for_connections(f));
         let waiting = waiting.map(|(waiting, all)| {
-            let part = fmt::part(waiting as f64 / all as f64);
+            let part = format!("{}{}", at_least(f), fmt::part(waiting as f64 / all as f64));
+            let part = capital(&part);
             format!(
                 " {part} of those in flight wait for a connection: part of the time from the start"
             )

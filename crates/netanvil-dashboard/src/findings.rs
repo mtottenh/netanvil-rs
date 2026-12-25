@@ -6,9 +6,10 @@
 //!
 //! The limits are those of the engine, which says in `signals` what it counts as
 //! saturation, but they apply to each interval, agent and thread. So there can be
-//! trouble here that is too short or too small for the result. Two rules are only here:
-//! a rate is low below 99% and not only below 90%, and a target that has answered less
-//! than it got for several intervals is slow.
+//! trouble here that is too short or too small for the result. Three rules are only here:
+//! a rate is low below 99% and not only below 90%, a target that has answered less than it
+//! got for several intervals is slow, and requests can wait for a connection, of which the
+//! engine does not know.
 
 use netanvil_proto::history::History;
 use netanvil_proto::live::{
@@ -480,6 +481,22 @@ pub fn waits_for_connections(figures: &Figures) -> bool {
     waiting > 3.0 * used.sqrt() + 1.0 && waiting > LATE * in_flight as f64
 }
 
+/// Whether nobody knows how many requests were sent: some wait for a connection, and others
+/// have timed out, perhaps while they did the same.
+pub fn may_be_unsent(figures: &Figures) -> bool {
+    let timed_out = figures.failed(Kind::TimedOut).map(|failed| failed.per_sec);
+    let done = figures.done.unwrap_or_default();
+    waits_for_connections(figures) && timed_out.is_some_and(|n| n > (1.0 - TOO_LOW) * done)
+}
+
+/// Before the number of those that wait, if more of them may do so.
+pub fn at_least(figures: &Figures) -> &'static str {
+    match figures.on_connection {
+        Some(_) => "",
+        None => "at least ",
+    }
+}
+
 /// Whether the target answers less than it gets.
 pub fn is_behind(figures: &Figures) -> bool {
     let (Some(sent), Some(done)) = (figures.sent, figures.done) else {
@@ -547,24 +564,32 @@ impl Seen<'_> {
     /// is for others to say.
     fn for_connections(&self) -> String {
         let f = self.figures;
-        let known = f.time_on_connection().zip(f.sent);
+        let known = f.on_connection.zip(f.sent);
         let Some((time, sent)) = known.filter(|_| waits_for_connections(f)) else {
             return "The target is slow or does not answer, or --max-connections is too low for \
-                    the rate."
+                    the rate. If there are several targets, a single one can be the reason."
                 .into();
         };
-        let more = match f.asked.map(|asked| asked / sent) {
-            Some(times) if times >= 1.05 => {
-                format!("at least {} times as many", fmt::rate(times, 7))
-            }
-            _ => "a few more".into(),
+        let asked = f.asked.unwrap_or(sent);
+        let advice = match asked / sent {
+            times if times >= 1.05 => format!(
+                "The rate needs at least {} times as many (--max-connections), or a faster \
+                 target.",
+                fmt::rate(times, 7)
+            ),
+            times if times < 0.95 => format!(
+                "That is enough for the rate now. What still waits is from before, and gets \
+                 less by {} requests/s.",
+                fmt::rate(sent - asked, 11)
+            ),
+            _ => "The rate needs a few more (--max-connections), or a faster target.".into(),
         };
-        format!(
-            "All {} connections are in use, and a request needs one for {} ms on average. The \
-             rate needs {more} (--max-connections), or a faster target.",
-            fmt::count(sent * time / 1e3),
-            fmt::ms(Some(time)),
-        )
+        let in_use = match (sent * time / 1e3).round() {
+            1.0 => "The only connection is".into(),
+            all => format!("All {} connections are", fmt::count(all)),
+        };
+        let time = fmt::ms(Some(time));
+        format!("{in_use} in use, and a request needs one for {time} ms on average. {advice}")
     }
 
     /// The time that requests wait for a connection is a part of that from their start, and
@@ -578,7 +603,8 @@ impl Seen<'_> {
             .waiting
             .filter(|_| waits_for_connections(f) && !has_other)?;
         let mut text = format!(
-            "{} of {} requests wait for a connection",
+            "{}{} of {} requests wait for a connection",
+            at_least(f),
             fmt::count(waiting as f64),
             fmt::count(f.in_flight? as f64)
         );
@@ -629,8 +655,16 @@ impl Seen<'_> {
                     "answers only {} of the requests",
                     fmt::known(part, fmt::part)
                 ),
-                "More and more requests wait for an answer: the target gets more than it can \
-                 answer.",
+                match f.waiting {
+                    Some(_) => {
+                        "More and more requests wait for an answer: the target gets more than it \
+                         can answer."
+                    }
+                    None => {
+                        "More and more requests wait: the target gets more than it can answer, or \
+                         there are too few connections, sockets or streams for the rate."
+                    }
+                },
             )
         } else {
             return None;
@@ -876,7 +910,7 @@ fn join(now: &Snapshot, history: &History<Moment>, problems: &mut Vec<Problem>) 
 
 #[cfg(test)]
 mod tests {
-    use netanvil_proto::live::{Failed, Failures, Others, Phase, Signals, Time, User};
+    use netanvil_proto::live::{Failed, Failures, Others, Phase, Quantiles, Signals, Time, User};
 
     use super::*;
 
@@ -1124,13 +1158,22 @@ mod tests {
     /// certainly, although it is a part of the time from the start.
     #[test]
     fn a_wait_for_a_connection_is_told_from_a_slow_target() {
-        let told = |waiting: Option<u64>, target: &[ServerSignal], client: &[ClientSignal]| {
+        // 100 connections, and an answer takes 500 ms.
+        let figures = |waiting: Option<u64>| Figures {
+            sent: Some(200.0),
+            done: Some(200.0),
+            in_flight: Some(2_000),
+            waiting,
+            on_connection: waiting.filter(|n| *n > 0).map(|_| 500.0),
+            service: Quantiles {
+                p99: Some(10_033.0),
+                ..Default::default()
+            },
+            ..figures(400.0, 0.0)
+        };
+        let told_with = |figures, target: &[ServerSignal], client: &[ClientSignal]| {
             let mut one = node("a", &[None]);
-            // 100 connections, and an answer takes 500 ms.
-            one.figures.asked = Some(400.0);
-            (one.figures.sent, one.figures.done) = (Some(200.0), Some(200.0));
-            one.figures.service.p99 = Some(10_033.0);
-            (one.figures.in_flight, one.figures.waiting) = (Some(2_000), waiting);
+            one.figures = figures;
             one.signals.target = target.to_vec();
             one.signals.client = client.to_vec();
             let now = snapshot(vec![one]);
@@ -1142,6 +1185,9 @@ mod tests {
             let first = problems.next().unwrap();
             assert_eq!(problems.next(), None);
             first
+        };
+        let told = |waiting, target: &[ServerSignal], client: &[ClientSignal]| {
+            told_with(figures(waiting), target, client)
         };
         let slow = ServerSignal::SlowResponses;
         let (text, advice) = told(Some(1_900), &[slow], &[]);
@@ -1158,6 +1204,31 @@ mod tests {
         let (text, same) = told(Some(1_900), &[slow], &[few]);
         assert_eq!(text, "FAILS too few connections for the requests that wait");
         assert_eq!(same, advice);
+        // Nobody knows for which of several targets they wait.
+        let several = Figures {
+            on_connection: None,
+            ..figures(Some(1_900))
+        };
+        let (text, advice) = told_with(several, &[slow], &[]);
+        let expected = "WAITS at least 1,900 of 2,000 requests wait for a connection";
+        assert_eq!(text, expected);
+        assert!(
+            advice.ends_with("a single one can be the reason."),
+            "{advice}"
+        );
+        // The rate was higher before.
+        let lower = Figures {
+            asked: Some(50.0),
+            ..figures(Some(1_900))
+        };
+        let (text, advice) = told_with(lower, &[slow], &[]);
+        assert_eq!(text, "WAITS 1,900 of 2,000 requests wait for a connection");
+        assert_eq!(
+            advice,
+            "All 100 connections are in use, and a request needs one for 500 ms on average. \
+             That is enough for the rate now. What still waits is from before, and gets less by \
+             150 requests/s."
+        );
 
         // Here, it is the target.
         let (text, _) = told(Some(1_900), &[ServerSignal::NoResponses], &[]);
@@ -1171,6 +1242,41 @@ mod tests {
             assert_eq!(same, text);
             assert!(advice.contains("connection, socket or stream"), "{advice}");
         }
+        let falls_behind = |waiting| {
+            let seen = Seen {
+                place: &Place::Test,
+                figures: &figures(waiting),
+                target: &[],
+                client: &[],
+                is_behind: true,
+                is_low: false,
+            };
+            seen.slow().unwrap().advice
+        };
+        assert!(falls_behind(Some(0)).ends_with("gets more than it can answer."));
+        assert!(falls_behind(None).contains("too few connections, sockets or streams"));
+    }
+
+    /// Whether they had a connection is not known, unless nobody waits for one.
+    #[test]
+    fn what_timed_out_may_never_have_been_sent() {
+        let may_be_unsent = |waiting, timed_out| {
+            let failed = Failed {
+                per_sec: timed_out,
+                total: 0,
+            };
+            may_be_unsent(&Figures {
+                done: Some(1_000.0),
+                in_flight: Some(1_000),
+                waiting,
+                failed: Some([(Kind::TimedOut, failed)].into_iter().collect()),
+                ..Default::default()
+            })
+        };
+        assert!(may_be_unsent(Some(900), 20.0));
+        // That does not matter.
+        assert!(!may_be_unsent(Some(900), 5.0));
+        assert!(!may_be_unsent(Some(0), 1_000.0) && !may_be_unsent(None, 1_000.0));
     }
 
     #[test]

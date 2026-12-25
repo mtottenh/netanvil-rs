@@ -172,7 +172,6 @@ fn a_test_without_agents_begins_at_its_machine() {
     compare("machine_2_threads", &mut app, 80, 24);
 }
 
-/// Whoever watches a test on a leader stays until they leave, also after its end.
 /// Requests that wait in the client for a connection have started, so the time from their
 /// start says little about the target.
 #[test]
@@ -189,6 +188,7 @@ fn too_few_connections_are_not_a_slow_target() {
         // Each agent has 800 connections, and the target needs one for 200 ms.
         figures.in_flight = Some(12_000 * agents);
         figures.waiting = Some(11_200 * agents);
+        figures.on_connection = Some(200.0);
         figures.unanswered = Some(211.0 * agents as f64);
     };
     let mut app = with("fine", |now| {
@@ -200,6 +200,42 @@ fn too_few_connections_are_not_a_slow_target() {
     compare("connections_1_test", &mut app, 80, 24);
     keys(&mut app, "enter");
     compare("connections_3_latency", &mut app, 80, 24);
+}
+
+/// If nothing is answered and there are too few connections, most requests time out before
+/// they have one. The target gets far fewer than it seems.
+#[test]
+fn the_load_is_not_ok_if_nobody_knows_what_was_sent() {
+    let load = |sent: f64, timed_out: f64| {
+        let mut app = with("target", |now| {
+            now.nodes.truncate(1);
+            now.control = None;
+            let failed = Failed {
+                per_sec: timed_out,
+                total: 1_000,
+            };
+            let figures = [&mut now.figures, &mut now.nodes[0].figures];
+            for figures in figures {
+                (figures.asked, figures.sent) = (Some(20_000.0), Some(sent));
+                figures.done = Some(sent);
+                (figures.in_flight, figures.waiting) = (Some(4_000), Some(3_800));
+                figures.failed = Some([(Kind::TimedOut, failed)].into_iter().collect());
+            }
+        });
+        let screen = text(&draw(&mut app, 80, 24));
+        let line = screen.lines().find(|line| line.starts_with(" Load"));
+        line.expect("the load").to_string()
+    };
+    let expected = " Load     ?      at most 20,000 of 20,000 requests/s, as some time out unsent";
+    assert_eq!(load(20_000.0, 20_000.0), expected);
+    assert_eq!(
+        load(10_000.0, 5_000.0),
+        " Load     LOW    at most 10,000 of 20,000 requests/s, 50%"
+    );
+    assert_eq!(
+        load(20_000.0, 100.0),
+        " Load     ok     20,000 of 20,000 requests/s"
+    );
 }
 
 /// With one agent, there is nobody to tell it from.
@@ -221,6 +257,7 @@ fn a_single_agent_is_not_called_the_only_one() {
     );
 }
 
+/// Whoever watches a test on a leader stays until they leave, also after its end.
 #[test]
 fn a_test_that_is_over() {
     let mut app = app("agents");

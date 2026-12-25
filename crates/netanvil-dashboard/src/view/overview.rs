@@ -13,7 +13,8 @@ use super::parts::*;
 use super::Page;
 use crate::app::{App, Item};
 use crate::findings::{
-    catches_up, is_low, seconds, waits_for_connections, word_of_thread, Problem, Side, Word,
+    catches_up, is_low, may_be_unsent, seconds, waits_for_connections, word_of_thread, Problem,
+    Side, Word,
 };
 use crate::fmt;
 use crate::model::{median, Place};
@@ -304,7 +305,9 @@ impl Page<'_> {
         if now.held == Some(0.0) && asked <= 0.0 {
             return (Word::Ok, "paused by hand: nothing is sent".into());
         }
-        let mut text = format!("{} of {} requests/s", width(sent), width(asked));
+        let is_unclear = may_be_unsent(f);
+        let at_most = if is_unclear { "at most " } else { "" };
+        let mut text = format!("{at_most}{} of {} requests/s", width(sent), width(asked));
         if is_part {
             text += ", its share";
         }
@@ -313,6 +316,9 @@ impl Page<'_> {
         let mut word = if is_low(app.back_from_here(), &app.place) {
             text += &format!(", {}", fmt::known(f.achieved(), fmt::part));
             Word::Low
+        } else if is_unclear {
+            text += ", as some time out unsent";
+            Word::Unknown
         } else if catches_up(app.back_from_here(), &app.place) {
             text += ", to make up for lost time";
             Word::Late
@@ -372,9 +378,12 @@ impl Page<'_> {
             false => "none fail".into(),
         };
         if waits_for_connections(f) {
-            // Not from the start, because that is where they wait.
-            let time = fmt::ms(f.time_on_connection());
             let got = fmt::known(f.sent, |sent| fmt::rate(sent, 11));
+            let Some(time) = f.on_connection.map(|time| fmt::ms(Some(time))) else {
+                let text = format!("gets {got}/s, {fails}. How long it needs is not known");
+                return (Word::Unknown, text);
+            };
+            // Not from the start, because that is where they wait.
             let text = format!("gets {got}/s and needs {time} ms for each on average, {fails}");
             // Whether it copes with the others, too, is not known.
             return match is_low(app.back_from_here(), &app.place) {

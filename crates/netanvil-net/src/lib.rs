@@ -59,4 +59,4 @@ pub use reply_times::ReplyTimes;
 pub use reuse::{ReusePolicy, Uses};
 pub use udp::{ExclusiveSocket, UdpSockets, DEFAULT_MAX_SOCKETS, MAX_DATAGRAM};
 pub use wait::{ConnectionWait, Next};
-pub use within::within;
+pub use within::{take_turn, within, MAX_TURNS, QUIET_TURNS};

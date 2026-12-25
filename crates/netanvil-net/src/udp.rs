@@ -18,7 +18,7 @@ use crate::pool::{Checkout, Closing, Lease, Pool, PoolConfig, Reusable};
 use crate::ports::{is_recently_closed, note_closed};
 use crate::reclaim::{Reclaimer, Waiting};
 use crate::wait::Next;
-use crate::within::within;
+use crate::within::{until, within};
 
 /// Fits the usual limit of 1024 file descriptors on machines with a few cores.
 pub const DEFAULT_MAX_SOCKETS: usize = 128;
@@ -200,10 +200,15 @@ impl UdpSockets {
         let mut waiting = self.pool.waiting() + 1;
         // Replies free sockets while they arrive. In case none do, look again
         // after a while, but only once: each of many queued requests does.
-        for patience in [1, 2] {
+        for is_last in [false, true] {
             self.reclaimer.reclaim(waiting);
-            let left = (patience * self.loss_timeout).saturating_sub(start.elapsed());
-            if let Some(checkout) = within(left, acquire.as_mut()).await {
+            let checkout = if is_last {
+                let left = (2 * self.loss_timeout).saturating_sub(start.elapsed());
+                within(left, acquire.as_mut()).await
+            } else {
+                until(self.loss_timeout, acquire.as_mut()).await.ok()
+            };
+            if let Some(checkout) = checkout {
                 wait.left();
                 if wait.can_be_answered(&requests.replies) && !requests.turns_away(start) {
                     if requests
@@ -240,6 +245,27 @@ mod tests {
         // Half of them if it did not look.
         let avoided = opened.iter().filter(|(_, port)| port % 2 == 1).count();
         assert!(avoided < 30, "{avoided}");
+    }
+
+    /// It would be free after another while, if the time were not over.
+    #[compio::test]
+    async fn the_second_look_for_a_socket_does_not_start_the_time_again() {
+        let loss_timeout = Duration::from_millis(500);
+        let sockets = Rc::new(UdpSockets::new(Default::default(), 1, loss_timeout));
+        let target = "127.0.0.1:9".parse().unwrap();
+        let attempt = Attempt::start();
+        let lease = sockets.acquire(target, &attempt).await.unwrap();
+        let attempt = Attempt::start();
+        attempt.wait().set_timeout(Duration::from_secs(60));
+        let mut second = pin!(sockets.acquire(target, &attempt));
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        std::thread::sleep(2 * loss_timeout);
+        let release = compio::runtime::spawn(async move {
+            compio::time::sleep(loss_timeout).await;
+            lease.release();
+        });
+        assert!(second.await.is_err());
+        release.await.unwrap();
     }
 
     /// It is free when this thread looks at the clock again.

@@ -1,86 +1,223 @@
 //! A time limit that does not lose what is done in time.
+//!
+//! If this thread gets no processor for a while, replies and the end of the limit are
+//! there at the same time. The timer can even be noticed first: the event loop does not
+//! collect completed operations if its wait ends because of a timer. And a reply may need
+//! several operations, or go through another task. So before a request ends, everything
+//! that is there already is processed, in some turns. In each, completed operations are
+//! collected, and the tasks that waited for them run.
 
+use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::pin::{pin, Pin};
-use std::task::Poll;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
+
+use compio::runtime::Runtime;
+
+/// So many turns in a row have to bring nothing for a request before it ends. One is
+/// not enough if the reply goes through another task, which may first need more of it.
+pub const QUIET_TURNS: u32 = 3;
+
+/// The most turns for a request that gets something in each. A server that sends
+/// without an end must not keep it alive.
+pub const MAX_TURNS: u32 = 64;
 
 /// Run `future` until it is done, or for as long as the limit allows. `None` if
 /// that was not enough.
 ///
-/// What is done by then counts, however late it is looked at. If this thread gets
-/// no processor for a while, it finds the reply and the end of the limit at the
-/// same time. `compio::time::timeout` then picks one of the two at random.
-pub async fn within<F: Future>(limit: Duration, mut future: Pin<&mut F>) -> Option<F::Output> {
+/// What is done by then counts, however late it is looked at.
+pub async fn within<F: Future>(limit: Duration, future: Pin<&mut F>) -> Option<F::Output> {
+    within_and_receive(limit, future, || {}).await
+}
+
+/// The same if another task receives what `future` waits for. `receive` hands over what
+/// that task has not got to yet. It is only called when the time is over.
+pub(crate) async fn within_and_receive<F: Future>(
+    limit: Duration,
+    mut future: Pin<&mut F>,
+    receive: impl FnMut(),
+) -> Option<F::Output> {
+    match until(limit, future.as_mut()).await {
+        Ok(output) => Some(output),
+        Err(end) => finish(end, future, receive).await,
+    }
+}
+
+/// Run `future` until it is done, or this thread notices that the limit was reached, and
+/// return when that was. Only for those that go on with it then, as a result that is
+/// there already may not be noticed.
+pub(crate) async fn until<F: Future>(
+    limit: Duration,
+    mut future: Pin<&mut F>,
+) -> Result<F::Output, Instant> {
     let Some(end) = Instant::now().checked_add(limit) else {
-        return Some(future.await);
+        return Ok(future.await);
     };
-    let mut end = pin!(compio::time::sleep_until(end));
+    let mut timer = pin!(compio::time::sleep_until(end));
     poll_fn(|cx| match future.as_mut().poll(cx) {
-        Poll::Ready(output) => Poll::Ready(Some(output)),
-        Poll::Pending => end.as_mut().poll(cx).map(|()| None),
+        Poll::Ready(output) => Poll::Ready(Ok(output)),
+        Poll::Pending => timer.as_mut().poll(cx).map(|()| Err(end)),
     })
     .await
 }
 
-/// Give the other tasks of this thread a chance to get `future` done, although its
-/// time is over. `None` if they had nothing for it.
-///
-/// The event loop then hands out what has completed by now, and the task that was
-/// waiting for it runs, before this looks at `future` for the last time.
-pub async fn look_again<F: Future>(mut future: Pin<&mut F>) -> Option<F::Output> {
-    // It may be polled before that task in the first turn.
-    for _ in 0..2 {
-        next_turn().await;
-        if let Poll::Ready(output) = poll_once(future.as_mut()).await {
+/// Go on with `future`, whose time was over at `end`, for as long as there is something
+/// for it already. `None` if that was not enough.
+pub(crate) async fn finish<F: Future>(
+    end: Instant,
+    mut future: Pin<&mut F>,
+    mut receive: impl FnMut(),
+) -> Option<F::Output> {
+    let progress = Arc::new(Progress {
+        is_woken: AtomicBool::new(false),
+        task: poll_fn(|cx| Poll::Ready(cx.waker().clone())).await,
+    });
+    let waker = Waker::from(progress.clone());
+    let mut poll = || future.as_mut().poll(&mut Context::from_waker(&waker));
+    if let Poll::Ready(output) = poll() {
+        return Some(output);
+    }
+    let mut since = end;
+    let mut quiet = 0;
+    for _ in 0..MAX_TURNS {
+        take_turn(since).await;
+        receive();
+        quiet = match progress.is_woken.swap(false, Relaxed) {
+            true => 0,
+            false => quiet + 1,
+        };
+        since = Instant::now();
+        if let Poll::Ready(output) = poll() {
             return Some(output);
+        }
+        if quiet == QUIET_TURNS {
+            break;
         }
     }
     None
 }
 
-async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
-    poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+/// Notes whether a request got something in a turn.
+struct Progress {
+    is_woken: AtomicBool,
+    task: Waker,
 }
 
-/// Wait until the event loop has handed out what has completed.
-///
-/// It wakes timers after that. A task that only wakes itself may run again before.
-async fn next_turn() {
-    loop {
-        let mut timer = pin!(compio::time::sleep(Duration::from_micros(10)));
-        // One that is over already does not wait for the event loop.
-        if poll_once(timer.as_mut()).await.is_pending() {
-            return timer.await;
-        }
+impl Wake for Progress {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
     }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.is_woken.store(true, Relaxed);
+        self.task.wake_by_ref();
+    }
+}
+
+/// Hand out the operations that were completed until `since`, and let the tasks that
+/// waited for them run.
+pub async fn take_turn(since: Instant) {
+    collect_completions(since);
+    // Those tasks were woken before this one, and run in this order.
+    let mut is_woken = false;
+    poll_fn(|cx| {
+        if is_woken {
+            return Poll::Ready(());
+        }
+        is_woken = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
+}
+
+/// Do nothing if this was done after `since`. So many requests that end at the same
+/// time share the system calls.
+///
+/// This only wakes tasks, and does not run any. The event loop does the same between
+/// tasks.
+fn collect_completions(since: Instant) {
+    thread_local!(static COLLECTED: Cell<Option<Instant>> = const { Cell::new(None) });
+    if COLLECTED.get().is_some_and(|at| at > since) {
+        return;
+    }
+    COLLECTED.set(Some(Instant::now()));
+    Runtime::with_current(|runtime| {
+        // It does not start new operations if there were completed ones, so do it again.
+        runtime.poll_with(Some(Duration::ZERO));
+        runtime.poll_with(Some(Duration::ZERO));
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oneshot;
 
     const MS: Duration = Duration::from_millis(1);
+
+    /// A socket with these datagrams in it.
+    fn socket_with(datagrams: usize) -> compio::net::UdpSocket {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for _ in 0..datagrams {
+            sender
+                .send_to(b"reply", socket.local_addr().unwrap())
+                .unwrap();
+        }
+        compio::net::UdpSocket::from_std(socket).unwrap()
+    }
+
+    async fn receive(socket: &compio::net::UdpSocket, datagrams: usize) {
+        for _ in 0..datagrams {
+            let received = socket.recv(Vec::with_capacity(10)).await;
+            assert_eq!(received.0.unwrap(), 5);
+        }
+    }
+
+    /// Begin, and give this thread no time until the limit is over.
+    async fn held_up<F: Future>(future: Pin<&mut F>) -> Option<F::Output> {
+        let mut request = pin!(within(5 * MS, future));
+        if let Poll::Ready(output) = futures::poll!(request.as_mut()) {
+            return output;
+        }
+        std::thread::sleep(10 * MS);
+        request.await
+    }
 
     #[compio::test]
     async fn a_reply_in_time_counts_even_if_it_is_noticed_late() {
         // Each time, the choice could be right by accident.
         for _ in 0..30 {
-            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let addr = socket.local_addr().unwrap();
-            let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let socket = compio::net::UdpSocket::from_std(socket).unwrap();
-            let late = compio::runtime::spawn(async move {
-                compio::time::sleep(MS).await;
-                sender.send_to(b"reply", addr).unwrap();
-                // Nothing else runs on this thread until the limit is over.
-                std::thread::sleep(10 * MS);
-            });
-            let receive = pin!(socket.recv(Vec::with_capacity(10)));
-            let received = within(5 * MS, receive).await;
-            assert_eq!(received.expect("it is there").0.unwrap(), 5);
-            late.await.unwrap();
+            let socket = socket_with(1);
+            held_up(pin!(receive(&socket, 1)))
+                .await
+                .expect("it is there");
         }
+    }
+
+    /// Each of them takes an operation of its own.
+    #[compio::test]
+    async fn a_reply_in_many_parts_counts() {
+        const PARTS: usize = 10 * QUIET_TURNS as usize;
+        let socket = socket_with(PARTS);
+        held_up(pin!(receive(&socket, PARTS)))
+            .await
+            .expect("it is there");
+    }
+
+    #[compio::test]
+    async fn a_reply_that_another_task_receives_counts() {
+        let (tx, mut rx) = oneshot();
+        compio::runtime::spawn(async move {
+            receive(&socket_with(2), 2).await;
+            let _ = tx.send(());
+        })
+        .detach();
+        held_up(pin!(&mut rx)).await.expect("it is there");
     }
 
     #[compio::test]
@@ -92,5 +229,18 @@ mod tests {
         );
         assert!(start.elapsed() >= 5 * MS);
         assert_eq!(within(Duration::MAX, pin!(async { 1 })).await, Some(1));
+    }
+
+    #[compio::test]
+    async fn a_reply_without_an_end_does_not_go_on_for_ever() {
+        let mut polls = 0;
+        let endless = poll_fn(|cx| {
+            polls += 1;
+            cx.waker().wake_by_ref();
+            Poll::<()>::Pending
+        });
+        let end = Instant::now();
+        assert!(finish(end, pin!(endless), || {}).await.is_none());
+        assert_eq!(polls, MAX_TURNS + 1);
     }
 }

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use crate::oneshot::{oneshot, Receiver, Sender};
 use crate::reply_times::ReplyTimes;
-use crate::within::look_again;
+use crate::within::finish;
 
 /// Requests that may give up for each reply that overtook them.
 ///
@@ -554,7 +554,7 @@ impl GiveUp<'_> {
     pub async fn unless<F: Future>(
         &mut self,
         mut reply: Pin<&mut F>,
-        receive: impl FnOnce(),
+        receive: impl FnMut(),
     ) -> Result<F::Output, Duration> {
         let after = poll_fn(|cx| match reply.as_mut().poll(cx) {
             Poll::Ready(reply) => Poll::Ready(Ok(reply)),
@@ -563,10 +563,7 @@ impl GiveUp<'_> {
         .await;
         match after {
             Ok(reply) => Ok(reply),
-            Err(after) => {
-                receive();
-                look_again(reply).await.ok_or(after)
-            }
+            Err(after) => finish(Instant::now(), reply, receive).await.ok_or(after),
         }
     }
 

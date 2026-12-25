@@ -9,7 +9,7 @@ use bytes::Bytes;
 use netanvil_types::{ExecutionError, ExecutionResult, RequestContext, TimingBreakdown};
 
 use crate::wait::ConnectionWait;
-use crate::within::{look_again, within};
+use crate::within::within_and_receive;
 
 /// Progress of one request.
 ///
@@ -150,27 +150,20 @@ impl Attempt {
         timeout: Duration,
         request: impl Future<Output = Result<(), ExecutionError>>,
     ) -> ExecutionResult {
-        self.run_and_look_again(context, timeout, request, || false)
-            .await
+        self.run_and_receive(context, timeout, request, || {}).await
     }
 
-    /// The same for a request whose reply may be received by another task. When the
-    /// time is over, `receive` hands over what that task has not got to yet, and
-    /// returns whether there is such a task.
-    pub async fn run_and_look_again(
+    /// The same if another task receives the reply. When the time is over, `receive`
+    /// hands over what that task has not got to yet.
+    pub async fn run_and_receive(
         &self,
         context: &RequestContext,
         timeout: Duration,
         request: impl Future<Output = Result<(), ExecutionError>>,
-        receive: impl FnOnce() -> bool,
+        receive: impl FnMut(),
     ) -> ExecutionResult {
         self.wait.set_timeout(timeout);
-        let mut request = pin!(request);
-        let mut result = within(timeout, request.as_mut()).await;
-        if result.is_none() && receive() {
-            result = look_again(request).await;
-        }
-        let error = match result {
+        let error = match within_and_receive(timeout, pin!(request), receive).await {
             Some(result) => result.err(),
             None => Some(self.timed_out(timeout)),
         };
@@ -265,6 +258,32 @@ mod tests {
         assert!(matches!(r.error, Some(ExecutionError::Timeout)));
         assert_eq!((r.request_id, r.bytes_sent), (9, 10));
         assert!(r.timing.total >= Duration::from_millis(5));
+    }
+
+    /// It gets no processor from the time the request is sent until after its timeout.
+    #[compio::test]
+    async fn a_reply_in_time_counts_even_if_it_is_noticed_late() {
+        // Each time, the choice could be right by accident.
+        for _ in 0..30 {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            sender
+                .send_to(b"reply", socket.local_addr().unwrap())
+                .unwrap();
+            let socket = compio::net::UdpSocket::from_std(socket).unwrap();
+            let a = Attempt::start();
+            let context = context();
+            let mut request = pin!(a.run(&context, Duration::from_millis(5), async {
+                let received = socket.recv(Vec::with_capacity(10)).await;
+                a.received(received.0.unwrap() as u64);
+                Ok(())
+            }));
+            assert!(futures::poll!(request.as_mut()).is_pending());
+            std::thread::sleep(Duration::from_millis(10));
+            let r = request.await;
+            assert!(r.error.is_none(), "{:?}", r.error);
+            assert_eq!(r.response_size, 5);
+        }
     }
 
     #[compio::test]

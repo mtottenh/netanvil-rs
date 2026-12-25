@@ -243,14 +243,12 @@ impl RequestExecutor for UdpExecutor {
         };
         let timeout = self.config.request_timeout;
         let receive = || {
-            let channel = self.channels.get(spec.target);
-            channel.is_some_and(|channel| {
+            if let Some(channel) = self.channels.get(spec.target) {
                 channel.receive_queued();
-                true
-            })
+            }
         };
         attempt
-            .run_and_look_again(context, timeout, request, receive)
+            .run_and_receive(context, timeout, request, receive)
             .await
     }
 

@@ -1731,8 +1731,9 @@ they are for, and the help is built from them.
 
 **Options without effect are errors.** An option that does not apply to the
 protocol, the rate mode or the connection policy of the test is refused, since
-the test would otherwise not be the one that was asked for. What the
-configuration alone shows is checked by `TestConfig::validate` for everybody.
+the test would otherwise not be the one that was asked for. Arguments that only some
+protocols have are in groups, and `Group::all_of` in the CLI says which groups a protocol
+has. What the configuration alone shows is checked by `TestConfig::validate` for everybody.
 An explicit default value is accepted, as scripts write them out and it is what
 happens anyway.
 
@@ -1740,7 +1741,9 @@ happens anyway.
 an argument, which other users of the machine could see. A leader daemon keeps
 passwords and private keys only in memory: the stored test says `[not stored]` in
 their place. If the leader ends while such a test is queued, the test fails
-instead of running without its credentials.
+instead of running without its credentials. In memory, they are a `Secret`, which does not
+print what it is. `TestConfig::secrets` lists them, and does not compile if a field is
+added without a decision.
 
 ### Pass or fail
 

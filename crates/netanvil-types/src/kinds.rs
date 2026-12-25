@@ -191,11 +191,6 @@ impl Protocol {
         let names: Vec<_> = protocols.iter().map(|p| p.name().into()).collect();
         enumerate(&names, "and")
     }
-
-    pub fn with_connections() -> Vec<Self> {
-        let all = Self::ALL.iter().copied();
-        all.filter(|p| p.facts().has_connections()).collect()
-    }
 }
 
 /// The protocol of a target and the scheme that says so. The case does not matter.

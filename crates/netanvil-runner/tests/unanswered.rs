@@ -15,8 +15,8 @@ use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::target::Targets;
 use netanvil_types::{
     ClientSignal, DnsProtocolConfig, InFlightCap, Protocol, ProtocolConfig, RateConfig,
-    RedisProtocolConfig, SaturationAssessment, ServerSignal, TcpProtocolConfig, TestConfig,
-    UdpMatching, UdpProtocolConfig,
+    RedisProtocolConfig, SaturationAssessment, TcpProtocolConfig, TestConfig, UdpMatching,
+    UdpProtocolConfig,
 };
 
 fn tcp() -> ProtocolConfig {
@@ -665,11 +665,11 @@ fn a_backlog_that_is_not_sent_is_not_blamed_on_the_server() {
     let errors_of_server = result.total_errors - result.client_errors;
     assert!(errors_of_server <= dropped, "{errors_of_server}, {dropped}");
     assert!(result.packets_lost + given_up <= dropped, "{dropped}");
-    // It did pause, but it did not fail these requests.
+    // It did not fail these requests.
     let s = &result.saturation;
     let too_few = ClientSignal::TooFewConnections;
     assert!(s.client_signals.contains(&too_few), "{s:?}");
-    assert_eq!(s.server_signals, [ServerSignal::Slowdown], "{s:?}");
+    assert_eq!(s.server_signals, [], "{s:?}");
     assert_summary_says(&result, "too few connections");
 }
 

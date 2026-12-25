@@ -549,6 +549,9 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
         connection_wait_mean_ns: metrics.counts().connection_wait_mean_ns().unwrap_or(0),
         connection_wait_max_ns: metrics.connection_waits().max_ns,
         connection_wait_ratio: ratio(metrics.connection_waits().longer_than_service, requests),
+        service_time_usual_ns: load.usual_service_ns,
+        service_time_mean_ns: (metrics.service_time_histogram().len() > 0)
+            .then(|| metrics.service_time_histogram().mean() as u64),
         handout_lead_mean_ns: metrics.handout_lead_sum_ns().checked_div(requests),
         spin_ratio: metrics.spin_ratio(),
         rate_achievement: 1.0,
@@ -687,6 +690,11 @@ const NOTICEABLE_WAIT_NS: u64 = 1_000_000;
 /// if requests happen to come together at a fast server. If the connections are
 /// really too few for the rate, the queue grows, and the waits are soon longer
 /// than that, however fast the server is.
+///
+/// This does not tell whether the connections are too few or the server is too
+/// slow. Nothing that is measured here does: with service times that vary a lot,
+/// as those of a cache do, a server that is as fast as ever looks like one that
+/// was slower at times.
 fn waits_dominate(metrics: &AggregateMetrics) -> bool {
     let waits = metrics.connection_waits();
     let (requests, longer) = (metrics.total_requests(), waits.longer_than_service);
@@ -694,30 +702,6 @@ fn waits_dominate(metrics: &AggregateMetrics) -> bool {
         && ratio(longer, requests) >= 0.10
         && metrics.counts().connection_wait_ns > waits.service_sum_ns
         && metrics.counts().connection_wait_mean_ns() >= Some(NOTICEABLE_WAIT_NS)
-}
-
-/// Whether there would have been enough connections if the server had taken as
-/// long as usual for every request. `None` if that is not known.
-///
-/// While requests wait, all connections are busy. If they are too few for the
-/// rate, the requests that were due would have kept them busy for longer than
-/// that at the usual speed as well. If not, the server was slower at times, by a
-/// pause or for good, or it takes much longer for some requests than for others.
-///
-/// If the server has been slow from the start, that is its usual speed: nothing
-/// tells it from one that needs more connections.
-///
-/// If the queue is worked off before the test ends, both times are about the same,
-/// except that the median is not quite the mean. So the difference has to be clear.
-fn were_enough_connections(load: &Load, metrics: &AggregateMetrics) -> Option<bool> {
-    const CLEARLY_LESS: f64 = 0.9;
-    let usual_ns = load.usual_service_ns?;
-    let attempted = load.dispatched + load.dropped;
-    // Otherwise it works off a queue from before.
-    let is_comparable = attempted >= metrics.total_requests();
-    let needed_ns = attempted as f64 * usual_ns as f64;
-    let busy_ns = metrics.connection_waits().service_sum_ns as f64;
-    is_comparable.then_some(needed_ns < CLEARLY_LESS * busy_ns)
 }
 
 /// Whether so many of the requests were delayed that this says something. Among a
@@ -744,17 +728,14 @@ fn server_signals(load: &Load, metrics: &AggregateMetrics) -> Vec<ServerSignal> 
         ratio(withheld, requests + withheld) > 0.01 || (requests == 0 && load.at_in_flight_limit());
 
     let errors = metrics.total_errors() - metrics.counts().client_errors;
-    let enough = waits_dominate(metrics)
-        .then(|| were_enough_connections(load, metrics))
-        .flatten();
-    // If the queue for connections just grows, most requests that have no answer
-    // are in it, and the server has never seen them.
-    let only_queued = enough == Some(false) && !load.ended_in_silence;
+    // Most requests that have no answer are then in the queue for connections, and
+    // the server has never seen them. It may still be too slow, but this does not
+    // show it.
+    let only_queued = waits_dominate(metrics) && !load.ended_in_silence;
 
     present([
         (ServerSignal::Errors, ratio(errors, requests) > 0.05),
         (ServerSignal::SlowResponses, service_p99_ns > 5_000_000_000),
-        (ServerSignal::Slowdown, enough == Some(true)),
         (ServerSignal::InFlightLimit, limit_reached && !only_queued),
         (ServerSignal::NoResponses, load.stalled),
         (
@@ -1130,115 +1111,95 @@ mod tests {
         0.1 * random
     }
 
-    /// The connections are enough for two and a half times the rate at the usual
-    /// speed. That most requests are then in the queue is the server's fault.
+    /// Nothing tells these from each other, so nobody is blamed. What is known is
+    /// that requests waited, and how long the server took.
     #[test]
-    fn a_server_that_is_slower_at_times_is_blamed_for_the_waits() {
+    fn waits_for_connections_do_not_say_whose_fault_they_are() {
         type Server = Box<dyn Fn(f64, u64) -> f64>;
         let slow_from =
             |start| -> Server { Box::new(move |now, _| if now < start { 0.02 } else { 0.2 }) };
-        let servers: [(&str, Server); 7] = [
-            ("slow from half", slow_from(10.0)),
-            // Most answers are slow ones.
-            ("slow nearly always", slow_from(1.5)),
-            ("silent for 0.75 of each second", Box::new(pauses(0.75))),
-            ("silent for 0.3 of each second", Box::new(pauses(0.3))),
-            (
-                "6% take a second",
-                Box::new(|_, n| if n % 50 < 3 { 1.0 } else { 0.02 }),
-            ),
-            ("slower and slower", Box::new(|now, _| 0.02 + 0.01 * now)),
-            ("slow, then silent", {
-                Box::new(|now, _| match now {
-                    ..1.0 => 0.02,
-                    ..5.0 => 0.2,
-                    _ => 1000.0,
-                })
-            }),
-        ];
-        let short = Model {
-            timeout: 1.0,
-            ..MODEL
-        };
-        let limited = Model {
-            max_in_flight: 200,
-            ..MODEL
-        };
-        for (case, takes) in servers {
-            for (options, model) in [("", MODEL), ("1s timeout", short), ("limit", limited)] {
-                let (ticks, end) = model.run(&takes);
-                let case = format!("{case} {options}: {end:?}");
-                assert!(
-                    end.client_signals
-                        .contains(&ClientSignal::TooFewConnections),
-                    "{case}"
-                );
-                assert_eq!(end.assessment, BothSaturated, "{case}");
-                let blamed = ticks.iter().filter(|t| !t.server_signals.is_empty());
-                assert!(blamed.count() >= 5, "{case}");
-                let many_unfinished = end.in_flight_count > 200;
-                let is_noted = end.server_signals.contains(&ServerSignal::Unfinished);
-                assert!(is_noted || !many_unfinished, "{case}");
-                if end.in_flight_drops > 100 {
-                    assert!(
-                        end.server_signals.contains(&ServerSignal::InFlightLimit),
-                        "{case}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The connections are just enough, so short pauses are too much.
-    #[test]
-    fn a_server_that_pauses_is_blamed_if_it_was_busy_before() {
-        let model = Model { rps: 200, ..MODEL };
-        let (_, end) = model.run(pauses(0.17));
-        assert_eq!(end.assessment, BothSaturated, "{end:?}");
-        assert!(end.server_signals.contains(&ServerSignal::Slowdown));
-    }
-
-    /// The server is as fast as ever, and more connections are all it takes.
-    #[test]
-    fn a_server_is_not_blamed_for_a_lack_of_connections() {
         let lack = |rps, connections| Model {
             rps,
             connections,
             ..MODEL
         };
-        for (case, model, takes) in [
+        let long_drain = |model| Model { drain: 60, ..model };
+        let mixed = |_: f64, n: u64| if n * 7 % 10 < 6 { 0.002 } else { 0.1 };
+        let cases: [(&str, Model, Server); 13] = [
+            ("slow from half", MODEL, slow_from(10.0)),
+            ("slow nearly always", MODEL, slow_from(1.5)),
+            ("pauses of 0.75 s", MODEL, Box::new(pauses(0.75))),
+            ("pauses of 0.3 s", MODEL, Box::new(pauses(0.3))),
             (
-                "twice as many",
-                lack(20, 1),
-                (|_, _| 0.1) as fn(f64, u64) -> f64,
+                "6% take a second",
+                MODEL,
+                Box::new(|_, n| if n % 50 < 3 { 1.0 } else { 0.02 }),
             ),
-            ("a few more", lack(12, 1), |_, _| 0.1),
-            ("fast server", lack(1000, 1), |_, _| 0.002),
-            ("slightly irregular", lack(200, 10), |_, n| {
-                0.06 + 0.02 * (n * 3 % 5) as f64
-            }),
-            ("very irregular", lack(300, 10), exponential),
-            ("few and very irregular", lack(30, 1), exponential),
-            // This is not slower than usual, as far as anybody knows.
-            ("slow from the start", lack(100, 5), |_, _| 0.2),
-        ] {
+            ("slow from the start", MODEL, Box::new(|_, _| 0.2)),
+            ("twice as many needed", lack(20, 1), Box::new(|_, _| 0.1)),
+            ("a few more needed", lack(12, 1), Box::new(|_, _| 0.1)),
+            ("fast server", lack(1000, 1), Box::new(|_, _| 0.002)),
+            ("irregular", lack(200, 10), Box::new(exponential)),
+            (
+                "irregular, worked off",
+                long_drain(lack(200, 10)),
+                Box::new(exponential),
+            ),
+            ("cache", lack(500, 10), Box::new(mixed)),
+            (
+                "cache, worked off",
+                long_drain(lack(500, 10)),
+                Box::new(mixed),
+            ),
+        ];
+        for (case, model, takes) in cases {
             let limited = Model {
                 max_in_flight: 50,
                 ..model
             };
             for model in [model, limited] {
-                let (ticks, end) = model.run(takes);
-                assert_eq!(
-                    end.client_signals,
-                    [ClientSignal::TooFewConnections],
-                    "{case}: {end:?}"
-                );
+                let (ticks, end) = model.run(&takes);
+                let expected = [ClientSignal::TooFewConnections];
+                assert_eq!(end.client_signals, expected, "{case}: {end:?}");
                 assert_eq!(end.server_signals, [], "{case}: {end:?}");
-                for info in ticks {
+                // At first, a pause can reach the in-flight limit before anything
+                // has waited.
+                let waits = ticks.iter().filter(|t| t.client_signals == expected);
+                assert!(waits.clone().count() >= 5, "{case}");
+                for info in waits {
                     assert_eq!(info.server_signals, [], "{case}: {info:?}");
                 }
             }
         }
+    }
+
+    /// That is no matter of connections.
+    #[test]
+    fn silence_until_the_end_is_held_against_the_server_despite_the_waits() {
+        let (_, end) = MODEL.run(|now, _| match now {
+            ..1.0 => 0.02,
+            ..5.0 => 0.2,
+            _ => 1000.0,
+        });
+        assert_eq!(end.client_signals, [ClientSignal::TooFewConnections]);
+        assert_eq!(end.server_signals, [ServerSignal::Unfinished], "{end:?}");
+    }
+
+    /// The median of the whole test becomes that of the bad times if they last.
+    #[test]
+    fn the_usual_service_time_is_that_of_the_good_times() {
+        let ms = |ns: Option<u64>| (ns.unwrap() as f64 / 1e6).round();
+        for start in [1.5, 10.0] {
+            let (_, end) = MODEL.run(|now, _| if now < start { 0.02 } else { 0.2 });
+            assert_eq!(ms(end.service_time_usual_ns), 20.0, "{end:?}");
+            assert!(ms(end.service_time_mean_ns) > 40.0, "{end:?}");
+        }
+        let (_, end) = MODEL.run(|_, _| 0.2);
+        assert_eq!(ms(end.service_time_usual_ns), 200.0);
+        assert_eq!(ms(end.service_time_mean_ns), 200.0);
+        let (_, end) = MODEL.run(|_, _| 1000.0);
+        assert_eq!(end.service_time_usual_ns, None);
+        assert_eq!(end.service_time_mean_ns, None);
     }
 
     /// With the queue from before the end, the numbers of these seconds are not
@@ -1255,23 +1216,6 @@ mod tests {
         for info in &ticks[20..] {
             assert_eq!(info.server_signals, [], "{info:?}");
         }
-    }
-
-    /// Then the connections were busy for just as long as the requests needed, give
-    /// or take what some answers are late.
-    #[test]
-    fn a_server_is_not_blamed_if_the_queue_is_worked_off_in_the_end() {
-        let model = Model {
-            rps: 20,
-            connections: 1,
-            secs: 3,
-            drain: 10,
-            ..MODEL
-        };
-        let (_, end) = model.run(|_, n| if n % 4 == 0 { 0.115 } else { 0.1 });
-        assert_eq!(end.in_flight_count, 0);
-        assert_eq!(end.client_signals, [ClientSignal::TooFewConnections]);
-        assert_eq!(end.server_signals, [], "{end:?}");
     }
 
     #[test]

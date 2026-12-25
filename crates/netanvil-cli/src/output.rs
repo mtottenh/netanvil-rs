@@ -367,13 +367,21 @@ fn saturation(result: &StoredTestResult) -> String {
     let drops = |n: &&StoredNodeResult| n.client_signals.contains(&ClientSignal::Backpressure);
     let mut too_busy = result.nodes.iter().filter(drops);
     let only_some_workers = too_busy.all(|node| node.only_some_workers_behind == Some(true));
-    let client = || ClientSignal::describe_all(&result.client_signals, only_some_workers);
+    let client = || {
+        let label = match result.client_signals[..] {
+            // Which can be the server's fault.
+            [ClientSignal::TooFewConnections] => "waits for connections",
+            _ => "client",
+        };
+        let reasons = ClientSignal::describe_all(&result.client_signals, only_some_workers);
+        format!("{label} ({reasons})")
+    };
     match result.saturation {
         None => "unknown".into(),
         Some(SaturationAssessment::Healthy) => "none".into(),
-        Some(SaturationAssessment::ClientSaturated) => format!("client ({})", client()),
+        Some(SaturationAssessment::ClientSaturated) => client(),
         Some(SaturationAssessment::ServerSaturated) => "server".into(),
-        Some(SaturationAssessment::BothSaturated) => format!("client ({}) and server", client()),
+        Some(SaturationAssessment::BothSaturated) => format!("{} and server", client()),
     }
 }
 

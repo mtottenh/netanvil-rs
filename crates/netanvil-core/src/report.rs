@@ -133,6 +133,14 @@ impl fmt::Display for Report<'_> {
                 "    Mostly waiting:{:>10.1}% of requests",
                 s.connection_wait_ratio * 100.0
             )?;
+            if let (Some(usual), Some(mean)) = (s.service_time_usual_ns, s.service_time_mean_ns) {
+                writeln!(
+                    f,
+                    "    Service time:  {:>10} usual, {} mean",
+                    format_ns(usual),
+                    format_ns(mean)
+                )?;
+            }
         }
 
         let in_flight_drops = r.saturation.in_flight_drops;
@@ -323,7 +331,9 @@ impl fmt::Display for ProgressLine<'_> {
 
         // Show saturation warning inline when detected
         match u.saturation.assessment {
-            SaturationAssessment::ClientSaturated => write!(f, "  [CLIENT SATURATED]")?,
+            SaturationAssessment::ClientSaturated => {
+                write!(f, "  [{}]", client_label(&u.saturation))?
+            }
             SaturationAssessment::ServerSaturated if u.saturation.only_in_flight_limit() => {
                 write!(f, "  [IN-FLIGHT LIMIT]")?
             }
@@ -343,9 +353,19 @@ impl fmt::Display for ProgressLine<'_> {
 }
 
 /// `None` if there is nothing to complain about.
+/// Those who only read this should not stop looking at the server if it can be the
+/// reason.
+fn client_label(s: &SaturationInfo) -> &'static str {
+    match s.client_signals[..] {
+        [ClientSignal::TooFewConnections] => "WAITS FOR CONNECTIONS",
+        _ => "CLIENT SATURATED",
+    }
+}
+
 fn describe_assessment(s: &SaturationInfo) -> Option<String> {
     let client = format!(
-        "CLIENT SATURATED — {}",
+        "{} — {}",
+        client_label(s),
         ClientSignal::describe_all(&s.client_signals, s.only_some_workers_behind)
     );
     let server = if s.only_in_flight_limit() {
@@ -368,9 +388,6 @@ fn describe_signal(signal: &ServerSignal) -> &'static str {
     match signal {
         ServerSignal::Errors => "it fails requests",
         ServerSignal::SlowResponses => "it answers slowly",
-        ServerSignal::Slowdown => {
-            "it was slower at times, otherwise there would have been enough connections"
-        }
         ServerSignal::InFlightLimit => "the in-flight limit was reached",
         ServerSignal::NoResponses => "it stopped answering",
         // Slow requests and a short drain timeout have the same effect.

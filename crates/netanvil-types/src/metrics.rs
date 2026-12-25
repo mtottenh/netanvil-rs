@@ -393,6 +393,14 @@ pub struct SaturationInfo {
     /// than the server then took.
     #[serde(default)]
     pub connection_wait_ratio: f64,
+    /// How long the server usually takes for a successful request, in nanoseconds:
+    /// the lowest median service time of any 100 successive ones. If the mean is much
+    /// higher, it was slower at times, or takes very long for some requests.
+    #[serde(default)]
+    pub service_time_usual_ns: Option<u64>,
+    /// Mean service time in nanoseconds of the successful requests.
+    #[serde(default)]
+    pub service_time_mean_ns: Option<u64>,
     /// Mean time in nanoseconds that requests were handed to the worker before they
     /// were due. That is not a delay but the reserve of the timer thread. Normally
     /// close to a millisecond. `None` without requests.
@@ -513,6 +521,9 @@ pub enum ClientSignal {
     /// another request, because too many others were waiting for an answer. Or
     /// at least 10% waited for one for longer than the server then took, and so
     /// did all requests together, by more than a millisecond on average.
+    ///
+    /// This does not say whose fault it was. More connections would have ended the
+    /// waits, but so would a faster server.
     TooFewConnections,
     /// A worker did not report for a while. Most likely a plugin call did not
     /// return.
@@ -535,8 +546,10 @@ impl ClientSignal {
             Self::LateStarts => "requests started late",
             Self::Errors => "requests failed inside the client",
             Self::TooFewConnections => {
-                "too few connections for the number of unanswered requests: the server is slow or \
-                 does not answer, or the limit is too low for the rate"
+                "there were too few connections for so many unanswered requests. This does not \
+                 tell whether the server is at fault: more connections (--max-connections, for \
+                 UDP --udp-max-sockets) or a faster server would have ended the waits. Look for \
+                 pauses and slow requests of the server first, as more connections only hide them"
             }
             Self::UnresponsiveWorker => {
                 "a worker did not respond for a while, probably because a plugin call took too long"
@@ -573,11 +586,6 @@ pub enum ServerSignal {
     Errors,
     /// The p99 service time exceeds 5 seconds.
     SlowResponses,
-    /// Requests waited for a connection, as described at
-    /// [`ClientSignal::TooFewConnections`], but the connections would have been
-    /// enough if the server had always been as fast as it was at other times. It
-    /// paused, became slower, or took very long for some requests.
-    Slowdown,
     /// The in-flight limit was reached: requests were not sent, because too many
     /// others were unanswered.
     InFlightLimit,

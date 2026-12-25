@@ -106,9 +106,10 @@ give a *--url* for each. For *http* and *https*, see *--dns-mode*.
 	finds all of them busy waits for one, and the wait is part of its
 	latency, but not of its service time. The result says how long
 	requests waited, and that there were too few connections if this took
-	longer than the target needed to answer. If they would have been enough
-	had the target always been as fast as at other times, it is blamed as
-	well. If a request waits for most of the request timeout, it may fail with a
+	longer than the target needed to answer. That does not mean
+	that the target is not at fault: a faster one would have ended the
+	waits as well. If its mean service time is much higher than the usual
+	one, look for pauses and slow requests first. If a request waits for most of the request timeout, it may fail with a
 	client-side error rather than as a timeout of the target. The streams of
 	an HTTP/2 connection are limited by the server instead, so waiting for one
 	counts as time that the server took. _0_ = unlimited. Default: unlimited
@@ -346,7 +347,7 @@ handling them takes the time that is needed to send others. The number of errors
 keeps growing in the progress lines. In the result, *Total errors* is much higher
 than the number of lost datagrams in *Packet loss*, as most requests were not
 sent, *Total delay* has a maximum of about the length of the pause, and the
-assessment is "CLIENT SATURATED" with too few connections. Set *--max-in-flight* a
+assessment says that there were too few connections. Set *--max-in-flight* a
 little higher than *--udp-max-sockets*, so that only a few requests can wait, or
 use more *--cores* or a lower rate. The limit has a price: of a short burst, it
 also drops requests that would have got a socket in time. For UDP, *--udp-matching
@@ -373,7 +374,7 @@ If datagrams get lost and a few replies are also very slow, a lost request keeps
 socket for nearly all of *--timeout*, as its reply could still come. With too few
 sockets much less is sent than *--rps* asks for. Then *Total errors* is much higher
 than the number of lost datagrams, *Packet loss* is about far fewer datagrams than
-there were requests, and the assessment is "CLIENT SATURATED" with too few
+there were requests, and the assessment says that there were too few
 connections, or sometimes "SERVER SATURATED". Raise *--udp-max-sockets*, or use more
 *--cores*: besides those for answered requests, it takes about as many sockets as
 datagrams get lost within *--timeout*, and some to spare. A shorter

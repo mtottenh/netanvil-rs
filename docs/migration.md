@@ -110,9 +110,10 @@ to get the old number, which was the number of CPUs minus 2.
   connection when the test ended or gave up waiting.
 - **A test in which requests wait for a connection for longer than the server takes to
   answer them counts as limited by the client** (`TooFewConnections`). It used to
-  be healthy, or the server was said to answer slowly. If the connections would have
-  been enough at the usual speed of the server, it is blamed as well. This is a new
-  reason for a saturated server, `Slowdown`.
+  be healthy, or the server was said to answer slowly. It does not mean that the server
+  is not at fault: that cannot be told from the waits, and the report says so. New in
+  the `saturation` part are `service_time_usual_ns` and `service_time_mean_ns`. If the
+  mean is much higher, look for pauses and slow requests of the server.
 - **Requests without an answer raise the latency in `--require`.** If 4% of all
   got none, `latency-p95` is nearly the highest latency of the others, as these are
   slower than all of them. It used to be the 95th percentile of the others, as in the

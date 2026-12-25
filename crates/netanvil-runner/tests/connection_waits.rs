@@ -12,8 +12,8 @@ use netanvil_runner::{run, Hooks};
 use netanvil_test_servers::network;
 use netanvil_types::{
     ClientSignal, ConnectionConfig, ConnectionPolicy, InFlightCap, Protocol, ProtocolConfig,
-    RateConfig, RedisProtocolConfig, SaturationAssessment, ServerSignal, TcpProtocolConfig,
-    TestConfig, UdpProtocolConfig,
+    RateConfig, RedisProtocolConfig, SaturationAssessment, TcpProtocolConfig, TestConfig,
+    UdpProtocolConfig,
 };
 
 const MS: Duration = Duration::from_millis(1);
@@ -195,10 +195,10 @@ fn enough_connections_are_healthy_with_fast_and_slow_servers() {
     }
 }
 
-/// Then the connections would have been enough otherwise: for 250 requests per
-/// second in the last three cases.
+/// The connections would have been enough otherwise: for 250 requests per second in
+/// the last three cases. The result cannot tell, but has what one needs to see it.
 #[test]
-fn a_server_that_is_slower_at_times_is_blamed_for_the_waits() {
+fn the_result_shows_that_a_server_was_slower_than_usual() {
     let once = |now: Duration| match (1000 * MS..2000 * MS).contains(&now) {
         true => 2000 * MS - now,
         false => 5 * MS,
@@ -221,15 +221,40 @@ fn a_server_that_is_slower_at_times_is_blamed_for_the_waits() {
     ] {
         let result = test(Protocol::Tcp, server, rps, Some(connections), 4);
         let s = &result.saturation;
-        assert_eq!(
-            s.assessment,
-            SaturationAssessment::BothSaturated,
-            "{case} {s:?}"
-        );
         assert!(
-            s.server_signals.contains(&ServerSignal::Slowdown),
+            s.client_signals.contains(&ClientSignal::TooFewConnections),
             "{case} {s:?}"
         );
+        let (usual, mean) = (s.service_time_usual_ns, s.service_time_mean_ns);
+        let (usual, mean) = (usual.unwrap(), mean.unwrap());
+        assert!(mean > usual + usual / 2, "{case} {usual} {mean}");
+        let report = Report { result: &result }.to_string();
+        assert!(report.contains("a faster server would have"), "{report}");
+        assert!(report.contains(" usual, "), "{report}");
+    }
+}
+
+/// Like one with a cache: some answers take fifty times as long as others. It is as
+/// fast as ever, and has too few connections, but answers everything in the end.
+#[test]
+fn a_server_with_varying_service_times_is_not_blamed_for_the_waits() {
+    for connections in [1, 5] {
+        let count = AtomicU64::new(0);
+        let server = server(TCP_REPLY, move |_| {
+            match count.fetch_add(1, Relaxed) * 7 % 10 {
+                0..6 => 2 * MS,
+                _ => 100 * MS,
+            }
+        });
+        let rps = 50.0 * connections as f64;
+        let result = test(Protocol::Tcp, server, rps, Some(connections), 4);
+        assert_eq!((result.total_errors, result.abandoned_requests), (0, 0));
+        let s = &result.saturation;
+        assert!(
+            s.client_signals.contains(&ClientSignal::TooFewConnections),
+            "{s:?}"
+        );
+        assert_eq!(s.server_signals, [], "{s:?}");
     }
 }
 

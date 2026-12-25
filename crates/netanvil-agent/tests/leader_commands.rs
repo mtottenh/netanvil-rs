@@ -217,7 +217,7 @@ fn config(server: &Recording, seconds: u64) -> TestConfig {
         targets: vec![format!("http://{}/", server.addr)],
         duration: Duration::from_secs(seconds),
         rate: RateConfig::Static { rps: 1.0 },
-        num_cores: 1,
+        cores: 1,
         control_interval: Duration::from_secs(1),
         ..Default::default()
     }
@@ -271,8 +271,8 @@ fn counters_only_go_up_and_agree_with_the_result() {
     let (agent, server) = (start_agent(), recording::http());
     let mut test = config(&server, 5);
     test.targets.push(silent_target());
-    test.connections.request_timeout = Some(Duration::from_secs(2));
-    test.connections.max_in_flight_per_core = 50.into();
+    test.timeout = Some(Duration::from_secs(2));
+    test.max_in_flight = 50.into();
     assert_eq!(agent.prepare("t", LONG, &test), None);
     agent.await_phase("t", TestPhase::Ready);
     // Far more than a worker can take. Then almost nothing, so that what
@@ -526,7 +526,7 @@ fn a_test_that_was_never_started_leaves_no_files() {
         }),
         control_trace: Some("trace".into()),
         rate: serde_json::from_str(
-            r#"{"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}}"#,
+            r#"{"type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}"#,
         )
         .unwrap(),
         ..config(&server, 1)
@@ -607,11 +607,11 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
         targets: vec![format!("http://{}/", silent.local_addr().unwrap())],
         duration: Duration::from_secs(60),
         rate: RateConfig::Static { rps: 20.0 },
-        num_cores: 1,
+        cores: 1,
         drain_timeout: hour,
         ..Default::default()
     };
-    test.connections.request_timeout = hour;
+    test.timeout = hour;
     let await_idle = || {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !agent.is_idle() {
@@ -782,15 +782,20 @@ fn refuses_changes(agent: &Agent, why: &str) {
 fn a_leader_of_another_version_is_told() {
     let agent = start_agent();
     // Nothing else about a future version is known.
-    let request = json!({ "protocol_version": PROTOCOL_VERSION + 1, "release": "9.9.9" });
-    let (status, body) = agent.send("POST", "/cluster/prepare", &request);
-    assert_eq!(status, 409);
-    assert_eq!(body["code"], "version_mismatch");
-    let error = body["error"].as_str().unwrap();
-    assert!(
-        error.contains("9.9.9") && error.contains(RELEASE),
-        "{error}"
-    );
+    let future = json!({ "protocol_version": PROTOCOL_VERSION + 1, "release": "9.9.9" });
+    // As version 9 has sent it. Its configuration cannot be read any more.
+    let old: Value = serde_json::from_str(include_str!("prepare-version-9.json")).unwrap();
+    assert!(serde_json::from_value::<TestConfig>(old["config"].clone()).is_err());
+    for (request, version) in [(future, PROTOCOL_VERSION + 1), (old, 9)] {
+        let (status, body) = agent.send("POST", "/cluster/prepare", &request);
+        assert_eq!(status, 409);
+        assert_eq!(body["code"], "version_mismatch");
+        let error = body["error"].as_str().unwrap();
+        let release = request["release"].as_str().unwrap();
+        for part in [release, RELEASE, &format!("version {version} ")] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
     let info = agent.leader.get(format!("{}/info", agent.url)).send();
     let info: NodeDescription = info.unwrap().json().unwrap();
     assert_eq!(info.protocol_version, PROTOCOL_VERSION);
@@ -899,7 +904,7 @@ fn a_test_that_only_waits_for_answers_needs_no_leader() {
     let mut test = config(&server, 3);
     test.targets = vec![silent_target()];
     test.drain_timeout = Some(Duration::from_secs(4));
-    test.connections.max_in_flight_per_core = 5.into();
+    test.max_in_flight = 5.into();
     let lease = Duration::from_millis(1500);
     assert_eq!(agent.prepare("t", lease, &test), None);
     agent.await_phase("t", TestPhase::Ready);
@@ -975,7 +980,7 @@ fn reports_tell_the_warmup_apart() {
     let _alone = alone();
     let (agent, server) = (start_agent(), recording::http());
     let test = TestConfig {
-        warmup_duration: Some(Duration::from_secs(2)),
+        warmup: Some(Duration::from_secs(2)),
         ..config(&server, 5)
     };
     assert_eq!(agent.prepare("t", LONG, &test), None);

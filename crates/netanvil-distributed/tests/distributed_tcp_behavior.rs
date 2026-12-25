@@ -11,8 +11,7 @@ use netanvil_distributed::{DistributedCoordinator, DistributedTestResult, HttpNo
 use netanvil_proto::cluster::TestRef;
 use netanvil_serve::Kind;
 use netanvil_types::{
-    ConnectionConfig, ProtocolConfig, RateConfig, TcpProtocolConfig, TcpTestMode, TestConfig,
-    UdpProtocolConfig,
+    ProtocolConfig, RateConfig, TcpProtocolConfig, TcpTestMode, TestConfig, UdpProtocolConfig,
 };
 
 /// Start an agent on a free port and return its address. It serves until the
@@ -53,12 +52,9 @@ fn make_tcp_test_config(
         targets: vec![format!("tcp://{}", tcp_addr)],
         duration: Duration::from_secs(duration_secs),
         rate: RateConfig::Static { rps },
-        num_cores: 1,
-        error_status_threshold: 0,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
+        cores: 1,
+        error_threshold: 0,
+        timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
         protocol: Some(ProtocolConfig::Tcp(TcpProtocolConfig {
             mode: TcpTestMode::RR,
@@ -131,12 +127,9 @@ fn distributed_udp_test_with_two_agents() {
         targets: vec![format!("udp://{}", udp_server.addr)],
         duration: Duration::from_secs(8),
         rate: RateConfig::Static { rps: 80.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
+        cores: 1,
+        error_threshold: 0,
+        timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
         protocol: Some(ProtocolConfig::Udp(UdpProtocolConfig {
             payload: b"HELLO".to_vec(),

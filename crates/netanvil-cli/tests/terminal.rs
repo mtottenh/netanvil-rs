@@ -838,7 +838,7 @@ impl Daemon {
         let test = json!({
             "targets": [format!("http://{}/cart", server.addr)],
             "duration": duration,
-            "num_cores": 1,
+            "cores": 1,
             "control_interval": "1s",
             "rate": {"type": "Static", "rps": 100.0},
         });

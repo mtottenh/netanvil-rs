@@ -1234,7 +1234,7 @@ impl About {
             name,
             what,
             planned: Some(config.duration.as_secs_f64()),
-            warmup: config.warmup_duration.map(|warmup| warmup.as_secs_f64()),
+            warmup: config.warmup.map(|warmup| warmup.as_secs_f64()),
             interval: Some(config.control_interval.as_secs_f64()),
             on_agents,
             needs: Needs::of(config),
@@ -1727,7 +1727,7 @@ mod tests {
                 targets: targets.iter().map(|target| target.to_string()).collect(),
                 ..Default::default()
             };
-            config.connections.max_connections_per_core = Some(5);
+            config.connections.max_connections = Some(5);
             change(&mut config);
             let connections = Connections::new(&config).of(3);
             Some(
@@ -1750,7 +1750,7 @@ mod tests {
 
         // As many as there are requests.
         let no_limit = |config: &mut TestConfig| {
-            config.connections.max_connections_per_core = None;
+            config.connections.max_connections = None;
         };
         assert_eq!(of_three_workers(&one, no_limit), Some(u64::MAX));
         // It is not known how many requests share a connection.
@@ -1758,7 +1758,7 @@ mod tests {
         assert_eq!(of_three_workers(&one, shared), None);
         let shared = |config: &mut TestConfig| {
             config.http_version = HttpVersion::Http2c;
-            config.connections.max_connections_per_core = None;
+            config.connections.max_connections = None;
         };
         assert_eq!(of_three_workers(&one, shared), None);
         // A plugin can send to any target, but only if there are more requests than one may
@@ -1772,14 +1772,14 @@ mod tests {
         };
         assert_eq!(of_three_workers(&one, plugin), Some(u64::MAX));
         let mut config = TestConfig::default();
-        config.connections.max_connections_per_core = Some(5);
+        config.connections.max_connections = Some(5);
         plugin(&mut config);
         let waiting = |in_flight| Connections::new(&config).waiting(in_flight);
         assert_eq!((waiting(5), waiting(6)), (Some(0), None));
 
         let tcp = |config: &mut TestConfig| {
             config.protocol = Some(ProtocolConfig::Tcp(Default::default()));
-            config.connections.max_connections_per_core = None;
+            config.connections.max_connections = None;
         };
         assert_eq!(of_three_workers(&["tcp://a:1", "a:1"], tcp), Some(300));
         // Nobody knows yet how many workers there are.
@@ -1814,7 +1814,7 @@ mod tests {
             (of(Some(20)), of(None))
         };
         let mut no_limit = tcp(|_| ());
-        no_limit.connections.max_connections_per_core = Some(0);
+        no_limit.connections.max_connections = Some(0);
         assert_eq!(waiting(&no_limit), (Some(30), None));
         assert_eq!(waiting(&udp(|_| ())), (Some(30), None));
         let dns = of_protocol(ProtocolConfig::Dns(Default::default()));
@@ -1956,7 +1956,7 @@ mod tests {
         fn about(targets: &[&str], name: Option<&str>) -> [String; 2] {
             let config = TestConfig {
                 targets: targets.iter().map(|target| target.to_string()).collect(),
-                warmup_duration: Some(seconds(5)),
+                warmup: Some(seconds(5)),
                 ..Default::default()
             };
             let about = About::new(&config, name.map(String::from), false);
@@ -2009,7 +2009,8 @@ mod tests {
 
     #[test]
     fn limits_say_what_they_are_about() {
-        let rate: RateConfig = serde_json::from_value(json!({"Adaptive": {
+        let rate: RateConfig = serde_json::from_value(json!({
+            "type": "Adaptive",
             "bounds": {"min_rps": 10.0, "max_rps": 5000.0},
             "constraints": [
                 {"type": "Threshold", "id": "latency", "metric": "LatencyP99", "threshold": 200.0},
@@ -2019,7 +2020,7 @@ mod tests {
                 {"type": "Threshold", "id": "idle", "threshold": 20.0,
                  "metric": {"name": "idle", "direction": "LowerIsWorse"}},
             ],
-        }}))
+        }))
         .unwrap();
         let params = json!({
             "phase": "warmup", "min_rps": 10.0, "max_rps": 5000.0,

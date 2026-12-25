@@ -69,20 +69,15 @@ struct ScaleResult {
     p99_ms: f64,
 }
 
-fn run_at_rate(
-    addr: SocketAddr,
-    target_rps: f64,
-    duration_secs: u64,
-    num_cores: usize,
-) -> ScaleResult {
+fn run_at_rate(addr: SocketAddr, target_rps: f64, duration_secs: u64, cores: usize) -> ScaleResult {
     let config = TestConfig {
         targets: vec![format!("http://{}/", addr)],
         duration: Duration::from_secs(duration_secs),
         rate: RateConfig::Static { rps: target_rps },
-        num_cores,
+        cores,
+        timeout: Some(Duration::from_secs(10)),
         connections: ConnectionConfig {
-            max_connections_per_core: Some(500),
-            request_timeout: Some(Duration::from_secs(10)),
+            max_connections: Some(500),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),
@@ -91,7 +86,7 @@ fn run_at_rate(
 
     let http = HttpConfig {
         request_timeout: config.request_timeout(),
-        max_connections: config.connections.max_connections_per_core.unwrap_or(0),
+        max_connections: config.connections.max_connections.unwrap_or(0),
         ..Default::default()
     };
     let result = run_test(config, move |_| HttpExecutor::with_config(http.clone())).unwrap();

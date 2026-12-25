@@ -313,7 +313,7 @@ impl Live {
             id: id.clone(),
             about: (1, about),
             rate: config.rate.clone(),
-            warmup: config.warmup_duration.unwrap_or_default(),
+            warmup: config.warmup.unwrap_or_default(),
             connections: Connections::new(config),
             phase: Phase::Preparing,
             began: None,
@@ -868,7 +868,7 @@ mod tests {
         let config = TestConfig {
             control_interval: Duration::from_secs(1),
             duration: Duration::from_secs(60),
-            warmup_duration: Some(Duration::from_secs(2)),
+            warmup: Some(Duration::from_secs(2)),
             ..Default::default()
         };
         live.begin(&TestId(id.into()), true, &config);
@@ -1065,7 +1065,7 @@ mod tests {
             ..Default::default()
         };
         // Of each worker, and an agent has two of them.
-        config.connections.max_connections_per_core = Some(2);
+        config.connections.max_connections = Some(2);
         live.begin(&id(), true, &config);
         let mut agents = Agents::new(State::Running);
         live.load_begins(Instant::now());

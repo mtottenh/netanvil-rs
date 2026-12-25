@@ -110,7 +110,7 @@ pub fn show(
         allowed_connections,
         output,
         threads: Threads::new(connections, move || machine.quota_used_up()),
-        snapshots: Snapshots::new(config.warmup_duration, connections),
+        snapshots: Snapshots::new(config.warmup, connections),
     };
     let view = match View::show(about(config), CtrlC::Interrupt, &ENDS, is_open, source) {
         Ok(view) => view,
@@ -446,7 +446,7 @@ mod tests {
         let interval: Rc<RefCell<_>> = Rc::default();
         let told = Rc::new(RefCell::new(Vec::new()));
         let connections = Connections::new(&config);
-        let snapshots = Snapshots::new(config.warmup_duration, connections);
+        let snapshots = Snapshots::new(config.warmup, connections);
         let snapshots = Rc::new(RefCell::new(snapshots));
         told.borrow_mut().push(snapshots.borrow_mut().first());
         let (also_told, also_snapshots) = (told.clone(), snapshots.clone());
@@ -604,7 +604,7 @@ mod tests {
         let (mut view, mut app, news, _commands) = began(TestConfig {
             targets: vec!["http://one/".into()],
             connections: netanvil_types::ConnectionConfig {
-                max_connections_per_core: Some(30),
+                max_connections: Some(30),
                 ..Default::default()
             },
             ..Default::default()
@@ -642,10 +642,10 @@ mod tests {
         let (told, result) = run(TestConfig {
             targets: vec![format!("http://{}/", server.addr)],
             duration: Duration::from_secs(3),
-            warmup_duration: Some(Duration::from_millis(1_500)),
+            warmup: Some(Duration::from_millis(1_500)),
             control_interval: Duration::from_secs(1),
             rate: RateConfig::Static { rps: 200.0 },
-            num_cores: 1,
+            cores: 1,
             ..Default::default()
         });
         let phases: Vec<_> = told.iter().map(|snapshot| snapshot.phase).collect();
@@ -682,7 +682,7 @@ mod tests {
             max_requests: Some(150),
             control_interval: Duration::from_secs(1),
             rate: RateConfig::Static { rps: 200.0 },
-            num_cores: 1,
+            cores: 1,
             ..Default::default()
         });
         let began = told.iter().position(|now| now.phase == Phase::Draining);

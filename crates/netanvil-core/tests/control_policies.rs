@@ -28,7 +28,7 @@ fn load_target(kp: f64, ki: f64) -> Value {
     let mut c = setpoint(
         json!({ "name": "load", "stale_after_ticks": 100 }),
         100.0,
-        json!({ "kp": kp, "ki": ki, "kd": 0.0 }),
+        json!({ "kp": kp, "ki_per_s": ki, "kd_s": 0.0 }),
     );
     c["smoother"] = json!({ "type": "None" });
     json!([c])
@@ -470,7 +470,7 @@ fn measured_gains_never_rise_with_the_target_and_given_ones_stay() {
     let gains = |sim: &Loop| {
         (
             constraint_state(sim, "kp").unwrap(),
-            constraint_state(sim, "ki").unwrap(),
+            constraint_state(sim, "ki_per_s").unwrap(),
         )
     };
     let c = json!([setpoint(json!("LatencyP99"), 100.0, json!({}))]);
@@ -507,7 +507,10 @@ fn changing_target_or_gains_does_not_make_the_rate_jump() {
     for (action, params) in [
         ("set_target", json!({ "target": 200.0 })),
         ("set_target", json!({ "target": 60.0 })),
-        ("set_gains", json!({ "kp": 5.0, "ki": 0.0001, "kd": 0.0 })),
+        (
+            "set_gains",
+            json!({ "kp": 5.0, "ki_per_s": 0.0001, "kd_s": 0.0 }),
+        ),
     ] {
         let mut sim = settled(json!({ "type": "None" }));
         let before = sim.rate();
@@ -722,6 +725,6 @@ fn a_target_that_did_not_respond_in_time_is_assumed_to_be_slow() {
     assert_eq!(constraint_state(&sim, "tuning"), Some(0.0));
     // Integral gain for a dead time of half the 36 s that it was given, plus
     // the interval, and a strong reaction (5).
-    let ki = constraint_state(&sim, "ki").unwrap();
+    let ki = constraint_state(&sim, "ki_per_s").unwrap();
     assert_between("assumed dead time", 1.0 / (10.0 * ki), 18.0, 27.0);
 }

@@ -189,12 +189,13 @@ fn create_test_with_invalid_json_returns_400() {
 fn an_error_about_a_submitted_test_names_the_field_and_not_its_value() {
     let (addr, _) = start_server();
     let url = "http://me:c2VjcmV0@a/";
+    let source = |url: &str| serde_json::json!({"url": url, "field": "load"});
     for (field, value) in [
         (
             "headers",
             serde_json::json!(["Authorization: \"c2VjcmV0\""]),
         ),
-        ("external_metrics_url", serde_json::json!([url])),
+        ("external_metrics", serde_json::json!([url])),
         ("body", serde_json::json!({"base46": "c2VjcmV0"})),
         (
             "headers",
@@ -203,17 +204,15 @@ fn an_error_about_a_submitted_test_names_the_field_and_not_its_value() {
         ("targets", serde_json::json!(["htps://a/?key=c2VjcmV0"])),
         ("response_signal_headers", url.into()),
         ("external_metrics", serde_json::json!({"url": url})),
-        ("external_metrics_url", "file:/me:c2VjcmV0@a/".into()),
-        ("external_metrics_url", "me:c2VjcmV0@a/".into()),
+        ("external_metrics", source("file:/me:c2VjcmV0@a/")),
+        ("external_metrics", source("me:c2VjcmV0@a/")),
     ] {
         let mut spec: serde_json::Value = serde_json::from_str(&valid_spec_json()).unwrap();
-        spec["external_metrics_field"] = "load".into();
-        spec["external_metrics_url"] = "http://a/".into();
         spec[field] = value;
         let (status, answer) = post(&addr, "/tests", &spec.to_string());
         assert_eq!(status, 400, "{answer}");
         let error = answer["error"].as_str().unwrap();
-        let named = field.trim_end_matches("_url").trim_end_matches('s');
+        let named = field.trim_end_matches('s');
         assert!(error.replace(' ', "_").contains(named), "{error}");
         assert!(
             !error.contains("c2VjcmV0") && !error.contains("--"),
@@ -232,6 +231,68 @@ fn whoever_wants_to_see_a_submitted_test_is_told_how() {
     let error = answer["error"].as_str().unwrap();
     assert!(error.contains("netanvil-cli watch"), "{error}");
     assert_eq!(status, 400);
+}
+
+/// Whoever upgrades gets their own test in the new format, but nothing that may be
+/// secret, since errors end up in logs.
+#[test]
+fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
+    let (addr, state) = start_server();
+    let old = serde_json::json!({
+        "targets": ["http://localhost:9999"], "duration": "10s", "num_cores": 3,
+        "headers": [["Authorization", "c2VjcmV0"]], "error_status_threshold": 500,
+        "rate": {"type": "Static", "rps": 100},
+    });
+    let (status, answer) = post(&addr, "/tests", &old.to_string());
+    assert_eq!(status, 400);
+    let error = answer["error"].as_str().unwrap();
+    assert!(!error.contains("c2VjcmV0"), "{error}");
+    let (reason, new) = error.split_once("current format: ").unwrap();
+    assert!(reason.contains("release 0.1.36 and older"), "{error}");
+    let mut new: serde_json::Value = serde_json::from_str(new).unwrap();
+    assert_eq!(
+        (&new["cores"], &new["error_threshold"]),
+        (&3.into(), &500.into())
+    );
+    // What was left out has to be filled in, or it would be sent like this.
+    let (status, answer) = post(&addr, "/tests", &new.to_string());
+    assert_eq!(status, 400, "{answer}");
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("headers has"), "{error}");
+    assert!(state.queue.list().is_empty());
+    new["headers"][0][1] = "c2VjcmV0".into();
+    let (status, answer) = post(&addr, "/tests", &new.to_string());
+    assert_eq!(status, 200, "{answer}");
+
+    // With a mistake, it is not known what was meant.
+    let mut wrong = old;
+    wrong["num_core"] = 3.into();
+    let (status, answer) = post(&addr, "/tests", &wrong.to_string());
+    assert_eq!(status, 400);
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("unknown field"), "{error}");
+}
+
+#[test]
+fn a_test_with_gains_in_the_old_units_is_refused() {
+    let (addr, state) = start_server();
+    let test = |gains: serde_json::Value| {
+        serde_json::json!({
+            "targets": ["http://localhost:9999"], "duration": "10s", "cores": 1,
+            "rate": {"type": "Adaptive", "bounds": {"min_rps": 1, "max_rps": 9},
+                "constraints": [{"type": "Setpoint", "id": "s", "metric": "LatencyP99",
+                    "target": 50, "gains": gains}]},
+        })
+    };
+    let old = test(serde_json::json!({"kp": 0.1, "ki": 0.02, "kd": 0}));
+    let (status, answer) = post(&addr, "/tests", &old.to_string());
+    let error = answer["error"].as_str().unwrap();
+    assert_eq!(status, 400);
+    assert!(error.contains("other units"), "{error}");
+    assert!(state.queue.list().is_empty());
+    let new = test(serde_json::json!({"kp": 0.1, "ki_per_s": 0.02, "kd_s": 0}));
+    let (status, answer) = post(&addr, "/tests", &new.to_string());
+    assert_eq!(status, 200, "{answer}");
 }
 
 #[test]
@@ -281,9 +342,9 @@ fn create_test_with_unusable_settings_returns_400_and_queues_nothing() {
             "control_interval",
         ),
         (
-            r#"{"targets": ["http://x"], "duration": "10s", "autostop_threshold": 0,
+            r#"{"targets": ["http://x"], "duration": "10s", "max_errors": 0,
                 "rate": {"type": "Static", "rps": 1}}"#,
-            "autostop_threshold",
+            "max_errors",
         ),
     ] {
         let (status, reply) = post(&addr, "/tests", body);
@@ -522,7 +583,7 @@ fn wait_for_status(addr: &str, id: &str, status: &str) -> serde_json::Value {
 /// Submit a test of that long, with 20 requests per second. Returns the ID.
 fn submit(addr: &str, target: &str, duration: &str) -> String {
     let spec = format!(
-        r#"{{"targets": ["http://{target}/"], "duration": "{duration}", "num_cores": 1,
+        r#"{{"targets": ["http://{target}/"], "duration": "{duration}", "cores": 1,
             "control_interval": "1s", "rate": {{"type": "Static", "rps": 20}}}}"#
     );
     let (status, created) = post(addr, "/tests", &spec);
@@ -578,7 +639,7 @@ fn whoever_watches_a_long_schedule_gets_what_is_near() {
     let server = recording::http();
     let steps = (0..20_000).map(|n| format!(r#"["{}ms", {}]"#, 10 * n, 20 + n % 2));
     let spec = format!(
-        r#"{{"targets": ["http://{}/"], "duration": "3s", "num_cores": 1,
+        r#"{{"targets": ["http://{}/"], "duration": "3s", "cores": 1,
             "control_interval": "1s", "rate": {{"type": "Step", "steps": [{}]}}}}"#,
         server.addr,
         steps.collect::<Vec<_>>().join(",")
@@ -657,7 +718,7 @@ fn a_running_test_can_be_controlled_and_cancelled_twice() {
     let addr = start_leader_and_agent();
     let server = recording::http();
     let spec = format!(
-        r#"{{"targets": ["http://{}/"], "duration": "300s", "num_cores": 1,
+        r#"{{"targets": ["http://{}/"], "duration": "300s", "cores": 1,
             "rate": {{"type": "Static", "rps": 20}}}}"#,
         server.addr
     );
@@ -716,7 +777,7 @@ fn a_running_test_changes_its_rate_at_once() {
     let addr = start_leader_and_agent();
     let server = recording::http();
     let spec = format!(
-        r#"{{"targets": ["http://{}/"], "duration": "300s", "num_cores": 1,
+        r#"{{"targets": ["http://{}/"], "duration": "300s", "cores": 1,
             "control_interval": "60s", "rate": {{"type": "Static", "rps": 2}}}}"#,
         server.addr
     );
@@ -770,7 +831,7 @@ fn a_test_that_is_ending_takes_no_more_commands() {
         // It waits for as long as somebody asks here, on a slow machine too.
         let (server, held_back) = recording::http_held_back();
         let spec = format!(
-            r#"{{"targets": ["http://{}/"], "duration": "{duration}", "num_cores": 1,
+            r#"{{"targets": ["http://{}/"], "duration": "{duration}", "cores": 1,
                 "timeout": "100s", "drain_timeout": "100s",
                 "rate": {{"type": "Static", "rps": 20}}}}"#,
             server.addr
@@ -849,7 +910,7 @@ fn a_result_that_cannot_be_stored_is_still_available() {
         let server = recording::http();
         let spec = serde_json::json!({
             "targets": [format!("http://{}/", server.addr)],
-            "duration": "1s", "num_cores": 1,
+            "duration": "1s", "cores": 1,
             "rate": { "type": "Static", "rps": 20.0 },
         });
         let (status, body) = post(&addr, "/tests", &spec.to_string());

@@ -262,17 +262,16 @@ fn max_plugin_memory(given: &str) -> Result<u32, String> {
 }
 
 fn max_plugin_load_timeout(given: &str) -> Result<Duration, String> {
-    max_plugin_time(given, PluginLimits::LOAD_TIMEOUT_MS)
+    max_plugin_time(given, PluginLimits::LOAD_TIMEOUT)
 }
 
 fn max_plugin_call_timeout(given: &str) -> Result<Duration, String> {
-    max_plugin_time(given, PluginLimits::CALL_TIMEOUT_MS)
+    max_plugin_time(given, PluginLimits::CALL_TIMEOUT)
 }
 
-fn max_plugin_time(given: &str, allowed: RangeInclusive<u64>) -> Result<Duration, String> {
+fn max_plugin_time(given: &str, allowed: RangeInclusive<Duration>) -> Result<Duration, String> {
     let time = parse_duration(given).map_err(|e| e.to_string())?;
     let (least, most) = allowed.into_inner();
-    let [least, most] = [least, most].map(Duration::from_millis);
     if !(least..=most).contains(&time) {
         // The least is less than a second.
         let least = format!("{}ms", least.as_millis());
@@ -540,7 +539,7 @@ fn run(
             certs,
             dashboard: _,
         } => commands::test::run(
-            test.into_spec(given).map_err(Failure::usage)?,
+            test.into_config(given).map_err(Failure::usage)?,
             cpus,
             output,
             api_port,
@@ -595,7 +594,7 @@ fn run(
             dashboard: _,
         } => commands::leader::run(
             workers,
-            test.into_spec(given).map_err(Failure::usage)?,
+            test.into_config(given).map_err(Failure::usage)?,
             output,
             certs,
             files,

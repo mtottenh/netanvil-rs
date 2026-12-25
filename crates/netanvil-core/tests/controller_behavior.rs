@@ -357,8 +357,9 @@ struct Adaptive {
 const INTERVAL: Duration = Duration::from_secs(1);
 
 impl Adaptive {
-    fn new(body: Value) -> Self {
-        let config: RateConfig = serde_json::from_value(json!({ "Adaptive": body })).unwrap();
+    fn new(mut body: Value) -> Self {
+        body["type"] = "Adaptive".into();
+        let config: RateConfig = serde_json::from_value(body).unwrap();
         let clock = Arc::new(TestClock::new());
         // A test this short opens the progressive ceiling at once.
         let test_duration = Duration::from_millis(2);
@@ -409,7 +410,7 @@ fn measured(p99_ms: f64, error_rate: f64) -> MetricsSummary {
 fn relative_limit() -> Adaptive {
     Adaptive::new(json!({
         "bounds": { "min_rps": 10.0, "max_rps": 50_000.0 },
-        "warmup": { "rps": 100.0, "duration": { "secs": 10, "nanos": 0 } },
+        "warmup": { "rps": 100.0, "duration": "10s" },
         "constraints": [
             { "type": "Threshold", "id": "timeout", "metric": "TimeoutFraction", "threshold": 0.01 },
             { "type": "Threshold", "id": "latency", "metric": "LatencyP99", "persistence": 3,
@@ -453,7 +454,7 @@ fn setpoint_and_threshold_and_external_constraints_work_together() {
         "initial_rps": 1000.0,
         "constraints": [
             { "type": "Setpoint", "id": "pid", "metric": "LatencyP99", "target": 10.0,
-              "gains": { "kp": 0.3, "ki": 0.05 } },
+              "gains": { "kp": 0.3, "ki_per_s": 0.05 } },
             { "type": "Threshold", "id": "errors", "metric": "ErrorRate", "threshold": 5.0 },
             { "type": "Threshold", "id": "queue", "metric": { "name": "queue_depth" },
               "threshold": 1000.0 },
@@ -499,7 +500,7 @@ fn switching_to_another_constraint_is_smooth() {
         "constraints": [
             { "type": "Threshold", "id": "errors", "metric": "ErrorRate", "threshold": 1.0 },
             { "type": "Setpoint", "id": "pid", "metric": "LatencyP99", "target": 50.0,
-              "gains": { "kp": 0.3, "ki": 0.05, "kd": 0.5 } },
+              "gains": { "kp": 0.3, "ki_per_s": 0.05, "kd_s": 0.5 } },
         ],
     }));
     ctrl.feed(15, &measured(30.0, 0.10));
@@ -521,7 +522,7 @@ fn rate_change_is_limited() {
         "initial_rps": 1000.0,
         "constraints": [
             { "type": "Setpoint", "id": "pid", "metric": "LatencyP99", "target": 1.0,
-              "gains": { "kp": 100.0, "ki": 100.0 }, "smoother": { "type": "None" } },
+              "gains": { "kp": 100.0, "ki_per_s": 100.0 }, "smoother": { "type": "None" } },
         ],
         "rate_change_limits": { "max_increase_pct": 0.2, "max_decrease_pct": 0.3 },
     }));
@@ -531,7 +532,10 @@ fn rate_change_is_limited() {
 
 #[test]
 fn only_automatic_gains_need_tuning() {
-    for (gains, tuning) in [(json!({}), 1.0), (json!({ "kp": 0.3, "ki": 0.05 }), 0.0)] {
+    for (gains, tuning) in [
+        (json!({}), 1.0),
+        (json!({ "kp": 0.3, "ki_per_s": 0.05 }), 0.0),
+    ] {
         let mut ctrl = Adaptive::new(json!({
             "bounds": { "min_rps": 10.0, "max_rps": 50_000.0 },
             "initial_rps": 1000.0,
@@ -550,9 +554,9 @@ fn only_automatic_gains_need_tuning() {
 fn invalid_configuration_is_an_error() {
     let clock = Arc::new(TestClock::new());
     for config in [
-        json!({ "Step": { "steps": [] } }),
-        json!({ "Static": { "rps": -1.0 } }),
-        json!({ "Adaptive": { "bounds": { "min_rps": 10.0, "max_rps": 1.0 }, "constraints": [] } }),
+        json!({ "type": "Step", "steps": [] }),
+        json!({ "type": "Static", "rps": -1.0 }),
+        json!({ "type": "Adaptive", "bounds": { "min_rps": 10.0, "max_rps": 1.0 }, "constraints": [] }),
     ] {
         let parsed: RateConfig = serde_json::from_value(config.clone()).unwrap();
         let built = build_rate_controller(

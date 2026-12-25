@@ -117,7 +117,7 @@ fn runs_leave_no_file_descriptors_open() {
                 duration: Duration::from_millis(200),
                 control_interval: Duration::from_secs(1),
                 rate: RateConfig::Static { rps: 100.0 },
-                num_cores: 2,
+                cores: 2,
                 drain_timeout: Some(Duration::from_millis(200)),
                 ..Default::default()
             };

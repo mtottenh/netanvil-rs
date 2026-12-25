@@ -359,7 +359,7 @@ mod tests {
     #[test]
     fn a_report_says_how_many_connections_there_can_be() {
         let config = TestConfig {
-            num_cores: 2,
+            cores: 2,
             protocol: Some(ProtocolConfig::Tcp(Default::default())),
             ..Default::default()
         };

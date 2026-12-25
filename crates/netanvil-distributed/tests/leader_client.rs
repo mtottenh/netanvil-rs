@@ -70,7 +70,7 @@ fn config(target: &str) -> TestConfig {
         duration: Duration::from_secs(300),
         rate: RateConfig::Static { rps: 20.0 },
         control_interval: Duration::from_secs(1),
-        num_cores: 1,
+        cores: 1,
         ..Default::default()
     }
 }
@@ -96,7 +96,7 @@ fn a_test_can_be_watched_and_changed_from_elsewhere() {
     let client = operator(&addr);
     runtime().block_on(async {
         assert!(client.tests().await.unwrap().is_empty());
-        let id = queue.enqueue_config(config(&server.addr.to_string()), "test".into());
+        let id = queue.enqueue_own(config(&server.addr.to_string()));
         let id = id.unwrap();
         let known: Vec<_> = client.tests().await.unwrap();
         assert_eq!(known.iter().map(|test| &test.id).collect::<Vec<_>>(), [&id]);

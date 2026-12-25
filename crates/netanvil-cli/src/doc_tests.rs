@@ -19,13 +19,14 @@
 //! How examples are found: all lines of `sh`, `bash`, `shell` and `console`
 //! blocks in Markdown (and of blocks without a language that run a program), and
 //! tab-indented commands in manual pages. A JSON example has to say what it is:
-//! a ```` ```json TestSpec ```` block, or a comment `; json: TestSpec` before an
+//! a ```` ```json TestConfig ```` block, or a comment `; json: TestConfig` before an
 //! indented block in a manual page. Anything else in Markdown that looks like
 //! code and mentions `netanvil-` or `curl` has to be in [`NOT_COMMANDS`].
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::{CommandFactory, FromArgMatches};
 use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
@@ -41,8 +42,7 @@ use netanvil_proto::AGENT_START_TIMEOUT;
 use netanvil_serve::{Audit, HealthPort, Kind, Name, Permission, Port, Service, MAX_BODY_BYTES};
 use netanvil_types::{
     InFlightCap, PluginLimits, PluginType, Protocol, RateChangeLimitsConfig, RateConfig,
-    SubmissionPolicy, TestConfig, TestSpec, CONTROL_INTERVALS, MAX_DURATION, POLICY_TICK,
-    SIGNAL_LIFETIME,
+    SubmissionPolicy, TestConfig, CONTROL_INTERVALS, MAX_DURATION, POLICY_TICK, SIGNAL_LIFETIME,
 };
 
 use super::{Cli, Commands};
@@ -691,8 +691,8 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             output: _,
             dashboard: _,
         } => {
-            let spec = test.into_spec(given).map_err(failed)?;
-            crate::commands::test::check(spec, api_port, certs).map_err(|f| failed(f.error))?;
+            let config = test.into_config(given).map_err(failed)?;
+            crate::commands::test::check(config, api_port, certs).map_err(|f| failed(f.error))?;
         }
         Commands::Leader {
             workers: _,
@@ -704,8 +704,8 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             metrics_port,
             dashboard: _,
         } => {
-            let spec = test.into_spec(given).map_err(failed)?;
-            crate::commands::leader::check(spec, certs, files, metrics_port)
+            let config = test.into_config(given).map_err(failed)?;
+            crate::commands::leader::check(config, certs, files, metrics_port)
                 .map_err(|f| failed(f.error))?;
         }
         Commands::Agent {
@@ -856,7 +856,7 @@ fn check_body(port: Port, path: &str, body: &str) -> Result<(), String> {
     };
     let last = path.rsplit('/').next().unwrap_or_default();
     match (port, last) {
-        (Port::LeaderServer, "tests") => check_json("TestSpec", body),
+        (Port::LeaderServer, "tests") => check_json("TestConfig", body),
         (Port::Agent, "start") => check_json("TestConfig", body),
         (_, "rate" | "hold") => {
             let request = parse::<UpdateRateRequest>(body)?;
@@ -878,18 +878,15 @@ fn parse<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, String> {
 fn check_json(kind: &str, json: &str) -> Result<(), String> {
     let text = |e: &dyn std::fmt::Display| e.to_string();
     match kind {
-        "TestSpec" => {
-            let config = parse::<TestSpec>(json)?
-                .into_config()
-                .map_err(|e| text(&e))?;
+        "TestConfig" => {
+            let config = parse::<TestConfig>(json)?;
             config.validate().map_err(|e| text(&e))?;
             let policy = SubmissionPolicy::for_leader(None, true);
             policy.check(&config).map_err(|e| text(&e))
         }
-        "TestConfig" => parse::<TestConfig>(json)?.validate().map_err(|e| text(&e)),
         "RateConfig" => parse::<RateConfig>(json)?.validate().map_err(|e| text(&e)),
         _ => Err(format!(
-            "the test does not know the JSON type '{kind}' (TestSpec, TestConfig or RateConfig)"
+            "the test does not know the JSON type '{kind}' (TestConfig or RateConfig)"
         )),
     }
 }
@@ -1823,9 +1820,9 @@ fn limits_of_certificates() -> Vec<Place> {
 /// Where the documentation gives a limit in words, it is that of the program.
 #[test]
 fn limits_in_the_documentation_are_those_of_the_program() {
-    let seconds = |limits: RangeInclusive<u64>| limits.end() / 1000;
-    let load = seconds(PluginLimits::LOAD_TIMEOUT_MS);
-    let call = seconds(PluginLimits::CALL_TIMEOUT_MS);
+    let seconds = |limits: RangeInclusive<Duration>| limits.end().as_secs();
+    let load = seconds(PluginLimits::LOAD_TIMEOUT);
+    let call = seconds(PluginLimits::CALL_TIMEOUT);
     let (memory, most_memory) = PluginLimits::MEMORY_MB.into_inner();
     let default = PluginLimits::default();
     let (agent_load, agent_call) = (
@@ -1874,7 +1871,7 @@ fn limits_in_the_documentation_are_those_of_the_program() {
             plugins,
             row(plugins, "`--plugin-load-timeout`"),
             vec![
-                format!("| {} s |", default.load_timeout().as_secs()),
+                format!("| {} s |", default.load_timeout.as_secs()),
                 format!("up to {load} s"),
             ],
         ),
@@ -1882,7 +1879,7 @@ fn limits_in_the_documentation_are_those_of_the_program() {
             plugins,
             row(plugins, "`--plugin-call-timeout`"),
             vec![
-                format!("| {} s |", default.call_timeout().as_secs()),
+                format!("| {} s |", default.call_timeout.as_secs()),
                 format!("up to {call} s"),
             ],
         ),
@@ -2027,8 +2024,8 @@ fn limits_in_the_documentation_are_those_of_the_program() {
             paragraph_with(migration, "**Plugins have limits**"),
             vec![format!(
                 "{} seconds to load, {} second for each call and {} MiB",
-                default.load_timeout().as_secs(),
-                default.call_timeout().as_secs(),
+                default.load_timeout.as_secs(),
+                default.call_timeout.as_secs(),
                 default.memory_mb
             )],
         ),

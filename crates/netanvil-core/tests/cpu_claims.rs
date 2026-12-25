@@ -38,7 +38,7 @@ fn a_thread_that_is_left_behind_keeps_its_cpu() {
     let config = TestConfig {
         targets: vec!["http://mock.test/".into()],
         duration: Duration::from_millis(100),
-        num_cores: 1,
+        cores: 1,
         drain_timeout: Some(Duration::ZERO),
         ..Default::default()
     };

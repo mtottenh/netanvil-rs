@@ -271,14 +271,14 @@ fn proportional(sim: &mut Loop, secs: f64) -> String {
 }
 
 fn load_setpoint(ki: f64) -> Value {
-    let gains = json!({ "kp": 0.05, "ki": ki });
+    let gains = json!({ "kp": 0.05, "ki_per_s": ki });
     by_default(setpoint(json!({ "name": "load" }), 80.0, gains))
 }
 
 #[test]
 fn what_kept_the_rate_below_a_setpoint_is_named() {
     let mut config = load_setpoint(0.02);
-    let constraints = config["Adaptive"]["constraints"].as_array_mut().unwrap();
+    let constraints = config["constraints"].as_array_mut().unwrap();
     constraints.push(threshold("latency", json!("LatencyP99"), 200.0, json!({})));
     let mut queue = RequestQueue::pool(1);
     let mut sim = Loop::new(config, 3.0, 1200.0);
@@ -394,7 +394,7 @@ fn a_signal_that_is_lost_is_not_known_to_be_too_high_at_the_end() {
 /// As recommended in netanvil-rate-control(7).
 #[test]
 fn the_recommended_gains_are_steady_on_queues() {
-    let gains = json!({ "kp": 0.05, "ki": 0.005 });
+    let gains = json!({ "kp": 0.05, "ki_per_s": 0.005 });
     for (name, make, target, ideal) in [
         ("pool", RequestQueue::pool as Make, 100.0, 1000.0),
         ("single", RequestQueue::single, 200.0, 1001.0),
@@ -433,14 +433,14 @@ fn pausing(seed: u64, from: f64, to: f64) -> RequestQueue {
 /// reason to call the latency infinite until hundreds of others were answered.
 #[test]
 fn drops_in_a_short_pause_do_not_stop_a_setpoint() {
-    let gains = json!({ "kp": 0.1, "ki": 0.05 });
+    let gains = json!({ "kp": 0.1, "ki_per_s": 0.05 });
     for seed in 1..=5 {
         for from in [24.0, 24.7, 25.6] {
             let mut queue = pausing(seed, from, from + 0.5);
             (queue.limit, queue.timeout_s) = (20, 2.0);
             let mut config = p99_setpoint(100.0, gains.clone());
-            config["Adaptive"]["warmup"]["rps"] = json!(50.0);
-            config["Adaptive"]["bounds"]["min_rps"] = json!(5.0);
+            config["warmup"]["rps"] = json!(50.0);
+            config["bounds"]["min_rps"] = json!(5.0);
             let mut sim = Loop::new(config, 3.0, 200.0);
             let result = run(&mut sim, &mut queue, 200.0);
             let case = format!("seed {seed}, pause at {from} s: {result:.0?}");
@@ -551,7 +551,7 @@ fn with_signal(sim: &mut Loop, secs: f64, every: usize, lost: f64) -> Run {
 #[test]
 fn a_lost_signal_does_not_let_the_rate_grow() {
     let load = || json!({ "name": "load" });
-    let manual = json!({ "kp": 0.05, "ki": 0.02 });
+    let manual = json!({ "kp": 0.05, "ki_per_s": 0.02 });
     for constraint in [
         threshold("limit", load(), 50.0, json!({})),
         setpoint(load(), 50.0, manual),
@@ -577,7 +577,7 @@ fn a_lost_signal_does_not_let_the_rate_grow() {
 fn a_signal_that_was_too_high_when_it_was_lost_lowers_the_rate_once() {
     let load = || json!({ "name": "load" });
     let idle = || json!({ "name": "idle", "direction": "LowerIsWorse" });
-    let manual = json!({ "kp": 0.05, "ki": 0.02 });
+    let manual = json!({ "kp": 0.05, "ki_per_s": 0.02 });
     for constraint in [
         threshold("limit", load(), 50.0, json!({})),
         setpoint(load(), 50.0, manual),
@@ -651,7 +651,7 @@ fn the_rate_goes_down_from_the_one_that_was_too_high_when_the_signal_is_lost() {
 #[test]
 fn a_signal_every_18_seconds_is_enough() {
     let load = || json!({ "name": "load" });
-    let manual = json!({ "kp": 0.05, "ki": 0.01 });
+    let manual = json!({ "kp": 0.05, "ki_per_s": 0.01 });
     for constraint in [
         threshold("limit", load(), 50.0, json!({})),
         setpoint(load(), 50.0, manual),

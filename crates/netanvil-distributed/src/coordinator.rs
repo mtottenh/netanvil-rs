@@ -767,7 +767,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     /// The test for each agent. Those with the same number of workers share one,
     /// because the configuration can contain a large plugin.
     fn prepare_requests(&self) -> Vec<Rc<PrepareRequest>> {
-        let workers = self.nodes.iter().map(|node| match self.config.num_cores {
+        let workers = self.nodes.iter().map(|node| match self.config.cores {
             0 => node.cores.max(1),
             configured => configured,
         });
@@ -873,9 +873,9 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             rate: RateConfig::Static { rps: 0.0 },
             control_interval: REPORT_INTERVAL,
             max_requests: None,
-            autostop_threshold: None,
-            refusestop_threshold: None,
-            target_bytes: None,
+            max_errors: None,
+            max_refused: None,
+            max_bytes: None,
             external_metrics: None,
             control_trace: None,
             criteria: Vec::new(),
@@ -1304,7 +1304,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     }
 
     fn result(&mut self, elapsed: Duration) -> DistributedTestResult {
-        let warmup = self.config.warmup_duration.unwrap_or_default();
+        let warmup = self.config.warmup.unwrap_or_default();
         let nodes: Vec<NodeOutcome> = self
             .nodes
             .iter()
@@ -1861,7 +1861,7 @@ mod tests {
             duration: Duration::from_secs(600),
             ..Default::default()
         };
-        test.connections.request_timeout = Some(Duration::from_secs(7));
+        test.timeout = Some(Duration::from_secs(7));
         let timing = control_timing(&test);
         assert_eq!(timing.control_interval, Duration::from_secs(5));
         // Agents measure once per second, whatever the control interval.

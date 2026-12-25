@@ -11,7 +11,7 @@ use netanvil_distributed::{
 use netanvil_proto::live::About;
 use netanvil_proto::log::Log;
 use netanvil_serve::{Access, Credentials, Port};
-use netanvil_types::{TestConfig, TestSpec};
+use netanvil_types::TestConfig;
 
 use crate::access::{self, Certificates, ClusterFiles};
 use crate::commands::signals::{Interrupts, Nth};
@@ -24,7 +24,7 @@ const POLL: Duration = Duration::from_millis(250);
 
 pub fn run(
     workers: Vec<String>,
-    spec: TestSpec,
+    config: TestConfig,
     output: OutputArgs,
     certs: Option<PathBuf>,
     files: ClusterFiles,
@@ -32,12 +32,12 @@ pub fn run(
     // Only for the dashboard, which is wanted if this is there.
     log: Option<Arc<Log>>,
 ) -> Result<ExitCode, Failure> {
-    let summary = spec.summary();
+    let summary = config.summary();
     let Checked {
         config,
         credentials,
         metrics,
-    } = check(spec, certs, files, metrics_port)?;
+    } = check(config, certs, files, metrics_port)?;
 
     tracing::info!(
         agents = workers.len(),
@@ -78,9 +78,7 @@ pub fn run(
         queue = queue.for_watchers(log.clone());
     }
     let about = About::new(&config, None, true);
-    let test_id = queue
-        .enqueue_config(config, summary)
-        .map_err(anyhow::Error::from)?;
+    let test_id = queue.enqueue_own(config).map_err(anyhow::Error::from)?;
 
     let scheduler_queue = queue.clone();
     let queue_config = QueueConfig {
@@ -217,12 +215,11 @@ pub(crate) struct Checked {
 
 /// What can be checked before any agent is contacted.
 pub(crate) fn check(
-    spec: TestSpec,
+    config: TestConfig,
     certs: Option<PathBuf>,
     files: ClusterFiles,
     metrics_port: Option<u16>,
 ) -> Result<Checked, Failure> {
-    let config = spec.into_config().map_err(Failure::usage)?;
     config.validate().map_err(Failure::usage)?;
     super::warn_about_schedule(&config);
     super::check_signals(&config, false).map_err(Failure::usage)?;

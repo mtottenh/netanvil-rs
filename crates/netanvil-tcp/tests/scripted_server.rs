@@ -1084,3 +1084,104 @@ async fn ipv6_target() {
     let server = serve_on("[::1]:0", |s, _| echo(s, |s, data| s.write_all(data)));
     run_ok(&pool_of(1, TIMEOUT), &echo_spec(server.addr, b"ping")).await;
 }
+
+/// Plugins get what the server meant to say: no framing, and nothing at all
+/// unless all of it arrived.
+#[compio::test]
+async fn bodies_are_kept_whole_and_without_framing() {
+    let keeping = |timeout| {
+        TcpExecutor::with_config(TcpConfig {
+            request_timeout: timeout,
+            keep_response_bodies: true,
+            ..Default::default()
+        })
+    };
+    let executor = keeping(TIMEOUT);
+    let large = vec![b'x'; 200_000];
+    let prefixed = [&200_000u32.to_be_bytes()[..], &large].concat();
+    let cases: [(TcpFraming, Vec<u8>, &[u8]); 6] = [
+        (TcpFraming::Raw, b"12345678".to_vec(), b"12345678"),
+        (
+            TcpFraming::LengthPrefixed { width: 2 },
+            b"\0\x05hello".to_vec(),
+            b"hello",
+        ),
+        (TcpFraming::LengthPrefixed { width: 1 }, vec![0], b""),
+        (TcpFraming::LengthPrefixed { width: 4 }, prefixed, &large),
+        (
+            TcpFraming::Delimiter(b"\r\n".to_vec()),
+            b"a\rb\nc\r\n".to_vec(),
+            b"a\rb\nc",
+        ),
+        (
+            TcpFraming::FixedSize(10),
+            b"hello\0\0\0\0\0".to_vec(),
+            b"hello\0\0\0\0\0",
+        ),
+    ];
+    for (framing, reply, body) in cases {
+        let server = serve(move |s, _| {
+            // In parts, one of which ends within the framing.
+            echo(s, |s, _| {
+                s.write_all(&reply[..1])?;
+                std::thread::sleep(Duration::from_millis(5));
+                let (most, last) = reply[1..].split_at(reply.len().saturating_sub(2));
+                s.write_all(most)?;
+                std::thread::sleep(Duration::from_millis(5));
+                s.write_all(last)
+            })
+        });
+        let spec = TcpRequestSpec {
+            framing: framing.clone(),
+            response_max_bytes: 1 << 20,
+            ..echo_spec(server.addr, b"12345678")
+        };
+        for _ in 0..2 {
+            let r = run_ok(&executor, &spec).await;
+            assert!(r.response_body.as_deref() == Some(body), "{framing}");
+        }
+        let r = run_ok(&TcpExecutor::new(), &spec).await;
+        assert!(r.response_body.is_none());
+    }
+
+    // Written and read at the same time.
+    let server = echo_server();
+    let r = run_ok(&executor, &echo_spec(server.addr, &large)).await;
+    assert!(r.response_body.unwrap() == large);
+
+    for reply in [&b"\0\x05hel"[..], b"\0\x05hello surplus"] {
+        let server = serve(move |s, _| echo(s, |s, _| s.write_all(reply)));
+        let spec = TcpRequestSpec {
+            framing: TcpFraming::LengthPrefixed { width: 2 },
+            ..echo_spec(server.addr, b"x")
+        };
+        let r = run(&keeping(Duration::from_millis(100)), &spec).await;
+        assert!(r.error.is_some() && r.response_body.is_none(), "{r:?}");
+    }
+}
+
+#[compio::test]
+async fn only_modes_with_replies_have_bodies() {
+    let server = netanvil_test_servers::tcp::start_tcp_echo();
+    let executor = TcpExecutor::with_config(TcpConfig {
+        keep_response_bodies: true,
+        ..Default::default()
+    });
+    for (mode, size) in [
+        (TcpTestMode::RR, Some(1000)),
+        (TcpTestMode::CRR, Some(1000)),
+        (TcpTestMode::Source, None),
+        (TcpTestMode::Sink, None),
+        (TcpTestMode::Bidir, None),
+    ] {
+        let spec = TcpRequestSpec {
+            mode,
+            request_size: 100,
+            response_size: 1000,
+            ..echo_spec(server.addr, b"ping")
+        };
+        let r = run_ok(&executor, &spec).await;
+        assert_eq!(r.response_body.map(|b| b.len()), size, "{mode}");
+        assert_eq!(r.status, None);
+    }
+}

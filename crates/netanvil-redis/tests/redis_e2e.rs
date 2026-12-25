@@ -444,3 +444,41 @@ async fn connections_to_removed_targets_are_not_reused() {
     }
     assert_eq!((removed.connections(), kept.connections()), (2, 1));
 }
+
+#[compio::test]
+async fn bodies_are_replies_as_they_are_on_the_wire() {
+    let server = start();
+    let keeping = RedisExecutor::with_config(RedisConfig {
+        // Their replies belong to no request.
+        password: Some("secret".into()),
+        db: Some(3),
+        keep_response_bodies: true,
+        ..Default::default()
+    });
+    let long = format!("$100000\r\n{}\r\n", "x".repeat(100_000));
+    for (command, args, reply, status) in [
+        ("PING", vec![], "+PONG\r\n", 0),
+        ("GET", vec!["none"], "$-1\r\n", 1),
+        ("BLPOP", vec!["list", "1"], "*-1\r\n", 1),
+        ("LARGE", vec!["100000"], &long, 0),
+        ("SPLIT", vec![], "*2\r\n$5\r\nhello\r\n:42\r\n", 0),
+        // Errors are replies as well.
+        ("WHAT", vec![], "-ERR unknown command\r\n", 2),
+        ("EXEC", vec![], "*2\r\n+OK\r\n-WRONGTYPE bad value\r\n", 2),
+    ] {
+        let spec = RedisRequestSpec {
+            target: server.addr,
+            command: command.into(),
+            args: args.into_iter().map(Into::into).collect(),
+        };
+        let r = keeping.execute(&spec, &context()).await;
+        assert!(
+            r.response_body.as_deref() == Some(reply.as_bytes()),
+            "{command}"
+        );
+        assert_eq!(r.status, Some(status));
+        assert_eq!(r.error.is_some(), status == 2);
+        let r = RedisExecutor::new(TIMEOUT).execute(&spec, &context()).await;
+        assert!(r.response_body.is_none());
+    }
+}

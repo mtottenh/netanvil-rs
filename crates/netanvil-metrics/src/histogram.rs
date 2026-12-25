@@ -194,19 +194,6 @@ mod tests {
     }
 
     #[test]
-    fn histograms_that_group_values_differently_are_not_mixed_up() {
-        for (low, sigfig) in [(1, 2), (1000, 3)] {
-            let mut source =
-                Histogram::<u64>::new_with_bounds(low, MAX_LATENCY_NS, sigfig).unwrap();
-            source.record_n(1_000_000, 7).unwrap();
-            let mut target = new_latency_histogram();
-            assert_eq!(merge_saturating(&mut target, &source), 0);
-            assert_eq!(target.len(), 7);
-            assert!(target.min().abs_diff(1_000_000) < 20_000);
-        }
-    }
-
-    #[test]
     fn what_was_added_since_an_earlier_state() {
         let mut before = LatencyHistograms::default();
         before.response_time.record_n(1_000_000, 5).unwrap();

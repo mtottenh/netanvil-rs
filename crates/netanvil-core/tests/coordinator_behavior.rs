@@ -11,7 +11,8 @@ use netanvil_core::{Limits, TimerCommand, WorkerCommand, WorkerControl};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::{
     Counts, Criterion, ExecutionResult, HoldCommand, MetricsCollector, MetricsSnapshot,
-    MetricsSummary, RateController, RateDecision, SaturationAssessment, TimingBreakdown,
+    MetricsSummary, RateController, RateDecision, SaturationAssessment, ServerSignal,
+    TimingBreakdown,
 };
 
 /// 100 rps until the first tick, then 1000.
@@ -64,6 +65,7 @@ fn fake_with(duration: Duration, control_interval: Duration) -> Fake {
             control_tx,
             thread: None,
             core_id: 0,
+            cpu: None,
         }],
         TimerThreadHandle {
             command_tx,
@@ -215,25 +217,132 @@ fn limits_wait_neither_for_a_snapshot_nor_for_a_tick() {
         requests,
         ..Default::default()
     };
-    // Each includes the one before.
-    fake.counts_tx.send(counted(4)).unwrap();
-    fake.counts_tx.send(counted(9)).unwrap();
     let counts_tx = fake.counts_tx.clone();
     let metrics_tx = fake.metrics_tx.clone();
     let start = Instant::now();
     let worker = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(450));
+        // Each includes the one before: 4 and 9 are not 13. There are checks in
+        // between.
+        for requests in [4, 9] {
+            std::thread::sleep(Duration::from_millis(250));
+            counts_tx.send(counted(requests)).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        let reached = start.elapsed();
         counts_tx.send(counted(10)).unwrap();
         metrics_tx.send(snapshot(10)).unwrap();
+        reached
     });
     fake.thread_exits(None);
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();
-    worker.join().unwrap();
-    let elapsed = start.elapsed();
-    assert!(elapsed >= Duration::from_millis(450), "{elapsed:?}");
-    assert!(elapsed < planned / 2, "{elapsed:?}");
+    let took = start.elapsed();
+    let reached = worker.join().unwrap();
+    assert!(
+        (reached..planned / 2).contains(&took),
+        "{reached:?}, {took:?}"
+    );
     assert_eq!(result.total_requests, 10);
+}
+
+/// A command wakes the coordinator between two checks. If the next ones were
+/// counted from then, they would come just before the workers report instead of
+/// after. A busy machine can delay a check, but not each time.
+#[test]
+fn commands_do_not_move_the_checks_of_limits() {
+    let ms = Duration::from_millis;
+    let took = |_| {
+        let mut fake = fake(ms(3000));
+        fake.coordinator.set_limits(Limits {
+            requests: Some(10),
+            ..Default::default()
+        });
+        let (tx, rx) = flume::unbounded();
+        fake.coordinator.set_external_commands(rx);
+        let counts_tx = fake.counts_tx.clone();
+        fake.thread_exits(None);
+        fake.thread_exits(None);
+        let start = Instant::now();
+        // The ticks are at 200 and 400 ms.
+        let at = move |time| std::thread::sleep((start + time) - Instant::now());
+        let worker = std::thread::spawn(move || {
+            at(ms(250));
+            tx.send(WorkerCommand::UpdateMetadata(vec![])).unwrap();
+            at(ms(290));
+            let requests = 10;
+            counts_tx
+                .send(Counts {
+                    requests,
+                    ..Default::default()
+                })
+                .unwrap();
+            tx
+        });
+        fake.coordinator.run().unwrap();
+        let took = start.elapsed();
+        drop(worker.join());
+        took
+    };
+    let fastest = (0..5).map(took).min().unwrap();
+    assert!(fastest < ms(340), "{fastest:?}");
+}
+
+/// The wait for answers can be long, and what was sent is known before.
+#[test]
+fn progress_is_complete_while_a_test_that_reached_a_limit_waits() {
+    let mut fake = fake(Duration::from_secs(5));
+    fake.coordinator.set_drain_timeout(Duration::from_secs(5));
+    fake.coordinator.set_limits(Limits {
+        failures: Some(50),
+        ..Default::default()
+    });
+    let errors = 50;
+    fake.counts_tx
+        .send(Counts {
+            requests: errors,
+            errors,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut last = snapshot(errors);
+    last.counts.errors = errors;
+    last.in_flight_count = 1;
+    let (metrics_tx, events_tx) = (fake.metrics_tx.clone(), fake.events_tx.clone());
+    let (draining_tx, draining_rx) = flume::bounded(1);
+    fake.coordinator
+        .on_drain(move || draining_tx.send(()).unwrap());
+    let progress = fake.progress.clone();
+    let seen_at = Rc::new(RefCell::new(None));
+    let first_seen = seen_at.clone();
+    fake.coordinator.on_progress(move |update| {
+        if update.counts.errors == errors {
+            first_seen.borrow_mut().get_or_insert_with(Instant::now);
+        }
+        progress.borrow_mut().push(update.clone());
+    });
+    let threads = std::thread::spawn(move || {
+        draining_rx.recv().unwrap();
+        metrics_tx.send(last).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        let ended = Instant::now();
+        for _ in 0..2 {
+            let exit = ThreadExit {
+                thread: "fake".into(),
+                error: None,
+            };
+            events_tx.send(ThreadEvent::Exited(exit)).unwrap();
+        }
+        ended
+    });
+    let result = fake.coordinator.run().unwrap();
+    let ended = threads.join().unwrap();
+    let progress = fake.progress.borrow();
+    let shown = progress.last().unwrap();
+    assert_eq!(shown.counts.errors, errors, "{shown:?}");
+    assert!(seen_at.borrow().unwrap() < ended);
+    let signals = &shown.saturation.server_signals;
+    assert_eq!(*signals, [ServerSignal::Errors], "{shown:?}");
+    assert_eq!(result.total_errors, errors);
 }
 
 /// Whatever arrives in or after which tick.
@@ -401,6 +510,22 @@ fn a_stop_command_reaches_busy_workers_directly() {
     fake.coordinator.tick();
     let message = fake.control_rx.try_recv();
     assert!(matches!(message, Ok(WorkerControl::AbandonLate)));
+}
+
+#[test]
+fn the_end_of_the_load_elsewhere_cuts_nothing_off() {
+    let mut fake = fake(Duration::from_secs(3600));
+    let (tx, rx) = flume::unbounded();
+    fake.coordinator.set_external_commands(rx);
+    fake.metrics_tx.send(snapshot(5)).unwrap();
+    tx.send(WorkerCommand::EndLoad).unwrap();
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    let result = fake.coordinator.run().unwrap();
+    assert_eq!((result.total_requests, result.incomplete), (5, None));
+    assert!(fake.control_rx.is_empty());
+    let mut commands = fake.command_rx.drain();
+    assert!(commands.any(|c| matches!(c, TimerCommand::Stop { .. })));
 }
 
 #[test]
@@ -673,4 +798,78 @@ fn the_summary_does_not_blame_the_server_for_the_in_flight_limit_alone() {
     assert!(!summary.contains("--max-in-flight"), "{summary}");
     assert!(summary.contains("SERVER SATURATED"), "{summary}");
     assert!(summary.contains("unfinished at the end"), "{summary}");
+}
+
+/// One of two workers takes none of its requests, or both take only half.
+#[test]
+fn the_summary_names_a_worker_only_if_it_is_worse_than_the_others() {
+    let summary_with = |drops: [u64; 2]| {
+        let stats = TimerStats::new(2);
+        let mut coordinator = Coordinator::new(
+            Box::new(JumpingRate(100.0)),
+            [None, Some(12)].map(worker_without_thread).into(),
+            TimerThreadHandle {
+                command_tx: flume::unbounded().0,
+                thread: None,
+                stats: stats.clone(),
+            },
+            {
+                let (events_tx, events_rx) = flume::unbounded();
+                for _ in 0..3 {
+                    let exit = ThreadExit {
+                        thread: "fake".into(),
+                        error: None,
+                    };
+                    events_tx.send(ThreadEvent::Exited(exit)).unwrap();
+                }
+                events_rx
+            },
+            Instant::now(),
+            Duration::from_millis(10),
+            Duration::from_millis(200),
+        );
+        let lines = Rc::new(RefCell::new(Vec::new()));
+        let seen = lines.clone();
+        coordinator.on_progress(move |update| {
+            let line = netanvil_core::ProgressLine::new(update).to_string();
+            seen.borrow_mut().push(line);
+        });
+        for (worker, dropped) in drops.into_iter().enumerate() {
+            stats.count_dispatched(worker, 1000 - dropped, Instant::now());
+            stats.count_drops(worker, dropped, Instant::now());
+        }
+        let result = coordinator.run().unwrap();
+        let line = lines.borrow().join("");
+        assert_eq!(result.saturation.backpressure_drops, drops[0] + drops[1]);
+        (netanvil_core::Report::new(&result).to_string(), line)
+    };
+    let expected = "worker 1 (CPU 12) dropped 900 of its 1000 requests (90.0%)";
+    let (summary, line) = summary_with([0, 900]);
+    assert!(
+        summary.contains(&format!("Behind others: {expected}\n")),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("check what else runs on their CPUs"),
+        "{summary}"
+    );
+    assert!(!summary.contains("add more cores"), "{summary}");
+    assert!(line.ends_with(&format!("[{expected}]")), "{line}");
+
+    let (summary, line) = summary_with([450, 450]);
+    assert!(!summary.contains("Behind others"), "{summary}");
+    assert!(summary.contains("add more cores"), "{summary}");
+    assert!(!line.contains("worker"), "{line}");
+}
+
+fn worker_without_thread(cpu: Option<usize>) -> IoWorkerHandle {
+    IoWorkerHandle {
+        metrics_rx: flume::unbounded().1,
+        counts_rx: flume::unbounded().1,
+        recycle_tx: flume::unbounded().0,
+        control_tx: flume::unbounded().0,
+        thread: None,
+        core_id: 0,
+        cpu: cpu.map(netanvil_topology::CpuId),
+    }
 }

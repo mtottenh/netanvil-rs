@@ -969,7 +969,9 @@ fn limits_do_not_cause_more_snapshots() {
         .on_window(move |window, _| seen.set(seen.get() + window.source_count()))
         .run()
         .unwrap();
-    assert!((1..=3).contains(&merged.get()), "{}", merged.get());
+    // At most three on time, and one at the end of the sending. With one for each
+    // check there would be about ten.
+    assert!((1..=4).contains(&merged.get()), "{}", merged.get());
 }
 
 /// The last request belongs to the time until the next one would be due.

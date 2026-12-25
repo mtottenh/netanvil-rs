@@ -137,9 +137,12 @@ counts, and `max_requests`, stay exact. Only an abort drops what has not started
 and it counts that.
 
 If the channel is full (capacity 1024, roughly 10 ms of buffering at 100K RPS),
-the worker has time until the request is due. Then the request is dropped and an
-atomic counter is incremented. The coordinator reads this counter each tick for
-backpressure detection. Target updates, header updates and stop messages use a
+the worker has time until the request is due. Then the request is dropped and
+counted. The timer thread counts for each worker how many requests it handed out
+and how many it dropped, because a worker that is stuck cannot count anything. It
+is the only one that writes these counters, so they cost no atomic addition, and
+the coordinator reads them each tick for backpressure detection. All totals are
+sums over the workers. What a worker gives up itself is in its own metrics. Target updates, header updates and stop messages use a
 separate unbounded channel per worker, so an overloaded worker cannot block the
 timer thread.
 
@@ -266,7 +269,11 @@ occurred, unless that is large.
 In a test on one node, `Limits` are checked every 100 ms, not once per tick. If
 there are any, each worker sends its counts as often (`Counting`), without
 histograms. They are only used for the limits; everything else comes from the
-snapshots, of which there are two per control interval. A leader checks them when its agents
+snapshots, of which there are two per control interval. Both keep a fixed cadence
+from the start of the schedule, the workers 10 ms before the coordinator, so that it
+never sees counts that are a whole interval old. When a limit ends a test, the
+workers send a snapshot at once, and progress is shown once more 100 ms later: the
+wait for answers can be long. A leader checks them when its agents
 have reported, see [Distributed mode](#distributed-testing). Requests that are in flight then still complete, so the error
 and byte counts can end up above their limits. `max_requests` is exact: the timer
 thread has a permit (`SendPermit`) for a number of requests that count for the
@@ -389,7 +396,8 @@ when the test ends.
    requests are cancelled and reported as abandoned, and connections are closed.
    UDP and DNS datagrams without a reply by then count as lost. If somebody stops
    the test, a worker that is behind does not work off its queue: requests that it
-   would start more than a millisecond late are abandoned as well.
+   would start more than a millisecond late are abandoned as well. The end of the
+   duration or a limit cuts nothing off, also if the leader has to tell its agents.
 
 Every scheduled request is either dispatched or counted as dropped, unless a
 limit on the number of requests forbids it. Every dispatched request ends up in
@@ -420,6 +428,15 @@ Each tick, and once for the whole test, the load is assessed:
   answers for much longer than usual while requests pile up, or (for the whole
   test) more than 5% of the requests unfinished at the end. `server_signals`
   tells which. More client capacity does not help.
+
+If a few workers drop much more of their requests than the others (more than 1%,
+at least 30 requests, and more than twice as large a part as the median worker), `workers_behind` says how many, and `worst_workers` names up to three
+with their CPUs. If the other workers together drop at most 1%
+(`only_some_workers_behind`), more CPUs do not help: maybe something else runs on
+those of the few, or their requests take more work. If the others are behind as
+well, the advice is the usual one. This does not depend on the assessment, because
+one worker among many can lose most of its requests without mattering for the
+total. If all workers are equally late, none is named.
 
 Two of these signals can have a harmless cause. A slow but healthy server
 reaches the in-flight limit if rate × latency exceeds it, so if that is the only
@@ -685,8 +702,11 @@ Each coordinator tick, the system classifies the test state as `Healthy`,
 `ClientSaturated`, `ServerSaturated`, or `BothSaturated`. Client saturation is
 detected from backpressure drops (fire channel full), scheduling delay
 (from the intended time to the start of execution), too few dispatched
-requests, failures inside the client, and workers that do not report. Server saturation is detected from failed, slow, withheld and
-unanswered requests, see [Saturation](#saturation).
+requests, failures inside the client, and workers that do not report. Server
+saturation is detected from failed, slow, withheld and unanswered requests, see
+[Saturation](#saturation). The timer thread's drops are known for each worker, so
+that a single one that is behind can be named, by the leader together with its
+agent.
 
 ## Protocols
 
@@ -1326,7 +1346,10 @@ during 4.3 seconds.
 
 The other limits are checked once per control interval, and at least every 3
 seconds. Until then the load goes on: at 1000 failures per second, a test with
-an `autostop_threshold` of 10 can end with several thousand.
+an `autostop_threshold` of 10 can end with several thousand. The leader then stops
+the agents and says that the load has ended (`load_ended`), as opposed to being
+cancelled. So workers that are behind still send what was due before, as in a test
+on one node. The same goes for an agent that goes on after the end of the duration.
 
 ### Sharing the load
 

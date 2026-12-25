@@ -245,7 +245,10 @@ mod tests {
             latency_buckets: vec![(5e6, 100), (1e7, 500), (f64::INFINITY, 9488)],
             latency_sum_ns: 9.5e10,
             backpressure_drops: 70,
-            saturation: SaturationInfo::default(),
+            saturation: SaturationInfo {
+                workers_behind: Some(2),
+                ..Default::default()
+            },
             packets: Default::default(),
         }
     }
@@ -263,6 +266,7 @@ mod tests {
             "netanvil_latency_nanoseconds_count 9488",
             "netanvil_latency_nanoseconds_sum 95000000000",
             "netanvil_backpressure_drops_total 70",
+            "netanvil_workers_behind 2",
         ] {
             assert!(body.lines().any(|l| l == line), "{line} is not in {body}");
         }

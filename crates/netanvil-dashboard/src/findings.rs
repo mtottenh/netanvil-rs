@@ -137,6 +137,9 @@ const WAITS: f64 = 0.05;
 /// interval with fewer answers says little.
 const ANSWERED: f64 = 0.90;
 const BEHIND_FOR: usize = 3;
+/// If more requests can be in flight than there are connections, some wait for one at the end
+/// of at least one of so many intervals.
+const LATELY: usize = 5;
 /// The engine calls answers slow by themselves if they take longer, in milliseconds.
 const SLOW_ANSWERS: f64 = 5_000.0;
 
@@ -520,6 +523,14 @@ pub fn have_waited<'a>(latest: impl Iterator<Item = &'a Snapshot>, place: &Place
     latest.any(|now| figures_of(now, place).is_some_and(waits_for_connections))
 }
 
+/// Whether any request waited for a connection at the end of one of the latest of these, if
+/// only for a moment. If the limit of requests in flight was reached as well, it is higher than
+/// the number of connections.
+fn some_waited<'a>(latest: impl Iterator<Item = &'a Snapshot>, place: &Place) -> bool {
+    let mut latest = latest.take(LATELY);
+    latest.any(|now| figures_of(now, place).is_some_and(|figures| figures.waiting > Some(0)))
+}
+
 /// What requests can wait for.
 pub fn awaited(needs: Needs) -> &'static str {
     match needs {
@@ -622,7 +633,10 @@ struct Seen<'a> {
     /// Whether the target answers too little, and has done so for long enough.
     is_behind: bool,
     is_low: bool,
+    /// So many waited for a connection that the time from their start is not the target's.
     have_waited: bool,
+    /// It can also have been a few.
+    some_waited: bool,
     usage: Option<Usage>,
 }
 
@@ -664,7 +678,7 @@ impl Seen<'_> {
             let has_enough = match self.about.needs {
                 Needs::Nothing => true,
                 Needs::UdpSocket | Needs::DnsSocket => {
-                    self.figures.waiting.is_some() && !self.have_waited
+                    self.figures.waiting.is_some() && !self.some_waited
                 }
                 _ => false,
             };
@@ -802,7 +816,7 @@ impl Seen<'_> {
             };
             let slowly = format!("The target {answers} more slowly than requests are due");
             let advice = match f.waiting {
-                Some(_) if self.have_waited => {
+                Some(_) if self.some_waited => {
                     let (option, more) = self.how_to_get_more();
                     format!(
                         "{slowly}. Requests also wait for a {one}, and with a higher \
@@ -957,6 +971,7 @@ fn of_node(node: &Node, now: &Snapshot, history: &History<Moment>, about: &About
         is_behind: stays_behind(now, history, &here),
         is_low: is_low(about, back_from(now, history), &here),
         have_waited: have_waited(back_from(now, history), &here),
+        some_waited: some_waited(back_from(now, history), &here),
         usage: usage(back_from(now, history), &here),
     };
     let has = |problems: &[Problem], word| problems.iter().any(|p: &Problem| p.word() == word);
@@ -1052,6 +1067,7 @@ fn join(about: &About, now: &Snapshot, history: &History<Moment>, problems: &mut
         is_behind: stays_behind(now, history, &Place::Test),
         is_low: is_low(about, back_from(now, history), &Place::Test),
         have_waited: have_waited(back_from(now, history), &Place::Test),
+        some_waited: some_waited(back_from(now, history), &Place::Test),
         usage: usage(back_from(now, history), &Place::Test),
     };
     let of_test = [
@@ -1467,6 +1483,7 @@ mod tests {
             is_behind: false,
             is_low: false,
             have_waited: false,
+            some_waited: false,
             usage: None,
         }
     }
@@ -1572,7 +1589,7 @@ mod tests {
             waiting: Some(0),
             ..figures(400.0, 0.0)
         };
-        let advice = |needs, waiting, have_waited| {
+        let advice = |needs, waiting, some_waited| {
             let about = About {
                 needs,
                 ..Default::default()
@@ -1583,7 +1600,7 @@ mod tests {
             };
             let seen = Seen {
                 target: &[ServerSignal::InFlightLimit],
-                have_waited,
+                some_waited,
                 ..seen(&about, &figures)
             };
             let problem = seen.slow().unwrap();
@@ -1591,11 +1608,8 @@ mod tests {
             assert_eq!(problem.text, expected);
             problem.advice
         };
-        // One that waits for a moment is no reason to look for connections.
-        for waiting in [0, 1] {
-            let advice = advice(Needs::Connection, Some(waiting), false);
-            assert!(advice.ends_with("raise --max-in-flight."), "{advice}");
-        }
+        let without = advice(Needs::Connection, Some(0), false);
+        assert!(without.ends_with("raise --max-in-flight."), "{without}");
         let with = advice(Needs::Connection, Some(8), true);
         assert!(
             with.ends_with("they need more connections (--max-connections)."),
@@ -1608,6 +1622,44 @@ mod tests {
             unknown.contains("there are too few streams for them"),
             "{unknown}"
         );
+    }
+
+    /// With 20 connections and up to 30 requests in flight, there are moments when none waits.
+    #[test]
+    fn it_does_not_matter_when_requests_waited_lately() {
+        let mut history = History::new(50);
+        let mut needs_connections = |in_flight: u64| {
+            let mut one = node("a", &[None]);
+            one.figures.in_flight = Some(in_flight);
+            one.figures.waiting = Some(in_flight.saturating_sub(20));
+            one.signals.target = vec![ServerSignal::InFlightLimit];
+            let now = snapshot(vec![one]);
+            let about = About {
+                needs: Needs::Connection,
+                ..Default::default()
+            };
+            let (problems, words) = find(&about, &now, &history);
+            let advice = problems[0].advice.clone();
+            let moment = Moment {
+                now,
+                problems,
+                words,
+                is_reduced: false,
+            };
+            history.push(moment, |_| 0);
+            assert_ne!(
+                advice.contains("--max-connections"),
+                advice.ends_with("raise --max-in-flight."),
+                "{advice}"
+            );
+            advice.contains("--max-connections")
+        };
+        for in_flight in [28, 22, 30, 19, 20, 21, 17, 12] {
+            assert!(needs_connections(in_flight), "{in_flight}");
+        }
+        // Somebody may have changed the targets, so that there are more of them.
+        let later = [15; 5].map(needs_connections);
+        assert_eq!(later, [true, true, false, false, false]);
     }
 
     /// A request is done as soon as it is written, so there is nothing to say about answers.

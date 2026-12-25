@@ -139,6 +139,38 @@ fn tcp_native_and_plugin() {
     assert_eq!(server.distinct(), ["\0\u{8}from lua"]);
 }
 
+/// The server decides how long a reply is. Here it returns what it got.
+#[test]
+fn tcp_replies_may_be_large_unless_there_is_a_limit() {
+    let _alone = alone();
+    let server = netanvil_test_servers::tcp::start_tcp_echo();
+    let target = format!("tcp://{}", server.addr);
+    let base = |framing: &str| TcpProtocolConfig {
+        payload: vec![b'x'; 200_000],
+        framing: framing.parse().unwrap(),
+        ..Default::default()
+    };
+    for (framing, size) in [("length-prefix:4", 200_004), ("delimiter", 200_002)] {
+        for plugin in [None, lua("{ payload = string.rep('x', 200000) }")] {
+            let run = |options| {
+                let protocol = Some(ProtocolConfig::Tcp(options));
+                let mut config = config(std::slice::from_ref(&target), protocol);
+                config.plugin = plugin.clone();
+                run(config, Hooks::default()).unwrap()
+            };
+            let result = run(base(framing));
+            assert_eq!(result.total_errors, 0, "{framing}: {:?}", result.counts);
+            let received = result.total_bytes_received;
+            assert_eq!(received, result.total_requests * size);
+            let limited = run(TcpProtocolConfig {
+                max_response_bytes: 199_999,
+                ..base(framing)
+            });
+            assert_eq!(limited.total_errors, limited.total_requests, "{framing}");
+        }
+    }
+}
+
 #[test]
 fn tcp_plugin_uses_the_configured_mode() {
     let _alone = alone();

@@ -439,7 +439,11 @@ fn a_lack_of_local_ports_is_an_error_of_the_client() {
             let _udp = UdpSocket::bind(addr).unwrap();
             let _tcp = TcpListener::bind(addr).unwrap();
             let name = format!("{protocol:?}");
-            let result = result_of(with_timeout(config(&[addr], protocol)));
+            let mut config = with_timeout(config(&[addr], protocol));
+            // All that end after one and a half times this are the fault of the
+            // target, as it never answered. Before, there have to be enough others.
+            config.timeout = Some(Duration::from_millis(400));
+            let result = result_of(config);
             assert_eq!(result.total_errors, 100, "{name}");
             assert_eq!(result.not_connected, 0, "{name}");
             let (timeouts, limited) = (result.timeouts, result.client_errors);
@@ -451,6 +455,45 @@ fn a_lack_of_local_ports_is_an_error_of_the_client() {
         }
     };
     // Not on a thread that is used for other tests.
+    std::thread::spawn(test).join().unwrap();
+}
+
+/// The same for the connections over which a truncated answer is requested again.
+#[test]
+fn a_lack_of_local_ports_for_dns_over_tcp_is_an_error_of_the_client() {
+    let test = || {
+        if let Err(e) = enter_private_network() {
+            eprintln!("needs to be root, nothing is tested: {e}");
+            return;
+        }
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9000));
+        let udp = UdpSocket::bind(addr).unwrap();
+        let listener = TcpListener::bind(addr).unwrap();
+        std::thread::spawn(move || {
+            let mut query = [0; 512];
+            while let Ok((len, peer)) = udp.recv_from(&mut query) {
+                // A response, and truncated.
+                query[2] |= 0x82;
+                let _ = udp.send_to(&query[..len], peer);
+            }
+        });
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut query = [0; 512];
+                if let Ok(len @ 3..) = stream.read(&mut query) {
+                    query[4] |= 0x80;
+                    let _ = stream.write_all(&query[..len]);
+                }
+                // The client closes first, and its port rests.
+                let _ = stream.read(&mut query);
+            }
+        });
+        let result = result_of(with_timeout(config(&[addr], dns())));
+        let (failed, limited) = (result.total_errors, result.client_errors);
+        assert_eq!(result.total_requests, 100);
+        assert!((16..100).contains(&failed), "{failed} {limited}");
+        assert_eq!(limited, failed);
+    };
     std::thread::spawn(test).join().unwrap();
 }
 

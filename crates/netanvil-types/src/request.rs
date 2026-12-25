@@ -86,9 +86,11 @@ pub struct ExecutionResult {
     /// response code, 0 to 2 for Redis. Only for scripts and the event log;
     /// everything else uses the [`outcome`](Self::outcome).
     pub status: Option<u16>,
-    /// Bytes sent to the target (request payload size).
+    /// Bytes sent to the target, also if the request failed. Includes what the
+    /// protocol adds to the payload.
     pub bytes_sent: u64,
-    /// Bytes received from the target (response payload size).
+    /// Bytes received from the target, counted like those sent, except that HTTP
+    /// only counts the body.
     pub response_size: u64,
     pub error: Option<ExecutionError>,
     /// Response headers, populated when capture_headers is enabled on the executor.
@@ -158,7 +160,8 @@ impl ExecutionError {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientError {
     /// The request timed out while every connection the pool may open was busy,
-    /// or shortly after it finally got one.
+    /// or shortly after it finally got one. Or it was not sent when it got one,
+    /// because the time that was left was probably not enough for a reply.
     #[error("connection pool exhausted (all {limit} in use)")]
     PoolExhausted { limit: usize },
 

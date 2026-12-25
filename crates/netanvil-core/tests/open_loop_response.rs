@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use netanvil_core::{build_rate_controller, Clock, ControlTiming, TestClock};
-use netanvil_types::{MetricsSummary, RateConfig};
+use netanvil_types::{LatencyPercentiles, MetricsSummary, RateConfig};
 use serde_json::{json, Value};
 
 /// Run the configuration over a trace of p99 values in milliseconds, one per
@@ -38,9 +38,11 @@ fn replay(config: &Value, p99_ms: &[f64]) -> Vec<f64> {
             let summary = MetricsSummary {
                 // The target answers whatever it is asked.
                 total_requests: controller.current_rate() as u64,
-                latency_p50_ns: Some((ms * 0.5e6) as u64),
-                latency_p90_ns: Some((ms * 0.9e6) as u64),
-                latency_p99_ns: Some((ms * 1e6) as u64),
+                latency_of_all: LatencyPercentiles {
+                    p50_ns: Some((ms * 0.5e6) as u64),
+                    p90_ns: Some((ms * 0.9e6) as u64),
+                    p99_ns: Some((ms * 1e6) as u64),
+                },
                 window_duration: interval,
                 ..Default::default()
             };

@@ -171,7 +171,7 @@ impl<'a> Datagram<'a> {
 
 impl Drop for Datagram<'_> {
     fn drop(&mut self) {
-        if self.attempt.was_cut_short() {
+        if self.attempt.wait().was_cut_short() {
             self.given_up();
         } else {
             self.lost();
@@ -406,7 +406,8 @@ impl UdpExecutor {
         message.push(payload);
         let BufResult(result, buf) = message.send_on(socket).await;
         self.send_buffers.give(buf);
-        attempt.sent(result? as u64);
+        attempt.wrote(result? as u64);
+        attempt.sent();
         Ok(())
     }
 }

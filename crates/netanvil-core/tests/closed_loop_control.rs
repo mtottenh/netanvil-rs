@@ -1187,6 +1187,7 @@ fn a_collapse_is_noticed_if_new_requests_are_dropped_or_rejected() {
                 first.total_errors += second.total_errors;
                 first.in_flight_drops += second.in_flight_drops;
                 first.latency_p99_ns = second.latency_p99_ns;
+                first.latency_of_all = second.latency_of_all;
                 first.window_duration = Duration::from_secs_f64(dt);
                 let total = first.total_requests.max(1) as f64;
                 first.error_rate = Some(first.total_errors as f64 / total);

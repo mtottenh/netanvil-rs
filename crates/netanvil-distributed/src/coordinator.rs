@@ -478,9 +478,6 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             true => self.generate_load(started).await,
             false => End::Stop,
         };
-        if all_started && !self.cancelled {
-            tracing::info!("the load has ended, waiting for outstanding requests");
-        }
         let elapsed = started.elapsed().min(self.config.duration);
         self.wind_down(end).await;
         self.fetch_results().await;
@@ -1124,6 +1121,10 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         self.load_ended = self.is_decided && !matches!(end, End::Stop);
         if let Some(callback) = self.on_load_ended.take() {
             callback();
+        }
+        // Not before, as whoever reads it may count on that a signal changes nothing.
+        if self.load_ended {
+            tracing::info!("the load has ended, waiting for outstanding requests");
         }
         let now = Instant::now();
         let mut stop_at = match end {

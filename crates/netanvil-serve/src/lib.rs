@@ -16,6 +16,7 @@
 //! - [`Caller`] is a client as a handler sees it: a name, and what it may do.
 //! - [`Audit`] is the record of who has changed something.
 //! - [`Service`] accepts connections and applies the limits.
+//! - [`Routes::add_large`] and [`work_on`] keep something large from holding up others.
 //! - [`Credentials`] is the counterpart of [`Access`] for those who use a service.
 //! - [`HealthPort`] is for those without a certificate who can restart a service. It
 //!   says nothing else.
@@ -25,6 +26,7 @@
 mod access;
 mod answer;
 mod audit;
+mod bodies;
 mod guard;
 mod health;
 mod limits;
@@ -38,7 +40,9 @@ mod tests;
 pub use access::{is_loopback, Access, Caller, Credentials, Port, Who};
 pub use answer::{without_values, ApiResponse, JsonBody, Path, Query, Refused};
 pub use audit::{timestamp, About, Audit};
-pub use guard::MAX_BODY_BYTES;
+pub use bodies::{
+    elsewhere, json, work_on, LargeAnswers, Place, MAX_BODY_BYTES, MAX_COMMAND_BYTES, MAX_VALUES,
+};
 pub use health::HealthPort;
 pub use mark::{Kind, Mark, Name, Serial, Usage};
 pub use permission::Permission;

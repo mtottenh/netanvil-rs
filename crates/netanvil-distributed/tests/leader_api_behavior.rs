@@ -19,7 +19,7 @@ fn start_server() -> (String, Arc<LeaderApiState>) {
     serve(None)
 }
 
-/// A leader and its agent. As in the daemon, one thread does everything.
+/// A leader and its agent. Unlike in the daemon, one thread runs the tests and answers.
 fn start_leader_and_agent() -> String {
     start_leader_with_results().0
 }
@@ -751,6 +751,10 @@ fn a_test_with_a_large_plugin_is_accepted() {
     let (status, reply) = post(&addr, "/tests", &spec.to_string());
     assert_eq!(status, 200, "{reply}");
     assert_eq!(state.queue.list().len(), 1);
+    let id = reply["test"]["id"].as_str().unwrap();
+    let (status, shown) = get(&addr, &format!("/tests/{id}"));
+    assert_eq!(status, 200);
+    assert!(shown["config"]["plugin"] == spec["plugin"]);
 }
 
 /// The leader keeps what it cannot write to the disk.

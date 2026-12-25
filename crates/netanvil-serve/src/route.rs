@@ -8,7 +8,8 @@ use axum::http::{Method, StatusCode};
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::response::Html;
 use axum::routing::{get, on, MethodFilter, MethodRouter};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
+use tokio::sync::Semaphore;
 use tower::Layer;
 use utoipa::openapi::path::{Operation, PathItem};
 use utoipa::openapi::{
@@ -17,6 +18,7 @@ use utoipa::openapi::{
 use utoipa::{PartialSchema, ToSchema};
 
 use crate::answer::{ApiResponse, Refused};
+use crate::bodies::Places;
 use crate::guard::{absent, admit, require, sandbox, Guard, DOCS_SCRIPT};
 use crate::Permission;
 
@@ -91,8 +93,14 @@ macro_rules! route {
 /// Routes::<()>::default().add(Permission::ReadTests, route!(see));
 /// ```
 pub struct Routes<S = ()> {
-    added: Vec<(Route, MethodRouter<S>)>,
+    added: Vec<Added<S>>,
     documentation: OpenApi,
+}
+
+struct Added<S> {
+    route: Route,
+    handler: MethodRouter<S>,
+    is_large: bool,
 }
 
 /// One entry of [`Routes`].
@@ -119,10 +127,34 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     ///
     /// Panics if there is such a route, if a permission that is only for looking at
     /// something would change something, and after [`Self::docs`].
+    ///
+    /// Bodies can have up to [`MAX_COMMAND_BYTES`](crate::MAX_COMMAND_BYTES).
     pub fn add<H: Handler<T, S>, T: 'static>(
+        self,
+        permission: Permission,
+        route: Documented<H>,
+    ) -> Self {
+        self.add_route(permission, route, false)
+    }
+
+    /// The same for a route whose bodies can have up to
+    /// [`MAX_BODY_BYTES`](crate::MAX_BODY_BYTES), or whose answers are as large
+    /// ([`LargeAnswers`](crate::LargeAnswers)). The handler must do nothing that takes long
+    /// with one of them, except in [`work_on`](crate::work_on) and
+    /// [`elsewhere`](crate::elsewhere).
+    pub fn add_large<H: Handler<T, S>, T: 'static>(
+        self,
+        permission: Permission,
+        route: Documented<H>,
+    ) -> Self {
+        self.add_route(permission, route, true)
+    }
+
+    fn add_route<H: Handler<T, S>, T: 'static>(
         mut self,
         permission: Permission,
         route: Documented<H>,
+        is_large: bool,
     ) -> Self {
         let Documented {
             mut documentation,
@@ -152,7 +184,7 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         }
         let filter = MethodFilter::try_from(method.clone()).expect("a usual method");
         self.documentation.merge(documentation);
-        self.push(method, path, permission, on(filter, handler))
+        self.push(method, path, permission, on(filter, handler), is_large)
     }
 
     /// `GET /health`. It says that somebody answers, and no more.
@@ -169,13 +201,14 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
             "Clients need a certificate, which says what they may do. A request that is \
              refused is answered with `{\"ok\": false, \"error\": \"...\"}` and a status that \
              fits: 400 if the path, the query or the body is wrong, 403 if the client may \
-             not do this, 413 if the body is too large."
+             not do this, 413 if the body is too large, 503 if \
+             there is no room for it at the moment."
                 .into(),
         );
         let html = page(title, &self.documentation);
         let show = move || std::future::ready(Html(html.clone()));
         let page = get(show).layer(from_fn(sandbox));
-        self.push(Method::GET, DOCS.into(), permission, page)
+        self.push(Method::GET, DOCS.into(), permission, page, false)
     }
 
     fn push(
@@ -184,8 +217,9 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         path: String,
         permission: Permission,
         handler: MethodRouter<S>,
+        is_large: bool,
     ) -> Self {
-        let mut routes = self.added.iter().map(|(route, _)| route);
+        let mut routes = self.added.iter().map(|added| &added.route);
         let last = routes.clone().next_back();
         assert!(
             routes.all(|r| r.method != method || r.path != path),
@@ -200,13 +234,17 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
             path,
             permission,
         };
-        self.added.push((route, handler));
+        self.added.push(Added {
+            route,
+            handler,
+            is_large,
+        });
         self
     }
 
     /// Everything that was added.
     pub fn list(&self) -> Vec<Route> {
-        self.added.iter().map(|(route, _)| route.clone()).collect()
+        self.added.iter().map(|added| added.route.clone()).collect()
     }
 
     /// What `GET /docs` shows, in the form of OpenAPI.
@@ -217,14 +255,15 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     /// Without everything that needs another permission.
     pub(crate) fn only(mut self, permission: Permission) -> Self {
         self.added
-            .retain(|(route, _)| route.permission == permission);
+            .retain(|added| added.route.permission == permission);
         self
     }
 
     pub fn with_state(self, state: S) -> Routes {
-        let with_state = |(route, handler): (_, MethodRouter<S>)| {
-            let handler = handler.with_state(state.clone());
-            (route, handler)
+        let with_state = |added: Added<S>| Added {
+            route: added.route,
+            handler: added.handler.with_state(state.clone()),
+            is_large: added.is_large,
         };
         Routes {
             added: self.added.into_iter().map(with_state).collect(),
@@ -279,9 +318,22 @@ async fn get_health() -> Json<ApiResponse> {
 impl Routes {
     pub(crate) fn into_router(self, guard: Arc<Guard>) -> Router {
         let mut router = Router::new();
-        for (route, handler) in self.added {
+        for Added {
+            route,
+            handler,
+            is_large,
+        } in self.added
+        {
             let needed = (guard.clone(), route.permission);
-            let handler = handler.route_layer(from_fn_with_state(needed, require));
+            let mut handler = handler.route_layer(from_fn_with_state(needed, require));
+            if is_large {
+                // Whoever is slow to receive an answer only holds up their own next one.
+                let places = Places::new(match route.method {
+                    Method::GET => Semaphore::MAX_PERMITS,
+                    _ => guard.limits.large_bodies,
+                });
+                handler = handler.route_layer(Extension(places));
+            }
             router = router.route(&route.path, handler);
         }
         let absent = |status, error: &'static str| {

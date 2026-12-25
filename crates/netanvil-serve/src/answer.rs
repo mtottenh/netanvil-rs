@@ -1,6 +1,6 @@
 //! What all services have in common in what they accept and answer.
 
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::{self, FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
@@ -9,6 +9,9 @@ use axum::Json;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+
+use crate::bodies::work_on;
+use crate::guard::{is_json, NOT_JSON};
 
 /// The answer to a request that asks for nothing but success, and to everyone
 /// that is refused.
@@ -116,16 +119,11 @@ fn invalid(error: impl ToString) -> Refused {
 /// refuses what is not a `T` in the same form as everything else.
 pub struct JsonBody<T>(pub T);
 
-impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
+impl<S: Send + Sync, T: DeserializeOwned + Send + 'static> FromRequest<S> for JsonBody<T> {
     type Rejection = Refused;
 
-    async fn from_request(request: Request, state: &S) -> Result<Self, Refused> {
-        match Json::from_request(request, state).await {
-            Ok(Json(body)) => Ok(Self(body)),
-            Err(e) => Err(Refused::invalid(without_values(&format!(
-                "invalid JSON: {e}"
-            )))),
-        }
+    async fn from_request(request: Request, _: &S) -> Result<Self, Refused> {
+        Self::read(request, |_| None, |value| Ok(Self(value))).await
     }
 }
 
@@ -133,24 +131,27 @@ impl<T: DeserializeOwned> JsonBody<T> {
     /// Read a body for which there may be a better error than what serde says.
     /// `explain` gets JSON that is not a `T`. What it returns must not repeat
     /// secrets.
-    pub async fn read(
+    ///
+    /// `then` gets a `T`. For everything that takes long with a large one: like the rest
+    /// of this, it holds nobody up, see [`work_on`].
+    pub async fn read<R: Send + 'static>(
         request: Request,
-        explain: impl FnOnce(&serde_json::Value) -> Option<String>,
-    ) -> Result<T, Refused> {
-        let (parts, body) = request.into_parts();
-        let request = Request::from_parts(parts.clone(), body);
-        let body = Bytes::from_request(request, &()).await;
-        let body = body.map_err(|e| Refused::invalid(format!("cannot read the body: {e}")))?;
-        let request = Request::from_parts(parts, Body::from(body.clone()));
-        let refused = match Self::from_request(request, &()).await {
-            Ok(Self(value)) => return Ok(value),
-            Err(refused) => refused,
+        explain: impl FnOnce(&serde_json::Value) -> Option<String> + Send + 'static,
+        then: impl FnOnce(T) -> Result<R, Refused> + Send + 'static,
+    ) -> Result<R, Refused> {
+        if !is_json(request.headers()) {
+            return Err(Refused::invalid(NOT_JSON));
+        }
+        let read = move |body: Bytes| {
+            let error = match Json::from_bytes(&body) {
+                Ok(Json(value)) => return then(value),
+                Err(e) => without_values(&format!("invalid JSON: {e}")),
+            };
+            let json = serde_json::from_slice(&body).ok();
+            let explained = json.and_then(|json| explain(&json));
+            Err(Refused::invalid(explained.unwrap_or(error)))
         };
-        // Otherwise only the header with the type is wrong.
-        let is_value = serde_json::from_slice::<T>(&body).is_ok();
-        let json = serde_json::from_slice(&body).ok().filter(|_| !is_value);
-        let explained = json.and_then(|json| explain(&json));
-        Err(explained.map_or(refused, Refused::invalid))
+        work_on(request, read).await?
     }
 }
 
@@ -190,6 +191,8 @@ pub fn without_values(error: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
+
     use super::*;
 
     #[tokio::test]
@@ -201,7 +204,7 @@ mod tests {
                 let old = json.get("old").or(json.get(0))?;
                 Some(format!("it is {old}"))
             };
-            let read = JsonBody::<Vec<u8>>::read(request, explain).await;
+            let read = JsonBody::<Vec<u8>>::read(request, explain, Ok).await;
             read.map_err(|refused| (refused.status.as_u16(), refused.error))
         };
         let json = "application/json";

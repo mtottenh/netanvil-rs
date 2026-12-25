@@ -102,7 +102,7 @@ pub fn routes<C: Controls>(needed: Needed) -> Routes<C> {
         .add(change, route!(put_hold::<C>))
         .add(change, route!(delete_hold::<C>))
         .add(change, route!(put_controller::<C>))
-        .add(change, route!(put_targets::<C>))
+        .add_large(change, route!(put_targets::<C>))
         .add(change, route!(put_headers::<C>))
         .add(change, route!(post_stop::<C>))
 }

@@ -16,11 +16,9 @@ use axum::response::{IntoResponse, Response};
 use crate::access::{Client, Rules};
 use crate::answer::Refused;
 use crate::audit::{is_recorded, Asked};
+use crate::bodies::{is_large, Places, MAX_BODY_BYTES, MAX_COMMAND_BYTES};
 use crate::limits::{Limits, Place};
 use crate::{Audit, Permission};
-
-/// Largest accepted body. A test can contain a plugin.
-pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// How much is received of a larger body, only to say that it is too large.
 const MAX_DISCARDED_BYTES: usize = 2 * MAX_BODY_BYTES;
@@ -77,10 +75,7 @@ impl Guard {
             }
         }
         if has_body(request) && !is_json(headers) {
-            return Err(Refused::new(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "the body has to be JSON, with \"Content-Type: application/json\"",
-            ));
+            return Err(Refused::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, NOT_JSON));
         }
         Ok(())
     }
@@ -131,7 +126,10 @@ fn has_body(request: &Request) -> bool {
         || length.is_some_and(|length| length != "0")
 }
 
-fn is_json(headers: &HeaderMap) -> bool {
+pub(crate) const NOT_JSON: &str =
+    "the body has to be JSON, with \"Content-Type: application/json\"";
+
+pub(crate) fn is_json(headers: &HeaderMap) -> bool {
     let mut types = headers.get_all(header::CONTENT_TYPE).iter();
     let content_type = types.next().and_then(|t| t.to_str().ok()).unwrap_or("");
     let essence = content_type.split(';').next().unwrap_or("").trim();
@@ -236,21 +234,41 @@ pub(crate) async fn absent(guard: Arc<Guard>, mut request: Request, answer: Refu
     }
 }
 
-/// Receive the whole body, so that handlers never wait for a client.
+/// Receive the whole body, so that handlers never wait for a client. A large one gets a
+/// place first, which it then has in its extensions.
 async fn read_body(request: Request, limits: &Limits) -> Result<Request, Refused> {
+    let (mut parts, mut body) = request.into_parts();
+    let places = parts.extensions.get::<Places>();
+    let most = places.map_or(MAX_COMMAND_BYTES, |_| MAX_BODY_BYTES);
     let too_large = || {
-        let message = format!("the body is larger than {MAX_BODY_BYTES} bytes");
+        let message = format!("the body is larger than {most} bytes");
         Refused::new(StatusCode::PAYLOAD_TOO_LARGE, message)
     };
-    let (parts, mut body) = request.into_parts();
     let length = parts.headers.get(header::CONTENT_LENGTH);
     let length = length.and_then(|l| l.to_str().ok()?.parse::<usize>().ok());
-    if length.is_some_and(|length| length > MAX_BODY_BYTES) {
-        // A client that asks first has sent nothing yet.
-        if !parts.headers.get(header::EXPECT).is_some_and(is_continue) {
-            discard(body, limits.body).await;
+    // A client that asks first has sent nothing yet.
+    let asks_first = parts.headers.get(header::EXPECT).is_some_and(is_continue);
+    let place = match places {
+        _ if length.is_some_and(|length| length > most) => Err(too_large()),
+        Some(places) if is_large(HttpBody::size_hint(&body).upper()) => {
+            let peer = parts.extensions.get::<Peer>();
+            let caller = peer.and_then(|peer| peer.client.caller.as_ref().ok());
+            let name = &caller.ok_or_else(Refused::unknown_client)?.who().name;
+            places.wait_for(name, limits.body).await.map(Some)
         }
-        return Err(too_large());
+        _ => Ok(None),
+    };
+    match place {
+        Ok(None) => {}
+        Ok(Some(place)) => {
+            parts.extensions.insert(Arc::new(place));
+        }
+        Err(refused) => {
+            if !asks_first {
+                discard(body, limits.body).await;
+            }
+            return Err(refused);
+        }
     }
     let receive = async {
         let mut received = Vec::with_capacity(length.unwrap_or(0).min(FIRST_BYTES));
@@ -259,7 +277,7 @@ async fn read_body(request: Request, limits: &Limits) -> Result<Request, Refused
                 let message = format!("the body is incomplete: {e}");
                 Some(Refused::new(StatusCode::BAD_REQUEST, message))
             })?;
-            if received.len() + data.len() > MAX_BODY_BYTES {
+            if received.len() + data.len() > most {
                 return Err(None);
             }
             received.extend_from_slice(&data);

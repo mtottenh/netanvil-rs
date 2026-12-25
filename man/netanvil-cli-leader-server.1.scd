@@ -241,7 +241,11 @@ The daemon has a REST-style API on *--listen*:
 
 A request that is refused is answered with _{"ok": false, "error": "..."}_. The status
 is 400 if the path, the query or the body is wrong, 403 if the certificate is not for this, 404 if there is no
-such test, and 409 if it is not running or sends no more requests.
+such test, and 409 if it is not running or sends no more requests. It is 413 if the body
+is too large, which can have up to 64 KiB, and up to 64 MiB and 2,000,000 values if it is
+a test. A program should submit its test again later if the status is 429, as the tests
+that wait for the same person can have up to 128 MiB together, or 503, as only some large
+ones are received at a time.
 
 # FIELDS OF A TEST
 

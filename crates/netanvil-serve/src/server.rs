@@ -48,6 +48,9 @@ impl Service {
     /// How long the body of a request may take.
     pub const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
+    /// How many large bodies a route has or works on at a time, each from another client.
+    pub const LARGE_BODIES: usize = 4;
+
     /// Enough for the head of a usual request. Limits what a client can make the
     /// service keep in memory.
     pub const MAX_HEAD_BYTES: usize = 16 * 1024;

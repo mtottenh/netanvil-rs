@@ -951,7 +951,8 @@ was. `GET /controller` shows the present one.
 The endpoints of a leader daemon are about one of many tests and have an ID in their
 path, so they have handlers of their own: 404 if there is no such test, 409 if it is
 not running or generates no more load. The bodies are the same, and so is the form of a refusal in all services:
-`{"ok": false, "error": "..."}`, from `netanvil-serve`. A body above 64 MiB is refused
+`{"ok": false, "error": "..."}`, from `netanvil-serve`. A body that is
+[too large](#limits-for-large-tests) is refused
 with 413, if possible after the client has sent it, because many clients only look at
 the answer then.
 Who may use them, and from where, is described under [Security](#security).
@@ -1205,7 +1206,7 @@ the service only sees its certificate, and all its users can do the same.
 | Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, a random one of them has to make room for the new one |
 | Head of a request | 16 KiB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
-| Body | Not read before authentication; then 64 MiB within 60 seconds. Never read from clients that can only read something |
+| Body | Not read before authentication; then 64 KiB, or 64 MiB [where one can be large](#limits-for-large-tests), within 60 seconds. Never read from clients that can only read something |
 
 So connections that somebody opens and leaves open keep nobody out. Opening new ones
 all the time still can, if it is fast enough: with *n* places, *r* new connections per
@@ -1225,6 +1226,36 @@ An unproven connection costs about 5 KB. With an unfinished TLS handshake it cos
 without TLS: the client is told at once that it needs it.
 Whoever can send that much can also occupy the CPU or the network of the machine, so
 a service that strangers can reach needs a firewall.
+
+### Limits for large tests
+
+A test can contain a plugin, a body and a long list of targets, so it can have up to
+64 MiB. To read, check and store one of that size takes seconds. An agent and a leader
+answer each other on one thread, and a running test ends if that takes too long, so
+large tests must not get in its way:
+
+- Bodies of `POST /tests`, `POST /test/start`, `POST /cluster/prepare` and
+  `PUT /targets` can have up to 64 MiB, and all others up to 64 KiB. Those commands are
+  read at once and never wait for a large body.
+- Everything that takes long with a large body is done on another thread, which has an
+  ordinary priority. Each of these endpoints works on one body above 256 KiB at a time.
+- For a body above 256 KiB, or one of unknown size, a client needs a place before the
+  service receives it. Each endpoint has 4 places, and one person or program, by the
+  name in the certificate, has at most one of them. So whoever sends slowly keeps out
+  nobody else, and all bodies together have a limited size. Whoever gets no place within
+  60 seconds is refused with 503. The place is kept until the body has been worked on,
+  also if the client hangs up. As agents have places of their own for the tests of
+  leaders, those do not wait for tests that are started by hand.
+- A body can have at most 2,000,000 values: a number of two bytes in a list takes more
+  than ten times as much memory. A plugin in base64 is one value, but as an array of
+  numbers it has one for each byte.
+- `GET /tests/{id}` of a large test gives one person one answer at a time.
+- The waiting tests of one person can have up to 128 MiB together, and count as 4 KiB if
+  they are smaller. Beyond that, `POST /tests` answers 429. One test can always wait.
+
+A leader daemon runs its tests on a thread of their own, which does nothing for the
+clients of the API. Whatever takes long with a file of a test is done without holding
+the state of the queue, so that the scheduler and other clients can go on.
 
 ### What a submitted test may contain
 

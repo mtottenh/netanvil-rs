@@ -18,6 +18,7 @@ pub(crate) struct Limits {
     pub unproven_connections: usize,
     pub unproven: Duration,
     pub body: Duration,
+    pub large_bodies: usize,
 }
 
 impl Default for Limits {
@@ -28,6 +29,7 @@ impl Default for Limits {
             unproven_connections: unproven_connections(descriptor_limit()),
             unproven: Service::PROOF_TIMEOUT,
             body: Service::BODY_TIMEOUT,
+            large_bodies: Service::LARGE_BODIES,
         }
     }
 }

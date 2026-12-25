@@ -359,14 +359,21 @@ impl Agent {
         self.node.lock().unwrap()
     }
 
+    /// Whether this node can run such a test at all. Takes long for a large one, so it is
+    /// up to whoever reads the test to call this, and not to [`start`](Self::start) and
+    /// [`prepare`](Self::prepare).
+    pub fn check(&self, config: &TestConfig) -> Result<(), StartError> {
+        config.validate()?;
+        self.policy.check(config)?;
+        Ok(())
+    }
+
     /// Start a test by hand and wait until it generates load.
     ///
     /// When the wait ends early, because of the timeout or because the client
     /// went away and this future was dropped, nobody knows about the test any
     /// more, so it must not generate load.
     pub async fn start(&self, config: TestConfig) -> Result<(), StartError> {
-        config.validate()?;
-        self.policy.check(&config)?;
         self.wait_until_free().await;
         let load = config.planned_load();
         let launched = self.launch(config, load, None)?;
@@ -388,8 +395,6 @@ impl Agent {
         test: TestRef,
         lease: Duration,
     ) -> Result<(), StartError> {
-        config.validate()?;
-        self.policy.check(&config)?;
         let launched = self.launch(config, load, Some(Owner::new(test, lease)))?;
         let number = launched.number;
         let agent = self.clone();

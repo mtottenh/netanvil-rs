@@ -340,6 +340,12 @@ Apart from the names:
     needed, so the header can be left out. With a plugin, which generates the bodies,
     any number is accepted.
 - Leader and agents have to be of the same release.
+- A test can still have up to 64 MiB, but no more than 2,000,000 values. This concerns
+  a plugin above 2 MB as an array of numbers: write it as base64 text.
+- The waiting tests of one person can have up to 128 MiB together. `POST /tests` answers
+  429 if there are more, and 503 if others are just submitting several large ones. Such
+  a test can be submitted again later. See
+  [the limits](architecture.md#limits-for-large-tests).
 
 #### Gains of a setpoint
 
@@ -386,6 +392,7 @@ they accept and refuse, see [Control API](architecture.md#control-api).
 | `DELETE /tests/{id}` when the load has ended by itself | The test was cancelled, although nothing was missing | No effect, the `action` is `waiting`. A second one cancels the test. The same goes for Ctrl-C and `kill` with `leader` |
 | A second `DELETE /tests/{id}` | No effect | Ends the wait for the last requests. Agents that do not confirm it within 4 seconds count as lost |
 | A method that a path does not have | 405 without a body | 405 with the reason as JSON |
+| A body above 64 KiB, except that of a test and of `PUT /targets` | Accepted up to 64 MiB | 413 |
 
 A script that waits for the end of a test with `GET /status` should go on waiting
 while the state is `starting`, `running` or `draining`, and not wait for `completed`:

@@ -158,6 +158,9 @@ them are but *POST /stop*. In addition, there are:
   *POST /cluster/report*, *POST /cluster/stop*, *POST /cluster/result* -- the commands
   of a leader. They can change with every release.
 
+The body of a test can have up to 64 MiB and 2,000,000 values. The status is 413 if it is
+larger, and 503 if others are just sending several large ones.
+
 # METRICS OPTIONS
 
 *--metrics-port* _PORT_

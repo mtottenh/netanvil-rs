@@ -3,13 +3,13 @@
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_proto::cluster::*;
-use netanvil_serve::{route, without_values, Caller, Permission, Routes};
+use netanvil_serve::{route, without_values, work_on, Caller, Permission, Routes};
 use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -22,7 +22,7 @@ const MAX_LEASE: Duration = Duration::from_secs(3600);
 pub(crate) fn add_to(routes: Routes<Agent>) -> Routes<Agent> {
     let drive = Permission::DriveAgent;
     routes
-        .add(drive, route!(prepare))
+        .add_large(drive, route!(prepare))
         .add(drive, route!(start))
         .add(drive, route!(rate))
         .add(drive, route!(report))
@@ -76,6 +76,39 @@ fn addressed<'a>(node: &'a mut Node, test: &TestRef) -> Result<&'a mut Test, Ref
     }
 }
 
+/// What is in a `prepare` command, if this agent can carry it out.
+fn read_prepare(agent: &Agent, body: &Bytes) -> Result<PrepareRequest, Refused> {
+    // Another version may not have the same fields, so this comes first.
+    #[derive(Deserialize)]
+    struct Version {
+        protocol_version: u32,
+        release: String,
+    }
+    let version: Version = parse(body)?;
+    if version.protocol_version != PROTOCOL_VERSION {
+        return Err(Refused(
+            RefusalCode::VersionMismatch,
+            format!(
+                "the leader (release {}) uses version {} of the cluster protocol, \
+                 this agent (release {RELEASE}) version {PROTOCOL_VERSION}",
+                version.release, version.protocol_version
+            ),
+        ));
+    }
+    let request: PrepareRequest = parse(body)?;
+    agent.check(&request.config).map_err(refused)?;
+    Ok(request)
+}
+
+fn refused(error: StartError) -> Refused {
+    match error {
+        StartError::Busy(with) => Refused(RefusalCode::Busy, format!("busy with {with}")),
+        StartError::Blocked(e) => Refused(RefusalCode::Busy, e),
+        StartError::Rejected(e) => Refused(RefusalCode::Invalid, e),
+        StartError::Failed(e) => Refused(RefusalCode::Other, e),
+    }
+}
+
 /// Load a test and get ready to start it.
 #[utoipa::path(post, path = "/cluster/prepare",
     request_body(content = Object, description = "For a leader of the same version"),
@@ -88,26 +121,11 @@ fn addressed<'a>(node: &'a mut Node, test: &TestRef) -> Result<&'a mut Test, Ref
 async fn prepare(
     State(agent): State<Agent>,
     caller: Caller,
-    body: Bytes,
+    request: Request,
 ) -> Answer<serde_json::Value> {
-    // Another version may not have the same fields, so this comes first.
-    #[derive(Deserialize)]
-    struct Version {
-        protocol_version: u32,
-        release: String,
-    }
-    let version: Version = parse(&body)?;
-    if version.protocol_version != PROTOCOL_VERSION {
-        return Err(Refused(
-            RefusalCode::VersionMismatch,
-            format!(
-                "the leader (release {}) uses version {} of the cluster protocol, \
-                 this agent (release {RELEASE}) version {PROTOCOL_VERSION}",
-                version.release, version.protocol_version
-            ),
-        ));
-    }
-    let request: PrepareRequest = parse(&body)?;
+    let reader = agent.clone();
+    let read = work_on(request, move |body| read_prepare(&reader, &body)).await;
+    let request = read.map_err(|e| Refused(RefusalCode::Other, e.error))??;
     agent.wait_until_free().await;
     {
         // The leader may repeat a request to which it got no answer.
@@ -131,12 +149,7 @@ async fn prepare(
     let lease = Duration::from_millis(request.lease_ms).min(MAX_LEASE);
     agent
         .prepare(request.config, request.planned_load, request.test, lease)
-        .map_err(|e| match e {
-            StartError::Busy(with) => Refused(RefusalCode::Busy, format!("busy with {with}")),
-            StartError::Blocked(e) => Refused(RefusalCode::Busy, e),
-            StartError::Rejected(e) => Refused(RefusalCode::Invalid, e),
-            StartError::Failed(e) => Refused(RefusalCode::Other, e),
-        })?;
+        .map_err(refused)?;
     Ok(done())
 }
 

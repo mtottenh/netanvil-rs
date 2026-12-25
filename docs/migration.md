@@ -438,6 +438,9 @@ These no longer compile:
 - `TestSpec` and the types for its rate are gone. `TestConfig` has the same options, and
   its fields have the names from the table [above](#configurations-and-submitted-tests).
   `TestQueue::enqueue` takes a `TestConfig`, and `enqueue_config` is `enqueue_own`.
+- `netanvil_api::control::ControlApiDoc` and `netanvil_distributed::leader_api::LeaderApiDoc`
+  are gone, and so is `leader_server::handle_prometheus`. The documentation is made from
+  the routes.
 - How threads are assigned to CPUs has moved from `netanvil_core::isolation` to
   `netanvil_core::placement`, and everything about the CPUs themselves to
   `netanvil-topology`. It has types for the numbers of CPUs and for sets of them.

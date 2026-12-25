@@ -36,9 +36,9 @@ pub fn is_layout_chosen() -> bool {
     CHOSEN.lock().unwrap().is_some()
 }
 
-/// How many I/O workers a test with `num_cores` in its configuration runs.
-pub fn worker_count(num_cores: usize) -> usize {
-    match num_cores {
+/// How many I/O workers a test with `cores` in its configuration runs.
+pub fn worker_count(cores: usize) -> usize {
+    match cores {
         0 => default_worker_count(),
         n => n,
     }

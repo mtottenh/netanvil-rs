@@ -12,8 +12,8 @@ use common::run_test;
 use netanvil_core::{GenericTestBuilder, WorkerCommand};
 use netanvil_http::HttpExecutor;
 use netanvil_types::{
-    ConnectionConfig, GenerateError, HttpRequestSpec, RateConfig, RequestContext, RequestGenerator,
-    SchedulerConfig, TestConfig,
+    GenerateError, HttpRequestSpec, RateConfig, RequestContext, RequestGenerator, SchedulerConfig,
+    TestConfig,
 };
 
 // ---------------------------------------------------------------------------
@@ -183,11 +183,8 @@ fn make_config(server: &TestServer, rps: f64, duration: Duration, cores: usize) 
         targets: vec![format!("http://{}/", server.addr)],
         duration,
         rate: RateConfig::Static { rps },
-        num_cores: cores,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
+        cores,
+        timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     }
@@ -204,7 +201,7 @@ fn make_config(server: &TestServer, rps: f64, duration: Duration, cores: usize) 
 fn full_pipeline_generates_load_at_target_rate() {
     let server = start_test_server();
     let mut config = make_config(&server, 200.0, Duration::from_secs(3), 2);
-    config.connections.request_timeout = Some(Duration::from_secs(60));
+    config.timeout = Some(Duration::from_secs(60));
     config.drain_timeout = Some(Duration::from_secs(60));
 
     let result = run_test(config, |_| {
@@ -311,11 +308,8 @@ fn step_rate_changes_throughput() {
                 (Duration::from_secs(2), 300.0),
             ],
         },
-        num_cores: 2,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
+        cores: 2,
+        timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };
@@ -398,11 +392,8 @@ fn error_endpoint_tracks_errors() {
         targets: vec![format!("http://{}/error", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 100.0 },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };
@@ -413,7 +404,7 @@ fn error_endpoint_tracks_errors() {
     .unwrap();
 
     assert!(result.total_requests > 100);
-    // With default error_status_threshold=400, HTTP 500s count as errors
+    // With default error_threshold=400, HTTP 500s count as errors
     assert_eq!(
         result.total_requests, result.total_errors,
         "all requests to /error should be counted as errors: {:?}",
@@ -436,11 +427,8 @@ fn latency_reflects_server_delay() {
         targets: vec![format!("http://{}/delay/50", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };
@@ -490,11 +478,8 @@ fn coordinated_omission_detected_with_intermittent_delays() {
         targets: vec![format!("http://{}/intermittent", server.addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 200.0 },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };
@@ -575,11 +560,8 @@ fn poisson_scheduler_generates_load_at_target_rate() {
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 200.0 },
         scheduler: SchedulerConfig::Poisson { seed: Some(42) },
-        num_cores: 2,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
+        cores: 2,
+        timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };
@@ -613,11 +595,8 @@ fn custom_headers_reach_the_server() {
             ("X-Test-Id".into(), "netanvil-123".into()),
             ("Authorization".into(), "Bearer secret-token".into()),
         ],
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };
@@ -661,11 +640,8 @@ fn http_method_is_configurable() {
         method: "POST".into(),
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };
@@ -694,12 +670,9 @@ fn error_threshold_zero_ignores_http_errors() {
         targets: vec![format!("http://{}/error", server.addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 100.0 },
-        num_cores: 1,
-        error_status_threshold: 0, // only transport errors count
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
+        cores: 1,
+        error_threshold: 0, // only transport errors count
+        timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };
@@ -727,12 +700,9 @@ fn error_threshold_500_only_counts_server_errors() {
         targets: vec![format!("http://{}/not-found", server.addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 100.0 },
-        num_cores: 1,
-        error_status_threshold: 500, // only 5xx count
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
+        cores: 1,
+        error_threshold: 500, // only 5xx count
+        timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };
@@ -760,12 +730,9 @@ fn error_threshold_default_counts_4xx_and_5xx() {
         targets: vec![format!("http://{}/not-found", server.addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 100.0 },
-        num_cores: 1,
-        // error_status_threshold defaults to 400
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
+        cores: 1,
+        // error_threshold defaults to 400
+        timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };

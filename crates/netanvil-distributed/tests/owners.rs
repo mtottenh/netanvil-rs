@@ -12,25 +12,24 @@ use netanvil_certs::ServerFiles;
 use netanvil_distributed::leader_api::{self, LeaderApiState};
 use netanvil_distributed::{
     CancelResult, EnqueueError, LeaderMetricsState, NotSent, QueueConfig, ResultStore, TestId,
-    TestQueue, TestSpec, TestStatus,
+    TestQueue, TestStatus,
 };
 use netanvil_serve::{Access, Audit, Caller, ClientTls, Kind, Permission, Port, Service, Who};
 use netanvil_test_servers::recording;
-use netanvil_types::spec::HIDDEN;
-use netanvil_types::{PluginConfig, PluginType};
+use netanvil_types::{PluginConfig, PluginType, TestConfig, HIDDEN};
 use serde_json::{json, Value};
 use tokio::task::{spawn_blocking, spawn_local, LocalSet};
 use tokio::time::{sleep, timeout};
 
 /// Runs until somebody stops it.
-fn spec() -> TestSpec {
-    let spec = json!({
+fn endless() -> TestConfig {
+    let test = json!({
         "targets": ["http://127.0.0.1:1/"],
         "duration": "300s",
-        "num_cores": 1,
+        "cores": 1,
         "rate": { "type": "Static", "rps": 1 },
     });
-    serde_json::from_value(spec).unwrap()
+    serde_json::from_value(test).unwrap()
 }
 
 fn lua(source: &str) -> Option<PluginConfig> {
@@ -93,9 +92,9 @@ async fn until(queue: &TestQueue, id: &TestId, is_there: impl Fn(TestStatus) -> 
 fn the_queue_itself_knows_who_may_submit_what() {
     let dir = tempfile::tempdir().unwrap();
     let queue = open(dir.path());
-    let with_plugin = || TestSpec {
+    let with_plugin = || TestConfig {
         plugin: lua("function generate(ctx) return { url = 'http://127.0.0.1:1/' } end"),
-        ..spec()
+        ..endless()
     };
     for (kind, plain, plugin) in [
         (Kind::Metrics, false, false),
@@ -105,13 +104,13 @@ fn the_queue_itself_knows_who_may_submit_what() {
         (Kind::Operator, true, true),
     ] {
         let somebody = caller(kind, "x");
-        for (spec, may) in [(spec(), plain), (with_plugin(), plugin)] {
-            let what = format!("{kind}, plugin: {}", spec.plugin.is_some());
+        for (test, may) in [(endless(), plain), (with_plugin(), plugin)] {
+            let what = format!("{kind}, plugin: {}", test.plugin.is_some());
             let before = (
                 queue.list().len(),
                 std::fs::read_dir(dir.path()).unwrap().count(),
             );
-            match queue.enqueue(spec, &somebody) {
+            match queue.enqueue(test, &somebody) {
                 Ok(id) => {
                     assert!(may, "{what}");
                     let owner = queue.get_info(&id).unwrap().submitted_by;
@@ -139,7 +138,7 @@ async fn a_change_needs_the_owner_or_an_operator() {
         let dir = tempfile::tempdir().unwrap();
         let queue = open(dir.path());
         let ann = caller(Kind::Submitter, "ann");
-        let [running, waiting] = [(); 2].map(|()| queue.enqueue(spec(), &ann).unwrap());
+        let [running, waiting] = [(); 2].map(|()| queue.enqueue(endless(), &ann).unwrap());
         let (agent, _listener) = silent_agent();
         run(&queue, &agent);
         until(&queue, &running, |s| s == TestStatus::Running).await;
@@ -204,7 +203,7 @@ async fn a_signal_is_for_any_test_but_not_from_anybody() {
         let dir = tempfile::tempdir().unwrap();
         let queue = open(dir.path());
         let ann = caller(Kind::Submitter, "ann");
-        let id = queue.enqueue(spec(), &ann).unwrap();
+        let id = queue.enqueue(endless(), &ann).unwrap();
         let (agent, _listener) = silent_agent();
         run(&queue, &agent);
         until(&queue, &id, |s| s == TestStatus::Running).await;
@@ -228,7 +227,7 @@ async fn a_test_remembers_who_has_done_what() {
         let ann = caller(Kind::Submitter, "ann");
         let olga = caller(Kind::Operator, "olga");
         let program = caller(Kind::Signal, "monitoring");
-        let id = queue.enqueue(spec(), &ann).unwrap();
+        let id = queue.enqueue(endless(), &ann).unwrap();
         run(&queue, &agent());
         until(&queue, &id, |s| s == TestStatus::Running).await;
 
@@ -273,7 +272,7 @@ fn nobody_loses_a_result_to_the_many_tests_of_somebody_else() {
     let open = || TestQueue::new(ResultStore::open(dir.path(), 5).unwrap());
     let queue = open();
     let cancelled = |by: &Caller| {
-        let id = queue.enqueue(spec(), by).unwrap();
+        let id = queue.enqueue(endless(), by).unwrap();
         assert_eq!(queue.cancel(&id, by), Ok(CancelResult::Cancelled));
         id
     };
@@ -294,7 +293,7 @@ async fn a_test_remembers_only_so_many_changes() {
         let dir = tempfile::tempdir().unwrap();
         let queue = open(dir.path());
         let ann = caller(Kind::Submitter, "ann");
-        let id = queue.enqueue(spec(), &ann).unwrap();
+        let id = queue.enqueue(endless(), &ann).unwrap();
         let (agent, _listener) = silent_agent();
         run(&queue, &agent);
         until(&queue, &id, |s| s == TestStatus::Running).await;
@@ -326,7 +325,7 @@ async fn a_test_remembers_only_so_many_changes() {
             push(name).unwrap();
         }
         assert_eq!(changes().1, 152);
-        let another = queue.enqueue(spec(), &ann).unwrap();
+        let another = queue.enqueue(endless(), &ann).unwrap();
         queue.cancel(&id, &ann).unwrap();
         until(&queue, &another, |s| s == TestStatus::Running).await;
         let long = "x".repeat(100_000);
@@ -401,7 +400,7 @@ fn a_test_without_an_owner_is_for_operators() {
 fn a_restarted_leader_knows_whose_tests_are_waiting() {
     let dir = tempfile::tempdir().unwrap();
     let id = open(dir.path())
-        .enqueue(spec(), &caller(Kind::Submitter, "ann"))
+        .enqueue(endless(), &caller(Kind::Submitter, "ann"))
         .unwrap();
     let queue = open(dir.path());
     assert!(queue.cancel(&id, &caller(Kind::Submitter, "bob")).is_err());
@@ -486,14 +485,14 @@ async fn only_the_owner_and_operators_see_what_a_test_sends() {
             "headers": [["x-key", "word-in-header"]],
             "body": "word-in-body",
             "duration": "300s",
-            "num_cores": 1,
+            "cores": 1,
             "rate": { "type": "Static", "rps": 20 },
         });
         let running = ann.submit(&addr, plain).await;
-        let scripted = TestSpec {
+        let scripted = TestConfig {
             // Lua quotes what it does not understand.
             plugin: lua("x = 'word-in-plugin' y word_in_error"),
-            ..spec()
+            ..endless()
         };
         let failing = operator.submit(&addr, json!(&scripted)).await;
         let waits = async {
@@ -564,13 +563,13 @@ async fn an_error_in_a_result_is_only_for_whoever_sees_the_plugin() {
         let dir = tempfile::tempdir().unwrap();
         let queue = open(dir.path());
         run(&queue, &agent());
-        let spec = TestSpec {
+        let test = TestConfig {
             plugin: lua("function generate(ctx) return { url = 'http://127.0.0.1:1/' } end"),
-            duration: "1s".into(),
-            ..spec()
+            duration: Duration::from_secs(1),
+            ..endless()
         };
         let olga = caller(Kind::Operator, "olga");
-        let id = queue.enqueue(spec, &olga).unwrap();
+        let id = queue.enqueue(test, &olga).unwrap();
         until(&queue, &id, TestStatus::is_final).await;
         let file = dir.path().join(format!("{id}.json"));
         let mut entry: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -611,7 +610,7 @@ async fn no_test_comes_from_a_certificate_that_has_been_revoked() {
         let (files, revoked) = (ann.0, ann.1.who().serial.clone());
         let submit = move || {
             let mut stream = testing::connect(&addr, &*files, Duration::from_secs(20));
-            let body = json!(spec()).to_string();
+            let body = json!(endless()).to_string();
             testing::begin(&mut stream, "POST /tests", body.len());
             (stream, body)
         };
@@ -655,7 +654,7 @@ async fn each_change_is_in_the_audit_log_once() {
         let olga = Client::new(Kind::Operator, "olga");
         let program = Client::new(Kind::Signal, "monitoring");
         let viewer = Client::new(Kind::Viewer, "v");
-        let id = ann.submit(&addr, json!(spec())).await;
+        let id = ann.submit(&addr, json!(endless())).await;
         until(&queue, &id, |s| s == TestStatus::Running).await;
         let of_test = |what: &str| format!("/tests/{id}{what}");
         let own = "control_own_tests";

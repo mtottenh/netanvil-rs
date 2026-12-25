@@ -201,7 +201,7 @@ fn config(target: &str) -> TestConfig {
         targets: vec![format!("http://{target}/")],
         duration: 60 * SECOND,
         rate: RateConfig::Static { rps: 1.0 },
-        num_cores: 1,
+        cores: 1,
         control_interval: SECOND,
         ..Default::default()
     }

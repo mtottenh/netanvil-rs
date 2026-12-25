@@ -9,13 +9,14 @@ use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
 use netanvil_distributed::{
     CancelResult, DistributedCoordinator, HttpNodeClient, LeaderMetricsState, NodeClient, NotSent,
-    QueueConfig, ResultStore, TestId, TestInfo, TestQueue, TestSpec, TestStatus,
+    QueueConfig, ResultStore, TestId, TestInfo, TestQueue, TestStatus,
 };
 use netanvil_proto::cluster::TestRef;
 use netanvil_serve::{Caller, ClientTls, Kind, Port};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
-    PluginConfig, PluginType, RateConfig, ResponseSignalConfig, SubmissionPolicy, TestConfig,
+    MetricsSource, PluginConfig, PluginType, RateConfig, ResponseSignalConfig, SubmissionPolicy,
+    TestConfig,
 };
 
 /// Every test has a spinning timer thread at real-time priority. If there are few
@@ -122,7 +123,7 @@ fn config(server: &Recording, rate: RateConfig) -> TestConfig {
         targets: vec![format!("http://{}/", server.addr)],
         duration: Duration::from_secs(5),
         rate,
-        num_cores: 1,
+        cores: 1,
         control_interval: Duration::from_secs(1),
         ..Default::default()
     }
@@ -160,9 +161,7 @@ fn a_test_can_begin_with_a_pause() {
     let (a, b) = (start_agent(1), start_agent(1));
     let leader = start_leader(&[&a, &b]);
     let rate = steps(&[(0, 0.0), (2, 40.0)]);
-    let id = leader
-        .enqueue_config(config(&server, rate), "pause".into())
-        .unwrap();
+    let id = leader.enqueue_own(config(&server, rate)).unwrap();
     let info = wait_for(&leader, &id);
     assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
     let result = leader.get_result(&id).unwrap();
@@ -183,9 +182,7 @@ fn agents_with_a_tiny_share_take_part() {
     let rate = RateConfig::Static {
         rps: netanvil_types::MIN_RPS,
     };
-    let id = leader
-        .enqueue_config(config(&server, rate), "share".into())
-        .unwrap();
+    let id = leader.enqueue_own(config(&server, rate)).unwrap();
     let info = wait_for(&leader, &id);
     assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
     let result = leader.get_result(&id).unwrap();
@@ -197,13 +194,13 @@ fn a_test_that_every_agent_rejects_has_failed() {
     let _alone = alone();
     let (a, b) = (start_agent(1), start_agent(1));
     let leader = start_leader(&[&a, &b]);
-    let spec: TestSpec = serde_json::from_str(
+    let test: TestConfig = serde_json::from_str(
         r#"{"targets": ["udp://no-such-host.invalid:80"], "duration": "5s",
             "rate": {"type": "Static", "rps": 10},
             "protocol": {"type": "Udp", "payload_hex": "00", "expect_response": true}}"#,
     )
     .unwrap();
-    let id = leader.enqueue(spec, &operator()).unwrap();
+    let id = leader.enqueue(test, &operator()).unwrap();
     let info = wait_for(&leader, &id);
     assert_eq!(info.status, TestStatus::Failed);
     let error = info.error.unwrap();
@@ -238,7 +235,7 @@ fn a_test_that_one_agent_rejects_is_stopped_on_the_others() {
         duration: Duration::from_secs(300),
         ..config(&server, RateConfig::Static { rps: 10.0 })
     };
-    let id = leader.enqueue_config(long, "one busy".into()).unwrap();
+    let id = leader.enqueue_own(long).unwrap();
     let info = wait_for(&leader, &id);
     assert_eq!(info.status, TestStatus::Failed);
     let error = info.error.unwrap();
@@ -262,7 +259,7 @@ fn a_test_without_agents_has_failed() {
     let server = recording::http();
     let leader = start_leader(&[]);
     let id = leader
-        .enqueue_config(config(&server, RateConfig::Static { rps: 1.0 }), "".into())
+        .enqueue_own(config(&server, RateConfig::Static { rps: 1.0 }))
         .unwrap();
     let info = wait_for(&leader, &id);
     assert_eq!(info.status, TestStatus::Failed);
@@ -301,11 +298,11 @@ fn queued_tests_run_one_after_another() {
                 duration: Duration::from_secs(2),
                 drain_timeout: Some(Duration::from_secs(2)),
                 rate: RateConfig::Static { rps: 20.0 },
-                num_cores: 1,
+                cores: 1,
                 control_interval: Duration::from_secs(1),
                 ..Default::default()
             };
-            leader.enqueue_config(test, String::new()).unwrap()
+            leader.enqueue_own(test).unwrap()
         })
         .collect();
     for id in &ids {
@@ -386,15 +383,12 @@ fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
             targets: vec![format!("http://{silent}/")],
             duration: Duration::from_secs(600),
             drain_timeout: Some(Duration::from_secs(90)),
-            connections: netanvil_types::ConnectionConfig {
-                request_timeout: Some(Duration::from_secs(120)),
-                ..Default::default()
-            },
+            timeout: Some(Duration::from_secs(120)),
             ..next.clone()
         };
-        let first = leader.enqueue_config(first, "first".into()).unwrap();
+        let first = leader.enqueue_own(first).unwrap();
         let later = next.clone();
-        let mut next = leader.enqueue_config(next, "next".into()).unwrap();
+        let mut next = leader.enqueue_own(next).unwrap();
         let has_sent = |id| {
             let progress = leader.get_progress(id);
             progress.is_some_and(|p| p.counts.requests + p.window.in_flight.unwrap_or(0) > 0)
@@ -440,7 +434,7 @@ fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
             thread.join().unwrap();
             leader = open_queue(dir.path());
             kill = Some(run_until_killed(&leader, &[&agent]).0);
-            next = leader.enqueue_config(later, "next".into()).unwrap();
+            next = leader.enqueue_own(later).unwrap();
         }
         let info = wait_for(&leader, &next);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
@@ -461,8 +455,8 @@ fn a_test_does_not_contain_requests_of_the_previous_one() {
     let (first, second) = (recording::http(), recording::http());
     let busy = config(&first, RateConfig::Static { rps: 400.0 });
     let calm = config(&second, RateConfig::Static { rps: 4.0 });
-    let busy = leader.enqueue_config(busy, "busy".into()).unwrap();
-    let calm = leader.enqueue_config(calm, "calm".into()).unwrap();
+    let busy = leader.enqueue_own(busy).unwrap();
+    let calm = leader.enqueue_own(calm).unwrap();
     assert_eq!(wait_for(&leader, &busy).status, TestStatus::Completed);
     assert!(leader.get_result(&busy).unwrap().total_requests > 1000);
     let mut looks = 0;
@@ -497,7 +491,7 @@ fn loading_a_plugin_does_not_take_time_from_the_test() {
         )),
         ..config(&server, RateConfig::Static { rps: 50.0 })
     };
-    let id = leader.enqueue_config(test, "slow".into()).unwrap();
+    let id = leader.enqueue_own(test).unwrap();
     let info = wait_for(&leader, &id);
     assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
     let result = leader.get_result(&id).unwrap();
@@ -519,10 +513,10 @@ fn a_few_requests_have_the_rate_that_was_asked_for() {
         let test = TestConfig {
             max_requests: Some(3),
             // As many as each agent has.
-            num_cores: 0,
+            cores: 0,
             ..config(&server, RateConfig::Static { rps: 2.0 })
         };
-        let id = leader.enqueue_config(test, "few".into()).unwrap();
+        let id = leader.enqueue_own(test).unwrap();
         let info = wait_for(&leader, &id);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
         let result = leader.get_result(&id).unwrap();
@@ -552,11 +546,11 @@ fn a_test_that_generates_nothing_has_failed_and_can_be_stopped_early() {
     };
     let endless = TestConfig {
         duration: Duration::from_secs(300),
-        autostop_threshold: Some(100),
+        max_errors: Some(100),
         ..broken.clone()
     };
     for test in [broken, endless] {
-        let id = leader.enqueue_config(test, "broken".into()).unwrap();
+        let id = leader.enqueue_own(test).unwrap();
         let info = wait_for(&leader, &id);
         assert_eq!(info.status, TestStatus::Failed);
         let error = info.error.unwrap();
@@ -576,7 +570,7 @@ fn a_cancelled_test_keeps_its_result() {
         duration: Duration::from_secs(300),
         ..config(&server, RateConfig::Static { rps: 50.0 })
     };
-    let id = leader.enqueue_config(long, "long".into()).unwrap();
+    let id = leader.enqueue_own(long).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     while server.requests().len() < 50 {
         assert!(Instant::now() < deadline);
@@ -603,11 +597,11 @@ fn a_cancelled_test_keeps_its_result() {
     assert_eq!((state_of(&a), state_of(&b)), ("idle".into(), "idle".into()));
 }
 
-fn spec(server: &Recording) -> TestSpec {
+fn submitted(server: &Recording) -> TestConfig {
     serde_json::from_value(serde_json::json!({
         "targets": [format!("http://{}/", server.addr)],
         "duration": "1s",
-        "num_cores": 1,
+        "cores": 1,
         "drain_timeout": "3s",
         "max_in_flight": 5,
         "rate": { "type": "Static", "rps": 50 },
@@ -622,7 +616,7 @@ fn a_restarted_leader_continues_with_the_queue() {
     let dir = tempfile::tempdir().unwrap();
     let before = open_queue(dir.path());
     let ids: Vec<TestId> = (0..3)
-        .map(|_| before.enqueue(spec(&server), &operator()).unwrap())
+        .map(|_| before.enqueue(submitted(&server), &operator()).unwrap())
         .collect();
     before.cancel(&ids[1], &operator()).unwrap();
     drop(before);
@@ -657,12 +651,12 @@ fn a_restarted_leader_frees_the_agents_from_its_interrupted_test() {
     let agent = start_agent(1);
     let dir = tempfile::tempdir().unwrap();
     let before = open_queue(dir.path());
-    let endless = TestSpec {
-        duration: "300s".into(),
-        ..spec(&server)
+    let endless = TestConfig {
+        duration: Duration::from_secs(300),
+        ..submitted(&server)
     };
     let first = before.enqueue(endless, &operator()).unwrap();
-    let second = before.enqueue(spec(&server), &operator()).unwrap();
+    let second = before.enqueue(submitted(&server), &operator()).unwrap();
     let (kill, thread) = run_until_killed(&before, &[&agent]);
     let deadline = Instant::now() + Duration::from_secs(30);
     while server.requests().is_empty() {
@@ -688,13 +682,19 @@ fn a_restarted_leader_checks_queued_tests_again() {
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let before = open_queue(dir.path());
-    let polls = TestSpec {
-        external_metrics_url: Some("http://127.0.0.1:1/".into()),
-        external_metrics_field: Some("load".into()),
-        ..spec(&server)
-    };
-    let polls = before.enqueue(polls, &operator()).unwrap();
-    let plain = before.enqueue(spec(&server), &operator()).unwrap();
+    let polls = before
+        .enqueue(
+            TestConfig {
+                external_metrics: Some(MetricsSource {
+                    url: "http://127.0.0.1:1/".into(),
+                    field: "load".into(),
+                }),
+                ..submitted(&server)
+            },
+            &operator(),
+        )
+        .unwrap();
+    let plain = before.enqueue(submitted(&server), &operator()).unwrap();
     drop(before);
 
     let store = ResultStore::open(dir.path(), 10).unwrap();
@@ -712,7 +712,7 @@ fn passwords_are_used_but_not_stored() {
     let _alone = alone();
     let server = recording::redis();
     let dir = tempfile::tempdir().unwrap();
-    let spec = || TestSpec {
+    let with_password = || TestConfig {
         targets: vec![format!("redis://{}", server.addr)],
         protocol: Some(
             serde_json::from_value(serde_json::json!({
@@ -720,10 +720,11 @@ fn passwords_are_used_but_not_stored() {
             }))
             .unwrap(),
         ),
-        ..spec(&server)
+        ..submitted(&server)
     };
     let queue = open_queue(dir.path());
-    let ids = [spec(), spec()].map(|spec| queue.enqueue(spec, &operator()).unwrap());
+    let ids =
+        [with_password(), with_password()].map(|test| queue.enqueue(test, &operator()).unwrap());
     let stored = std::fs::read_dir(dir.path()).unwrap();
     let stored: Vec<_> = stored
         .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
@@ -738,10 +739,10 @@ fn passwords_are_used_but_not_stored() {
     assert!(info.error.unwrap().contains("submit the test again"));
 
     // The answer of the API can be submitted by mistake.
-    let returned = queue.get_entry(&ids[0]).unwrap().spec;
+    let returned = queue.get_entry(&ids[0]).unwrap().config;
     assert!(queue.enqueue(returned, &operator()).is_err());
 
-    let id = queue.enqueue(spec(), &operator()).unwrap();
+    let id = queue.enqueue(with_password(), &operator()).unwrap();
     run_scheduler(&queue, &[&start_agent(1)]);
     let info = wait_for(&queue, &id);
     assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
@@ -761,11 +762,15 @@ fn the_leader_judges_the_result_of_all_agents() {
     run_scheduler(&queue, &[&start_agent(1), &start_agent(1)]);
     // Each agent alone sends about 25.
     for (criterion, passed) in [("requests >= 40", true), ("requests < 40", false)] {
-        let test = TestSpec {
-            criteria: vec![criterion.parse().unwrap()],
-            ..spec(&server)
-        };
-        let id = queue.enqueue(test, &operator()).unwrap();
+        let id = queue
+            .enqueue(
+                TestConfig {
+                    criteria: vec![criterion.parse().unwrap()],
+                    ..submitted(&server)
+                },
+                &operator(),
+            )
+            .unwrap();
         let info = wait_for(&queue, &id);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
         let result = queue.get_result(&id).unwrap();
@@ -782,7 +787,7 @@ fn a_running_test_is_stored_as_running() {
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let leader = open_queue(dir.path());
-    let id = leader.enqueue(spec(&server), &operator()).unwrap();
+    let id = leader.enqueue(submitted(&server), &operator()).unwrap();
     run_scheduler(&leader, &[&start_agent(1)]);
     let deadline = Instant::now() + Duration::from_secs(30);
     while leader.get_info(&id).unwrap().status != TestStatus::Running {
@@ -804,7 +809,7 @@ fn a_test_that_cannot_be_stored_is_not_accepted() {
     let leader = open_queue(&results);
     std::fs::remove_dir_all(&results).unwrap();
     let error = leader
-        .enqueue(spec(&recording::http()), &operator())
+        .enqueue(submitted(&recording::http()), &operator())
         .unwrap_err();
     assert!(error.to_string().contains("cannot store"), "{error}");
     assert!(leader.list().is_empty());
@@ -826,15 +831,15 @@ fn a_test_whose_start_cannot_be_stored_is_not_started() {
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let leader = open_queue(dir.path());
-    let first = leader.enqueue(spec(&server), &operator()).unwrap();
-    let second = leader.enqueue(spec(&server), &operator()).unwrap();
+    let first = leader.enqueue(submitted(&server), &operator()).unwrap();
+    let second = leader.enqueue(submitted(&server), &operator()).unwrap();
     fill_disk(dir.path(), &first);
     run_scheduler(&leader, &[&start_agent(1)]);
     let info = wait_for(&leader, &first);
     assert_eq!(info.status, TestStatus::Failed);
     assert!(info.error.unwrap().contains("not started"));
     assert!(info.not_stored.is_some());
-    assert!(leader.get_entry(&first).unwrap().spec.duration == "1s");
+    assert!(leader.get_entry(&first).unwrap().config.duration == Duration::from_secs(1));
     // The others do not have to suffer from that.
     let info = wait_for(&leader, &second);
     assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
@@ -850,7 +855,7 @@ fn a_cancelled_test_does_not_run_later_whether_that_can_be_stored_or_not() {
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let leader = open_queue(dir.path());
-    let id = leader.enqueue(spec(&server), &operator()).unwrap();
+    let id = leader.enqueue(submitted(&server), &operator()).unwrap();
     fill_disk(dir.path(), &id);
     let cancelled = leader.cancel(&id, &operator());
     assert_eq!(cancelled, Ok(CancelResult::Cancelled));
@@ -864,7 +869,7 @@ fn a_cancelled_test_does_not_run_later_whether_that_can_be_stored_or_not() {
     assert!(ids(&open_queue(dir.path())).is_empty());
 
     // Its file can neither be replaced nor removed.
-    let id = leader.enqueue(spec(&server), &operator()).unwrap();
+    let id = leader.enqueue(submitted(&server), &operator()).unwrap();
     let file = dir.path().join(format!("{id}.json"));
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
@@ -883,7 +888,7 @@ fn an_interrupted_test_has_failed_even_if_that_cannot_be_stored() {
     let dir = tempfile::tempdir().unwrap();
     let before = open_queue(dir.path());
     let id = before
-        .enqueue(spec(&recording::http()), &operator())
+        .enqueue(submitted(&recording::http()), &operator())
         .unwrap();
     drop(before);
     let path = dir.path().join(format!("{id}.json"));
@@ -926,11 +931,10 @@ fn the_metrics_url_of_a_submitted_test_is_used() {
     let server = recording::http();
     let leader = start_leader(&[&start_agent(1), &start_agent(1)]);
     let (url, polls) = metrics_server(90.0);
-    let mut spec = serde_json::to_value(spec(&server)).unwrap();
-    spec["duration"] = "10s".into();
-    spec["external_metrics_url"] = url.into();
-    spec["external_metrics_field"] = "load".into();
-    spec["rate"] = serde_json::json!({
+    let mut test = serde_json::to_value(submitted(&server)).unwrap();
+    test["duration"] = "10s".into();
+    test["external_metrics"] = serde_json::json!({"url": url, "field": "load"});
+    test["rate"] = serde_json::json!({
         "type": "Adaptive",
         "bounds": { "min_rps": 10.0, "max_rps": 100.0 },
         "initial_rps": 100.0,
@@ -938,7 +942,7 @@ fn the_metrics_url_of_a_submitted_test_is_used() {
                           "metric": { "name": "load" }, "threshold": 50.0 }],
     });
     let id = leader
-        .enqueue(serde_json::from_value(spec).unwrap(), &operator())
+        .enqueue(serde_json::from_value(test).unwrap(), &operator())
         .unwrap();
     let info = wait_for(&leader, &id);
     assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
@@ -972,7 +976,7 @@ fn response_signals_and_throughput_reach_the_leader() {
         )),
         ..config(&recording::http(), RateConfig::Static { rps: 50.0 })
     };
-    let id = leader.enqueue_config(test, "signals".into()).unwrap();
+    let id = leader.enqueue_own(test).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     let window = loop {
         assert!(Instant::now() < deadline);
@@ -1004,7 +1008,7 @@ fn a_cancelled_test_takes_no_changes_from_then_on() {
         targets: vec!["http://127.0.0.1:1/".into()],
         ..Default::default()
     };
-    let id = queue.enqueue_config(test, "test".into()).unwrap();
+    let id = queue.enqueue_own(test).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1035,7 +1039,7 @@ fn the_id_of_a_test_does_not_hide_that_somebody_else_uses_an_agent() {
     let agent = start_agent(1);
     let queue = start_leader(&[&agent]);
     let run = || {
-        let id = queue.enqueue(spec(&server), &operator()).unwrap();
+        let id = queue.enqueue(submitted(&server), &operator()).unwrap();
         let info = wait_for(&queue, &id);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
         let mut warnings = queue.get_result(&id).unwrap().nodes.remove(0).warnings;
@@ -1080,7 +1084,7 @@ fn a_leader_notices_that_somebody_else_uses_its_certificate() {
     let thief = open_queue(&dir.path().join("thief"));
     run_scheduler(&thief, &[&agent]);
     let run = |queue: &TestQueue| {
-        let id = queue.enqueue(spec(&server), &operator()).unwrap();
+        let id = queue.enqueue(submitted(&server), &operator()).unwrap();
         let info = wait_for(queue, &id);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
         let mut result = queue.get_result(&id).unwrap();

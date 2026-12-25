@@ -13,10 +13,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::Json;
 use netanvil_core::TestResult;
+use netanvil_types::old_format::explain_test;
 use netanvil_types::{NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig};
 
 use netanvil_api::control::{self, Controls, Needed, Purpose, RunningTest};
@@ -267,8 +268,9 @@ async fn post_test_start(
     State(state): State<Agent>,
     caller: Caller,
     ClientAddress(address): ClientAddress,
-    JsonBody(config): JsonBody<TestConfig>,
+    request: Request,
 ) -> Result<Json<ApiResponse>, Refused> {
+    let config: TestConfig = JsonBody::read(request, explain_test).await?;
     let leader = caller.who();
     tracing::info!(
         leader = %leader.name,

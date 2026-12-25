@@ -13,7 +13,7 @@ fn js_plugins_need_permission() {
         };
         prepare(TestConfig {
             targets: vec!["http://127.0.0.1:9".into()],
-            num_cores: 1,
+            cores: 1,
             plugin: Some(PluginConfig {
                 plugin_type,
                 source: source.into(),

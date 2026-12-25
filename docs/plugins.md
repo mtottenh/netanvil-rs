@@ -425,8 +425,8 @@ Every core runs its own instance of the plugin, with these limits:
 
 | Limit | Default | Allowed | CLI option | In the test configuration |
 |-------|---------|---------|------------|---------------------------|
-| Loading: running the script, `init`, `response_config`, `configure` | 10 s | up to 60 s | `--plugin-load-timeout` | `plugin.limits.load_timeout_ms` |
-| One call of `generate`, `on_response` or `update_targets` (not for hybrid plugins, where there are none) | 1 s | up to 10 s | `--plugin-call-timeout` | `plugin.limits.call_timeout_ms` |
+| Loading: running the script, `init`, `response_config`, `configure` | 10 s | up to 60 s | `--plugin-load-timeout` | `plugin.limits.load_timeout` |
+| One call of `generate`, `on_response` or `update_targets` (not for hybrid plugins, where there are none) | 1 s | up to 10 s | `--plugin-call-timeout` | `plugin.limits.call_timeout` |
 | Memory of the instance | 128 MiB | 16 to 2048 MiB | `--plugin-memory` | `plugin.limits.memory_mb` |
 
 The operator of an agent can lower what tests may ask for with
@@ -663,7 +663,7 @@ with the certificate of an `operator`.
 In a test for a leader daemon (`POST /tests`), `source` is the file in Base64, and
 `plugin_type` is `Hybrid`, `Lua`, `Rhai`, `Wasm` or `Js`:
 
-```json TestSpec
+```json TestConfig
 {
   "targets": ["http://api.example.com"],
   "duration": "60s",
@@ -671,7 +671,7 @@ In a test for a leader daemon (`POST /tests`), `source` is the file in Base64, a
   "plugin": {
     "plugin_type": "Rhai",
     "source": "Zm4gZ2VuZXJhdGUoY3R4KSB7ICN7IHVybDogdGFyZ2V0c1swXSB9IH0=",
-    "limits": { "call_timeout_ms": 500 }
+    "limits": { "call_timeout": "500ms" }
   }
 }
 ```

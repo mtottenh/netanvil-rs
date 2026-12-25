@@ -11,7 +11,7 @@ use netanvil_core::WorkerCommand;
 use netanvil_runner::Hooks;
 use netanvil_serve::Access;
 use netanvil_types::{
-    MetricsSource, NetAnvilError, PluginType, ProtocolConfig, RateConfig, TestConfig, TestSpec,
+    MetricsSource, NetAnvilError, PluginType, ProtocolConfig, RateConfig, TestConfig,
 };
 
 use crate::access::{self, Certificates};
@@ -21,14 +21,14 @@ use crate::output::{self, note, Failure, OutputArgs, Progress};
 use crate::parsing::format_bandwidth;
 
 pub fn run(
-    spec: TestSpec,
+    config: TestConfig,
     cpus: CpuArgs,
     output: OutputArgs,
     api_port: Option<u16>,
     certs: Option<PathBuf>,
 ) -> Result<ExitCode, Failure> {
-    let (config, api) = check(spec, api_port, certs)?;
-    cpus.apply(config.num_cores).map_err(Failure::usage)?;
+    let (config, api) = check(config, api_port, certs)?;
+    cpus.apply(config.cores).map_err(Failure::usage)?;
     let interrupts = Interrupts::start(
         output.format,
         "interrupted; the test ended at once, without a result",
@@ -100,11 +100,10 @@ pub fn run(
 /// What can be checked before anything is started. Also returns what the control API
 /// needs, if there is one.
 pub(crate) fn check(
-    spec: TestSpec,
+    config: TestConfig,
     api_port: Option<u16>,
     certs: Option<PathBuf>,
 ) -> Result<(TestConfig, Option<(u16, Access)>), Failure> {
-    let config = spec.into_config().map_err(Failure::usage)?;
     // Below, an error would not name the option.
     if let Some(source) = &config.external_metrics {
         MetricsSource::parse_for_node(&source.url)
@@ -183,7 +182,7 @@ fn describe(config: &TestConfig) {
         }
     };
 
-    let bw_desc = match config.bandwidth_limit_bps {
+    let bw_desc = match config.bandwidth {
         Some(bps) => format!(", bandwidth: {}", format_bandwidth(bps)),
         None => String::new(),
     };
@@ -191,7 +190,7 @@ fn describe(config: &TestConfig) {
         "Running load test: {} target(s), {rate_desc}, {:?} duration, {} cores{bw_desc}\n",
         config.targets.len(),
         config.duration,
-        match config.num_cores {
+        match config.cores {
             0 => "auto".to_string(),
             cores => cores.to_string(),
         },

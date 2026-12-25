@@ -336,7 +336,7 @@ fn autotuning_ends_on_queues() {
 /// is lost for a while.
 #[test]
 fn the_recommended_gains_are_steady() {
-    let gains = json!({ "kp": 0.05, "ki": 0.005 });
+    let gains = json!({ "kp": 0.05, "ki_per_s": 0.005 });
     let mut queue = RequestQueue::pool(1);
     queue.servers = during(900.0, 1200.0, 10.0, 20.0);
     let config = by_default(setpoint(json!("LatencyP99"), 200.0, gains));

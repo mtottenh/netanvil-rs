@@ -57,7 +57,7 @@ impl TestConfig {
         let mut requests = due_until(self.duration);
         if let Some(limit) = self.max_requests {
             // Those of the warmup do not count towards the limit.
-            let warmup = due_until(self.warmup_duration.unwrap_or_default());
+            let warmup = due_until(self.warmup.unwrap_or_default());
             requests = requests.min(warmup + limit as f64);
         }
         let started = steps.iter().filter(|(offset, _)| *offset < self.duration);
@@ -181,7 +181,7 @@ mod tests {
         let config = TestConfig {
             rate: RateConfig::Static { rps: 100.0 },
             duration: Duration::from_secs(600),
-            warmup_duration: Some(Duration::from_secs(10)),
+            warmup: Some(Duration::from_secs(10)),
             max_requests: Some(500),
             ..Default::default()
         };
@@ -191,10 +191,10 @@ mod tests {
 
     #[test]
     fn an_adaptive_test_could_use_its_highest_rate() {
-        let rate: RateConfig = serde_json::from_value(serde_json::json!({ "Adaptive": {
+        let rate: RateConfig = serde_json::from_value(serde_json::json!({ "type": "Adaptive",
             "bounds": serde_json::to_value(BoundsConfig { min_rps: 10.0, max_rps: 500.0 }).unwrap(),
             "constraints": Vec::<ConstraintConfig>::new(),
-        }}))
+        }))
         .unwrap();
         let load = planned(rate, 120).share(0.5);
         assert_eq!((load.peak_rps, load.busiest_minute), (250.0, 15_000.0));
@@ -225,7 +225,7 @@ mod tests {
             .fold(due_until(MINUTE), f64::max);
         let mut requests = due_until(config.duration);
         if let Some(limit) = config.max_requests {
-            let warmup = due_until(config.warmup_duration.unwrap_or_default());
+            let warmup = due_until(config.warmup.unwrap_or_default());
             requests = requests.min(warmup + limit as f64);
         }
         let started = steps.iter().filter(|(offset, _)| *offset < config.duration);
@@ -267,7 +267,7 @@ mod tests {
                     steps: steps.clone(),
                 },
                 duration: Duration::from_millis(1 + below(300_000)),
-                warmup_duration: (below(2) == 0).then(|| Duration::from_secs(below(100))),
+                warmup: (below(2) == 0).then(|| Duration::from_secs(below(100))),
                 max_requests: (below(4) == 0).then(|| below(1_000_000)),
                 ..Default::default()
             };

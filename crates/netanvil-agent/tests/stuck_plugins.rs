@@ -60,15 +60,15 @@ impl Agent {
             targets: vec!["http://127.0.0.1:9".into()],
             duration: Duration::from_secs(2),
             rate: RateConfig::Static { rps: 10.0 },
-            num_cores: 1,
+            cores: 1,
             control_interval: Duration::from_secs(1),
             drain_timeout: Some(Duration::ZERO),
             plugin: Some(PluginConfig {
                 plugin_type: PluginType::Lua,
                 source: script.into(),
                 limits: PluginLimits {
-                    load_timeout_ms: 1000,
-                    call_timeout_ms: 100,
+                    load_timeout: Duration::from_millis(1000),
+                    call_timeout: Duration::from_millis(100),
                     ..Default::default()
                 },
             }),

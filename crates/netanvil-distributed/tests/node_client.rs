@@ -38,7 +38,7 @@ fn for_seconds(seconds: u64, target: &str) -> TestConfig {
         targets: vec![target.to_string()],
         duration: Duration::from_secs(seconds),
         rate: RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
+        cores: 1,
         control_interval: Duration::from_secs(1),
         ..Default::default()
     }

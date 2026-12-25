@@ -432,7 +432,7 @@ fn a_leader_and_an_agent_need_their_own_certificates() {
 
 /// The others have no decisions to record in a control trace.
 fn adaptive_rate() -> Value {
-    json!({"Adaptive": {
+    json!({ "type": "Adaptive",
         "bounds": {"min_rps": 20.0, "max_rps": 50.0},
         "constraints": [{
             "type": "Threshold",
@@ -440,7 +440,7 @@ fn adaptive_rate() -> Value {
             "metric": "ErrorRate",
             "threshold": 50.0,
         }],
-    }})
+    })
 }
 
 #[test]
@@ -453,7 +453,7 @@ fn a_test_cannot_choose_files_of_an_agent() {
         duration: Duration::from_millis(2500),
         control_interval: Duration::from_secs(1),
         rate: serde_json::from_value(adaptive_rate()).unwrap(),
-        num_cores: 1,
+        cores: 1,
         event_log: event_log.map(|dir| EventLogOutput {
             output_dir: dir.into(),
             sample_rate: 1.0,
@@ -528,9 +528,7 @@ fn a_test_cannot_choose_files_of_a_leader() {
     let operator = client(Kind::Operator);
     let traced = |name: &str| {
         let mut spec = submission();
-        // A submission has the same fields, but the type is one of them.
-        spec["rate"] = adaptive_rate()["Adaptive"].take();
-        spec["rate"]["type"] = "Adaptive".into();
+        spec["rate"] = adaptive_rate();
         spec["control_trace"] = name.into();
         spec
     };
@@ -552,8 +550,7 @@ fn a_test_cannot_choose_files_of_a_leader() {
     assert!(refused(&addr, &traced(outside)));
     assert!(refused(&addr, &traced("name")));
     let mut metrics = submission();
-    metrics["external_metrics_url"] = "http://127.0.0.1:1/".into();
-    metrics["external_metrics_field"] = "load".into();
+    metrics["external_metrics"] = json!({"url": "http://127.0.0.1:1/", "field": "load"});
     assert!(!refused(&addr, &metrics));
     drop(leader);
 
@@ -1236,7 +1233,7 @@ fn an_agent_uses_the_certificates_in_a_test() {
         targets: vec![format!("https://localhost:{}/", target.port())],
         duration: Duration::from_secs(1),
         rate: netanvil_types::RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
+        cores: 1,
         tls_client: Some(tls),
         ..Default::default()
     };
@@ -1332,9 +1329,9 @@ fn a_submitted_test_can_have_certificates_for_its_target() {
         "targets": [format!("https://localhost:{}/", target.port())],
         "duration": "1s",
         "rate": {"type": "Static", "rps": 50.0},
-        "num_cores": 1,
+        "cores": 1,
         "tracked_response_headers": ["X-Cache"],
-        "md5_check_enabled": true,
+        "check_md5": true,
         "tls_client": {
             "ca_cert": read(&files.trusted),
             "client_cert": read(&files.certificate),

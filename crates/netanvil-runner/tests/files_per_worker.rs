@@ -28,7 +28,7 @@ fn each_worker_needs_at_most_four_files() {
             targets: vec!["http://127.0.0.1:1/".into()],
             duration: Duration::from_millis(100),
             rate: RateConfig::Static { rps: 0.0 },
-            num_cores: workers,
+            cores: workers,
             spin,
             ..Default::default()
         };

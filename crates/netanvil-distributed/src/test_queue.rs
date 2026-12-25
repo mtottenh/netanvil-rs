@@ -1,6 +1,6 @@
 //! Sequential test queue for the leader daemon.
 //!
-//! Maintains a queue of test specs, executes them one at a time via
+//! Maintains a queue of tests, executes them one at a time via
 //! `DistributedCoordinator`, and stores results to the `ResultStore`.
 
 use std::collections::VecDeque;
@@ -24,7 +24,7 @@ use crate::coordinator::{
 use crate::leader_server::LeaderMetricsState;
 use crate::result_store::{in_excess, ResultStore, StoredTestEntry, StoredTestResult};
 use crate::signal::HttpSignalPoller;
-use crate::test_info::{plugin_sha256, TestId, TestInfo, TestSpec, TestStatus};
+use crate::test_info::{plugin_sha256, TestId, TestInfo, TestStatus};
 
 /// Shared state for the test queue, accessible from the HTTP server
 /// and the scheduler.
@@ -56,8 +56,8 @@ struct QueueInner {
 struct QueueEntry {
     info: TestInfo,
     config: TestConfig,
-    /// What is stored, without secrets. Tests without a spec are not stored.
-    spec: Option<TestSpec>,
+    /// `config` without secrets, which is stored. Without it, the test is not.
+    to_store: Option<TestConfig>,
     number: u64,
 }
 
@@ -65,7 +65,7 @@ impl QueueEntry {
     fn stored(&self, result: Option<StoredTestResult>) -> Option<StoredTestEntry> {
         Some(StoredTestEntry {
             info: self.info.clone(),
-            spec: self.spec.clone()?,
+            config: self.to_store.clone()?,
             result,
             number: self.number,
             ended: None,
@@ -76,7 +76,7 @@ impl QueueEntry {
 /// What is left of a test that is only in memory.
 struct Finished {
     info: TestInfo,
-    spec: Option<TestSpec>,
+    config: Option<TestConfig>,
     result: Option<StoredTestResult>,
     number: u64,
 }
@@ -160,13 +160,13 @@ impl TestQueue {
                 continue;
             };
             let error = if entry.info.status == TestStatus::Queued {
-                match checked_config(entry.spec.clone(), &policy) {
+                match checked(entry.config.clone(), &policy) {
                     Ok(config) => {
                         tracing::info!(test_id = %info.id, "the test is still queued");
                         pending.push_back(QueueEntry {
                             info,
                             config,
-                            spec: Some(entry.spec),
+                            to_store: Some(entry.config),
                             number: entry.number,
                         });
                         continue;
@@ -184,7 +184,7 @@ impl TestQueue {
             if entry.info.not_stored.is_some() {
                 unstored.push(Finished {
                     info: entry.info,
-                    spec: Some(entry.spec),
+                    config: Some(entry.config),
                     result: None,
                     number: entry.number,
                 });
@@ -213,54 +213,48 @@ impl TestQueue {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Enqueue a test from a `TestSpec` (API path), which then belongs to whoever
-    /// has submitted it. Fails without queueing anything when they may not do that,
-    /// or when the spec is not a valid test or cannot be stored.
-    pub fn enqueue(&self, mut spec: TestSpec, by: &Caller) -> Result<TestId, EnqueueError> {
+    /// Enqueue a test that somebody has submitted, and to whom it then belongs. Fails
+    /// without queueing anything when they may not do that, or when the test is not
+    /// valid or cannot be stored.
+    pub fn enqueue(&self, config: TestConfig, by: &Caller) -> Result<TestId, EnqueueError> {
         by.require(Permission::SubmitTest)?;
-        if spec.plugin.is_some() {
+        if config.plugin.is_some() {
             by.require(Permission::SubmitPlugin)?;
         }
-        let config = checked_config(spec.clone(), &self.policy).map_err(EnqueueError::Invalid)?;
+        let config = checked(config, &self.policy).map_err(EnqueueError::Invalid)?;
         // From here on, only the configuration in memory has them.
-        spec.withhold_secrets();
-        let summary = spec.summary();
-        self.enqueue_inner(config, summary, Some((spec, by)))
+        let mut to_store = config.clone();
+        to_store.withhold_secrets();
+        self.enqueue_inner(config, Some((to_store, by)))
     }
 
-    /// Enqueue a test from a pre-built `TestConfig` (one-shot CLI path). It belongs
-    /// to nobody but this process. Fails without queueing anything when the
-    /// configuration is not valid.
-    pub fn enqueue_config(
-        &self,
-        config: TestConfig,
-        summary: String,
-    ) -> Result<TestId, EnqueueError> {
+    /// Enqueue a test of the user of this process, which is not stored and belongs to
+    /// nobody but this process. Fails without queueing anything when it is not valid.
+    pub fn enqueue_own(&self, config: TestConfig) -> Result<TestId, EnqueueError> {
         config
             .validate()
             .map_err(|e| EnqueueError::Invalid(e.to_string()))?;
-        self.enqueue_inner(config, summary, None)
+        self.enqueue_inner(config, None)
     }
 
     fn enqueue_inner(
         &self,
         config: TestConfig,
-        summary: String,
-        submitted: Option<(TestSpec, &Caller)>,
+        submitted: Option<(TestConfig, &Caller)>,
     ) -> Result<TestId, EnqueueError> {
         let mut inner = self.lock();
         let id = std::iter::repeat_with(TestId::generate)
             .find(|id| inner.info(id).is_none())
             .expect("endless");
-        let (spec, by) = submitted.unzip();
+        let (to_store, by) = submitted.unzip();
         let entry = QueueEntry {
             info: TestInfo {
                 submitted_by: by.map(|by| by.who().clone()),
-                plugin_sha256: spec.as_ref().and_then(plugin_sha256),
-                ..TestInfo::queued(id.clone(), summary)
+                plugin_sha256: to_store.as_ref().and_then(plugin_sha256),
+                ..TestInfo::queued(id.clone(), config.summary())
             },
             config,
-            spec,
+            to_store,
             number: inner.next_number,
         };
         // First, so that a test which the client knows of is never forgotten.
@@ -305,7 +299,7 @@ impl TestQueue {
         match inner.unstored(id) {
             Some(test) => Some(StoredTestEntry {
                 info: test.info.clone(),
-                spec: test.spec.clone()?,
+                config: test.config.clone()?,
                 result: test.result.clone(),
                 number: test.number,
                 ended: None,
@@ -428,12 +422,12 @@ impl TestQueue {
         Ok(inner.cancel(id, Some(by.who())))
     }
 
-    /// Cancel a test of this process, from [`enqueue_config`](Self::enqueue_config).
+    /// Cancel a test of this process, from [`enqueue_own`](Self::enqueue_own).
     pub fn cancel_own(&self, id: &TestId) -> CancelResult {
         let mut inner = self.lock();
         let waiting = inner.pending.iter();
         let mut open = waiting.chain(inner.running.iter().map(|r| &r.entry));
-        match open.any(|e| e.info.id == *id && e.spec.is_none()) {
+        match open.any(|e| e.info.id == *id && e.to_store.is_none()) {
             true => inner.cancel(id, None),
             false => CancelResult::NotFound,
         }
@@ -465,7 +459,7 @@ impl TestQueue {
                     return;
                 }
                 let next = inner.pending.front();
-                next.map(|e| (e.info.id.clone(), e.config.clone(), e.spec.is_some()))
+                next.map(|e| (e.info.id.clone(), e.config.clone(), e.to_store.is_some()))
             };
             match next {
                 Some((id, mut test, submitted)) => {
@@ -836,7 +830,7 @@ impl QueueInner {
         entry.info.not_stored = stored.as_ref().err().map(|e| e.why.clone());
         self.unstored.push(Finished {
             info: entry.info,
-            spec: entry.spec,
+            config: entry.to_store,
             result,
             number: entry.number,
         });
@@ -876,13 +870,12 @@ fn save_final(store: &mut ResultStore, entry: &mut StoredTestEntry) -> Result<()
     Err(NotStored { why, can_run_again })
 }
 
-fn checked_config(mut spec: TestSpec, policy: &SubmissionPolicy) -> Result<TestConfig, String> {
-    if spec.lacks_secrets() {
+fn checked(mut config: TestConfig, policy: &SubmissionPolicy) -> Result<TestConfig, String> {
+    if config.lacks_secrets() {
         return Err(
             "the password or private key of this test was not stored; submit the test again".into(),
         );
     }
-    let config = spec.into_config().map_err(|e| e.to_string())?;
     config.validate().map_err(|e| e.to_string())?;
     policy.check(&config).map_err(|e| e.to_string())?;
     Ok(config)
@@ -931,7 +924,7 @@ mod tests {
             panic!("a mistake");
         });
         request.join().unwrap_err();
-        let id = queue.enqueue_config(config(), String::new()).unwrap();
+        let id = queue.enqueue_own(config()).unwrap();
         assert_eq!(queue.cancel_own(&id), CancelResult::Cancelled);
     }
 
@@ -1048,9 +1041,9 @@ mod tests {
     /// A queue with a test that is running. Its load may be over already.
     fn with_running(is_ending: bool) -> (TestQueue, TestId) {
         let dir = tempfile::tempdir().unwrap();
-        // This test has no spec, so nothing of it is stored.
+        // It is a test of this process, so nothing of it is stored.
         let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
-        let id = queue.enqueue_config(config(), String::new()).unwrap();
+        let id = queue.enqueue_own(config()).unwrap();
         let mut inner = queue.lock();
         inner.running = Some(RunningTest {
             entry: inner.take_first(&id).unwrap(),
@@ -1068,13 +1061,13 @@ mod tests {
     }
 
     fn submit(queue: &TestQueue, by: &Caller) -> TestId {
-        let spec = serde_json::json!({
+        let test = serde_json::json!({
             "targets": ["http://127.0.0.1:1/"],
             "duration": "1s",
             "rate": { "type": "Static", "rps": 1.0 },
         });
-        let spec = serde_json::from_value(spec).unwrap();
-        queue.enqueue(spec, by).unwrap()
+        let test = serde_json::from_value(test).unwrap();
+        queue.enqueue(test, by).unwrap()
     }
 
     /// Within a second, their times do not say which of them ended last.

@@ -8,11 +8,14 @@
 //! A stored test is accepted. In a request, the old format is an error, which
 //! [shows the same test](explain_test) in the current one.
 
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
 use crate::config::{RateConfig, TestConfig};
 use crate::error::{NetAnvilError, Result};
-use crate::parse::parse_duration;
+use crate::parse::{format_duration, parse_duration};
 use crate::target::public_part;
 
 /// Every field of the two forms, and where it is now.
@@ -23,8 +26,8 @@ const FIELDS: &[(&str, &str)] = &[
     ("rate", "/rate"),
     ("headers", "/headers"),
     ("body", "/body"),
-    ("num_cores", "/num_cores"),
-    ("error_status_threshold", "/error_status_threshold"),
+    ("num_cores", "/cores"),
+    ("error_status_threshold", "/error_threshold"),
     ("scheduler", "/scheduler"),
     ("http_version", "/http_version"),
     ("protocol", "/protocol"),
@@ -33,34 +36,31 @@ const FIELDS: &[(&str, &str)] = &[
     ("external_metrics_field", "/external_metrics/field"),
     ("response_signal_headers", "/response_signal_headers"),
     ("max_requests", "/max_requests"),
-    ("autostop_threshold", "/autostop_threshold"),
-    ("refusestop_threshold", "/refusestop_threshold"),
-    ("target_bytes", "/target_bytes"),
-    ("graceful_shutdown", "/graceful_shutdown"),
+    ("autostop_threshold", "/max_errors"),
+    ("refusestop_threshold", "/max_refused"),
+    ("target_bytes", "/max_bytes"),
+    ("graceful_shutdown", NO_DRAIN),
     ("spin", "/spin"),
     ("drain_timeout", "/drain_timeout"),
     ("control_interval", "/control_interval"),
-    ("warmup_duration", "/warmup_duration"),
+    ("warmup_duration", "/warmup"),
     ("health_sample_rate", "/health_sample_rate"),
     ("control_trace", "/control_trace"),
-    ("bandwidth_limit_bps", "/bandwidth_limit_bps"),
+    ("bandwidth_limit_bps", "/bandwidth"),
     ("tls_client", "/tls_client"),
     ("tracked_response_headers", "/tracked_response_headers"),
-    ("md5_check_enabled", "/md5_check_enabled"),
+    ("md5_check_enabled", "/check_md5"),
     ("event_log", "/event_log"),
     ("criteria", "/criteria"),
     // As `POST /tests` had them.
-    ("timeout", "/connections/request_timeout"),
+    ("timeout", "/timeout"),
     ("connect_timeout", "/connections/connect_timeout"),
     ("connection_policy", "/connections/connection_policy"),
     ("dns_mode", "/connections/dns_mode"),
     ("max_connections", MAX_CONNECTIONS),
-    ("max_in_flight", "/connections/max_in_flight_per_core"),
+    ("max_in_flight", "/max_in_flight"),
     // As `POST /test/start` had them.
-    (
-        "connections.request_timeout",
-        "/connections/request_timeout",
-    ),
+    ("connections.request_timeout", "/timeout"),
     (
         "connections.connect_timeout",
         "/connections/connect_timeout",
@@ -71,22 +71,30 @@ const FIELDS: &[(&str, &str)] = &[
     ),
     ("connections.dns_mode", "/connections/dns_mode"),
     ("connections.max_connections_per_core", MAX_CONNECTIONS),
-    (
-        "connections.max_in_flight_per_core",
-        "/connections/max_in_flight_per_core",
-    ),
+    ("connections.max_in_flight_per_core", "/max_in_flight"),
 ];
 
-const MAX_CONNECTIONS: &str = "/connections/max_connections_per_core";
+const MAX_CONNECTIONS: &str = "/connections/max_connections";
+
+/// If this was `false`, nobody waited for requests in flight. Now a drain timeout of 0
+/// says so.
+const NO_DRAIN: &str = "";
 
 /// Where the current form has durations.
 const DURATIONS: &[&str] = &[
     "/duration",
     "/control_interval",
-    "/warmup_duration",
+    "/warmup",
     "/drain_timeout",
-    "/connections/request_timeout",
+    "/timeout",
     "/connections/connect_timeout",
+    "/protocol/loss_timeout",
+];
+
+/// Limits of a plugin, which were numbers.
+const MILLISECONDS: &[(&str, &str)] = &[
+    ("load_timeout_ms", "load_timeout"),
+    ("call_timeout_ms", "call_timeout"),
 ];
 
 /// What 0.1.36 always wrote as `connections.max_connections_per_core` if nobody had
@@ -94,7 +102,21 @@ const DURATIONS: &[&str] = &[
 const NO_LIMIT_CHOSEN: u64 = 100;
 
 /// What stands for a value that is not repeated.
-const PLACEHOLDER: &str = "[fill in]";
+pub(crate) const PLACEHOLDER: &str = "[fill in]";
+
+/// The limit on a request in `POST /tests` if there was none. The default of UDP and
+/// DNS is shorter today.
+const DEFAULT_TIMEOUT: &str = "30s";
+
+/// What a constraint did by default when its external metric was missing.
+const DEFAULT_ON_MISSING: &str = "Ignore";
+
+/// Why manual gains of the old form are refused in requests.
+pub const OLD_GAINS: &str = "the gains `ki` and `kd` are now `ki_per_s` and `kd_s`, and all \
+    gains have other units than in release 0.1.36, so its values must be converted or left out \
+    (see the migration guide)";
+
+const OLD_TRACKING_GAIN: &str = "`tracking_gain` does not exist any more, leave it out";
 
 /// Read a test in one of the old forms. An error can repeat values of the test.
 pub fn read_test(old: &Value) -> Result<TestConfig> {
@@ -124,6 +146,9 @@ pub fn read_test(old: &Value) -> Result<TestConfig> {
             return Err(invalid(format!("`{name}` is there twice")));
         }
         seen.push(path);
+        if *path == NO_DRAIN {
+            continue;
+        }
         // Everywhere the same as if the field was missing.
         if !value.is_null() {
             let value = match *path {
@@ -134,8 +159,25 @@ pub fn read_test(old: &Value) -> Result<TestConfig> {
             *place(&mut new, path) = value;
         }
     }
+    if !seen.contains(&"/timeout") {
+        new["timeout"] = DEFAULT_TIMEOUT.into();
+    }
+    match old.get("graceful_shutdown") {
+        Some(Value::Bool(false)) => new["drain_timeout"] = "0s".into(),
+        None | Some(Value::Null | Value::Bool(true)) => {}
+        Some(_) => return Err(invalid("graceful_shutdown: neither true nor false")),
+    }
     for path in DURATIONS {
         translate_duration(new.pointer_mut(path))?;
+    }
+    if let Some(Value::Object(limits)) = new.pointer_mut("/plugin/limits") {
+        for (old, new) in MILLISECONDS {
+            if let Some(value) = limits.remove(*old) {
+                let millis = value.as_u64().ok_or_else(|| invalid(*old))?;
+                let duration = format_duration(Duration::from_millis(millis));
+                limits.insert(new.to_string(), duration.into());
+            }
+        }
     }
     parse(new)
 }
@@ -147,8 +189,18 @@ pub fn read_rate(old: &Value) -> Result<RateConfig> {
 
 /// If this is a test in an old form, an explanation with the same test in the
 /// current one. It does not repeat what may be secret, or long.
+///
+/// Also if only the gains are old, which must not be taken for new ones.
 pub fn explain_test(old: &Value) -> Option<String> {
-    let mut new = to_json(&read_test(old).ok()?);
+    let mut old = old.clone();
+    let gains = old.get_mut("rate").map(leave_out_gains).unwrap_or_default();
+    if !gains.are_certainly_old() && is_current::<TestConfig>(&old) {
+        return None;
+    }
+    let Ok(test) = read_test(&old) else {
+        return gains.without_a_test();
+    };
+    let mut new = to_json(&test);
     let withheld = withhold(&mut new);
     let fill_in = match withheld.is_empty() {
         true => String::new(),
@@ -158,17 +210,120 @@ pub fn explain_test(old: &Value) -> Option<String> {
         ),
     };
     Some(format!(
-        "this is the format of release 0.1.36 and older{fill_in}. The same test in the current \
-         format: {new}"
+        "this is the format of release 0.1.36 and older{fill_in}{}. The same test in the \
+         current format: {new}",
+        gains.appended()
     ))
 }
 
 /// [`explain_test`] for a configuration of the rate.
 pub fn explain_rate(old: &Value) -> Option<String> {
-    let new = to_json(&read_rate(old).ok()?);
+    let mut old = old.clone();
+    let gains = leave_out_gains(&mut old);
+    if !gains.are_certainly_old() && is_current::<RateConfig>(&old) {
+        return None;
+    }
+    let Ok(rate) = read_rate(&old) else {
+        return gains.without_a_test();
+    };
+    let new = to_json(&rate);
     Some(format!(
-        "this is the format of release 0.1.36 and older. The same rate in the current format: {new}"
+        "this is the format of release 0.1.36 and older{}. The same rate in the current \
+         format: {new}",
+        gains.appended()
     ))
+}
+
+/// Whether `json` is in the current form, apart from fields that are there twice, which
+/// a [`Value`] cannot show, and `null` where a value is needed. The error about these is
+/// better than an explanation of the old one.
+fn is_current<T: DeserializeOwned>(json: &Value) -> bool {
+    fn without_null(json: &Value) -> Value {
+        match json {
+            Value::Object(fields) => {
+                let given = fields.iter().filter(|(_, value)| !value.is_null());
+                let given = given.map(|(name, value)| (name.clone(), without_null(value)));
+                Value::Object(given.collect())
+            }
+            Value::Array(items) => items.iter().map(without_null).collect(),
+            other => other.clone(),
+        }
+    }
+    parse::<T>(without_null(json)).is_ok()
+}
+
+/// Gains and their settings that were left out of a rate.
+#[derive(Default)]
+struct OldGains {
+    /// `ki` or `kd`, with or without `kp`.
+    old: bool,
+    /// `kp` without another one, which looks the same in the current form.
+    only_kp: bool,
+    tracking: bool,
+}
+
+/// Release 0.1.36 took `kp`, `ki` and `kd` in JSON without a word, and tuned its own
+/// gains. So the same test is one without them.
+fn leave_out_gains(rate: &mut Value) -> OldGains {
+    let fields = match rate.get("type") {
+        Some(_) => Some(rate),
+        None => rate.get_mut("Adaptive"),
+    };
+    let mut found = OldGains::default();
+    for constraint in fields.into_iter().flat_map(|f| list(f, "constraints")) {
+        if let Some(Value::Object(gains)) = constraint.get_mut("gains") {
+            let old = are_old(gains);
+            let only_kp = !old && !are_new(gains) && gains.contains_key("kp");
+            if old || only_kp {
+                ignore_manual(gains);
+            }
+            found.old |= old;
+            found.only_kp |= only_kp;
+        }
+        let constraint = constraint.as_object_mut();
+        found.tracking |= constraint.is_some_and(|c| c.remove("tracking_gain").is_some());
+    }
+    found
+}
+
+impl OldGains {
+    fn are_certainly_old(&self) -> bool {
+        self.old || self.tracking
+    }
+
+    /// For JSON that is not in the old form otherwise.
+    fn without_a_test(&self) -> Option<String> {
+        self.are_certainly_old().then(|| self.notes().join("; "))
+    }
+
+    fn appended(&self) -> String {
+        self.notes().iter().map(|n| format!("; {n}")).collect()
+    }
+
+    fn notes(&self) -> Vec<&'static str> {
+        let notes = [
+            (self.old || self.only_kp, OLD_GAINS),
+            (self.tracking, OLD_TRACKING_GAIN),
+        ];
+        let notes = notes.into_iter().filter(|(is_there, _)| *is_there);
+        notes.map(|(_, note)| note).collect()
+    }
+}
+
+fn are_old(gains: &Map<String, Value>) -> bool {
+    ["ki", "kd"].iter().any(|name| gains.contains_key(*name))
+}
+
+fn are_new(gains: &Map<String, Value>) -> bool {
+    let names = ["ki_per_s", "kd_s"];
+    names.iter().any(|name| gains.contains_key(*name))
+}
+
+/// What 0.1.36 did with them. It took the settings of its own tuning beside them.
+fn ignore_manual(gains: &mut Map<String, Value>) {
+    for name in ["kp", "ki", "kd"] {
+        gains.remove(name);
+    }
 }
 
 fn translate_rate(old: &Value) -> Result<Value> {
@@ -212,13 +367,32 @@ fn translate_rate(old: &Value) -> Result<Value> {
     }
     for constraint in list(&mut fields, "constraints") {
         translate_duration(constraint.pointer_mut("/gains/autotune_duration"))?;
-        // It was written with every setpoint. The controller does not need it any
-        // more.
-        if let Some(constraint) = constraint.as_object_mut() {
-            constraint.remove("tracking_gain");
+        let Some(constraint) = constraint.as_object_mut() else {
+            continue;
+        };
+        // 0.1.36 wrote it with every setpoint, and ignored gains that were given.
+        // Development versions wrote gains in the units of today.
+        let by_0_1_36 = constraint.remove("tracking_gain").is_some();
+        if let Some(Value::Object(gains)) = constraint.get_mut("gains") {
+            if by_0_1_36 {
+                ignore_manual(gains);
+            }
+            for (old, new) in [("ki", "ki_per_s"), ("kd", "kd_s")] {
+                if let Some(value) = gains.remove(old) {
+                    gains.insert(new.into(), value);
+                }
+            }
+        }
+        if let Some(Value::Object(metric)) = constraint.get_mut("metric") {
+            let on_missing = metric.entry("on_missing");
+            on_missing.or_insert_with(|| DEFAULT_ON_MISSING.into());
         }
     }
-    Ok(json!({ kind: fields }))
+    let object = fields
+        .as_object_mut()
+        .ok_or_else(|| invalid("rate: not an object"))?;
+    object.insert("type".into(), kind.into());
+    Ok(fields)
 }
 
 fn list<'a>(fields: &'a mut Value, name: &str) -> impl Iterator<Item = &'a mut Value> {
@@ -226,13 +400,15 @@ fn list<'a>(fields: &'a mut Value, name: &str) -> impl Iterator<Item = &'a mut V
     list.into_iter().flatten()
 }
 
-/// `POST /tests` had durations as text.
+/// `POST /tests` had durations as text, and the other form as seconds and nanoseconds.
 fn translate_duration(value: Option<&mut Value>) -> Result<()> {
     if let Some(value) = value {
-        if let Some(text) = value.as_str() {
-            let duration = parse_duration(text).map_err(|e| invalid(e.to_string()))?;
-            *value = to_json(&duration);
-        }
+        let duration = match &*value {
+            Value::Null => return Ok(()),
+            Value::String(text) => parse_duration(text).map_err(|e| invalid(e.to_string()))?,
+            other => parse(other.clone())?,
+        };
+        *value = format_duration(duration).into();
     }
     Ok(())
 }
@@ -325,7 +501,7 @@ fn to_json(value: &impl serde::Serialize) -> Value {
     serde_json::to_value(value).expect("can always be written as JSON")
 }
 
-fn parse<T: serde::de::DeserializeOwned>(json: Value) -> Result<T> {
+fn parse<T: DeserializeOwned>(json: Value) -> Result<T> {
     serde_json::from_value(json).map_err(|e| invalid(e.to_string()))
 }
 

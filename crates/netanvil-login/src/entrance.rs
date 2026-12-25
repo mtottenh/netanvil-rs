@@ -87,7 +87,8 @@ impl Entrance {
     /// Do this again and again for as long as somebody uses it, and write the result to the
     /// log. See [`Files::READ_AGAIN`].
     pub fn keep_fresh(self: &Arc<Self>) -> std::io::Result<()> {
-        let who = "this leader".to_string();
+        // The rest of the leader has files of its own.
+        let who = "the API of this leader".to_string();
         netanvil_certs::keep_fresh(self, |entrance| &entrance.0.looks, Self::refresh, who)
     }
 

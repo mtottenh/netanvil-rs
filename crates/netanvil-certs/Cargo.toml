@@ -23,3 +23,6 @@ thiserror = { workspace = true }
 time = { version = "0.3", features = ["std"] }
 tracing = { workspace = true }
 x509-parser = { version = "0.16", features = ["verify"] }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }

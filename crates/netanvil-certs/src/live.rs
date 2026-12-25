@@ -193,8 +193,20 @@ impl<C: PartialEq, V> Part<C, V> {
 
 /// The looks at files that a thread does again and again. Without them, nobody would notice
 /// any more what was revoked.
-#[derive(Default)]
-pub struct Looks(Mutex<Looking>);
+pub struct Looks {
+    looking: Mutex<Looking>,
+    /// How long one may take.
+    longest: Duration,
+}
+
+impl Default for Looks {
+    fn default() -> Self {
+        Self {
+            looking: Mutex::default(),
+            longest: Files::LONGEST_LOOK,
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Looking {
@@ -215,14 +227,15 @@ const ENDED_BY_AN_ERROR: &str = "cannot look at its files any more because of an
                                  program, and has to be started again";
 
 impl Looking {
-    /// Whether a look has not ended for too long `now`, or nobody looks any more.
-    fn check(self, now: Instant) -> Result<(), String> {
+    /// Whether a look has not ended for longer than the `longest` one `now`, or nobody looks
+    /// any more.
+    fn check(self, now: Instant, longest: Duration) -> Result<(), String> {
         let since = match self {
             Self::Since(began) => now.saturating_duration_since(began),
             Self::Failed => return Err(ENDED_BY_AN_ERROR.into()),
             Self::Unwatched | Self::Waits => return Ok(()),
         };
-        match since > Files::LONGEST_LOOK {
+        match since > longest {
             false => Ok(()),
             true => Err(format!(
                 "has not been able to look at its files for {} seconds, so nobody knows what was \
@@ -236,7 +249,8 @@ impl Looking {
 impl Looks {
     /// Each change is one value, so it is whole also if the program has failed elsewhere.
     fn looking(&self) -> MutexGuard<'_, Looking> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        let looking = self.looking.lock();
+        looking.unwrap_or_else(PoisonError::into_inner)
     }
 
     /// From now on, a thread looks again and again.
@@ -274,13 +288,13 @@ impl Looks {
 
     /// Whether a look has not ended for too long `now`, or nobody looks any more.
     pub fn check(&self, now: Instant) -> Result<(), String> {
-        self.looking().check(now)
+        self.looking().check(now, self.longest)
     }
 
     /// As if a look had begun as long ago as nobody may look.
     #[cfg(any(test, feature = "testing"))]
     pub fn miss(&self) {
-        let long_ago = Instant::now().checked_sub(Files::LONGEST_LOOK + Duration::from_secs(1));
+        let long_ago = Instant::now().checked_sub(self.longest + Duration::from_secs(1));
         let long_ago = long_ago.expect("a machine that has run for more than 2 minutes");
         *self.looking() = Looking::Since(long_ago);
     }
@@ -301,7 +315,7 @@ impl Watch {
     /// What to say about these looks `now`, if anything.
     fn look(&mut self, looks: &Looks, now: Instant) -> Option<String> {
         let looking = *looks.looking();
-        let why = looking.check(now).err()?;
+        let why = looking.check(now, looks.longest).err()?;
         let is_new = self.0 != Some(looking);
         self.0 = Some(looking);
         is_new.then_some(why)
@@ -1151,6 +1165,17 @@ pub fn keep_fresh<T: Send + Sync + 'static>(
     refresh: fn(&T) -> Vec<Notice>,
     who: String,
 ) -> std::io::Result<()> {
+    look_every(Files::READ_AGAIN, files, looks, refresh, who)
+}
+
+/// The same with another pause between two looks.
+fn look_every<T: Send + Sync + 'static>(
+    pause: Duration,
+    files: &Arc<T>,
+    looks: fn(&T) -> &Looks,
+    refresh: fn(&T) -> Vec<Notice>,
+    who: String,
+) -> std::io::Result<()> {
     // What is wrong with them can be the reason for whatever goes wrong next, so it is in the
     // log before that.
     log(refresh(files));
@@ -1160,21 +1185,22 @@ pub fn keep_fresh<T: Send + Sync + 'static>(
         files: watched.clone(),
         looks,
     };
+    let whose = who.clone();
     let thread = |name: &str| std::thread::Builder::new().name(name.into());
     thread("certificates").spawn(move || {
         // All of it, as it notes the end of the looks if this thread ends by an error.
         let failing = failing;
         loop {
-            std::thread::sleep(Files::READ_AGAIN);
+            std::thread::sleep(pause);
             let Some(files) = failing.files.upgrade() else {
                 return;
             };
-            look(looks(&files), || refresh(&files));
+            look(looks(&files), &whose, || refresh(&files));
         }
     })?;
     let mut watch = Watch::default();
     let watching = move || loop {
-        std::thread::sleep(Files::READ_AGAIN);
+        std::thread::sleep(pause);
         let Some(files) = watched.upgrade() else {
             return;
         };
@@ -1185,22 +1211,23 @@ pub fn keep_fresh<T: Send + Sync + 'static>(
     thread("looks").spawn(watching).map(drop)
 }
 
-/// One look, with what it finds in the log. It has not ended if the program fails on the
-/// way.
-fn look(looks: &Looks, refresh: impl FnOnce() -> Vec<Notice>) {
+/// One look of this program, with what it finds in the log. It has not ended if the program
+/// fails on the way.
+fn look(looks: &Looks, who: &str, refresh: impl FnOnce() -> Vec<Notice>) {
     looks.begin(Instant::now());
     log(refresh());
     let took = looks.end(Instant::now());
-    if let Some(took) = took.filter(|took| *took > Files::LONGEST_LOOK) {
+    if let Some(took) = took.filter(|took| *took > looks.longest) {
         let took = took.as_secs();
-        tracing::info!("a look at the files has ended after {took} seconds");
+        tracing::info!("{who} can look at its files again, after {took} seconds");
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::path::PathBuf;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::{fs, io};
 
     use rustls::pki_types::pem::PemObject;
 
@@ -1382,7 +1409,7 @@ mod tests {
         let looks = Looks::default();
         looks.watch();
         let failed = std::panic::catch_unwind(|| {
-            look(&looks, || panic!("an error in the program"));
+            look(&looks, "this program", || panic!("an error in the program"));
         });
         assert!(failed.is_err());
         let Looking::Since(began) = *looks.looking() else {
@@ -1390,7 +1417,7 @@ mod tests {
         };
         let later = began + Files::LONGEST_LOOK + Duration::from_secs(1);
         assert!(looks.check(later).is_err());
-        look(&looks, Vec::new);
+        look(&looks, "this program", Vec::new);
         assert_eq!(*looks.looking(), Looking::Waits);
     }
 
@@ -1439,6 +1466,120 @@ mod tests {
             Some(ENDED_BY_AN_ERROR.into())
         );
         assert_eq!(watch.look(&looks, late(late(again))), None);
+    }
+
+    /// Files at which each look lasts until the test says what it finds.
+    struct Held {
+        looks: Looks,
+        begun: Sender<()>,
+        found: Mutex<Receiver<Notice>>,
+    }
+
+    impl Held {
+        fn refresh(&self) -> Vec<Notice> {
+            if *self.looks.looking() == Looking::Unwatched {
+                // Before there is a thread for that.
+                return Vec::new();
+            }
+            self.begun.send(()).unwrap();
+            let found = self.found.lock().unwrap().recv();
+            vec![found.expect("an error in the program")]
+        }
+    }
+
+    /// The log, with what the looks were doing when each line was written.
+    #[derive(Clone)]
+    struct Log {
+        lines: Arc<Mutex<Vec<(String, Looking)>>>,
+        held: Weak<Held>,
+    }
+
+    impl Log {
+        /// What the looks were doing at the first line of this level with these words.
+        fn at(&self, level: Level, words: &str) -> Option<Looking> {
+            let lines = self.lines.lock().unwrap();
+            let is_it = |line: &str| line.contains(&format!(" {level} ")) && line.contains(words);
+            let line = lines.iter().find(|(line, _)| is_it(line));
+            line.map(|(_, looking)| *looking)
+        }
+    }
+
+    impl io::Write for Log {
+        fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+            if let Some(held) = self.held.upgrade() {
+                let line = String::from_utf8_lossy(line).into_owned();
+                let looking = *held.looks.looking();
+                self.lines.lock().unwrap().push((line, looking));
+            }
+            Ok(line.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// With both threads, and in the words that people find in the log.
+    #[test]
+    fn a_program_says_what_has_become_of_its_looks() {
+        let (begun, begins) = mpsc::channel();
+        let (finds, found) = mpsc::channel();
+        let held = Arc::new(Held {
+            looks: Looks {
+                // Each of them takes longer.
+                longest: Duration::ZERO,
+                ..Looks::default()
+            },
+            begun,
+            found: Mutex::new(found),
+        });
+        let log = Log {
+            lines: Arc::default(),
+            held: Arc::downgrade(&held),
+        };
+        let writer = log.clone();
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .init();
+        let patience = Duration::from_secs(60);
+        let until = |is_so: &dyn Fn() -> bool| {
+            let begun = Instant::now();
+            while !is_so() {
+                assert!(begun.elapsed() < patience, "{:?}", log.lines);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let check = || held.looks.check(Instant::now());
+
+        let pause = Duration::from_millis(1);
+        // No other test has this name in the log.
+        let who = "a program with all its looks".to_string();
+        look_every(pause, &held, |held| &held.looks, Held::refresh, who).unwrap();
+        begins.recv_timeout(patience).unwrap();
+        let first = *held.looks.looking();
+        let late = "a program with all its looks has not been able to look at its files for ";
+        until(&|| log.at(Level::ERROR, late).is_some());
+        assert!(check().unwrap_err().starts_with("has not been able to"));
+
+        // It is not over before people can read what it has found.
+        let text = "this is new".to_string();
+        let level = Level::WARN;
+        finds.send(Notice { level, text }).unwrap();
+        begins.recv_timeout(patience).unwrap();
+        assert_eq!(log.at(level, "this is new"), Some(first));
+        let again = "a program with all its looks can look at its files again, after ";
+        assert_eq!(log.at(Level::INFO, again), Some(Looking::Waits));
+
+        drop(finds);
+        until(&|| check() == Err(ENDED_BY_AN_ERROR.into()));
+        let ended = format!("a program with all its looks {ENDED_BY_AN_ERROR}");
+        until(&|| log.at(Level::ERROR, &ended).is_some());
+
+        // Nobody looks at files that nobody uses.
+        let left = Arc::downgrade(&held);
+        drop(held);
+        until(&|| left.strong_count() == 0);
     }
 
     /// Its own files can be in several directories.

@@ -11,9 +11,10 @@
 use std::cmp::Reverse;
 use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use netanvil_metrics::histogram::quantile_ns;
 use netanvil_proto::cluster::random_id;
@@ -316,14 +317,23 @@ fn worst(a: SaturationAssessment, b: SaturationAssessment) -> SaturationAssessme
 const UNWANTED: &str = "unwanted";
 
 /// Filesystem-backed store for test entries.
+///
+/// This knows all tests, and [`Files`] has everything about them. A large file takes a
+/// while, so whoever shares the store should not keep it from others meanwhile.
 pub struct ResultStore {
-    dir: PathBuf,
+    files: Files,
     max_results: usize,
     /// All tests in the order of submission. Their IDs are the names of their
     /// files.
     index: Vec<(u64, TestInfo)>,
     leader_id: String,
     unwanted: Vec<String>,
+}
+
+/// The files of all tests.
+#[derive(Clone)]
+pub struct Files {
+    dir: Arc<Path>,
 }
 
 /// Without the list, an agent may be busy for a minute more when a test begins.
@@ -369,7 +379,9 @@ impl ResultStore {
                 Ok(mut entry) => {
                     // Releases up to 0.1.36 stored them.
                     if entry.config.withhold_secrets() {
-                        if let Err(e) = write_entry(&path, &entry) {
+                        if let Err(e) =
+                            entry_json(&entry).and_then(|json| atomic_write(&path, &json))
+                        {
                             tracing::error!("cannot remove the password from {path:?}: {e}");
                         }
                     }
@@ -385,7 +397,7 @@ impl ResultStore {
         let leader_id = leader_id(&dir)?;
         let unwanted = unwanted(&dir.join(UNWANTED));
         Ok(Self {
-            dir,
+            files: Files { dir: dir.into() },
             max_results,
             index,
             leader_id,
@@ -405,7 +417,7 @@ impl ResultStore {
         if ids == self.unwanted {
             return;
         }
-        if let Err(e) = atomic_write(&self.dir.join(UNWANTED), ids.join("\n").as_bytes()) {
+        if let Err(e) = atomic_write(&self.files.dir.join(UNWANTED), ids.join("\n").as_bytes()) {
             tracing::warn!("cannot store which tests were cancelled twice: {e}");
         }
         self.unwanted = ids;
@@ -435,13 +447,23 @@ impl ResultStore {
     /// Save a test entry (metadata + configuration + optional result) to disk. When this
     /// returns, it survives a crash of the machine.
     pub fn save(&mut self, entry: &StoredTestEntry) -> std::io::Result<()> {
-        write_entry(&self.entry_path(&entry.info.id), entry)?;
+        self.files.write(entry)?;
+        self.has_written(entry);
+        Ok(())
+    }
+
+    /// For everything that takes longer than to look something up.
+    pub fn files(&self) -> &Files {
+        &self.files
+    }
+
+    /// This entry is in its [file](Self::files) now.
+    pub fn has_written(&mut self, entry: &StoredTestEntry) {
         match self.index.iter_mut().find(|(_, i)| i.id == entry.info.id) {
             Some((_, info)) => *info = entry.info.clone(),
             None => self.index.push((entry.number, entry.info.clone())),
         }
         self.prune();
-        Ok(())
     }
 
     /// Remove a test if it is stored as one that is still to be run.
@@ -450,12 +472,12 @@ impl ResultStore {
         if !self.index.iter().any(|(_, i)| is_it(i)) {
             return Ok(());
         }
-        match fs::remove_file(self.entry_path(id)) {
+        match fs::remove_file(self.files.path(id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
             _ => self.index.retain(|(_, i)| !is_it(i)),
         }
         // Without this, the file could be back after a crash of the machine.
-        match fs::File::open(&self.dir) {
+        match fs::File::open(&self.files.dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             dir => dir?.sync_all(),
         }
@@ -465,13 +487,7 @@ impl ResultStore {
     pub fn load_entry(&self, id: &TestId) -> Option<StoredTestEntry> {
         // An ID comes from a client. Only a known one may become a path.
         self.info(id)?;
-        read_entry(&self.entry_path(id))
-            .map_err(|e| tracing::error!("cannot read the stored test {id}: {e}"))
-            .ok()
-    }
-
-    fn entry_path(&self, id: &TestId) -> PathBuf {
-        self.dir.join(format!("{}.json", id.0))
+        self.files.read(id)
     }
 
     /// Remove the finished tests in excess of the maximum.
@@ -479,11 +495,53 @@ impl ResultStore {
         let finished = self.index.iter().map(|(_, info)| info);
         let old = in_excess(finished.filter(|i| i.status.is_final()), self.max_results);
         for id in &old {
-            if let Err(e) = fs::remove_file(self.entry_path(id)) {
+            if let Err(e) = fs::remove_file(self.files.path(id)) {
                 tracing::warn!("cannot remove the old test {id}: {e}");
             }
         }
         self.index.retain(|(_, info)| !old.contains(&info.id));
+    }
+}
+
+impl Files {
+    fn path(&self, id: &TestId) -> PathBuf {
+        self.dir.join(format!("{}.json", id.0))
+    }
+
+    /// Only the thread that changes the state of a test may write it.
+    pub fn write(&self, entry: &StoredTestEntry) -> std::io::Result<()> {
+        self.write_json(&entry.info.id, &entry_json(entry)?)
+    }
+
+    /// The same with its [`entry_json`].
+    pub(crate) fn write_json(&self, id: &TestId, json: &[u8]) -> std::io::Result<()> {
+        atomic_write(&self.path(id), json)
+    }
+
+    /// Everything about a test that the store [knows](ResultStore::info).
+    pub fn read(&self, id: &TestId) -> Option<StoredTestEntry> {
+        read_entry(&self.path(id))
+            .map_err(|e| tracing::error!("cannot read the stored test {id}: {e}"))
+            .ok()
+    }
+
+    /// The same without its configuration, which can be large.
+    pub fn read_result(&self, id: &TestId) -> Option<StoredTestResult> {
+        #[derive(Deserialize)]
+        struct OnlyResult {
+            result: Option<StoredTestResult>,
+        }
+        let read = fs::File::open(self.path(id)).and_then(|file| {
+            let only: OnlyResult = serde_json::from_reader(BufReader::new(file))?;
+            Ok(only.result)
+        });
+        read.map_err(|e| tracing::error!("cannot read the result of {id}: {e}"))
+            .ok()?
+    }
+
+    /// How many bytes everything about a test has.
+    pub fn size(&self, id: &TestId) -> u64 {
+        fs::metadata(self.path(id)).map_or(0, |file| file.len())
     }
 }
 
@@ -579,15 +637,30 @@ fn restrict(path: &Path, allowed: u32) {
 }
 
 fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
-    let mut entry: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
     // Releases up to 0.1.36 called it `spec`, and had another format.
-    if let Some(old) = entry.get_mut("spec").map(serde_json::Value::take) {
-        // Without the reason, which could repeat a password.
-        let config = old_format::read_test(&old)
-            .map_err(|_| std::io::Error::other("`spec` is not a test of an older release"))?;
-        entry["config"] = serde_json::to_value(config)?;
+    #[derive(Deserialize)]
+    struct OnDisk {
+        info: TestInfo,
+        config: Option<TestConfig>,
+        spec: Option<serde_json::Value>,
+        result: Option<StoredTestResult>,
+        #[serde(default)]
+        number: u64,
     }
-    let mut entry: StoredTestEntry = serde_json::from_value(entry)?;
+    let read: OnDisk = serde_json::from_slice(&fs::read(path)?)?;
+    let config = match (read.spec, read.config) {
+        // Without the reason, which could repeat a password.
+        (Some(old), _) => old_format::read_test(&old)
+            .map_err(|_| std::io::Error::other("`spec` is not a test of an older release"))?,
+        (None, Some(config)) => config,
+        (None, None) => return Err(std::io::Error::other("there is no `config`")),
+    };
+    let mut entry = StoredTestEntry {
+        info: read.info,
+        config,
+        result: read.result,
+        number: read.number,
+    };
     // They did not store this one.
     if entry.info.plugin_sha256.is_none() {
         entry.info.plugin_sha256 = plugin_sha256(&entry.config);
@@ -595,10 +668,9 @@ fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
     Ok(entry)
 }
 
-fn write_entry(path: &Path, entry: &StoredTestEntry) -> std::io::Result<()> {
-    let json = serde_json::to_string_pretty(entry)
-        .map_err(|e| std::io::Error::other(format!("serialize: {e}")))?;
-    atomic_write(path, json.as_bytes())
+/// What is in the file of a test.
+pub(crate) fn entry_json(entry: &StoredTestEntry) -> std::io::Result<Vec<u8>> {
+    serde_json::to_vec_pretty(entry).map_err(|e| std::io::Error::other(format!("serialize: {e}")))
 }
 
 /// Replace a file so that it has either the old or the new content, whatever

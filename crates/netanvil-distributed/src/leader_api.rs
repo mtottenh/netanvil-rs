@@ -180,6 +180,7 @@ async fn create_test(
     let id = state.queue.enqueue(config, &caller).map_err(|e| match e {
         EnqueueError::NotAllowed(refused) => refused,
         EnqueueError::Invalid(e) => Refused::invalid(format!("invalid test: {e}")),
+        EnqueueError::TooMuch(e) => Refused::new(StatusCode::TOO_MANY_REQUESTS, e),
         EnqueueError::Storage(_) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     })?;
     let test = state.queue.get_info(&id);

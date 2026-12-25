@@ -74,4 +74,4 @@ pub use result::TestResult;
 pub use saturation::is_late;
 pub use scheduler::{ConstantRateScheduler, PoissonScheduler};
 pub use timer_thread::{SendPermit, TimerThreadHandle, WorkerLink};
-pub use workers::{WorkersObserver, WorkersUpdate};
+pub use workers::{Stretch, WorkersObserver, WorkersUpdate};

@@ -483,7 +483,7 @@ impl Coordinator {
                     }
                 }
                 if let Some(watch) = &mut self.workers_watch {
-                    watch.add(i, &snapshot);
+                    watch.add(i, &snapshot, &self.saturation);
                 }
                 self.saturation.observe(i, &snapshot);
                 self.reported = true;
@@ -669,6 +669,8 @@ impl Coordinator {
         let rps = self.control.update(None);
         if rps != previous {
             tracing::info!(previous_rps = previous, new_rps = rps, "rate changed");
+            // The workers have reported about the time with the old one.
+            self.collect();
             let now = Instant::now();
             self.saturation.change_target(now, rps);
             self.set_rate(rps, now);

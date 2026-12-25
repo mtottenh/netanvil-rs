@@ -219,6 +219,12 @@ impl SaturationDetector {
         self.recent.ticks.back().map_or(0.0, |(_, _, due)| *due)
     }
 
+    /// Requests that were due since the last tick until `time`, which is after the latest
+    /// change of the target.
+    pub fn due_until(&self, time: Instant) -> f64 {
+        self.due_before + self.due(self.target_since, time)
+    }
+
     /// `now`, or the end of the test if that was earlier.
     pub fn within_test(&self, now: Instant) -> Instant {
         self.end.map_or(now, |end| end.min(now))

@@ -8,7 +8,7 @@ use netanvil_core::coordinator::{Coordinator, ProgressUpdate};
 use netanvil_core::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use netanvil_core::timer_thread::{TimerStats, TimerThreadHandle};
 use netanvil_core::{
-    Limits, TimerCommand, WorkerCommand, WorkerControl, WorkersObserver, WorkersUpdate,
+    Limits, Stretch, TimerCommand, WorkerCommand, WorkerControl, WorkersObserver, WorkersUpdate,
 };
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::target::Targets;
@@ -633,6 +633,40 @@ fn the_observer_hears_of_the_workers_before_the_progress() {
         "progress",
     ];
     assert_eq!(*told.borrow(), expected);
+}
+
+/// What was due in the time between two ticks, and in the time that the workers tell of.
+struct Due(Rc<RefCell<Vec<[Stretch; 2]>>>);
+
+impl WorkersObserver for Due {
+    fn is_interested(&self) -> bool {
+        false
+    }
+
+    fn update(&mut self, update: &WorkersUpdate) {
+        self.0.borrow_mut().push([update.time, update.reported]);
+    }
+}
+
+/// Also if the workers have reported just before the rate changes.
+#[test]
+fn a_report_is_compared_with_the_rate_of_its_time() {
+    let mut fake = fake(Duration::from_millis(200));
+    let due = Rc::new(RefCell::new(Vec::new()));
+    fake.coordinator.watch_workers(Box::new(Due(due.clone())));
+    let (commands, received) = flume::unbounded();
+    fake.coordinator.set_external_commands(received);
+    fake.metrics_tx.send(snapshot(1)).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let faster = WorkerCommand::Hold(HoldCommand::Hold(1e6));
+    commands.send(faster).unwrap();
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    fake.coordinator.run().unwrap();
+    let [time, reported] = due.borrow()[0];
+    assert!(time.due > 1_000.0, "{time:?}");
+    let expected = 100.0 * reported.length.as_secs_f64();
+    assert!((reported.due - expected).abs() < 1e-6, "{reported:?}");
 }
 
 /// When a request was due decides whether it belongs to the warmup. The

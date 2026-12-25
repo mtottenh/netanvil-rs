@@ -1,10 +1,10 @@
 //! Running totals of a test, for reports to its leader.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use netanvil_core::{AggregateMetrics, LatencyHistograms, ProgressUpdate, WorkersUpdate};
+use netanvil_core::{AggregateMetrics, LatencyHistograms, ProgressUpdate, Stretch, WorkersUpdate};
 use netanvil_proto::cluster::{Counts, Load, SignalReport, WindowReport};
 use netanvil_types::{HeaderCounts, PacketCounterDeltas, SignalValues};
 
@@ -23,7 +23,6 @@ impl Progress {
         Recorder {
             published: self.clone(),
             window: RefCell::default(),
-            due: Cell::default(),
         }
     }
 }
@@ -33,8 +32,6 @@ impl Progress {
 pub(crate) struct Recorder {
     published: Progress,
     window: RefCell<Window>,
-    /// Requests that were due until the end of the latest window.
-    due: Cell<f64>,
 }
 
 #[derive(Default)]
@@ -45,8 +42,8 @@ struct Window {
     /// When the last worker has reported.
     ended: Option<Instant>,
     measured: Measured,
-    length: Duration,
-    /// What is added to those of the windows before.
+    /// What the workers have told of, and what is added to the load before.
+    reported: Stretch,
     load: Load,
 }
 
@@ -81,22 +78,20 @@ impl Recorder {
                 longest_delays_ns: vec![metrics.total_delay_max_ns()],
                 ..Default::default()
             },
-            length: Duration::ZERO,
+            reported: Stretch::default(),
         };
     }
 
     /// Called after `on_window`. Each worker may have so many connections on this machine.
     pub fn on_workers(&self, update: &WorkersUpdate, connections: Option<u64>) {
         let window = &mut *self.window.borrow_mut();
-        window.length = update.length;
-        window.load.due = update.due;
+        window.reported = update.reported;
         window.load.dropped = update.dropped;
         window.load.connections = connections;
     }
 
     pub fn on_progress(&self, update: &ProgressUpdate) {
         let window = self.window.take();
-        let behind = window.behind();
         let measured = window.measured;
         let mut report = self.published.0.lock().unwrap();
         report.seq += 1;
@@ -131,23 +126,11 @@ impl Recorder {
         report.current_rps = update.current_rps;
         report.in_flight = update.saturation.in_flight_count;
         report.saturation = update.saturation.clone();
-        self.due.set(self.due.get() + window.load.due);
-        let part = behind.as_secs_f64() / window.length.as_secs_f64().max(1e-3);
-        let due = self.due.get() - window.load.due * part;
         let load = report.load.get_or_insert_default();
         add_load(load, window.load);
-        load.due = due;
-        load.secs = update.elapsed.saturating_sub(behind).as_secs_f64();
+        load.secs += window.reported.length.as_secs_f64();
+        load.due += window.reported.due;
         load.dropped_measured = update.backpressure_drops;
-    }
-}
-
-impl Window {
-    /// How long before its end the workers have reported. If none of them has, what they
-    /// have not done is about all of it.
-    fn behind(&self) -> Duration {
-        let since = |ended: Instant| ended.elapsed().min(self.length);
-        self.ended.map_or(Duration::ZERO, since)
     }
 }
 
@@ -253,23 +236,23 @@ pub(crate) mod tests {
     fn the_load_is_about_the_time_that_the_workers_tell_of() {
         let progress = Progress::default();
         let recorder = progress.recorder();
-        // What a worker has not reported yet is not missing. `None`: it does not answer.
-        let window = |secs, behind: Option<u64>, late: u64| {
+        let window = |secs, ms, late: u64| {
             let mut snapshot = HdrMetricsCollector::new(0, vec![], false).snapshot();
             snapshot.counts.requests = 100;
             snapshot.total_delay_count_over_1ms = late;
             snapshot.worker_delay_sum_ns = late * 2_000_000;
             snapshot.total_delay_max_ns = late * 1_000_000;
             let mut metrics = AggregateMetrics::new();
-            if let Some(behind) = behind {
-                snapshot.window_end = Instant::now() - Duration::from_millis(behind);
-                metrics.merge(&snapshot);
-            }
+            metrics.merge(&snapshot);
             recorder.on_window(&metrics, &AggregateMetrics::new());
+            let due = |ms| Stretch {
+                length: Duration::from_millis(ms),
+                due: ms as f64 / 10.0,
+            };
             let workers = WorkersUpdate {
                 is_first: secs == 1,
-                length: Duration::from_secs(1),
-                due: 100.0,
+                time: due(1_000),
+                reported: due(ms),
                 handed_out: 100 - late,
                 dropped: late,
                 workers: &[] as &[WorkerWindow],
@@ -279,24 +262,19 @@ pub(crate) mod tests {
             recorder.on_progress(&update(secs));
             progress.latest().unwrap().load.unwrap()
         };
-        // It may take a moment until the time is taken.
-        let is_within = |load: &Load, times: std::ops::RangeInclusive<f64>| {
-            assert!(times.contains(&load.secs), "{load:?}");
-            assert!((load.due - 100.0 * load.secs).abs() < 1e-6, "{load:?}");
-        };
-        is_within(&window(1, Some(300), 0), 0.0..=0.7);
-        let second = window(2, Some(0), 3);
-        is_within(&second, 1.0..=2.0);
+        let first = window(1, 750, 0);
+        assert_eq!((first.secs, first.due), (0.75, 75.0));
+        let second = window(2, 1_000, 3);
+        assert_eq!((second.secs, second.due), (1.75, 175.0));
         assert_eq!((second.dropped, second.delayed), (3, 3));
-        is_within(&window(3, None, 0), 3.0..=3.0);
-        // Longer ago than the window began.
-        let load = window(4, Some(5_000), 1);
-        is_within(&load, 3.0..=3.0);
+        window(3, 1_250, 0);
+        let load = window(4, 0, 1);
+        assert_eq!((load.secs, load.due), (3.0, 300.0));
         assert_eq!(load.worker_delay_ns, 8_000_000);
         assert_eq!(load.longest_delays_ns, [1_000_000, 0, 3_000_000, 0]);
         assert_eq!(load.connections, Some(80));
-        (5..20).for_each(|secs| drop(window(secs, Some(0), secs)));
-        let longest = window(20, Some(0), 20).longest_delays_ns;
+        (5..20).for_each(|secs| drop(window(secs, 1_000, secs)));
+        let longest = window(20, 1_000, 20).longest_delays_ns;
         assert_eq!((longest.len(), longest[0]), (LATEST, 20_000_000));
     }
 

@@ -374,11 +374,10 @@ impl Snapshots {
         self.began = tick.at.checked_sub(tick.elapsed);
         let mut counts = Counts::default();
         interval.workers.iter().for_each(|w| counts += w.counts);
-        let (length, covered) = (interval.length, interval.covered());
-        let part = covered.as_secs_f64() / length.as_secs_f64().max(1e-3);
+        let covered = interval.covered();
         let figures = Figures::new(&Measured {
             length: covered,
-            due: Some(interval.due * part),
+            due: Some(interval.reported.rate() * covered.as_secs_f64()),
             connections: self.connections.of(interval.workers.len()),
             counts,
             totals: tick.totals,
@@ -406,7 +405,7 @@ impl Snapshots {
         node.figures = figures.clone();
         snapshot.signals = node.signals.clone();
         snapshot.figures = figures;
-        snapshot.interval = length.as_secs_f64();
+        snapshot.interval = interval.time.length.as_secs_f64();
         snapshot
     }
 
@@ -496,10 +495,14 @@ mod tests {
             },
             ..Default::default()
         };
-        let interval = Interval {
-            is_first: false,
+        let second = netanvil_core::Stretch {
             length: Duration::from_secs(1),
             due: 200.0,
+        };
+        let interval = Interval {
+            is_first: false,
+            time: second,
+            reported: second,
             handed_out: 200,
             missed: 0,
             workers: vec![worker],

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use netanvil_core::placement::CoreLayout;
-use netanvil_core::{is_late, WorkerWindow, WorkersUpdate};
+use netanvil_core::{is_late, Stretch, WorkerWindow, WorkersUpdate};
 use netanvil_proto::live::{
     rounded, By, Cause, Connections, Delays, Failed, Figures, Kind, Others, Role, Sibling, Thread,
     Time, User,
@@ -23,8 +23,8 @@ use netanvil_topology::{affinity, set_affinity, CpuId, CpuSet, Topology};
 pub struct Interval {
     /// Whether nothing was sent before.
     pub is_first: bool,
-    pub length: Duration,
-    pub due: f64,
+    pub time: Stretch,
+    pub reported: Stretch,
     pub handed_out: u64,
     pub missed: u64,
     pub workers: Vec<WorkerWindow>,
@@ -35,8 +35,8 @@ impl From<&WorkersUpdate<'_>> for Interval {
     fn from(update: &WorkersUpdate) -> Self {
         Self {
             is_first: update.is_first,
-            length: update.length,
-            due: update.due,
+            time: update.time,
+            reported: update.reported,
             handed_out: update.handed_out,
             missed: update.missed(),
             workers: update.workers.to_vec(),
@@ -46,26 +46,21 @@ impl From<&WorkersUpdate<'_>> for Interval {
 }
 
 impl Interval {
-    /// The time that the reports of the workers are about, on average. They come a
-    /// little before the interval ends, so in the first one that is less than `length`.
+    /// The time that the reports of the workers are about, on average. That is also right
+    /// if some worker has not reported for a while.
     pub fn covered(&self) -> Duration {
         let reports = self.workers.iter().map(|worker| worker.worker_ns);
         let reports: Vec<_> = reports.filter(|ns| *ns > 0).collect();
         match reports.len() as u64 {
-            0 => self.length,
+            0 => self.time.length,
             count => Duration::from_nanos(reports.iter().sum::<u64>() / count),
         }
     }
 
-    /// Requests per second that were due.
-    fn rate(&self) -> f64 {
-        self.due / self.length.as_secs_f64().max(1e-3)
-    }
-
     /// Add what happened after this.
     pub fn merge(&mut self, later: Self) {
-        self.length += later.length;
-        self.due += later.due;
+        self.time += later.time;
+        self.reported += later.reported;
         self.handed_out += later.handed_out;
         self.missed += later.missed;
         for (worker, later) in self.workers.iter_mut().zip(&later.workers) {
@@ -447,9 +442,9 @@ fn worker_thread(
     in_flight: &mut Option<u64>,
 ) -> Thread {
     let window = &interval.workers[worker];
-    let asked = interval.rate() / interval.workers.len() as f64;
+    let asked = interval.reported.rate() / interval.workers.len() as f64;
     let covered = match window.worker_ns {
-        0 => interval.length,
+        0 => interval.time.length,
         ns => Duration::from_nanos(ns),
     };
     let figures = Figures::of_worker(window, covered, Some(asked), connections, *in_flight);
@@ -463,7 +458,7 @@ fn worker_thread(
 }
 
 fn timer(interval: &Interval) -> Thread {
-    let secs = interval.length.as_secs_f64().max(1e-3);
+    let secs = interval.time.length.as_secs_f64().max(1e-3);
     let requests: u64 = interval.workers.iter().map(|w| w.counts.requests).sum();
     let waited: u64 = interval.workers.iter().map(|w| w.timer_delay_sum_ns).sum();
     let missed = Failed {
@@ -471,7 +466,7 @@ fn timer(interval: &Interval) -> Thread {
         total: 0,
     };
     let figures = Figures {
-        asked: Some(rounded(interval.rate())),
+        asked: Some(rounded(interval.time.rate())),
         sent: Some(rounded(interval.handed_out as f64 / secs)),
         delays: (requests > 0).then(|| Delays {
             timer: rounded(waited as f64 / requests as f64 / 1e6),
@@ -496,7 +491,7 @@ fn cause(thread: &Thread, interval: &Interval, was_throttled: bool) -> Option<Ca
     let is_in_trouble = match thread.role {
         Role::Timer => {
             let delay = thread.figures.delays.map_or(0.0, |delays| delays.timer);
-            interval.missed as f64 > 0.01 * interval.due || delay > 1.0
+            interval.missed as f64 > 0.01 * interval.time.due || delay > 1.0
         }
         Role::Worker(worker) => {
             let window = &interval.workers[usize::from(worker)];
@@ -663,10 +658,14 @@ mod tests {
             worker_ns: 1_000_000_000,
             ..Default::default()
         };
-        Interval {
-            is_first: false,
+        let second = Stretch {
             length: Duration::from_secs(1),
             due: 200.0,
+        };
+        Interval {
+            is_first: false,
+            time: second,
+            reported: second,
             handed_out: 200,
             missed: 0,
             workers: vec![worker(100_000_000), worker(0)],
@@ -1031,7 +1030,11 @@ mod tests {
         later.missed = 2;
         later.silent[1] = Some(Duration::from_secs(5));
         both.merge(later);
-        assert_eq!((both.length, both.due), (Duration::from_secs(2), 400.0));
+        let both_seconds = Stretch {
+            length: Duration::from_secs(2),
+            due: 400.0,
+        };
+        assert_eq!([both.time, both.reported], [both_seconds; 2]);
         assert_eq!((both.handed_out, both.missed), (400, 2));
         assert_eq!(both.workers[1].counts.requests, 200);
         assert_eq!(both.workers[1].delayed, 80);

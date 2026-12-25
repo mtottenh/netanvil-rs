@@ -1490,6 +1490,11 @@ characters when it comes in (`make_harmless`), not where it is drawn.
 | `leader` | The leader, with each round of reports (`Live`) | Calls of the queue in the same process |
 | `watch` | The same, elsewhere: `GET /tests/{id}/live`, once a second | `PUT /tests/{id}/hold` and the others |
 
+Workers report a little before a tick, and the rate can change at any time. So the
+engine says which time their latest reports are about and what was due in exactly that
+time (`WorkersUpdate::reported`). Compared with what was due until the tick, less would
+seem to be sent than was asked for whenever the rate changes.
+
 `netanvil-dashboard` has the rules that say what is wrong (`findings.rs`), the
 screens, the keys and the terminal. It depends neither on the engine nor on the
 network, so its tests draw every screen of made-up tests into a buffer. The CLI

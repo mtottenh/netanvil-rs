@@ -267,7 +267,7 @@ mod tests {
     use crate::lifecycle::Agent;
     use crate::progress::{tests::update, Progress};
     use axum::extract::State;
-    use netanvil_core::WorkerWindow;
+    use netanvil_core::{Stretch, WorkerWindow};
     use netanvil_proto::cluster::{ReportRequest, TestRef};
     use netanvil_proto::live::Role;
     use netanvil_proto::log::Level;
@@ -315,10 +315,14 @@ mod tests {
                 true => vec![worker; 2],
                 false => Vec::new(),
             };
-            self.onlooker.update(&WorkersUpdate {
-                is_first: false,
+            let second = Stretch {
                 length: Duration::from_secs(1),
                 due: 200.0,
+            };
+            self.onlooker.update(&WorkersUpdate {
+                is_first: false,
+                time: second,
+                reported: second,
                 handed_out: 200,
                 dropped: 0,
                 silent: &vec![None; workers.len()],

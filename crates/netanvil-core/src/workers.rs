@@ -12,15 +12,39 @@ use netanvil_types::MetricsSnapshot;
 use crate::saturation::SaturationDetector;
 use crate::timer_thread::{HandoutCounts, TimerStats};
 
+/// A part of a test.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Stretch {
+    pub length: Duration,
+    /// Requests that were due in this time, from the rate that was in force.
+    pub due: f64,
+}
+
+impl Stretch {
+    /// Requests per second that were due.
+    pub fn rate(&self) -> f64 {
+        self.due / self.length.as_secs_f64().max(1e-3)
+    }
+}
+
+impl std::ops::AddAssign for Stretch {
+    fn add_assign(&mut self, other: Self) {
+        self.length += other.length;
+        self.due += other.due;
+    }
+}
+
 /// What the workers did between two ticks.
 pub struct WorkersUpdate<'a> {
     /// Whether this is the first one: nothing was sent before.
     pub is_first: bool,
     /// The time between them, without what comes after the end of the test.
-    pub length: Duration,
-    /// Requests that were due in this time, from the rate that was in force.
-    pub due: f64,
-    /// Those that the timer thread has handed to the workers, and those that it
+    pub time: Stretch,
+    /// The time that the workers tell of. Their reports come a little before a tick, so
+    /// it goes from the latest one before the last tick to the latest one now. If there
+    /// is none, it ends with this tick: what they have not done is about all of it.
+    pub reported: Stretch,
+    /// Requests that the timer thread has handed to the workers, and those that it
     /// dropped because a worker was too far behind, or it was itself too late.
     pub handed_out: u64,
     pub dropped: u64,
@@ -61,6 +85,13 @@ pub(crate) struct WorkersWatch {
     is_interested: bool,
     is_first: bool,
     since: Instant,
+    /// Until when the workers have told of the test, and what was due between that and
+    /// the last tick.
+    told_until: Instant,
+    due_after: f64,
+    /// When the latest report since then was made, and what was due from the last tick
+    /// until that.
+    latest: Option<(Instant, f64)>,
     windows: Vec<WorkerWindow>,
     /// What the timer thread had counted at the last tick: all that it handed out
     /// and dropped, and what it dropped because of each worker.
@@ -75,13 +106,26 @@ impl WorkersWatch {
             observer,
             is_first: true,
             since: start,
+            told_until: start,
+            due_after: 0.0,
+            latest: None,
             windows: vec![WorkerWindow::default(); num_workers],
             handed_out: HandoutCounts::default(),
             dropped: vec![0; num_workers],
         }
     }
 
-    pub fn add(&mut self, worker: usize, report: &MetricsSnapshot) {
+    /// A worker has reported, before the target of `saturation` changes again.
+    pub fn add(
+        &mut self,
+        worker: usize,
+        report: &MetricsSnapshot,
+        saturation: &SaturationDetector,
+    ) {
+        let at = report.window_end;
+        if self.latest.is_none_or(|(latest, _)| latest < at) {
+            self.latest = Some((at, saturation.due_until(at)));
+        }
         if self.is_interested {
             self.windows[worker].add(report);
         }
@@ -107,10 +151,25 @@ impl WorkersWatch {
             0
         };
         let silent = known.clone().map(|w| saturation.silence(w, now));
+        let between = |from: Instant, until| {
+            let until = saturation.within_test(until);
+            until.saturating_duration_since(from)
+        };
+        let due = saturation.due_in_last_tick();
+        let (until, due_until) = self.latest.take().unwrap_or((now, due));
+        let reported = Stretch {
+            length: between(self.told_until, until),
+            due: self.due_after + due_until,
+        };
+        self.told_until += reported.length;
+        self.due_after = due - due_until;
         self.observer.update(&WorkersUpdate {
             is_first: std::mem::take(&mut self.is_first),
-            length: (saturation.within_test(now)).saturating_duration_since(self.since),
-            due: saturation.due_in_last_tick(),
+            time: Stretch {
+                length: between(self.since, now),
+                due,
+            },
+            reported,
             handed_out: new.dispatched,
             dropped: new.dropped,
             silent: &silent.collect::<Vec<_>>(),
@@ -140,6 +199,7 @@ mod tests {
         /// Requests that were due, handed out and dropped.
         sums: Rc<RefCell<Vec<(f64, u64, u64)>>>,
         lengths: Rc<RefCell<Vec<Duration>>>,
+        reported: Rc<RefCell<Vec<(Duration, f64)>>>,
         updates: Rc<Cell<u32>>,
     }
 
@@ -153,10 +213,15 @@ mod tests {
         fn update(&mut self, update: &WorkersUpdate) {
             let earlier = self.updates.replace(self.updates.get() + 1);
             assert_eq!(update.is_first, earlier == 0);
-            self.lengths.borrow_mut().push(update.length);
-            self.sums
-                .borrow_mut()
-                .push((update.due.round(), update.handed_out, update.dropped));
+            self.lengths.borrow_mut().push(update.time.length);
+            self.sums.borrow_mut().push((
+                update.time.due.round(),
+                update.handed_out,
+                update.dropped,
+            ));
+            let Stretch { length, due } = update.reported;
+            let reported = (length, (due * 1e3).round() / 1e3);
+            self.reported.borrow_mut().push(reported);
             assert_eq!(update.workers.len(), update.silent.len());
             if update.workers.is_empty() {
                 return;
@@ -186,7 +251,7 @@ mod tests {
             for &(worker, requests) in reports {
                 let mut report = HdrMetricsCollector::new(0, vec![], false).snapshot();
                 report.counts.requests = requests;
-                watch.add(worker, &report);
+                watch.add(worker, &report, &saturation);
                 saturation.observe_at(worker, &report, now);
             }
             timer.count_drops(1, dropped, now);
@@ -234,6 +299,72 @@ mod tests {
         ];
         assert_eq!(*curious.sums.borrow(), of_all);
         assert_eq!(*curious.lengths.borrow(), [TICK; 6]);
+    }
+
+    /// Workers report a little before a tick, and the rate can change at any time.
+    #[test]
+    fn what_the_workers_tell_of_is_compared_with_what_was_due_then() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut saturation = SaturationDetector::new(2, start, 5 * TICK + ms(200), TICK);
+        saturation.start(1_000.0);
+        let (timer, nothing) = (TimerStats::new(2), AggregateMetrics::new());
+        let curious = Curious::default();
+        let mut watch = WorkersWatch::new(Box::new(curious.clone()), 2, start);
+        enum Event {
+            Report(usize),
+            Rate(f64),
+            Tick,
+        }
+        use Event::*;
+        let events = [
+            (940, Report(1)),
+            (950, Report(0)),
+            (1_000, Tick),
+            // It falls between two reports, and rises after one.
+            (1_450, Report(0)),
+            (1_650, Rate(20.0)),
+            (1_950, Report(0)),
+            (2_000, Tick),
+            (2_950, Report(0)),
+            (2_970, Rate(1_000.0)),
+            (3_000, Tick),
+            // None is in time.
+            (4_000, Tick),
+            // One that says nothing of this tick, and the end of the test.
+            (3_999, Report(1)),
+            (5_000, Tick),
+            (5_500, Report(0)),
+            (6_000, Tick),
+        ];
+        let mut target = 1_000.0;
+        for (at, event) in events {
+            let now = start + ms(at);
+            match event {
+                Report(worker) => {
+                    let mut report = HdrMetricsCollector::new(0, vec![], false).snapshot();
+                    report.window_end = now;
+                    watch.add(worker, &report, &saturation);
+                }
+                Rate(rate) => {
+                    target = rate;
+                    saturation.change_target(now, rate);
+                }
+                Tick => {
+                    saturation.tick(now, &nothing, &nothing, &timer, target);
+                    watch.tick(now, &saturation, &timer);
+                }
+            }
+        }
+        let expected = [
+            (ms(950), 950.0),
+            (ms(1_000), 50.0 + 650.0 + 6.0),
+            (ms(1_000), 1.0 + 19.0),
+            (ms(1_050), 0.4 + 30.0 + 1_000.0),
+            (ms(0), 0.0),
+            (ms(1_200), 1_200.0),
+        ];
+        assert_eq!(*curious.reported.borrow(), expected);
     }
 
     #[test]

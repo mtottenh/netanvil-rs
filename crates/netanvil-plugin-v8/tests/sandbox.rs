@@ -508,6 +508,57 @@ fn bodies_can_be_bytes() {
     generator("false");
 }
 
+/// They are array buffers, which have a quarter of the memory.
+#[test]
+fn bodies_count_as_memory_of_the_script() {
+    let load = |handle: &str| {
+        let script = format!(
+            "const kept = [];
+            function response_config() {{ return {{ body: 'bytes' }}; }}
+            function on_response(r) {{ {handle} }}
+            const generate = () => ({{ method: 'GET', url: 'http://t/' + kept.length }});"
+        );
+        let limits = PluginLimits {
+            memory_mb: 64,
+            ..PATIENT
+        };
+        load_with(&script, limits).unwrap()
+    };
+    let response = |bytes| ExecutionResult {
+        response_body: Some(vec![b'x'; bytes].into()),
+        ..response()
+    };
+    let mut hoarder = load("kept.push(r.body);");
+    let body = response(3 << 20);
+    for _ in 0..2 {
+        for kept in 1..=5 {
+            hoarder.on_response(&body);
+            assert_eq!(url(&mut hoarder).unwrap(), kept.to_string());
+        }
+        // One that can never fit costs the script nothing.
+        hoarder.on_response(&response((16 << 20) + 1));
+        let error = url(&mut hoarder).unwrap_err();
+        assert!(error.contains("a body of 16777217 bytes"), "{error}");
+        assert_eq!(url(&mut hoarder).unwrap(), "5");
+
+        hoarder.on_response(&body);
+        let error = url(&mut hoarder).unwrap_err();
+        assert!(error.contains("the memory limit of 64 MiB"), "{error}");
+        assert_eq!(url(&mut hoarder).unwrap(), "0", "it starts afresh");
+    }
+
+    // One that keeps none can handle any number.
+    let mut generator = load("if (r.body.at(-1) != 120) throw new Error('wrong');");
+    for _ in 0..200 {
+        generator.on_response(&body);
+        assert_eq!(url(&mut generator).unwrap(), "0");
+    }
+    for _ in 0..3 {
+        generator.on_response(&response(16 << 20));
+        assert_eq!(url(&mut generator).unwrap(), "0");
+    }
+}
+
 #[test]
 fn dns_responses_are_not_text() {
     let load = |form: &str| {

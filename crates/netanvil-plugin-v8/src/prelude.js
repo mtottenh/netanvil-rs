@@ -10,6 +10,7 @@
   // Resizable buffers get their memory from the system directly.
   const { construct } = Reflect;
   const NativeArrayBuffer = ArrayBuffer;
+  const NativeUint8Array = Uint8Array;
   const FixedArrayBuffer = new Proxy(NativeArrayBuffer, {
     construct(target, args, newTarget) {
       if (args[1] !== undefined) {
@@ -55,6 +56,12 @@
     },
     function (targets) {
       if (typeof update_targets !== "undefined") update_targets(targets);
+    },
+    // For the next body. Throws if there is no memory, unlike the functions of
+    // V8 for the host. The last body goes first, so that two need not fit.
+    function (length) {
+      result.body = undefined;
+      return new NativeUint8Array(length);
     },
   ];
 })();

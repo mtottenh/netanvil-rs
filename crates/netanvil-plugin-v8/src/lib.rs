@@ -30,7 +30,7 @@ use netanvil_plugin::spec::{
 use netanvil_plugin::types::{BodyForm, ResponseConfig};
 use netanvil_types::{PluginLimits, Protocol};
 
-use crate::engine::{call, string, Cache, Engine, Functions, Scope};
+use crate::engine::{call, string, Cache, Engine, Functions, Scope, BUFFERS_IN_MEMORY};
 
 /// A RequestGenerator backed by V8 (rusty_v8).
 pub struct V8Generator<S: PluginSpec> {
@@ -166,10 +166,11 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
         let Some(wanted) = self.responses else {
             return;
         };
+        let limits = self.limits;
         let mut callbacks = std::mem::take(&mut self.callbacks);
         callbacks.on_response(self.limits.call_timeout(), || {
             self.call("on_response()", |scope, functions, _| {
-                let args = response_args(scope, result, wanted)?;
+                let args = response_args(scope, functions, result, wanted, limits)?;
                 call(scope, &functions.on_response, &args, "on_response()")?;
                 Ok(())
             })
@@ -206,10 +207,11 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
 
 fn response_args<'s>(
     scope: &mut Scope<'s, '_>,
+    functions: &Functions,
     result: &netanvil_types::ExecutionResult,
     wanted: ResponseConfig,
+    limits: PluginLimits,
 ) -> Result<[v8::Local<'s, v8::Value>; 8]> {
-    let number = |n: f64| -> v8::Local<'s, v8::Value> { v8::Number::new(scope, n).into() };
     let null: v8::Local<v8::Value> = v8::null(scope).into();
     let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
 
@@ -231,8 +233,9 @@ fn response_args<'s>(
         (_, BodyForm::None) => undefined,
         (None, _) => null,
         (Some(body), BodyForm::Text) => string(scope, &String::from_utf8_lossy(body))?.into(),
-        (Some(body), BodyForm::Bytes) => bytes(scope, body)?,
+        (Some(body), BodyForm::Bytes) => bytes(scope, functions, body, limits)?,
     };
+    let number = |n: f64| -> v8::Local<'s, v8::Value> { v8::Number::new(scope, n).into() };
     Ok([
         number(result.request_id as f64),
         result.status.map_or(null, |s| number(s.into())),
@@ -245,13 +248,33 @@ fn response_args<'s>(
     ])
 }
 
-/// A `Uint8Array` with a copy of `bytes`.
-fn bytes<'s>(scope: &Scope<'s, '_>, bytes: &[u8]) -> Result<v8::Local<'s, v8::Value>> {
-    let memory = v8::ArrayBuffer::new_backing_store_from_vec(bytes.to_vec()).make_shared();
-    let buffer = v8::ArrayBuffer::with_backing_store(scope, &memory);
-    let array = v8::Uint8Array::new(scope, buffer, 0, bytes.len())
-        .ok_or_else(|| PluginError::V8("a response is too long".into()))?;
-    Ok(array.into())
+/// A `Uint8Array` with a copy of `bytes`, which counts as memory of the script.
+fn bytes<'s>(
+    scope: &mut Scope<'s, '_>,
+    functions: &Functions,
+    bytes: &[u8],
+    limits: PluginLimits,
+) -> Result<v8::Local<'s, v8::Value>> {
+    // Asking V8 for it would cost the script all it has kept.
+    let limit = limits.memory_bytes() / BUFFERS_IN_MEMORY;
+    if bytes.len() > limit {
+        return Err(PluginError::V8(format!(
+            "a body of {} bytes is too large: array buffers can take {limit}, \
+             1/{BUFFERS_IN_MEMORY} of --plugin-memory",
+            bytes.len()
+        )));
+    }
+    let length = v8::Number::new(scope, bytes.len() as f64).into();
+    let value = call(scope, &functions.new_bytes, &[length], "on_response()")?;
+    let array = v8::Local::<v8::Uint8Array>::try_from(value).expect("made by our function");
+    assert_eq!(array.byte_length(), bytes.len());
+    if !bytes.is_empty() {
+        // SAFETY: the array has this length, and nothing else has access to it.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), array.data().cast(), bytes.len());
+        }
+    }
+    Ok(value)
 }
 
 /// Reads the object a script's `generate()` returned.

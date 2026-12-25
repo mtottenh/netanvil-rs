@@ -119,7 +119,8 @@ fn handle(mut stream: TcpStream, log: impl Fn(&[String])) {
             }
             ["HANG"] => continue,
             ["CLOSE"] => return,
-            _ => "-ERR unknown command\r\n".into(),
+            // It repeats the start of what it has got, as Redis does.
+            _ => format!("-ERR unknown command '{:.128}'\r\n", parts.join("' '")),
         };
         if stream.write_all(reply.as_bytes()).is_err() {
             return;
@@ -166,7 +167,7 @@ async fn replies_map_to_status_and_error() {
         (&["BLPOP", "k", "1"], 1, None),
         (&["SPLIT"], 0, None),
         (&["LARGE", "3000000"], 0, None),
-        (&["NONSENSE"], 2, Some("ERR unknown command")),
+        (&["NONSENSE", "token"], 2, Some("ERR unknown command '…'")),
         (&["EXEC"], 2, Some("WRONGTYPE bad value")),
     ];
     for (command, status, error) in cases {
@@ -463,7 +464,7 @@ async fn bodies_are_replies_as_they_are_on_the_wire() {
         ("LARGE", vec!["100000"], &long, 0),
         ("SPLIT", vec![], "*2\r\n$5\r\nhello\r\n:42\r\n", 0),
         // Errors are replies as well.
-        ("WHAT", vec![], "-ERR unknown command\r\n", 2),
+        ("WHAT", vec![], "-ERR unknown command 'WHAT'\r\n", 2),
         ("EXEC", vec![], "*2\r\n+OK\r\n-WRONGTYPE bad value\r\n", 2),
     ] {
         let spec = RedisRequestSpec {

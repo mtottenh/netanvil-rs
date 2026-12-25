@@ -95,8 +95,9 @@ struct Output {
 impl Output {
     fn new(log: Arc<Log>) -> Self {
         Self {
-            // The terminal has everything until now.
-            last: log.last(),
+            // With what was said before. It is on the screen that the view covers, and can be
+            // the reason for what the view shows, such as too few open files.
+            last: 0,
             log,
             sign: "",
             is_open: Arc::new(AtomicBool::new(true)),

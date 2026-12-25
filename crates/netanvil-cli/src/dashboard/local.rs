@@ -422,6 +422,7 @@ impl Snapshots {
 mod tests {
     use super::*;
     use netanvil_proto::live::Kind;
+    use netanvil_proto::log::Level;
     use netanvil_test_servers::recording;
     use netanvil_types::RateConfig;
     use std::sync::atomic::AtomicBool;
@@ -465,6 +466,14 @@ mod tests {
 
     /// The view of a test that has just begun, what tells it the news, and what it asks.
     fn began(config: TestConfig) -> (Local, App, Sender, flume::Receiver<WorkerCommand>) {
+        began_with(Log::new(10), config)
+    }
+
+    /// The same if the program has already said this.
+    fn began_with(
+        log: Log,
+        config: TestConfig,
+    ) -> (Local, App, Sender, flume::Receiver<WorkerCommand>) {
         let (sender, news) = sender();
         let (is_ready, ready) = flume::bounded(1);
         let (commands, received) = flume::unbounded();
@@ -475,7 +484,7 @@ mod tests {
             ready,
             commands,
             controller: None,
-            output: Output::new(Arc::new(Log::new(10))),
+            output: Output::new(Arc::new(log)),
             threads: Threads::new(Connections::new(&config), || None),
             snapshots: Snapshots::new(None, Connections::new(&config)),
             config,
@@ -484,6 +493,17 @@ mod tests {
         is_ready.send(()).unwrap();
         view.update(&mut app);
         (view, app, sender, received)
+    }
+
+    /// The view covers it, and it can explain what the view shows.
+    #[test]
+    fn what_was_said_before_is_in_the_log() {
+        let log = Log::new(10);
+        let text = "each worker has only 45 connections";
+        log.write(Level::Warn, None, text.into());
+        let (_view, app, ..) = began_with(log, TestConfig::default());
+        let lines: Vec<_> = app.model.log.iter().map(|line| &line.text).collect();
+        assert_eq!(lines, [text]);
     }
 
     /// A second in which a worker did this much, and what is in flight after it.

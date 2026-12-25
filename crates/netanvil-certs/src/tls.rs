@@ -199,16 +199,33 @@ pub(crate) struct Trust {
     /// None of them means nobody.
     pub cas: Vec<TrustedCa>,
     /// The lists of those between one of these and a certificate. If one was in a file,
-    /// nobody can say in advance whether it is genuine: that shows in a connection.
+    /// nobody can say in advance whether it is genuine: that shows in a connection. Until
+    /// then, there can be several of one CA.
     pub others: Vec<List>,
 }
 
-/// How much of the file with all lists those of CAs between others may fill. Otherwise
-/// such a CA could make one that leaves no room for the list that revokes it.
-const ROOM_FOR_OTHERS: usize = files::MAX_BYTES as usize / 2;
+impl Files {
+    /// How much of the file with all lists those of CAs between others may fill if somebody
+    /// brings them. Otherwise such a CA could leave no room for the list that revokes it.
+    pub const ROOM_FOR_CAS_BETWEEN: usize = files::MAX_BYTES as usize / 2;
+
+    /// The same for each of these CAs, or one of them could leave no room for the others.
+    pub const ROOM_FOR_ONE_CA: usize = Self::ROOM_FOR_CAS_BETWEEN / 4;
+}
 
 /// So many characters of the name of a CA are told to others.
 const MAX_NAME: usize = 256;
+
+/// What has become of a list that somebody has brought.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Taken {
+    /// It counts from now on.
+    Yes,
+    /// It is not newer, or none of these CAs has signed it.
+    No,
+    /// It would count, but there is no room for it.
+    NoRoom(String),
+}
 
 impl Trust {
     pub fn new(mut cas: Vec<TrustedCa>, lists: Vec<List>) -> Result<Self, String> {
@@ -262,51 +279,96 @@ impl Trust {
 
     /// The newest list that this CA has signed, whether it is one of these or not.
     fn list_of(&self, ca: &CertificateDer) -> Result<Option<&List>, String> {
-        let ca = parse(ca)?;
         let mut newest: Option<&List> = None;
         for list in self.lists() {
-            if newest.is_none_or(|newest| list.is_newer_than(newest)) && list.is_signed_by(&ca)? {
+            if newest.is_none_or(|newest| list.is_newer_than(newest)) && list.is_signed_by(ca)? {
                 newest = Some(list);
             }
         }
         Ok(newest)
     }
 
+    /// Lists of these CAs, which are in a certificate file of this machine, are known as
+    /// theirs from now on, before anybody shows them.
+    pub fn show(&self, cas: &[CertificateDer]) {
+        for list in &self.others {
+            for ca in cas {
+                // One that cannot be checked is not known as theirs, and that is all.
+                let _ = list.is_signed_by(ca);
+            }
+        }
+    }
+
+    /// Whether one of these CAs has revoked this one. Its key may still be in another
+    /// certificate.
+    fn has_revoked(&self, ca: &CertificateDer) -> bool {
+        let Ok(ca) = parse(ca) else {
+            return false;
+        };
+        let serial = Serial::from_bytes(ca.raw_serial());
+        self.cas.iter().any(|trusted| {
+            let has_signed = parse(&trusted.der).is_ok_and(|trusted| {
+                ca.issuer().as_raw() == trusted.subject().as_raw()
+                    && ca.verify_signature(Some(trusted.public_key())).is_ok()
+            });
+            has_signed && trusted.list().is_some_and(|list| list.has(&serial))
+        })
+    }
+
     /// Go by a list that somebody has brought if it is genuine and newer than the present
-    /// one of the same CA. That has to be one of these, or one of those `between` them and
-    /// the certificate of whoever has brought it. Returns whether something is new.
-    pub fn take(&mut self, list: &List, between: &[CertificateDer]) -> Result<bool, String> {
+    /// one of the same CA. That has to be one of these, or one that these have signed
+    /// themselves: the last of those `between` them and the certificate of whoever has
+    /// brought it. Only the owner of a trusted CA can make more of these, but whoever has
+    /// the key of one of them can make as many others below it as he likes.
+    pub fn take(&mut self, list: &List, between: &[CertificateDer]) -> Result<Taken, String> {
         let (mut is_known, mut is_new) = (false, false);
         for ca in &mut self.cas {
-            let signer = parse(&ca.der)?;
             // Two CAs can have the same name, but no file can have the lists of both then.
-            is_known |= list.names(&signer);
-            if list.is_signed_by(&signer)? && list.may_replace(ca.list()) {
+            is_known |= list.names(&parse(&ca.der)?);
+            if list.is_signed_by(&ca.der)? && list.may_replace(ca.list()) {
                 ca.list = Some(list.clone());
                 is_new = true;
             }
         }
-        if is_known {
-            return Ok(is_new);
+        if is_new {
+            return Ok(Taken::Yes);
         }
-        for ca in between {
-            let signer = parse(ca)?;
-            // `webpki` accepts nothing of a CA with a list that it may not sign.
-            let usage = signer.key_usage().ok().flatten();
-            let may_sign = usage.is_none_or(|usage| usage.value.crl_sign());
-            let is_genuine = may_sign && list.is_signed_by(&signer)?;
-            if !is_genuine || !list.may_replace(self.list_of(ca)?) {
-                continue;
-            }
-            let is_older = |other: &List| other.is_signed_by(&signer).unwrap_or(false);
-            let others = self.others.iter().filter(|other| !is_older(other));
-            let others: Vec<_> = others.chain([list]).cloned().collect();
-            if List::to_pem(&others).len() <= ROOM_FOR_OTHERS {
+        let Some(ca) = between.last().filter(|_| !is_known) else {
+            return Ok(Taken::No);
+        };
+        // `webpki` accepts nothing of a CA with a list that it may not sign.
+        let signer = parse(ca)?;
+        let usage = signer.key_usage().ok().flatten();
+        let may_sign = usage.is_none_or(|usage| usage.value.crl_sign());
+        let is_genuine = may_sign && list.is_signed_by(ca)?;
+        if !is_genuine || !list.may_replace(self.list_of(ca)?) {
+            return Ok(Taken::No);
+        }
+        let (for_one, for_all) = (Files::ROOM_FOR_ONE_CA, Files::ROOM_FOR_CAS_BETWEEN);
+        let size = list.pem().len();
+        if size > for_one {
+            return Ok(Taken::NoRoom(format!(
+                "it has {size} bytes, and there is only room for {for_one}"
+            )));
+        }
+        let others = self.others.iter().filter(|other| !other.has_same_ca(list));
+        let others: Vec<_> = others.chain([list]).cloned().collect();
+        // Those of revoked CAs stay, as a CA can have another certificate with the same key.
+        // But they take no room from others.
+        let counted = others.iter().filter(|other| {
+            let signer = other.signer();
+            !signer.is_some_and(|ca| self.has_revoked(ca))
+        });
+        match List::to_pem(counted).len() {
+            size if size > for_all => Ok(Taken::NoRoom(format!(
+                "all lists of such CAs together would have {size} bytes, and there is only room \
+                 for {for_all}"
+            ))),
+            _ => {
                 self.others = others;
-                return Ok(true);
+                Ok(Taken::Yes)
             }
         }
-        Ok(false)
     }
 
     /// The newest list of each of these CAs, and of those `between` them and a certificate,
@@ -372,49 +434,40 @@ impl Trust {
 
     /// Go on with the lists of before where these are older or missing. Returns the CAs
     /// for which that is so: whoever starts with these files does not know what was
-    /// revoked since.
+    /// revoked since. Of a CA between others, that is only known once somebody has shown
+    /// which one has signed it. The others are up to whoever writes the files.
     pub fn keep(&mut self, before: &Self) -> Result<Vec<Kept>, String> {
-        let mut kept = Vec::new();
-        let mut keep = |ca, in_files: Option<List>, list: &List| {
-            kept.push(Kept {
-                ca,
-                was: in_files.map(|list| list.number().clone()),
-                list: list.clone(),
-            })
-        };
+        let (mut kept, mut others) = (Vec::new(), Vec::new());
         for list in before.lists() {
             let mut is_known = false;
             for ca in &mut self.cas {
-                let signer = parse(&ca.der)?;
-                is_known |= list.names(&signer);
-                if list.is_signed_by(&signer)? && list.replaces(ca.list()) {
+                is_known |= list.names(&parse(&ca.der)?);
+                if list.is_signed_by(&ca.der)? && list.replaces(ca.list()) {
                     let old = ca.list.replace(list.clone());
-                    keep(ca.to_string(), old, list);
+                    kept.push(Kept {
+                        ca: ca.to_string(),
+                        was: old.map(|old| old.number().clone()),
+                        list: list.clone(),
+                    });
                 }
             }
-            if is_known {
-                continue;
-            }
-            match self.others.iter_mut().find(|other| other.has_same_ca(list)) {
-                Some(present) if list.replaces(Some(present)) => {
-                    let old = std::mem::replace(present, list.clone());
-                    keep(list.name_of_ca(), Some(old), list);
-                }
-                // That of a CA that is not trusted any more goes with this CA.
-                None if before.others.contains(list) => {
-                    self.others.push(list.clone());
-                    keep(list.name_of_ca(), None, list);
-                }
-                _ => {}
+            // That of a CA that is not trusted any more goes with this CA.
+            if !is_known && list.signer().is_some() && before.others.contains(list) {
+                others.push(list.clone());
             }
         }
+        let in_files = std::mem::take(&mut self.others);
+        others.extend(in_files.iter().cloned());
+        self.others = List::newest(others);
+        for list in self.others.iter().filter(|list| !in_files.contains(list)) {
+            let older = in_files.iter().filter(|other| other.has_same_ca(list));
+            kept.push(Kept {
+                ca: list.name_of_ca(),
+                was: older.map(|older| older.number().clone()).max(),
+                list: list.clone(),
+            });
+        }
         Ok(kept)
-    }
-
-    /// Whether the CA of this certificate has revoked it, as far as one of these lists
-    /// says so. Whoever sees the certificate checks more than that.
-    pub fn has_revoked(&self, certificate: &CertificateDer) -> bool {
-        parse(certificate).is_ok_and(|one| self.lists().any(|list| list.has_revoked(&one)))
     }
 }
 
@@ -496,7 +549,7 @@ impl TrustedCa {
     /// Go by this list if it is newer than the present one. Returns whether this CA has
     /// signed it.
     pub(crate) fn take(&mut self, list: &List) -> Result<bool, String> {
-        if !list.is_signed_by(&parse(&self.der)?)? {
+        if !list.is_signed_by(&self.der)? {
             return Ok(false);
         }
         if list.replaces(self.list()) {
@@ -583,6 +636,53 @@ pub(crate) fn is_of_another_ca(trust: &Trust, chain: &[CertificateDer], kind: Ki
         })
     };
     is_unknown().unwrap_or(false)
+}
+
+/// Whether one of these CAs has revoked the own certificate of somebody of this kind, or a
+/// CA between them. The others see that in the same way.
+pub(crate) fn has_been_revoked(
+    trust: &Trust,
+    chain: &[CertificateDer],
+    kind: Kind,
+    now: SystemTime,
+) -> bool {
+    let verified = || -> Result<Result<(), rustls::Error>, String> {
+        let (certificate, others) = chain.split_first().ok_or("there is no certificate")?;
+        let now = unix_time(now)?;
+        // What else may be wrong with it is not the question here.
+        let by_this_ca = |e| match is_about_the_ca(&e) {
+            true => Err(e),
+            false => Ok(()),
+        };
+        Ok(match kind.usage() {
+            Usage::Client => {
+                let clients = Clients::new(trust)?.trusted;
+                let verified = clients.verify(certificate, others, now, |ca| {
+                    let verified = ca.verify_client_cert(certificate, others, now);
+                    verified.map(drop).or_else(by_this_ca)
+                });
+                verified.map(drop)
+            }
+            Usage::Server => {
+                let servers = Servers::new(kind, trust)?.trusted;
+                // The address comes after the CA.
+                let nowhere = ServerName::from(IpAddr::from([0, 0, 0, 0]));
+                let verified = servers.verify(certificate, others, now, |ca| {
+                    let verified = ca.verify_server_cert(certificate, others, &nowhere, &[], now);
+                    verified.map(drop).or_else(by_this_ca)
+                });
+                verified.map(drop)
+            }
+        })
+    };
+    verified().is_ok_and(|verified| verified.is_err_and(|e| is_revoked(&e)))
+}
+
+fn is_revoked(error: &rustls::Error) -> bool {
+    matches!(
+        error,
+        rustls::Error::InvalidCertificate(CertificateError::Revoked)
+    )
 }
 
 /// The names of two CAs can be the same.
@@ -872,6 +972,8 @@ impl<V: ?Sized> Trusted<V> {
             });
             match verified {
                 Err(e) if e == unknown => {}
+                // That says more than what is wrong with another CA of the same name.
+                Err(_) if is_revoked(&refused) => {}
                 Err(e) => refused = e,
                 Ok((verified, way)) => {
                     self.note_missing_lists(&way.between);

@@ -1826,7 +1826,11 @@ fn limits_of_certificates() -> Vec<Place> {
         (
             architecture,
             paragraph(architecture, "Agents get the list from their leaders."),
-            vec![format!("up to {} MB", files::MAX_BYTES >> 20)],
+            vec![
+                format!("up to {} MB", files::MAX_BYTES >> 20),
+                format!("may fill {} KiB", Files::ROOM_FOR_ONE_CA / 1024),
+                format!("together {} KiB, half", Files::ROOM_FOR_CAS_BETWEEN / 1024),
+            ],
         ),
         (
             architecture,

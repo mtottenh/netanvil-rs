@@ -1,21 +1,21 @@
 //! Lists of the certificates that a CA has revoked.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use netanvil_serve::Serial;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::CertificateRevocationListDer;
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer};
 use webpki::{CertRevocationList, OwnedCertRevocationList};
-use x509_parser::extensions::ParsedExtension;
 use x509_parser::num_bigint::BigUint;
 use x509_parser::oid_registry::OID_PKCS1_SHA1WITHRSA;
 use x509_parser::prelude::{FromDer, X509Certificate, X509Error};
 use x509_parser::revocation_list::CertificateRevocationList;
+use x509_parser::x509::SubjectPublicKeyInfo;
 
 use crate::certificate::point_in_time;
-use crate::keys::to_pem;
+use crate::keys::{to_pem, Fingerprint};
 
 /// The certificates that a CA has revoked. The CA has signed the list, so it does not
 /// matter from whom somebody has got it, but only how old it is.
@@ -24,13 +24,14 @@ pub struct List {
     der: CertificateRevocationListDer<'static>,
     /// The same as `webpki` uses it.
     parsed: Arc<CertRevocationList<'static>>,
+    /// The CA that has signed it, once somebody has shown one whose key did that. What the
+    /// list itself says about its CA was chosen by whoever has made it. All copies of a
+    /// list know the same.
+    signer: Arc<OnceLock<Signer>>,
     /// The name of the CA, as it is written in its certificate.
     ca: Vec<u8>,
     /// The same for people.
     name: String,
-    /// What the list says about the key of the CA. That tells two of the same name apart,
-    /// but only the signature proves it.
-    key_id: Option<Vec<u8>>,
     number: Number,
     from: SystemTime,
     until: Option<SystemTime>,
@@ -44,6 +45,12 @@ impl PartialEq for List {
 }
 
 impl Eq for List {}
+
+/// A CA that has signed a list.
+struct Signer {
+    key: Vec<u8>,
+    certificate: CertificateDer<'static>,
+}
 
 /// Each list of a CA has a higher one than the list before.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -126,11 +133,6 @@ impl List {
         }
         let parsed = OwnedCertRevocationList::from_der(&der)
             .map_err(|e| format!("a list of revoked certificates cannot be used: {e}"))?;
-        let mut extensions = list.extensions().iter().map(|e| e.parsed_extension());
-        let key_id = extensions.find_map(|extension| match extension {
-            ParsedExtension::AuthorityKeyIdentifier(id) => Some(id.key_identifier.as_ref()?.0),
-            _ => None,
-        });
         let revoked = list.iter_revoked_certificates().map(|one| {
             Ok(Revoked {
                 serial: Serial::from_bytes(one.raw_serial()),
@@ -139,9 +141,9 @@ impl List {
         });
         Ok(Self {
             parsed: Arc::new(parsed.into()),
+            signer: Arc::default(),
             ca: list.issuer().as_raw().into(),
             name: list.issuer().to_string(),
-            key_id: key_id.map(Vec::from),
             // Other programs may leave it out if they never make a second one.
             number: Number(list.crl_number().cloned().unwrap_or_default()),
             from: point_in_time(list.last_update())?,
@@ -157,6 +159,11 @@ impl List {
 
     pub(crate) fn pem(&self) -> String {
         to_pem("X509 CRL", &self.der)
+    }
+
+    /// No other list has this one. The names of two CAs can be the same.
+    pub(crate) fn id(&self) -> Fingerprint {
+        Fingerprint::of(&self.der)
     }
 
     pub fn number(&self) -> &Number {
@@ -181,10 +188,9 @@ impl List {
         self.revoked.iter().any(|one| one.serial == *serial)
     }
 
-    /// Whether this certificate is in it. Another CA can use the same numbers.
-    pub(crate) fn has_revoked(&self, certificate: &X509Certificate) -> bool {
-        self.ca == certificate.issuer().as_raw()
-            && self.has(&Serial::from_bytes(certificate.raw_serial()))
+    /// The certificate of the CA that has signed it, once somebody has shown it.
+    pub(crate) fn signer(&self) -> Option<&CertificateDer<'static>> {
+        self.signer.get().map(|signer| &signer.certificate)
     }
 
     /// The name of the CA, for people. Whoever makes a certificate chooses the names in it.
@@ -197,9 +203,30 @@ impl List {
         self.ca == ca.subject().as_raw()
     }
 
-    /// Whether both say that they are from the same CA.
+    /// Whether one CA has signed both, as far as somebody has shown it. That both say so
+    /// proves nothing: a CA can get another key under its old name, and somebody else can
+    /// choose the same name.
     pub(crate) fn has_same_ca(&self, other: &Self) -> bool {
-        (&self.ca, &self.key_id) == (&other.ca, &other.key_id)
+        self == other || self.is_signed_like(other) || other.is_signed_like(self)
+    }
+
+    /// Whether the CA that is known to have signed the `other` list has signed this one, too.
+    fn is_signed_like(&self, other: &Self) -> bool {
+        let Some(signer) = other.signer.get().filter(|_| self.ca == other.ca) else {
+            return false;
+        };
+        if let Some(own) = self.signer.get() {
+            return own.key == signer.key;
+        }
+        let key = SubjectPublicKeyInfo::from_der(&signer.key);
+        let is_signed = key.is_ok_and(|(_, key)| self.is_signed_with(&key).unwrap_or(false));
+        if is_signed {
+            self.signer.get_or_init(|| Signer {
+                key: signer.key.clone(),
+                certificate: signer.certificate.clone(),
+            });
+        }
+        is_signed
     }
 
     /// For which certificates of its CA it is if not for all of them, as `webpki` has
@@ -209,15 +236,31 @@ impl List {
     }
 
     /// Whether this CA has signed it.
-    pub(crate) fn is_signed_by(&self, ca: &X509Certificate) -> Result<bool, String> {
-        if !self.names(ca) {
+    pub(crate) fn is_signed_by(&self, ca: &CertificateDer) -> Result<bool, String> {
+        let (_, parsed) = X509Certificate::from_der(ca).map_err(|_| "a certificate is damaged")?;
+        if !self.names(&parsed) {
             return Ok(false);
         }
+        let key = parsed.public_key();
+        if self.signer.get().is_some_and(|own| own.key == key.raw) {
+            return Ok(true);
+        }
+        let is_signed = self.is_signed_with(key)?;
+        if is_signed {
+            self.signer.get_or_init(|| Signer {
+                key: key.raw.into(),
+                certificate: ca.clone().into_owned(),
+            });
+        }
+        Ok(is_signed)
+    }
+
+    fn is_signed_with(&self, key: &SubjectPublicKeyInfo) -> Result<bool, String> {
         let damaged = |_| "a list of revoked certificates is damaged";
         let (_, list) = CertificateRevocationList::from_der(&self.der).map_err(damaged)?;
         // Nobody else accepts this one any more.
         let is_too_old = list.signature_algorithm.algorithm == OID_PKCS1_SHA1WITHRSA;
-        match list.verify_signature(ca.public_key()) {
+        match list.verify_signature(key) {
             Ok(()) if !is_too_old => Ok(true),
             Err(X509Error::SignatureVerificationError) => Ok(false),
             _ => Err(
@@ -246,8 +289,12 @@ impl List {
         (self.scope().is_none() || self.scope() == scope) && self.replaces(present)
     }
 
-    /// The newest one of each CA.
+    /// The newest one of each CA. As long as nobody has shown the CA of a list, no other one
+    /// replaces it.
     pub(crate) fn newest(lists: impl IntoIterator<Item = Self>) -> Vec<Self> {
+        let mut lists: Vec<_> = lists.into_iter().collect();
+        // Those whose CA is known show whether others are from the same one.
+        lists.sort_by_key(|list| list.signer.get().is_none());
         let mut newest: Vec<Self> = Vec::new();
         for list in lists {
             match newest.iter_mut().find(|other| other.has_same_ca(&list)) {

@@ -1152,22 +1152,33 @@ CA has signed on the way to the certificate, and that must not be revoked. Witho
 nobody can know, so whatever the CA has signed is accepted, with a warning about this CA.
 So no list locks out what another CA has signed. `webpki` checks both, for one way after the
 other from the certificate to a trusted CA. Only `netanvil-certs` decides which lists it
-gets, by their signatures: names of CAs are not unique.
+gets, by their signatures: names of CAs are not unique, and what a list says about the key
+of its CA was chosen by whoever made it. So two lists are only of one CA if one key has
+signed both, which is known once somebody has shown the CA, or once it is in a certificate
+file of the machine. Until then, no list of a CA in between replaces another one.
 
 Agents get the list from their leaders. `GET /info` says which one an agent goes by for each
 CA in its `ca.crt`, and for each one between those and the certificate of whoever asks. A
 leader that has another one sends its own (`/cluster/revoked`): before a test, every 60
 seconds during one, and a daemon also between tests. That needs no lease, so it works while
-another leader uses the agent. The agent takes only what one of these CAs has signed and
-what is newer, up to 1 MB, whoever sends it. So a thief with a leader's key can neither undo
-a list nor make one up. Lists of CAs in between never fill more than half of that, so there
-is room for the one that revokes such a CA. A list that is only for some of the certificates
-of its CA has no answer about the others and would lock them out, so it does not come from a
-leader, unless it replaces one of the same kind.
+another leader uses the agent. The agent takes only what is newer, up to 1 MB, whoever sends
+it, and only lists of these CAs and of those that one of them has signed itself. So a thief
+with a leader's key can neither undo a list nor make one up. Whoever has the key of a CA in
+between can make as many others below it as he likes, so the lists of CAs further below have
+to be put into the file by hand. A list of a CA in between may fill 128 KiB, and all of them
+together 512 KiB, half of the file, so there is room for the one that revokes such a CA.
+Lists of CAs that a trusted one has revoked do not count there, but stay, as a CA can have
+another certificate with the same key. A list for which there is no room is named in the log
+once a day. A list that is only for some of the certificates of its CA has no answer about
+the others and would lock them out, so it does not come from a leader, unless it replaces one
+of the same kind.
 
 The agent goes by a new list at once, also for the test that it is running, and then writes
-it into its file, unless that is impossible. If somebody puts an older one there, the agent
-puts its own back, as it would only know the file after a restart. A leader names its own test
+it into its file, unless that is impossible. If somebody puts an older one there, or takes it
+out, the agent puts its own back, as it would only know the file after a restart. For a CA in
+between, that needs to know which CA has signed the list, see above. The other lists of such
+CAs are up to whoever writes the file, so that a program that writes it every day can replace
+them. Every service does the same with its own file. A leader names its own test
 when it sends lists, because the agent may not have seen yet that it has another certificate
 now. If the agent's list is newer than the leader's, the leader says that its own file is old.
 

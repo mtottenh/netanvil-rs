@@ -136,7 +136,9 @@ request is checked against the present ones. The agent warns when it is time for
 next certificate, see *RENEWAL* in *netanvil-cli-certs*(1).
 
 Leaders bring their list of revoked certificates. If it is newer and the CA has signed it,
-the agent goes by it and writes it into _crl.pem_. It also tells its leaders which of them
+the agent goes by it and writes it into _crl.pem_. A list of a CA between one in _ca.crt_ and
+the certificates only comes from a leader if a CA in _ca.crt_ has signed that one itself, see
+_crl.pem_ under *FILES* in *netanvil-cli-certs*(1). It also tells its leaders which of them
 has used it last, see *REVOKING* in *netanvil-cli-certs*(1). All uses are in its log.
 
 An agent that can read a private key other than its own, such as that of a leader or of the

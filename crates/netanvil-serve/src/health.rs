@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 use crate::limits::{Connections, Limits};
-use crate::server::{accept, hang_up};
+use crate::server::{hang_up, Clients};
 
 /// Tells everybody whether a restart of the service would help, and nothing else:
 /// Kubernetes and load balancers have no certificate. The answer to `GET /health`
@@ -46,7 +46,7 @@ impl HealthPort {
         self,
         is_healthy: impl Fn() -> bool + Send + Sync + 'static,
     ) -> io::Result<()> {
-        let listener = TcpListener::from_std(self.0)?;
+        let mut clients = Clients::of(self.0)?;
         let is_healthy = Arc::new(is_healthy);
         // These do not count towards those of the service.
         let connections = Connections::default();
@@ -55,7 +55,7 @@ impl HealthPort {
             ..Limits::default()
         };
         loop {
-            let (stream, client) = accept(&listener).await;
+            let (stream, client) = clients.next().await;
             let slot = connections.admit(client.ip(), &limits);
             let is_healthy = is_healthy.clone();
             tokio::spawn(async move {

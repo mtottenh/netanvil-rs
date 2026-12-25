@@ -178,9 +178,10 @@ mentioned. *netanvil-cli* never changes any of these settings.
 
 *Open files*
 	Every connection is an open file, and each worker needs four more, or
-	five with an event log. Up to seven are for the control API of a test, its
-	control trace and its external metrics. The soft limit is raised to the
-	hard limit at startup. Raise that one with _LimitNOFILE=_ for a systemd
+	five with an event log. A test needs seven for its control API, and one
+	each for its control trace and its external metrics. An agent needs three
+	for its leader and its certificates. The soft limit is raised to the hard
+	limit at startup. Raise that one with _LimitNOFILE=_ for a systemd
 	service, the ulimit _nofile_ of a container, or in _/etc/security/limits.conf_.
 
 *CPU quota*

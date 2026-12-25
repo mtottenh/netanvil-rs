@@ -236,18 +236,46 @@ fn an_agent_that_could_not_answer_does_not_start() {
     drop(client);
 
     // It has a file for one of these. That there is none for the other is only
-    // said once, however often it tries. The first may have to wait as well, for
-    // the end of the connection from above.
-    let clients = [(); 2].map(|()| TcpStream::connect(&addr).unwrap());
+    // said once, however often it tries, and whoever comes and goes meanwhile.
+    let clients = || [(); 2].map(|()| TcpStream::connect(&addr).unwrap());
+    let first = clients();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || log.for_each(|line| drop(tx.send(line))));
     let about = |line: &String| line.contains("cannot accept connections");
     let patience = Duration::from_secs(5);
     while !about(&rx.recv_timeout(patience).expect("it says nothing")) {}
-    std::thread::sleep(Duration::from_secs(1));
-    let again: Vec<_> = rx.try_iter().filter(about).collect();
-    assert!(again.len() <= 1, "{again:?}");
-    drop(clients);
+    drop(first);
+    for _ in 0..10 {
+        let some = clients();
+        std::thread::sleep(Duration::from_millis(150));
+        drop(some);
+    }
+    assert_eq!(rx.try_iter().find(about), None);
+}
+
+/// Also the connection of the leader is one of its files.
+#[test]
+fn with_any_number_of_files_an_agent_runs_a_test_or_refuses_it() {
+    let _alone = alone();
+    let server = recording::http();
+    let url = format!("http://{}/", server.addr);
+    let works: Vec<_> = (13..=20)
+        .map(|files| {
+            let agent = Agent::start("small", files);
+            let mut args = vec!["leader", "--workers", &agent.addr, "--url", &url];
+            args.extend(["--rps", "50", "--duration", "200ms"]);
+            let before = server.connections();
+            let (code, said) = run(2_000, "off", &args);
+            if code != 0 {
+                assert_eq!(code, 2, "{files}: {said}");
+                assert!(said.contains("LimitNOFILE"), "{files}: {said}");
+                assert_eq!(server.connections(), before, "{files}: {said}");
+            }
+            code == 0
+        })
+        .collect();
+    assert!(works.is_sorted(), "{works:?}");
+    assert!(!works[0] && works[7], "{works:?}");
 }
 
 #[test]

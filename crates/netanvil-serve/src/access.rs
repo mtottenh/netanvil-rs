@@ -28,6 +28,8 @@ pub enum Port {
 }
 
 impl Port {
+    pub const ALL: [Self; 3] = [Self::Agent, Self::Test, Self::LeaderServer];
+
     /// Whose certificates count here. All others are of no use, even if the same
     /// CA has signed them.
     const fn kinds(self) -> &'static [Kind] {
@@ -46,12 +48,30 @@ impl Port {
         }
     }
 
-    /// What the owner of a certificate of this kind may do here.
-    pub fn permissions(self, kind: Kind) -> &'static [Permission] {
-        match self.kinds().contains(&kind) {
-            true => kind.permissions(),
-            false => &[],
+    /// What there is to do here. Nobody can do anything else.
+    const fn offers(self) -> &'static [Permission] {
+        use Permission::*;
+        match self {
+            Self::Agent => &[ReadMetrics, DriveAgent],
+            Self::Test => &[ReadMetrics, ReadTests, PushSignal, ControlAnyTest],
+            Self::LeaderServer => &[
+                ReadMetrics,
+                ReadTests,
+                PushSignal,
+                SubmitTest,
+                SubmitPlugin,
+                ControlOwnTests,
+                ControlAnyTest,
+            ],
         }
+    }
+
+    /// What the owner of a certificate of this kind may do here.
+    pub fn permissions(self, kind: Kind) -> Vec<Permission> {
+        let mut permissions = kind.permissions().to_vec();
+        let counts = self.kinds().contains(&kind);
+        permissions.retain(|permission| counts && self.offers().contains(permission));
+        permissions
     }
 }
 
@@ -79,24 +99,36 @@ pub trait ServerTls: Send + Sync {
     fn config(&self) -> Arc<rustls::ServerConfig>;
 
     /// Whether the certificates that a client has shown at the beginning of its
-    /// connection are still good, or why not. This is asked for each request.
-    fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), String>;
+    /// connection are still good, or the answer that says why not. This is asked for each
+    /// request.
+    fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), Refused>;
+
+    /// The ID of the user who has got this certificate by logging in here. `None` is one
+    /// that somebody has signed in another way. It never changes for a certificate.
+    fn user(&self, certificate: &CertificateDer<'static>) -> Option<String>;
 
     /// When the certificate of the service ends.
     fn until(&self) -> SystemTime;
 
     /// The newest list of revoked certificates of each CA that the service trusts, and of
     /// each CA between those and the certificate of a client, who has shown all of them.
-    fn revocation_lists(&self, client: &[CertificateDer<'static>]) -> Vec<RevocationList>;
+    /// This and everything below is for agents, and others need not have it.
+    fn revocation_lists(&self, _client: &[CertificateDer<'static>]) -> Vec<RevocationList> {
+        Vec::new()
+    }
 
     /// Refuse the certificates in these lists from now on, given in PEM form, if one of
     /// these CAs has signed them. Older ones than the present change nothing, and neither
     /// do those of other CAs. It does not matter which client has brought them.
-    fn take_lists(&self, lists: &str, client: &[CertificateDer<'static>]) -> Result<(), String>;
+    fn take_lists(&self, _lists: &str, _client: &[CertificateDer<'static>]) -> Result<(), String> {
+        Err("this service only takes lists of revoked certificates from its own files".into())
+    }
 
     /// Whether the service may run code of its clients. An error says why not: if that
     /// code broke out, it would find something that is worth more than the service.
-    fn may_run_code(&self) -> Result<(), String>;
+    fn may_run_code(&self) -> Result<(), String> {
+        Err("this service does not run code of its clients".into())
+    }
 }
 
 /// The newest list of revoked certificates of a CA. Two of them are the same if all of
@@ -155,7 +187,7 @@ pub(crate) struct Rules {
 
 impl Rules {
     fn permissions(self, kind: Kind) -> impl Iterator<Item = Permission> {
-        let all = self.port.permissions(kind).iter().copied();
+        let all = self.port.permissions(kind).into_iter();
         all.filter(move |p| self.only.is_none_or(|only| *p == only))
     }
 
@@ -183,6 +215,14 @@ pub(crate) struct Client {
 }
 
 impl Client {
+    /// It has logged in as the user with this ID.
+    pub fn of_user(mut self, user: Option<String>) -> Self {
+        if let Ok(caller) = &mut self.caller {
+            caller.who.user = user;
+        }
+        self
+    }
+
     pub fn may(&self, permission: Permission) -> bool {
         self.can(|p| p == permission)
     }
@@ -201,8 +241,10 @@ impl Client {
     /// from others.
     pub fn holder(&self) -> Option<Holder> {
         let caller = self.caller.as_ref().ok().filter(|_| !self.is_nobody())?;
+        let Who { user, serial, .. } = &caller.who;
         Some(Holder {
-            id: caller.who.serial.to_string(),
+            // Whoever can log in gets as many certificates as he likes.
+            id: user.clone().unwrap_or_else(|| serial.to_string()),
             comes_first: self.can(Permission::controls_everything),
         })
     }
@@ -228,15 +270,23 @@ pub struct Who {
     /// What the certificate says.
     #[schema(value_type = String)]
     pub name: Name,
-    /// The number of that certificate, as `netanvil-cli certs list` shows it.
+    /// The ID in the list of users, as `netanvil-cli users list` shows it, if that
+    /// certificate comes from a login. Whoever gets the same name later has another ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// The number of that certificate.
     #[schema(value_type = String)]
     pub serial: Serial,
 }
 
 impl Who {
-    /// Whether that is the same person or program, maybe with a newer certificate.
+    /// Whether that is the same person or program, maybe with a newer certificate. The
+    /// name says that only as long as there is no list of users.
     pub fn is(&self, other: &Self) -> bool {
-        self.name == other.name
+        match (&self.user, &other.user) {
+            (None, None) => self.name == other.name,
+            (one, other) => one == other,
+        }
     }
 }
 
@@ -279,13 +329,21 @@ impl Caller {
         Self::with(Rules { port, only: None }, certificates)
     }
 
+    /// The same after a login as the user with this ID.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn of_user(mut self, id: &str) -> Self {
+        self.who.user = Some(id.into());
+        self
+    }
+
     fn with(rules: Rules, certificates: Certificates) -> Result<Self, String> {
         let certificate = certificates.first();
         let certificate = certificate.ok_or("a client certificate is required")?;
         let Mark { kind, name } = Mark::of_client(certificate)?;
         let serial = Serial::read(certificate)?;
+        let user = None;
         Ok(Self {
-            who: Who { name, serial },
+            who: Who { name, user, serial },
             certificates,
             kind,
             rules,
@@ -336,6 +394,9 @@ impl Caller {
         };
         let kinds = rules.port.kinds().iter().filter(may);
         let kinds: Vec<_> = kinds.map(|kind| kind.as_str()).collect();
+        if let (Some(needed), []) = (needed, &kinds[..]) {
+            return format!("nobody can {} here", needed.what_for());
+        }
         let advice = match kinds[..] {
             // Nobody should ask for the certificate of a leader to do its work by hand.
             _ if kinds.contains(&Kind::Leader.as_str()) => {
@@ -435,16 +496,14 @@ mod tests {
         }
     }
 
-    const PORTS: [Port; 3] = [Port::Agent, Port::Test, Port::LeaderServer];
-
     const ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
 
-    /// What somebody may do at each of `PORTS`.
+    /// What somebody may do at each port.
     fn at_each_port(kind: &str) -> [Vec<Permission>; 3] {
         let ca = Ca::new();
         let mark = format!("netanvil:{kind}:x");
         let certificate = ca.client(&[&mark]).0;
-        PORTS.map(|port| {
+        Port::ALL.map(|port| {
             let caller = Caller::at(port, [certificate.clone()].into()).ok();
             caller.iter().flat_map(Caller::permissions).collect()
         })
@@ -454,26 +513,26 @@ mod tests {
     #[test]
     fn each_port_has_its_own_clients() {
         use Permission::*;
-        let everything = || {
-            vec![
-                ReadMetrics,
-                ReadTests,
-                PushSignal,
-                SubmitTest,
-                SubmitPlugin,
-                ControlOwnTests,
-                ControlAnyTest,
-            ]
-        };
+        // Nobody can submit anything to a test.
+        let everything_of_a_test = vec![ReadMetrics, ReadTests, PushSignal, ControlAnyTest];
+        let everything = vec![
+            ReadMetrics,
+            ReadTests,
+            PushSignal,
+            SubmitTest,
+            SubmitPlugin,
+            ControlOwnTests,
+            ControlAnyTest,
+        ];
         let look = || vec![ReadMetrics, ReadTests];
         let own = vec![ReadMetrics, ReadTests, SubmitTest, ControlOwnTests];
         for (kind, expected) in [
             ("agent", [vec![], vec![], vec![]]),
             ("server", [vec![], vec![], vec![]]),
             ("leader", [vec![DriveAgent], vec![], vec![]]),
-            ("metrics", PORTS.map(|_| vec![ReadMetrics])),
+            ("metrics", Port::ALL.map(|_| vec![ReadMetrics])),
             ("signal", [vec![], vec![PushSignal], vec![PushSignal]]),
-            ("operator", [vec![], everything(), everything()]),
+            ("operator", [vec![], everything_of_a_test, everything]),
             ("viewer", [vec![], look(), look()]),
             ("submitter", [vec![], vec![], own]),
         ] {
@@ -484,7 +543,7 @@ mod tests {
     #[test]
     fn a_service_for_metrics_has_nothing_else_for_anybody() {
         let ca = Ca::new();
-        for port in PORTS {
+        for port in Port::ALL {
             for kind in Kind::ALL {
                 let rules = Rules {
                     port,

@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,18 +11,22 @@ use axum::Router;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use rustls::server::Acceptor;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
+use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 use tower::ServiceExt;
 
 use crate::access::{listen, Rules};
 use crate::answer::ApiResponse;
+use crate::door::{self, Door, LOGIN_PROTOCOL};
 use crate::guard::{Guard, Peer};
 use crate::limits::{Connections, Limits, Slot};
-use crate::{Access, Audit, Permission, Port, Routes};
+use crate::{Access, Audit, Certificates, Permission, Port, Routes};
 
-/// A service that listens. It talks to nobody without a certificate.
+/// A service that listens. It talks to nobody without a certificate, unless that is what
+/// somebody wants at a service that has a [`Door`].
 pub struct Service {
     listener: std::net::TcpListener,
     pub(crate) guard: Guard,
@@ -46,6 +51,14 @@ impl Service {
     /// How long a connection lasts without a certificate that counts here, and how
     /// long the head of a request may take in any case.
     pub const PROOF_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// How long somebody may take to log in on one connection. In this time, he may have to
+    /// type a passphrase or to look for the key.
+    pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
+
+    /// A message of somebody who wants to log in. This is enough for a request with a large
+    /// key and a proof.
+    pub const MAX_LOGIN_BYTES: usize = 16 * 1024;
 
     /// How long the body of a request may take.
     pub const BODY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -78,6 +91,7 @@ impl Service {
                 allowed_hosts: access.allowed_hosts,
                 limits: Limits::default(),
                 audit: Audit::default(),
+                door: None,
             },
         })
     }
@@ -85,6 +99,12 @@ impl Service {
     /// Where to write down who changes something. By default, only in the log.
     pub fn set_audit(&mut self, audit: Audit) {
         self.guard.audit = audit;
+    }
+
+    /// Let people log in here. Whoever does that needs no certificate, and can do nothing
+    /// else on the same connection.
+    pub fn set_door(&mut self, door: Arc<dyn Door>) {
+        self.guard.door = Some(door);
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -126,7 +146,7 @@ impl Service {
     }
 }
 
-type Ended = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+pub(crate) type Ended = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 /// Serve one connection.
 async fn converse(
@@ -136,14 +156,18 @@ async fn converse(
     guard: &Guard,
     slot: &Slot,
 ) -> Ended {
+    let logs_in = AtomicBool::new(false);
     let requests = async {
         if !begins_with_tls(&stream).await? {
             // Closing the connection would leave the client guessing.
-            return ask_for_tls(stream).await;
+            return ask_for_tls(stream, guard.door.is_some()).await;
         }
-        let tls = TlsAcceptor::from(guard.tls.config());
-        let stream = match tls.accept(stream).into_fallible().await {
-            Ok(stream) => stream,
+        let stream = match handshake(stream, guard).await {
+            Ok((stream, None)) => stream,
+            Ok((stream, Some(door))) => {
+                logs_in.store(true, Ordering::Relaxed);
+                return door::converse(stream, address, door, &guard.limits).await;
+            }
             Err((why, stream)) => {
                 guard.audit.record_no_connection(address, &why);
                 // The client has been told as well.
@@ -152,9 +176,11 @@ async fn converse(
             }
         };
         let certificates = stream.get_ref().1.peer_certificates();
-        let certificates = certificates.unwrap_or_default().into();
+        let certificates: Certificates = certificates.unwrap_or_default().into();
+        let user = certificates.first().and_then(|own| guard.tls.user(own));
+        let client = guard.rules.client(address, certificates).of_user(user);
         let peer = Peer {
-            client: guard.rules.client(address, certificates).into(),
+            client: client.into(),
             place: slot.place.clone(),
             service: guard.tls.clone(),
         };
@@ -163,8 +189,13 @@ async fn converse(
         answer(stream, router, peer, &guard.limits).await
     };
     let patience = async {
-        tokio::time::sleep(guard.limits.unproven).await;
-        if slot.place.is_proven() {
+        let Limits {
+            unproven, login, ..
+        } = guard.limits;
+        tokio::time::sleep(unproven).await;
+        if logs_in.load(Ordering::Relaxed) {
+            tokio::time::sleep(login.saturating_sub(unproven)).await;
+        } else if slot.place.is_proven() {
             std::future::pending::<()>().await;
         }
     };
@@ -173,6 +204,36 @@ async fn converse(
         _ = patience => Err("not authenticated in time".into()),
         _ = slot.lost() => Err("closed for a new one, as there are too many".into()),
     }
+}
+
+/// Agree on the keys of a connection. A client that wants to log in says so with its first
+/// message, and gets no further than to the login. All others have to show a certificate.
+async fn handshake(
+    stream: TcpStream,
+    guard: &Guard,
+) -> Result<(TlsStream<TcpStream>, Option<&dyn Door>), (io::Error, TcpStream)> {
+    let Some(door) = guard.door.as_deref() else {
+        let tls = TlsAcceptor::from(guard.tls.config());
+        let stream = tls.accept(stream).into_fallible().await?;
+        return Ok((stream, None));
+    };
+    let mut begin = LazyConfigAcceptor::new(Acceptor::default(), stream);
+    let begin = match (&mut begin).await {
+        Ok(begin) => begin,
+        Err(why) => {
+            let stream = begin.take_io();
+            return Err((why, stream.expect("it is only taken if this works")));
+        }
+    };
+    let protocols = begin.client_hello().alpn();
+    let wants_login = protocols.is_some_and(|mut all| all.any(|p| p == LOGIN_PROTOCOL));
+    let door = wants_login.then_some(door);
+    let config = match door {
+        Some(door) => door.config(),
+        None => guard.tls.config(),
+    };
+    let stream = begin.into_stream(config).into_fallible().await?;
+    Ok((stream, door))
 }
 
 /// The first byte of a TLS connection says that this is a handshake. No HTTP
@@ -185,9 +246,15 @@ async fn begins_with_tls(stream: &TcpStream) -> io::Result<bool> {
 
 /// Tell a client why it gets nothing here, whatever it asks for. Nothing of the
 /// request is kept.
-async fn ask_for_tls(mut stream: TcpStream) -> Ended {
-    let error = "this service only accepts TLS connections from clients with a certificate: use \
-                 https and a certificate from 'netanvil-cli certs'";
+async fn ask_for_tls(mut stream: TcpStream, has_door: bool) -> Ended {
+    let command = match has_door {
+        true => "netanvil-cli login",
+        false => "netanvil-cli certs",
+    };
+    let error = format!(
+        "this service only accepts TLS connections from clients with a certificate: use https and \
+         a certificate from '{command}'"
+    );
     let body = serde_json::to_string(&ApiResponse::error(error))?;
     let answer = format!(
         "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\

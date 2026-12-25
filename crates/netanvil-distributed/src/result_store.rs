@@ -1098,6 +1098,7 @@ pub(crate) mod tests {
     fn who(name: &str) -> Who {
         Who {
             name: name.parse().unwrap(),
+            user: None,
             serial: "01".parse().unwrap(),
         }
     }

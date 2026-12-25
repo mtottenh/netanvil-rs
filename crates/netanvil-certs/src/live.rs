@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use netanvil_serve::{ClientTls, Kind, Name, RevocationList, Serial, ServerTls};
+use netanvil_serve::{ClientTls, Kind, Name, Refused, RevocationList, Serial, ServerTls};
 use rustls::client::Resumption;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::NoServerSessionStorage;
@@ -850,10 +850,16 @@ impl ServerTls for ServerFiles {
         self.live.side().config.clone()
     }
 
-    fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), String> {
+    fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), Refused> {
         let is_fresh = self.live.is_kept_fresh();
-        is_fresh.map_err(|why| format!("this {} {why}", self.kind()))?;
-        self.between(certificates).map(drop)
+        is_fresh.map_err(|why| Refused::unavailable(format!("this {} {why}", self.kind())))?;
+        let checked = self.between(certificates);
+        checked.map(drop).map_err(Refused::forbidden)
+    }
+
+    fn user(&self, _: &CertificateDer<'static>) -> Option<String> {
+        // Nobody can log in at the CA of a cluster.
+        None
     }
 
     fn until(&self) -> SystemTime {
@@ -1227,7 +1233,8 @@ mod tests {
         let (agent, leader) = (agent(), leader());
         let certificate = fs::read(cluster.certificate(Kind::Leader)).unwrap();
         let shown = [CertificateDer::from_pem_slice(&certificate).unwrap()];
-        let both = || [agent.check(&shown), leader.lasts(Duration::ZERO).map(drop)];
+        let asked = || agent.check(&shown).map_err(|refused| refused.error);
+        let both = || [asked(), leader.lasts(Duration::ZERO).map(drop)];
         let look = || (agent.refresh(), leader.refresh());
         look();
         let looks = [&agent.live.looks, &leader.0.looks];

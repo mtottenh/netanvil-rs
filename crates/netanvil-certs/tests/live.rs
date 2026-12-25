@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use common::*;
 use netanvil_certs::{Ca, ClientFiles, Clock, Files, Lifetime, Notice, Scope, ServerFiles};
-use netanvil_serve::{ClientTls, Kind, RevocationList, Serial, ServerTls};
+use netanvil_serve::{ClientTls, Kind, Refused, RevocationList, Serial, ServerTls};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams,
     CrlDistributionPoint, CrlIssuingDistributionPoint, CrlScope, DnType, ExtendedKeyUsagePurpose,
@@ -202,7 +202,7 @@ fn an_open_connection_ends_with_its_certificate() {
     cluster.wait_until(end);
     assert_eq!(agent.check(&shown), Ok(()));
     cluster.wait(Duration::from_secs(1));
-    let error = agent.check(&shown).unwrap_err();
+    let error = agent.check(&shown).unwrap_err().error;
     assert!(
         error.starts_with("your certificate was valid until"),
         "{error}"
@@ -235,7 +235,7 @@ fn a_revoked_client_gets_nothing_any_more() {
     let notices = agent.refresh();
     let expected = ["trusts what is in", "number 2, with 1 revoked certificate"];
     assert_one(&notices, Level::INFO, &expected);
-    let error = agent.check(&leader_chain).unwrap_err();
+    let error = agent.check(&leader_chain).unwrap_err().error;
     assert_eq!(error, "your certificate has been revoked");
     let error = talk(&leader, &agent).err().unwrap();
     assert!(
@@ -304,7 +304,7 @@ fn a_ca_that_is_not_trusted_any_more_vouches_for_nobody() {
         fs::copy(from, cluster.machine.dir.path().join(name)).unwrap();
     }
     agent.refresh();
-    let error = agent.check(&shown).unwrap_err();
+    let error = agent.check(&shown).unwrap_err().error;
     assert_eq!(
         error,
         "this service does not trust the CA of your certificate any more"
@@ -333,7 +333,7 @@ fn a_ca_that_ends_takes_its_certificates_along() {
     assert!(Arc::ptr_eq(&before, &leader.config()));
     cluster.wait(Duration::from_secs(1));
     assert!(!Arc::ptr_eq(&before, &leader.config()));
-    let error = agent.check(&shown).unwrap_err();
+    let error = agent.check(&shown).unwrap_err().error;
     let by_leader = talk(&leader, &agent).err().unwrap();
     assert!(by_leader.starts_with("client: "), "{by_leader}");
     // The certificates themselves are good for ever.
@@ -426,7 +426,7 @@ fn each_list_is_about_what_its_ca_has_signed() {
         assert!(error.is_none_or(|error| error.contains("Revoked")));
         // Nor can the leader go on with the connection that it has.
         let expected = match refused_by.contains(&"server") {
-            true => Err("your certificate has been revoked".into()),
+            true => Err(Refused::forbidden("your certificate has been revoked")),
             false => Ok(()),
         };
         assert_eq!(agent.check(&shown), expected, "{lists}");
@@ -531,7 +531,7 @@ fn more_certificates_do_not_hide_what_is_revoked() {
     fs::write(cluster.crl(), cluster.lists() + &against_leader).unwrap();
     agent.refresh();
     for shown in &shown {
-        let error = agent.check(shown).unwrap_err();
+        let error = agent.check(shown).unwrap_err().error;
         assert_eq!(error, "your certificate has been revoked");
     }
 }
@@ -557,7 +557,8 @@ fn whoever_shows_too_many_ways_is_refused() {
         let revoked = (3000..3000 + revoked).map(|year| another(3, year));
         let good = [another(4, 3000)];
         let shown: Vec<_> = own.into_iter().chain(revoked).chain(good).collect();
-        assert_eq!(agent.check(&shown).err().as_deref(), expected);
+        let refused = agent.check(&shown).err().map(|refused| refused.error);
+        assert_eq!(refused.as_deref(), expected);
     }
 }
 
@@ -623,7 +624,7 @@ fn a_service_does_not_go_back_to_an_older_list_of_a_ca_in_its_own_file() {
             "number 2, which is in use here",
         ];
         assert_one(&agent.refresh(), Level::WARN, &expected);
-        let refused = Err("your certificate has been revoked".to_string());
+        let refused = Err(Refused::forbidden("your certificate has been revoked"));
         assert_eq!(agent.check(&shown), refused, "{needs_it}");
         let lists = cluster.lists();
         assert!(
@@ -658,7 +659,7 @@ fn a_ca_between_can_be_trusted_itself() {
         }
         agent.take(&against_leader, &shown).unwrap();
         for shown in [&shown[..], &shown[..1]] {
-            let error = agent.check(shown).unwrap_err();
+            let error = agent.check(shown).unwrap_err().error;
             assert_eq!(error, "your certificate has been revoked");
         }
     }
@@ -677,7 +678,7 @@ fn a_ca_between_that_ends_takes_its_certificates_along() {
     cluster.wait(MINUTE);
     // Nobody has to look at any files for this.
     assert!(!Arc::ptr_eq(&before, &leader.config()));
-    let error = agent.check(&shown).unwrap_err();
+    let error = agent.check(&shown).unwrap_err().error;
     let by_leader = talk(&leader, &agent).err().unwrap();
     assert!(by_leader.starts_with("client: "), "{by_leader}");
     for error in [error, by_leader] {
@@ -778,7 +779,7 @@ fn a_mistake_in_one_file_does_not_keep_the_others_from_being_used() {
     fs::write(cluster.machine.dir.certificate(Kind::Agent), "half").unwrap();
     cluster.revoke(&cluster.serial(Kind::Leader));
     agent.refresh();
-    assert!(agent.check(&shown).unwrap_err().contains("revoked"));
+    assert!(agent.check(&shown).unwrap_err().error.contains("revoked"));
 }
 
 fn numbers(path: &Path) -> usize {
@@ -814,7 +815,7 @@ fn the_newest_list_of_a_ca_counts_in_any_order() {
         let shown = chain(&talk(&cluster.leader(), &agent).unwrap());
         fs::write(cluster.crl(), lists.map(String::as_str).concat()).unwrap();
         agent.refresh();
-        assert!(agent.check(&shown).unwrap_err().contains("revoked"));
+        assert!(agent.check(&shown).unwrap_err().error.contains("revoked"));
     }
 
     // Nobody knows a CA in between before somebody shows it.
@@ -826,7 +827,8 @@ fn the_newest_list_of_a_ca_counts_in_any_order() {
     for lists in [[&older, &newer], [&newer, &older]] {
         fs::write(cluster.crl(), lists.map(String::as_str).concat()).unwrap();
         let checked = cluster.agent().check(&shown);
-        assert_eq!(checked, Err("your certificate has been revoked".into()));
+        let expected = Refused::forbidden("your certificate has been revoked");
+        assert_eq!(checked, Err(expected));
     }
 }
 
@@ -871,7 +873,7 @@ fn a_list_from_another_program_counts_if_it_can_be_checked() {
     let cluster = Cluster::on(machine);
     let agent = cluster.agent();
     let shown = chain(&talk(&cluster.leader(), &agent).unwrap());
-    let revoked = Err("your certificate has been revoked".to_string());
+    let revoked = Err(Refused::forbidden("your certificate has been revoked"));
     let id = "authorityKeyIdentifier = keyid";
     let list = |digest| list_of_openssl(company.path(), digest, id, &cluster.serial(Kind::Leader));
     fs::write(cluster.crl(), list("sha1")).unwrap();
@@ -897,7 +899,7 @@ fn a_list_from_another_program_counts_if_it_can_be_checked() {
         list_of_openssl(of_between.path(), digest, extension, &cluster.serial(kind))
     };
     fs::write(cluster.crl(), list("sha1", id, Kind::Leader)).unwrap();
-    let error = cluster.agent().check(&shown).unwrap_err();
+    let error = cluster.agent().check(&shown).unwrap_err().error;
     let expected = "no list of revoked certificates here says whether";
     assert!(error.contains(expected), "{error}");
     fs::write(cluster.crl(), list("sha256", id, Kind::Leader)).unwrap();
@@ -928,7 +930,7 @@ fn a_service_does_not_go_back_to_an_older_list() {
     cluster.revoke(&cluster.serial(Kind::Leader));
     let second = fs::read_to_string(cluster.crl()).unwrap();
     agent.refresh();
-    let refused = || agent.check(&shown).unwrap_err().contains("revoked");
+    let refused = || agent.check(&shown).unwrap_err().error.contains("revoked");
     assert!(refused());
 
     for (cannot_write, missing) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -1031,7 +1033,7 @@ fn a_list_from_a_leader_counts_if_it_is_genuine_and_newer() {
     // The wrong ones do not keep a good one from being used.
     let notices = agent.take(&[of_another_ca, forged, second.clone()].concat(), &shown);
     assert_one(&notices.unwrap(), Level::INFO, &["has got a new list"]);
-    assert!(agent.check(&shown).unwrap_err().contains("revoked"));
+    assert!(agent.check(&shown).unwrap_err().error.contains("revoked"));
     assert_ne!(numbers(&agent), before);
     assert_eq!(fs::read_to_string(cluster.crl()).unwrap(), second);
     assert_eq!(agent.refresh(), []);
@@ -1064,7 +1066,7 @@ fn a_list_that_cannot_be_stored_counts_as_well() {
             fs::create_dir(&locked).unwrap();
         }
         let notices = agent.take(&second, &shown).unwrap();
-        assert!(agent.check(&shown).unwrap_err().contains("revoked"));
+        assert!(agent.check(&shown).unwrap_err().error.contains("revoked"));
         assert_eq!(fs::read_to_string(cluster.crl()).unwrap(), first);
         // Soon there is another attempt, so somebody else at work is no problem.
         let problems = problems(&notices);
@@ -1176,7 +1178,7 @@ fn an_agent_goes_by_the_lists_of_the_cas_that_vouch_for_a_leader() {
     agent.take(&against_leader, &shown).unwrap();
     let agents = [agent, cluster.agent()];
     for agent in &agents {
-        let error = agent.check(&shown).unwrap_err();
+        let error = agent.check(&shown).unwrap_err().error;
         assert_eq!(error, "your certificate has been revoked");
         assert_eq!(agent.check(&somebody), Ok(()));
         // So it cannot bring anything else.
@@ -1293,14 +1295,14 @@ fn a_list_for_some_certificates_counts_if_it_is_in_the_file() {
     // Somebody has chosen this kind for this machine, so a newer one is as good.
     let newer = users(2, Some(2));
     agent.take(&newer, &shown).unwrap();
-    let error = agent.check(&shown).unwrap_err();
+    let error = agent.check(&shown).unwrap_err().error;
     assert_eq!(error, "your certificate has been revoked");
     assert_eq!(cluster.lists(), of_root.clone() + &newer);
     // It is not lost with the file.
     fs::write(cluster.crl(), &of_root).unwrap();
     let expected = ["the list of the CA \"CN=between\"", "has been taken out"];
     assert_one(&agent.refresh(), Level::WARN, &expected);
-    assert!(agent.check(&shown).unwrap_err().contains("revoked"));
+    assert!(agent.check(&shown).unwrap_err().error.contains("revoked"));
     assert_eq!(cluster.lists(), of_root + &newer);
 
     // The same with one of the CA that everybody trusts. The two have an answer about
@@ -1323,7 +1325,7 @@ fn a_list_for_some_certificates_counts_if_it_is_in_the_file() {
         fs::write(cluster.crl(), list).unwrap();
         let agent = cluster.agent();
         for error in [
-            agent.check(&shown).unwrap_err(),
+            agent.check(&shown).unwrap_err().error,
             talk(&cluster.leader(), &agent).err().unwrap(),
         ] {
             let expected = "no list of revoked certificates here says whether";
@@ -1359,7 +1361,7 @@ fn the_newest_list_of_a_ca_between_is_kept_as_well() {
             "number 2, which is in use",
         ];
         assert_one(&agent.refresh(), Level::WARN, &expected);
-        assert!(agent.check(&shown).unwrap_err().contains("revoked"));
+        assert!(agent.check(&shown).unwrap_err().error.contains("revoked"));
         assert_eq!(cluster.lists(), newest);
         assert_eq!(agent.refresh(), []);
     }
@@ -1458,7 +1460,7 @@ fn nobody_can_push_the_list_of_another_ca_out_of_the_file() {
     let against_leader = list(&between.0, &between.1, (5, now()), Some(2));
     let genuine = cluster.lists() + &against_leader;
     let shown = [cluster.machine.own(Kind::Leader), between.0.der().clone()];
-    let revoked = Err("your certificate has been revoked".to_string());
+    let revoked = Err(Refused::forbidden("your certificate has been revoked"));
     // One that the trusted CA has signed for somebody else, and one below it, which have
     // the name of the CA between.
     let (evil, beside) = (
@@ -1518,7 +1520,7 @@ fn a_revoked_certificate_is_called_so_beside_a_ca_of_the_same_name() {
     let shown = [cluster.machine.own(Kind::Leader)];
     for cas in [trusted.clone() + &twin.pem(), twin.pem() + &trusted] {
         fs::write(cluster.machine.dir.trusted(), cas).unwrap();
-        let refused = Err("your certificate has been revoked".to_string());
+        let refused = Err(Refused::forbidden("your certificate has been revoked"));
         assert_eq!(cluster.agent().check(&shown), refused);
     }
 }
@@ -1547,7 +1549,7 @@ fn the_lists_of_two_cas_with_the_same_name_are_both_kept() {
     let of_new = without_key(&dirs[1], &Serial::from_bytes(&[3]));
     let shown = [cluster.machine.own(Kind::Leader), old.0.der().clone()];
     let leader_of_new = [leader_of(&new), new.0.der().clone()];
-    let revoked = Err("your certificate has been revoked".to_string());
+    let revoked = Err(Refused::forbidden("your certificate has been revoked"));
     for lists in [[&against_leader, &of_new], [&of_new, &against_leader]] {
         let [first, second] = lists.map(String::as_str);
         fs::write(cluster.crl(), of_root.clone() + first + second).unwrap();
@@ -1664,7 +1666,10 @@ fn lists_of_cas_further_below_have_to_be_in_the_file() {
     fs::write(cluster.crl(), cluster.lists() + &against_leader).unwrap();
     agent.refresh();
     let error = agent.check(&shown).unwrap_err();
-    assert_eq!(error, "your certificate has been revoked");
+    assert_eq!(
+        error,
+        Refused::forbidden("your certificate has been revoked")
+    );
 }
 
 /// Each CA that a trusted one has signed has room for one list of its own, and all of them
@@ -1907,8 +1912,10 @@ fn nobody_goes_on_with_files_that_nobody_looks_at_any_more() {
         look.join().unwrap_err();
     }
     fails.store(false, Ordering::Relaxed);
+    let refused = agent.check(&client).unwrap_err();
+    assert_eq!(refused.status, 503);
     for (error, who) in [
-        (agent.check(&client).unwrap_err(), "this agent cannot look"),
+        (refused.error, "this agent cannot look"),
         (leader.lasts(MINUTE).unwrap_err(), "cannot look"),
     ] {
         assert!(error.starts_with(who), "{error}");

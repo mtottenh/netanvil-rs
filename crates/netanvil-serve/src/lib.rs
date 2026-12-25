@@ -17,6 +17,8 @@
 //!   [`ClientAddress`] is where it comes from.
 //! - [`Audit`] is the record of who has changed something.
 //! - [`Service`] accepts connections and applies the limits.
+//! - [`Door`] is the way in for those who have no certificate yet. Nothing else can be
+//!   reached through it.
 //! - [`ClientTls`] is the counterpart of [`ServerTls`] for those who use a service.
 //! - [`OwnCertificate`] tells programs when somebody has to renew one.
 //! - [`HealthPort`] is for those without a certificate who can restart a service. It
@@ -27,6 +29,7 @@
 mod access;
 mod answer;
 mod audit;
+mod door;
 mod ends;
 mod guard;
 mod health;
@@ -43,10 +46,12 @@ pub use access::{
     ServerTls, Who,
 };
 pub use answer::{without_values, ApiResponse, JsonBody, Path, Query, Refused};
-pub use audit::{timestamp, About, Audit};
+pub use audit::{timestamp, About, Audit, LoggedIn};
+pub use door::{connection, Answer, Door, Visit, LOGIN_PATH, LOGIN_PROTOCOL};
 pub use ends::{unix_seconds, OwnCertificate};
 pub use guard::MAX_BODY_BYTES;
 pub use health::HealthPort;
+pub use limits::network;
 pub use mark::{Kind, Mark, Name, Serial, Usage};
 pub use permission::Permission;
 pub use route::{Documented, Route, Routes};

@@ -547,7 +547,7 @@ impl Agent {
             let counts = checked.is_ok();
             lost = checked
                 .err()
-                .map(|why| (leader.who().clone(), why))
+                .map(|refused| (leader.who().clone(), refused.error))
                 .or(lost.take());
             counts
         });

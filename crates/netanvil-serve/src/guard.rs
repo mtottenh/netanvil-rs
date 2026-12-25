@@ -17,7 +17,7 @@ use crate::access::{Client, Rules};
 use crate::answer::Refused;
 use crate::audit::{is_recorded, Asked};
 use crate::limits::{Limits, Place};
-use crate::{Audit, Permission, ServerTls};
+use crate::{Audit, Door, Permission, ServerTls};
 
 /// Largest accepted body. A test can contain a plugin.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -57,14 +57,15 @@ pub(crate) struct Guard {
     pub allowed_hosts: Vec<String>,
     pub limits: Limits,
     pub audit: Audit,
+    /// For those who have no certificate yet.
+    pub door: Option<Arc<dyn Door>>,
 }
 
 impl Guard {
     /// Whether the certificate of the client counts now. Its connection can be older than
     /// the last change of what the service trusts, and so can the beginning of a request.
     fn check(&self, client: &Client) -> Result<(), Refused> {
-        let is_good = self.tls.check(&client.certificates);
-        is_good.map_err(|why| Refused::new(StatusCode::FORBIDDEN, why))
+        self.tls.check(&client.certificates)
     }
 
     /// Refuse what a page from another web site can make a browser send. It would

@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use axum::extract::{RawPathParams, Request};
@@ -19,14 +19,17 @@ use serde::Serialize;
 use time::OffsetDateTime;
 
 use crate::access::{Client, Needed};
-use crate::{Name, Permission, Refused, Serial};
+use crate::door::LOGIN_PATH;
+use crate::limits::network;
+use crate::{Kind, Name, Permission, Refused, Serial, Who};
 
 /// Where a service writes down each change and who has made it, and whom it has
 /// refused. That is always the log of the program, and maybe a file as well.
 ///
 /// Refusals and signals can come in any number. So the first one has its line at once.
 /// If the same happens again within [`Audit::PAUSE`], then the last one of those has a
-/// line at the end of that time, or of the runtime, with the number of the others.
+/// line at the end of that time, or of the runtime, with the number of the others. Refused
+/// logins from one network are always the same, as they can come from anybody.
 #[derive(Clone, Default)]
 pub struct Audit(Arc<Inner>);
 
@@ -36,7 +39,17 @@ struct Inner {
     file: Option<Mutex<PathBuf>>,
     /// What has had a line within the last [`Audit::PAUSE`], and the last time that the
     /// same has happened since then.
-    repeated: Mutex<HashMap<Event, Option<Occurrence>>>,
+    repeated: Mutex<Repeated>,
+}
+
+type Repeated = HashMap<Again, Option<(Event, Occurrence)>>;
+
+/// What counts as the same again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Again {
+    Event(Event),
+    /// From this network, or from anywhere if there are too many of them.
+    RefusedLogin(Option<IpAddr>),
 }
 
 /// What an answer is about, if the path of the request does not say so. A handler adds
@@ -47,6 +60,16 @@ pub enum About {
     Test(String),
     /// The name of a signal.
     Signal(String),
+}
+
+/// Somebody who has just proven who he is, and gets a certificate.
+#[derive(Debug, Clone, Copy)]
+pub struct LoggedIn<'a> {
+    pub who: &'a Who,
+    pub kind: Kind,
+    /// How he has proven it, and who he is for that method.
+    pub method: &'a str,
+    pub subject: &'a str,
 }
 
 impl Audit {
@@ -62,6 +85,13 @@ impl Audit {
     /// So many characters of what a client has written are in a line. A real path is
     /// shorter.
     pub const LONGEST_TEXT: usize = 200;
+
+    /// The same for the reason of a refused login, which can repeat what the client has sent.
+    pub const LONGEST_REASON: usize = 500;
+
+    /// From so many networks, refused logins are told apart within that time. Everybody
+    /// can send one, so there have to be fewer lines than somebody could cause.
+    const NETWORKS: usize = 100;
 
     /// Also append each line to this file. It exists afterwards, and is opened again
     /// for each line, so that it can be moved away at any time.
@@ -79,7 +109,7 @@ impl Audit {
         let now = || Occurrence::now(asked.client.address);
         match weight(asked.needed.get(), status) {
             Weight::Always => self.0.write(&asked.event(answer), &now()),
-            Weight::Sometimes => self.write_first_and_last(asked.event(answer), now()),
+            Weight::Sometimes => self.write_some(asked.event(answer), now()),
             Weight::Never => tracing::debug!("{} {}: {status}", asked.method, asked.path),
         }
     }
@@ -93,51 +123,110 @@ impl Audit {
                 error: Some(why.into()),
                 ..Event::default()
             };
-            self.write_first_and_last(event, Occurrence::now(address));
+            self.write_some(event, Occurrence::now(address));
         }
     }
 
+    /// Write down that somebody gets a certificate. If this is an error, it may not be on
+    /// the disk, and nobody may get that certificate.
+    pub fn record_login(&self, client: SocketAddr, login: &LoggedIn) -> io::Result<()> {
+        let event = Event {
+            name: Some(login.who.name.clone()),
+            user: login.who.user.clone(),
+            kind: Some(login.kind.as_str()),
+            serial: Some(login.who.serial.clone()),
+            proof: Some(Proof {
+                method: login.method.into(),
+                subject: login.subject.into(),
+            }),
+            status: Some(StatusCode::OK.as_u16()),
+            ..Event::login()
+        };
+        let line = event.line(&Occurrence::now(client));
+        if let Some(file) = self.0.append(&line)? {
+            // This can take a while, and others have something to write as well.
+            file.sync_data().map_err(|e| self.0.cannot_write(e))?;
+        }
+        event.show(&line);
+        Ok(())
+    }
+
+    /// Write down that somebody could not log in, and why. What he has sent has to be quoted
+    /// in that. Has to be called in a tokio runtime.
+    pub fn record_refused_login(&self, client: SocketAddr, answer: &Refused, why: &str) {
+        let event = Event {
+            status: Some(answer.status.as_u16()),
+            error: Some(shortened(why, Self::LONGEST_REASON)),
+            ..Event::login()
+        };
+        let repeated = self.0.repeated.lock().unwrap();
+        let mut again = Again::RefusedLogin(Some(network(client.ip())));
+        if !repeated.contains_key(&again) {
+            let others = repeated.keys();
+            let others = others.filter(|other| matches!(other, Again::RefusedLogin(Some(_))));
+            if others.count() >= Self::NETWORKS {
+                again = Again::RefusedLogin(None);
+            }
+        }
+        self.write_first_and_last(repeated, again, event, Occurrence::now(client));
+    }
+
     /// Has to be called in a tokio runtime.
-    fn write_first_and_last(&self, mut event: Event, now: Occurrence) {
-        let mut repeated = self.0.repeated.lock().unwrap();
-        if !repeated.contains_key(&event) {
-            let others = repeated.keys().filter(|other| other.serial == event.serial);
-            if others.count() >= Self::DIFFERENT {
+    fn write_some(&self, mut event: Event, now: Occurrence) {
+        let repeated = self.0.repeated.lock().unwrap();
+        let mut again = Again::Event(event.clone());
+        if !repeated.contains_key(&again) {
+            let is_other = |other: &&Again| {
+                let of_same = |other: &Event| other.serial == event.serial;
+                matches!(other, Again::Event(other) if of_same(other))
+            };
+            if repeated.keys().filter(is_other).count() >= Self::DIFFERENT {
                 if event.status != Some(StatusCode::FORBIDDEN.as_u16()) {
                     drop(repeated);
                     return self.0.write(&event, &now);
                 }
                 event = event.one_of_many();
+                again = Again::Event(event.clone());
             }
         }
-        match repeated.get_mut(&event) {
+        self.write_first_and_last(repeated, again, event, now);
+    }
+
+    fn write_first_and_last(
+        &self,
+        mut repeated: MutexGuard<Repeated>,
+        again: Again,
+        event: Event,
+        now: Occurrence,
+    ) {
+        match repeated.get_mut(&again) {
             Some(last) => {
-                let left_out = last.take().map_or(0, |last| last.left_out + 1);
-                *last = Some(Occurrence { left_out, ..now });
+                let left_out = last.take().map_or(0, |(_, last)| last.left_out + 1);
+                *last = Some((event, Occurrence { left_out, ..now }));
             }
             None => {
-                repeated.insert(event.clone(), None);
+                repeated.insert(again.clone(), None);
                 drop(repeated);
                 self.0.write(&event, &now);
-                tokio::spawn(self.clone().write_last(event));
+                tokio::spawn(self.clone().write_last(again));
             }
         }
     }
 
     /// Write down the last one of each pause, until there is none.
-    async fn write_last(self, event: Event) {
+    async fn write_last(self, again: Again) {
         loop {
             tokio::time::sleep(Self::PAUSE).await;
             let last = {
                 let mut repeated = self.0.repeated.lock().unwrap();
-                let last = repeated.get_mut(&event).and_then(Option::take);
+                let last = repeated.get_mut(&again).and_then(Option::take);
                 if last.is_none() {
-                    repeated.remove(&event);
+                    repeated.remove(&again);
                 }
                 last
             };
             match last {
-                Some(last) => self.0.write(&event, &last),
+                Some((event, last)) => self.0.write(&event, &last),
                 None => return,
             }
         }
@@ -146,23 +235,27 @@ impl Audit {
 
 impl Inner {
     fn write(&self, event: &Event, occurrence: &Occurrence) {
-        let line = Line {
-            time: &occurrence.time,
-            address: occurrence.address,
-            event,
-            left_out: occurrence.left_out,
+        let line = event.line(occurrence);
+        event.show(&line);
+        if let Err(e) = self.append(&line) {
+            tracing::error!("{e}");
+        }
+    }
+
+    /// Add a line to the file, if there is one.
+    fn append(&self, line: &str) -> io::Result<Option<File>> {
+        let Some(path) = &self.file else {
+            return Ok(None);
         };
-        let line = in_ascii(&serde_json::to_string(&line).expect("nothing in it can fail"));
-        match event.error {
-            Some(_) => tracing::warn!("audit: {line}"),
-            None => tracing::info!("audit: {line}"),
-        }
-        if let Some(path) = &self.file {
-            let path = path.lock().unwrap();
-            if let Err(e) = append(&path, &line) {
-                tracing::error!("cannot write to the audit log {}: {e}", path.display());
-            }
-        }
+        let written = append(&path.lock().unwrap(), line);
+        written.map(Some).map_err(|e| self.cannot_write(e))
+    }
+
+    fn cannot_write(&self, error: io::Error) -> io::Error {
+        let path = self.file.as_ref().map(|path| path.lock().unwrap().clone());
+        let path = path.unwrap_or_default();
+        let text = format!("cannot write to the audit log {}: {error}", path.display());
+        io::Error::new(error.kind(), text)
     }
 }
 
@@ -170,10 +263,13 @@ impl Drop for Inner {
     /// Write what still waits. The tasks that wait with it are gone.
     fn drop(&mut self) {
         let repeated = std::mem::take(&mut self.repeated);
-        for (event, last) in repeated.into_inner().unwrap_or_default() {
-            if let Some(last) = last {
-                self.write(&event, &last);
-            }
+        for (event, last) in repeated
+            .into_inner()
+            .unwrap_or_default()
+            .into_values()
+            .flatten()
+        {
+            self.write(&event, &last);
         }
     }
 }
@@ -183,11 +279,12 @@ fn open(path: &Path) -> io::Result<File> {
     options.append(true).create(true).mode(0o600).open(path)
 }
 
-fn append(path: &Path, line: &str) -> io::Result<()> {
+fn append(path: &Path, line: &str) -> io::Result<File> {
     let mut file = open(path)?;
     // Of the last one, a full disk may have taken only the beginning.
     let start = if ends_within_a_line(path) { "\n" } else { "" };
-    file.write_all(format!("{start}{line}\n").as_bytes())
+    file.write_all(format!("{start}{line}\n").as_bytes())?;
+    Ok(file)
 }
 
 /// Not if that is unknown: it is only about how a file looks that may be a device, or
@@ -290,23 +387,26 @@ impl Asked {
             Some(About::Signal(name)) => (None, Some(name)),
             None => (None, None),
         };
+        let text = |text: &str| shortened(text, Audit::LONGEST_TEXT);
         Event {
             name: caller.map(|caller| caller.who().name.clone()),
+            user: caller.and_then(|caller| caller.who().user.clone()),
             kind: caller.map(|caller| caller.kind().as_str()),
             serial: self.client.serial.clone(),
+            proof: None,
             permission: self.needed.get(),
-            method: Some(shortened(self.method.as_str())),
-            path: Some(shortened(&self.path)),
-            test: self.test.as_ref().or(test).map(|id| shortened(id)),
-            signal: signal.map(|name| shortened(name)),
+            method: Some(text(self.method.as_str())),
+            path: Some(text(&self.path)),
+            test: self.test.as_ref().or(test).map(|id| text(id)),
+            signal: signal.map(|name| text(name)),
             status: Some(answer.status().as_u16()),
             error: of_answer.get::<Refused>().map(|r| r.error.clone()),
         }
     }
 }
 
-fn shortened(text: &str) -> String {
-    match text.char_indices().nth(Audit::LONGEST_TEXT) {
+fn shortened(text: &str, longest: usize) -> String {
+    match text.char_indices().nth(longest) {
         Some((end, _)) => format!("{}...", &text[..end]),
         None => text.into(),
     }
@@ -341,8 +441,10 @@ struct Line<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize)]
 struct Event {
     name: Option<Name>,
+    user: Option<String>,
     kind: Option<&'static str>,
     serial: Option<Serial>,
+    proof: Option<Proof>,
     permission: Option<Permission>,
     method: Option<String>,
     path: Option<String>,
@@ -352,12 +454,45 @@ struct Event {
     error: Option<String>,
 }
 
+/// How somebody has logged in.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+struct Proof {
+    method: String,
+    subject: String,
+}
+
 impl Event {
+    fn login() -> Self {
+        Self {
+            method: Some(Method::POST.as_str().into()),
+            path: Some(LOGIN_PATH.into()),
+            ..Self::default()
+        }
+    }
+
+    fn line(&self, occurrence: &Occurrence) -> String {
+        let line = Line {
+            time: &occurrence.time,
+            address: occurrence.address,
+            event: self,
+            left_out: occurrence.left_out,
+        };
+        in_ascii(&serde_json::to_string(&line).expect("nothing in it can fail"))
+    }
+
+    fn show(&self, line: &str) {
+        match self.error {
+            Some(_) => tracing::warn!("audit: {line}"),
+            None => tracing::info!("audit: {line}"),
+        }
+    }
+
     /// The same for all refusals of this certificate that are too many to tell them apart.
     fn one_of_many(self) -> Self {
         let (number, pause) = (Audit::DIFFERENT, Audit::PAUSE.as_secs());
         Self {
             name: self.name,
+            user: self.user,
             kind: self.kind,
             serial: self.serial,
             status: self.status,
@@ -649,6 +784,64 @@ mod tests {
         );
     }
 
+    /// Everybody can try to log in, so nobody can fill the disk with that, or hide something
+    /// else behind it.
+    #[tokio::test(start_paused = true)]
+    async fn refused_logins_are_counted_for_each_network() {
+        let mut written = Written::new();
+        let audit = written.audit.clone();
+        let refuse = |address: &str, why: &str| {
+            let client = SocketAddr::new(address.parse().unwrap(), 1);
+            audit.record_refused_login(client, &Refused::forbidden("no"), why);
+        };
+        let shown = |written: &mut Written| {
+            let lines = written.lines().into_iter().map(|line| {
+                assert_eq!(
+                    (&line["path"], &line["status"]),
+                    (&json!("/login"), &json!(403))
+                );
+                assert!(line["name"].is_null() && line["proof"].is_null());
+                [&line["address"], &line["error"], &line["left_out"]].map(Value::to_string)
+            });
+            let mut lines: Vec<_> = lines.collect();
+            lines.sort();
+            lines
+        };
+        for i in 1..=3 {
+            refuse("10.0.0.1", &format!("reason {i}"));
+            // One network of one owner.
+            refuse(&format!("2001:db8::{i}"), "nobody has this key");
+        }
+        let known = |address: &str, why: &str, left_out: u64| {
+            [json!(address), json!(why), json!(left_out)].map(|value| value.to_string())
+        };
+        let first = [
+            known("10.0.0.1:1", "reason 1", 0),
+            known("[2001:db8::1]:1", "nobody has this key", 0),
+        ];
+        assert_eq!(shown(&mut written), first);
+        tokio::time::sleep(3 * Audit::PAUSE).await;
+        let last = [
+            known("10.0.0.1:1", "reason 3", 1),
+            known("[2001:db8::3]:1", "nobody has this key", 1),
+        ];
+        assert_eq!(shown(&mut written), last);
+
+        for i in 0..1000 {
+            refuse(
+                &format!("10.1.{}.{}", i / 256, i % 256),
+                "nobody has this key",
+            );
+        }
+        // One of them stands for all the others.
+        assert_eq!(shown(&mut written).len(), Audit::NETWORKS + 1);
+        let nothing = io::Error::other(rustls::Error::NoCertificatesPresented);
+        audit.record_no_connection((Ipv4Addr::LOCALHOST, 1).into(), &nothing);
+        assert_eq!(written.left_out(), [0]);
+        tokio::time::sleep(3 * Audit::PAUSE).await;
+        assert_eq!(written.left_out(), [1000 - Audit::NETWORKS as u64 - 2]);
+    }
+
     /// Not even if nothing else comes.
     #[test]
     fn what_waits_is_written_at_the_end_of_the_program() {
@@ -706,7 +899,19 @@ mod tests {
                 "{text}"
             );
         }
-        assert_eq!(shortened(&"x".repeat(200)), "x".repeat(200));
+        assert_eq!(shortened(&"x".repeat(200), 200), "x".repeat(200));
+
+        // Whoever logs in can have sent all of it.
+        let mut written = Written::new();
+        let (client, why) = ((Ipv4Addr::LOCALHOST, 1).into(), "\u{e4}".repeat(5000));
+        let refused = Refused::invalid("this is no message for a login");
+        written.audit.record_refused_login(client, &refused, &why);
+        let error = written.lines().remove(0)["error"].take();
+        let error = error.as_str().unwrap();
+        assert!(
+            error.ends_with("...") && error.chars().count() == 503,
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -723,8 +928,10 @@ mod tests {
             "time": null,
             "address": "127.0.0.1:1",
             "name": "ci",
+            "user": null,
             "kind": "submitter",
             "serial": serial,
+            "proof": null,
             "permission": "control_own_tests",
             "method": "PUT",
             "path": "/tests/t-1/hold",

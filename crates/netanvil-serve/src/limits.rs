@@ -19,6 +19,8 @@ pub(crate) struct Limits {
     pub kept_per_holder: usize,
     pub unproven_connections: usize,
     pub unproven: Duration,
+    /// For those who log in on their connection, instead of the one above.
+    pub login: Duration,
     pub body: Duration,
 }
 
@@ -30,6 +32,7 @@ impl Default for Limits {
             kept_per_holder: Service::KEPT_CONNECTIONS_PER_CERTIFICATE,
             unproven_connections: unproven_connections(descriptor_limit()),
             unproven: Service::PROOF_TIMEOUT,
+            login: Service::LOGIN_TIMEOUT,
             body: Service::BODY_TIMEOUT,
         }
     }
@@ -87,7 +90,7 @@ struct Proven {
 /// Whose connection that is.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Holder {
-    /// The number of the certificate.
+    /// Of the user who has logged in, or the number of the certificate.
     pub id: String,
     /// Whether others have to make room for it.
     pub comes_first: bool,
@@ -105,7 +108,7 @@ impl Connections {
     /// until they stop. It is not the oldest connection that has to go, because
     /// then every client would be out after `n` new connections.
     pub fn admit(&self, ip: IpAddr, limits: &Limits) -> Slot {
-        let client = client(ip);
+        let client = network(ip);
         let mut places = self.0.lock().unwrap();
         let number = places.next;
         places.next += 1;
@@ -199,7 +202,7 @@ fn where_it_has_more(open: &[(usize, IpAddr)], client: IpAddr) -> Vec<usize> {
 }
 
 /// Whoever has one IPv6 address usually has all in the same /64.
-fn client(ip: IpAddr) -> IpAddr {
+pub fn network(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(ip) if !ip.is_loopback() => {
             let network = u128::from(ip) & !u128::from(u64::MAX);

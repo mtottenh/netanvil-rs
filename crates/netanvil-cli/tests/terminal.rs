@@ -5,10 +5,13 @@ mod common;
 mod running;
 
 use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -564,6 +567,35 @@ fn stall(log: Option<File>) -> String {
     assert!(terminal.end().success());
     assert!(terminal.is_restored());
     terminal.screen.normal()
+}
+
+/// Systemd gives one to a service, and node to each program that it starts. The usual output
+/// must not hold up a test there either.
+#[test]
+fn the_test_does_not_wait_for_a_socket_that_nobody_reads() {
+    let _alone = alone();
+    let (server, result) = (recording::http(), Output::new());
+    let (mut log, theirs) = UnixStream::pair().unwrap();
+    theirs.set_nonblocking(true).unwrap();
+    while (&theirs).write(b"nothing fits in after this").is_ok() {}
+    theirs.set_nonblocking(false).unwrap();
+    let load = "--rps 100 --duration 2s --cores 1 --output json";
+    let mut test = cli(&format!("test --url http://{}/ {load}", server.addr));
+    test.stdin(Stdio::null()).stdout(result.file());
+    let mut running = test.stderr(OwnedFd::from(theirs)).spawn().unwrap();
+    // Only the program has the other end now.
+    drop(test);
+    let begin = Instant::now();
+    while !result.text().ends_with("}\n") {
+        assert!(begin.elapsed() < LIMIT, "never: a result");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(result.json()["verdict"]["passed"], true);
+    // What it had to say is still to come.
+    let mut said = String::new();
+    log.read_to_string(&mut said).unwrap();
+    assert!(running.wait().unwrap().success());
+    assert!(said.contains("test completed"), "{said}");
 }
 
 #[test]

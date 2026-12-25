@@ -3,7 +3,8 @@
 //! A terminal can stop taking anything, after Ctrl-S or behind a slow connection, and
 //! so can a pipe that nobody reads. Whoever writes there has to wait then, and that
 //! can be the thread that controls a test. Therefore stderr is opened a second time
-//! here, non-blocking, which others with the same terminal or pipe do not notice.
+//! here, non-blocking, which others with the same terminal or pipe do not notice. A
+//! socket cannot be opened again, but each write to it can say that it does not wait.
 //! What it does not take now is written later, but the program does not wait for that
 //! when a signal has asked it to end.
 //!
@@ -13,7 +14,7 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -39,6 +40,7 @@ struct Waiting {
     /// `None` for whatever does not make anybody wait, such as a file, or cannot be
     /// opened again.
     file: Option<File>,
+    is_socket: bool,
     /// It is the terminal where a view can be.
     is_own_terminal: bool,
     bytes: Vec<u8>,
@@ -59,9 +61,14 @@ impl Stderr {
     }
 
     fn of(file: Option<File>, is_own_terminal: bool) -> Self {
+        let kind = file
+            .as_ref()
+            .and_then(metadata)
+            .map(|file| file.file_type());
         Self {
             waiting: Mutex::new(Waiting {
                 file,
+                is_socket: kind.is_some_and(|kind| kind.is_socket()),
                 is_own_terminal,
                 bytes: Vec::new(),
                 lost: 0,
@@ -193,7 +200,7 @@ impl Hurry {
         wait_for(fd, Some(self.patience))
     }
 
-    /// For what cannot be opened again, such as a socket or the terminal of another user.
+    /// For what cannot be opened again, such as the terminal of another user.
     fn write_all(&self, bytes: &[u8]) {
         // Whatever takes anything takes this much.
         for part in bytes.chunks(libc::PIPE_BUF) {
@@ -394,7 +401,11 @@ impl Waiting {
             if sent == self.bytes.len() {
                 break;
             }
-            match file.write(&self.bytes[sent..]) {
+            let written = match self.is_socket {
+                true => send_now(file, &self.bytes[sent..]),
+                false => file.write(&self.bytes[sent..]),
+            };
+            match written {
                 Ok(written) => sent += written,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -409,10 +420,22 @@ impl Waiting {
     }
 }
 
-/// Only terminals and pipes: a file opened again would be written from its start.
+/// Give this socket what it takes now. The others that have it would notice if it was
+/// non-blocking itself.
+fn send_now(socket: &File, bytes: &[u8]) -> io::Result<usize> {
+    let (start, length) = (bytes.as_ptr().cast(), bytes.len());
+    // SAFETY: there are so many bytes.
+    let sent = unsafe { libc::send(socket.as_raw_fd(), start, length, libc::MSG_DONTWAIT) };
+    usize::try_from(sent).map_err(|_| io::Error::last_os_error())
+}
+
+/// Not a file: opened again, it would be written from its start.
 fn open_again() -> Option<File> {
-    use std::os::unix::fs::FileTypeExt;
     let kind = metadata(&io::stderr())?.file_type();
+    if kind.is_socket() {
+        let copy = io::stderr().as_fd().try_clone_to_owned();
+        return copy.ok().map(File::from);
+    }
     if !kind.is_char_device() && !kind.is_fifo() {
         return None;
     }
@@ -477,30 +500,34 @@ mod tests {
         (Stderr::of(Some(write), false), read)
     }
 
+    /// Like the one that systemd gives to a service.
+    fn socket() -> (Stderr, File) {
+        let (write, read) = std::os::unix::net::UnixStream::pair().unwrap();
+        let [write, read] = [write, read].map(|end| File::from(std::os::fd::OwnedFd::from(end)));
+        (Stderr::of(Some(write), false), read)
+    }
+
     fn line(n: usize) -> String {
         format!("line {n:>6} {}\n", "x".repeat(100))
     }
 
     #[test]
     fn nobody_waits_for_a_reader_and_nothing_is_lost() {
-        let (stderr, mut reader) = pipe();
-        for n in 0..5_000 {
-            stderr.write(line(n).as_bytes());
+        for (stderr, mut reader) in [pipe(), socket()] {
+            for n in 0..5_000 {
+                stderr.write(line(n).as_bytes());
+            }
+            assert!(stderr.is_behind(), "there is not so much room");
+            let expected: String = (0..5_000).map(line).collect();
+            let text = std::thread::scope(|scope| {
+                scope.spawn(|| stderr.flush());
+                read(&mut reader, expected.len())
+            });
+            assert!(text == expected);
+            assert!(!stderr.is_behind());
+            stderr.write(b"and on\n");
+            assert_eq!(read(&mut reader, 7), "and on\n");
         }
-        assert!(stderr.is_behind(), "a pipe has not so much room");
-        let expected: String = (0..5_000).map(line).collect();
-        let read = std::thread::scope(|scope| {
-            scope.spawn(|| stderr.flush());
-            let mut read = vec![0; expected.len()];
-            reader.read_exact(&mut read).unwrap();
-            read
-        });
-        assert!(read == expected.as_bytes());
-        assert!(!stderr.is_behind());
-        stderr.write(b"and on\n");
-        let mut read = [0; 7];
-        reader.read_exact(&mut read).unwrap();
-        assert_eq!(&read, b"and on\n");
     }
 
     #[test]
@@ -666,15 +693,16 @@ mod tests {
 
     #[test]
     fn nobody_waits_for_a_reader_that_is_gone() {
-        let (stderr, reader) = pipe();
-        for n in 0..5_000 {
-            stderr.write(line(n).as_bytes());
+        for (stderr, reader) in [pipe(), socket()] {
+            for n in 0..5_000 {
+                stderr.write(line(n).as_bytes());
+            }
+            assert!(stderr.is_behind());
+            drop(reader);
+            stderr.flush();
+            assert!(!stderr.is_behind());
+            stderr.write(b"to nobody\n");
+            assert!(!stderr.is_behind());
         }
-        assert!(stderr.is_behind());
-        drop(reader);
-        stderr.flush();
-        assert!(!stderr.is_behind());
-        stderr.write(b"to nobody\n");
-        assert!(!stderr.is_behind());
     }
 }

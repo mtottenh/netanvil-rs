@@ -14,8 +14,8 @@ use netanvil_metrics::{
 };
 use netanvil_topology::{pin_current_thread, CpuId};
 use netanvil_types::{
-    EventRecorder, MetricsSnapshot, NetAnvilError, NoopEventRecorder, Placement, RateConfig,
-    RequestExecutor, RequestScheduler, Result, SchedulerConfig, TestConfig,
+    EventRecorder, MetricsSnapshot, NetAnvilError, NoopEventRecorder, Placement, PluginLimits,
+    RateConfig, RequestExecutor, RequestScheduler, Result, SchedulerConfig, TestConfig,
 };
 
 use crate::breaks::{self, Breaks};
@@ -398,6 +398,8 @@ struct Plan {
     warmup: Duration,
     /// Per worker, `None` = unlimited.
     in_flight_limit: Option<usize>,
+    /// How many bytes of responses can wait for the plugin of each worker.
+    max_response_bytes: usize,
     /// Whether workers that have a CPU of their own may spin.
     spin: bool,
 }
@@ -434,6 +436,12 @@ impl Plan {
             drain_timeout: config.effective_drain_timeout(),
             warmup: planned_warmup(config)?,
             in_flight_limit,
+            // They take as much again as the plugin itself, at most.
+            max_response_bytes: config
+                .plugin
+                .as_ref()
+                .map_or(PluginLimits::default(), |plugin| plugin.limits)
+                .memory_bytes(),
             // The kernel stops all threads if they use more than the quota.
             spin: config.spin
                 && crate::isolation::cpu_quota().is_none_or(|cpus| cpus > num_workers),
@@ -620,6 +628,7 @@ where
             drain_timeout: plan.drain_timeout,
             permit: permit.cloned(),
             spin: plan.spin && cpu.is_some(),
+            max_response_bytes: plan.max_response_bytes,
             ready_tx: Some(events_tx.clone()),
         };
         let pipeline = pipeline.clone();
@@ -1056,6 +1065,23 @@ mod tests {
         }
     }
     use netanvil_types::NextRequest;
+
+    #[test]
+    fn as_many_bytes_can_wait_for_a_plugin_as_it_can_use() {
+        let mut config = TestConfig {
+            plugin: Some(netanvil_types::PluginConfig {
+                plugin_type: netanvil_types::PluginType::Lua,
+                source: Vec::new(),
+                limits: Default::default(),
+            }),
+            ..Default::default()
+        };
+        for memory_mb in [16, 300] {
+            config.plugin.as_mut().unwrap().limits.memory_mb = memory_mb;
+            let plan = Plan::new(&config, false).unwrap();
+            assert_eq!(plan.max_response_bytes, (memory_mb as usize) << 20);
+        }
+    }
 
     #[test]
     fn a_rate_that_can_be_overridden_does_not_lower_the_in_flight_limit() {

@@ -36,6 +36,7 @@ use crate::handle::ThreadEvent;
 use crate::in_flight::{InFlightLimit, OwnedPermit};
 use crate::poller::Poller;
 use crate::request_tasks::{Panic, RequestTasks};
+use crate::responses::Responses;
 use crate::spin::Spin;
 use crate::timer_thread::{SendPermit, HANDOUT_LEAD};
 
@@ -44,10 +45,6 @@ use crate::timer_thread::{SendPermit, HANDOUT_LEAD};
 /// compio runs between polls for I/O, which gives the best peak throughput.
 const MAX_BATCH: usize = 61;
 const MAX_BATCH_TIME: Duration = Duration::from_micros(50);
-
-/// Results waiting for a generator that wants responses. More are dropped, to
-/// bound memory if the generator is slower than the target.
-const RESPONSE_CHANNEL_CAPACITY: usize = 1024;
 
 /// How long cancelled requests get to release what they hold.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
@@ -81,6 +78,8 @@ pub struct IoWorkerConfig {
     /// Whether the worker may poll shortly before a request is due, if it has the
     /// time. Only right if it has a CPU of its own.
     pub spin: bool,
+    /// How many bytes of responses can wait for a generator that wants them.
+    pub max_response_bytes: usize,
     /// Told once the worker has all it needs, such as its open files.
     pub ready_tx: Option<flume::Sender<ThreadEvent>>,
 }
@@ -136,7 +135,7 @@ pub async fn io_worker_loop<G, T, E, M>(
     let core_id = config.core_id;
     let responses = generator
         .wants_responses()
-        .then(|| flume::bounded(RESPONSE_CHANNEL_CAPACITY));
+        .then(|| Rc::new(Responses::new(config.max_response_bytes, core_id)));
     let tasks = Rc::new(RequestTasks::default());
     let worker = Worker {
         core_id,
@@ -330,7 +329,7 @@ struct Request<S, E, M> {
     /// The count of its phase.
     outstanding: Rc<Cell<u64>>,
     event_recorder: Rc<dyn EventRecorder>,
-    response_tx: Option<flume::Sender<ExecutionResult>>,
+    responses: Option<Rc<Responses>>,
     /// Its place in the in-flight limit.
     permit: OwnedPermit,
 }
@@ -358,8 +357,8 @@ where
                 self.event_recorder.record(&result);
             }))?;
             self.outstanding.set(self.outstanding.get() - 1);
-            if let Some(tx) = &self.response_tx {
-                let _ = tx.try_send(result); // drop on backpressure
+            if let Some(responses) = &self.responses {
+                responses.push(result);
             }
             drop(self.permit);
             Ok(())
@@ -382,10 +381,7 @@ struct Worker<G: RequestGenerator, T, E, M> {
     event_recorder: Rc<dyn EventRecorder>,
     limit: Rc<InFlightLimit>,
     /// Results for the generator's `on_response`, if it wants them.
-    responses: Option<(
-        flume::Sender<ExecutionResult>,
-        flume::Receiver<ExecutionResult>,
-    )>,
+    responses: Option<Rc<Responses>>,
     tasks: Rc<RequestTasks<Request<G::Spec, E, M>>>,
     send_permit: Option<SendPermit>,
     request_seq: u64,
@@ -535,6 +531,14 @@ where
 
         // Last chance for the generator to see the results of the final requests.
         self.deliver_responses();
+        let unseen = self.responses.as_ref().map_or(0, |r| r.dropped());
+        if unseen > 0 {
+            tracing::warn!(
+                core_id = self.core_id,
+                "{unseen} responses did not reach on_response of the plugin, \
+                 because too many were waiting"
+            );
+        }
         // Nothing else has to run on this thread any more, so it may wait.
         self.event_recorder.finish();
 
@@ -638,7 +642,7 @@ where
             metrics,
             outstanding,
             event_recorder: self.event_recorder.clone(),
-            response_tx: self.responses.as_ref().map(|(tx, _)| tx.clone()),
+            responses: self.responses.clone(),
             permit,
         };
         self.tasks.start(request, Request::run);
@@ -652,8 +656,8 @@ where
 
     /// Hand completed responses to the generator.
     fn deliver_responses(&mut self) {
-        if let Some((_, rx)) = &self.responses {
-            while let Ok(result) = rx.try_recv() {
+        if let Some(responses) = &self.responses {
+            while let Some(result) = responses.pop() {
                 self.generator.on_response(&result);
             }
         }

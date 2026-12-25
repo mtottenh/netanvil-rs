@@ -49,6 +49,7 @@ pub fn worker_config(
         drain_timeout: Duration::from_secs(5),
         permit: None,
         spin: true,
+        max_response_bytes: 1 << 20,
         ready_tx: None,
     }
 }

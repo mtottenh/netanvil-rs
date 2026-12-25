@@ -71,6 +71,8 @@ struct Fake {
     /// Finds the configuration invalid, at once or while it loads.
     objects: Option<Objects>,
     fails_at: Option<f64>,
+    /// Sends for so much longer than it should.
+    overruns: f64,
     /// Loses the test at this time.
     restarts_at: Option<f64>,
     /// Fails to generate this many requests per second.
@@ -99,6 +101,8 @@ struct Fake {
     started: Option<Instant>,
     stopped: Option<Instant>,
     stops: u32,
+    /// Whether the first stop cut the load off.
+    cut_off: Option<bool>,
     /// The latest report that the leader has confirmed.
     heard: Duration,
     /// Rates with the time from which they applied.
@@ -139,6 +143,7 @@ fn agent(id: &str) -> Fake {
         refuses: None,
         objects: None,
         fails_at: None,
+        overruns: 0.0,
         restarts_at: None,
         generator_errors: 0.0,
         unlogged: 0,
@@ -156,6 +161,7 @@ fn agent(id: &str) -> Fake {
         started: None,
         stopped: None,
         stops: 0,
+        cut_off: None,
         heard: Duration::ZERO,
         rates: Vec::new(),
         allowed: Vec::new(),
@@ -200,7 +206,7 @@ impl Fake {
         let lease = Duration::from_millis(request.lease_ms);
         let mut end = self.prepared? + self.heard + lease;
         if let Some(started) = self.started {
-            end = end.min(started + request.config.duration);
+            end = end.min(started + request.config.duration + secs(self.overruns));
             for failure in [self.fails_at, self.restarts_at].into_iter().flatten() {
                 end = end.min(started + secs(failure));
             }
@@ -593,6 +599,7 @@ impl NodeClient for Cluster {
         }
         self.command(addr, &request.test, |a| {
             a.stopped.get_or_insert_with(Instant::now);
+            a.cut_off.get_or_insert(!request.load_ended);
             if request.now {
                 a.drains_for = 0.0;
             }
@@ -778,6 +785,87 @@ async fn steps_take_effect_at_their_time() {
             let late = if due > 4.0 { delay } else { 0.0 };
             assert!((at - due - late).abs() < 0.01, "{changes:?}");
         }
+    }
+}
+
+/// All commands that change the rate without a look at measurements. The agents
+/// get their shares at once, with the longest control interval that there is.
+#[tokio::test(start_paused = true)]
+async fn commands_change_the_rate_at_once() {
+    use serde_json::{json, Value};
+    let hold = |rps: f64| ("hold", json!(rps));
+    let release = || ("release", json!(null));
+    let adaptive = json!({ "Adaptive": {
+        "bounds": { "min_rps": 20.0, "max_rps": 1000.0 },
+        "constraints": [],
+    }});
+    let steps = vec![(secs(0.0), 20.0), (secs(3000.0), 500.0)];
+    /// A command with its parameters, and the total rate that it leads to.
+    type Case = ((&'static str, Value), f64);
+    let tests: [(RateConfig, Vec<Case>); 3] = [
+        (
+            RateConfig::Static { rps: 20.0 },
+            vec![
+                (hold(500.0), 500.0),
+                (release(), 20.0),
+                (("set_rate", json!({ "rps": 300.0 })), 300.0),
+                (hold(0.0), 0.0),
+                (release(), 300.0),
+            ],
+        ),
+        (
+            RateConfig::Step { steps },
+            vec![
+                (("jump_to_step", json!({ "step_index": 1 })), 500.0),
+                (("set_step_rps", json!({ "rps": 400.0 })), 400.0),
+                (hold(0.0), 0.0),
+                (release(), 400.0),
+            ],
+        ),
+        (
+            serde_json::from_value(adaptive).unwrap(),
+            vec![
+                (("set_min_rps", json!({ "min_rps": 500.0 })), 500.0),
+                (hold(800.0), 800.0),
+                (release(), 800.0),
+                (("set_max_rps", json!({ "max_rps": 600.0 })), 600.0),
+                (hold(0.0), 0.0),
+                (release(), 500.0),
+            ],
+        ),
+    ];
+    let local = tokio::task::LocalSet::new();
+    for (rate, commands) in tests {
+        let cluster = Cluster::of(&[agent("a"), agent("b")]);
+        let config = TestConfig {
+            rate,
+            control_interval: secs(60.0),
+            ..config(30)
+        };
+        let leader = scheduled(&cluster, config);
+        let sender = leader.commands();
+        let agents = cluster.clone();
+        let user = async move {
+            // Between two reports of the agents.
+            tokio::time::sleep(secs(4.3)).await;
+            assert_eq!(agents.rate(), 20.0);
+            for ((name, params), expected) in commands {
+                let command = match name {
+                    "hold" => LeaderCommand::Hold(HoldCommand::Hold(params.as_f64().unwrap())),
+                    "release" => LeaderCommand::Hold(HoldCommand::Release),
+                    _ => LeaderCommand::UpdateController {
+                        action: name.into(),
+                        params,
+                        reply: flume::bounded(1).0,
+                    },
+                };
+                sender.send(command).unwrap();
+                tokio::time::sleep(secs(0.05)).await;
+                assert_eq!(agents.rate(), expected, "{name}");
+            }
+        };
+        let run = async { tokio::join!(run(&cluster, leader), user).0 };
+        local.run_until(run).await.result();
     }
 }
 
@@ -1317,7 +1405,22 @@ async fn limits_apply_to_all_agents_together() {
         assert_eq!(sent.target_bytes, None);
         assert_eq!(sent.autostop_threshold, None);
         assert_eq!(sent.refusestop_threshold, None);
+        // As on one node, workers that are behind send the rest.
+        assert_eq!(cluster.get("a").cut_off, Some(false));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_does_not_notice_the_end_is_stopped_without_loss() {
+    let late = Fake {
+        overruns: 1000.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), late]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    assert_eq!(seen.result().error, None);
+    assert_eq!(cluster.get("a").cut_off, None);
+    assert_eq!(cluster.get("b").cut_off, Some(false));
 }
 
 /// Agents that differ in every way, and messages that get lost.
@@ -1515,6 +1618,7 @@ async fn a_cancelled_test_stops_the_agents_and_keeps_its_result() {
                     "{sent} instead of {requests}"
                 );
                 assert_eq!(cluster.rate(), 0.0);
+                assert_eq!(cluster.get("a").cut_off, Some(true));
             }
 
             // While the agents are loading.

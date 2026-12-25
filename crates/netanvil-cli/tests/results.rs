@@ -62,8 +62,12 @@ fn run(args: &str) -> Ended {
 }
 
 fn start_agent(artifacts: Option<&std::path::Path>) -> String {
+    start_agent_with(1, artifacts)
+}
+
+fn start_agent_with(cores: usize, artifacts: Option<&std::path::Path>) -> String {
     let access = machine().access(Kind::Agent);
-    let mut server = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
+    let mut server = AgentServer::new("127.0.0.1:0", cores, None, access).unwrap();
     if let Some(dir) = artifacts {
         server.set_artifact_dir(dir.into());
     }
@@ -365,8 +369,8 @@ fn a_test_that_cannot_run_has_another_exit_code() {
     }
 }
 
-/// Answers the first requests and then nothing more, like a service that has
-/// run out of some resource.
+/// Answers the first requests with 10 bytes and then nothing more, like a service
+/// that has run out of some resource.
 fn server_that_stops_answering(answers: usize) -> std::net::SocketAddr {
     use std::io::{BufRead, BufReader, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -388,7 +392,8 @@ fn server_that_stops_answering(answers: usize) -> std::net::SocketAddr {
                 let lines = BufReader::new(stream.try_clone().unwrap()).lines();
                 for line in lines.map_while(Result::ok) {
                     if line.is_empty() && seen.fetch_add(1, Ordering::Relaxed) < answers {
-                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789");
                     }
                 }
             });
@@ -1124,6 +1129,45 @@ fn requests_that_a_plugin_does_not_generate_count_as_failed() {
     }
 }
 
+/// One worker cannot keep up. When a limit ends the test, it still sends what was
+/// due before, whoever has noticed the limit.
+#[test]
+fn a_limit_ends_a_test_in_the_same_way_with_and_without_a_leader() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    // It never does.
+    let server = server_that_stops_answering(usize::MAX);
+    let plugin = dir.path().join("slow.lua");
+    let script = "local target
+        function init(targets) target = targets[1] end
+        function generate(ctx)
+            local done = os.clock() + 0.1
+            while ctx.core_id == 1 and os.clock() < done do end
+            return { url = target }
+        end";
+    std::fs::write(&plugin, script).unwrap();
+    let agent = start_agent_with(2, None);
+    let test = format!(
+        "--url http://{server} --plugin {} --plugin-call-timeout 5s --cores 2 --rps 100
+         --duration 50s --control-interval 1s --max-bytes 1000 --drain-timeout 120s
+         --timeout 60s --output json",
+        plugin.display()
+    );
+    for args in [
+        format!("test {test}"),
+        format!("leader --workers {agent} {test}"),
+    ] {
+        let mut command = cli(&args);
+        command.args(["--require", "error-rate < 5"]);
+        let ended = Ended::new(command.output().unwrap());
+        assert_eq!(ended.code, 0, "{args}: {}", ended.stderr);
+        let result = ended.json();
+        assert_eq!(result["abandoned_requests"], 0, "{args}: {result}");
+        // Well before the end of the duration.
+        assert!(result["total_requests"].as_u64() < Some(3000), "{result}");
+    }
+}
+
 #[test]
 fn a_plugin_that_does_not_finish_loading_is_a_wrong_argument() {
     let _alone = alone();
@@ -1417,6 +1461,58 @@ fn redis_connections_follow_the_policy() {
     assert!(shared < requests, "{shared} connections for {requests}");
 }
 
+/// Its files would be mixed with those of the test before, or replace them.
+#[test]
+fn a_directory_with_an_event_log_is_not_used_again() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let test = |cores| {
+        run(&format!(
+            "test --url http://{}/ --rps 50 --duration 1s --cores {cores} --event-log-dir {}",
+            server.addr,
+            dir.path().display()
+        ))
+    };
+    let log = || {
+        let files = std::fs::read_dir(dir.path()).unwrap().map(|file| {
+            let file = file.unwrap();
+            (file.file_name(), std::fs::read(file.path()).unwrap())
+        });
+        files.collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let first = test(2);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    let (kept, sent) = (log(), server.requests().len());
+
+    let second = test(1);
+    assert_eq!(second.code, 2, "{}", second.stderr);
+    for expected in [
+        dir.path().to_str().unwrap(),
+        "events_core_0.arrow",
+        "use another directory",
+    ] {
+        assert!(second.stderr.contains(expected), "{}", second.stderr);
+    }
+    assert_eq!(server.requests().len(), sent, "load was sent");
+    assert_eq!(log(), kept);
+}
+
+/// Not even root can create a file there.
+#[test]
+fn an_event_log_that_cannot_be_created_is_a_wrong_configuration() {
+    let _alone = alone();
+    let server = recording::http();
+    let ended = run(&format!(
+        "test --url http://{}/ --rps 50 --duration 1s --cores 1 --event-log-dir /proc/self",
+        server.addr
+    ));
+    assert_eq!(ended.code, 2, "{}", ended.stderr);
+    let expected = "cannot create the event log: /proc/self/events_core_0.arrow";
+    assert!(ended.stderr.contains(expected), "{}", ended.stderr);
+    assert!(server.requests().is_empty());
+}
+
 /// Each agent has its own log.
 #[test]
 fn agents_write_event_logs_for_the_leader() {
@@ -1437,6 +1533,11 @@ fn agents_write_event_logs_for_the_leader() {
             .collect();
         assert!(!sizes.is_empty() && sizes.iter().all(|size| *size > 0));
     }
+    let sent = server.requests().len();
+    let again = run(&format!("leader --workers {} {test}", agents.join(",")));
+    assert_eq!(again.code, 2, "{}", again.stderr);
+    assert!(again.stderr.contains("exists already"), "{}", again.stderr);
+    assert_eq!(server.requests().len(), sent, "load was sent");
 
     let ended = run(&format!("leader --workers {} {test}", start_agent(None)));
     assert_eq!(ended.code, 2);

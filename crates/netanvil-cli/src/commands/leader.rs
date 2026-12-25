@@ -47,6 +47,8 @@ pub fn run(
     let leader_metrics = LeaderMetricsState::new(tls.clone());
 
     // Single tokio runtime for scheduler + optional metrics + progress polling.
+    // Agents end the test if they do not hear from here for too long.
+    let _responsive = netanvil_core::priority::stay_responsive();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

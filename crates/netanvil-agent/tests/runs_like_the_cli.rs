@@ -33,8 +33,16 @@ impl Agent {
     }
 
     fn serve(server: AgentServer) -> Self {
+        Self::serve_after(|| (), server)
+    }
+
+    /// Call `first` on the thread of the agent.
+    fn serve_after(first: impl FnOnce() + Send + 'static, server: AgentServer) -> Self {
         let url = format!("https://{}", server.local_addr().unwrap());
-        std::thread::spawn(move || server.run());
+        std::thread::spawn(move || {
+            first();
+            server.run()
+        });
         let certificate = testing::client(Kind::Leader, Kind::Agent);
         let client = reqwest::blocking::Client::builder()
             .use_preconfigured_tls((*certificate.config()).clone())
@@ -497,6 +505,53 @@ fn a_test_that_takes_too_long_to_start_is_abandoned() {
     assert!(target.requests().is_empty());
 }
 
+/// The agent has to answer its leader whatever the plugins do.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_agent_has_more_priority_than_a_plugin_that_loads() {
+    // The nice value of a thread of this process.
+    let nice = |stat: &std::path::Path| -> Option<i32> {
+        let stat = std::fs::read_to_string(stat).ok()?;
+        stat.rsplit_once(") ")?.1.split(' ').nth(16)?.parse().ok()
+    };
+    let ordinary = nice("/proc/thread-self/stat".as_ref()).unwrap();
+    let (task_tx, task_rx) = flume::bounded(1);
+    let tell_task = move || {
+        let task = std::fs::read_link("/proc/thread-self").unwrap();
+        task_tx.send(task).unwrap();
+    };
+    let agent = Agent::serve_after(tell_task, new_server(1));
+    let target = recording::http();
+    std::thread::scope(|scope| {
+        scope.spawn(|| agent.start_test(&slow_to_load(&target, 4)));
+        wait_until("the test is loading", || !agent.is_idle());
+        // Several tests of this process may load a plugin at the same time.
+        let mut loading = Vec::new();
+        wait_until("the plugin is loading", || {
+            loading.clear();
+            for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+                let name = std::fs::read_to_string(task.path().join("comm"));
+                if name.is_ok_and(|name| "netanvil-agent-test".starts_with(name.trim())) {
+                    loading.extend(nice(&task.path().join("stat")));
+                }
+            }
+            loading.contains(&ordinary)
+        });
+        let task = std::path::Path::new("/proc").join(task_rx.recv().unwrap());
+        let of_agent = nice(&task.join("stat")).unwrap();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let rights = status.lines().find_map(|l| l.strip_prefix("CapEff:"));
+        let rights = u64::from_str_radix(rights.unwrap().trim(), 16).unwrap();
+        const CAP_SYS_NICE: u64 = 1 << 23;
+        if rights & CAP_SYS_NICE != 0 {
+            assert!(of_agent < ordinary, "{of_agent}, {ordinary}");
+        } else {
+            eprintln!("no right to raise the priority");
+        }
+        assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+    });
+}
+
 /// One thread that is still loading for an abandoned test is tolerated. With
 /// two, the next test of a leader waits until one has ended.
 #[test]
@@ -620,6 +675,47 @@ fn control_requests_reach_the_running_test() {
         for (rps, expected) in [(-1.0, 400), (1e300, 400), (0.0, 200), (20.0, 200)] {
             let (status, error) = agent.send("PUT", path, &json!({ "rps": rps }));
             assert_eq!(status, expected, "{path} {rps}: {error}");
+        }
+    }
+    assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+    agent.finish();
+}
+
+/// Without waiting for the end of a control interval.
+#[test]
+fn a_running_test_changes_its_rate_at_once() {
+    let agent = Agent::start();
+    let target = recording::http();
+    let test = TestConfig {
+        duration: Duration::from_secs(300),
+        control_interval: Duration::from_secs(60),
+        rate: RateConfig::Static { rps: 2.0 },
+        ..config("http", &target, None)
+    };
+    assert_eq!(agent.start_test(&test).0, 200);
+    let fast = json!({ "rps": 200.0 });
+    let set_rate = json!({ "action": "set_rate", "rps": 200.0 });
+    let started = Instant::now();
+    for (method, path, body, is_fast) in [
+        ("PUT", "/hold", &fast, true),
+        ("DELETE", "/hold", &json!({}), false),
+        ("PUT", "/rate", &fast, true),
+        ("DELETE", "/hold", &json!({}), false),
+        ("PUT", "/controller", &set_rate, true),
+    ] {
+        let (status, error) = agent.send(method, path, body);
+        assert_eq!(status, 200, "{method} {path}: {error}");
+        loop {
+            let before = target.requests().len();
+            std::thread::sleep(Duration::from_millis(500));
+            if (target.requests().len() - before > 20) == is_fast {
+                break;
+            }
+            let waited = started.elapsed();
+            assert!(
+                waited < Duration::from_secs(50),
+                "{method} {path} did nothing"
+            );
         }
     }
     assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);

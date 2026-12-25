@@ -229,6 +229,14 @@ react more slowly. Only if a metric is twice as bad as what the first cut was ma
 for, for two windows in a row, the second cut comes earlier. That is also the case
 if smoothing still hid at the first cut how bad the metric was.
 
+If somebody lowers the rate with a lower maximum, or with a hold that is released
+soon after, the controller waits as long before it judges the new rate. Whoever
+lowers it by more than 5% in every window therefore puts off the cuts. The wait ends
+early if fewer than 80% of the requests that are due succeed in two windows in a row
+(more with only a few requests per window): then it is not only the old requests that
+are slow. A target that always fails many requests can therefore get a cut because of
+the old ones. So can any target if those take more than 60s.
+
 A limit given as _threshold_from_baseline_ needs a warmup and a latency metric.
 If the warmup yields too few samples, the rate is held until there are enough.
 Only latencies measured at the warmup rate count.
@@ -372,7 +380,12 @@ The rate never rises without evidence that the target is healthy:
 ## Holding the rate
 
 *PUT /hold* on the control API holds the rate at a value and suspends the
-controller. After *DELETE /hold* it continues from the held rate.
+controller. After *DELETE /hold*, an adaptive rate continues from the held one, or
+from the nearest of its bounds, for example from the lowest after a pause (_0_). A
+static rate returns to its value, and steps to the one that is due by then.
+
+This and changes with *PUT /controller* take effect at once. */metrics* and
+*/status* show the target rate of the last control interval until the next one.
 
 ## Accepted values
 

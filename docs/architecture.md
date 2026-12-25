@@ -137,9 +137,12 @@ counts, and `max_requests`, stay exact. Only an abort drops what has not started
 and it counts that.
 
 If the channel is full (capacity 1024, roughly 10 ms of buffering at 100K RPS),
-the worker has time until the request is due. Then the request is dropped and an
-atomic counter is incremented. The coordinator reads this counter each tick for
-backpressure detection. Target updates, header updates and stop messages use a
+the worker has time until the request is due. Then the request is dropped and
+counted. The timer thread counts for each worker how many requests it handed out
+and how many it dropped, because a worker that is stuck cannot count anything. It
+is the only one that writes these counters, so they cost no atomic addition, and
+the coordinator reads them each tick for backpressure detection. All totals are
+sums over the workers. What a worker gives up itself is in its own metrics. Target updates, header updates and stop messages use a
 separate unbounded channel per worker, so an overloaded worker cannot block the
 timer thread.
 
@@ -157,6 +160,22 @@ it is short compared to the millisecond by which requests are handed out early.
 Workers never have real-time priority. They give up one that the process was started
 with (`chrt`) and use nice -10 instead: a worker that is busy all the time would be
 stopped by the kernel as well, and it could not take breaks without delaying requests.
+
+**Threads that control a test** use nice -15 (`priority.rs`): the coordinator, the API
+servers of a local test and of an agent, and the leader. They need little time, but on
+a machine with too much to do, they would get it late. Then a stop or a new rate would
+wait, and a leader could take an agent for lost. Loading a plugin is ordinary work and
+has no such priority. Like all negative nice values, these need `CAP_SYS_NICE` or a
+limit that allows them. `ulimit -e 35` is enough for -15. If less is allowed, the
+threads that control a test take what they can get above the workers. Without any
+right, all threads keep the priority of the process. Nice values only count among the
+threads of a control group (and of a session, if the kernel groups by session).
+Between groups, their CPU weights decide.
+
+If the coordinator shares the only CPU of a worker, it interrupts that a little more
+often, which the slowest 1% of the requests show: with one CPU and a debug build, a
+p99 lateness of 19 instead of 5 us was measured. With a CPU of its own, there was no
+difference.
 
 **Waiting for the due time** is up to the workers (`spin.rs`). A worker starts each
 request by its own clock, never before it is due. To sleep until exactly then would
@@ -180,6 +199,10 @@ its nice value of -10 it gets more CPU time than a target on the same CPU, and m
 take some from it unnoticed. It does not know either that polling slows down the
 other hyperthread of its core, or uses power that other cores need to run faster.
 `--no-spin` is the right choice in these cases.
+
+In a measurement with one worker on a quiet machine, the median lateness was 1 to 2 us
+with polling. Without, it was about 40 us at 2,000 requests/s, 20 us at 10,000 and
+20,000, and 11 us at 40,000, where the worker hardly sleeps.
 
 **One timer thread for all workers** hands requests out through `flume` channels, which
 use a mutex. A lock-free ring per worker could be faster, but the channel is not what
@@ -235,8 +258,22 @@ of its own:
 | `SaturationDetector` | Load since the last tick, stalls, unresponsive workers | |
 | `Threads` | Waiting for threads and noticing their failures | |
 
-In a test on one node, `Limits` are checked every 100 ms, not once per tick, and
-workers report as often if there are any. A leader checks them when its agents
+Merging a snapshot takes long compared with everything else that the coordinator
+does, because of its histograms: about 0.1 ms if the latencies are close together,
+0.2 ms if they spread over a factor of 1000. So each one is merged only once,
+into an aggregate of the tick. The total gets that aggregate with the tick, which
+is the same as merging the snapshots themselves, and so does the rate controller,
+together with that of the warmup. Merging reads only the range of values that
+occurred, unless that is large.
+
+In a test on one node, `Limits` are checked every 100 ms, not once per tick. If
+there are any, each worker sends its counts as often (`Counting`), without
+histograms. They are only used for the limits; everything else comes from the
+snapshots, of which there are two per control interval. Both keep a fixed cadence
+from the start of the schedule, the workers 10 ms before the coordinator, so that it
+never sees counts that are a whole interval old. When a limit ends a test, the
+workers send a snapshot at once, and progress is shown once more 100 ms later: the
+wait for answers can be long. A leader checks them when its agents
 have reported, see [Distributed mode](#distributed-testing). Requests that are in flight then still complete, so the error
 and byte counts can end up above their limits. `max_requests` is exact: the timer
 thread has a permit (`SendPermit`) for a number of requests that count for the
@@ -359,7 +396,8 @@ when the test ends.
    requests are cancelled and reported as abandoned, and connections are closed.
    UDP and DNS datagrams without a reply by then count as lost. If somebody stops
    the test, a worker that is behind does not work off its queue: requests that it
-   would start more than a millisecond late are abandoned as well.
+   would start more than a millisecond late are abandoned as well. The end of the
+   duration or a limit cuts nothing off, also if the leader has to tell its agents.
 
 Every scheduled request is either dispatched or counted as dropped, unless a
 limit on the number of requests forbids it. Every dispatched request ends up in
@@ -390,6 +428,15 @@ Each tick, and once for the whole test, the load is assessed:
   answers for much longer than usual while requests pile up, or (for the whole
   test) more than 5% of the requests unfinished at the end. `server_signals`
   tells which. More client capacity does not help.
+
+If a few workers drop much more of their requests than the others (more than 1%,
+at least 30 requests, and more than twice as large a part as the median worker), `workers_behind` says how many, and `worst_workers` names up to three
+with their CPUs. If the other workers together drop at most 1%
+(`only_some_workers_behind`), more CPUs do not help: maybe something else runs on
+those of the few, or their requests take more work. If the others are behind as
+well, the advice is the usual one. This does not depend on the assessment, because
+one worker among many can lose most of its requests without mattering for the
+total. If all workers are equally late, none is named.
 
 Two of these signals can have a harmless cause. A slow but healthy server
 reaches the in-flight limit if rate × latency exceeds it, so if that is the only
@@ -607,7 +654,8 @@ Each constraint of the adaptive controller watches one metric and returns a
 request: allow growth, slow it down, hold, cut by a factor, or track a rate. The
 arbiter applies the lowest one and owns everything that concerns the rate as a
 whole: growth, cooldown, rate-change limits, the known-good floor, and waiting
-for one feedback delay between cuts. There are two kinds of constraints:
+for one feedback delay between cuts, and after a command that has lowered the rate.
+There are two kinds of constraints:
 
 - **Threshold** — additive or multiplicative increase and multiplicative
   decrease around a limit, which is absolute or a multiple of the latency
@@ -654,8 +702,11 @@ Each coordinator tick, the system classifies the test state as `Healthy`,
 `ClientSaturated`, `ServerSaturated`, or `BothSaturated`. Client saturation is
 detected from backpressure drops (fire channel full), scheduling delay
 (from the intended time to the start of execution), too few dispatched
-requests, failures inside the client, and workers that do not report. Server saturation is detected from failed, slow, withheld and
-unanswered requests, see [Saturation](#saturation).
+requests, failures inside the client, and workers that do not report. Server
+saturation is detected from failed, slow, withheld and unanswered requests, see
+[Saturation](#saturation). The timer thread's drops are known for each worker, so
+that a single one that is behind can be named, by the leader together with its
+agent.
 
 ## Protocols
 
@@ -721,11 +772,25 @@ See [plugins.md](plugins.md) for the user-facing plugin guide.
 
 ## Event log
 
-With an event log, each worker collects one row per request and hands full
-batches to a writer thread, which is shared by all workers of the test. File I/O
+With an event log, each worker collects one row per completed request and hands
+full batches to a writer thread, which is shared by all workers of the test. File I/O
 therefore never blocks a worker. The queue is bounded: if the disk cannot keep
 up, whole batches are dropped, and the result says how many rows are missing. At
 the end the worker waits until its file is complete.
+
+The column `warmup` says whether the request belongs to the warmup. The worker
+passes on what it decided for its metrics, so the other rows are those of the
+result.
+
+A directory holds the log of one test, as files of an earlier one could not be
+told apart from its own. The runner refuses a test whose directory already has
+such files. The files of all workers are created before any of them starts, and
+no file is ever opened that exists. So if another test creates one in the
+meantime, or one cannot be created, the test ends before it sends anything and
+leaves no file behind. The same holds for a test that is ready and then does not
+start, for example because its leader is gone: the engine removes the log files
+and a control trace that it has created. From the start of the schedule on, they
+stay, however the test ends. A control trace that existed is emptied only then.
 
 A batch is written as a whole. If that fails, for example because the disk is
 full, the file is cut off after the last complete batch, and nothing more is
@@ -767,6 +832,13 @@ same in both:
 | `PUT /targets`, `PUT /headers` | Replace all of them |
 | `PUT /signal` | Give the controller an external signal |
 | `POST /stop` | End the test |
+
+Commands take effect at once, not at the end of the control interval. That includes
+all changes of the rate that need no measurements: a hold and its end, a new rate or
+step, and new bounds of an adaptive rate that the present one is outside of. A new
+limit of a constraint shows in the next decision. `GET /metrics` and `GET /status` are
+only updated with each control interval, so until then they show the target rate as it
+was. `GET /controller` shows the present one.
 
 - 400: the body is wrong. Rates, targets and headers have to be ones that the test
   could have started with.
@@ -1276,8 +1348,8 @@ cancels the test, waits for the agents and prints the result, or stores it if it
 a daemon. A second signal ends it without waiting, and the agents by their lease. A
 daemon that was killed also stops them when it is back, before its next test.
 
-**Changes of the rate.** A rate controller with a schedule says when its output
-changes next (`RateController::next_change`). Both coordinators wake up at that time and
+**Changes of the rate.** A rate controller with a schedule says in how much time its
+output changes next (`RateController::until_next_change`). Both coordinators wake up at that time and
 only apply the rate; the window of the measurements goes on. On one node, the
 timer thread has the new rate within about a millisecond. In a cluster, agents do
 not know the schedule: each changes its rate when the request of the leader
@@ -1363,7 +1435,10 @@ during 4.3 seconds.
 
 The other limits are checked once per control interval, and at least every 3
 seconds. Until then the load goes on: at 1000 failures per second, a test with
-an `autostop_threshold` of 10 can end with several thousand.
+an `autostop_threshold` of 10 can end with several thousand. The leader then stops
+the agents and says that the load has ended (`load_ended`), as opposed to being
+cancelled. So workers that are behind still send what was due before, as in a test
+on one node. The same goes for an agent that goes on after the end of the duration.
 
 ### Sharing the load
 
@@ -1676,7 +1751,7 @@ layer:
    processing in I/O workers may delay `recv_async()`, increasing the gap
    between fire event receipt and actual request dispatch.
 
-3. **Histogram merge cost.** At high core counts (32+), periodic histogram
-   merges in the coordinator could become a bottleneck. Pre-aggregated counters
-   for the rate controller (full histogram merge only for final reporting) may
-   be needed.
+3. **Clearing histograms.** With 256 workers and a control interval of 1 s, the
+   coordinator needs 5 to 11% of a CPU for the snapshots. A third of that or more
+   is for clearing them before they go back to the worker: 720 kB each, even if
+   only a few counters were used. `hdrhistogram` cannot clear a range.

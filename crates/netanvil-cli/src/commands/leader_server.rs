@@ -103,6 +103,8 @@ pub fn run(
     // Single tokio runtime for the entire control plane.
     // All async components (API server, test scheduler, metrics server)
     // run cooperatively on one thread via select! — no Send required.
+    // Agents end a test if they do not hear from here for too long.
+    let _responsive = netanvil_core::priority::stay_responsive();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

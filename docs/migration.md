@@ -76,6 +76,13 @@ to get the old number, which was the number of CPUs minus 2.
 - **A test in which no request succeeded ends with 3.** It used to end with 0.
 - **A test that was stopped through its control API ends with 1**, and so does one
   whose event log or control trace could not be written completely.
+- **A directory with an event log cannot be used again.** `--event-log-dir` with
+  a directory that has `events_core_*.arrow` files is refused, with exit code 2.
+  Those files used to be written over, and the ones of cores that the new test did
+  not have stayed. Use a new directory for each test, or move or remove them.
+- **The event log has a new column `warmup`** (boolean, after `protocol`). It is
+  `true` for requests of the warmup, which are logged but not part of the results.
+  Readers that pick columns by position have to be adjusted.
 - **A test that the machine cannot run is refused, with exit code 2.** That is the
   case if there are not enough open files for the workers and one connection, or if
   the kernel has no local ports to give away. Such a test used to end with 1 or to
@@ -96,7 +103,9 @@ to get the old number, which was the number of CPUs minus 2.
   requests fail**, however fast the others are.
 - **The rate in `step` mode changes at the times of the steps**, no longer at the end
   of the next control interval. Commands for a running test, such as holding the
-  rate or stopping, also take effect at once on a single node.
+  rate, releasing it or stopping, also take effect at once. A leader passes a new rate
+  on to its agents right away. `/metrics` and `/status` show the target rate of the
+  last control interval until the next one.
 - **The duration in a result can be longer than the one that was asked for**, and
   the rates lower, if the load generator was behind at the end. What it sent late
   used to count, but not the time in which it did.
@@ -304,6 +313,15 @@ an agent shows that for only 5 seconds, and not after a test that has failed. `G
 soon as the state is no longer `draining`. With `test --api-port`, there is no answer
 any more when the test is over. Messages about missing fields of a body have other
 words.
+
+### The test server
+
+- **The number of lost segments is gone**: `netanvil_server_tcp_lost_total` of
+  `--report prometheus`, and `tcp_lost` of `--report json`. The kernel says how many
+  segments it takes to be lost at a moment, and adding that up over samples counted
+  the same ones again and again. `netanvil_server_tcp_retransmits_total` and
+  `tcp_retransmits` remain.
+- **A `--tcp-health-sample-rate` below 0.0 or above 1.0, or `NaN`, is an error.**
 
 ### Programs that use the Rust crates
 

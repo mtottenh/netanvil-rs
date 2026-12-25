@@ -27,13 +27,14 @@ use std::time::{Duration, Instant};
 
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ClientError, EventRecorder, ExecutionResult, MetricsCollector, MetricsSnapshot, RequestContext,
-    RequestExecutor, RequestGenerator, RequestTransformer, TimingBreakdown,
+    ClientError, Counts, EventRecorder, ExecutionResult, MetricsCollector, MetricsSnapshot,
+    RequestContext, RequestExecutor, RequestGenerator, RequestTransformer, TimingBreakdown,
 };
 
 use crate::command::{ScheduledRequest, WorkerControl};
 use crate::handle::ThreadEvent;
 use crate::in_flight::{InFlightLimit, OwnedPermit};
+use crate::limits::next_in_cadence;
 use crate::poller::Poller;
 use crate::request_tasks::{Panic, RequestTasks};
 use crate::spin::Spin;
@@ -66,6 +67,8 @@ pub struct IoWorkerConfig {
     pub fire_rx: flume::Receiver<ScheduledRequest>,
     pub control_rx: flume::Receiver<WorkerControl>,
     pub metrics_tx: flume::Sender<MetricsSnapshot>,
+    /// For limits, which are checked more often than that.
+    pub counting: Option<Counting>,
     /// Consumed snapshots coming back for buffer reuse.
     pub recycle_rx: flume::Receiver<MetricsSnapshot>,
     pub core_id: usize,
@@ -83,6 +86,14 @@ pub struct IoWorkerConfig {
     pub spin: bool,
     /// Told once the worker has all it needs, such as its open files.
     pub ready_tx: Option<flume::Sender<ThreadEvent>>,
+}
+
+/// Tells the coordinator between two snapshots what has been counted. A snapshot
+/// has histograms, which take long to merge, and limits do not need them.
+pub struct Counting {
+    /// Gets everything that was counted since the end of the warmup.
+    pub tx: flume::Sender<Counts>,
+    pub interval: Duration,
 }
 
 /// Where a worker records its requests.
@@ -306,6 +317,8 @@ struct Phase<M> {
     outstanding: Rc<Cell<u64>>,
     /// In-flight drops since the last snapshot.
     drops: u64,
+    /// What the snapshots so far have counted.
+    reported: Counts,
     /// When the latest request since the last snapshot was started.
     last_start: Option<Instant>,
 }
@@ -316,6 +329,7 @@ impl<M> Phase<M> {
             metrics,
             outstanding: Rc::new(Cell::new(0)),
             drops: 0,
+            reported: Counts::default(),
             last_start: None,
         }
     }
@@ -329,6 +343,8 @@ struct Request<S, E, M> {
     metrics: Rc<M>,
     /// The count of its phase.
     outstanding: Rc<Cell<u64>>,
+    /// Whether that phase is the warmup.
+    warmup: bool,
     event_recorder: Rc<dyn EventRecorder>,
     response_tx: Option<flume::Sender<ExecutionResult>>,
     /// Its place in the in-flight limit.
@@ -355,7 +371,7 @@ where
             // Unwind safety: a failure here ends the worker.
             catch_unwind(AssertUnwindSafe(|| {
                 self.metrics.record(&result);
-                self.event_recorder.record(&result);
+                self.event_recorder.record(&result, self.warmup);
             }))?;
             self.outstanding.set(self.outstanding.get() - 1);
             if let Some(tx) = &self.response_tx {
@@ -403,6 +419,10 @@ where
     async fn run(mut self, config: IoWorkerConfig) {
         let mut inbox = Inbox::new(&config.fire_rx, &config.control_rx);
         let mut next_report = Instant::now() + config.metrics_interval;
+        let count_interval = config.counting.as_ref().map(|c| c.interval);
+        // When the first counts are due, which sets the cadence.
+        let mut first_count = count_interval.map(|interval| Instant::now() + interval);
+        let mut next_count = first_count;
         // Set once dispatch has stopped.
         let mut drain_deadline: Option<Instant> = None;
         let mut abandon_late = false;
@@ -428,6 +448,9 @@ where
                         // Report slightly before the coordinator's tick, so that
                         // each tick sees the window that has just ended.
                         next_report = at + config.metrics_interval.mul_f64(0.9);
+                        // The same for its checks of the limits.
+                        first_count = count_interval.map(|interval| at + interval.mul_f64(0.9));
+                        next_count = first_count;
                     }
                     WorkerControl::UpdateTargets(targets) => {
                         new_targets = Some(targets.clone());
@@ -441,6 +464,9 @@ where
                         // The timer thread sends this after its last request, so
                         // what is left to do is already in the channel.
                         inbox.requests_open = false;
+                        // The coordinator shows the state at the end of the
+                        // sending, however long the wait for answers is.
+                        next_report = next_report.min(Instant::now());
                         // The last ones may not be due yet. They count, so they
                         // have to be sent, however short the timeout is.
                         let last_due = Instant::now().max(at + HANDOUT_LEAD);
@@ -482,6 +508,13 @@ where
                 }
             }
 
+            if let (Some(counting), Some(first)) = (&config.counting, first_count) {
+                if next_count.is_some_and(|t| now >= t) {
+                    let _ = counting.tx.send(self.counts_so_far());
+                    next_count = Some(next_in_cadence(first, counting.interval, now));
+                }
+            }
+
             if let Some(deadline) = drain_deadline {
                 let drained = inbox.is_finished() && self.limit.in_flight() == 0;
                 if drained || now >= deadline {
@@ -498,6 +531,12 @@ where
                 }
                 let mut clock = now;
                 for _ in 0..MAX_BATCH {
+                    // It may have arrived since the late ones were abandoned.
+                    let late = || Instant::now() - HANDOUT_LEAD;
+                    if abandon_late && inbox.next_due().is_some_and(|due| due < late()) {
+                        self.abandon_next(&mut inbox, &mut unstarted);
+                        continue;
+                    }
                     let Some(request) = inbox.try_due(&mut clock) else {
                         break;
                     };
@@ -518,7 +557,7 @@ where
                 self.spin.turn(due, now, poll).await;
             } else {
                 let warmup_end = self.measure_from.filter(|_| self.warming_up);
-                let wake_at = [drain_deadline, warmup_end, get_ready_at]
+                let wake_at = [drain_deadline, warmup_end, get_ready_at, next_count]
                     .into_iter()
                     .flatten()
                     .fold(next_report, Instant::min);
@@ -637,6 +676,7 @@ where
             executor: self.executor.clone(),
             metrics,
             outstanding,
+            warmup: is_warmup,
             event_recorder: self.event_recorder.clone(),
             response_tx: self.responses.as_ref().map(|(tx, _)| tx.clone()),
             permit,
@@ -676,6 +716,14 @@ where
         phase.metrics.recycle(spent);
     }
 
+    /// Everything counted since the end of the warmup.
+    fn counts_so_far(&self) -> Counts {
+        let mut counts = self.measured.reported;
+        counts += self.measured.metrics.counts();
+        counts.in_flight_drops += self.measured.drops;
+        counts
+    }
+
     /// Send the metrics of the current window. `abandoned` has the number of
     /// abandoned requests of the warmup and of the measured part.
     fn report(&mut self, tx: &flume::Sender<MetricsSnapshot>, abandoned: [u64; 2]) {
@@ -709,6 +757,7 @@ where
                 // The event log covers the warmup, too.
                 snapshot.counts.event_log_drops = self.event_recorder.take_lost();
             }
+            phase.reported += snapshot.counts;
             // Fails only if nobody is interested in the results any more.
             let _ = tx.send(snapshot);
         }

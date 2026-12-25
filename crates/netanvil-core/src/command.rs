@@ -16,6 +16,10 @@ pub enum WorkerCommand {
     /// Stop sending, and wait for the requests in flight until the drain timeout.
     /// Has no effect if that has already begun, so it can be repeated.
     Stop,
+    /// The load has come to its end elsewhere, for example at the leader. Like
+    /// [`Self::Stop`], but nothing is cut off: workers that are behind still send
+    /// everything that was due before, and nothing is missing in the result.
+    EndLoad,
     /// End the test without waiting for anything, even if it is only waiting for
     /// the requests in flight. They are reported as abandoned.
     StopNow,

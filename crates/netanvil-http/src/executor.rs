@@ -271,7 +271,7 @@ impl HttpExecutor {
             }
             address(&mut request, target, conn.is_h2())?;
             progress.sending(conn.written());
-            let SendFailure { error, retry } = match conn.send(request).await {
+            let SendFailure { error, retry } = match conn.send(request, spec.body.as_ref()).await {
                 Ok(response) => return Ok((response, conn)),
                 Err(failure) => failure,
             };

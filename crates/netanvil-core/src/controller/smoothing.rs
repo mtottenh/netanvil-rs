@@ -95,6 +95,17 @@ impl Smoother {
         value
     }
 
+    /// Like `smooth`, for a value that is no outlier, however different it is. A
+    /// median would discard it. So it gives way to the value once, and does not
+    /// remember it. In an average, each value counts in full, if not at once.
+    pub fn smooth_certain(&mut self, raw: f64) -> f64 {
+        if !matches!(self.filter, Filter::Median { .. }) {
+            return self.smooth(raw);
+        }
+        self.value = Some(raw);
+        raw
+    }
+
     /// The last smoothed value.
     pub fn current(&self) -> Option<f64> {
         self.value
@@ -190,6 +201,21 @@ mod tests {
         assert_eq!(s.smooth(999.0), 100.0);
         s.smooth(30.0);
         assert_eq!(s.smooth(40.0), 40.0); // window is [999, 30, 40]
+    }
+
+    #[test]
+    fn a_median_does_not_discard_what_is_certain() {
+        let mut s = median_of(3, TICK);
+        s.smooth(1.0);
+        s.smooth(2.0);
+        assert_eq!(s.smooth_certain(99.0), 99.0);
+        assert_eq!(s.current(), Some(99.0));
+        assert_eq!(s.smooth(3.0), 2.0);
+        // It counts only once elsewhere, too.
+        let (mut a, mut b) = (ema(0.3, TICK), ema(0.3, TICK));
+        for value in [1.0, 99.0, 2.0] {
+            assert_eq!(a.smooth(value), b.smooth_certain(value));
+        }
     }
 
     #[test]

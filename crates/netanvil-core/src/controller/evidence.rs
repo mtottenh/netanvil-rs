@@ -72,6 +72,29 @@ impl Evidence {
         decided.unwrap_or_else(|| (failed / total).min(limit * UNDECIDED))
     }
 
+    /// Whether the latest requests show that something has changed since the last
+    /// failure: if failures went on as they did until then, so many requests would
+    /// hardly have succeeded in a row.
+    ///
+    /// It takes far fewer than a proof that failures are below the limit, and the
+    /// fewer the worse it was. A failure from now on still counts together with
+    /// the earlier ones.
+    pub fn is_over(&self, limit: f64) -> bool {
+        let Some(last) = self.windows.iter().position(|w| w.failed > 0.0) else {
+            return true;
+        };
+        let (mut failed, mut total) = (0.0, 0.0);
+        for window in self.windows.iter().skip(last) {
+            failed += window.failed;
+            total += window.total;
+            if is_clear(failed, total, limit) {
+                break;
+            }
+        }
+        let since: f64 = self.windows.iter().take(last).map(|w| w.total).sum();
+        (1.0 - failed / total).powf(since) <= HEALTHY_CHANCE
+    }
+
     /// The counts no longer describe the present.
     pub fn clear(&mut self) {
         self.windows.clear();
@@ -176,6 +199,38 @@ mod tests {
         let verdicts = judge(&windows, 0.01);
         assert!(verdicts[..95].iter().all(|v| *v < 0.01));
         assert!(verdicts[109] > 0.01, "{verdicts:?}");
+    }
+
+    #[test]
+    fn what_ends_is_over_before_failures_are_known_to_be_rare() {
+        let start = Instant::now();
+        let over_after = |before: &[(u32, u32)], limit| {
+            let mut evidence = Evidence::default();
+            let mut windows = before.iter().copied().chain(std::iter::repeat((0, 1)));
+            let mut now = start;
+            let mut judge = |evidence: &mut Evidence| {
+                let (failed, total) = windows.next().unwrap();
+                now += WINDOW;
+                evidence.judge(now, failed.into(), total.into(), limit) > limit
+            };
+            assert!(evidence.is_over(limit), "nothing has failed");
+            before.iter().for_each(|_| {
+                judge(&mut evidence);
+            });
+            let mut n = 0;
+            while !evidence.is_over(limit) {
+                n += 1;
+                // Not known for as long as that.
+                assert!(judge(&mut evidence), "after {n}");
+            }
+            n
+        };
+        // All failed, and now one did not.
+        assert_eq!(over_after(&[(30, 30), (30, 30)], 0.01), 1);
+        // A pause during a window.
+        assert_eq!(over_after(&[(0, 150), (10, 150)], 0.01), 44);
+        // A few percent fail all the time.
+        assert_eq!(over_after(&[(5, 100), (5, 100)], 0.01), 59);
     }
 
     #[test]

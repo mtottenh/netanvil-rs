@@ -57,8 +57,8 @@ impl Responses {
         } else if is_first(&self.over_bytes) {
             tracing::warn!(
                 core_id = self.core_id,
-                "responses that wait for the plugin take {} MiB, so on_response does not see all \
-                 of them; a larger --plugin-memory makes room for more",
+                "responses that wait for the plugin can take at most {} MiB, so on_response does \
+                 not see all of them; a larger --plugin-memory makes room for more",
                 self.max_bytes >> 20
             );
         }

@@ -128,7 +128,7 @@ fn a_worker_limits_the_responses_to_the_memory_of_the_plugin() {
     assert!(dropped > 0, "all of {} arrived", result.total_requests);
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     for expected in [
-        "responses that wait for the plugin take 16 MiB".to_owned(),
+        "responses that wait for the plugin can take at most 16 MiB".to_owned(),
         format!("{dropped} responses did not reach on_response"),
         format!("{dropped} of them would have needed a larger --plugin-memory"),
     ] {

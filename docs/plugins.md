@@ -1426,7 +1426,8 @@ What `on_response` gets as `status` and `body`:
 
   The first part is for responses that wait, the second for those that are still being
   received. 1000 requests in flight with bodies of 1 MiB take about 1 GiB. With TCP,
-  HTTP/1 and Redis, there is at most one per connection. What limits this is `--max-in-flight`, `--max-connections`, and for TCP `--max-response-bytes`.
+  HTTP/1 and Redis, there is at most one per connection. What limits this is
+  `--max-in-flight`, `--max-connections`, and for TCP `--max-response-bytes`.
 - Where responses never have a body, a plugin that asks for them is refused at the
   start: in the TCP modes `sink`, `source` and `bidir`, with a response size of 0 in
   `rr` and `crr`, and with `--no-response`.

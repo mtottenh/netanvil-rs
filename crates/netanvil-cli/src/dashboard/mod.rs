@@ -15,6 +15,7 @@ use netanvil_dashboard::{is_gone, App, Command, CtrlC, Dashboard, Look, Setup, S
 use netanvil_proto::live::{About, Phase};
 use netanvil_proto::log::{missing, Level, Line, Log};
 
+use crate::commands::signals::is_ignored;
 use crate::stderr;
 
 /// How many lines wait for the view, which has more itself.
@@ -147,12 +148,18 @@ impl Output {
     /// Somebody has left the view.
     fn left(&mut self) {
         self.is_open.store(false, Relaxed);
-        match self.is_ending {
-            true => tracing::info!("the view is closed, and the test comes to its end"),
-            false => {
-                tracing::info!("the test goes on without the view; Ctrl-C stops it, with a result")
-            }
+        if self.is_ending {
+            return tracing::info!("the view is closed, and the test comes to its end");
         }
+        // For example, a script has started it with `&`.
+        let stop = match is_ignored(libc::SIGINT) {
+            true => format!(
+                "it ignores Ctrl-C, but 'kill {}' stops it",
+                std::process::id()
+            ),
+            false => "Ctrl-C stops it".into(),
+        };
+        tracing::info!("the test goes on without the view; {stop}, with a result");
     }
 }
 

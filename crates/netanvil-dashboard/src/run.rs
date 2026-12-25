@@ -160,6 +160,9 @@ impl Dashboard {
             let mut app = App::new(setup.about, now);
             app.ctrl_c = match setup.ctrl_c {
                 CtrlC::Leave => "leave the view",
+                CtrlC::Interrupt if signals::is_ignored(libc::SIGINT) => {
+                    "nothing here: this was started to ignore it"
+                }
                 CtrlC::Interrupt => "stop with a result; again: at once",
             };
             let mut view = View {

@@ -83,7 +83,7 @@ impl Signals {
     }
 }
 
-fn is_ignored(signal: libc::c_int) -> bool {
+pub fn is_ignored(signal: libc::c_int) -> bool {
     // SAFETY: all zeros are a valid value, and without a new action, this only
     // writes the present one to it.
     unsafe {

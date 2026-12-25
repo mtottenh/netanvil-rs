@@ -344,6 +344,34 @@ fn ctrl_c_in_the_view_ends_a_script_that_runs_one_test_after_the_other() {
     }
 }
 
+/// Whoever starts it like that, for example in the background of a script, wants that.
+#[test]
+fn a_test_that_ignores_ctrl_c_says_how_to_stop_it() {
+    let _alone = alone();
+    let (server, result) = (recording::http(), Output::new());
+    let test = view(&server, "--rps 20 --duration 10m --output json");
+    let mut script = in_script(r#"trap "" INT; exec "$0" "$@""#, &test);
+    let mut terminal = Terminal::run(&mut script, SIZE, Some(result.file()), None);
+    terminal.wait_for_text("of 20 requests/s");
+    terminal.send(CTRL_C);
+    terminal.send("?");
+    terminal.wait_for_text("this was started to ignore it");
+    assert!(terminal.screen.text().contains("RUNNING"));
+    terminal.send("\x1b");
+    terminal.send("q");
+    let kill = format!(
+        "it ignores Ctrl-C, but 'kill {}' stops it",
+        terminal.process()
+    );
+    terminal.wait_for("the normal screen", |screen| {
+        !screen.is_other() && screen.normal().contains(&kill)
+    });
+    terminal.send(CTRL_C);
+    terminal.signal(libc::SIGTERM);
+    assert_eq!(terminal.end().signal(), Some(libc::SIGTERM));
+    assert_was_stopped_by_a_signal(&result.json());
+}
+
 /// In an emergency, nobody looks at what the screen says after the first press.
 #[test]
 fn quick_presses_of_ctrl_c_end_a_test_that_would_wait_for_an_hour() {

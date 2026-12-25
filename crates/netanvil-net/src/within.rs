@@ -6,14 +6,10 @@
 //! several operations, or go through another task. So before a request ends, everything
 //! that is there already is processed, in some turns of the event loop.
 
-#[cfg(target_os = "linux")]
-use std::cell::OnceCell;
 use std::future::{poll_fn, Future};
 #[cfg(target_os = "linux")]
-use std::os::unix::net::UnixDatagram;
+use std::os::fd::BorrowedFd;
 use std::pin::{pin, Pin};
-#[cfg(target_os = "linux")]
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
@@ -124,30 +120,27 @@ impl Wake for Progress {
 /// All requests that wait for this at the same time do so together.
 pub async fn take_turn() {
     #[cfg(target_os = "linux")]
-    if let Some(socket) = always_writable() {
+    {
         use compio::driver::op::{Interest, PollOnce};
-        // It is completed as soon as it is submitted. The event loop handles all other
-        // completed operations with it. A timer or a task that wakes itself does not
-        // have to wait for that.
-        let operation = PollOnce::new(socket, Interest::Writable);
-        if compio::runtime::submit(operation).await.0.is_ok() {
+        // The event loop has to submit this, and then handles all other completed
+        // operations with it. A timer or a task that wakes itself does not have to wait
+        // for that. The kernel refuses it at once, as nobody can wait for a directory,
+        // but it takes no file descriptor.
+        //
+        // SAFETY: this stands for the current directory, and is never closed.
+        let directory = unsafe { BorrowedFd::borrow_raw(libc::AT_FDCWD) };
+        let mut turn = pin!(compio::runtime::submit(PollOnce::new(
+            directory,
+            Interest::Writable
+        )));
+        let is_submitted = poll_fn(|cx| Poll::Ready(turn.as_mut().poll(cx).is_pending())).await;
+        if is_submitted {
+            let _ = turn.await;
             return;
         }
+        // Without io_uring, it is refused before the event loop runs.
     }
     compio::time::sleep(Duration::from_micros(10)).await;
-}
-
-/// A socket for operations that are completed at once. `None` if there is no file
-/// descriptor for it.
-#[cfg(target_os = "linux")]
-fn always_writable() -> Option<Rc<UnixDatagram>> {
-    thread_local!(static SOCKET: OnceCell<Rc<UnixDatagram>> = const { OnceCell::new() });
-    SOCKET.with(|socket| {
-        if socket.get().is_none() {
-            let _ = socket.set(UnixDatagram::unbound().ok()?.into());
-        }
-        socket.get().cloned()
-    })
 }
 
 #[cfg(test)]
@@ -201,21 +194,19 @@ mod tests {
         }
     }
 
-    /// Whether other tasks wake themselves all the time, or the thread was held up.
+    /// In a task, which could run again without a turn of the event loop.
     #[compio::test]
     async fn completed_operations_are_handed_out_in_one_turn() {
-        let busy = compio::runtime::spawn(poll_fn(|cx| {
-            cx.waker().wake_by_ref();
-            Poll::<()>::Pending
-        }));
-        for _ in 0..100 {
-            let socket = socket_with(1);
-            let mut request = pin!(receive(&socket, 1));
-            assert!(futures::poll!(request.as_mut()).is_pending());
-            take_turn().await;
-            assert!(futures::poll!(request.as_mut()).is_ready());
-        }
-        drop(busy);
+        let requests = compio::runtime::spawn(async {
+            for _ in 0..100 {
+                let socket = socket_with(1);
+                let mut request = pin!(receive(&socket, 1));
+                assert!(futures::poll!(request.as_mut()).is_pending());
+                take_turn().await;
+                assert!(futures::poll!(request.as_mut()).is_ready());
+            }
+        });
+        requests.await.unwrap();
     }
 
     #[compio::test]

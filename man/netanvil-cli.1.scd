@@ -177,7 +177,7 @@ mentioned. *netanvil-cli* never changes any of these settings.
 	second (*sysctl -w net.ipv4.tcp_tw_reuse=1*).
 
 *Open files*
-	Every connection is an open file, and each worker needs five more. The
+	Every connection is an open file, and each worker needs four more. The
 	soft limit is raised to the hard limit at startup. Raise that one with
 	_LimitNOFILE=_ for a systemd service, the ulimit _nofile_ of a
 	container, or in _/etc/security/limits.conf_.

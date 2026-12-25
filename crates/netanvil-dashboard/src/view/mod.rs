@@ -446,13 +446,9 @@ impl Page<'_> {
     fn keys(&self, area: Rect, buf: &mut Buffer) {
         let (app, look) = (self.app, self.look);
         if app.typing {
-            let filter = match app.screen {
-                Screen::Log => &app.log_filter,
-                _ => &app.filter,
-            };
             let line = Line::from(vec![
                 Span::styled(" / ", look.key()),
-                Span::styled(format!("{filter}▏"), look.bold()),
+                Span::styled(format!("{}▏", self.typed_filter()), look.bold()),
                 Span::styled("   all words must be there, !word must not   ", look.dim()),
                 Span::styled("Enter", look.key()),
                 Span::raw(" keep  "),
@@ -550,11 +546,27 @@ impl Page<'_> {
         let app = self.app;
         let notice = app.notice.as_ref().or(app.silence.as_ref());
         let text = match (&app.question, notice) {
+            _ if app.help => format!("Help needs {} columns and {} lines", LEAST.0, LEAST.1),
             (Some(question), _) => popup::short_question(question),
+            _ if app.typing => {
+                let filter = self.typed_filter();
+                // Whoever types wants to see the end of it.
+                let hidden = (width_of(filter) + 3).saturating_sub(area.width.into());
+                let end: String = filter.chars().skip(hidden).collect();
+                format!("/ {end}▏")
+            }
             (None, Some(notice)) => notice.clone(),
             (None, None) => self.in_short(),
         };
         clip(Line::from(text), area.width).render(row(area, 0), buf);
+    }
+
+    /// What somebody types to find something.
+    fn typed_filter(&self) -> &str {
+        match self.app.screen {
+            Screen::Log => &self.app.log_filter,
+            _ => &self.app.filter,
+        }
     }
 
     fn in_short(&self) -> String {

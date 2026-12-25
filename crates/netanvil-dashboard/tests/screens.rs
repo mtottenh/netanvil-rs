@@ -321,12 +321,21 @@ fn a_tiny_terminal_has_questions_too() {
     keys(&mut app, "r");
     assert!(line(&mut app).starts_with("Nobody holds the rate"));
     app.notice = None;
+    keys(&mut app, "?");
+    assert_eq!(line(&mut app), "Help needs 40 columns and 8 lines");
+    keys(&mut app, "esc / l g");
+    assert_eq!(line(&mut app), "/ lg▏");
+    app.paste("-1234567890-1234567890-1234567890-1234567890");
+    assert_eq!(line(&mut app), "/ 890-1234567890-1234567890-1234567890▏");
+    keys(&mut app, "esc esc");
     app.model.set_control(None, Some(0.0));
     assert!(line(&mut app).starts_with("PAUSED LATE 99.7k/s"));
     let number = app.latest().unwrap().number;
     let snapshot = |more, phase| Snapshot {
         number: number + more,
         phase,
+        // Somebody can stop a test that they have paused.
+        held: Some(0.0),
         ..Default::default()
     };
     app.model.push(snapshot(1, Phase::Draining), app.clock);

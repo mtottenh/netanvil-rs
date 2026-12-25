@@ -3,7 +3,6 @@
 //! Validates the three signal sources (timer backpressure, scheduling delay,
 //! rate deficit) and the classification logic.
 
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use netanvil_types::{
@@ -16,19 +15,30 @@ use netanvil_types::{
 // ===========================================================================
 
 #[test]
-fn timer_stats_are_shared_via_atomics() {
-    use netanvil_core::timer_thread::TimerStats;
+fn timer_stats_are_shared_and_kept_per_worker() {
+    use netanvil_core::timer_thread::{HandoutCounts, TimerStats};
 
-    let stats = TimerStats::new();
-    let stats_clone = stats.clone();
+    let counts = |dispatched, dropped| HandoutCounts {
+        dispatched,
+        dropped,
+    };
+    let warmup = Instant::now();
+    let measured = warmup + Duration::from_secs(1);
+    let stats = TimerStats::new(3);
+    let reader = stats.clone();
+    stats.measure_from(measured);
 
-    // Simulate timer thread incrementing
-    stats.dispatched.fetch_add(100, Ordering::Relaxed);
-    stats.dropped.fetch_add(5, Ordering::Relaxed);
+    stats.count_dispatched(0, 100, measured);
+    stats.count_dispatched(2, 40, warmup);
+    stats.count_drops(2, 5, warmup);
+    stats.count_drops(2, 7, measured);
 
-    // Coordinator reads from clone
-    assert_eq!(stats_clone.dispatched.load(Ordering::Relaxed), 100);
-    assert_eq!(stats_clone.dropped.load(Ordering::Relaxed), 5);
+    let all: Vec<_> = reader.per_worker().collect();
+    assert_eq!(all, [counts(100, 0), counts(0, 0), counts(40, 12)]);
+    let without_warmup: Vec<_> = reader.per_worker_measured().collect();
+    assert_eq!(without_warmup, [counts(100, 0), counts(0, 0), counts(0, 7)]);
+    assert_eq!(reader.total(), counts(140, 12));
+    assert_eq!(reader.total_measured(), counts(100, 7));
 }
 
 #[test]
@@ -42,7 +52,7 @@ fn timer_backpressure_increments_dropped_counter() {
 
     let scheduler =
         ConstantRateScheduler::new(10000.0, Instant::now(), Some(Duration::from_millis(200)));
-    let stats = TimerStats::new();
+    let stats = TimerStats::new(1);
     let stats_read = stats.clone();
 
     let thread = std::thread::spawn(move || {
@@ -58,8 +68,8 @@ fn timer_backpressure_increments_dropped_counter() {
     let _ = cmd_tx.send(netanvil_core::TimerCommand::Stop { at: Instant::now() });
     let _ = thread.join();
 
-    let dispatched = stats_read.dispatched.load(Ordering::Relaxed);
-    let dropped = stats_read.dropped.load(Ordering::Relaxed);
+    let dispatched = stats_read.total().dispatched;
+    let dropped = stats_read.total().dropped;
 
     assert!(dispatched > 0, "some requests should have been dispatched");
     assert!(
@@ -331,6 +341,9 @@ fn saturation_healthy_when_no_signals() {
     let info = SaturationInfo {
         backpressure_drops: 0,
         backpressure_ratio: 0.0,
+        workers_behind: Some(0),
+        only_some_workers_behind: false,
+        worst_workers: vec![],
         handout_lead_mean_ns: None,
         spin_ratio: 0.0,
         timer_delay_mean_ns: 0,
@@ -363,6 +376,9 @@ fn saturation_client_when_backpressure() {
     let info = SaturationInfo {
         backpressure_drops: 50,
         backpressure_ratio: 0.05, // 5% dropped
+        workers_behind: Some(0),
+        only_some_workers_behind: false,
+        worst_workers: vec![],
         handout_lead_mean_ns: None,
         spin_ratio: 0.0,
         timer_delay_mean_ns: 0,
@@ -394,6 +410,9 @@ fn saturation_info_serializes_to_json() {
     let info = SaturationInfo {
         backpressure_drops: 10,
         backpressure_ratio: 0.02,
+        workers_behind: Some(0),
+        only_some_workers_behind: false,
+        worst_workers: vec![],
         handout_lead_mean_ns: None,
         spin_ratio: 0.0,
         timer_delay_mean_ns: 0,

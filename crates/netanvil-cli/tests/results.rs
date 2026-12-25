@@ -85,8 +85,12 @@ fn run(args: &str) -> Ended {
 }
 
 fn start_agent(artifacts: Option<&std::path::Path>) -> String {
+    start_agent_with(1, artifacts)
+}
+
+fn start_agent_with(cores: usize, artifacts: Option<&std::path::Path>) -> String {
     let access = machine().access(Kind::Agent);
-    let mut server = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
+    let mut server = AgentServer::new("127.0.0.1:0", cores, None, access).unwrap();
     if let Some(dir) = artifacts {
         server.set_artifact_dir(dir.into());
     }
@@ -388,8 +392,8 @@ fn a_test_that_cannot_run_has_another_exit_code() {
     }
 }
 
-/// Answers the first requests and then nothing more, like a service that has
-/// run out of some resource.
+/// Answers the first requests with 10 bytes and then nothing more, like a service
+/// that has run out of some resource.
 fn server_that_stops_answering(answers: usize) -> std::net::SocketAddr {
     use std::io::{BufRead, BufReader, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -411,7 +415,8 @@ fn server_that_stops_answering(answers: usize) -> std::net::SocketAddr {
                 let lines = BufReader::new(stream.try_clone().unwrap()).lines();
                 for line in lines.map_while(Result::ok) {
                     if line.is_empty() && seen.fetch_add(1, Ordering::Relaxed) < answers {
-                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789");
                     }
                 }
             });
@@ -1627,6 +1632,45 @@ fn requests_that_a_plugin_does_not_generate_count_as_failed() {
                 assert!(notes.contains("could not be generated"), "{notes}");
             }
         }
+    }
+}
+
+/// One worker cannot keep up. When a limit ends the test, it still sends what was
+/// due before, whoever has noticed the limit.
+#[test]
+fn a_limit_ends_a_test_in_the_same_way_with_and_without_a_leader() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    // It never does.
+    let server = server_that_stops_answering(usize::MAX);
+    let plugin = dir.path().join("slow.lua");
+    let script = "local target
+        function init(targets) target = targets[1] end
+        function generate(ctx)
+            local done = os.clock() + 0.1
+            while ctx.core_id == 1 and os.clock() < done do end
+            return { url = target }
+        end";
+    std::fs::write(&plugin, script).unwrap();
+    let agent = start_agent_with(2, None);
+    let test = format!(
+        "--url http://{server} --plugin {} --plugin-call-timeout 5s --cores 2 --rps 100
+         --duration 50s --control-interval 1s --max-bytes 1000 --drain-timeout 120s
+         --timeout 60s --output json",
+        plugin.display()
+    );
+    for args in [
+        format!("test {test}"),
+        format!("leader --workers {agent} {test}"),
+    ] {
+        let mut command = cli(&args);
+        command.args(["--require", "error-rate < 5"]);
+        let ended = Ended::new(command.output().unwrap());
+        assert_eq!(ended.code, 0, "{args}: {}", ended.stderr);
+        let result = ended.json();
+        assert_eq!(result["abandoned_requests"], 0, "{args}: {result}");
+        // Well before the end of the duration.
+        assert!(result["total_requests"].as_u64() < Some(3000), "{result}");
     }
 }
 

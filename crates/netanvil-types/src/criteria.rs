@@ -378,7 +378,7 @@ impl Failures {
         add(
             self.backpressure_drops,
             "were not sent because the load generator was too slow; they count as failed, but not \
-             as slow, as this is not due to the target; use more --cores or a lower rate",
+             as slow, as this is not due to the target; the saturation of the client says what helps",
         );
         add(
             self.generator_errors,
@@ -658,7 +658,10 @@ mod tests {
             assert!(!verdict.passed);
             assert_eq!(verdict.failures.backpressure_drops, behind);
             assert_eq!(verdict.notes.len(), 2, "{:?}", verdict.notes);
-            assert!(!format!("{:?}", verdict.notes).contains("--max-in-flight"));
+            // Nor more cores, which do not always help.
+            for advice in ["--max-in-flight", "--cores"] {
+                assert!(!format!("{:?}", verdict.notes).contains(advice));
+            }
         }
         assert!(judge(&[], requests(100, 5), 0).notes.is_empty());
     }

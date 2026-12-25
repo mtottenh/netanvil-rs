@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Widget};
 
 use super::parts::*;
 use super::Look;
-use crate::app::{rate_of, App, Question};
+use crate::app::{rate_of, App, Question, Resume};
 use crate::findings::Word;
 use crate::fmt;
 
@@ -46,7 +46,7 @@ pub fn question(app: &App, look: Look, question: &Question, area: Rect, buf: &mu
     let nodes = now.map_or(0, |now| now.nodes.len());
     let has_begun = now.is_some_and(|now| now.phase != Phase::Preparing);
     let who = match app.model.about.on_agents {
-        true => format!("of the whole test, on all {nodes} agents"),
+        true => format!("of the whole test (all {nodes} agents)"),
         false => "of the whole test".into(),
     };
     let (title, text) = match question {
@@ -56,7 +56,17 @@ pub fn question(app: &App, look: Look, question: &Question, area: Rect, buf: &mu
         ),
         Question::GoOn => (
             "Go on?",
-            format!("The rate {who} goes back to what it was before the pause."),
+            match app.resume() {
+                Resume::Held(rate) => format!(
+                    "The rate {who} is held at {}/s again, as before the pause.",
+                    fmt::chosen_rate(rate, 16)
+                ),
+                Resume::From(rate) => format!(
+                    "The rate {who} goes on from {}/s, as before the pause.",
+                    fmt::rate(rate, 16)
+                ),
+                Resume::Planned => format!("The rate {who} is again what the test asks for."),
+            },
         ),
         Question::Hold(typed) => {
             let typed = rate_of(typed);

@@ -138,7 +138,8 @@ short, or that only some of the threads had, can be missing there.
 	Charts of the whole test instead of the last figures.
 
 *p*
-	Pause: send nothing. Again: go on as before. Asks first.
+	Pause: send nothing. Again: go on as before the pause. Asks first, and says what
+	the rate will be then.
 
 *h*
 	Hold at a rate, which you type in: _1500_, _1,500_ and _1.5k_ are the same.

@@ -63,6 +63,18 @@ impl Command {
     }
 }
 
+/// How a test goes on after a pause.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Resume {
+    /// Somebody held it at this rate, and it is held there again.
+    Held(f64),
+    /// An adaptive controller goes on from this rate. By itself, it would begin again with
+    /// its lowest one.
+    From(f64),
+    /// As the test is planned.
+    Planned,
+}
+
 /// What a key asks for that the view cannot do itself.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -166,8 +178,9 @@ pub struct App {
     pub clock: Instant,
     /// Rows of the list on the screen, for PgUp and PgDn.
     pub page: usize,
-    /// How the rate was before a pause from here: the rate, and whether it was held.
-    before_pause: Option<(f64, bool)>,
+    /// The rate that the test has, or had before its pause, as somebody has chosen it here.
+    /// The snapshots after the one with this number know better.
+    chosen_rate: Option<(u64, Rate)>,
     rows: RefCell<Option<(RowsOf, Rc<Vec<Row>>)>>,
 }
 
@@ -176,6 +189,23 @@ struct Notice {
     since: Instant,
     /// Nobody knows whether this was done, except the snapshots after that one.
     doubt: Option<(Command, u64)>,
+}
+
+/// What the rate of a test is meant to be.
+#[derive(Debug, Clone, Copy)]
+struct Rate {
+    per_sec: f64,
+    is_held: bool,
+}
+
+impl Rate {
+    fn of(now: &Snapshot) -> Self {
+        let wants = now.control.as_ref().map(|control| control.wants);
+        Self {
+            per_sec: now.held.or(wants).or(now.figures.asked).unwrap_or(0.0),
+            is_held: now.held.is_some(),
+        }
+    }
 }
 
 /// What the rows of the log depend on.
@@ -215,7 +245,7 @@ impl App {
             outcome: None,
             clock: now,
             page: 10,
-            before_pause: None,
+            chosen_rate: None,
             rows: RefCell::default(),
         }
     }
@@ -823,52 +853,67 @@ impl App {
             return None;
         }
         Some(match question {
-            Question::Pause => {
-                self.before_pause = self.rate_now();
-                vec![Command::Hold(0.0)]
+            Question::Pause => self.hold(0.0),
+            Question::GoOn => {
+                let resume = self.resume();
+                self.choose(self.rate_before_pause());
+                match resume {
+                    Resume::Held(rate) => vec![Command::Hold(rate)],
+                    // The controller goes on from the rate that was held last.
+                    Resume::From(rate) => vec![Command::Hold(rate), Command::Release],
+                    Resume::Planned => vec![Command::Release],
+                }
             }
-            Question::GoOn => self.go_on(),
-            Question::Release => vec![Command::Release],
+            Question::Release => {
+                let released = self.latest().map(|now| {
+                    Rate::of(&Snapshot {
+                        held: None,
+                        ..now.clone()
+                    })
+                });
+                self.choose(released);
+                vec![Command::Release]
+            }
             Question::StopNow => vec![Command::StopNow],
             Question::Stop | Question::Hold(_) => vec![Command::Stop],
         })
     }
 
-    /// The rate, and whether somebody holds it there.
-    fn rate_now(&self) -> Option<(f64, bool)> {
-        let now = self.latest()?;
-        let wants = now.control.as_ref().map(|control| control.wants);
-        match now.held {
-            Some(rate) => Some((rate, true)),
-            None => Some((wants.or(now.figures.asked)?, false)),
+    fn hold(&mut self, rate: f64) -> Vec<Command> {
+        let is_pause = rate == 0.0;
+        self.choose(match is_pause {
+            true => self.rate_before_pause(),
+            false => Some(Rate {
+                per_sec: rate,
+                is_held: true,
+            }),
+        });
+        vec![Command::Hold(rate)]
+    }
+
+    fn choose(&mut self, rate: Option<Rate>) {
+        self.chosen_rate = rate.map(|rate| (self.number(), rate));
+    }
+
+    /// The rate that the test has if it does not pause.
+    fn rate_before_pause(&self) -> Option<Rate> {
+        let mut history = self.model.history.iter().rev().map(|moment| &moment.now);
+        let seen = history.find(|now| now.held != Some(0.0));
+        match self.chosen_rate {
+            // Nobody has changed it since then. The history does not show it yet, or keeps
+            // only some moments of that time.
+            Some((number, rate)) if seen.is_none_or(|seen| seen.number <= number) => Some(rate),
+            _ => seen.map(Rate::of),
         }
     }
 
-    /// Back to what was before the pause.
-    fn go_on(&mut self) -> Vec<Command> {
-        let earlier = || {
-            // Somebody else has paused it.
-            let mut history = self.model.history.iter().rev();
-            let moment = history.find(|moment| moment.now.held != Some(0.0))?;
-            let asked = moment.now.figures.asked;
-            let wants = moment.now.control.as_ref().map(|control| control.wants);
-            match moment.now.held {
-                Some(rate) => Some((rate, true)),
-                None => Some((wants.or(asked)?, false)),
-            }
-        };
-        let before = self.before_pause.or_else(earlier);
-        self.before_pause = None;
+    pub fn resume(&self) -> Resume {
         let control = self.latest().and_then(|now| now.control.as_ref());
         let is_adaptive = control.is_some_and(|control| control.kind == ControllerType::Arbiter);
-        match before {
-            Some((rate, true)) => vec![Command::Hold(rate)],
-            // It would begin again with its lowest rate, but it goes on from the one
-            // that was held last.
-            Some((rate, false)) if is_adaptive && rate > 0.0 => {
-                vec![Command::Hold(rate), Command::Release]
-            }
-            _ => vec![Command::Release],
+        match self.rate_before_pause() {
+            Some(rate) if rate.is_held => Resume::Held(rate.per_sec),
+            Some(rate) if is_adaptive && rate.per_sec > 0.0 => Resume::From(rate.per_sec),
+            _ => Resume::Planned,
         }
     }
 
@@ -883,8 +928,7 @@ impl App {
             }
             Key::Enter => {
                 if let Some(rate) = rate_of(&typed) {
-                    self.before_pause = None;
-                    return Some(vec![Command::Hold(rate)]);
+                    return Some(self.hold(rate));
                 }
             }
             _ => {}

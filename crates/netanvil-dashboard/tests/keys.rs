@@ -5,7 +5,7 @@ mod made_up;
 use std::time::{Duration, Instant};
 
 use made_up::MadeUp;
-use netanvil_dashboard::app::{matches, Item, Question, Screen};
+use netanvil_dashboard::app::{matches, Item, Question, Resume, Screen};
 use netanvil_dashboard::model::Place;
 use netanvil_dashboard::{Action, App, Command, Key};
 use netanvil_proto::live::{About, Kind, Phase, Role};
@@ -372,6 +372,29 @@ fn going_on_after_a_pause() {
         matches!(told[..], [Command::Hold(rate), Command::Release] if rate > 1_000.0),
         "{told:?}"
     );
+
+    // What was before counts, and not what was here before that.
+    let held = [Command::Hold(700.0), Command::Hold(0.0)];
+    assert_eq!(tell(&mut app, &mut test, "h 7 0 0 enter p y"), held);
+    assert_eq!(app.resume(), Resume::Held(700.0));
+    for command in [Command::Release, Command::Hold(90.0), Command::Hold(0.0)] {
+        test.apply(command);
+        (0..3).for_each(|_| test.step(&mut app));
+    }
+    assert_eq!(app.resume(), Resume::Held(90.0));
+    assert_eq!(tell(&mut app, &mut test, "p y"), [Command::Hold(90.0)]);
+    // Nobody waits until the view shows it.
+    let paused = [Command::Release, Command::Hold(0.0)];
+    assert_eq!(tell(&mut app, &mut test, "r y p y"), paused);
+    assert!(
+        matches!(app.resume(), Resume::From(_)),
+        "{:?}",
+        app.resume()
+    );
+    // A rate of 0 is a pause as well.
+    let paused = [Command::Hold(90.0), Command::Hold(0.0)];
+    assert_eq!(tell(&mut app, &mut test, "h 9 0 enter h 0 enter"), paused);
+    assert_eq!(app.resume(), Resume::Held(90.0));
 }
 
 /// It says so only as long as that is true.

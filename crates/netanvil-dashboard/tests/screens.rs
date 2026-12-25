@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use made_up::{MadeUp, TESTS};
 use netanvil_dashboard::app::Screen;
 use netanvil_dashboard::model::Place;
-use netanvil_dashboard::{view, App, Command, Key, Look};
+use netanvil_dashboard::{view, Action, App, Command, Key, Look};
 use netanvil_proto::live::*;
 use netanvil_proto::log::{Level, Line};
 use netanvil_types::ControllerType;
@@ -333,6 +333,40 @@ fn threads_of_long_ago() {
 
 #[test]
 fn questions_and_help() {
+    // Whoever goes on after a pause knows with what.
+    let of_all = "The rate of the whole test (all 12 agents)";
+    for (which, begin, expected) in [
+        ("fine", "p y", "is again what the test asks for."),
+        (
+            "target",
+            "p y",
+            "goes on from 70,409/s, as before the pause.",
+        ),
+        (
+            "fine",
+            "h 7 0 0 enter p y",
+            "is held at 700/s again, as before the pause.",
+        ),
+    ] {
+        let (mut test, mut app) = MadeUp::at_its_point(which);
+        for key in begin.split(' ') {
+            app.clock += Duration::from_millis(400);
+            let key = match key {
+                "enter" => Key::Enter,
+                key => Key::Char(key.chars().next().unwrap()),
+            };
+            if let Some(Action::Tell(commands)) = app.key(key) {
+                commands.into_iter().for_each(|command| test.apply(command));
+            }
+        }
+        test.step(&mut app);
+        keys(&mut app, "p");
+        let screen = text(&draw(&mut app, 80, 24));
+        let within = screen.lines().filter_map(|line| line.split('│').nth(1));
+        let within: Vec<_> = within.map(str::trim).collect();
+        let expected = format!("{of_all} {expected}");
+        assert!(within.join(" ").contains(&expected), "{screen}");
+    }
     let mut app = app("worker");
     keys(&mut app, "s");
     compare("question", &mut app, 80, 24);

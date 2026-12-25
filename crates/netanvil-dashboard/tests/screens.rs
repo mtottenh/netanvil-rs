@@ -568,6 +568,68 @@ fn a_long_plan_shows_where_it_is() {
     compare("plan_2_all", &mut app, 80, 24);
 }
 
+/// Somebody looks for what holds the rate back, and not for what there is room for.
+#[test]
+fn many_limits_do_not_hide_the_one_that_matters() {
+    let shows = |count: usize, others: usize, holder: Option<usize>, height: u16| {
+        let limit = |n: usize| Limit {
+            name: format!("limit-{n:02}"),
+            metric: String::new(),
+            unit: "ms".into(),
+            now: Some(n as f64),
+            allowed: Some(100.0),
+            is_goal: false,
+            is_lowest: false,
+        };
+        let mut app = with("fine", |now| {
+            now.control = Some(Control {
+                kind: ControllerType::Arbiter,
+                wants: 100.0,
+                least: Some(20.0),
+                most: Some(1000.0),
+                is_exploring: false,
+                limits: (0..count).map(limit).collect(),
+                other_limits: others as u64,
+                held_back_by: holder.map(|n| format!("limit-{n:02}")),
+                no_increase_for: None,
+                plan: None,
+            });
+        });
+        keys(&mut app, "5");
+        let screen = text(&draw(&mut app, 80, height));
+        let shown = screen.lines().filter(|line| line.contains(" limit-"));
+        let of = |line: &str| {
+            line[line.find("limit-").unwrap() + 6..][..2]
+                .parse()
+                .unwrap()
+        };
+        let shown: Vec<usize> = shown.map(of).collect();
+        let held = screen.lines().find(|line| line.contains("holds it back"));
+        assert_eq!(held.map(of), holder, "{screen}");
+        let more = screen
+            .lines()
+            .find(|line| line.contains(" more, which do not"));
+        let more = more.map(|line| line.split_whitespace().nth(1).unwrap().to_string());
+        let left_out = count + others - shown.len();
+        let expected = (left_out > 0).then(|| left_out.to_string());
+        assert_eq!(more, expected, "{screen}");
+        // What the controller does now is there, too.
+        assert!(
+            screen.contains("The rate") || screen.contains("There is room"),
+            "{screen}"
+        );
+        shown
+    };
+    assert_eq!(shows(3, 0, Some(2), 24), [0, 1, 2]);
+    let all = shows(20, 0, Some(1), 60);
+    assert_eq!(all.len(), 20);
+    let first = shows(20, 0, None, 24);
+    assert!(first.len() > 2 && first[0] == 0, "{first:?}");
+    let around = shows(20, 0, Some(15), 24);
+    assert!(around.len() > 2 && around.ends_with(&[15]), "{around:?}");
+    assert_eq!(shows(20, 700, Some(19), 60).len(), 20);
+}
+
 /// Nobody has to guess what was understood.
 #[test]
 fn the_question_for_a_rate_says_what_it_takes() {

@@ -150,9 +150,29 @@ impl Page<'_> {
             .held_back_by
             .as_deref()
             .filter(|_| now.held.is_none());
+        let mut below = vec![Line::default()];
+        below.extend(self.held(now));
+        if now.held.is_none() && matches!(now.phase, Phase::Warmup | Phase::Running) {
+            let text = what_it_does(control, self.app.wanted_before());
+            let text = text.into_iter().map(|text| format!("   {text}"));
+            below.extend(text.map(Line::from));
+        }
+        // If there is no room for all of them, the one that matters is still there.
+        let all = &control.limits;
+        let holds = |limit: &Limit| held_back_by == Some(&limit.name);
+        let room = usize::from(body.height).saturating_sub(1 + below.len());
+        let shown = match all.len() <= room && control.other_limits == 0 {
+            true => all.len(),
+            false => room.saturating_sub(1).max(1).min(all.len()),
+        };
+        let holder = all.iter().position(holds);
+        let first = holder.map_or(0, |i| (i + 1).saturating_sub(shown));
+        let others = control
+            .other_limits
+            .saturating_add((all.len() - shown) as u64);
         let mut lines = Vec::new();
-        for limit in &control.limits {
-            let holds = held_back_by == Some(&limit.name);
+        for limit in all.iter().skip(first).take(shown) {
+            let holds = holds(limit);
             let used = limit.used();
             let cells = used.map_or(0.0, |used| (used.min(1.0) * bar as f64).round()) as usize;
             let style = if holds { look.warn() } else { look.good() };
@@ -176,13 +196,12 @@ impl Page<'_> {
             }
             lines.push(Line::from(line));
         }
-        lines.push(Line::default());
-        lines.extend(self.held(now));
-        if now.held.is_none() && matches!(now.phase, Phase::Warmup | Phase::Running) {
-            let text = what_it_does(control, self.app.wanted_before());
-            let text = text.into_iter().map(|text| format!("   {text}"));
-            lines.extend(text.map(Line::from));
+        if others > 0 {
+            let others = fmt::count(others as f64);
+            let text = format!("   and {others} more, which do not hold it back");
+            lines.push(Line::from(Span::styled(text, look.dim())));
         }
+        lines.extend(below);
         self.lines(split(body, 1).1, buf, lines);
     }
 }

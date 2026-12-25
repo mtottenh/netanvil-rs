@@ -90,8 +90,11 @@ pub struct ExecutionResult {
     /// Bytes sent to the target, also if the request failed. Includes what the
     /// protocol adds to the payload.
     pub bytes_sent: u64,
-    /// Bytes received from the target, counted like those sent, except that HTTP
-    /// only counts the body.
+    /// Bytes received from the target, counted like those sent: also if the
+    /// request failed, and with what the protocol adds to the payload.
+    pub bytes_received: u64,
+    /// The size of the response as scripts and the event log see it. For HTTP,
+    /// what has arrived of its body; otherwise the same as `bytes_received`.
     pub response_size: u64,
     pub error: Option<ExecutionError>,
     /// Response headers, populated when capture_headers is enabled on the executor.
@@ -336,6 +339,7 @@ mod tests {
             timing: TimingBreakdown::default(),
             status,
             bytes_sent: 0,
+            bytes_received: 0,
             response_size: 0,
             error,
             response_headers: None,

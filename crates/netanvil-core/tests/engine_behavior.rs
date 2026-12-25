@@ -57,6 +57,7 @@ impl RequestExecutor for MockExecutor {
             },
             status: Some(200),
             bytes_sent: 0,
+            bytes_received: 256,
             response_size: 256,
             error: None,
             response_headers: None,
@@ -88,6 +89,7 @@ impl RequestExecutor for ErrorExecutor {
             },
             status: Some(500),
             bytes_sent: 0,
+            bytes_received: 0,
             response_size: 0,
             error: Some(netanvil_types::ExecutionError::Http(
                 "500 Internal Server Error".into(),

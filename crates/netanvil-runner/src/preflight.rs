@@ -22,7 +22,9 @@ use crate::servers::{Destinations, Server};
 /// kernel's count of how long it waited for a CPU.
 const FILES_PER_WORKER: u64 = 4;
 
-const MORE_FILES: &str = "Raise the hard limit on open files (LimitNOFILE= of a systemd service, \
+/// What to do if a process may open too few files.
+pub const MORE_FILES: &str =
+    "Raise the hard limit on open files (LimitNOFILE= of a systemd service, \
                           --ulimit nofile= of a container, or /etc/security/limits.conf)";
 
 const MORE_PORTS: &str = "use more target addresses, ports or agents, or widen the range";

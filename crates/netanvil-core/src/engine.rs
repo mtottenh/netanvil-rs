@@ -345,6 +345,9 @@ where
             tracing::debug!("no room for all sockets, opening them can take longer: {e}");
         }
 
+        #[cfg(target_os = "linux")]
+        learn_io_uring();
+
         let (events_tx, events_rx) = flume::unbounded();
         let (io_workers, links) = spawn_workers(&pipeline, &plan, &events_tx, permit.as_ref())?;
         // With the workers, so that a timer that comes late delays the start
@@ -788,6 +791,21 @@ fn leave_real_time() -> bool {
         tracing::warn!("cannot give up real-time priority: {e}");
     }
     true
+}
+
+/// Have compio ask the kernel which operations io_uring has, while there is still
+/// a file for that. It remembers the answer for the whole process.
+///
+/// It would ask when a worker has its first operation, with an io_uring made for
+/// that. If the process cannot open that file any more, compio takes it that the
+/// kernel has none of the operations, and passes them to its pool of threads,
+/// which cannot do them.
+#[cfg(target_os = "linux")]
+fn learn_io_uring() {
+    // One of the operations. Nothing else depends on it here.
+    if !compio::driver::is_uring_cmd_supported() {
+        tracing::debug!("this kernel has no IORING_OP_URING_CMD, or io_uring cannot be used");
+    }
 }
 
 /// Create a runtime with these options, or without them if the kernel does not
@@ -1370,6 +1388,35 @@ mod tests {
         };
         assert_eq!(first(25.0, 1, place(0)), expected[..1]);
         assert_eq!(first(75.0, 3, place(1)), expected[1..]);
+    }
+
+    /// Whatever the rate, the requests of a test do not depend on how many
+    /// machines it runs on.
+    #[test]
+    fn several_agents_send_as_many_requests_as_one() {
+        let config = TestConfig {
+            duration: Duration::from_secs(4),
+            ..Default::default()
+        };
+        let count = |rps: f64, agents: usize| -> usize {
+            let send = |first_worker| {
+                let placement = Placement {
+                    first_worker,
+                    total_workers: agents,
+                };
+                let rps = rps / agents as f64;
+                let mut schedulers = build_schedulers(&config, rps, 1, placement, Instant::now());
+                std::iter::from_fn(|| schedulers[0].next_request_time()).count()
+            };
+            (0..agents).map(send).sum()
+        };
+        for rps in [0.5, 83.25, 200.0, 1001.0] {
+            let one = count(rps, 1);
+            assert_eq!(one, (rps * 4.0).round() as usize);
+            for agents in 2..=5 {
+                assert_eq!(count(rps, agents), one, "{agents} agents at {rps}");
+            }
+        }
     }
 
     #[test]

@@ -37,11 +37,6 @@ pub fn descriptor_limit() -> Option<u64> {
     limit().ok().map(|limit| limit.rlim_cur)
 }
 
-/// Whether something has failed because this process already has that many.
-pub fn is_out_of_descriptors(e: &io::Error) -> bool {
-    e.raw_os_error() == Some(libc::EMFILE)
-}
-
 /// Raise the soft limit on file descriptors to the hard limit. Returns the
 /// limit that applies from now on.
 ///

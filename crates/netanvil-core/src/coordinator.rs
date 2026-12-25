@@ -57,8 +57,8 @@ pub struct Coordinator {
     reported: bool,
     /// Everything since the end of the warmup, for the results.
     total_aggregate: AggregateMetrics,
-    /// Requests of which a worker has reported the outcome, including those of
-    /// the warmup.
+    /// Requests of which a worker has reported the outcome, without those of the
+    /// warmup.
     reported_requests: u64,
     test_duration: Duration,
     control_interval: Duration,

@@ -351,12 +351,10 @@ where
             };
             Ok((timer_handle, start_timer, early_commands, placement))
         });
-        let (timer_handle, start_timer, early_commands, placement) =
-            setup.inspect_err(|_| abort_workers(&io_workers))?;
+        let (timer_handle, start_timer, early_commands, placement) = setup?;
 
         let signals = signals.map(|poller| make_signal_source(poller, plan.control_interval));
         let signals = signals.transpose().map_err(|e| {
-            abort_workers(&io_workers);
             NetAnvilError::Engine(format!("cannot start a thread for external signals: {e}"))
         })?;
 
@@ -680,10 +678,7 @@ where
                 prepare_worker_thread(core_id, cpu);
                 run_worker(&pipeline, worker, in_flight_limit)
             },
-        )
-        // Workers started earlier exit by themselves: dropping `links` closes
-        // their fire channels.
-        ?;
+        )?;
         handles.push(IoWorkerHandle {
             metrics_rx,
             counts_rx,
@@ -941,12 +936,6 @@ fn complete_setup(
     Ok((timer, start_timer, early_commands))
 }
 
-fn abort_workers(workers: &[IoWorkerHandle]) {
-    for worker in workers {
-        let _ = worker.control_tx.send(WorkerControl::Abort);
-    }
-}
-
 type Schedulers = Vec<Box<dyn RequestScheduler>>;
 
 /// Start a timer thread for these workers. After `prepare`, it reports that it
@@ -1120,7 +1109,10 @@ mod tests {
             assert!(message.contains("thread pool is needed"), "{message}");
         }
     }
-    use netanvil_types::NextRequest;
+    use netanvil_types::{
+        ExecutionResult, GenerateError, HttpRequestSpec, NextRequest, NoopPacketSource,
+        RequestContext, RequestGenerator, RequestTransformer,
+    };
 
     #[test]
     fn a_rate_that_can_be_overridden_does_not_lower_the_in_flight_limit() {
@@ -1172,6 +1164,85 @@ mod tests {
             error.contains("netanvil-timer: panicked: deliberate"),
             "{error}"
         );
+    }
+
+    struct Unused;
+
+    impl RequestGenerator for Unused {
+        type Spec = HttpRequestSpec;
+
+        fn generate(
+            &mut self,
+            _: &RequestContext,
+        ) -> std::result::Result<HttpRequestSpec, GenerateError> {
+            unreachable!()
+        }
+    }
+
+    impl RequestTransformer for Unused {
+        type Spec = HttpRequestSpec;
+
+        fn transform(&self, _: HttpRequestSpec, _: &RequestContext) -> HttpRequestSpec {
+            unreachable!()
+        }
+    }
+
+    impl RequestExecutor for Unused {
+        type Spec = HttpRequestSpec;
+        type PacketSource = NoopPacketSource;
+
+        async fn execute(&self, _: &HttpRequestSpec, _: &RequestContext) -> ExecutionResult {
+            unreachable!()
+        }
+    }
+
+    /// Also if it never gets ready and keeps its ends of their channels.
+    #[test]
+    fn workers_end_if_the_timer_cannot_be_prepared() {
+        for hangs in [false, true] {
+            let config = TestConfig {
+                num_cores: 2,
+                ..Default::default()
+            };
+            let plan = Plan::new(&config, false).unwrap();
+            let pipeline = Arc::new(Pipeline {
+                config,
+                executor_factory: |_: Option<HealthCounters>| Unused,
+                generator_factory: Box::new(|_| Box::new(Unused)),
+                transformer_factory: Box::new(|_| Box::new(Unused)),
+                event_recorder_factory: None,
+            });
+            let (events_tx, events_rx) = flume::unbounded();
+            let (workers, links) = spawn_workers(&pipeline, &plan, &events_tx, None).unwrap();
+            assert_eq!(workers.len(), 2);
+
+            // It hangs until the end of this test.
+            let (_finish, finished) = flume::bounded::<()>(0);
+            let prepare = move || {
+                if hangs {
+                    let _ = finished.recv();
+                }
+                panic!("deliberate panic")
+            };
+            // Nobody waits for the deadline: a stop command has the same effect.
+            let (commands, commands_rx) = flume::unbounded();
+            if hangs {
+                commands.send(WorkerCommand::Stop).unwrap();
+            }
+            let events = (events_tx, &events_rx);
+            let setup = complete_setup(links, prepare, events, Some(&commands_rx), None);
+            assert!(setup.is_err());
+            drop((setup, workers));
+
+            let mut running = 2;
+            while running > 0 {
+                let event = events_rx.recv_timeout(SETUP_TIMEOUT);
+                let event = event.unwrap_or_else(|_| panic!("{running} still run, {hangs}"));
+                if let ThreadEvent::Exited(exit) = event {
+                    running -= usize::from(exit.thread.starts_with("netanvil-io"));
+                }
+            }
+        }
     }
 
     #[test]

@@ -8,7 +8,8 @@ use netanvil_types::{Counts, MetricsSnapshot};
 /// coordinator collects metrics, and uses `control_tx` only for what cannot
 /// wait for the timer thread, which may be gone after a failure.
 ///
-/// A thread that still runs when its handle is dropped counts as left behind.
+/// A thread that still runs when its handle is dropped is told to end, and counts
+/// as left behind until it does.
 pub struct IoWorkerHandle {
     pub metrics_rx: flume::Receiver<MetricsSnapshot>,
     /// If the test has limits: what the worker has counted since the end of the
@@ -22,8 +23,11 @@ pub struct IoWorkerHandle {
 }
 
 impl Drop for IoWorkerHandle {
+    /// The channels do not close by themselves if the timer thread hangs, because
+    /// it has the other ends.
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
+            let _ = self.control_tx.send(WorkerControl::Abort);
             leave_behind(thread);
         }
     }

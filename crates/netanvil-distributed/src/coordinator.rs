@@ -502,7 +502,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         if self.addrs.is_empty() {
             return Err(NetAnvilError::Other("no agents to run the test on".into()));
         }
-        let longest = self.longest();
+        let longest = longest(&self.config);
         let lasts = self.client.leader_lasts(longest);
         if let Some(known) = lasts.map_err(|e| NetAnvilError::Other(format!("this leader: {e}")))? {
             tracing::warn!("this leader: {known}");
@@ -615,30 +615,6 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             addrs.len(),
             problems.join("; ")
         )))
-    }
-
-    /// How long all agents together can be busy with the test, and a bit more: until
-    /// then, nobody may lose the right to end it.
-    fn longest(&self) -> Duration {
-        let parts = [
-            EARLIER_TEST_TIMEOUT,
-            LEADER_START_TIMEOUT,
-            self.config.duration,
-            STRAGGLER_GRACE,
-            self.time_to_finish(),
-            REQUEST_TIMEOUT,
-        ];
-        parts
-            .into_iter()
-            .fold(Duration::ZERO, Duration::saturating_add)
-    }
-
-    /// How long an agent may be busy after its load has ended.
-    fn time_to_finish(&self) -> Duration {
-        // The threads of an agent may be busy with a plugin for that long.
-        let plugin = self.config.plugin.as_ref();
-        let plugin_step = plugin.map_or(Duration::ZERO, |p| p.limits.longest_step());
-        self.config.effective_drain_timeout() + self.lease + plugin_step + FINISH_MARGIN
     }
 
     /// End what is left of this leader's own earlier tests. It runs one at a
@@ -1191,7 +1167,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             End::Stop | End::Limit => now,
             End::TimeUp => now + self.straggler_grace,
         };
-        let deadline = stop_at + self.time_to_finish();
+        let deadline = stop_at + time_to_finish(&self.config);
         let mut confirm_by = None;
         while self.nodes.iter().any(Node::is_open) {
             let now = Instant::now();
@@ -1669,6 +1645,31 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             }
         }
     }
+}
+
+/// How long all agents together can be busy with a test, and a bit more: until then, nobody
+/// may lose the right to end it.
+pub(crate) fn longest(test: &TestConfig) -> Duration {
+    let parts = [
+        EARLIER_TEST_TIMEOUT,
+        LEADER_START_TIMEOUT,
+        test.duration,
+        STRAGGLER_GRACE,
+        time_to_finish(test),
+        REQUEST_TIMEOUT,
+    ];
+    parts
+        .into_iter()
+        .fold(Duration::ZERO, Duration::saturating_add)
+}
+
+/// How long an agent may be busy after its load has ended.
+fn time_to_finish(test: &TestConfig) -> Duration {
+    // The threads of an agent may be busy with a plugin for that long.
+    let plugin = test.plugin.as_ref();
+    let plugin_step = plugin.map_or(Duration::ZERO, |p| p.limits.longest_step());
+    let lease = lease_for(test.control_interval);
+    test.effective_drain_timeout() + lease + plugin_step + FINISH_MARGIN
 }
 
 fn sending_secs(node: &NodeOutcome) -> f64 {

@@ -427,6 +427,7 @@ impl NodeClient for Cluster {
         Some(AgentCertificate {
             name: Some(agents.get(addr)?.certificate.parse().unwrap()),
             until: SystemTime::UNIX_EPOCH,
+            der: Vec::new(),
         })
     }
 

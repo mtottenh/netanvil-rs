@@ -115,8 +115,9 @@ certificate, CA or list of revoked certificates (_crl.pem_) needs no restart. Ea
 request is checked against the present ones, and so is each agent. The daemon warns when
 it is time for the next certificate, also about those of the agents of a test, see
 *RENEWAL* in *netanvil-cli-certs*(1). A test that would take longer than one of these
-certificates is valid fails at once and names the command that helps, unless no
-certificate could last that long.
+certificates is valid fails when its turn comes, and names the command that helps, unless
+no certificate could last that long. The answer to *POST /tests* already has this in
+_warnings_.
 
 Every 60 seconds, also between tests, the daemon looks at all of its agents. One with an
 older list of revoked certificates gets that of the daemon. Each agent also tells who has
@@ -217,7 +218,8 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
 - *POST /tests* -- submit a new test specification (JSON). Required are
   _targets_, _duration_ and _rate_. Everything that *netanvil-cli-leader*(1) can
   do has a field. Unknown fields are errors, as are options that have no effect on
-  the test. See *TEST SPECIFICATION*.
+  the test. See *TEST SPECIFICATION*. The answer has the test, and _warnings_ if it would
+  fail with the certificates of now.
 - *GET /tests* -- list all tests. The _status_ is _queued_, _running_,
   _completed_, _failed_ or _cancelled_. _completed_ means that every agent ran
   the test to its end.

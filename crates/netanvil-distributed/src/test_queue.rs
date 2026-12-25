@@ -18,8 +18,8 @@ use netanvil_types::{
 use crate::agents::{look_after, Memory, LOOK_AGAIN};
 use crate::client::HttpNodeClient;
 use crate::coordinator::{
-    DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult, LeaderCommand,
-    NodeStatus,
+    longest, DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult,
+    LeaderCommand, NodeStatus,
 };
 use crate::leader_server::LeaderMetricsState;
 use crate::result_store::{in_excess, ResultStore, StoredTestEntry, StoredTestResult};
@@ -270,6 +270,14 @@ impl TestQueue {
         inner.pending.push_back(entry);
         self.changed.notify_one();
         Ok(id)
+    }
+
+    /// How long a test that is not finished can keep the agents busy, once it has started.
+    pub(crate) fn longest(&self, id: &TestId) -> Option<Duration> {
+        let inner = self.lock();
+        let pending = inner.pending.iter().find(|entry| entry.info.id == *id);
+        let entry = pending.or(inner.running(id).map(|test| &test.entry))?;
+        Some(longest(&entry.config))
     }
 
     /// List all tests (finished, running, queued).

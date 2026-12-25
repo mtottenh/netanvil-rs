@@ -146,7 +146,12 @@ async fn create_test(
         EnqueueError::Storage(_) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     })?;
     let info = state.queue.get_info(&id);
-    let body = Json(json!({ "ok": true, "test": info }));
+    // It may wait for hours, and nobody might look at it when it fails.
+    let time = state.queue.longest(&id);
+    let too_short = time.map(|time| state.leader_metrics.too_short(time));
+    let warning = |why| format!("if this test started now, it would fail: {why}");
+    let warnings: Vec<_> = too_short.into_iter().flatten().map(warning).collect();
+    let body = Json(json!({ "ok": true, "test": info, "warnings": warnings }));
     Ok((Extension(About::Test(id.0)), body))
 }
 
@@ -436,6 +441,7 @@ mod tests {
             certificate: Some(AgentCertificate {
                 name: Some("a.example".parse().unwrap()),
                 until: at(3),
+                der: Vec::new(),
             }),
             cores: 2,
             state: Some(NodeState::Idle),

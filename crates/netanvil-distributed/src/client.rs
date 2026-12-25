@@ -45,6 +45,7 @@ pub struct AgentCertificate {
     /// Whose it is. It can say nothing about that, see `netanvil-cli-certs(1)`.
     pub name: Option<Name>,
     pub until: SystemTime,
+    pub der: Vec<u8>,
 }
 
 /// The requests of `netanvil_proto::cluster`, to the agent at an address.
@@ -116,7 +117,7 @@ pub struct HttpNodeClient {
     tls: Arc<dyn ClientTls>,
     connections: Mutex<Connections>,
     /// What each address has shown last.
-    agents: Mutex<HashMap<String, Shown>>,
+    agents: Mutex<HashMap<String, AgentCertificate>>,
 }
 
 /// Those that began with the same certificates and CAs.
@@ -138,12 +139,6 @@ impl Connections {
             .map_err(|e| format!("cannot set up the client for agents: {}", chain(&e)))?;
         Ok(Self { config, client })
     }
-}
-
-/// The certificate of an agent.
-struct Shown {
-    der: Vec<u8>,
-    is: AgentCertificate,
 }
 
 impl HttpNodeClient {
@@ -241,8 +236,8 @@ impl HttpNodeClient {
     fn check_name(&self, addr: &str, answer: &reqwest::Response) -> Result<(), NodeError> {
         let shown = self.shown(answer).map_err(NodeError::NoAnswer)?;
         let mut agents = self.agents.lock().unwrap();
-        let first = agents.get(addr).and_then(|first| first.is.name.as_ref());
-        let name = shown.is.name.as_ref();
+        let first = agents.get(addr).and_then(|first| first.name.as_ref());
+        let name = shown.name.as_ref();
         if let Some(first) = first.filter(|first| name != Some(first)) {
             let other = name.map_or("nobody", Name::as_str);
             return Err(NodeError::NoAnswer(format!(
@@ -254,15 +249,15 @@ impl HttpNodeClient {
         Ok(())
     }
 
-    fn shown(&self, answer: &reqwest::Response) -> Result<Shown, String> {
+    fn shown(&self, answer: &reqwest::Response) -> Result<AgentCertificate, String> {
         let info = answer.extensions().get::<TlsInfo>();
         let der = info.and_then(TlsInfo::peer_certificate);
         let der = der.ok_or("nobody knows its certificate")?.to_vec();
-        let is = AgentCertificate {
+        Ok(AgentCertificate {
             name: Mark::read(&der)?.map(|mark| mark.name),
             until: self.tls.server_until(&der)?,
-        };
-        Ok(Shown { der, is })
+            der,
+        })
     }
 
     fn no_answer(&self, error: &reqwest::Error) -> NodeError {
@@ -412,7 +407,7 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
 impl NodeClient for HttpNodeClient {
     fn certificate(&self, addr: &str) -> Option<AgentCertificate> {
         let agents = self.agents.lock().unwrap();
-        agents.get(addr).map(|shown| shown.is.clone())
+        agents.get(addr).cloned()
     }
 
     fn agent_lasts(&self, addr: &str, time: Duration) -> Result<Option<String>, String> {

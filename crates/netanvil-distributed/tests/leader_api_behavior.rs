@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use netanvil_agent::AgentServer;
-use netanvil_certs::testing;
+use netanvil_certs::testing::{self, Machine};
 use netanvil_distributed::leader_api::{self, LeaderApiState};
 use netanvil_distributed::{LeaderMetricsState, QueueConfig, ResultStore, TestQueue};
-use netanvil_serve::{Kind, Port, Service};
+use netanvil_serve::{Access, ClientTls, Kind, Port, Service};
 use netanvil_test_servers::recording;
 
 /// A leader that accepts tests but does not run them.
@@ -26,15 +26,19 @@ fn start_leader_and_agent() -> String {
 
 /// Same, and the directory with the results.
 fn start_leader_with_results() -> (String, std::path::PathBuf) {
-    let access = testing::access(Kind::Agent);
-    let agent = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
-    let addr = agent.local_addr().unwrap().to_string();
-    std::thread::spawn(move || agent.run());
+    let addr = start_agent(testing::access(Kind::Agent));
     let dir = tempfile::tempdir().unwrap();
     let addr = serve_in(dir.path(), Some(addr)).0;
     let path = dir.path().to_path_buf();
     std::mem::forget(dir);
     (addr, path)
+}
+
+fn start_agent(access: Access) -> String {
+    let agent = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
+    let addr = agent.local_addr().unwrap().to_string();
+    std::thread::spawn(move || agent.run());
+    addr
 }
 
 fn serve(agent: Option<String>) -> (String, Arc<LeaderApiState>) {
@@ -46,12 +50,21 @@ fn serve(agent: Option<String>) -> (String, Arc<LeaderApiState>) {
 }
 
 fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<LeaderApiState>) {
+    serve_as(dir, agent, testing::client(Kind::Leader, Kind::Agent))
+}
+
+/// `leader` is for its agent.
+fn serve_as(
+    dir: &std::path::Path,
+    agent: Option<String>,
+    leader: Arc<dyn ClientTls>,
+) -> (String, Arc<LeaderApiState>) {
     let store = ResultStore::open(dir, 100).unwrap();
     let queue = TestQueue::new(store);
 
     let state = Arc::new(LeaderApiState {
         queue,
-        leader_metrics: LeaderMetricsState::new(testing::client(Kind::Leader, Kind::Agent)),
+        leader_metrics: LeaderMetricsState::new(leader.clone()),
     });
 
     let access = testing::access(Kind::Server);
@@ -65,7 +78,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
             .unwrap();
         let config = QueueConfig {
             workers: agent.iter().cloned().collect(),
-            tls: testing::client(Kind::Leader, Kind::Agent),
+            tls: leader,
             external_metrics: None,
             leader_metrics: server_state.leader_metrics.clone(),
         };
@@ -168,6 +181,54 @@ fn create_test_returns_id_and_queued_status() {
     assert_eq!(body["ok"], true);
     assert!(body["test"]["id"].as_str().unwrap().starts_with("t-"));
     assert_eq!(body["test"]["status"], "queued");
+}
+
+/// It would be refused when its turn comes, and until then a certificate can be renewed.
+#[test]
+fn whoever_submits_a_test_hears_which_certificates_it_outlasts() {
+    let machine = Machine::new();
+    machine.renew(Kind::Leader, Some("20d".parse().unwrap()));
+    machine.renew(Kind::Agent, Some("10d".parse().unwrap()));
+    let agent = start_agent(machine.access(Kind::Agent));
+    let dir = tempfile::tempdir().unwrap();
+    let leader = machine.client(Kind::Leader, Kind::Agent);
+    let (addr, _) = serve_as(dir.path(), Some(agent.clone()), leader);
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    let known = || get(&addr, "/agents").1["agents"][0]["certificate_until"].clone();
+    while !known().is_string() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let submit = |days: u32| {
+        let mut spec: serde_json::Value = serde_json::from_str(&valid_spec_json()).unwrap();
+        spec["duration"] = format!("{}h", 24 * days).into();
+        let (status, answer) = post(&addr, "/tests", &spec.to_string());
+        assert_eq!(status, 200, "{answer}");
+        let warnings = answer["warnings"].as_array().unwrap().iter();
+        let warnings = warnings.map(|warning| warning.as_str().unwrap().to_string());
+        warnings.collect::<Vec<_>>()
+    };
+    // This one runs, and all others wait.
+    assert_eq!(submit(9), Vec::<String>::new());
+    for (days, expected) in [
+        (10, &[(agent.as_str(), "certs renew agent")][..]),
+        (
+            20,
+            &[
+                ("this leader", "certs renew leader"),
+                (agent.as_str(), "certs renew agent"),
+            ],
+        ),
+    ] {
+        let warnings = submit(days);
+        assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
+        for (warning, (whose, remedy)) in warnings.iter().zip(expected) {
+            let start = format!("if this test started now, it would fail: {whose}: ");
+            assert!(warning.starts_with(&start), "{warning}");
+            assert!(warning.contains(remedy), "{warning}");
+        }
+    }
 }
 
 #[test]

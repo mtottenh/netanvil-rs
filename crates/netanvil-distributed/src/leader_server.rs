@@ -4,6 +4,7 @@
 //! giving Prometheus a single scrape target instead of N individual agents.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{header, Method};
@@ -35,6 +36,21 @@ impl LeaderMetricsState {
     /// The agents as last seen, during a test or between two of them.
     pub fn agents(&self) -> &Arc<Mutex<Vec<AgentStatus>>> {
         &self.agents
+    }
+
+    /// What would keep a test that takes so long from being started now: its certificate
+    /// has to last for each agent, and that of this leader too. Nothing is known about an
+    /// agent that has not answered yet.
+    pub(crate) fn too_short(&self, time: Duration) -> Vec<String> {
+        let own = self.tls.lasts(time).err();
+        let own = own.map(|why| format!("this leader: {why}"));
+        let agents = self.agents.lock().unwrap();
+        let of_agents = agents.iter().filter_map(|agent| {
+            let certificate = agent.certificate.as_ref()?;
+            let why = self.tls.server_lasts(&certificate.der, time).err()?;
+            Some(format!("{}: {why}", agent.addr))
+        });
+        own.into_iter().chain(of_agents).collect()
     }
 
     /// Called from the coordinator's on_progress callback each tick.
@@ -304,7 +320,7 @@ mod tests {
     use netanvil_certs::testing;
     use netanvil_proto::cluster::Counts;
     use netanvil_types::{MetricsSummary, NodeId};
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
 
     fn node(id: &str, requests: u64, active: bool) -> NodeProgress {
         NodeProgress {

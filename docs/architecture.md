@@ -1052,7 +1052,9 @@ traits (`ServerTls`, `ClientTls`) that always give what counts now:
   again. Otherwise nobody would notice what is revoked from then on.
 
 A test does not begin if the certificate of the leader or of an agent ends before it does,
-unless no certificate lasts that long. Then there is a warning with the date.
+unless no certificate lasts that long. Then there is a warning with the date. A daemon does
+not refuse such a test when it is submitted, as the certificate can be renewed while the test
+waits, but `warnings` in its answer name each one that ends too early.
 
 The time comes from a `Clock`, so tests can let a certificate end while a connection is
 open.

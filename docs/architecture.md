@@ -667,7 +667,8 @@ unless its constraint says otherwise, and one that comes less often than there a
 control ticks is judged by its own pace (`presence.rs`). A signal that moves away
 from its goal while the rate goes to a bound leads to a warning, as its direction
 may be wrong (`wrong_way.rs`). `RateController::warnings` brings such warnings into
-the notes of the verdict.
+the notes of the verdict. If somebody held the rate, there is a note about that, too
+(`Holds` in `control_loop.rs`).
 
 ## Saturation detection
 

@@ -7,7 +7,7 @@ use netanvil_types::{
 };
 
 use crate::command::{TimerCommand, WorkerCommand, WorkerControl};
-use crate::control_loop::{ControlLoop, Signals};
+use crate::control_loop::{ControlLoop, Holds, Signals};
 use crate::handle::{IoWorkerHandle, ThreadEvent};
 use crate::limits::Limits;
 use crate::progress;
@@ -36,6 +36,7 @@ const NEGLIGIBLE_PART: u32 = 1000;
 /// from `IoWorkerHandle`s.
 pub struct Coordinator {
     control: ControlLoop,
+    holds: Holds,
     signals: Signals,
     limits: Limits,
     /// How many requests may be sent, if that is limited.
@@ -109,6 +110,7 @@ impl Coordinator {
         let num_workers = io_workers.len();
         Self {
             control,
+            holds: Holds::default(),
             signals: Signals::default(),
             limits: Limits::default(),
             permit: None,
@@ -349,6 +351,8 @@ impl Coordinator {
         let last_sent = total.last_start().unwrap_or(self.measure_from);
         result.last_sent = last_sent.saturating_duration_since(self.measure_from);
         result.rate_warnings = self.control.warnings();
+        let held = self.holds.note(self.sending_time(stopped_at));
+        result.rate_warnings.extend(held);
         // A stuck thread has not reported everything.
         if result.generated_nothing() && stuck == 0 {
             return Err(NetAnvilError::Engine(format!(
@@ -539,6 +543,9 @@ impl Coordinator {
         let forward = match command {
             WorkerCommand::Hold(command) => {
                 self.control.hold(command);
+                // Zero before the start.
+                let at = self.start_time.elapsed();
+                self.holds.follow(&self.control, at);
                 return;
             }
             WorkerCommand::ControllerUpdate {

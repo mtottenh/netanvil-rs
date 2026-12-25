@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 use futures::future::{join, join_all, LocalBoxFuture};
 use futures::stream::{FuturesUnordered, StreamExt};
 use netanvil_core::clock::Clock;
-use netanvil_core::control_loop::{override_signals, ControlLoop};
+use netanvil_core::control_loop::{override_signals, ControlLoop, Holds};
 use netanvil_core::Limits;
 use netanvil_core::TraceFile;
 use netanvil_metrics::LatencyHistograms;
@@ -156,7 +156,7 @@ pub struct DistributedTestResult {
     /// Why this is not the result of the test that was asked for: names each
     /// agent that did not run it to the end.
     pub error: Option<String>,
-    /// What went wrong with the control of the rate.
+    /// What went wrong with the control of the rate, and whether somebody held it.
     pub rate_warnings: Vec<String>,
 }
 
@@ -289,6 +289,9 @@ pub struct DistributedCoordinator<C> {
     /// Decides on the total rate. Has a controller from the start of load
     /// generation.
     control: ControlLoop,
+    holds: Holds,
+    /// When the load began.
+    began: Option<Instant>,
     /// Whether agents may send.
     generating: bool,
     limits: Limits,
@@ -345,6 +348,8 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             seq: 0,
             new_controller: Some(Box::new(new_controller)),
             control: ControlLoop::default(),
+            holds: Holds::default(),
+            began: None,
             generating: false,
             limits: Limits::from_config(&config),
             incomplete_start: false,
@@ -606,6 +611,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             started.into_std(),
         )?;
         self.control.start(controller);
+        self.began = Some(started);
         self.generating = true;
         let (mut first_worker, total_workers) = (0, self.nodes.iter().map(|n| n.workers).sum());
         for node in &mut self.nodes {
@@ -1252,6 +1258,9 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             true => time_to_send_all(&nodes),
             false => nodes.iter().map(sending_secs).fold(0.0, f64::max),
         };
+        let error = self.what_is_missing(&counts);
+        let mut rate_warnings = self.control.warnings();
+        rate_warnings.extend(self.holds.note(elapsed));
         DistributedTestResult {
             duration: match Duration::try_from_secs_f64(sending) {
                 Ok(sending) if !sending.is_zero() => sending,
@@ -1264,8 +1273,8 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             header_counts,
             nodes,
             cancelled: self.cancelled,
-            error: self.what_is_missing(&counts),
-            rate_warnings: self.control.warnings(),
+            error,
+            rate_warnings,
         }
     }
 
@@ -1578,6 +1587,8 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             }
             LeaderCommand::Hold(command) => {
                 self.control.hold(command);
+                let at = self.began.map_or(Duration::ZERO, |began| began.elapsed());
+                self.holds.follow(&self.control, at);
                 self.tell_control();
             }
             LeaderCommand::Signal { name, value } => {

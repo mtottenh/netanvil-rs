@@ -111,8 +111,8 @@ pub struct TestResult {
     /// a test has not passed.
     #[serde(rename = "error", skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<String>,
-    /// What went wrong with the control of the rate. Becomes part of the notes of
-    /// the verdict.
+    /// What went wrong with the control of the rate, and whether somebody held it.
+    /// Becomes part of the notes of the verdict.
     #[serde(skip)]
     pub rate_warnings: Vec<String>,
     /// Client/server saturation assessment over the entire test.

@@ -1819,7 +1819,9 @@ async fn the_controller_sees_windows_of_the_live_agents() {
             _ => {}
         }
     });
-    leader.run().await.unwrap();
+    let result = leader.run().await.unwrap();
+    let held = "somebody held the rate at 700 requests/s for 3.0 s";
+    assert_eq!(result.rate_warnings, [held]);
 
     let recorded = recorded.lock().unwrap();
     assert_eq!(recorded.resumed_from, [700.0]);
@@ -2241,6 +2243,8 @@ async fn a_rate_that_is_held_early_applies_from_the_start() {
     leader.commands().send(hold).unwrap();
     let seen = run(&cluster, leader).await;
     assert_eq!(seen.result().counts.requests, 150);
+    let held = "somebody held the rate at 30 requests/s for 5.0 s";
+    assert_eq!(seen.result().rate_warnings, [held]);
 }
 
 #[tokio::test(start_paused = true)]

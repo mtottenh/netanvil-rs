@@ -166,7 +166,8 @@ short, or that only some of the threads had, can be missing there.
 	test, and it has failed.
 
 What changes the test does so for all of it, also on the screen of an agent, and at
-once. The figures show it with the next interval.
+once. The figures show it with the next interval. If somebody has paused the test or held
+its rate, a note in the result says so, because its figures are also about that time.
 
 # CTRL-C
 

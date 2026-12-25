@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{http_test, run_test};
-use netanvil_core::{Report, WorkerCommand, WorkersObserver, WorkersUpdate};
+use netanvil_core::{Report, TestResult, WorkerCommand, WorkersObserver, WorkersUpdate};
 use netanvil_topology::{affinity, set_affinity, CpuSet, Thread};
 use netanvil_types::{
     ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HoldCommand, HttpRequestSpec,
@@ -944,6 +944,18 @@ fn a_rate_that_was_held_before_the_start_applies_from_the_start() {
         .unwrap();
     let dropped = result.saturation.backpressure_drops;
     assert_eq!(result.total_requests + dropped, 100);
+    let note = "somebody held the rate at 100 requests/s for ";
+    assert_held(&result, note, 0.9);
+}
+
+/// The result begins with this note, and then says for how many seconds.
+fn assert_held(result: &TestResult, note: &str, at_least: f64) {
+    let notes = result.judge(&[]).notes;
+    let time = notes[0]
+        .strip_prefix(note)
+        .and_then(|time| time.split(' ').next());
+    let time: f64 = time.unwrap_or_else(|| panic!("{notes:?}")).parse().unwrap();
+    assert!((at_least..60.0).contains(&time), "{notes:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1328,6 +1340,9 @@ fn released_controller_continues_from_the_held_rate() {
     assert_eq!(targets[3], 1000.0, "{targets:?}");
     assert!((950.0..1200.0).contains(&targets[5]), "{targets:?}");
     assert!(result.total_requests > 0);
+    // For two ticks.
+    let note = "somebody held the rate at 1000 requests/s for ";
+    assert_held(&result, note, 1.5);
 }
 
 #[test]

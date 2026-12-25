@@ -464,6 +464,9 @@ fn the_view_and_the_control_api_change_the_same_test() {
     terminal.wait_for_text("of 100 requests/s");
     answer(&mut terminal, "S", "Stop at once?");
     assert_eq!(terminal.end().code(), Some(1));
+    // The result does not look like that of an undisturbed test.
+    let note = "Note: somebody held the rate at 0 to 30 requests/s, for ";
+    assert_in_order(&terminal.screen.normal(), &[note]);
 }
 
 /// The CPUs of the threads with this name in a process, and their nice value.
@@ -605,7 +608,11 @@ fn a_leader_obeys_keys() {
     assert_eq!(terminal.end().code(), Some(1));
     assert_in_order(
         &terminal.screen.normal(),
-        &["goes on without the view", "stopping the test"],
+        &[
+            "goes on without the view",
+            "stopping the test",
+            "Note: somebody held the rate at 0 to 40 requests/s, for ",
+        ],
     );
 }
 

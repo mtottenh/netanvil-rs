@@ -375,7 +375,7 @@ impl Model {
                 Word::Silent | Word::Late | Word::Low => Level::Warn,
                 _ => Level::Error,
             };
-            (p.place().clone(), p.word(), level, p.text.clone())
+            (at, p.place().clone(), p.word(), level, p.text.clone())
         });
         let mut news: Vec<_> = begun.collect();
         if let Some(first) = self.history.len().checked_sub(PATIENCE) {
@@ -396,13 +396,15 @@ impl Model {
                 })
             };
             let gone = gone.filter(|p| !later.contains(&&p.topic) && !goes_on(p));
+            // It was over before it was sure that it does not come back.
+            let over = self.history.get(first + 1).map_or(at, |next| next.now.at);
             news.extend(gone.map(|p| {
                 let word = p.word().text();
-                let text = format!("no longer {word}, after {}", fmt::clock(at - p.since));
-                (p.place().clone(), Word::Ok, Level::Info, text)
+                let text = format!("no longer {word}, after {}", fmt::clock(over - p.since));
+                (over, p.place().clone(), Word::Ok, Level::Info, text)
             }));
         }
-        for (place, word, level, text) in news {
+        for (at, place, word, level, text) in news {
             self.insert(Entry {
                 number: 0,
                 at,

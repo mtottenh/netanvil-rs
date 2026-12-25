@@ -32,8 +32,11 @@ fn the_log_says_when_a_problem_begins_and_ends() {
     (0..2).for_each(|_| test.step(&mut app));
     assert_eq!(noticed(&app), [begin]);
     (0..20).for_each(|_| test.step(&mut app));
-    let end = "183 lg-07 worker 3 Info no longer LATE, after 0";
+    // But then it says when that was.
+    let end = "181 lg-07 worker 3 Info no longer LATE, after 0";
     assert_eq!(noticed(&app), [begin, end]);
+    let end = app.model.log.iter().rfind(|line| line.noticed.is_some());
+    assert_eq!(end.unwrap().text, "no longer LATE, after 0:10");
 }
 
 #[test]
@@ -110,11 +113,11 @@ fn a_problem_that_is_known_better_goes_on() {
         "1 -  Warn 2 of 2 agents are too slow for the rate",
         "11 a worker 0 Warn has no time left, works 0%",
         "11 b worker 0 Warn has no time left, works 0%",
-        "23 a worker 0 Info no longer LATE, after 0",
-        "23 b worker 0 Info no longer LATE, after 0",
+        "21 a worker 0 Info no longer LATE, after 0",
+        "21 b worker 0 Info no longer LATE, after 0",
         "31 b  Warn no news for 0 s",
         "35 b  Error no answer for 0 s",
-        "43 b  Info no longer LOST, after 0",
+        "41 b  Info no longer LOST, after 0",
     ];
     assert_eq!(noticed(&app), expected);
 }

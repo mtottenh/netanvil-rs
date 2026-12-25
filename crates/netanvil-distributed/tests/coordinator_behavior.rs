@@ -1060,13 +1060,21 @@ async fn agents_that_cannot_work_together_are_named() {
         for (i, agent) in agents.into_iter().enumerate() {
             cluster.0.borrow_mut().insert(format!("host{i}:1"), agent);
         }
+        *cluster.1.borrow_mut() = vec![list("X", Some(2))];
         let error = run(&cluster, coordinator(&cluster, config(5)))
             .await
             .error();
         for agent in cluster.0.borrow().values() {
             assert!(agent.config.is_none(), "prepared: {error}");
+            // Nobody knows what one of another version would make of a list.
+            let given = agent.given_lists.len();
+            assert_eq!(given, usize::from(agent.version == PROTOCOL_VERSION));
         }
         error
+    };
+    let agent = |id: &str| Fake {
+        lists: vec![list("X", Some(1))],
+        ..agent(id)
     };
     let old = Fake {
         version: 0,

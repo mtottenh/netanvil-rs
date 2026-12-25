@@ -121,7 +121,7 @@ impl Engine {
             limits,
         };
         let (functions, result) =
-            engine.run("loading the plugin", limits.load_timeout(), |scope, _| {
+            engine.run("loading the plugin", limits.load_timeout, |scope, _| {
                 let functions = run_prelude(scope)?;
                 let source = string(scope, script)?;
                 run_script(scope, source)?;
@@ -140,7 +140,7 @@ impl Engine {
         name: &'static str,
         f: impl FnOnce(&mut Scope, &Functions) -> Result<R>,
     ) -> Result<R> {
-        self.run(name, self.limits.call_timeout(), |scope, functions| {
+        self.run(name, self.limits.call_timeout, |scope, functions| {
             f(scope, functions.expect("set after loading"))
         })
     }
@@ -340,7 +340,7 @@ mod tests {
     #[test]
     fn a_late_interruption_does_not_reach_the_next_call() {
         let limits = PluginLimits {
-            call_timeout_ms: 20,
+            call_timeout: Duration::from_millis(20),
             ..Default::default()
         };
         let script = "function generate() { return 1; }";

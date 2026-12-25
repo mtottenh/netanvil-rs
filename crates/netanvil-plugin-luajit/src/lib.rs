@@ -161,7 +161,7 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
             ))
         };
         self.callbacks
-            .on_response(self.sandbox.limits().call_timeout(), || {
+            .on_response(self.sandbox.limits().call_timeout, || {
                 self.sandbox.call("on_response()", |lua| {
                     call(lua).map_err(lua_error("on_response()"))
                 })

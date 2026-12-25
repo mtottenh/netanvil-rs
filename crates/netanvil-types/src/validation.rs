@@ -5,6 +5,7 @@
 //! with the same message. Checks that need the network, the file system or a
 //! plugin runtime happen when the runner prepares the test.
 
+use std::fmt::Debug;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
@@ -13,7 +14,9 @@ use crate::config::{
     ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpMatching, UdpProtocolConfig,
 };
 use crate::error::{NetAnvilError, Result};
+use crate::hidden::HIDDEN;
 use crate::kinds::{is_encrypted, Protocol};
+use crate::old_format::PLACEHOLDER;
 use crate::target::{check_target, quoted};
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
@@ -94,29 +97,37 @@ fn check_fraction(name: &str, v: f64) -> Result<()> {
 }
 
 fn check_plugin_limits(limits: &PluginLimits) -> Result<()> {
-    let check = |name, value: u64, allowed: RangeInclusive<u64>| {
+    fn check<T: PartialOrd + Debug>(
+        name: &str,
+        value: T,
+        allowed: RangeInclusive<T>,
+    ) -> Result<()> {
         if allowed.contains(&value) {
             Ok(())
         } else {
             fail(format!(
-                "plugin.limits.{name} must be between {} and {}, got {value}",
+                "plugin.limits.{name} must be between {:?} and {:?}, got {value:?}",
                 allowed.start(),
                 allowed.end()
             ))
         }
-    };
-    let memory = PluginLimits::MEMORY_MB;
-    let memory = u64::from(*memory.start())..=u64::from(*memory.end());
-    let (load, call) = (limits.load_timeout_ms, limits.call_timeout_ms);
-    check("load_timeout_ms", load, PluginLimits::LOAD_TIMEOUT_MS)?;
-    check("call_timeout_ms", call, PluginLimits::CALL_TIMEOUT_MS)?;
-    check("memory_mb", limits.memory_mb.into(), memory)
+    }
+    let (load, call) = (limits.load_timeout, limits.call_timeout);
+    check("load_timeout", load, PluginLimits::LOAD_TIMEOUT)?;
+    check("call_timeout", call, PluginLimits::CALL_TIMEOUT)?;
+    check("memory_mb", limits.memory_mb, PluginLimits::MEMORY_MB)
 }
 
 impl TestConfig {
     /// Check the configuration, returning an error that names the offending
     /// field and value.
     pub fn validate(&self) -> Result<()> {
+        if let Some(name) = self.placeholder() {
+            return fail(format!(
+                "{name} has {HIDDEN:?} or {PLACEHOLDER:?}, which only stands for a value that \
+                 was not shown: replace it by the original one"
+            ));
+        }
         let protocol = self.protocol_kind();
         self.validate_targets(protocol)?;
         self.validate_rates()?;
@@ -137,17 +148,9 @@ impl TestConfig {
         }
         for (name, option, limit) in [
             ("max_requests", "--max-requests", self.max_requests),
-            (
-                "autostop_threshold",
-                "--max-errors",
-                self.autostop_threshold,
-            ),
-            (
-                "refusestop_threshold",
-                "--max-refused",
-                self.refusestop_threshold,
-            ),
-            ("target_bytes", "--max-bytes", self.target_bytes),
+            ("max_errors", "--max-errors", self.max_errors),
+            ("max_refused", "--max-refused", self.max_refused),
+            ("max_bytes", "--max-bytes", self.max_bytes),
         ] {
             // It would be reached before the first request.
             if limit == Some(0) {
@@ -156,21 +159,21 @@ impl TestConfig {
                 ));
             }
         }
-        if self.num_cores > MAX_CORES {
+        if self.cores > MAX_CORES {
             return fail(format!(
-                "num_cores must not exceed {MAX_CORES}, got {}. Each one is a thread with its \
+                "cores must not exceed {MAX_CORES}, got {}. Each one is a thread with its \
                  own memory and connections, and more of them than CPUs make requests late",
-                self.num_cores
+                self.cores
             ));
         }
         if let Some(d) = self.drain_timeout {
             check_not_too_long("drain_timeout", d)?;
         }
-        if let Some(d) = self.warmup_duration {
-            check_not_too_long("warmup_duration", d)?;
+        if let Some(d) = self.warmup {
+            check_not_too_long("warmup", d)?;
             if !d.is_zero() && d >= self.duration {
                 return fail(format!(
-                    "warmup_duration of {d:?} leaves nothing to measure in a test of {:?}",
+                    "warmup of {d:?} leaves nothing to measure in a test of {:?}",
                     self.duration
                 ));
             }
@@ -196,10 +199,10 @@ impl TestConfig {
             }
             check_plugin_limits(&plugin.limits)?;
             if !kind.generates_requests
-                && plugin.limits.call_timeout_ms != PluginLimits::default().call_timeout_ms
+                && plugin.limits.call_timeout != PluginLimits::default().call_timeout
             {
                 return fail(format!(
-                    "plugin.limits.call_timeout_ms has no effect with a {} plugin, which is \
+                    "plugin.limits.call_timeout has no effect with a {} plugin, which is \
                      only called when it is loaded",
                     kind.name
                 ));
@@ -226,6 +229,48 @@ impl TestConfig {
                 self.validate_protocol(options)
             }
         }
+    }
+
+    /// The first option in which something stands for a value that this program did not
+    /// repeat. It would be sent as it is.
+    fn placeholder(&self) -> Option<&'static str> {
+        let is_one = |text: &str| text == HIDDEN || text == PLACEHOLDER;
+        // There, it is what comes after the host or a question mark.
+        let ends_with_one = |url: &String| url.ends_with(HIDDEN) || url.ends_with(PLACEHOLDER);
+        let any = |texts: &[String]| texts.iter().any(|text| is_one(text));
+        let (password, command, args) = match &self.protocol {
+            Some(ProtocolConfig::Redis(redis)) => (
+                redis.password.as_deref(),
+                redis.command.as_str(),
+                redis.args.as_slice(),
+            ),
+            _ => (None, "", [].as_slice()),
+        };
+        let tls = self.tls_client.iter();
+        let mut pem = tls.flat_map(|tls| [&tls.client_cert, &tls.client_key, &tls.ca_cert]);
+        let body = self.body.as_ref().map_or([].as_slice(), |body| &body.0);
+        let source = self.external_metrics.as_ref();
+        [
+            ("targets", self.targets.iter().any(ends_with_one)),
+            (
+                "headers",
+                self.headers.iter().any(|(n, v)| is_one(n) || is_one(v)),
+            ),
+            ("body", std::str::from_utf8(body).is_ok_and(is_one)),
+            (
+                "external_metrics.url",
+                source.is_some_and(|source| ends_with_one(&source.url)),
+            ),
+            ("protocol.password", password.is_some_and(is_one)),
+            ("protocol.command", is_one(command)),
+            ("protocol.args", any(args)),
+            (
+                "tls_client",
+                pem.any(|pem| pem.as_deref().is_some_and(is_one)),
+            ),
+        ]
+        .into_iter()
+        .find_map(|(name, is_there)| is_there.then_some(name))
     }
 
     /// The names of the external signals that the test measures itself. Others
@@ -301,7 +346,7 @@ impl TestConfig {
 
     fn validate_connections(&self) -> Result<()> {
         let c = &self.connections;
-        check_duration("connections.request_timeout", self.request_timeout())?;
+        check_duration("timeout", self.request_timeout())?;
         check_duration("connections.connect_timeout", c.connect_timeout)?;
         if let ConnectionPolicy::Mixed {
             persistent_ratio,
@@ -341,10 +386,10 @@ impl TestConfig {
             }
         }
         check_headers(Protocol::Http, &self.headers, self.body_length())?;
-        if self.bandwidth_limit_bps == Some(0) {
-            return fail("bandwidth_limit_bps must be greater than zero");
+        if self.bandwidth == Some(0) {
+            return fail("bandwidth must be greater than zero");
         }
-        let limit = self.connections.max_connections_per_core.unwrap_or(0);
+        let limit = self.connections.max_connections.unwrap_or(0);
         if limit > 0
             && matches!(
                 self.connections.connection_policy,
@@ -375,16 +420,15 @@ impl TestConfig {
         let http_only = [
             ("method", self.method != TestConfig::default().method),
             (
-                "error_status_threshold",
+                "error_threshold",
                 // 0 is what applies to the others.
-                ![0, TestConfig::default().error_status_threshold]
-                    .contains(&self.error_status_threshold),
+                ![0, TestConfig::default().error_threshold].contains(&self.error_threshold),
             ),
             ("tls_client", self.tls_client.is_some()),
             ("headers", !self.headers.is_empty()),
             ("body", self.body.is_some()),
             ("http_version", self.http_version != HttpVersion::default()),
-            ("bandwidth_limit_bps", self.bandwidth_limit_bps.is_some()),
+            ("bandwidth", self.bandwidth.is_some()),
             (
                 "tracked_response_headers",
                 !self.tracked_response_headers.is_empty(),
@@ -393,7 +437,7 @@ impl TestConfig {
                 "response_signal_headers",
                 !self.response_signal_headers.is_empty(),
             ),
-            ("md5_check_enabled", self.md5_check_enabled),
+            ("check_md5", self.check_md5),
             ("connections.dns_mode", connections.dns_mode.is_some()),
             (
                 "connections.connect_timeout",
@@ -408,10 +452,7 @@ impl TestConfig {
         if !protocol.facts().has_connections() {
             let unused = [
                 ("connection_policy", !keeps_alive),
-                (
-                    "max_connections_per_core",
-                    connections.max_connections_per_core.is_some(),
-                ),
+                ("max_connections", connections.max_connections.is_some()),
                 ("tcp_fast_open", connections.tcp_fast_open),
             ];
             if let Some((name, _)) = unused.iter().find(|(_, is_set)| *is_set) {
@@ -822,18 +863,16 @@ mod tests {
         type Edit = fn(&mut TestConfig);
         let http_only: [(&str, Edit); 11] = [
             ("method", |c| c.method = "POST".into()),
-            ("error_status_threshold", |c| c.error_status_threshold = 500),
+            ("error_threshold", |c| c.error_threshold = 500),
             ("tls_client", |c| c.tls_client = Some(Default::default())),
             ("headers", |c| c.headers = vec![("a".into(), "b".into())]),
             ("body", |c| c.body = Some(RequestBody(vec![1]))),
             ("http_version", |c| c.http_version = HttpVersion::Http2),
-            ("bandwidth_limit_bps", |c| {
-                c.bandwidth_limit_bps = Some(9_600)
-            }),
+            ("bandwidth", |c| c.bandwidth = Some(9_600)),
             ("tracked_response_headers", |c| {
                 c.tracked_response_headers = vec!["x".into()]
             }),
-            ("md5_check_enabled", |c| c.md5_check_enabled = true),
+            ("check_md5", |c| c.check_md5 = true),
             ("connections.dns_mode", |c| {
                 c.connections.dns_mode = Some("v4".parse().unwrap())
             }),
@@ -842,7 +881,7 @@ mod tests {
             }),
         ];
         let no_reuse: Edit = |c| c.connections.connection_policy = ConnectionPolicy::AlwaysNew;
-        let limited: Edit = |c| c.connections.max_connections_per_core = Some(1);
+        let limited: Edit = |c| c.connections.max_connections = Some(1);
         let fast_open: Edit = |c| c.connections.tcp_fast_open = true;
         let protocols = [
             (
@@ -877,7 +916,7 @@ mod tests {
                 })
             };
             edited(|_| {}).unwrap();
-            edited(|c| c.error_status_threshold = 0).unwrap();
+            edited(|c| c.error_threshold = 0).unwrap();
             for (name, edit) in http_only {
                 rejects(edited(edit), &format!("{name} is only supported for HTTP"));
             }
@@ -928,7 +967,7 @@ mod tests {
         let check = |policy: ConnectionPolicy, limit| {
             with(|c| {
                 c.connections.connection_policy = policy;
-                c.connections.max_connections_per_core = limit;
+                c.connections.max_connections = limit;
             })
         };
         check(ConnectionPolicy::NoReuse, None).unwrap();
@@ -989,9 +1028,9 @@ mod tests {
         type Limit = fn(&mut TestConfig) -> &mut Option<u64>;
         let limits: [(Limit, &str); 4] = [
             (|c| &mut c.max_requests, "max_requests"),
-            (|c| &mut c.autostop_threshold, "autostop_threshold"),
-            (|c| &mut c.refusestop_threshold, "refusestop_threshold"),
-            (|c| &mut c.target_bytes, "target_bytes"),
+            (|c| &mut c.max_errors, "max_errors"),
+            (|c| &mut c.max_refused, "max_refused"),
+            (|c| &mut c.max_bytes, "max_bytes"),
         ];
         for (limit, name) in limits {
             rejects(with(|c| *limit(c) = Some(0)), name);
@@ -1009,10 +1048,7 @@ mod tests {
             rejects(with(|c| c.duration = too_long), "duration");
             rejects(with(|c| c.drain_timeout = Some(too_long)), "drain_timeout");
         }
-        rejects(
-            with(|c| c.connections.request_timeout = Some(Duration::ZERO)),
-            "request_timeout",
-        );
+        rejects(with(|c| c.timeout = Some(Duration::ZERO)), "timeout");
         for millis in [0, 999, 60_001, 300_000_000_000] {
             rejects(
                 with(|c| c.control_interval = Duration::from_millis(millis)),
@@ -1022,11 +1058,8 @@ mod tests {
         for secs in [1, 60] {
             with(|c| c.control_interval = Duration::from_secs(secs)).unwrap();
         }
-        rejects(with(|c| c.num_cores = 100_000), "num_cores");
-        rejects(
-            with(|c| c.warmup_duration = Some(c.duration)),
-            "nothing to measure",
-        );
+        rejects(with(|c| c.cores = 100_000), "cores");
+        rejects(with(|c| c.warmup = Some(c.duration)), "nothing to measure");
         let static_rate = |rps| with(|c| c.rate = RateConfig::Static { rps });
         let steps = |rps| {
             with(|c| {
@@ -1060,10 +1093,7 @@ mod tests {
             with(|c| c.headers = vec![("x".into(), "a\nb".into())]),
             "header 'x'",
         );
-        rejects(
-            with(|c| c.bandwidth_limit_bps = Some(0)),
-            "bandwidth_limit_bps",
-        );
+        rejects(with(|c| c.bandwidth = Some(0)), "bandwidth");
         rejects(with(|c| c.health_sample_rate = 1.5), "health_sample_rate");
         rejects(
             with(|c| c.health_sample_rate = f64::NAN),
@@ -1117,9 +1147,12 @@ mod tests {
             })
         };
         for (limits, name) in [
-            (r#"{"load_timeout_ms": 60001}"#, "load_timeout_ms"),
-            (r#"{"call_timeout_ms": 0}"#, "call_timeout_ms"),
-            (r#"{"call_timeout_ms": 10001}"#, "call_timeout_ms"),
+            (
+                r#"{"load_timeout": "60001ms"}"#,
+                "load_timeout must be between 1ms and 60s, got 60.001s",
+            ),
+            (r#"{"call_timeout": "0s"}"#, "call_timeout"),
+            (r#"{"call_timeout": "10.001s"}"#, "call_timeout"),
             (r#"{"memory_mb": 15}"#, "memory_mb"),
             (r#"{"memory_mb": 2049}"#, "memory_mb"),
         ] {
@@ -1149,9 +1182,9 @@ mod tests {
         rejects(
             with(|c| {
                 c.plugin = plugin(PluginType::Hybrid, b"x");
-                c.plugin.as_mut().unwrap().limits.call_timeout_ms = 5;
+                c.plugin.as_mut().unwrap().limits.call_timeout = Duration::from_millis(5);
             }),
-            "call_timeout_ms has no effect with a hybrid plugin",
+            "call_timeout has no effect with a hybrid plugin",
         );
         with(|c| {
             c.targets.clear();
@@ -1251,12 +1284,12 @@ mod tests {
         for rate in [RateConfig::Static { rps: 5.0 }, RateConfig::Step { steps }] {
             rejects(traced(rate), "control_trace has no effect");
         }
-        let adaptive = serde_json::json!({"Adaptive": {
+        let adaptive = serde_json::json!({ "type": "Adaptive",
             "bounds": {"min_rps": 20.0, "max_rps": 50.0},
             "constraints": [{
                 "type": "Threshold", "id": "errors", "metric": "ErrorRate", "threshold": 5.0,
             }],
-        }});
+        });
         traced(serde_json::from_value(adaptive).unwrap()).unwrap();
     }
 

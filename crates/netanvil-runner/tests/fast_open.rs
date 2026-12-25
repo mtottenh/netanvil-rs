@@ -21,9 +21,9 @@ fn config(target: String, protocol: Option<ProtocolConfig>) -> TestConfig {
         duration: Duration::from_millis(500),
         // Slow enough that the first is answered before the second.
         rate: RateConfig::Static { rps: 40.0 },
-        num_cores: 1,
+        cores: 1,
+        timeout: Some(Duration::from_secs(5)),
         connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
             connection_policy: ConnectionPolicy::AlwaysNew,
             tcp_fast_open: true,
             ..Default::default()

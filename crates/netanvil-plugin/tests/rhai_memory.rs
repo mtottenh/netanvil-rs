@@ -3,14 +3,16 @@
 
 mod common;
 
+use std::time::Duration;
+
 use std::time::Instant;
 
 use netanvil_plugin::{PluginSetup, RhaiGenerator};
 use netanvil_types::{HttpRequestSpec, PluginLimits, RequestContext, RequestGenerator};
 
 const LIMITS: PluginLimits = PluginLimits {
-    load_timeout_ms: 60_000,
-    call_timeout_ms: 10_000,
+    load_timeout: Duration::from_millis(60_000),
+    call_timeout: Duration::from_millis(10_000),
     memory_mb: 16,
 };
 

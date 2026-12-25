@@ -11,10 +11,10 @@ use netanvil_runner::allow_js_plugins;
 use netanvil_runner::{prepare, prepare_on, run, Hooks, Machine};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
-    ConnectionConfig, ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput,
-    NetAnvilError, Placement, PluginConfig, PluginType, ProtocolConfig, RateConfig,
-    RedisProtocolConfig, Result, SaturationAssessment, TcpFraming, TcpProtocolConfig, TcpTestMode,
-    TestConfig, UdpMatching, UdpProtocolConfig, ValueDistribution,
+    ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput, NetAnvilError, Placement,
+    PluginConfig, PluginType, ProtocolConfig, RateConfig, RedisProtocolConfig, Result,
+    SaturationAssessment, TcpFraming, TcpProtocolConfig, TcpTestMode, TestConfig, UdpMatching,
+    UdpProtocolConfig, ValueDistribution,
 };
 
 /// Tests that generate load run one at a time: they expect every request to be
@@ -31,11 +31,8 @@ fn config(targets: &[String], protocol: Option<ProtocolConfig>) -> TestConfig {
         duration: Duration::from_secs(1),
         // Slow enough that requests do not overlap on a busy machine.
         rate: RateConfig::Static { rps: 10.0 },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         protocol,
         ..Default::default()
@@ -725,7 +722,7 @@ fn generator_errors_count_towards_the_error_limit() {
     let result = run(
         TestConfig {
             duration: Duration::from_secs(60),
-            autostop_threshold: Some(5),
+            max_errors: Some(5),
             plugin: plugin(PluginType::Lua, script),
             ..config(&[url(&server, "http")], None)
         },
@@ -793,7 +790,7 @@ fn a_plugin_that_exceeds_a_limit_only_loses_that_request() {
     ));
     for mut plugin in plugins {
         let before = server.requests().len() as u64;
-        plugin.as_mut().unwrap().limits.call_timeout_ms = 50;
+        plugin.as_mut().unwrap().limits.call_timeout = Duration::from_millis(50);
         let kind = plugin.as_ref().unwrap().plugin_type;
         let result = run(
             TestConfig {
@@ -836,7 +833,7 @@ fn a_plugin_that_never_finishes_loading_fails_the_start() {
         (PluginType::Js, "while (true) {}".to_string()),
     ] {
         let mut plugin = plugin(plugin_type, source);
-        plugin.as_mut().unwrap().limits.load_timeout_ms = 100;
+        plugin.as_mut().unwrap().limits.load_timeout = Duration::from_millis(100);
         let bad = TestConfig {
             plugin,
             ..config(&["http://127.0.0.1:9".into()], None)
@@ -879,7 +876,7 @@ fn a_test_can_be_stopped_while_its_plugin_hangs() {
         .commands(command_rx)
         .on_progress(move |_| drop(command_tx.send(WorkerCommand::Stop)));
     let mut plugin = plugin(PluginType::Lua, "function generate() while true do end end");
-    plugin.as_mut().unwrap().limits.call_timeout_ms = 300;
+    plugin.as_mut().unwrap().limits.call_timeout = Duration::from_millis(300);
     let started = Instant::now();
     let result = run(
         TestConfig {
@@ -916,7 +913,7 @@ fn a_test_can_be_stopped_while_its_plugin_hangs() {
 fn a_test_waits_for_the_longest_call_of_its_plugin() {
     let _alone = alone();
     let mut plugin = plugin(PluginType::Lua, "function generate() while true do end end");
-    plugin.as_mut().unwrap().limits.call_timeout_ms = 8_000;
+    plugin.as_mut().unwrap().limits.call_timeout = Duration::from_millis(8_000);
     let error = run(
         TestConfig {
             duration: Duration::from_secs(1),
@@ -1076,7 +1073,7 @@ fn an_event_log_is_never_written_over() {
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let test = prepare(TestConfig {
-        num_cores: 2,
+        cores: 2,
         event_log: Some(EventLogOutput {
             output_dir: dir.path().to_str().unwrap().into(),
             sample_rate: 1.0,
@@ -1105,9 +1102,9 @@ fn a_test_that_does_not_start_leaves_no_files() {
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let test = TestConfig {
-        num_cores: 2,
+        cores: 2,
         rate: serde_json::from_str(
-            r#"{"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}}"#,
+            r#"{"type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}"#,
         )
         .unwrap(),
         control_trace: Some(dir.path().join("trace").to_str().unwrap().into()),
@@ -1160,7 +1157,7 @@ fn a_test_that_is_stopped_after_its_start_keeps_its_log() {
         let test = TestConfig {
             duration: Duration::from_secs(60),
             rate: serde_json::from_str(
-                r#"{"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}}"#,
+                r#"{"type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}"#,
             )
             .unwrap(),
             control_trace: Some(trace.to_str().unwrap().into()),
@@ -1194,7 +1191,7 @@ fn event_log_marks_the_requests_of_the_warmup() {
     let dir = tempfile::tempdir().unwrap();
     let result = run_clean(TestConfig {
         duration: Duration::from_secs(2),
-        warmup_duration: Some(Duration::from_secs(1)),
+        warmup: Some(Duration::from_secs(1)),
         event_log: Some(EventLogOutput {
             output_dir: dir.path().to_str().unwrap().into(),
             sample_rate: 1.0,
@@ -1226,7 +1223,7 @@ fn event_log_uses_the_configured_error_threshold() {
     for (threshold, is_error) in [(200, true), (201, false)] {
         let dir = tempfile::tempdir().unwrap();
         let test = TestConfig {
-            error_status_threshold: threshold,
+            error_threshold: threshold,
             event_log: Some(EventLogOutput {
                 output_dir: dir.path().to_str().unwrap().into(),
                 sample_rate: 1.0,
@@ -1254,7 +1251,7 @@ fn event_log_uses_the_configured_error_threshold() {
 #[test]
 fn http_targets_may_need_normalization() {
     let _alone = alone();
-    for bandwidth_limit_bps in [None, Some(1_000_000_000)] {
+    for bandwidth in [None, Some(1_000_000_000)] {
         let server = recording::http();
         // Full-width digits, which mean 127.
         let target = format!(
@@ -1262,7 +1259,7 @@ fn http_targets_may_need_normalization() {
             server.addr.port()
         );
         run_clean(TestConfig {
-            bandwidth_limit_bps,
+            bandwidth,
             ..config(&[target], None)
         });
         assert!(!server.requests().is_empty());
@@ -1397,19 +1394,16 @@ fn the_http_error_threshold_does_not_apply_to_other_protocols() {
         domains: vec!["a.example".into()],
         ..Default::default()
     };
-    let config = |error_status_threshold| TestConfig {
-        error_status_threshold,
+    let config = |error_threshold| TestConfig {
+        error_threshold,
         ..config(
             std::slice::from_ref(&target),
             Some(ProtocolConfig::Dns(options.clone())),
         )
     };
-    run_clean(config(TestConfig::default().error_status_threshold));
+    run_clean(config(TestConfig::default().error_threshold));
     // It would look as if this made an error of that answer.
-    rejects(
-        config(3),
-        "error_status_threshold is only supported for HTTP",
-    );
+    rejects(config(3), "error_threshold is only supported for HTTP");
 }
 
 /// The rate controller has to tell a target that hangs from an idle one.
@@ -1454,7 +1448,7 @@ fn a_result_tells_which_limits_of_the_machine_mattered() {
     let server = recording::http();
     let mut config = config(&[format!("http://{}/", server.addr)], None);
     config.duration = Duration::from_secs(60);
-    config.connections.max_connections_per_core = Some(20);
+    config.connections.max_connections = Some(20);
     let load = config.planned_load();
     let test = prepare_on(&Machine::at(kernel.path(), None), config, load).unwrap();
     let before = test.warnings().to_vec();

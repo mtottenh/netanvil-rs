@@ -296,14 +296,12 @@ impl ExecutionResult {
         self.intended_time.saturating_duration_since(self.sent_time)
     }
 
-    /// Classify the result. A `status` of at least `error_status_threshold` is
+    /// Classify the result. A `status` of at least `error_threshold` is
     /// an error, unless the threshold is 0.
-    pub fn outcome(&self, error_status_threshold: u16) -> Outcome {
+    pub fn outcome(&self, error_threshold: u16) -> Outcome {
         match &self.error {
             None => match self.status {
-                Some(s) if error_status_threshold > 0 && s >= error_status_threshold => {
-                    Outcome::Rejected
-                }
+                Some(s) if error_threshold > 0 && s >= error_threshold => Outcome::Rejected,
                 _ => Outcome::Success,
             },
             Some(ExecutionError::Connect(_) | ExecutionError::Tls(_)) => Outcome::NotConnected,

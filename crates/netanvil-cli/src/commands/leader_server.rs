@@ -111,20 +111,19 @@ pub fn run(
         leader_metrics: leader_metrics.clone(),
     };
 
-    // Single tokio runtime for the entire control plane.
-    // All async components (API server, test scheduler, metrics server)
-    // run cooperatively on one thread via select! — no Send required.
-    // Agents end a test if they do not hear from here for too long.
+    // Two threads: one runs the tests, and this one answers clients. Agents end a test if
+    // they do not hear from the first one for too long, so it does nothing for others.
     let _responsive = netanvil_core::priority::stay_responsive();
+    let scheduler = run_scheduler(queue.clone(), queue_config)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        // They work on large bodies, which can wait.
+        .on_thread_start(netanvil_core::priority::be_ordinary)
         .build()
         .context("failed to create tokio runtime")?;
 
     let ended = rt.block_on(async move {
         let mut signals = Signals::new()?;
-        // Ends when it is shut down.
-        let scheduler = queue.run_scheduler(queue_config);
         let api = netanvil_distributed::leader_api::serve(api, state);
         let metrics = async {
             match metrics {
@@ -151,7 +150,7 @@ pub fn run(
             signals.next().await;
         };
         tokio::select! {
-            _ = scheduler => Ok(()),
+            ended = scheduler => ended.context("the thread that runs the tests has failed"),
             result = api => result.context("leader API server failed"),
             result = metrics => result.context("metrics server failed"),
             result = health => result.context("health port failed"),
@@ -159,4 +158,27 @@ pub fn run(
         }
     });
     Ok(ended?)
+}
+
+/// Run the tests of this queue on another thread. What is returned ends when the queue is
+/// [shut down](TestQueue::shut_down), or with an error if something is wrong.
+fn run_scheduler(
+    queue: TestQueue,
+    config: QueueConfig,
+) -> anyhow::Result<tokio::sync::oneshot::Receiver<()>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to create tokio runtime")?;
+    let (end, ended) = tokio::sync::oneshot::channel();
+    let run = move || {
+        let _responsive = netanvil_core::priority::stay_responsive();
+        rt.block_on(queue.run_scheduler(config));
+        let _ = end.send(());
+    };
+    std::thread::Builder::new()
+        .name("netanvil-tests".into())
+        .spawn(run)
+        .context("cannot start the thread that runs the tests")?;
+    Ok(ended)
 }

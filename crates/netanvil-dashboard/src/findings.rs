@@ -1152,11 +1152,11 @@ fn answers_only(
         })
     });
     let latest: Vec<_> = latest.collect();
-    // Whether it could cope with far more is another question.
+    // Whether it could cope with far more, and what it did before a pause, are other questions.
     let asked = latest.first()?.figures.asked;
-    let is_far_more = |then: f64| asked.is_some_and(|now| then > 1.5 * now);
+    let is_other = |then: f64| asked.is_some_and(|now| then > 1.5 * now || now > 1.5 * then);
     let same = latest.iter();
-    let same = same.take_while(|then| !then.figures.asked.is_some_and(is_far_more));
+    let same = same.take_while(|then| !then.figures.asked.is_some_and(is_other));
     let lengths = BEHIND_FOR..=same.count().min(LOOKS_BACK);
     let all: Vec<_> = lengths
         .map_while(|length| Stretch::of(about, &latest, length, secs))
@@ -2442,6 +2442,25 @@ mod tests {
             slow.first().zip(slow.last()),
             Some((&(12, true), &(14, true)))
         );
+    }
+
+    /// Somebody lets it recover, and wants to know whether it copes now.
+    #[test]
+    fn what_was_before_a_pause_does_not_count() {
+        for meanwhile in [0.0, 2.0] {
+            let time = Some(2_000.0);
+            let some_hang = [(10.0, 8.0, time); 30].into_iter();
+            let pause = some_hang.chain([(meanwhile, meanwhile, time); 10]);
+            let answers = |then: f64| {
+                let begins = pause.clone().chain([(10.0, meanwhile, time); 2]);
+                let slow = slow_in(begins.chain([(10.0, then, time); 30]), |_| 1.0);
+                assert!(slow[29], "before the pause");
+                slow[30..].iter().position(|is_slow| *is_slow)
+            };
+            assert_eq!(answers(10.0), None, "{meanwhile}/s in the pause");
+            // It does not.
+            assert_eq!(answers(8.0), Some(23), "{meanwhile}/s in the pause");
+        }
     }
 
     /// Two fifths take 4 s, and until then, nobody knows whether they are answered.

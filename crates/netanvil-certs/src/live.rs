@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use netanvil_serve::{ClientTls, Kind, Name, RevocationList, Serial, ServerTls};
@@ -183,25 +183,37 @@ impl<C: PartialEq, V> Part<C, V> {
     }
 }
 
-/// When somebody has looked at files, if that has to be done again and again. Without
-/// that, nobody would notice any more what was revoked.
+/// The looks at files that a thread does again and again. Without them, nobody would notice
+/// any more what was revoked.
 #[derive(Default)]
-struct Looks(Mutex<Option<Instant>>);
+struct Looks(Mutex<Looking>);
 
-impl Looks {
-    /// From now on, one has to end every few seconds.
-    fn begin(&self) {
-        *self.0.lock().unwrap() = Some(Instant::now());
-    }
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Looking {
+    /// Nobody has promised to look again and again.
+    #[default]
+    Unwatched,
+    /// Between two looks. A pause of the whole program almost always comes here, and does
+    /// not count.
+    Waits,
+    /// A look that began then has not ended yet.
+    Since(Instant),
+    /// An error in the program has ended the looks.
+    Failed,
+}
 
-    fn note(&self) {
-        let mut latest = self.0.lock().unwrap();
-        *latest = latest.map(|_| Instant::now());
-    }
+/// Why nobody looks at the files any more.
+const ENDED_BY_AN_ERROR: &str = "cannot look at its certificates any more because of an error \
+                                 in the program, and has to be started again";
 
-    fn check(&self) -> Result<(), String> {
-        let latest = *self.0.lock().unwrap();
-        let since = latest.map(|latest| latest.elapsed()).unwrap_or_default();
+impl Looking {
+    /// Whether a look has not ended for too long `now`, or nobody looks any more.
+    fn check(self, now: Instant) -> Result<(), String> {
+        let since = match self {
+            Self::Since(began) => now.saturating_duration_since(began),
+            Self::Failed => return Err(ENDED_BY_AN_ERROR.into()),
+            Self::Unwatched | Self::Waits => return Ok(()),
+        };
         match since > Files::LONGEST_LOOK {
             false => Ok(()),
             true => Err(format!(
@@ -209,6 +221,75 @@ impl Looks {
                  what was revoked since. Does the disk that they are on still answer?",
                 since.as_secs()
             )),
+        }
+    }
+}
+
+impl Looks {
+    /// Each change is one value, so it is whole also if the program has failed elsewhere.
+    fn looking(&self) -> MutexGuard<'_, Looking> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// From now on, a thread looks again and again.
+    fn watch(&self) {
+        *self.looking() = Looking::Waits;
+    }
+
+    /// A look begins `now`.
+    fn begin(&self, now: Instant) {
+        let mut looking = self.looking();
+        if *looking == Looking::Waits {
+            *looking = Looking::Since(now);
+        }
+    }
+
+    /// The look has ended `now`. Returns how long it took.
+    fn end(&self, now: Instant) -> Option<Duration> {
+        let mut looking = self.looking();
+        let Looking::Since(began) = *looking else {
+            return None;
+        };
+        *looking = Looking::Waits;
+        Some(now.saturating_duration_since(began))
+    }
+
+    /// Nobody looks any more.
+    fn fail(&self) {
+        *self.looking() = Looking::Failed;
+    }
+
+    fn check(&self, now: Instant) -> Result<(), String> {
+        self.looking().check(now)
+    }
+}
+
+/// Says in the log when looks stop for too long, once for each look, as otherwise only those
+/// would notice it who are refused.
+#[derive(Default)]
+struct Watch(Option<Looking>);
+
+impl Watch {
+    /// What to say about these looks `now`, if anything.
+    fn look(&mut self, looks: &Looks, now: Instant) -> Option<String> {
+        let looking = *looks.looking();
+        let why = looking.check(now).err()?;
+        let is_new = self.0 != Some(looking);
+        self.0 = Some(looking);
+        is_new.then_some(why)
+    }
+}
+
+/// Notes that nobody looks any more when the thread that does it ends by an error.
+struct Failing<T> {
+    files: Weak<T>,
+    looks: fn(&T) -> &Looks,
+}
+
+impl<T> Drop for Failing<T> {
+    fn drop(&mut self) {
+        if let (true, Some(files)) = (std::thread::panicking(), self.files.upgrade()) {
+            (self.looks)(&files).fail();
         }
     }
 }
@@ -311,12 +392,8 @@ impl<S: Side> Live<S> {
     /// a disk that does not answer.
     fn is_kept_fresh(&self) -> Result<(), String> {
         match self.read.is_poisoned() {
-            false => self.looks.check(),
-            true => Err(
-                "cannot look at its certificates any more because of an error in the program, \
-                 and has to be started again"
-                    .into(),
-            ),
+            false => self.looks.check(Instant::now()),
+            true => Err(ENDED_BY_AN_ERROR.into()),
         }
     }
 
@@ -421,7 +498,6 @@ impl<S: Side> Live<S> {
             }
             brought.clear();
         }
-        self.looks.note();
         notices.new
     }
 
@@ -760,8 +836,8 @@ impl ServerFiles {
 
     /// See [`ClientFiles::keep_fresh`].
     pub fn keep_fresh(self: &Arc<Self>) -> std::io::Result<()> {
-        self.live.looks.begin();
-        keep_fresh(self, Self::refresh)
+        let who = format!("this {}", self.live.kind);
+        keep_fresh(self, |files| &files.live.looks, Self::refresh, who)
     }
 }
 
@@ -889,8 +965,8 @@ impl ClientFiles {
     /// Do this again and again for as long as somebody uses the files, and write the result
     /// to the log. See [`Files::READ_AGAIN`].
     pub fn keep_fresh(self: &Arc<Self>) -> std::io::Result<()> {
-        self.0.looks.begin();
-        keep_fresh(self, Self::refresh)
+        let who = format!("this {}", self.0.kind);
+        keep_fresh(self, |files| &files.0.looks, Self::refresh, who)
     }
 }
 
@@ -997,23 +1073,57 @@ fn log(notices: Vec<Notice>) {
     }
 }
 
+/// `who` is what the log calls the program, as in "this agent".
 fn keep_fresh<T: Send + Sync + 'static>(
     files: &Arc<T>,
+    looks: fn(&T) -> &Looks,
     refresh: fn(&T) -> Vec<Notice>,
+    who: String,
 ) -> std::io::Result<()> {
     // What is wrong with them can be the reason for whatever goes wrong next, so it is in the
     // log before that.
     log(refresh(files));
-    let files = Arc::downgrade(files);
-    let look = move || loop {
+    looks(files).watch();
+    let watched = Arc::downgrade(files);
+    let failing = Failing {
+        files: watched.clone(),
+        looks,
+    };
+    let thread = |name: &str| std::thread::Builder::new().name(name.into());
+    thread("certificates").spawn(move || {
+        // All of it, as it notes the end of the looks if this thread ends by an error.
+        let failing = failing;
+        loop {
+            std::thread::sleep(Files::READ_AGAIN);
+            let Some(files) = failing.files.upgrade() else {
+                return;
+            };
+            look(looks(&files), || refresh(&files));
+        }
+    })?;
+    let mut watch = Watch::default();
+    let watching = move || loop {
         std::thread::sleep(Files::READ_AGAIN);
-        let Some(files) = files.upgrade() else {
+        let Some(files) = watched.upgrade() else {
             return;
         };
-        log(refresh(&files));
+        if let Some(why) = watch.look(looks(&files), Instant::now()) {
+            tracing::error!("{who} {why}");
+        }
     };
-    let thread = std::thread::Builder::new().name("certificates".into());
-    thread.spawn(look).map(drop)
+    thread("looks").spawn(watching).map(drop)
+}
+
+/// One look, with what it finds in the log. It has not ended if the program fails on the
+/// way.
+fn look(looks: &Looks, refresh: impl FnOnce() -> Vec<Notice>) {
+    looks.begin(Instant::now());
+    log(refresh());
+    let took = looks.end(Instant::now());
+    if let Some(took) = took.filter(|took| *took > Files::LONGEST_LOOK) {
+        let took = took.as_secs();
+        tracing::info!("a look at the certificates has ended after {took} seconds");
+    }
 }
 
 #[cfg(test)]
@@ -1105,12 +1215,13 @@ mod tests {
             let leader = files.client(Kind::Leader, Kind::Agent, clock.clone());
             leader.unwrap()
         };
-        let latest = |looks: &Looks| *looks.0.lock().unwrap();
+        let looking = |looks: &Looks| *looks.looking();
         let (watched_agent, watched_leader) = (agent(), leader());
         watched_agent.keep_fresh().unwrap();
         watched_leader.keep_fresh().unwrap();
-        assert!(latest(&watched_agent.live.looks).is_some());
-        assert!(latest(&watched_leader.0.looks).is_some());
+        for watched in [&watched_agent.live.looks, &watched_leader.0.looks] {
+            assert_ne!(looking(watched), Looking::Unwatched);
+        }
 
         // Without the threads, so that only this test looks.
         let (agent, leader) = (agent(), leader());
@@ -1121,21 +1232,132 @@ mod tests {
         look();
         let looks = [&agent.live.looks, &leader.0.looks];
         // Nobody has promised to do so again.
-        assert_eq!(looks.map(latest), [None, None]);
+        assert_eq!(looks.map(looking), [Looking::Unwatched; 2]);
         assert_eq!(both(), [Ok(()), Ok(())]);
+        let long_ago = Instant::now().checked_sub(Files::LONGEST_LOOK + Duration::from_secs(1));
+        let long_ago = long_ago.expect("a machine that has run for more than 2 minutes");
         for looks in looks {
-            looks.begin();
-            assert_eq!(looks.check(), Ok(()));
-            let long_ago = Files::LONGEST_LOOK + Duration::from_secs(1);
-            *looks.0.lock().unwrap() = Instant::now().checked_sub(long_ago);
+            looks.watch();
+            // As after a pause of the whole program between two looks.
+            looks.begin(long_ago);
+            looks.end(long_ago);
+            assert_eq!(looks.check(Instant::now()), Ok(()));
+            looks.begin(long_ago);
         }
         for (error, who) in both().into_iter().zip(["this agent has", "has"]) {
-            let expected = format!("{who} not been able to look at its certificates for 121 s");
             let error = error.unwrap_err();
-            assert!(error.starts_with(&expected), "{error}");
+            let expected = format!("{who} not been able to look at its certificates for ");
+            let seconds = error
+                .strip_prefix(&expected)
+                .and_then(|rest| rest.split(' ').next());
+            let seconds = seconds.and_then(|seconds| seconds.parse::<u64>().ok());
+            // At least that, however long this test has taken so far.
+            let longest = Files::LONGEST_LOOK.as_secs();
+            assert!(seconds.is_some_and(|seconds| seconds > longest), "{error}");
         }
-        look();
+        for looks in looks {
+            assert!(looks.end(Instant::now()).unwrap() > Files::LONGEST_LOOK);
+        }
         assert_eq!(both(), [Ok(()), Ok(())]);
+    }
+
+    /// A pause of the whole program comes almost always between two looks. Only one that
+    /// has begun and not ended counts, from its beginning.
+    #[test]
+    fn a_look_counts_from_its_beginning_until_its_end() {
+        let looks = Looks::default();
+        let start = Instant::now();
+        let limit = Files::LONGEST_LOOK;
+        let at = |after: Duration| start + after;
+        looks.begin(start);
+        // Nobody has promised to look again and again.
+        assert_eq!(looks.check(at(limit * 10)), Ok(()));
+        looks.watch();
+        looks.begin(start);
+        assert_eq!(looks.end(at(limit)), Some(limit));
+        assert_eq!(looks.end(at(limit)), None);
+        assert_eq!(looks.check(at(limit * 10)), Ok(()));
+        looks.begin(at(limit * 10));
+        // Another one does not begin while one is under way.
+        looks.begin(at(limit * 11));
+        assert_eq!(looks.check(at(limit * 11)), Ok(()));
+        let error = looks
+            .check(at(limit * 11 + Duration::from_secs(1)))
+            .unwrap_err();
+        let seconds = limit.as_secs() + 1;
+        assert!(
+            error.starts_with(&format!(
+                "has not been able to look at its certificates for {seconds} seconds"
+            )),
+            "{error}"
+        );
+        looks.end(at(limit * 12));
+        assert_eq!(looks.check(at(limit * 20)), Ok(()));
+    }
+
+    /// Then nobody can say any more what is revoked.
+    #[test]
+    fn a_look_that_fails_on_the_way_does_not_end() {
+        let looks = Looks::default();
+        looks.watch();
+        let failed = std::panic::catch_unwind(|| {
+            look(&looks, || panic!("an error in the program"));
+        });
+        assert!(failed.is_err());
+        let Looking::Since(began) = *looks.looking() else {
+            panic!("{:?}", *looks.looking());
+        };
+        let later = began + Files::LONGEST_LOOK + Duration::from_secs(1);
+        assert!(looks.check(later).is_err());
+        look(&looks, Vec::new);
+        assert_eq!(*looks.looking(), Looking::Waits);
+    }
+
+    #[test]
+    fn a_thread_that_ends_by_an_error_is_noticed() {
+        let looks = Arc::new(Looks::default());
+        looks.watch();
+        let failing = |looks: &Arc<Looks>| Failing {
+            files: Arc::downgrade(looks),
+            looks: |looks| looks,
+        };
+        let ends = failing(&looks);
+        std::thread::spawn(move || drop(ends)).join().unwrap();
+        assert_eq!(looks.check(Instant::now()), Ok(()));
+        let fails = failing(&looks);
+        let thread = std::thread::spawn(move || {
+            let _fails = fails;
+            panic!("an error in the program");
+        });
+        thread.join().unwrap_err();
+        assert_eq!(looks.check(Instant::now()), Err(ENDED_BY_AN_ERROR.into()));
+    }
+
+    /// The log says so once for each look that does not end, and once when nobody looks
+    /// any more.
+    #[test]
+    fn a_look_that_does_not_end_is_in_the_log_once() {
+        let looks = Looks::default();
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        let late = |began: Instant| began + Files::LONGEST_LOOK + Duration::from_secs(1);
+        looks.watch();
+        looks.begin(start);
+        assert_eq!(watch.look(&looks, start + Files::LONGEST_LOOK), None);
+        let said = watch.look(&looks, late(start)).unwrap();
+        assert!(said.starts_with("has not been able to look"), "{said}");
+        assert_eq!(watch.look(&looks, late(late(start))), None);
+        looks.end(late(start));
+        assert_eq!(watch.look(&looks, late(late(start))), None);
+        let again = late(start);
+        looks.begin(again);
+        assert!(watch.look(&looks, late(again)).is_some());
+        looks.fail();
+        assert_eq!(
+            watch.look(&looks, late(again)),
+            Some(ENDED_BY_AN_ERROR.into())
+        );
+        assert_eq!(watch.look(&looks, late(late(again))), None);
     }
 
     /// Its own files can be in several directories.

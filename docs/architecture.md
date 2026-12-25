@@ -1153,9 +1153,14 @@ traits (`ServerTls`, `ClientTls`) that always give what counts now:
 - An older list than the one in use is not taken over. What it lacks would be accepted
   again. The newer one is written into the file instead.
 - If an error in the program ends all this, a service refuses everybody until it is started
-  again. Otherwise nobody would notice what is revoked from then on. The same if it could not
-  read its files to the end for 2 minutes, as with a disk that does not answer, until it can.
-  As no certificate counts then, a running test ends on an agent.
+  again. Otherwise nobody would notice what is revoked from then on. The same while a look at
+  its files has not ended for 2 minutes, as with a disk that does not answer, until it ends.
+  Only the time since a look began counts, so a pause of the whole program counts only if it
+  comes in the middle of a look, which takes a few milliseconds. The log has one ERROR when
+  this begins, for each look. As no certificate counts then, a running test ends on an agent.
+  A leader goes on with its running test, but the API of a daemon refuses everybody as well,
+  so nobody can cancel the test there: only on each agent, with `POST /stop` and the
+  certificate of a leader.
 
 A test does not begin if the certificate of the leader or of an agent ends before it does,
 unless no certificate lasts that long. Then there is a warning with the date. A daemon does

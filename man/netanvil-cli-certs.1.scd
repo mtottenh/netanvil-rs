@@ -254,7 +254,8 @@ is, and an operator can cancel it.
 
 A machine without the new list still accepts the certificate. *GET /agents* of a leader
 daemon shows in _revocation_lists_ what each agent goes by, and _warnings_ if one could not
-be told. Each list has a number, and one machine never goes back to a lower one. *list*
+be told. Each list has a number, and one machine never goes back to a lower one: if somebody
+puts an older file there, a service puts its newer list back and says so in its log. *list*
 shows the number of the machine on which you use it.
 
 An agent writes a new list into its own _crl.pem_, so that it also counts after a restart. If

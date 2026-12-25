@@ -21,8 +21,8 @@ use crate::certificate::{how_to_renew, utc};
 use crate::files::{self, Step};
 use crate::list::Number;
 use crate::tls::{
-    is_of_another_ca, provider, unix_time, CaWithoutList, Clients, Own, OwnContent, Servers, Trust,
-    TrustContent, Validity, LOCK,
+    is_of_another_ca, provider, unix_time, CaWithoutList, Clients, Kept, Own, OwnContent, Servers,
+    Trust, TrustContent, Validity, LOCK,
 };
 use crate::{Dir, Error, Files, Fingerprint, Lifetime, List, Places};
 
@@ -185,8 +185,8 @@ impl<C: PartialEq, V> Part<C, V> {
 struct Believed<V> {
     trust: Arc<Trust>,
     verifier: Arc<V>,
-    /// The CAs whose list is older in the files, or missing there.
-    kept: Vec<String>,
+    /// What is older in the files, or missing there.
+    kept: Vec<Kept>,
 }
 
 /// One side of connections: a service or a client.
@@ -217,6 +217,8 @@ struct Live<S: Side> {
 struct Read<V> {
     trust: Part<TrustContent, Believed<V>>,
     own: Part<OwnContent, Own>,
+    /// Lists that somebody has brought, until they are in the files.
+    brought: Vec<List>,
     /// Whether none of the CAs has signed the own certificate.
     is_of_another_ca: bool,
     said: HashMap<Topic, SystemTime>,
@@ -246,6 +248,7 @@ impl<S: Side> Live<S> {
                 is_of_another_ca: is_of_another_ca(&trust.value.trust, &own.certificate.cert, kind),
                 trust,
                 own: Part::new(content, own),
+                brought: Vec::new(),
                 said: HashMap::new(),
             }),
             side: RwLock::new(side),
@@ -292,6 +295,7 @@ impl<S: Side> Live<S> {
         let Read {
             trust,
             own,
+            brought,
             is_of_another_ca: is_foreign,
             said,
         } = &mut *read;
@@ -314,7 +318,7 @@ impl<S: Side> Live<S> {
         // A list in use can be newer: somebody has brought it, or has put an older file
         // there.
         let stored = match trust.value.kept.is_empty() {
-            true => Ok(()),
+            true => Ok(Some(Vec::new())),
             false => self.store(&trust.value.trust),
         };
         let new_own = own.refresh(files.read_own(), |content, _| {
@@ -361,6 +365,26 @@ impl<S: Side> Live<S> {
             )
         });
         self.about_trust(&trust.value, stored.as_ref().err(), &mut notices);
+        if let Ok(Some(replaced)) = stored {
+            // Whoever has put an older one there should know that it does not count.
+            for Kept { ca, was, list } in replaced {
+                if brought.contains(&list) {
+                    continue;
+                }
+                let was = match was {
+                    Some(number) => format!("has been replaced by number {number}"),
+                    None => "has been taken out".into(),
+                };
+                let text = format!(
+                    "the list of the CA {ca} in {} {was}. That does not know all revoked \
+                     certificates, so number {}, which is in use here, was put back",
+                    files.lists().display(),
+                    list.number()
+                );
+                notices.say(Level::WARN, text);
+            }
+            brought.clear();
+        }
         notices.new
     }
 
@@ -377,14 +401,21 @@ impl<S: Side> Live<S> {
         }
         let lists = List::all_in(lists.as_bytes())?;
         let mut read = self.read.lock().unwrap();
-        let Read { trust, own, .. } = &mut *read;
+        let Read {
+            trust,
+            own,
+            brought,
+            ..
+        } = &mut *read;
         let mut new = Trust::clone(&trust.value.trust);
-        let mut is_new = false;
-        for list in &lists {
+        let mut taken = Vec::new();
+        for list in lists {
             // One that none of these CAs has signed changes nothing.
-            is_new |= new.take(list, between)?;
+            if new.take(&list, between)? {
+                taken.push(list);
+            }
         }
-        if !is_new {
+        if taken.is_empty() {
             return Ok(Vec::new());
         }
         let text = format!("has got a new list: from now on, trusts {}", describe(&new));
@@ -392,6 +423,8 @@ impl<S: Side> Live<S> {
         let kept = in_files.map_err(|e| e.to_string())?.keep(&new)?;
         let believed = Self::believed(&self.files, self.peer, new).map_err(|e| e.to_string())?;
         trust.value = Believed { kept, ..believed };
+        brought.extend(taken);
+        brought.retain(|list| trust.value.trust.lists().any(|used| used == list));
         *self.side.write().unwrap() = Self::make(&trust.value, &own.value, &self.clock);
         Ok(vec![Notice {
             level: Level::INFO,
@@ -399,12 +432,13 @@ impl<S: Side> Live<S> {
         }])
     }
 
-    /// Write these lists into the files where those are older or missing. That has to wait
-    /// if somebody else is changing the files.
-    fn store(&self, trust: &Trust) -> Result<(), Error> {
+    /// Write these lists into the files where those are older or missing. Returns what it
+    /// has replaced, or `None` if that has to wait, because somebody else is changing the
+    /// files.
+    fn store(&self, trust: &Trust) -> Result<Option<Vec<Kept>>, Error> {
         let lists = self.files.lists();
         let Some(_lock) = files::try_lock(&files::above(&lists).join(LOCK))? else {
-            return Ok(());
+            return Ok(None);
         };
         let mut present = self.files.trust(&self.files.read_trust()?)?;
         let older = present.keep(trust).map_err(Error::file(&lists))?;
@@ -412,7 +446,7 @@ impl<S: Side> Live<S> {
             let content = List::to_pem(present.lists()).into_bytes();
             files::change(&[Step::Public(lists, content)])?;
         }
-        Ok(())
+        Ok(Some(older))
     }
 
     fn about_own(&self, own: &Own, trust: &Trust, notices: &mut Notices) {
@@ -500,7 +534,7 @@ impl<S: Side> Live<S> {
             });
         }
         for (ca, list) in believed.trust.lists_by_ca() {
-            let is_kept = believed.kept.contains(&ca);
+            let is_kept = believed.kept.iter().any(|kept| kept.ca == ca);
             // If somebody else is changing the files, there is another attempt soon.
             let not_stored = not_stored.filter(|_| is_kept);
             let topic = Topic::OldFile(ca.clone());
@@ -961,7 +995,7 @@ mod tests {
         let mut in_use = Trust::clone(&agent.live.side().trust);
         assert_eq!(in_use.take(&revoke(&other), &[]), Ok(true));
         revoke(&ours);
-        agent.live.store(&in_use).unwrap();
+        assert_eq!(agent.live.store(&in_use).unwrap().unwrap().len(), 1);
         let newest = of_ca(&ours) + &of_ca(&other);
         assert_eq!(fs::read_to_string(ours.revoked()).unwrap(), newest);
     }

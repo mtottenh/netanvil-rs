@@ -742,11 +742,23 @@ fn a_service_does_not_go_back_to_an_older_list() {
             cluster.wait(DAY);
             assert_eq!(agent.refresh().len(), 1);
             fs::remove_dir(&locked).unwrap();
-            assert_eq!(agent.refresh(), []);
+            let notices = agent.refresh();
+            assert_one(
+                &notices,
+                Level::WARN,
+                &["the list of the CA", "was put back"],
+            );
             assert_eq!(fs::read_to_string(cluster.crl()).unwrap(), second);
         } else {
-            assert_eq!(notices, []);
+            // Whoever has done that should not have to guess.
+            let what = match missing {
+                true => "has been taken out",
+                false => "has been replaced by number 1",
+            };
+            let expected = ["the list of the CA", what, "number 2, which is in use here"];
+            assert_one(&notices, Level::WARN, &expected);
         }
+        assert_eq!(agent.refresh(), []);
         assert!(refused());
     }
 }
@@ -1058,7 +1070,8 @@ fn a_list_for_some_certificates_counts_if_it_is_in_the_file() {
     assert_eq!(cluster.lists(), of_root.clone() + &newer);
     // It is not lost with the file.
     fs::write(cluster.crl(), &of_root).unwrap();
-    agent.refresh();
+    let expected = ["the list of the CA \"CN=between\"", "has been taken out"];
+    assert_one(&agent.refresh(), Level::WARN, &expected);
     assert!(agent.check(&shown).unwrap_err().contains("revoked"));
     assert_eq!(cluster.lists(), of_root + &newer);
 
@@ -1093,9 +1106,20 @@ fn the_newest_list_of_a_ca_between_is_kept_as_well() {
     let shown = chain(&talk(&cluster.leader(), &agent).unwrap());
     fs::write(cluster.crl(), &newest).unwrap();
     agent.refresh();
-    for lists in [of_root.clone() + &of_between, of_root] {
+    for (lists, what) in [
+        (
+            of_root.clone() + &of_between,
+            "has been replaced by number 1",
+        ),
+        (of_root, "has been taken out"),
+    ] {
         fs::write(cluster.crl(), lists).unwrap();
-        assert_eq!(agent.refresh(), []);
+        let expected = [
+            "the list of the CA \"CN=between\"",
+            what,
+            "number 2, which is in use",
+        ];
+        assert_one(&agent.refresh(), Level::WARN, &expected);
         assert!(agent.check(&shown).unwrap_err().contains("revoked"));
         assert_eq!(cluster.lists(), newest);
         assert_eq!(agent.refresh(), []);

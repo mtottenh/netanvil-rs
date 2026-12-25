@@ -37,7 +37,7 @@ use crate::certificate::{
 };
 use crate::files::{self, Rule};
 use crate::keys::{has_passphrase, to_pem};
-use crate::{Address, Details, Error, Fingerprint, List, Scope};
+use crate::{Address, Details, Error, Fingerprint, List, Number, Scope};
 
 /// The name of the file with the lists of revoked certificates.
 pub(crate) const LISTS: &str = "crl.pem";
@@ -369,16 +369,23 @@ impl Trust {
     /// Go on with the lists of before where these are older or missing. Returns the CAs
     /// for which that is so: whoever starts with these files does not know what was
     /// revoked since.
-    pub fn keep(&mut self, before: &Self) -> Result<Vec<String>, String> {
+    pub fn keep(&mut self, before: &Self) -> Result<Vec<Kept>, String> {
         let mut kept = Vec::new();
+        let mut keep = |ca, in_files: Option<List>, list: &List| {
+            kept.push(Kept {
+                ca,
+                was: in_files.map(|list| list.number().clone()),
+                list: list.clone(),
+            })
+        };
         for list in before.lists() {
             let mut is_known = false;
             for ca in &mut self.cas {
                 let signer = parse(&ca.der)?;
                 is_known |= list.names(&signer);
                 if list.is_signed_by(&signer)? && list.replaces(ca.list()) {
-                    ca.list = Some(list.clone());
-                    kept.push(ca.to_string());
+                    let old = ca.list.replace(list.clone());
+                    keep(ca.to_string(), old, list);
                 }
             }
             if is_known {
@@ -386,13 +393,13 @@ impl Trust {
             }
             match self.others.iter_mut().find(|other| other.has_same_ca(list)) {
                 Some(present) if list.replaces(Some(present)) => {
-                    *present = list.clone();
-                    kept.push(list.name_of_ca());
+                    let old = std::mem::replace(present, list.clone());
+                    keep(list.name_of_ca(), Some(old), list);
                 }
                 // That of a CA that is not trusted any more goes with this CA.
                 None if before.others.contains(list) => {
                     self.others.push(list.clone());
-                    kept.push(list.name_of_ca());
+                    keep(list.name_of_ca(), None, list);
                 }
                 _ => {}
             }
@@ -405,6 +412,15 @@ impl Trust {
     pub fn has_revoked(&self, certificate: &CertificateDer) -> bool {
         parse(certificate).is_ok_and(|one| self.lists().any(|list| list.has_revoked(&one)))
     }
+}
+
+/// A list in use that is newer than the one in the files.
+pub(crate) struct Kept {
+    /// Its CA, for people.
+    pub ca: String,
+    /// The number of the one in the files, if there is one.
+    pub was: Option<Number>,
+    pub list: List,
 }
 
 /// A CA that somebody trusts.

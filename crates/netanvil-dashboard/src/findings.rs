@@ -741,22 +741,31 @@ fn of_node(node: &Node, now: &Snapshot, history: &History<Moment>, about: &About
     problems
 }
 
-/// Whether the target has answered too little for some intervals, and for longer than its
-/// answers take. When the rate rises, they rise that much later.
+/// Whether the target has answered too little for some intervals: less than it got then,
+/// and less than it got as long before as its answers take. While the rate rises, they are
+/// always behind it.
 fn stays_behind(now: &Snapshot, history: &History<Moment>, place: &Place) -> bool {
-    let intervals = |ms: f64| (ms / 1e3 / now.interval.max(1e-3)) as usize;
-    let most = BEHIND_FOR + intervals(SLOW_ANSWERS);
-    let (mut behind_for, mut usual) = (0, 0.0);
-    for now in back_from(now, history).take(most) {
-        let figures = figures_of(now, place);
-        // At last that of the time before, if anything was answered then.
-        usual = figures.and_then(|f| f.service.p90).unwrap_or(usual);
-        if !figures.is_some_and(is_behind) {
-            break;
-        }
-        behind_for += 1;
-    }
-    behind_for >= BEHIND_FOR + intervals(usual.min(SLOW_ANSWERS))
+    let intervals = |ms: f64| (ms / 1e3 / now.interval.max(1e-3)).ceil() as usize;
+    let latest = back_from(now, history).map(|now| figures_of(now, place));
+    let latest = latest.take(BEHIND_FOR + intervals(SLOW_ANSWERS));
+    let latest: Vec<Option<&Figures>> = latest.collect();
+    (0..BEHIND_FOR).all(|i| {
+        // If nothing was answered, what is known from before.
+        let mut times = latest
+            .iter()
+            .skip(i)
+            .filter_map(|f| f.as_ref()?.service.p90);
+        let time = times.next().unwrap_or(SLOW_ANSWERS).min(SLOW_ANSWERS);
+        let Some(since) = latest.get(i..=i + intervals(time)) else {
+            // Nothing was sent then.
+            return false;
+        };
+        let got = since.iter().map(|f| f.as_ref()?.sent);
+        let got = got.reduce(|least, got| Some(least?.min(got?))).flatten();
+        let done = since[0].and_then(|f| f.done);
+        done.zip(got)
+            .is_some_and(|(done, got)| done < ANSWERED * got)
+    })
 }
 
 /// What is wrong now, worst first, and how each node is. Without the times.
@@ -921,6 +930,33 @@ mod tests {
             nodes,
             ..Default::default()
         }
+    }
+
+    /// After how many of these seconds the target is called slow, because it answers too
+    /// little. Each has how much was sent and answered, and how long most answers took.
+    fn slow_after(seconds: impl IntoIterator<Item = (f64, f64, Option<f64>)>) -> Option<usize> {
+        let mut history = History::new(50);
+        let mut seconds = seconds.into_iter().map(|(sent, done, p90)| {
+            let mut now = snapshot(vec![node("a", &[None])]);
+            let figures = &mut now.nodes[0].figures;
+            (figures.asked, figures.sent) = (Some(sent), Some(sent));
+            (figures.done, figures.service.p90) = (Some(done), p90);
+            let (problems, words) = find(&About::default(), &now, &history);
+            let first = problems.first().map(|p| (p.word(), p.text.clone()));
+            let moment = Moment {
+                now,
+                problems,
+                words,
+                is_reduced: false,
+            };
+            history.push(moment, |_| 0);
+            first.is_some_and(|(word, text)| {
+                assert_eq!(word, Word::Slow);
+                assert!(text.starts_with("answers only"), "{text}");
+                true
+            })
+        });
+        seconds.position(|is_slow| is_slow).map(|at| at + 1)
     }
 
     /// Place, word and text of all problems, and the words of the nodes.
@@ -1208,49 +1244,52 @@ mod tests {
     /// One interval with fewer answers can be chance; three in a row are not.
     #[test]
     fn a_target_that_falls_behind_is_slow() {
-        // How it is in each interval: how much it answers, and how long that takes.
-        let found = |intervals: &[(f64, f64)]| -> Vec<bool> {
-            let mut history = History::new(10);
-            let found = intervals.iter().map(|(done, p90)| {
-                let mut now = snapshot(vec![node("a", &[None])]);
-                now.nodes[0].figures.done = Some(*done);
-                now.nodes[0].figures.service.p90 = Some(*p90);
-                let (problems, words) = find(&About::default(), &now, &history);
-                let first = problems.first().map(|p| p.text.clone());
-                let moment = Moment {
-                    now,
-                    problems,
-                    words,
-                    is_reduced: false,
-                };
-                history.push(moment, |_| 0);
-                let behind = "answers only 70% of the requests";
-                assert!(first.is_none() || first.as_deref() == Some(behind));
-                first.is_some()
-            });
-            found.collect()
-        };
-        let behind = |ms| (700.0, ms);
-        assert_eq!(found(&[behind(9.0); 4]), [false, false, true, true]);
+        let fine = (1_000.0, 1_000.0, Some(9.0));
+        let behind = |p90| (1_000.0, 700.0, Some(p90));
+        assert_eq!(slow_after([fine; 9]), None);
+        assert_eq!(slow_after([fine, behind(9.0), behind(9.0), fine]), None);
+        assert_eq!(
+            slow_after([fine, behind(9.0), behind(9.0), behind(9.0)]),
+            Some(4)
+        );
         // It gets slower meanwhile.
-        let slower = [
-            (1_000.0, 9.0),
-            behind(900.0),
-            behind(1_900.0),
-            behind(2_900.0),
-        ];
-        assert_eq!(found(&slower), [false, false, false, true]);
-        // Its answers take 2 s, so when the rate rises, they rise 2 s later.
-        let rises = [
-            (1_000.0, 2_000.0),
-            behind(2_000.0),
-            behind(2_000.0),
-            behind(2_000.0),
-        ];
-        assert_eq!(found(&rises), [false; 4]);
-        let mut goes_on = rises.to_vec();
-        goes_on.extend([behind(2_000.0); 2]);
-        assert_eq!(found(&goes_on), [false, false, false, false, false, true]);
+        let slower = [900.0, 1_900.0, 2_900.0].map(behind);
+        assert_eq!(slow_after([fine].into_iter().chain(slower)), Some(4));
+        // It answers nothing at all, and has never done so: nobody knows how long it takes.
+        let nothing = (1_000.0, 0.0, None);
+        assert_eq!(slow_after([fine, nothing, nothing, nothing]), Some(4));
+        assert_eq!(slow_after([nothing; 7]), None);
+        assert_eq!(slow_after([nothing; 8]), Some(8));
+    }
+
+    /// If its answers take 2 s, it answers what was sent 2 s before.
+    #[test]
+    fn answers_are_behind_while_the_rate_rises() {
+        let rises = |t: f64| 100.0 * t.max(0.0);
+        let copes = (1..40)
+            .map(f64::from)
+            .map(|t| (rises(t), rises(t - 2.0), Some(2_000.0)));
+        assert_eq!(slow_after(copes), None);
+        // From 12 s on, it gets more than it can answer, and what waits for that takes longer.
+        let is_full = (1..40).map(f64::from).map(|t| {
+            let done = rises(t - 2.0).min(1_000.0);
+            let time = 2_000.0 + 250.0 * (t - 12.0).max(0.0);
+            (rises(t), done, Some(time))
+        });
+        assert_eq!(slow_after(is_full), Some(17));
+        // The same with a single step.
+        let step = |capacity: f64| {
+            let of = |t: i32| -> f64 {
+                if t < 5 {
+                    500.0
+                } else {
+                    1_000.0
+                }
+            };
+            (1..20).map(move |t| (of(t), of(t - 2).min(capacity), Some(2_000.0)))
+        };
+        assert_eq!(slow_after(step(1_000.0)), None);
+        assert_eq!(slow_after(step(500.0)), Some(9));
     }
 
     #[test]

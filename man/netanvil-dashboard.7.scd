@@ -78,8 +78,8 @@ says where you are.
 *SLOW*
 	Answers take more than 5 seconds at the 99th percentile, or do not come, or too
 	many requests are in flight, or the target has answered less than 90% of the
-	requests in each of the last three intervals, and for longer than it usually needs
-	to answer.
+	requests in each of the last three intervals. If its answers take 2 seconds, these
+	are the requests of 2 seconds before.
 
 *LATE*
 	More than 10% of the requests start more than 1 ms late, or they start more than

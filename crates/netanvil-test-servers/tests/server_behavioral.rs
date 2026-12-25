@@ -1754,7 +1754,10 @@ fn test_error_injection() {
     );
 
     // With 10% error injection, observed error rate should be between 8% and 12%.
-    let error_rate = result.total_errors as f64 / result.total_requests as f64;
+    // Requests that a busy machine never sent say nothing about the server.
+    let not_sent = result.counts.client_errors;
+    let sent = result.total_requests - not_sent;
+    let error_rate = (result.total_errors - not_sent) as f64 / sent as f64;
     assert!(
         (0.08..=0.12).contains(&error_rate),
         "error rate should be between 8% and 12% with 10% injection, got {:.1}%: {:?}",

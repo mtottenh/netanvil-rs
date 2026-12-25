@@ -650,7 +650,8 @@ faster. So:
   rank, for the verdict as well, and `MetricsSummary` has both kinds of
   percentiles. Requests not sent at the in-flight limit raise the percentile,
   too, but for a controller not above the slowest answer. A short pause of the
-  target causes many of them, and there is a constraint of its own for them.
+  target causes many of them, and there is a constraint of its own for them,
+  `InFlightDropFraction`, which the command line adds to all others.
   Requests that were turned down (`Rejected`, `NotConnected`) make the
   percentiles neither better nor worse. How many are acceptable is up to error
   rate constraints. But when more than half of all requests fail (judged from
@@ -713,6 +714,24 @@ The error, timeout and drop fractions are judged by an exact binomial test on as
 many recent windows as it takes to be conclusive (`evidence.rs`). At a few
 requests per second a single failure is above any useful limit, and cutting the
 rate for it would make the next one look worse still.
+
+If too many requests got no answer, the latency is not known, only that it is
+longer than some time, and a setpoint has no error to work with. It takes the
+largest possible one for each window in which such requests ended (automatic gains
+use an average, which a single such window moves only part of the way there). To
+prove that they are rare again takes hundreds of requests, which is minutes at a low
+rate. Repeating the error until then would integrate one event again and again. So the
+rate is held in the windows after it, and only until so many requests were answered
+in a row that the failures cannot have gone on as they were (`Evidence::is_over`).
+While the target fails, each window has failures of its own, at the latest after
+the timeout, so the rate goes on falling.
+
+The default smoothing of percentiles is a median, which discards a few extreme
+windows. Those in which too many requests got no answer are not extreme by
+chance, so they bypass it. Otherwise a target that loses everything in every third
+window would look fine. Between such windows the error is positive, so a setpoint
+alone can still settle where far more than 1% get no answer. A threshold for
+`TimeoutFraction` limits that.
 
 Policies are defined in time, not in control ticks, so the control interval does
 not change what a configuration means. Measurements that a window does not

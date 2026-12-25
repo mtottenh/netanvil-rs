@@ -132,7 +132,8 @@ impl Page<'_> {
             _ => format!(" {}", members.len()),
         };
         let count = Span::styled(count, look.dim());
-        heading(look, row(area, 0), buf, what, vec![count], "");
+        let title = self.dated(what);
+        heading(look, row(area, 0), buf, &title, vec![count], "");
         let columns = node.map_or_else(|| agents(now), threads);
         let columns = sorted(columns, app.order);
         if members.is_empty() {
@@ -193,7 +194,7 @@ impl Page<'_> {
             State::Finished => Span::styled(" done", look.dim()),
             _ => {
                 let word = app.moment().map_or(Word::Unknown, |m| m.word(place));
-                look.word(word)
+                look.word(self.now(word))
             }
         };
         let interval = app.now().map_or(0.0, |now| now.interval);
@@ -244,7 +245,7 @@ impl Page<'_> {
         };
         vec![
             Line::from(Span::styled(thread.role.to_string(), look.bold())),
-            Line::from(look.word(word_of_thread(thread))),
+            Line::from(look.word(self.now(word_of_thread(thread)))),
             Line::from(cpus),
             time_bar(look, thread.time, widths[3].into()),
             number(

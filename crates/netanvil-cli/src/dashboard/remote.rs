@@ -186,7 +186,7 @@ enum Message {
     News(Box<Answer>, Instant),
     /// There is no answer, and why.
     Silence(String),
-    NotDone(NotDone),
+    NotDone(Command, NotDone),
 }
 
 /// What somebody in front of the view wants.
@@ -318,7 +318,7 @@ impl Teller {
                     Wish::Tell(command) => {
                         if let Err(not_done) = leader.tell(command).await {
                             tracing::warn!("{}: {not_done}", in_words(command));
-                            let _ = news.try_send(Message::NotDone(not_done));
+                            let _ = news.try_send(Message::NotDone(command, not_done));
                         }
                     }
                     Wish::GiveUp => return,
@@ -389,7 +389,10 @@ impl Source for Remote {
                 Message::Silence(why) => {
                     app.fall_silent(&format!("No answer from the leader: {why}. Trying again."));
                 }
-                Message::NotDone(not_done) => app.notice = Some(not_done.to_string()),
+                Message::NotDone(command, not_done) => match not_done.is_sure {
+                    true => app.notify(&not_done.to_string()),
+                    false => app.notify_doubt(command, &not_done.to_string()),
+                },
             }
         }
         let sight = Sight {
@@ -639,7 +642,7 @@ pub mod tests {
         ];
         assert_eq!(*leader.told.borrow(), told);
         view.update(&mut app);
-        assert_eq!(app.notice.as_deref(), Some("No effect: nobody holds it."));
+        assert_eq!(app.notice(), Some("No effect: nobody holds it."));
         view.interrupted(3);
         assert!(tokio::time::timeout(moment, serve).await.is_ok());
     }
@@ -666,7 +669,7 @@ pub mod tests {
         for_a_while(&mut serve, EVERY / 4).await;
         view.update(&mut app);
         let said = "It is not known whether this had an effect: it sleeps.";
-        assert_eq!(app.notice.as_deref(), Some(said));
+        assert_eq!(app.notice(), Some(said));
 
         leader.is_silent.set(false);
         for_a_while(&mut serve, EVERY).await;

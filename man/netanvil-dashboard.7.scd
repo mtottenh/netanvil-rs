@@ -20,7 +20,9 @@ output is on the terminal: warnings and errors, the last 1000 other lines of the
 the result.
 
 There are new figures once per *--control-interval*, and with agents at least every 3
-seconds. How old they are is at the top right.
+seconds. How old they are is at the top right. If nothing new comes for much longer than
+that, *NO NEWS* is there, too. Then everything that was fine has a question mark, because
+nobody knows whether it still is.
 
 # PLACES AND SCREENS
 

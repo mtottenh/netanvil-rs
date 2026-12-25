@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use made_up::{MadeUp, TESTS};
 use netanvil_dashboard::app::Screen;
 use netanvil_dashboard::model::Place;
-use netanvil_dashboard::{view, App, Key, Look};
+use netanvil_dashboard::{view, App, Command, Key, Look};
 use netanvil_proto::live::*;
 use netanvil_proto::log::{Level, Line};
 use netanvil_types::ControllerType;
@@ -210,6 +210,71 @@ fn a_leader_that_does_not_answer() {
     assert!(last(&mut app, 80, 24).contains("lg▏"));
 }
 
+/// Nothing is fine that nobody knows, and the clock does not go on by itself.
+#[test]
+fn figures_that_are_too_old() {
+    for which in ["fine", "worker"] {
+        let mut app = app(which);
+        let is_fine = |app: &mut App| {
+            let screen = text(&draw(app, 80, 24));
+            let is_known = screen.contains(" RUNNING ") && screen.contains(" Load     ok ");
+            assert_eq!(is_known, !screen.contains(" NO NEWS "), "{screen}");
+            is_known
+        };
+        app.fall_silent("No answer from the leader: it says nothing for 5 s. Trying again.");
+        app.clock += Duration::from_secs(3);
+        assert!(is_fine(&mut app));
+        app.clock += Duration::from_secs(10);
+        assert!(!is_fine(&mut app));
+        compare(&format!("old_1_{which}"), &mut app, 80, 24);
+        let tiny = text(&draw(&mut app, 60, 4));
+        assert!(tiny.contains("No answer from the leader"), "{tiny}");
+        // It is so on the other screens as well.
+        let list = |app: &mut App, place, title: &str| {
+            app.go(place, Screen::Members);
+            let screen = text(&draw(app, 80, 24));
+            assert!(
+                screen.contains(title) && !screen.contains(" ok "),
+                "{screen}"
+            );
+        };
+        list(&mut app, Place::Test, "─ Agents 14 s ago 12 ─");
+        let agent = Place::Node("lg-03".into());
+        list(&mut app, agent, "─ Threads 14 s ago ");
+        let thread = Place::Thread("lg-03".into(), Role::Worker(1));
+        app.go(thread, Screen::Overview);
+        let screen = text(&draw(&mut app, 80, 24));
+        let expected = "?      14 s ago it kept up. There is no news since.";
+        assert!(screen.contains(expected), "{screen}");
+        // How it was is known.
+        app.go(Place::Test, Screen::Overview);
+        app.back = Some(app.latest().unwrap().number);
+        let screen = text(&draw(&mut app, 80, 24));
+        assert!(
+            screen.contains(" Load     ok ") && !screen.contains("NO NEWS"),
+            "{screen}"
+        );
+    }
+}
+
+/// While it gets ready, and at its end, there is not always something new.
+#[test]
+fn silence_is_only_strange_if_there_should_be_news() {
+    for (which, seconds, is_ended) in [("start", 2, false), ("fine", 5, true)] {
+        let mut test = MadeUp::new(which, Instant::now());
+        let mut app = test.app(seconds);
+        if is_ended {
+            test.apply(Command::Stop);
+            test.step(&mut app);
+        }
+        app.clock += Duration::from_secs(60);
+        let shows = |app: &mut App| text(&draw(app, 80, 24)).contains(" NO NEWS ");
+        assert!(!shows(&mut app), "{which}");
+        app.fall_silent("No answer from the leader.");
+        assert!(shows(&mut app), "{which}");
+    }
+}
+
 #[test]
 fn an_agent_without_news() {
     let mut test = MadeUp::new("agents", Instant::now());
@@ -378,12 +443,12 @@ fn a_tiny_terminal_has_questions_too() {
     ] {
         keys(&mut app, key);
         assert_eq!(line(&mut app), question);
-        app.clock += Duration::from_secs(1);
+        // Longer than it takes to read it, and not until the figures are old.
+        app.clock += Duration::from_millis(400);
         keys(&mut app, "esc");
     }
     keys(&mut app, "r");
     assert!(line(&mut app).starts_with("Nobody holds the rate"));
-    app.notice = None;
     keys(&mut app, "?");
     assert_eq!(line(&mut app), "Help needs 40 columns and 8 lines");
     keys(&mut app, "esc / l g");

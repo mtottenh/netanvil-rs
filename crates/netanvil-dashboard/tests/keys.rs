@@ -374,6 +374,60 @@ fn going_on_after_a_pause() {
     );
 }
 
+/// It says so only as long as that is true.
+#[test]
+fn what_nobody_knows_is_known_later() {
+    let doubt = "It is not known whether this had an effect: no answer.";
+    let commands = [Command::Hold(50.0), Command::Release, Command::Stop];
+    for command in commands {
+        let (mut test, mut app) = MadeUp::at_its_point("fine");
+        test.apply(match command {
+            Command::Release => Command::Hold(7.0),
+            _ => Command::Hold(50.0 * (1.0 + 1e-15)),
+        });
+        test.step(&mut app);
+        if command == Command::Hold(50.0) {
+            // It was done before nobody knew it, and that is no answer.
+            app.notify_doubt(command, doubt);
+            assert_eq!(app.notice(), Some(doubt));
+            test.step(&mut app);
+            assert_eq!(app.notice(), None);
+            continue;
+        }
+        app.notify_doubt(command, doubt);
+        test.step(&mut app);
+        assert_eq!(app.notice(), Some(doubt), "not done yet");
+        test.apply(command);
+        test.step(&mut app);
+        assert_eq!(app.notice(), None, "{command:?}");
+    }
+    // It was not done, and whoever wants it has read that long ago.
+    let (mut test, mut app) = MadeUp::at_its_point("fine");
+    app.notify_doubt(Command::Stop, doubt);
+    app.clock += Duration::from_secs(20);
+    assert_eq!(app.notice(), Some(doubt));
+    (0..11).for_each(|_| test.step(&mut app));
+    assert_eq!(app.notice(), None);
+    // What is sure stays until somebody presses a key.
+    app.notify("No effect: nobody holds the rate.");
+    (0..60).for_each(|_| test.step(&mut app));
+    assert!(app.notice().is_some());
+    press(&mut app, "up");
+    assert_eq!(app.notice(), None);
+}
+
+/// Without an answer, nothing on the screen is as important as that.
+#[test]
+fn a_notice_does_not_hide_the_silence_for_long() {
+    let mut app = app("fine");
+    app.notify("No effect: nobody holds the rate.");
+    app.fall_silent("No answer from the leader.");
+    app.clock += Duration::from_secs(9);
+    assert!(app.notice().is_some());
+    app.clock += Duration::from_secs(2);
+    assert_eq!(app.notice(), None);
+}
+
 #[test]
 fn keys_that_are_not_allowed_do_nothing_and_say_so() {
     let mut app = app("fine");
@@ -381,7 +435,7 @@ fn keys_that_are_not_allowed_do_nothing_and_say_so() {
     for key in ["p", "h", "r", "s", "S"] {
         assert_eq!(press(&mut app, key), []);
         assert_eq!(app.question, None);
-        assert!(app.notice.take().unwrap().contains("certificate"));
+        assert!(app.notice().unwrap().contains("certificate"));
     }
 }
 
@@ -411,7 +465,7 @@ fn a_test_that_has_not_begun_can_only_be_stopped() {
         for key in ["p", "h", "r"] {
             assert_eq!(press(app, key), []);
             assert_eq!(app.question, None);
-            assert_eq!(app.notice.as_deref(), Some("The test has not started yet."));
+            assert_eq!(app.notice(), Some("The test has not started yet."));
         }
         let stop = |command| [Action::Tell(vec![command])];
         assert_eq!(press(app, "s y"), stop(Command::Stop));

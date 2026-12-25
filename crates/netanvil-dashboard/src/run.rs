@@ -382,7 +382,7 @@ impl<S: Source> View<S> {
                     2 => "Stopping at once. Ctrl-C again ends without a result.",
                     _ => "Ending without a result.",
                 };
-                self.app.notice = Some(notice.into());
+                self.app.notify(notice);
                 self.is_new = true;
             }
             Wake::End(signal) => {

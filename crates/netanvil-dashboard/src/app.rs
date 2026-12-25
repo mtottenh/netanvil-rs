@@ -48,6 +48,21 @@ pub enum Command {
     StopNow,
 }
 
+impl Command {
+    /// Whether the test shows that this was done.
+    fn is_done(self, now: &Snapshot) -> bool {
+        match (self, now.held) {
+            // On its way as text it can lose its last digit.
+            (Self::Hold(rate), Some(held)) => (held - rate).abs() <= 1e-9 * rate,
+            (Self::Hold(_), None) => false,
+            (Self::Release, held) => held.is_none(),
+            (Self::Stop | Self::StopNow, _) => {
+                matches!(now.phase, Phase::Draining | Phase::Finished)
+            }
+        }
+    }
+}
+
 /// What a key asks for that the view cannot do itself.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -142,7 +157,7 @@ pub struct App {
     /// What Ctrl-C does, for the help. That is up to whoever runs the view.
     pub ctrl_c: &'static str,
     /// Something that has to be said now.
-    pub notice: Option<String>,
+    notice: Option<Notice>,
     /// Why there is nothing new, as long as that is so.
     pub silence: Option<String>,
     /// How the test has ended, in a sentence.
@@ -154,6 +169,13 @@ pub struct App {
     /// How the rate was before a pause from here: the rate, and whether it was held.
     before_pause: Option<(f64, bool)>,
     rows: RefCell<Option<(RowsOf, Rc<Vec<Row>>)>>,
+}
+
+struct Notice {
+    text: String,
+    since: Instant,
+    /// Nobody knows whether this was done, except the snapshots after that one.
+    doubt: Option<(Command, u64)>,
 }
 
 /// What the rows of the log depend on.
@@ -210,6 +232,63 @@ impl App {
         self.silence = Some(printable(why).into_owned());
     }
 
+    /// Say something, until somebody presses a key.
+    pub fn notify(&mut self, text: &str) {
+        self.say(text, None);
+    }
+
+    /// Say that nobody knows whether this was done, until the test shows it.
+    pub fn notify_doubt(&mut self, command: Command, text: &str) {
+        self.say(text, Some((command, self.number())));
+    }
+
+    fn say(&mut self, text: &str, doubt: Option<(Command, u64)>) {
+        self.notice = Some(Notice {
+            text: printable(text).into_owned(),
+            since: self.clock,
+            doubt,
+        });
+    }
+
+    /// It does not hide for long that there is nothing new, and says nothing that is not
+    /// true any more.
+    pub fn notice(&self) -> Option<&str> {
+        let notice = self.notice.as_ref()?;
+        let is_read = self.clock.saturating_duration_since(notice.since) >= NOTICE;
+        let is_known = notice.doubt.is_some_and(|(command, number)| {
+            let later = self.latest().filter(|now| now.number > number);
+            later.is_some_and(|now| is_read || command.is_done(now))
+        });
+        let is_past = is_known || (is_read && self.silence.is_some());
+        (!is_past).then_some(&notice.text)
+    }
+
+    /// Whether there should have been something new for a while. Then nobody knows how
+    /// the test is.
+    pub fn is_stale(&self) -> bool {
+        let Some(now) = self.latest() else {
+            return self.silence.is_some();
+        };
+        match now.phase {
+            _ if self.back.is_some() => false,
+            Phase::Warmup | Phase::Running => {
+                let about = &self.model.about;
+                let interval = match about.interval.unwrap_or(1.0) {
+                    _ if now.interval > 0.0 => now.interval,
+                    // Nothing was measured yet. A leader does not wait longer for its agents.
+                    planned if about.on_agents => planned.min(3.0),
+                    planned => planned,
+                };
+                // Three intervals without news are no accident.
+                let age = self.model.age(self.clock);
+                age.is_some_and(|age| age > 3.0 * interval + 1.0)
+            }
+            // There is not always something new to say.
+            Phase::Preparing | Phase::Draining => self.silence.is_some(),
+            Phase::Finished => false,
+        }
+    }
+
     pub fn is_top(&self) -> bool {
         self.place == self.model.top()
     }
@@ -238,6 +317,11 @@ impl App {
     /// The latest one, also while looking back.
     pub fn latest(&self) -> Option<&Snapshot> {
         self.model.history.back().map(|moment| &moment.now)
+    }
+
+    /// Of the latest snapshot.
+    fn number(&self) -> u64 {
+        self.latest().map_or(0, |now| now.number)
     }
 
     pub fn figures(&self) -> Option<&Figures> {
@@ -702,7 +786,7 @@ impl App {
 
     fn ask(&mut self, key: char) {
         if !self.may_change {
-            self.notice = Some("Your certificate may look at this test, but not change it.".into());
+            self.notify("Your certificate may look at this test, but not change it.");
             return;
         }
         let (sends, now) = (self.sends(), self.latest());
@@ -722,10 +806,10 @@ impl App {
             _ => None,
         };
         if self.question.is_none() {
-            self.notice = Some(match key {
-                'r' if sends => "Nobody holds the rate, so there is nothing to release.".into(),
-                _ if phase == Phase::Preparing => "The test has not started yet.".into(),
-                _ => "Nothing is sent any more.".into(),
+            self.notify(match key {
+                'r' if sends => "Nobody holds the rate, so there is nothing to release.",
+                _ if phase == Phase::Preparing => "The test has not started yet.",
+                _ => "Nothing is sent any more.",
             });
         }
     }
@@ -816,6 +900,8 @@ const MAX_RATE: usize = 16;
 /// Nobody answers a question faster than this. Whoever types `systemctl` in the
 /// wrong window has not read it.
 const TO_READ: Duration = Duration::from_millis(300);
+/// Then somebody has read a line at the bottom.
+const NOTICE: Duration = Duration::from_secs(10);
 
 /// The rate that was typed, if a test can have it: `1500`, `1,500`, `1.5k` or `2M`,
 /// with `/s` or without.

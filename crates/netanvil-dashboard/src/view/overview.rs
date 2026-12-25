@@ -120,7 +120,7 @@ impl Page<'_> {
             }
             Place::Thread(..) => return,
         };
-        if words.is_empty() {
+        if words.is_empty() || app.is_stale() {
             let line = format!(" {what:<8} ?");
             return Span::styled(line, look.bold()).render(area, buf);
         }
@@ -179,7 +179,14 @@ impl Page<'_> {
             ("Target", self.target()),
             ("Client", self.client()),
         ];
-        for (y, (what, (word, text))) in answers.into_iter().enumerate() {
+        for (y, (what, (mut word, mut text))) in answers.into_iter().enumerate() {
+            if let Some(ago) = self.ago() {
+                text = match word.is_trouble() {
+                    true => format!("{ago}: {}, {text}", word.text()),
+                    false => format!("{ago}: {text}"),
+                };
+                word = Word::Unknown;
+            }
             let what = Span::styled(format!(" {what:<8}"), look.bold());
             let here = row(area, y as u16);
             Line::from(vec![what, look.word(word)]).render(here, buf);
@@ -455,7 +462,8 @@ impl Page<'_> {
             n => vec![Span::styled(format!(" {n}"), look.warn())],
         };
         let since = if problems.is_empty() { "" } else { "since" };
-        heading(look, row(area, 0), buf, "Problems", count, since);
+        let title = self.dated("Problems");
+        heading(look, row(area, 0), buf, &title, count, since);
         let (_, body) = split(area, 1);
         if problems.is_empty() {
             let is_known = app.now().is_some_and(|now| now.figures.done.is_some());

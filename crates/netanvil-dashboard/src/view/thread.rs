@@ -98,14 +98,18 @@ impl Page<'_> {
         // What is wrong, and what helps.
         let problem = app.trouble_of(place);
         let width = usize::from(area.width).saturating_sub(10).min(110);
-        let word = word_of_thread(thread);
-        let text = match &problem {
-            Some(problem) => wrap(&problem.advice, width),
-            None if word == Word::Unknown => vec![match node.state {
+        let word = self.now(word_of_thread(thread));
+        let text = match (&problem, self.ago()) {
+            (Some(problem), _) => wrap(&problem.advice, width),
+            (None, Some(ago)) => vec![format!(
+                "{} it kept up. There is no news since.",
+                capital(&ago)
+            )],
+            (None, None) if word == Word::Unknown => vec![match node.state {
                 State::Silent | State::Lost => "not known while the agent does not answer".into(),
                 _ => "no figures yet".into(),
             }],
-            None => vec!["It keeps up: its requests start on time.".into()],
+            (None, None) => vec!["It keeps up: its requests start on time.".into()],
         };
         let height = text.len() as u16 + u16::from(problem.is_some());
         let (top, rest) = split(area, height.min(area.height / 3).max(1));

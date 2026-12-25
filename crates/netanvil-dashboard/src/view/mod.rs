@@ -23,7 +23,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
 use crate::app::{App, Screen};
-use crate::findings::{Problem, Word};
+use crate::findings::{seconds, Problem, Word};
 use crate::fmt;
 use crate::model::Place;
 use parts::*;
@@ -230,7 +230,7 @@ impl Page<'_> {
             Screen::Log => self.log(content, buf),
         }
         let last = row(area, area.height - 1);
-        match &app.notice {
+        match app.notice() {
             Some(notice) => {
                 let notice = Span::styled(format!(" {notice}"), look.bold());
                 clip(Line::from(notice), last.width).render(last, buf);
@@ -296,7 +296,8 @@ impl Page<'_> {
         let about = &app.model.about;
         let goes_on = now.phase != Phase::Finished && now.phase != Phase::Preparing;
         // It goes on between two snapshots.
-        let time = app.model.time(app.clock).filter(|_| goes_on);
+        let time = app.model.time(app.clock);
+        let time = time.filter(|_| goes_on && !app.is_stale());
         let time = time.unwrap_or(now.at).max(0.0);
         let (text, style) = self.state_in_words(now, time);
         let mut line = vec![Span::styled(format!(" {text} "), style)];
@@ -311,9 +312,10 @@ impl Page<'_> {
                 age if age < 100.0 => format!(" {age:.0} s old "),
                 age => format!(" {} old ", fmt::clock(age)),
             };
-            // Three intervals without news are no accident.
-            let is_old = age > 3.0 * now.interval + 1.0 && now.phase != Phase::Draining;
-            let style = if is_old { look.warn() } else { look.dim() };
+            let style = match app.is_stale() {
+                true => look.warn(),
+                false => look.dim(),
+            };
             line.push(Span::styled(text, style));
         }
         Line::from(line)
@@ -323,6 +325,7 @@ impl Page<'_> {
         let look = self.look;
         let (warn, warmup) = (look.warn(), self.app.model.about.warmup);
         match (now.phase, now.held) {
+            _ if self.app.is_stale() => ("NO NEWS".into(), look.badge(warn)),
             (Phase::Preparing, _) => ("STARTING".into(), warn),
             (Phase::Draining, _) => ("STOPPING".into(), look.badge(warn)),
             (Phase::Finished, _) => ("OVER".into(), look.badge(look.bold())),
@@ -374,6 +377,28 @@ impl Page<'_> {
             let style = look.badge(look.key());
             let cell = &mut buf[(area.x + column(now.at) as u16, area.y)];
             cell.set_char('▼').set_style(style);
+        }
+    }
+
+    /// How something is now. If the figures are too old, nobody knows that it is fine.
+    fn now(&self, word: Word) -> Word {
+        match word {
+            Word::Ok if self.app.is_stale() => Word::Unknown,
+            word => word,
+        }
+    }
+
+    /// `13 s ago`, if the figures are too old.
+    fn ago(&self) -> Option<String> {
+        let age = self.app.model.age(self.app.clock)?;
+        self.app.is_stale().then(|| format!("{} ago", seconds(age)))
+    }
+
+    /// The heading of something that may have changed since then.
+    fn dated(&self, heading: &str) -> String {
+        match self.ago() {
+            Some(ago) => format!("{heading} {ago}"),
+            None => heading.into(),
         }
     }
 
@@ -544,7 +569,7 @@ impl Page<'_> {
 
     fn one_line(&self, area: Rect, buf: &mut Buffer) {
         let app = self.app;
-        let notice = app.notice.as_ref().or(app.silence.as_ref());
+        let notice = app.notice().or(app.silence.as_deref());
         let text = match (&app.question, notice) {
             _ if app.help => format!("Help needs {} columns and {} lines", LEAST.0, LEAST.1),
             (Some(question), _) => popup::short_question(question),
@@ -555,7 +580,7 @@ impl Page<'_> {
                 let end: String = filter.chars().skip(hidden).collect();
                 format!("/ {end}▏")
             }
-            (None, Some(notice)) => notice.clone(),
+            (None, Some(notice)) => notice.into(),
             (None, None) => self.in_short(),
         };
         clip(Line::from(text), area.width).render(row(area, 0), buf);
@@ -583,6 +608,7 @@ impl Page<'_> {
         let word = app.moment().map_or(Word::Unknown, |m| m.word(&Place::Test));
         let state = self.state_in_words(now, now.at).0;
         match now.phase {
+            _ if app.is_stale() => format!("{state} {figures}"),
             Phase::Warmup | Phase::Running if now.held.is_none() => {
                 format!("{} {figures}", word.text())
             }

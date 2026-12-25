@@ -1,15 +1,15 @@
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use netanvil_metrics::AggregateMetrics;
 use netanvil_types::{
-    HoldCommand, MetricsSnapshot, NetAnvilError, RateController, RateDecision, Result,
+    Counts, HoldCommand, MetricsSnapshot, MetricsSummary, NetAnvilError, RateController,
+    RateDecision, Result, SaturationInfo,
 };
 
 use crate::command::{TimerCommand, WorkerCommand, WorkerControl};
 use crate::control_loop::{ControlLoop, Signals};
 use crate::handle::{IoWorkerHandle, ThreadEvent};
-use crate::limits::Limits;
+use crate::limits::{next_in_cadence, Limits};
 use crate::progress;
 pub use crate::progress::ProgressUpdate;
 use crate::result::TestResult;
@@ -18,8 +18,8 @@ use crate::scheduler::is_valid_rate;
 use crate::threads::Threads;
 use crate::timer_thread::{SendPermit, TimerThreadHandle};
 
-/// How often to compare the results with the limits, if there are any. Workers
-/// report as often.
+/// How often to compare the counts with the limits, if there are any. Workers tell
+/// them as often.
 pub(crate) const LIMIT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A test takes longer than planned if its last request was sent late by more
@@ -47,14 +47,19 @@ pub struct Coordinator {
     timer_handle: TimerThreadHandle,
     /// How long workers wait for outstanding requests after the test.
     drain_timeout: Duration,
-    /// Everything since the last tick, for the rate controller.
+    /// Everything measured since the last tick. The total and the rate controller
+    /// get it with the tick, because merging histograms takes long.
     tick_aggregate: AggregateMetrics,
+    /// The same for the warmup, which only the rate controller gets.
+    tick_warmup: AggregateMetrics,
+    /// What each worker has counted since the end of the warmup, for the limits.
+    worker_counts: Vec<Counts>,
     /// Whether a worker has reported since the last tick.
     reported: bool,
     /// Everything since the end of the warmup, for the results.
     total_aggregate: AggregateMetrics,
-    /// Requests of which a worker has reported the outcome, including those of
-    /// the warmup.
+    /// Requests of which a worker has reported the outcome, without those of the
+    /// warmup.
     reported_requests: u64,
     test_duration: Duration,
     control_interval: Duration,
@@ -74,6 +79,8 @@ pub struct Coordinator {
     external_command_rx: Option<flume::Receiver<WorkerCommand>>,
     /// When an external Stop command was carried out.
     stopped: Option<Instant>,
+    /// Whether that was before the end of the load, so that some is missing.
+    cut_off: bool,
 }
 
 /// The number of dispatched requests whose outcome a snapshot reports.
@@ -104,22 +111,22 @@ impl Coordinator {
         let mut control = ControlLoop::default();
         control.start(rate_controller);
         let num_workers = io_workers.len();
+        let mut saturation =
+            SaturationDetector::new(num_workers, start_time, test_duration, control_interval);
+        saturation.set_cpus(io_workers.iter().map(|w| w.cpu.map(|cpu| cpu.0)).collect());
         Self {
             control,
             signals: Signals::default(),
             limits: Limits::default(),
             permit: None,
-            saturation: SaturationDetector::new(
-                num_workers,
-                start_time,
-                test_duration,
-                control_interval,
-            ),
+            saturation,
             threads: Threads::new(thread_events, num_workers + 1),
             io_workers,
             timer_handle,
             drain_timeout: Duration::ZERO,
             tick_aggregate: AggregateMetrics::new(),
+            tick_warmup: AggregateMetrics::new(),
+            worker_counts: vec![Counts::default(); num_workers],
             reported: false,
             total_aggregate: AggregateMetrics::new(),
             reported_requests: 0,
@@ -133,6 +140,7 @@ impl Coordinator {
             on_drain: None,
             external_command_rx: None,
             stopped: None,
+            cut_off: false,
         }
     }
 
@@ -203,8 +211,7 @@ impl Coordinator {
         &mut self,
         configs: Vec<netanvil_types::config::ResponseSignalConfig>,
     ) {
-        self.tick_aggregate.set_signal_configs(configs.clone());
-        self.total_aggregate.set_signal_configs(configs);
+        self.tick_aggregate.set_signal_configs(configs);
     }
 
     /// Set a pushed signal source, read each tick.
@@ -254,7 +261,7 @@ impl Coordinator {
         // `None` if the end is too far away to be represented.
         let end_time = self.start_time.checked_add(self.test_duration);
         let mut next_tick = self.start_time;
-        loop {
+        let ended_by_limit = loop {
             // Keep the cadence, but do not try to catch up on missed ticks.
             let now = Instant::now();
             next_tick += self.control_interval;
@@ -265,18 +272,17 @@ impl Coordinator {
                 self.wait_until(end_time.map_or(next_tick, |end| next_tick.min(end)))?;
             self.tick();
 
-            if limit_reached
-                || self.start_time.elapsed() >= self.test_duration
-                || self.limits.reached(&self.total_aggregate.counts())
-            {
+            let limit_reached = limit_reached || self.limits_reached();
+            if limit_reached || self.start_time.elapsed() >= self.test_duration {
                 // Too late to have cut anything off.
                 self.stopped = None;
-                break;
+                self.cut_off = false;
+                break limit_reached;
             }
             if self.stopped.is_some() {
-                break;
+                break false;
             }
-        }
+        };
 
         // Rates refer to the time during which measured requests were sent.
         // After a stop command, the timer has not sent any since it was handled.
@@ -296,18 +302,15 @@ impl Coordinator {
         if let Some(callback) = self.on_drain.take() {
             callback();
         }
-        let (timer, workers) = (&self.timer_handle, &self.io_workers);
-        let commands = self.external_command_rx.as_ref();
-        self.threads
-            .await_end(self.drain_timeout, commands, |command| {
-                // It is too late for all others.
-                let stop_now = matches!(command, WorkerCommand::StopNow);
-                if stop_now {
-                    tracing::info!("not waiting for outstanding requests any longer");
-                    abort(timer, workers);
-                }
-                stop_now
-            })?;
+        self.threads.expect_end(self.drain_timeout);
+        if ended_by_limit {
+            // The last tick only knew the snapshots so far. The workers send
+            // another one when they hear of the end.
+            self.saturation.stop(stopped_at);
+            self.await_end(Some(Instant::now() + LIMIT_CHECK_INTERVAL))?;
+            self.show_end_of_sending();
+        }
+        self.await_end(None)?;
         let stuck = self.threads.running();
         if stuck > 0 {
             tracing::error!(count = stuck, "threads did not stop in time");
@@ -315,10 +318,11 @@ impl Coordinator {
             abort(&self.timer_handle, &self.io_workers);
         }
         self.collect();
+        self.total_aggregate.merge_aggregate(&self.tick_aggregate);
         let stats = &self.timer_handle.stats;
         // Threads that are stuck do not report what they abandon. After an immediate
         // stop, a worker can also end before the timer thread sends its last requests.
-        let dispatched = stats.dispatched.load(Ordering::Relaxed);
+        let dispatched = stats.total_measured().dispatched;
         let unreported = dispatched.saturating_sub(self.reported_requests);
         self.total_aggregate.add_abandoned(unreported);
         let total = &self.total_aggregate;
@@ -349,6 +353,21 @@ impl Coordinator {
         Ok(result)
     }
 
+    /// Wait for the threads to end, or until `pause` if that is before.
+    fn await_end(&mut self, pause: Option<Instant>) -> Result<()> {
+        let (timer, workers) = (&self.timer_handle, &self.io_workers);
+        let commands = self.external_command_rx.as_ref();
+        self.threads.await_end(pause, commands, |command| {
+            // It is too late for all others.
+            let stop_now = matches!(command, WorkerCommand::StopNow);
+            if stop_now {
+                tracing::info!("not waiting for outstanding requests any longer");
+                abort(timer, workers);
+            }
+            stop_now
+        })
+    }
+
     /// How long requests were sent, including the warmup: until `stopped_at`, or
     /// until one more would have been due if no more were allowed. A worker that
     /// was behind has sent the rest after that.
@@ -364,7 +383,7 @@ impl Coordinator {
 
     fn what_is_missing(&mut self) -> Option<String> {
         let mut missing = Vec::new();
-        if self.stopped.is_some() {
+        if self.cut_off {
             missing.push("the test was stopped before its end".into());
         }
         let stuck = self.threads.running();
@@ -390,7 +409,8 @@ impl Coordinator {
         loop {
             let mut wake_at = deadline;
             if !self.limits.is_empty() {
-                wake_at = wake_at.min(Instant::now() + LIMIT_CHECK_INTERVAL);
+                let first = self.start_time + LIMIT_CHECK_INTERVAL;
+                wake_at = wake_at.min(next_in_cadence(first, LIMIT_CHECK_INTERVAL, Instant::now()));
             }
             if !self.warmup_ended {
                 wake_at = wake_at.min(self.measure_from);
@@ -421,7 +441,7 @@ impl Coordinator {
                 return Ok(false);
             }
             self.collect();
-            if self.limits.reached(&self.total_aggregate.counts()) {
+            if self.limits_reached() {
                 return Ok(true);
             }
         }
@@ -431,18 +451,29 @@ impl Coordinator {
         self.permit.as_ref().and_then(SendPermit::used_up_since)
     }
 
+    fn limits_reached(&self) -> bool {
+        let mut sum = Counts::default();
+        self.worker_counts.iter().for_each(|counts| sum += *counts);
+        self.limits.reached(&sum)
+    }
+
     /// Take what the workers have reported.
     fn collect(&mut self) {
         for (i, worker) in self.io_workers.iter().enumerate() {
             while let Ok(snapshot) = worker.metrics_rx.try_recv() {
-                self.tick_aggregate.merge(&snapshot);
-                if !snapshot.warmup {
-                    self.total_aggregate.merge(&snapshot);
+                match snapshot.warmup {
+                    true => self.tick_warmup.merge(&snapshot),
+                    false => {
+                        self.tick_aggregate.merge(&snapshot);
+                        self.reported_requests += outcomes(&snapshot);
+                    }
                 }
                 self.saturation.observe(i, &snapshot);
-                self.reported_requests += outcomes(&snapshot);
                 self.reported = true;
                 recycle(worker, snapshot);
+            }
+            if let Some(counts) = worker.counts_rx.try_iter().last() {
+                self.worker_counts[i] = counts;
             }
         }
         self.saturation.pause(self.used_up_since());
@@ -458,11 +489,7 @@ impl Coordinator {
             self.handle_external_command(command);
         }
 
-        self.collect();
-        let mut summary = self.tick_aggregate.to_summary();
-        let reported = std::mem::take(&mut self.reported);
-        summary.in_flight = reported.then(|| self.saturation.in_flight());
-        self.signals.add_to(&mut summary);
+        let summary = self.end_window();
 
         // What was due follows from the target of the past interval, not from
         // the new decision.
@@ -476,7 +503,39 @@ impl Coordinator {
             target_rps,
         );
         self.set_rate(target_rps, now);
+        self.show(summary, saturation, target_rps);
 
+        RateDecision { target_rps }
+    }
+
+    /// Like a tick, but the rate does not matter any more.
+    fn show_end_of_sending(&mut self) {
+        let summary = self.end_window();
+        let saturation = self.saturation.tick(
+            Instant::now(),
+            &self.tick_aggregate,
+            &self.total_aggregate,
+            &self.timer_handle.stats,
+            self.saturation.target,
+        );
+        self.show(summary, saturation, self.control.rate());
+    }
+
+    /// Collect what was measured since the last window ended.
+    fn end_window(&mut self) -> MetricsSummary {
+        self.collect();
+        self.total_aggregate.merge_aggregate(&self.tick_aggregate);
+        self.tick_aggregate.merge_aggregate(&self.tick_warmup);
+        self.tick_warmup.reset();
+        let mut summary = self.tick_aggregate.to_summary();
+        let reported = std::mem::take(&mut self.reported);
+        summary.in_flight = reported.then(|| self.saturation.in_flight());
+        self.signals.add_to(&mut summary);
+        summary
+    }
+
+    /// Tell everybody about the window, and begin the next one.
+    fn show(&mut self, summary: MetricsSummary, saturation: SaturationInfo, target_rps: f64) {
         let current_rps = self.saturation.request_rate();
         tracing::info!(
             tick_requests = summary.total_requests,
@@ -497,6 +556,7 @@ impl Coordinator {
             let elapsed = self.start_time.elapsed();
             callback(&ProgressUpdate {
                 elapsed,
+                measured: elapsed.saturating_sub(self.measure_from - self.start_time),
                 remaining: self.test_duration.saturating_sub(elapsed),
                 current_rps,
                 target_rps,
@@ -509,8 +569,6 @@ impl Coordinator {
                 packets: self.total_aggregate.packet_counters(),
             });
         }
-
-        RateDecision { target_rps }
     }
 
     pub(crate) fn handle_external_command(&mut self, command: WorkerCommand) {
@@ -543,13 +601,19 @@ impl Coordinator {
             WorkerCommand::UpdateMetadata(headers) => TimerCommand::UpdateMetadata(headers),
             WorkerCommand::Stop => {
                 let at = *self.stopped.get_or_insert_with(Instant::now);
+                self.cut_off = true;
                 for worker in &self.io_workers {
                     let _ = worker.control_tx.send(WorkerControl::AbandonLate);
                 }
                 TimerCommand::Stop { at }
             }
+            WorkerCommand::EndLoad => {
+                let at = *self.stopped.get_or_insert_with(Instant::now);
+                TimerCommand::Stop { at }
+            }
             WorkerCommand::StopNow => {
                 self.stopped.get_or_insert_with(Instant::now);
+                self.cut_off = true;
                 self.drain_timeout = Duration::ZERO;
                 abort(&self.timer_handle, &self.io_workers);
                 return;

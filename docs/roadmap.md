@@ -16,6 +16,8 @@ in the [archive](archive/README.md).
 - [x] Pass or fail criteria with exit codes
 - [x] Plugins in LuaJIT, Lua 5.4, Rhai and WASM with limits of time and memory, with tested examples
 - [x] Certificates for every service and client, with permissions for each kind of client
+- [x] Many workers: cheaper merging of histograms, and workers that drop more requests than
+  the others are named
 
 ## Being worked on
 
@@ -30,7 +32,6 @@ in the [archive](archive/README.md).
   - [ ] API documentation from the routes
 - [ ] One format of results for `test` and `leader`, in JSON and Prometheus
 - [x] Bodies of requests that are shared, not copied
-- [ ] Many workers: cheaper merging of histograms, and dropped requests shown for each worker
 
 ## Open
 

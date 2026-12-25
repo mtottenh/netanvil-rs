@@ -186,6 +186,13 @@ fn drops_are_visible_while_the_worker_is_still_stuck() {
     assert_eq!(all(&outcome.result), 40_000, "{:?}", outcome.result);
     let shown = outcome.shown_drops;
     assert!(shown > 5_000, "{shown}");
+    // The other one can only drop some if this machine is very busy.
+    let saturation = &outcome.result.saturation;
+    assert_eq!(saturation.workers_behind, Some(1), "{saturation:?}");
+    let worst = &saturation.worst_workers[0];
+    assert_eq!(worst.worker, 0);
+    assert_eq!(worst.requests_due, 20_000);
+    assert!(worst.backpressure_drops > 5_000, "{saturation:?}");
 }
 
 /// When the test stops is not known exactly, but the last request of the worker
@@ -216,6 +223,19 @@ fn a_stop_while_a_worker_is_stuck_loses_nothing() {
         }
         assert!(is_certain, "this machine is too busy to tell");
     }
+}
+
+#[test]
+fn a_stuck_worker_sends_the_rest_if_the_load_ended_elsewhere() {
+    let config = TestConfig {
+        drain_timeout: Some(60 * SECOND),
+        ..two_workers(400.0, 60 * SECOND)
+    };
+    let end = vec![(ms(1500), WorkerCommand::EndLoad)];
+    let result = run(config, Some((ms(500), ms(2000))), end).result;
+    assert_eq!((result.abandoned_requests, &result.incomplete), (0, &None));
+    // Everything until the end, also that of the worker that was stuck.
+    assert!(result.total_requests >= 550, "{result:?}");
 }
 
 #[test]

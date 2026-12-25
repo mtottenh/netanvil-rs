@@ -798,6 +798,43 @@ fn pages_are_not_of_the_same_origin_as_the_service() {
     assert!(!header.contains("allow-same-origin"));
     assert!(!header.to_lowercase().contains("access-control-allow"));
 
+    // The script can neither load nor send anything.
+    let (_, policy) = header.split_once("content-security-policy: ").unwrap();
+    let policy: Vec<_> = policy.lines().next().unwrap().split("; ").collect();
+    assert!(policy.contains(&"default-src 'none'"), "{policy:?}");
+    let (_, script) = page.split_once("src=\"").unwrap();
+    let (script, _) = script.split_once('"').unwrap();
+    let only_script = format!("script-src 'unsafe-inline' {script}");
+    assert!(policy.contains(&only_script.as_str()), "{policy:?}");
+    let others = policy.iter().filter(|part| part.contains("-src "));
+    let others: Vec<_> = others.filter(|part| **part != only_script).collect();
+    assert_eq!(
+        others,
+        [
+            &"default-src 'none'",
+            &"style-src 'unsafe-inline'",
+            &"img-src data:",
+            &"font-src data:"
+        ]
+    );
+    // Nor does it offer to.
+    let (_, settings) = page.split_once("data-configuration='").unwrap();
+    let (settings, _) = settings.split_once('\'').unwrap();
+    let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+    assert_eq!(
+        settings,
+        json!({
+            "agent": {"disabled": true},
+            "mcp": {"disabled": true},
+            "showDeveloperTools": "never",
+            "telemetry": false,
+            "withDefaultFonts": false,
+            "hideClientButton": true,
+            "hideTestRequestButton": true,
+            "documentDownloadType": "none",
+        })
+    );
+
     // Without an origin, there is no storage either, and the script needs one.
     let at = |text: &str| page.find(text).unwrap_or_else(|| panic!("no {text:?}"));
     let from_elsewhere = at("src=");
@@ -828,7 +865,7 @@ fn the_page_shows_texts_as_they_are() {
     documentation.info.description = Some("<!--".into());
     let page = crate::route::page("A service", &documentation);
     assert!(page.contains("<title>A service</title>"));
-    let (_, shown) = page.split_once("\"application/json\">").unwrap();
+    let (_, shown) = page.split_once("}'>").unwrap();
     let (shown, _) = shown.split_once("</script>").unwrap();
     let shown: serde_json::Value = serde_json::from_str(shown).unwrap();
     assert_eq!(shown, serde_json::to_value(documentation).unwrap());

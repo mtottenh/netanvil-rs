@@ -17,7 +17,7 @@ use utoipa::openapi::{
 use utoipa::{PartialSchema, ToSchema};
 
 use crate::answer::{ApiResponse, Refused};
-use crate::guard::{absent, admit, require, sandbox, Guard};
+use crate::guard::{absent, admit, require, sandbox, Guard, DOCS_SCRIPT};
 use crate::Permission;
 
 /// A handler together with its documentation, which also says its method and path.
@@ -240,6 +240,7 @@ pub(crate) fn page(title: &str, documentation: &OpenApi) -> String {
     let json = json.replace('<', "\\u003c");
     include_str!("docs.html")
         .replace("$title", title)
+        .replace("$script", DOCS_SCRIPT)
         .replace("$documentation", &json)
 }
 

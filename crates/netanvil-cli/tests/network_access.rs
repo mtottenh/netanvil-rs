@@ -936,8 +936,7 @@ fn a_service_describes_all_that_it_has() {
         assert_eq!(status, 200, "{name}: {page}");
         let (_, title) = page.split_once("<title>").unwrap();
         titles.push(title.split_once("</title>").unwrap().0.to_owned());
-        let (_, document) = page.split_once("application/json").unwrap();
-        let document = &document[document.find('{').unwrap()..];
+        let (_, document) = page.split_once("}'>").unwrap();
         let document = serde_json::Deserializer::from_str(document).into_iter::<Value>();
         let document = document.into_iter().next().unwrap().unwrap();
 

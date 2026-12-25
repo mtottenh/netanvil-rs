@@ -126,6 +126,10 @@ to get the old number, which was the number of CPUs minus 2.
   runner that kills after some seconds may need a shorter `--drain-timeout`.
 - **`agent` and `leader-server` end with 2 if a certificate is missing** or cannot be
   used, as the other commands do. It was 1.
+- **TLS handshakes can be shorter than with a program that was built from source in
+  between**, with rustls 0.23.48 or later. It offered the key exchange P-384 first,
+  which costs many servers more CPU time than X25519. Now X25519 is first again, as
+  in release 0.1.36.
 
 ### Names of delays
 

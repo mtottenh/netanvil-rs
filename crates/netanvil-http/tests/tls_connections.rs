@@ -4,7 +4,7 @@
 mod common;
 
 use std::io::{Read, Write};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use common::*;
 use netanvil_http::{HttpConfig, HttpExecutor, HttpExecutorFactory};
@@ -61,6 +61,44 @@ fn alpn_selects_the_protocol() {
     let server = hello_server(Some(certs.server(only_1)));
     let result = request_once(config(certs.client(), Http2), &server.url("https"));
     assert!(matches!(result.error, Some(ExecutionError::Tls(_))));
+}
+
+/// Most servers take the first one. This only looks at the offer, because a
+/// rustls server takes P-384 wherever it stands.
+#[test]
+fn key_exchanges_are_offered_in_the_usual_order() {
+    use rustls::NamedGroup::{secp256r1, secp384r1, X25519};
+    let certs = Certs::new();
+    let (offers, offered) = mpsc::channel();
+    let server = raw_server(move |_, mut tcp| {
+        let mut acceptor = rustls::server::Acceptor::default();
+        let hello = loop {
+            acceptor.read_tls(&mut tcp).unwrap();
+            if let Some(hello) = acceptor.accept().unwrap() {
+                break hello;
+            }
+        };
+        let groups = hello.client_hello().named_groups().unwrap().to_vec();
+        offers.send(groups).unwrap();
+    });
+    let url = format!("https://localhost:{}/", server.addr.port());
+    for cipher_list in [
+        None,
+        Some("TLS_AES_128_GCM_SHA256"),
+        Some("ECDHE-ECDSA-AES128-GCM-SHA256"),
+    ] {
+        let tls = TlsClientConfig {
+            cipher_list: cipher_list.map(Into::into),
+            ..certs.client()
+        };
+        // Fails, as the server only looks at the offer and hangs up.
+        request_once(config(tls, HttpVersion::Http1), &url);
+        assert_eq!(
+            offered.try_recv().unwrap(),
+            [X25519, secp256r1, secp384r1],
+            "{cipher_list:?}"
+        );
+    }
 }
 
 #[test]

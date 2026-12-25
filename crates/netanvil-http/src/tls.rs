@@ -5,7 +5,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::ring::{default_provider, kx_group};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 
@@ -26,17 +27,14 @@ pub fn build_tls_config(
     http_version: HttpVersion,
 ) -> Result<ClientConfig, BoxError> {
     // --- Crypto provider (with optional cipher filtering) ---
-    let provider = if let Some(ref cipher_str) = config.cipher_list {
-        let mut provider = default_provider();
+    let mut provider = crypto_provider();
+    if let Some(ref cipher_str) = config.cipher_list {
         provider.cipher_suites = filter_cipher_suites(&provider.cipher_suites, cipher_str)?;
-        Arc::new(provider)
-    } else {
-        Arc::new(default_provider())
-    };
+    }
 
     // --- ClientConfig with verification ---
-    let builder =
-        ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?;
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()?;
 
     let builder_with_roots = if config.verify_server {
         let root_store = build_root_store(config)?;
@@ -82,6 +80,17 @@ pub fn build_tls_config(
     };
 
     Ok(client_config)
+}
+
+/// Offers key exchanges in the order that most clients use, because most servers
+/// take the first one. That of rustls starts with P-384, with which a server on
+/// OpenSSL 3.0 needs three times the CPU time per connection, so it would look
+/// slower than it is.
+fn crypto_provider() -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ..default_provider()
+    }
 }
 
 fn parse_certs(what: &str, pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, BoxError> {

@@ -139,8 +139,9 @@ The *--target-* files are read by the command that starts the test and sent to
 the agents with it. Those connections are always encrypted.
 
 TLS connections to targets use TLS 1.2 or 1.3 with ECDHE key exchange and
-AES-GCM or ChaCha20-Poly1305. Targets that only offer TLS 1.0 or 1.1, CBC cipher
-suites, or key exchange without ECDHE (RSA or DHE) cannot be tested: the
+AES-GCM or ChaCha20-Poly1305. For the key exchange, they offer X25519 first, then
+P-256 and P-384, like most clients. Targets that only offer TLS 1.0 or 1.1, CBC
+cipher suites, or key exchange without ECDHE (RSA or DHE) cannot be tested: the
 handshake fails.
 
 *--error-threshold* _CODE_

@@ -165,8 +165,8 @@ short, or that only some of the threads had, can be missing there.
 	Agents of a *leader* that stands still go on for some seconds. Then they end the
 	test, and it has failed.
 
-What changes the test does so for all of it, also on the screen of an agent. With
-agents, a rate that is held applies to them within 3 seconds.
+What changes the test does so for all of it, also on the screen of an agent, and at
+once. The figures show it with the next interval.
 
 # CTRL-C
 

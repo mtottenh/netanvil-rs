@@ -10,9 +10,7 @@ use crate::ca::is_same_ca;
 use crate::certificate::{Details, Draft};
 use crate::files::{self, Rule, Step};
 use crate::keys::{one, PrivateKey};
-use crate::tls::{
-    certificates, is_of_another_ca, parse, without_mark, Trust, TrustedCa, LISTS, LOCK,
-};
+use crate::tls::{certificates, is_of_another_ca, without_mark, Trust, TrustedCa, LISTS, LOCK};
 use crate::{Address, Ca, Error, Files, List, Number, Revoked};
 
 /// Where the directory can be. The first one that exists is used, never several
@@ -459,10 +457,10 @@ impl Dir {
         let mut all = vec![list.clone()];
         if files::exists(&of_machine)? {
             // This machine can trust other CAs as well.
-            let ca = parse(ca.certificate())?;
             let present = List::all(&files::read(&of_machine, Rule::Trusted)?);
             for other in present.map_err(Error::file(&of_machine))? {
-                if !other.is_signed_by(&ca).map_err(Error::file(&of_machine))? {
+                let is_of_this_ca = other.is_signed_by(ca.certificate());
+                if !is_of_this_ca.map_err(Error::file(&of_machine))? {
                     all.push(other);
                 }
             }

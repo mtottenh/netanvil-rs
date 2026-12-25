@@ -27,8 +27,7 @@ plugin does not return: then it waits for the time limits of the plugin. The fir
 one has no effect if the test is ending already, for whatever reason.
 
 A test that was started by hand, with *POST /test/start*, can be changed while it
-sends requests. The endpoints are those of the control API of *netanvil-cli-test*(1).
-Without such a test, they are refused with status 409.
+sends requests, see *HTTP API*.
 
 Every test ends at once, without waiting for anything, if the certificate with which
 somebody controls it is revoked or ends, unless the leader has shown a new one.
@@ -136,7 +135,9 @@ request is checked against the present ones. The agent warns when it is time for
 next certificate, see *RENEWAL* in *netanvil-cli-certs*(1).
 
 Leaders bring their list of revoked certificates. If it is newer and the CA has signed it,
-the agent goes by it and writes it into _crl.pem_. It also tells its leaders which of them
+the agent goes by it and writes it into _crl.pem_. A list of a CA between one in _ca.crt_ and
+the certificates only comes from a leader if a CA in _ca.crt_ has signed that one itself, see
+_crl.pem_ under *FILES* in *netanvil-cli-certs*(1). It also tells its leaders which of them
 has used it last, see *REVOKING* in *netanvil-cli-certs*(1). All uses are in its log.
 
 An agent that can read a private key other than its own, such as that of a leader or of the
@@ -157,6 +158,24 @@ CA, refuses every test with a plugin, see *AN AGENT BESIDE A LEADER* in
 	Comma-separated list of host names. Web pages from these hosts may use the
 	agent from the browser of somebody with a certificate for it. All others
 	are refused.
+
+# HTTP API
+
+An agent has all endpoints of the control API of *netanvil-cli-test*(1). If there is no
+test, those that change one are refused with status 409. For a test of a leader, all of
+them are but *POST /stop*. In addition, there are:
+
+- *GET /info* -- what the agent is and what it is doing. The _state_ is _Idle_, _Running_,
+  _Completed_ or _Failed_.
+- *POST /test/start* -- start a test. The body is described in
+  *netanvil-cli-leader-server*(1). The answer comes when the test runs.
+- *GET /test/result* -- the result of the last test.
+- *GET /docs* -- a page for the browser about all endpoints, with the fields of most
+  bodies and answers.
+- *POST /cluster/prepare*, *POST /cluster/start*, *POST /cluster/rate*,
+  *POST /cluster/report*, *POST /cluster/stop*, *POST /cluster/result*,
+  *POST /cluster/revoked* -- the commands of a leader. They can change with every
+  release.
 
 # METRICS OPTIONS
 

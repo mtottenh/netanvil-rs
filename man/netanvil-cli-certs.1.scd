@@ -354,9 +354,11 @@ _crl.pem_
 	newer one.
 
 	If there are other CAs between one of these and its certificates, add their lists
-	to this file yourself. A leader passes on those of the CAs that are in its own
-	certificate file. Lists that are only for some of the certificates of a CA have to
-	be on each machine.
+	to this file yourself, for example with *cat J.crl >> crl.pem*: *install* only
+	takes lists of the CAs in _ca.crt_. A leader passes on those of the CAs that are
+	in its own certificate file, and an agent takes those of the CAs that one in
+	_ca.crt_ has signed itself. Lists of CAs further below, and lists that are only
+	for some of the certificates of a CA, have to be on each machine.
 
 _ca/_
 	The CA itself, on one machine only: its key _ca.key_, its certificate, its

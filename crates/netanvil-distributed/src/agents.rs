@@ -145,7 +145,9 @@ pub(crate) async fn share_lists(
     limit: Duration,
 ) -> Option<String> {
     let (own, lists) = client.revocation_lists();
-    differing(&own, theirs).next()?;
+    if differing(&own, theirs).next().is_none() {
+        return without_list(&own, theirs);
+    }
     let request = RevokedRequest { test, lists };
     let answer = within(limit, client.revoke(addr, &request)).await;
     let checked = answer.and_then(|answer| match answer.check() {
@@ -163,7 +165,7 @@ pub(crate) async fn share_lists(
     }
     let Some((own, theirs)) = differing(&own, theirs).next() else {
         tracing::info!("the agent at {addr} has got the list of revoked certificates");
-        return None;
+        return without_list(&own, theirs);
     };
     if theirs.number.is_none() {
         return Some(format!(
@@ -184,6 +186,20 @@ pub(crate) async fn share_lists(
         printable(&own.ca),
         describe(theirs),
         describe(own)
+    ))
+}
+
+/// What to say if neither has a list of a CA that both go by: then nobody can revoke
+/// anything of it.
+fn without_list(own: &[RevocationList], theirs: &[RevocationList]) -> Option<String> {
+    let has_none = |list: &RevocationList, ca: &str| list.ca == ca && list.number.is_none();
+    let mut missing = theirs.iter().filter(|theirs| theirs.number.is_none());
+    let missing = missing.find(|theirs| own.iter().any(|own| has_none(own, &theirs.ca)))?;
+    Some(format!(
+        "has no list of what the CA {} has revoked, and this leader has none either. So it \
+         accepts every certificate of this CA, also those that have been revoked. Put the newest \
+         list of this CA into the crl.pem of this leader, which passes it on",
+        printable(&missing.ca)
     ))
 }
 

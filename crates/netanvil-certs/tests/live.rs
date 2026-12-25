@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use common::*;
-use netanvil_certs::{Ca, ClientFiles, Clock, Lifetime, Notice, Scope, ServerFiles};
+use netanvil_certs::{Ca, ClientFiles, Clock, Files, Lifetime, Notice, Scope, ServerFiles};
 use netanvil_serve::{ClientTls, Kind, RevocationList, Serial, ServerTls};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams,
     CrlDistributionPoint, CrlIssuingDistributionPoint, CrlScope, DnType, ExtendedKeyUsagePurpose,
-    IsCa, KeyPair, KeyUsagePurpose, RevokedCertParams, SanType,
+    IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose, RevokedCertParams, SanType,
 };
 use rustls::pki_types::CertificateDer;
 use tracing::Level;
@@ -147,6 +147,23 @@ fn ca_below(
     change(&mut below);
     let key = KeyPair::generate().unwrap();
     (below.signed_by(&key, ca, ca_key).unwrap(), key)
+}
+
+/// A certificate of a leader that this CA has signed, with the number 7.
+fn leader_of(ca: &(Certificate, KeyPair)) -> CertificateDer<'static> {
+    leader_numbered(ca, 7)
+}
+
+fn leader_numbered((ca, key): &(Certificate, KeyPair), number: u64) -> CertificateDer<'static> {
+    let mut own = CertificateParams::new(["localhost".into()]).unwrap();
+    let mark = "netanvil:leader:x".try_into().unwrap();
+    own.subject_alt_names.push(SanType::URI(mark));
+    own.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    own.serial_number = Some(number.into());
+    let own = own
+        .signed_by(&KeyPair::generate().unwrap(), ca, key)
+        .unwrap();
+    own.der().clone()
 }
 
 /// What the agent sees of the client, and the client of the agent.
@@ -437,7 +454,13 @@ fn a_ca_between_without_a_list_is_named() {
             }
         }
     }
-    let of_between = list(&between, &key, (1, now()), None);
+    // Again every day, as it is easy to miss.
+    cluster.wait(DAY);
+    for notices in [agent.refresh(), leader.refresh()] {
+        let expected = ["no list of the CA", "\"CN=between\"", "Add its newest list"];
+        assert_one(&notices, Level::WARN, &expected);
+    }
+    let of_between = list(&between, &key, (1, cluster.now()), None);
     fs::write(cluster.crl(), cluster.lists() + &of_between).unwrap();
     let agent = cluster.agent();
     talk(&cluster.leader(), &agent).unwrap();
@@ -568,6 +591,49 @@ fn cas_with_the_same_name_do_not_revoke_for_each_other() {
             let accepted = [&first, &second].map(|shown| agent.check(shown).is_ok());
             assert_eq!(accepted, good, "{lists}");
         }
+    }
+}
+
+/// The same for a CA between in the own certificate file, before anybody has shown it in a
+/// connection, whether the own certificate needs it or not. A newer list in the file counts.
+#[test]
+fn a_service_does_not_go_back_to_an_older_list_of_a_ca_in_its_own_file() {
+    for needs_it in [true, false] {
+        let cluster = Cluster::new();
+        let of_root = cluster.lists();
+        let (between, shown, revoked) = if needs_it {
+            let between = cluster.with_ca_between();
+            let shown = [cluster.machine.own(Kind::Leader), between.0.der().clone()];
+            (between, shown, 2)
+        } else {
+            // As in a file with all CAs of a company.
+            let root = cluster.machine.stolen();
+            let between = ca_below(&root, "between", |_| {});
+            cluster.replace_certificates(&root.0, &root.1, &between.0.pem());
+            let shown = [leader_of(&between), between.0.der().clone()];
+            (between, shown, 7)
+        };
+        let [first, second, third] = [(1, None), (2, Some(revoked)), (3, None)]
+            .map(|(number, revoked)| list(&between.0, &between.1, (number, now()), revoked));
+        fs::write(cluster.crl(), of_root.clone() + &second).unwrap();
+        let agent = cluster.agent();
+        fs::write(cluster.crl(), of_root.clone() + &first).unwrap();
+        let expected = [
+            "has been replaced by number 1",
+            "number 2, which is in use here",
+        ];
+        assert_one(&agent.refresh(), Level::WARN, &expected);
+        let refused = Err("your certificate has been revoked".to_string());
+        assert_eq!(agent.check(&shown), refused, "{needs_it}");
+        let lists = cluster.lists();
+        assert!(
+            lists.contains(&second) && !lists.contains(&first),
+            "{lists}"
+        );
+        fs::write(cluster.crl(), of_root + &third).unwrap();
+        assert_eq!(problems(&agent.refresh()), Vec::<&str>::new());
+        assert_eq!(agent.check(&shown), Ok(()));
+        assert_eq!(cluster.agent().check(&shown), Ok(()));
     }
 }
 
@@ -1133,8 +1199,6 @@ fn an_agent_does_not_go_by_any_list_that_somebody_brings() {
     let present = list(&between, &key, (5, now()), None);
     let scoped = |scope| with_scope(&between, &key, 6, scope, Some(2));
     let scoped_of_root = with_scope(&root.0, &root.1, 9, CrlScope::UserCertsOnly, None);
-    let huge = huge_list(&between, &key, 6);
-    assert!((512 * 1024..1024 * 1024).contains(&huge.len()));
     let signed_by = |key: &KeyPair| list(&between, key, (6, now()), Some(2));
     let good = signed_by(&key);
     let shown = [cluster.machine.own(Kind::Leader), between.der().clone()];
@@ -1163,8 +1227,6 @@ fn an_agent_does_not_go_by_any_list_that_somebody_brings() {
             &shown,
         ),
         ("of a trusted CA, only for some", scoped_of_root, &shown),
-        // There would be no room for a list that revokes this CA.
-        ("huge", huge, &shown),
         ("from somebody else", good.clone(), &somebody),
     ] {
         for present in [&present, &String::new()] {
@@ -1312,8 +1374,11 @@ fn a_ca_without_a_list_warns_that_nothing_is_revoked() {
     talk(&cluster.leader(), &agent).unwrap();
     let expected = ["there is no list of the CA", "still accepted"];
     assert_one(&agent.refresh(), Level::WARN, &expected);
-    cluster.wait(2 * DAY);
+    // Again every day, as it is easy to miss.
+    cluster.wait(DAY - MINUTE);
     assert_eq!(agent.refresh(), []);
+    cluster.wait(MINUTE);
+    assert_one(&agent.refresh(), Level::WARN, &expected);
     fs::write(cluster.crl(), list).unwrap();
     assert_eq!(problems(&agent.refresh()), Vec::<&str>::new());
 }
@@ -1369,17 +1434,322 @@ fn with_scope(
     list.signed_by(ca, key).unwrap().pem().unwrap()
 }
 
-/// One that fills more than half of the file.
-fn huge_list(ca: &Certificate, key: &KeyPair, number: u64) -> String {
+/// One with this many certificates, among them that of [`leader_of`].
+fn long_list((ca, key): &(Certificate, KeyPair), number: u64, revoked: u64) -> String {
+    let others = (1_000_000..1_000_000 + revoked - 1).map(revoke);
     let list = CertificateRevocationListParams {
         this_update: now().into(),
         next_update: (now() + DAY).into(),
         crl_number: number.into(),
         issuing_distribution_point: None,
-        revoked_certs: (1..20_000).map(revoke).collect(),
+        revoked_certs: others.chain([revoke(7)]).collect(),
         key_identifier_method: ca.params().key_identifier_method.clone(),
     };
     list.signed_by(ca, key).unwrap().pem().unwrap()
+}
+
+/// Whoever has the key of a CA between can make other CAs with any name, and lists that
+/// say anything about their CA. Only the key that has signed a list says whose it is.
+#[test]
+fn nobody_can_push_the_list_of_another_ca_out_of_the_file() {
+    let cluster = Cluster::new();
+    let root = cluster.machine.stolen();
+    let between = cluster.with_ca_between();
+    let against_leader = list(&between.0, &between.1, (5, now()), Some(2));
+    let genuine = cluster.lists() + &against_leader;
+    let shown = [cluster.machine.own(Kind::Leader), between.0.der().clone()];
+    let revoked = Err("your certificate has been revoked".to_string());
+    // One that the trusted CA has signed for somebody else, and one below it, which have
+    // the name of the CA between.
+    let (evil, beside) = (
+        ca_below(&root, "evil", |_| {}),
+        ca_below(&root, "between", |_| {}),
+    );
+    let below = ca_below(&evil, "between", |_| {});
+    for (signer, way) in [
+        (&below, vec![below.0.der().clone(), evil.0.der().clone()]),
+        (&beside, vec![beside.0.der().clone()]),
+    ] {
+        let forged = CertificateRevocationListParams {
+            this_update: now().into(),
+            next_update: (now() + DAY).into(),
+            crl_number: 1_000_000u64.into(),
+            issuing_distribution_point: None,
+            revoked_certs: Vec::new(),
+            key_identifier_method: KeyIdMethod::PreSpecified(between.0.key_identifier()),
+        };
+        let forged = forged
+            .signed_by(&signer.0, &signer.1)
+            .unwrap()
+            .pem()
+            .unwrap();
+        let thief = [&[leader_of(signer)][..], &way].concat();
+        for lists in [genuine.clone(), genuine.clone() + &forged] {
+            fs::write(cluster.crl(), &lists).unwrap();
+            let agent = cluster.agent();
+            assert_eq!(agent.check(&shown), revoked);
+            agent.take(&forged, &thief).unwrap();
+            for agent in [agent.clone(), cluster.agent()] {
+                assert_eq!(agent.check(&shown), revoked);
+                agent.refresh();
+                assert_eq!(agent.check(&shown), revoked);
+                assert!(cluster.lists().contains(&against_leader));
+            }
+            // A newer one of the CA between goes into the file, not only into use.
+            let newer = list(&between.0, &between.1, (6, now()), Some(2));
+            let leader = [leader_of(&between), between.0.der().clone()];
+            assert_ne!(agent.take(&newer, &leader), Ok(vec![]));
+            assert!(cluster.lists().contains(&newer));
+            assert_eq!(cluster.agent().check(&shown), revoked);
+        }
+    }
+}
+
+/// Another trusted CA with the same name has not signed the certificate, which says less
+/// than that it is revoked.
+#[test]
+fn a_revoked_certificate_is_called_so_beside_a_ca_of_the_same_name() {
+    let cluster = Cluster::new();
+    let root = cluster.machine.stolen();
+    let twin = root.0.params().clone();
+    let twin = twin.self_signed(&KeyPair::generate().unwrap()).unwrap();
+    cluster.revoke(&cluster.serial(Kind::Leader));
+    let trusted = fs::read_to_string(cluster.machine.dir.trusted()).unwrap();
+    let shown = [cluster.machine.own(Kind::Leader)];
+    for cas in [trusted.clone() + &twin.pem(), twin.pem() + &trusted] {
+        fs::write(cluster.machine.dir.trusted(), cas).unwrap();
+        let refused = Err("your certificate has been revoked".to_string());
+        assert_eq!(cluster.agent().check(&shown), refused);
+    }
+}
+
+/// A CA can get another key under its old name. Lists of other programs often do not say
+/// which key has signed them, and each of them is needed for what its key has signed.
+#[test]
+fn the_lists_of_two_cas_with_the_same_name_are_both_kept() {
+    let cluster = Cluster::new();
+    let root = cluster.machine.stolen();
+    let of_root = cluster.lists();
+    let [old, new] = [(); 2].map(|()| ca_below(&root, "same", |_| {}));
+    cluster.replace_certificates(&old.0, &old.1, &old.0.pem());
+    let dirs = [&old, &new].map(|(ca, key)| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("ca.crt"), ca.pem()).unwrap();
+        fs::write(dir.path().join("ca.key"), key.serialize_pem()).unwrap();
+        dir
+    });
+    // The new one goes on from where the old one was.
+    fs::write(dirs[1].path().join("crlnumber"), "2000\n").unwrap();
+    let without_key = |dir: &tempfile::TempDir, serial: &Serial| {
+        list_of_openssl(dir.path(), "sha256", "", serial)
+    };
+    let against_leader = without_key(&dirs[0], &cluster.serial(Kind::Leader));
+    let of_new = without_key(&dirs[1], &Serial::from_bytes(&[3]));
+    let shown = [cluster.machine.own(Kind::Leader), old.0.der().clone()];
+    let leader_of_new = [leader_of(&new), new.0.der().clone()];
+    let revoked = Err("your certificate has been revoked".to_string());
+    for lists in [[&against_leader, &of_new], [&of_new, &against_leader]] {
+        let [first, second] = lists.map(String::as_str);
+        fs::write(cluster.crl(), of_root.clone() + first + second).unwrap();
+        let agent = cluster.agent();
+        assert_eq!(agent.check(&shown), revoked);
+        fs::write(cluster.crl(), of_root.clone() + second + first).unwrap();
+        assert_eq!(problems(&agent.refresh()), Vec::<&str>::new());
+        assert_eq!(agent.check(&shown), revoked);
+        // A newer one of the new CA replaces only its own.
+        let newer = without_key(&dirs[1], &Serial::from_bytes(&[4]));
+        assert_ne!(agent.take(&newer, &leader_of_new), Ok(vec![]));
+        assert_eq!(agent.check(&shown), revoked);
+        let lists = cluster.lists();
+        assert!(
+            lists.contains(&against_leader) && lists.contains(&newer),
+            "{lists}"
+        );
+        assert!(!lists.contains(&of_new), "{lists}");
+        assert_eq!(cluster.agent().check(&shown), revoked);
+    }
+}
+
+/// The same number in the list of another CA with the same name is that of another
+/// certificate.
+#[test]
+fn a_ca_of_the_same_name_does_not_revoke_the_own_certificate() {
+    let cluster = Cluster::new();
+    let root = cluster.machine.stolen();
+    let [own, other] = [(); 2].map(|()| ca_below(&root, "same", |_| {}));
+    cluster.replace_certificates(&own.0, &own.1, &own.0.pem());
+    assert_eq!(cluster.serial(Kind::Agent), Serial::from_bytes(&[1]));
+    let of_root = cluster.lists();
+    fs::write(
+        cluster.crl(),
+        of_root.clone() + &list(&other.0, &other.1, (1, now()), Some(1)),
+    )
+    .unwrap();
+    let agent = cluster.agent();
+    assert_eq!(problems(&agent.refresh()), Vec::<&str>::new());
+    fs::write(
+        cluster.crl(),
+        of_root + &list(&own.0, &own.1, (1, now()), Some(1)),
+    )
+    .unwrap();
+    assert_one(&agent.refresh(), Level::ERROR, &["has been revoked"]);
+    let files = cluster.machine.dir.files(Kind::Agent);
+    assert!(files.server(Kind::Agent, cluster.clock()).is_err());
+}
+
+/// A program that writes the file every day replaces the list of a CA that nobody has
+/// shown here yet. Once somebody has, a service knows which one is newer.
+#[test]
+fn whoever_writes_the_file_decides_about_lists_of_cas_that_nobody_has_shown() {
+    let cluster = Cluster::new();
+    let root = cluster.machine.stolen();
+    let of_root = cluster.lists();
+    let other = ca_below(&root, "other", |_| {});
+    let lists: Vec<_> = (1..=3)
+        .map(|n| list(&other.0, &other.1, (n, now()), Some(n + 10)))
+        .collect();
+    fs::write(cluster.crl(), of_root.clone() + &lists[0]).unwrap();
+    let agent = cluster.agent();
+    for list in [&lists[1], &lists[2], &String::new(), &lists[2]] {
+        fs::write(cluster.crl(), of_root.clone() + list).unwrap();
+        assert_eq!(problems(&agent.refresh()), Vec::<&str>::new());
+        assert_eq!(cluster.lists(), of_root.clone() + list);
+    }
+    assert_eq!(
+        agent.check(&[leader_of(&other), other.0.der().clone()]),
+        Ok(())
+    );
+    fs::write(cluster.crl(), of_root.clone() + &lists[0]).unwrap();
+    let expected = [
+        "the list of the CA \"CN=other\"",
+        "has been replaced by number 1",
+        "number 3, which is in use",
+    ];
+    assert_one(&agent.refresh(), Level::WARN, &expected);
+    assert_eq!(cluster.lists(), of_root + &lists[2]);
+}
+
+/// Whoever has the key of a CA between can make as many others below it as he likes. So
+/// only lists of CAs that a trusted one has signed itself come from others.
+#[test]
+fn lists_of_cas_further_below_have_to_be_in_the_file() {
+    let cluster = Cluster::new();
+    let root = cluster.machine.stolen();
+    let upper = ca_below(&root, "upper", |_| {});
+    let lower = ca_below(&upper, "lower", |_| {});
+    cluster.replace_certificates(&lower.0, &lower.1, &(lower.0.pem() + &upper.0.pem()));
+    let shown = [
+        cluster.machine.own(Kind::Leader),
+        lower.0.der().clone(),
+        upper.0.der().clone(),
+    ];
+    let agent = cluster.agent();
+    assert_eq!(agent.check(&shown), Ok(()));
+    let against_leader = list(&lower.0, &lower.1, (1, now()), Some(2));
+    assert_eq!(agent.take(&against_leader, &shown), Ok(vec![]));
+    assert_eq!(agent.check(&shown), Ok(()));
+    let notices = agent.refresh();
+    let about_lower = problems(&notices)
+        .into_iter()
+        .find(|text| text.contains("\"CN=lower\""));
+    let about_lower = about_lower.unwrap_or_else(|| panic!("{notices:?}"));
+    assert!(
+        about_lower.contains("Add its newest list to"),
+        "{about_lower}"
+    );
+    assert_ne!(
+        agent.take(&list(&upper.0, &upper.1, (1, now()), None), &shown),
+        Ok(vec![])
+    );
+    fs::write(cluster.crl(), cluster.lists() + &against_leader).unwrap();
+    agent.refresh();
+    let error = agent.check(&shown).unwrap_err();
+    assert_eq!(error, "your certificate has been revoked");
+}
+
+/// Each CA that a trusted one has signed has room for one list of its own, and all of them
+/// together for half of the file. Then a list that revokes one of them still counts. That
+/// of a revoked CA takes no room any more, but stays: the CA can have another certificate
+/// with the same key.
+#[test]
+fn lists_of_cas_between_have_room_of_their_own() {
+    let cluster = Cluster::new();
+    let root = cluster.machine.stolen();
+    let cas: Vec<_> = (0..5u64)
+        .map(|n| {
+            let number = |params: &mut CertificateParams| {
+                params.serial_number = Some((40 + n).into());
+            };
+            ca_below(&root, &format!("ca{n}"), number)
+        })
+        .collect();
+    let shown: Vec<_> = cas
+        .iter()
+        .map(|ca| vec![leader_of(ca), ca.0.der().clone()])
+        .collect();
+    // Another CA with the name of the root has revoked nothing of it.
+    let twin_key = KeyPair::generate().unwrap();
+    let twin = root.0.params().clone().self_signed(&twin_key).unwrap();
+    let trusted = cluster.machine.dir.trusted();
+    fs::write(
+        &trusted,
+        fs::read_to_string(&trusted).unwrap() + &twin.pem(),
+    )
+    .unwrap();
+    let of_twin = list(&twin, &twin_key, (1, now()), Some(41));
+    fs::write(cluster.crl(), cluster.lists() + &of_twin).unwrap();
+    let agent = cluster.agent();
+    let about = |notices: &[Notice], part: &str| {
+        let about = notices.iter().filter(|notice| notice.text.contains(part));
+        about
+            .map(|notice| (notice.level, notice.text.clone()))
+            .collect::<Vec<_>>()
+    };
+    let (for_one, for_all) = (Files::ROOM_FOR_ONE_CA, Files::ROOM_FOR_CAS_BETWEEN);
+    let huge = long_list(&cas[0], 1, 5_000);
+    assert!(huge.len() > for_one);
+    let notices = agent.take(&huge, &shown[0]).unwrap();
+    let [(level, text)] = &about(&notices, "does not count here")[..] else {
+        panic!("{notices:?}");
+    };
+    assert_eq!(*level, Level::WARN);
+    let room = format!("there is only room for {for_one}");
+    for part in ["\"CN=ca0\"", &room, "Add the list to"] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert_eq!(agent.check(&shown[0]), Ok(()));
+    let long: Vec<_> = cas.iter().map(|ca| long_list(ca, 2, 4_200)).collect();
+    assert!((4 * long[0].len()..5 * long[0].len()).contains(&for_all));
+    for (list, shown) in long.iter().zip(&shown).take(4) {
+        assert!(list.len() < for_one);
+        agent.take(list, shown).unwrap();
+        assert!(agent.check(shown).is_err());
+    }
+    let notices = agent.take(&long[4], &shown[4]).unwrap();
+    let [(_, text)] = &about(&notices, "does not count here")[..] else {
+        panic!("{notices:?}");
+    };
+    let room = format!("there is only room for {for_all}");
+    assert!(text.contains(&room), "{text}");
+    assert_eq!(agent.check(&shown[4]), Ok(()));
+    // Not again on the same day.
+    let notices = agent.take(&long[4], &shown[4]).unwrap();
+    assert_eq!(about(&notices, "does not count here"), []);
+    cluster.revoke(&Serial::read(cas[0].0.der()).unwrap());
+    agent.refresh();
+    agent.take(&long[4], &shown[4]).unwrap();
+    assert!(agent.check(&shown[4]).is_err());
+    let lists = cluster.lists();
+    assert!(lists.contains(&long[0]) && lists.contains(&long[4]));
+    // The same key can be in another certificate of the CA, and its list still counts.
+    let mut again = CertificateParams::default();
+    again.distinguished_name.push(DnType::CommonName, "ca0");
+    again.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    again.serial_number = Some(1_000u64.into());
+    let again = again.signed_by(&cas[0].1, &root.0, &root.1).unwrap();
+    let with_again = |number| [leader_numbered(&cas[0], number), again.der().clone()];
+    assert!(agent.check(&with_again(7)).is_err());
+    assert_eq!(agent.check(&with_again(8)), Ok(()));
 }
 
 /// A list that has the name of the CA, but this one has not signed it.

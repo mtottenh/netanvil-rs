@@ -913,6 +913,11 @@ Besides, there can be ports with less on them:
 - *health* (`--health-listen` of `agent` and `leader-server`): only `GET /health`, over
   plain HTTP and for everybody, for load balancers and Kubernetes.
 
+A route is a handler together with its documentation (`route!` in `netanvil-serve`).
+Method and path come from there, so a handler without `#[utoipa::path]` cannot be added.
+`GET /docs` of every service is made from the routes that it has, with the permission that
+each of them needs. A test looks for each route in the manual pages.
+
 The endpoints for a running test are written once, in `netanvil_api::control`. Each
 server of a single test only says which one they are about (`trait Controls`), so they
 behave the same at a local test and at an agent:
@@ -1148,9 +1153,14 @@ traits (`ServerTls`, `ClientTls`) that always give what counts now:
 - An older list than the one in use is not taken over. What it lacks would be accepted
   again. The newer one is written into the file instead.
 - If an error in the program ends all this, a service refuses everybody until it is started
-  again. Otherwise nobody would notice what is revoked from then on. The same if it could not
-  read its files to the end for 2 minutes, as with a disk that does not answer, until it can.
-  As no certificate counts then, a running test ends on an agent.
+  again. Otherwise nobody would notice what is revoked from then on. The same while a look at
+  its files has not ended for 2 minutes, as with a disk that does not answer, until it ends.
+  Only the time since a look began counts, so a pause of the whole program counts only if it
+  comes in the middle of a look, which takes a few milliseconds. The log has one ERROR when
+  this begins, for each look. As no certificate counts then, a running test ends on an agent.
+  A leader goes on with its running test, but the API of a daemon refuses everybody as well,
+  so nobody can cancel the test there: only on each agent, with `POST /stop` and the
+  certificate of a leader.
 
 A test does not begin if the certificate of the leader or of an agent ends before it does,
 unless no certificate lasts that long. Then there is a warning with the date. A daemon does
@@ -1168,25 +1178,38 @@ with a warning: it would help nobody if all agents stood still because of a forg
 In a company, there can be other CAs between the one in `ca.crt` and a certificate. Each of
 them counts for itself. If there is a list of a CA, it has to have an answer about what this
 CA has signed on the way to the certificate, and that must not be revoked. Without a list,
-nobody can know, so whatever the CA has signed is accepted, with a warning about this CA.
-So no list locks out what another CA has signed. `webpki` checks both, for one way after the
-other from the certificate to a trusted CA. Only `netanvil-certs` decides which lists it
-gets, by their signatures: names of CAs are not unique.
+nobody can know, so whatever the CA has signed is accepted, with a warning about this CA
+once a day. A leader warns in its log and in `GET /agents` as well if neither it nor an agent
+has a list of a CA that both go by. So no list locks out what another CA has signed. `webpki`
+checks both, for one way after the other from the certificate to a trusted CA. Only
+`netanvil-certs` decides which lists it gets, by their signatures: names of CAs are not
+unique, and what a list says about the key of its CA was chosen by whoever made it. So two
+lists are only of one CA if one key has signed both, which is known once somebody has shown
+the CA, or once it is in a certificate file of the machine. Until then, no list of a CA in
+between replaces another one.
 
 Agents get the list from their leaders. `GET /info` says which one an agent goes by for each
 CA in its `ca.crt`, and for each one between those and the certificate of whoever asks. A
 leader that has another one sends its own (`/cluster/revoked`): before a test, every 60
 seconds during one, and a daemon also between tests. That needs no lease, so it works while
-another leader uses the agent. The agent takes only what one of these CAs has signed and
-what is newer, up to 1 MB, whoever sends it. So a thief with a leader's key can neither undo
-a list nor make one up. Lists of CAs in between never fill more than half of that, so there
-is room for the one that revokes such a CA. A list that is only for some of the certificates
-of its CA has no answer about the others and would lock them out, so it does not come from a
-leader, unless it replaces one of the same kind.
+another leader uses the agent. The agent takes only what is newer, up to 1 MB, whoever sends
+it, and only lists of these CAs and of those that one of them has signed itself. So a thief
+with a leader's key can neither undo a list nor make one up. Whoever has the key of a CA in
+between can make as many others below it as he likes, so the lists of CAs further below have
+to be put into the file by hand. A list of a CA in between may fill 128 KiB, and all of them
+together 512 KiB, half of the file, so there is room for the one that revokes such a CA.
+Lists of CAs that a trusted one has revoked do not count there, but stay, as a CA can have
+another certificate with the same key. A list for which there is no room is named in the log
+once a day. A list that is only for some of the certificates of its CA has no answer about
+the others and would lock them out, so it does not come from a leader, unless it replaces one
+of the same kind.
 
 The agent goes by a new list at once, also for the test that it is running, and then writes
-it into its file, unless that is impossible. If somebody puts an older one there, the agent
-puts its own back, as it would only know the file after a restart. A leader names its own test
+it into its file, unless that is impossible. If somebody puts an older one there, or takes it
+out, the agent puts its own back, as it would only know the file after a restart. For a CA in
+between, that needs to know which CA has signed the list, see above. The other lists of such
+CAs are up to whoever writes the file, so that a program that writes it every day can replace
+them. Every service does the same with its own file. A leader names its own test
 when it sends lists, because the agent may not have seen yet that it has another certificate
 now. If the agent's list is newer than the leader's, the leader says that its own file is old.
 
@@ -1306,7 +1329,10 @@ somewhere else has caused it. So these checks come first, on every service:
   cannot do without asking first.
 
 The page at `/docs` loads its script from a CDN. It is sandboxed, so that the
-script is not of the same origin as the API.
+script is not of the same origin as the API and cannot use it with the certificate of
+whoever looks at the page. The version of the script is fixed, and the browser only runs
+it if it has the hash that the page names (`docs.html` in `netanvil-serve`). The page can
+neither load nor send anything else, so what it shows stays with its reader.
 
 A proxy in front of a service has to pass on connections as they are. If it ends TLS,
 the service only sees its certificate, and all its users can do the same.
@@ -1340,8 +1366,11 @@ of another one, for which the service looks in this order:
 3. of the certificate with the most connections among those that are equal to the new
    client in this respect, if it has more than that client.
 
-So nobody can keep all others out with one certificate, and clients that only look at
-something never keep out those who control it.
+If none of them is there, one of the connections of the same certificate makes room, from the
+address with the most of them, if it has at least two more there than the address of the new
+client, so that no place goes back and forth. So nobody can keep all others out with one
+certificate, nobody can keep out the owner of a certificate with a copy of it from elsewhere,
+and clients that only look at something never keep out those who control it.
 
 At most 128 connections wait until they are accepted. More would let more clients in
 during a flood, but later: each would wait for as long as the service needs for all
@@ -1833,7 +1862,7 @@ by a single crate: a second one that wants it has to add a row.
 | `ring` | `certs`, `login`, `distributed` |
 | `time` | `serve`, `certs`, `login` |
 | `tokio-rustls` | `serve` |
-| `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `memchr`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa`, `utoipa-scalar` | every crate |
+| `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `memchr`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa` | every crate |
 
 Two crates are at the bottom of everything, so these are all the libraries that they
 use:

@@ -1951,7 +1951,7 @@ fn a_mistake_changes_nothing() {
         (
             "install cluster/crl.pem --certs try-out",
             1,
-            "no CA that this machine trusts has signed this list",
+            "has signed this list. If it is that of a CA between",
         ),
         ("renew --certs try-out", 2, "<KIND>"),
         ("renew all --certs try-out", 2, "agent, server, leader"),

@@ -1,7 +1,8 @@
 //! What all services have in common in what they accept and answer.
 
 use axum::body::{Body, Bytes};
-use axum::extract::{FromRequest, Request};
+use axum::extract::{self, FromRequest, FromRequestParts, Request};
+use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -77,6 +78,38 @@ impl IntoResponse for Refused {
         response.extensions_mut().insert(self);
         response
     }
+}
+
+/// The part of the path that is different each time. Extracts like
+/// [`axum::extract::Path`], but refuses in the same form as everything else what is not a
+/// `T`, or not even text. It has the same name, because utoipa knows it by that.
+pub struct Path<T>(pub T);
+
+impl<S: Send + Sync, T: DeserializeOwned + Send> FromRequestParts<S> for Path<T> {
+    type Rejection = Refused;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Refused> {
+        let path = extract::Path::from_request_parts(parts, state).await;
+        let extract::Path(value) = path.map_err(invalid)?;
+        Ok(Self(value))
+    }
+}
+
+/// What follows the `?`. Extracts like [`axum::extract::Query`], see [`Path`].
+pub struct Query<T>(pub T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Query<T> {
+    type Rejection = Refused;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Refused> {
+        let query = extract::Query::from_request_parts(parts, state).await;
+        let extract::Query(value) = query.map_err(invalid)?;
+        Ok(Self(value))
+    }
+}
+
+fn invalid(error: impl ToString) -> Refused {
+    Refused::invalid(without_values(&error.to_string()))
 }
 
 /// The body of a request, which has to be JSON. Extracts like [`Json`], but

@@ -13,6 +13,7 @@ use netanvil_types::{
     SignalValues, TestConfig,
 };
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use netanvil_types::text::printable;
 pub use netanvil_types::Counts;
@@ -60,7 +61,7 @@ pub fn random_id() -> String {
 }
 
 /// Which test a message is about, and whose test that is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TestRef {
     pub test_id: String,
     pub leader_id: String,
@@ -108,7 +109,7 @@ impl std::fmt::Display for TestRef {
 }
 
 /// Answer to `GET /info`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct NodeDescription {
     #[serde(flatten)]
     pub node: NodeInfo,
@@ -140,7 +141,7 @@ pub const MAX_LEADERS: usize = 16;
 ///
 /// Somebody with a copy of a leader's key looks like this leader. So agents tell each
 /// leader what happened before, for people to compare that with what they know.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct LastUse {
     /// Another one for each use.
     pub id: String,
@@ -149,6 +150,7 @@ pub struct LastUse {
     /// The number of that certificate.
     pub serial: String,
     /// From where, as the agent sees it.
+    #[schema(value_type = String)]
     pub address: IpAddr,
     /// `None` for one that was started by hand, which no leader controls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,6 +158,7 @@ pub struct LastUse {
     /// How long ago that was, by the clock of the agent.
     pub ago_ms: u64,
     /// From where the leader has just asked that gets to know this.
+    #[schema(value_type = String)]
     pub your_address: IpAddr,
 }
 
@@ -174,7 +177,7 @@ pub type RevocationLists = Vec<RevocationList>;
 
 /// The newest list of revoked certificates of a CA. Two of them are the same if all of
 /// this is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct RevocationList {
     /// The name of the CA.
     pub ca: String,

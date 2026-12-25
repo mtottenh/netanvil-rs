@@ -333,13 +333,25 @@ async fn discard(mut body: Body, patience: Duration) {
     let _ = tokio::time::timeout(patience, all).await;
 }
 
-/// Keep the scripts of a page away from the service that it describes.
+/// What the page about a service loads from elsewhere. A new version needs its own hash in
+/// `docs.html`: that of `dist/browser/standalone.js` in the npm package. Only the full path
+/// is the unchanged file.
+pub(crate) const DOCS_SCRIPT: &str =
+    "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.89.0/dist/browser/standalone.js";
+
+/// Keep the script of a page away from the service that it describes, and let it neither
+/// load nor send anything else.
 pub(crate) async fn sandbox(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
+    let policy = format!(
+        "sandbox allow-scripts allow-popups; default-src 'none'; \
+         script-src 'unsafe-inline' {DOCS_SCRIPT}; style-src 'unsafe-inline'; \
+         img-src data:; font-src data:; base-uri 'none'; form-action 'none'"
+    );
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("sandbox allow-scripts allow-popups"),
+        HeaderValue::try_from(policy).expect("visible characters"),
     );
     headers.insert(
         HeaderName::from_static("x-content-type-options"),

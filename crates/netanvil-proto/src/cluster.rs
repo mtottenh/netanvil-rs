@@ -162,6 +162,11 @@ pub struct RevocationList {
 /// leader brings a list.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RevokedRequest {
+    /// The test of this leader that the agent is running, if there is one. A test ends when
+    /// no certificate counts any more with which somebody has controlled it. So the agent
+    /// has to know that this leader has another one than at the beginning, before it sees
+    /// that one in the lists.
+    pub test: Option<TestRef>,
     /// In PEM form, one after the other.
     pub lists: String,
 }

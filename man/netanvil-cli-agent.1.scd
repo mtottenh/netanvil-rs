@@ -30,6 +30,9 @@ A test that was started by hand, with *POST /test/start*, can be changed while i
 sends requests. The endpoints are those of the control API of *netanvil-cli-test*(1).
 Without such a test, they are refused with status 409.
 
+Every test ends at once, without waiting for anything, if the certificate with which
+somebody controls it is revoked or ends, unless the leader has shown a new one.
+
 Whoever controls an agent can run code and generate load on its machine. So an
 agent does not start without certificates, and only obeys clients with one for a
 leader. See *CERTIFICATES*.
@@ -202,6 +205,12 @@ Agent with a port of its own for Prometheus:
 Agent in Kubernetes, with a port for the probes:
 
 	netanvil-cli agent --health-listen 0.0.0.0:8081
+
+End whatever test an agent runs, for example because somebody has got into a machine with a
+leader. This needs the certificate of a leader. The second time, the agent does not wait
+for requests in flight any more:
+
+	curl --cacert ca.crt --cert leader.crt --key leader.key -X POST https://10.0.0.2:9090/stop
 
 Under a typical systemd unit, _ExecStart_ would be:
 

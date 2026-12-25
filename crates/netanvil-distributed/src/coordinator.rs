@@ -984,9 +984,9 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         let requests = self.which(Node::is_running).into_iter().map(|i| {
             let agent = &self.agents.lock().unwrap()[i];
             let (addr, mut lists) = (agent.addr.clone(), agent.revocation_lists.clone());
-            let client = client.clone();
+            let (client, test) = (client.clone(), Some(self.test.clone()));
             async move {
-                let about = share_lists(&*client, &addr, &mut lists, ANSWER_TIMEOUT).await;
+                let about = share_lists(&*client, &addr, &mut lists, test, ANSWER_TIMEOUT).await;
                 (i, lists, about)
             }
         });

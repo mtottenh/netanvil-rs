@@ -4,6 +4,7 @@
 //! thread of its own. The latest test is kept after it has finished, so that its
 //! outcome can be fetched, and is replaced by the next one.
 
+use std::convert::Infallible;
 use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -13,7 +14,7 @@ use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
 use netanvil_proto::cluster::{random_id, LastUse, TestPhase, TestRef};
 use netanvil_runner::{Hooks, Machine};
-use netanvil_serve::{ServerTls, Who};
+use netanvil_serve::{Caller, ServerTls, Who};
 use netanvil_types::{
     NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, PluginLimits, SubmissionPolicy,
     TestConfig,
@@ -24,6 +25,10 @@ use crate::progress::Progress;
 
 /// How long metrics stay visible after a test, for the last scrapes.
 const METRICS_LINGER: Duration = Duration::from_secs(5);
+
+/// How often a node looks whether the certificates still count with which somebody
+/// controls its test.
+const CHECK_AGAIN: Duration = Duration::from_secs(1);
 
 /// This node and its latest test. Shared by all handlers.
 #[derive(Clone)]
@@ -56,6 +61,12 @@ pub(crate) struct Node {
     abandoned: Vec<LoadingThread>,
 }
 
+/// Who brings a test, and from where.
+pub(crate) struct By {
+    pub leader: Caller,
+    pub address: IpAddr,
+}
+
 /// Somebody with the certificate of a leader has brought a test.
 #[derive(Debug, Clone)]
 pub(crate) struct Use {
@@ -69,11 +80,11 @@ pub(crate) struct Use {
 
 impl Use {
     /// It happens now.
-    pub fn new(leader: Who, address: IpAddr, test: Option<TestRef>) -> Self {
+    fn new(by: &By, test: Option<TestRef>) -> Self {
         Self {
             id: random_id(),
-            leader,
-            address,
+            leader: by.leader.who().clone(),
+            address: by.address,
             test,
             at: (Instant::now(), SystemTime::now()),
         }
@@ -104,6 +115,10 @@ pub(crate) struct Test {
     pub owner: Option<Owner>,
     /// The last use of this node before this test.
     pub used_before: Option<Use>,
+    /// Who has controlled this test so far. A leader can get another certificate while it
+    /// runs. Each one is there once, whatever comes with it: there are only as many as the
+    /// CA has signed, but with others beside it, one can be shown in countless ways.
+    leaders: Vec<Caller>,
     pub phase: TestPhase,
     /// The configuration is still being prepared, and the thread cannot be told
     /// to stop: a plugin may take long to load.
@@ -121,6 +136,8 @@ pub(crate) struct Test {
     abandoned_because: Option<String>,
     /// The engine was told to stop.
     stopping: bool,
+    /// And not to wait for anything.
+    stopping_now: bool,
     /// Somebody at this node has asked for that, before the end or after.
     asked_to_stop: bool,
     /// Limits of this machine that matter for the test.
@@ -215,6 +232,16 @@ impl Test {
         }
     }
 
+    /// This leader goes on with the test, which so can last as long as the certificate that
+    /// it uses now.
+    pub fn continue_for(&mut self, leader: &Caller) {
+        let own = |leader: &Caller| leader.certificates().first().cloned();
+        match self.leaders.iter_mut().find(|l| own(l) == own(leader)) {
+            Some(known) => *known = leader.clone(),
+            None => self.leaders.push(leader.clone()),
+        }
+    }
+
     /// The leader has received the report from this time after the test was
     /// accepted. Has no effect once the lease has ended.
     pub fn renew_lease(&mut self, heard: Duration) {
@@ -295,6 +322,7 @@ impl Test {
     pub fn stop_now(&mut self) {
         self.stop();
         if !self.is_finished() {
+            self.stopping_now = true;
             let _ = self.commands.send(WorkerCommand::StopNow);
         }
     }
@@ -431,7 +459,7 @@ impl Agent {
     /// When the wait ends early, because of the timeout or because the client
     /// went away and this future was dropped, nobody knows about the test any
     /// more, so it must not generate load.
-    pub async fn start(&self, config: TestConfig, by: Use) -> Result<(), StartError> {
+    pub async fn start(&self, config: TestConfig, by: &By) -> Result<(), StartError> {
         self.check(&config)?;
         self.wait_until_free().await;
         let load = config.planned_load();
@@ -453,7 +481,7 @@ impl Agent {
         load: PlannedLoad,
         test: TestRef,
         lease: Duration,
-        by: Use,
+        by: &By,
     ) -> Result<(), StartError> {
         self.check(&config)?;
         let launched = self.launch(config, load, Some(Owner::new(test, lease)), by)?;
@@ -467,16 +495,56 @@ impl Agent {
         Ok(())
     }
 
-    /// Give the threads of earlier tests a chance to end. A test that starts after
-    /// that does not wait again for their CPUs: it is refused if any are left.
+    /// Give a test that ends at once, and the threads of earlier ones, a chance to end. A
+    /// test that starts after that does not wait again for their CPUs: it is refused if any
+    /// are left.
     pub async fn wait_until_free(&self) {
         let deadline = Instant::now() + THREAD_EXIT_TIMEOUT;
         let in_the_way = || {
             let node = self.lock();
-            node.active_test().is_none() && node.stuck_threads(Duration::ZERO) > 0
+            match node.active_test() {
+                Some(test) => test.stopping_now,
+                None => node.stuck_threads(Duration::ZERO) > 0,
+            }
         };
         while in_the_way() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// End every test as soon as none of the certificates counts any more with which
+    /// somebody has controlled it.
+    pub async fn watch_certificates(self) -> Infallible {
+        loop {
+            self.check_certificates();
+            tokio::time::sleep(CHECK_AGAIN).await;
+        }
+    }
+
+    /// The same now. Such a test would go on for as long as somebody has wanted who may not
+    /// want anything here any more, and nobody else could use this node.
+    pub fn check_certificates(&self) {
+        let mut node = self.lock();
+        let test = node.test.as_mut();
+        let Some(test) = test.filter(|test| !test.is_finished() && !test.stopping_now) else {
+            return;
+        };
+        let mut lost = None;
+        test.leaders.retain(|leader| {
+            let checked = self.tls.check(leader.certificates());
+            let counts = checked.is_ok();
+            lost = checked
+                .err()
+                .map(|why| (leader.who().clone(), why))
+                .or(lost.take());
+            counts
+        });
+        if let Some((who, why)) = lost.filter(|_| test.leaders.is_empty()) {
+            test.abandon(format!(
+                "its leader \"{}\" (serial {}) is refused from now on: \"{why}\"",
+                who.name, who.serial
+            ));
+            test.stop_now();
         }
     }
 
@@ -535,7 +603,7 @@ impl Agent {
         mut config: TestConfig,
         load: PlannedLoad,
         owner: Option<Owner>,
-        by: Use,
+        by: &By,
     ) -> Result<Launched, StartError> {
         let (command_tx, command_rx) = flume::unbounded();
         let (ready_tx, ready_rx) = flume::bounded(1);
@@ -578,11 +646,13 @@ impl Agent {
             node.shared_state = SharedState::new();
             node.shared_state.set_node_id(node.id.0.clone());
             node.shared_state.set_test(&config);
-            let used_before = node.last_use.replace(by);
+            let this_use = Use::new(by, owner.as_ref().map(|owner| owner.test.clone()));
+            let used_before = node.last_use.replace(this_use);
             node.test = Some(Test {
                 number: node.tests_started,
                 owner,
                 used_before,
+                leaders: vec![by.leader.clone()],
                 phase: TestPhase::Preparing,
                 loading: true,
                 thread: None,
@@ -593,6 +663,7 @@ impl Agent {
                 progress: progress.clone(),
                 abandoned_because: None,
                 stopping: false,
+                stopping_now: false,
                 asked_to_stop: false,
                 warnings: Vec::new(),
                 outcome: None,
@@ -795,7 +866,7 @@ fn run_unless_abandoned(
 mod tests {
     use super::*;
     use netanvil_certs::testing;
-    use netanvil_serve::Kind;
+    use netanvil_serve::{Kind, Port};
     use netanvil_types::RateConfig;
 
     #[test]
@@ -827,12 +898,11 @@ mod tests {
         )
     }
 
-    fn by_somebody() -> Use {
-        let who = Who {
-            name: "leader1".parse().unwrap(),
-            serial: "4f2a".parse().unwrap(),
-        };
-        Use::new(who, "127.0.0.1".parse().unwrap(), None)
+    fn by_somebody() -> By {
+        By {
+            leader: testing::machine().caller(Port::Agent, Kind::Leader, "leader1"),
+            address: "127.0.0.1".parse().unwrap(),
+        }
     }
 
     fn await_end(agent: &Agent) {
@@ -863,7 +933,7 @@ mod tests {
             ..Default::default()
         };
         let load = config.planned_load();
-        let Ok(test) = agent.launch(config, load, None, by_somebody()) else {
+        let Ok(test) = agent.launch(config, load, None, &by_somebody()) else {
             panic!("not started")
         };
         let warnings = || agent.lock().test.as_ref().unwrap().warnings.clone();
@@ -877,6 +947,40 @@ mod tests {
         assert!(warnings[0].contains("in 5 of 10 periods"), "{warnings:?}");
     }
 
+    /// All of them are looked at again and again. Whoever shows another one each time must
+    /// not keep the agent busy with that.
+    #[test]
+    fn a_leader_controls_a_test_with_each_certificate_once() {
+        let agent = agent();
+        let config = TestConfig {
+            targets: vec!["http://127.0.0.1:9".into()],
+            duration: Duration::from_secs(60),
+            rate: RateConfig::Static { rps: 0.0 },
+            ..Default::default()
+        };
+        let load = config.planned_load();
+        let by = by_somebody();
+        assert!(agent.launch(config, load, None, &by).is_ok());
+        let shown = |leader: &Caller, with: usize| {
+            let own = leader.certificates()[0].clone();
+            let all = vec![own; 1 + with];
+            Caller::at(Port::Agent, all.into()).unwrap()
+        };
+        let other = by_somebody().leader;
+        let mut node = agent.lock();
+        let test = node.test.as_mut().unwrap();
+        for with in 1..10 {
+            test.continue_for(&shown(&by.leader, with));
+            test.continue_for(&shown(&other, with));
+            // The last ones count, as those before can be from a CA that has ended.
+            let known = test.leaders.iter().map(|l| l.certificates().len());
+            assert_eq!(known.collect::<Vec<_>>(), [1 + with; 2]);
+        }
+        test.stop_now();
+        drop(node);
+        await_end(&agent);
+    }
+
     #[test]
     fn a_test_that_has_been_replaced_cannot_change_its_successor() {
         let agent = agent();
@@ -887,7 +991,7 @@ mod tests {
         };
         let load = config.planned_load();
         assert!(matches!(
-            agent.launch(config, load, None, by_somebody()),
+            agent.launch(config, load, None, &by_somebody()),
             Ok(Launched { number: 1, .. })
         ));
         assert!(agent.lock().unfinished(2).is_none());

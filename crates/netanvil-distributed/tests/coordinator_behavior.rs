@@ -111,8 +111,8 @@ struct Fake {
     allowed: Vec<(Instant, u64)>,
     last_seq: u64,
     placement: Option<Placement>,
-    /// How often it has got lists.
-    given_lists: usize,
+    /// For each time that it has got lists, the test that the leader has named.
+    given_lists: Vec<Option<TestRef>>,
 }
 
 fn agent(id: &str) -> Fake {
@@ -167,7 +167,7 @@ fn agent(id: &str) -> Fake {
         allowed: Vec::new(),
         last_seq: 0,
         placement: None,
-        given_lists: 0,
+        given_lists: Vec::new(),
     }
 }
 
@@ -454,7 +454,7 @@ impl NodeClient for Cluster {
         request: &RevokedRequest,
     ) -> Result<RevokedAnswer, NodeError> {
         self.deliver(addr, |a| {
-            a.given_lists += 1;
+            a.given_lists.push(request.test.clone());
             if a.refuses_lists {
                 return Err(refused(RefusalCode::Invalid, "too long"));
             }
@@ -2548,7 +2548,7 @@ async fn agents_get_the_lists_of_their_leader() {
 
     let given = |ids: &[&str]| {
         ids.iter()
-            .map(|id| cluster.get(id).given_lists)
+            .map(|id| cluster.get(id).given_lists.len())
             .sum::<usize>()
     };
     let status = |id: &str| {
@@ -2591,6 +2591,9 @@ async fn agents_get_the_lists_of_their_leader() {
             let (lists, warnings) = status(id);
             assert_eq!((&lists[0], warnings), (&list("X", Some(4)), vec![]), "{id}");
         }
+        // The leader could have another certificate now than when the test began.
+        let a = cluster.get("a");
+        assert_eq!(a.given_lists, [None, a.config.map(|config| config.test)]);
         let before = given(&["a", "b", "same", "newer"]);
         tokio::time::sleep(secs(65.0)).await;
         assert_eq!(given(&["a", "b", "same", "newer"]), before);

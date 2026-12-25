@@ -111,7 +111,8 @@ impl Machine {
         let client = files.client(kind, server, self.clock()).unwrap();
         let certificate = std::fs::read(files.certificate).unwrap();
         let certificate = pem::parse(certificate).unwrap();
-        let caller = Caller::at(port, certificate.contents()).unwrap();
+        let certificate = certificate.into_contents().into();
+        let caller = Caller::at(port, [certificate].into()).unwrap();
         (client, caller)
     }
 

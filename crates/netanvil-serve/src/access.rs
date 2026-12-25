@@ -63,6 +63,10 @@ pub struct Access {
     pub allowed_hosts: Vec<String>,
 }
 
+/// What somebody has shown at the beginning of a connection: a certificate, and those
+/// between it and a CA.
+pub type Certificates = Arc<[CertificateDer<'static>]>;
+
 /// The certificate of a service, and the CAs whose clients it talks to. All of it can
 /// change while the service runs.
 pub trait ServerTls: Send + Sync {
@@ -156,15 +160,11 @@ impl Rules {
 
     /// Who has opened this connection with these certificates. The first one is that of
     /// the client, and a CA that the service trusts has signed it.
-    pub fn client(self, address: SocketAddr, certificates: Vec<CertificateDer<'static>>) -> Client {
-        let why = "a client certificate is required";
-        let certificate = certificates.first();
+    pub fn client(self, address: SocketAddr, certificates: Certificates) -> Client {
         Client {
             address,
-            serial: certificate.and_then(|der| Serial::read(der).ok()),
-            caller: certificate
-                .ok_or_else(|| why.into())
-                .and_then(|der| Caller::with(self, der)),
+            serial: certificates.first().and_then(|der| Serial::read(der).ok()),
+            caller: Caller::with(self, certificates.clone()),
             certificates,
         }
     }
@@ -178,8 +178,7 @@ pub(crate) struct Client {
     pub caller: Result<Caller, String>,
     /// That of the certificate, also if it does not say whose it is.
     pub serial: Option<Serial>,
-    /// What it has shown at the beginning of the connection.
-    pub certificates: Vec<CertificateDer<'static>>,
+    pub certificates: Certificates,
 }
 
 impl Client {
@@ -266,23 +265,27 @@ impl Needed {
 #[derive(Debug, Clone)]
 pub struct Caller {
     who: Who,
+    certificates: Certificates,
     kind: Kind,
     rules: Rules,
     needed: Needed,
 }
 
 impl Caller {
-    /// The owner of a certificate, without a connection.
+    /// Somebody with these certificates, without a connection.
     #[cfg(any(test, feature = "testing"))]
-    pub fn at(port: Port, certificate: &[u8]) -> Result<Self, String> {
-        Self::with(Rules { port, only: None }, certificate)
+    pub fn at(port: Port, certificates: Certificates) -> Result<Self, String> {
+        Self::with(Rules { port, only: None }, certificates)
     }
 
-    fn with(rules: Rules, certificate: &[u8]) -> Result<Self, String> {
+    fn with(rules: Rules, certificates: Certificates) -> Result<Self, String> {
+        let certificate = certificates.first();
+        let certificate = certificate.ok_or("a client certificate is required")?;
         let Mark { kind, name } = Mark::of_client(certificate)?;
         let serial = Serial::read(certificate)?;
         Ok(Self {
             who: Who { name, serial },
+            certificates,
             kind,
             rules,
             needed: Needed::default(),
@@ -291,6 +294,12 @@ impl Caller {
 
     pub fn who(&self) -> &Who {
         &self.who
+    }
+
+    /// For [`ServerTls::check`], if something of this caller lasts longer than the request:
+    /// it should not outlast the certificate.
+    pub fn certificates(&self) -> &Certificates {
+        &self.certificates
     }
 
     pub(crate) fn kind(&self) -> Kind {
@@ -435,7 +444,7 @@ mod tests {
         let mark = format!("netanvil:{kind}:x");
         let certificate = ca.client(&[&mark]).0;
         PORTS.map(|port| {
-            let caller = Caller::at(port, &certificate).ok();
+            let caller = Caller::at(port, [certificate.clone()].into()).ok();
             caller.iter().flat_map(Caller::permissions).collect()
         })
     }
@@ -481,7 +490,7 @@ mod tests {
                     only: Some(Permission::ReadMetrics),
                 };
                 let certificate = ca.client(&[&format!("netanvil:{kind}:x")]).0;
-                let client = rules.client(ADDRESS, vec![certificate]);
+                let client = rules.client(ADDRESS, [certificate].into());
                 let reads = client.may(Permission::ReadMetrics);
                 assert_eq!(client.is_nobody(), !reads, "{port:?} {kind}");
                 assert!(!client.can_change());
@@ -503,7 +512,7 @@ mod tests {
         let refusal = |port, only, mark: &str, needed| {
             let rules = Rules { port, only };
             let certificate = ca.client(&[mark]).0;
-            rules.client(ADDRESS, vec![certificate]).refusal(needed)
+            rules.client(ADDRESS, [certificate].into()).refusal(needed)
         };
         let see = Some(Permission::ReadMetrics);
         for (said, expected) in [

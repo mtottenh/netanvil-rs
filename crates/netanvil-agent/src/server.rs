@@ -29,7 +29,7 @@ use netanvil_serve::{
 };
 
 use crate::cluster;
-use crate::lifecycle::{Agent, Outcome, StartError, Use};
+use crate::lifecycle::{Agent, By, Outcome, StartError};
 
 /// Agent server: long-lived HTTP server that accepts tests on demand.
 ///
@@ -143,10 +143,12 @@ impl AgentServer {
                 let agent = agent.clone();
                 port.serve(move || !agent.lock().is_blocked())
             });
+            let watching = agent.clone().watch_certificates();
             tokio::select! {
                 ended = service.serve(routes().with_state(agent)) => ended,
                 ended = if_any(metrics) => ended,
                 ended = if_any(health) => ended,
+                never = watching => match never {},
             }
         })
     }
@@ -272,8 +274,11 @@ async fn post_test_start(
         %address,
         "starting a test without a leader's control"
     );
-    let by = Use::new(leader.clone(), address, None);
-    let started = state.start(config, by).await;
+    let by = By {
+        leader: caller,
+        address,
+    };
+    let started = state.start(config, &by).await;
     let refused = started.map_err(|e| match e {
         StartError::Busy(with) => Refused::conflict(format!("test already running: {with}")),
         StartError::Blocked(e) => Refused::conflict(e),

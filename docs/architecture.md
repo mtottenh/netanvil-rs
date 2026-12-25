@@ -1039,6 +1039,11 @@ traits (`ServerTls`, `ClientTls`) that always give what counts now:
 - A service checks the certificate of the client for each request, with the present CAs,
   lists and time, and not only when it connects. If the request can change something, it
   does so again when the whole body is there, for which a client can take a minute.
+- An agent ends a test at once when none of the certificates counts any more with which
+  somebody has controlled it. It looks once a second. Otherwise the test would go on for
+  as long as its lease or its duration, which both come from that somebody, and nobody
+  else could use the agent. A leader with a new certificate keeps its test, as the agent
+  sees the new one with each request.
 - A leader makes a new HTTP client whenever something has changed, or when the
   certificate of an agent has ended that it has accepted. With the old one, all
   connections are gone, so every agent has to show its certificate again.
@@ -1073,9 +1078,11 @@ goes by, and a leader that has another one sends its own (`/cluster/revoked`): b
 test, every 60 seconds during one, and a daemon also between tests. That needs no lease, so
 it works while another leader uses the agent. The agent takes only what one of its own CAs
 has signed and what is newer, up to 1 MB, whoever sends it. So a thief with a leader's key can
-neither undo a list nor make one up. The agent goes by it at once and then writes it into its
-file, unless that is impossible. If the agent's list is newer than the leader's, the leader says
-that its own file is old.
+neither undo a list nor make one up. The agent goes by it at once, also for the test that it is
+running, and then writes it into its file, unless that is impossible. A leader names its own
+test when it sends lists, because the agent may not have seen yet that it has another
+certificate now. If the agent's list is newer than the leader's, the leader says that its own
+file is old.
 
 **Who has used an agent.** With a copy of a leader's key, somebody is this leader for every
 agent. Only the leader itself can notice that, so agents help it: `GET /info` and the answer
@@ -1316,10 +1323,10 @@ The messages are defined in `netanvil_proto::cluster`. Each is a `POST` to
 | `report` | time of the last report received | Return phase, warnings about the machine, latest window and running totals |
 | `stop` | whether to wait for outstanding requests | Stop sending, and end after that wait or at once. Can be repeated |
 | `result` | | Return the outcome. Only accepted when finished |
-| `revoked` | no test, but lists of revoked certificates | Go by those that are newer. Possible at any time, for every leader |
+| `revoked` | lists of revoked certificates, and a test only if the leader has one there | Go by those that are newer. Possible at any time, for every leader |
 
-**Identity.** Every request but `revoked` names the test and the leader that owns it. An agent
-refuses a command for a test it is not running, and refuses to prepare a second
+**Identity.** Every request names the test and the leader that owns it, except for `revoked`
+between tests. An agent refuses a command for a test it is not running, and refuses to prepare a second
 one. It says whose test it is busy with. So a late command of a previous test, a
 restarted agent and a second leader are all noticed instead of being mixed up.
 Refusals have a machine-readable code besides the message.
@@ -1508,7 +1515,8 @@ if not even that works.
 ### Operating an agent without a leader
 
 `POST /test/start` and the other endpoints of the agent's API are for running a
-single agent by hand or from a script. Such a test has no lease. While an agent
+single agent by hand or from a script. Such a test has no lease, but it ends when the
+certificate does not count any more with which it was started. While an agent
 belongs to a leader, it refuses to change the test: the leader would overwrite a
 rate, and its result would not tell that an agent had other targets or headers.
 `POST /stop` always works.

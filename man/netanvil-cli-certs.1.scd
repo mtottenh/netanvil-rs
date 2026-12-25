@@ -246,7 +246,11 @@ From then on, these machines refuse the certificate, also on connections that ar
 open, and they give the list to all of their agents: a leader daemon looks every 60
 seconds whether each agent has it, whether there is a test or not, and *netanvil-cli
 leader* does so before its test and while that runs. Agents believe the CA and not the
-leader, so it does not matter which leader comes first, nor who else has a test there.
+leader, so it does not matter which leader comes first, nor who else has a test there. If
+the certificate is on the list with which somebody controls that test, the agent ends it at
+once. To end one without a list, see the examples in *netanvil-cli-agent*(1). What somebody
+has submitted to a leader daemon goes on: *GET /tests* says in _submitted_by_ whose test it
+is, and an operator can cancel it.
 
 A machine without the new list still accepts the certificate. *GET /agents* of a leader
 daemon shows in _revocation_lists_ what each agent goes by, and _warnings_ if one could not
@@ -261,7 +265,10 @@ tells each leader who has brought the last test: the name and the serial number 
 certificate, from where, when, and which test that was. *netanvil-cli leader* shows this
 before its test. A leader daemon knows its own tests, so it warns if somebody else has used
 its name, see *CERTIFICATES* in *netanvil-cli-leader-server*(1). Then revoke that
-certificate, and get another one for the leader with *renew*.
+certificate, and get another one for the leader with *renew*. This also ends a test that
+this leader is running. To keep it, *renew* first, wait until the log of the leader says that
+it uses the new certificate, and then revoke the old one by its serial number: the name
+would stand for both.
 
 A list with a new date also comes along with each certificate that the CA signs. If a
 list has not been replaced by the day that it names, there is a warning in the log, and it

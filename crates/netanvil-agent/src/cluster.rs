@@ -15,7 +15,7 @@ use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
-use crate::lifecycle::{Agent, Node, StartError, Test, Use};
+use crate::lifecycle::{Agent, By, Node, StartError, Test};
 
 /// Longest lease that is granted. Far beyond three control intervals.
 const MAX_LEASE: Duration = Duration::from_secs(3600);
@@ -121,6 +121,7 @@ async fn prepare(
                 let message = format!("{} has already finished", request.test);
                 return Err(Refused(RefusalCode::WrongPhase, message));
             }
+            test.continue_for(&caller);
             return Ok(prepared(test, address));
         }
     }
@@ -135,9 +136,12 @@ async fn prepare(
     );
     let lease = Duration::from_millis(request.lease_ms).min(MAX_LEASE);
     let (load, test) = (request.planned_load, request.test);
-    let by = Use::new(leader.clone(), address, Some(test.clone()));
+    let by = By {
+        leader: caller,
+        address,
+    };
     agent
-        .prepare(request.config, load, test.clone(), lease, by)
+        .prepare(request.config, load, test.clone(), lease, &by)
         .map_err(|e| match e {
             StartError::Busy(with) => Refused(RefusalCode::Busy, format!("busy with {with}")),
             StartError::Blocked(e) => Refused(RefusalCode::Busy, e),
@@ -161,22 +165,34 @@ pub(crate) fn revocation_lists(agent: &Agent) -> RevocationLists {
         .collect()
 }
 
-async fn revoked(State(agent): State<Agent>, body: Bytes) -> Answer<RevokedAnswer> {
-    let RevokedRequest { lists } = parse(&body)?;
+async fn revoked(State(agent): State<Agent>, caller: Caller, body: Bytes) -> Answer<RevokedAnswer> {
+    let RevokedRequest { test, lists } = parse(&body)?;
+    if let Some(test) = test {
+        // It is not there any more if it has just ended.
+        if let Ok(test) = addressed(&mut agent.lock(), &test) {
+            test.continue_for(&caller);
+        }
+    }
     let tls = agent.tls.clone();
     // It writes files.
     let taken = tokio::task::spawn_blocking(move || tls.take_lists(&lists)).await;
     taken
         .unwrap_or_else(|e| Err(format!("cannot take the lists: {e}")))
         .map_err(|e| Refused(RefusalCode::Invalid, e))?;
+    agent.check_certificates();
     Ok(Json(RevokedAnswer {
         revocation_lists: revocation_lists(&agent),
     }))
 }
 
 /// Check a `start` or `rate` command and pass its rate on.
-fn accept_rate<'a>(node: &'a mut Node, request: &RateRequest) -> Result<&'a mut Test, Refused> {
+fn accept_rate<'a>(
+    node: &'a mut Node,
+    leader: &Caller,
+    request: &RateRequest,
+) -> Result<&'a mut Test, Refused> {
     let test = addressed(node, &request.test)?;
+    test.continue_for(leader);
     test.renew_lease(Duration::from_millis(request.heard_ms));
     check_rps("rps", request.rps).map_err(|e| Refused(RefusalCode::Invalid, e.to_string()))?;
     if request.seq <= test.last_seq {
@@ -194,13 +210,17 @@ fn wrong_phase(command: &str, test: &Test) -> Refused {
     Refused(RefusalCode::WrongPhase, message)
 }
 
-async fn start(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
+async fn start(
+    State(agent): State<Agent>,
+    caller: Caller,
+    body: Bytes,
+) -> Answer<serde_json::Value> {
     let StartRequest {
         rate: request,
         placement,
     } = parse(&body)?;
     let mut node = agent.lock();
-    let test = accept_rate(&mut node, &request)?;
+    let test = accept_rate(&mut node, &caller, &request)?;
     if test.phase != TestPhase::Ready {
         return Err(wrong_phase("start", test));
     }
@@ -218,10 +238,14 @@ async fn start(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Va
     Ok(done())
 }
 
-async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
+async fn rate(
+    State(agent): State<Agent>,
+    caller: Caller,
+    body: Bytes,
+) -> Answer<serde_json::Value> {
     let request: RateRequest = parse(&body)?;
     let mut node = agent.lock();
-    let test = accept_rate(&mut node, &request)?;
+    let test = accept_rate(&mut node, &caller, &request)?;
     let rate = WorkerCommand::Hold(HoldCommand::Hold(request.rps));
     let running = test.phase == TestPhase::Running && !test.is_abandoned();
     if !running || test.commands.send(rate).is_err() {
@@ -232,10 +256,11 @@ async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Val
     Ok(done())
 }
 
-async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
+async fn report(State(agent): State<Agent>, caller: Caller, body: Bytes) -> Answer<TestReport> {
     let request: ReportRequest = parse(&body)?;
     let mut node = agent.lock();
     let test = addressed(&mut node, &request.test)?;
+    test.continue_for(&caller);
     test.renew_lease(Duration::from_millis(request.heard_ms));
     let accepted = test.owner.as_ref().map(|o| o.accepted);
     Ok(Json(TestReport {

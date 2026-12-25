@@ -84,7 +84,7 @@ pub(crate) async fn look(client: &impl NodeClient, addr: &str) -> Result<Look, N
     let about_lists = match description.check_version() {
         Ok(()) => {
             let theirs = &mut description.revocation_lists;
-            share_lists(client, addr, theirs, REQUEST_TIMEOUT).await
+            share_lists(client, addr, theirs, None, REQUEST_TIMEOUT).await
         }
         // Who knows what it would make of them.
         Err(_) => None,
@@ -105,16 +105,18 @@ pub(crate) async fn look_at(
 }
 
 /// Give an agent the lists of revoked certificates of this leader if it goes by others.
-/// `theirs` are those of the agent. Returns what people have to know.
+/// `theirs` are those of the agent, and `test` is the one of this leader that it runs.
+/// Returns what people have to know.
 pub(crate) async fn share_lists(
     client: &impl NodeClient,
     addr: &str,
     theirs: &mut RevocationLists,
+    test: Option<TestRef>,
     limit: Duration,
 ) -> Option<String> {
     let (own, lists) = client.revocation_lists();
     differing(&own, theirs).next()?;
-    let request = RevokedRequest { lists };
+    let request = RevokedRequest { test, lists };
     match within(limit, client.revoke(addr, &request)).await {
         Ok(answer) => *theirs = answer.revocation_lists,
         Err(e) => {

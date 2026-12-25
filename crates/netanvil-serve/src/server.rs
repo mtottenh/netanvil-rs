@@ -302,7 +302,7 @@ async fn converse(
             }
         };
         let certificates = stream.get_ref().1.peer_certificates();
-        let certificates = certificates.unwrap_or_default().to_vec();
+        let certificates = certificates.unwrap_or_default().into();
         let peer = Peer {
             client: guard.rules.client(address, certificates).into(),
             place: slot.place.clone(),

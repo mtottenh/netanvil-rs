@@ -346,7 +346,7 @@ fn a_route_needs_the_permission_that_it_names_and_no_other() {
         for &permission in kind.permissions() {
             tried.insert(permission);
             let only = Some(permission);
-            let client = Rules { port, only }.client(address, vec![certificate.clone()]);
+            let client = Rules { port, only }.client(address, [certificate.clone()].into());
             let peer = Peer {
                 client: client.into(),
                 place: slot.place.clone(),
@@ -429,7 +429,7 @@ fn an_ipv4_address_looks_like_one_on_every_service() {
         only: None,
     };
     let peer = Peer {
-        client: rules.client(address, Vec::new()).into(),
+        client: rules.client(address, [].into()).into(),
         place: Connections::default()
             .admit(address.ip(), &limits)
             .place

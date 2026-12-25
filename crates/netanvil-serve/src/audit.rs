@@ -436,7 +436,7 @@ mod tests {
         };
         let address = (Ipv4Addr::LOCALHOST, 1).into();
         Asked {
-            client: rules.client(address, vec![ca.client(&[mark]).0]).into(),
+            client: rules.client(address, [ca.client(&[mark]).0].into()).into(),
             needed: Needed::new(Some(needed)),
             method: Method::PUT,
             path: "/tests/t-1/hold".into(),

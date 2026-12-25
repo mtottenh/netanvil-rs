@@ -18,6 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 const SECOND: Duration = Duration::from_secs(1);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn start_agent(tls: Arc<ServerFiles>) -> String {
     let access = Access {
@@ -46,6 +47,19 @@ impl Leader {
         }
     }
 
+    /// Take back its certificate. Returns the list that says so, and leaves the one that
+    /// the machine has as it is.
+    fn list_with_it(&self, machine: &Machine) -> String {
+        let lists = machine.dir().revoked();
+        let before = fs::read_to_string(&lists).unwrap();
+        let ca = machine.dir().ca().unwrap();
+        let revoked = [self.serial.clone()];
+        machine.dir().revoke(&ca, &revoked, machine.now()).unwrap();
+        let after = fs::read_to_string(&lists).unwrap();
+        fs::write(&lists, before).unwrap();
+        after
+    }
+
     fn send<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T, String> {
         let request = self.client.post(format!("{}{path}", self.agent)).json(body);
         let answer = request.send().map_err(|e| format!("{e:?}"))?;
@@ -67,7 +81,8 @@ impl Leader {
             protocol_version: PROTOCOL_VERSION,
             release: RELEASE.into(),
             test: test(id),
-            lease_ms: 3000,
+            // So long that no test here ends because of it.
+            lease_ms: 3_600_000,
             config: config.clone(),
             planned_load: config.planned_load(),
         };
@@ -82,14 +97,7 @@ impl Leader {
 
     fn start(&self, id: &str) {
         let start = || {
-            let rate = RateRequest {
-                test: test(id),
-                seq: 1,
-                rps: 20.0,
-                max_requests: None,
-                heard_ms: 0,
-            };
-            let placement = Placement::alone(1);
+            let (rate, placement) = (rate(id, 1), Placement::alone(1));
             self.send::<Value>("/cluster/start", &StartRequest { rate, placement })
         };
         until("the test is ready", || start().is_ok());
@@ -110,9 +118,27 @@ impl Leader {
     }
 
     fn revoked(&self, lists: &str) -> Result<RevocationLists, String> {
-        let lists = lists.into();
-        let answer: RevokedAnswer = self.send("/cluster/revoked", &RevokedRequest { lists })?;
+        self.revoked_during(None, lists)
+    }
+
+    /// The same from a leader that is running a test there.
+    fn revoked_during(&self, id: Option<&str>, lists: &str) -> Result<RevocationLists, String> {
+        let (test, lists) = (id.map(test), lists.into());
+        let answer: RevokedAnswer =
+            self.send("/cluster/revoked", &RevokedRequest { test, lists })?;
         Ok(answer.revocation_lists)
+    }
+
+    /// Why the agent has ended the latest test.
+    fn why_it_ended(&self) -> String {
+        let answer = self
+            .client
+            .get(format!("{}/test/result", self.agent))
+            .send();
+        let answer = answer.unwrap();
+        assert_eq!(answer.status(), 404);
+        let body: Value = answer.json().unwrap();
+        body["error"].as_str().unwrap().into()
     }
 }
 
@@ -139,6 +165,16 @@ fn test(id: &str) -> TestRef {
     }
 }
 
+fn rate(id: &str, seq: u64) -> RateRequest {
+    RateRequest {
+        test: test(id),
+        seq,
+        rps: 20.0,
+        max_requests: None,
+        heard_ms: 0,
+    }
+}
+
 fn config(target: &str) -> TestConfig {
     TestConfig {
         targets: vec![format!("http://{target}/")],
@@ -162,8 +198,7 @@ fn with_plugin(target: &str) -> TestConfig {
     }
 }
 
-/// The list comes from the other leader, while the test of the first one runs. Whose
-/// certificate is on it cannot control anything any more, and so its test ends.
+/// The list comes from the other leader, while the test of the first one runs.
 #[test]
 fn a_revoked_leader_loses_the_agent() {
     let machine = Machine::new();
@@ -175,12 +210,7 @@ fn a_revoked_leader_loses_the_agent() {
         lists.into_iter().map(|list| list.number.unwrap()).collect()
     };
     let known = numbers(second.info().revocation_lists);
-
-    let ca = machine.dir().ca().unwrap();
-    let revoked = [first.serial.clone()];
-    machine.dir().revoke(&ca, &revoked, machine.now()).unwrap();
-    let after = fs::read_to_string(&lists).unwrap();
-    fs::write(&lists, &before).unwrap();
+    let after = first.list_with_it(&machine);
 
     let server = recording::http();
     let target = server.addr.to_string();
@@ -212,12 +242,11 @@ fn a_revoked_leader_loses_the_agent() {
     );
     assert_eq!(fs::read_to_string(&lists).unwrap(), after);
 
-    // Nobody can control that test any more.
-    until("the lease has ended", || second.is_free());
+    // Nobody can control that test any more, so the next leader gets the agent.
+    second.prepare("u", &config(&target)).unwrap();
     let sent = server.requests().len();
     std::thread::sleep(SECOND);
     assert_eq!(server.requests().len(), sent);
-    second.prepare("u", &config(&target)).unwrap();
     // An older one does not help the first one.
     assert_eq!(numbers(second.revoked(&before).unwrap()), new);
     let error = first.report("u", 0).unwrap_err();
@@ -265,6 +294,150 @@ fn a_revoked_leader_cannot_even_end_a_command() {
         );
     }
     assert_eq!(other.info().last_use, None);
+}
+
+/// How a test can go on without its leader.
+#[derive(Debug, Clone, Copy)]
+enum Test {
+    /// Its lease is long.
+    OfLeader,
+    /// Nobody has to confirm anything.
+    ByHand,
+    /// It waits for the answer to a request, for as long as its leader wants.
+    Draining,
+}
+
+/// Whoever has the key of a leader chooses all of that, so nothing of it counts any more
+/// when somebody has taken the certificate back.
+#[test]
+fn no_test_outlasts_the_certificate_of_its_leader() {
+    let revoke = |machine: &Machine, thief: &Leader, other: &Leader| {
+        other.revoked(&thief.list_with_it(machine)).unwrap();
+    };
+    let put_there = |machine: &Machine, thief: &Leader, _: &Leader| {
+        let list = thief.list_with_it(machine);
+        fs::write(machine.dir().revoked(), list).unwrap();
+    };
+    type TakenBack = fn(&Machine, &Leader, &Leader);
+    for (kind, taken_back) in [
+        (Test::OfLeader, revoke as TakenBack),
+        (Test::ByHand, revoke),
+        (Test::Draining, revoke),
+        (Test::OfLeader, put_there),
+        (Test::ByHand, put_there),
+    ] {
+        let machine = Machine::new();
+        let tls = machine.server(Kind::Agent);
+        let agent = start_agent(tls.clone());
+        let [thief, other] = ["leader1", "leader2"].map(|name| Leader::new(&machine, name, &agent));
+        let (server, _answers) = recording::http_held_back();
+        let config = TestConfig {
+            drain_timeout: Some(3600 * SECOND),
+            ..config(&server.addr.to_string())
+        };
+        match kind {
+            Test::ByHand => drop(thief.send::<Value>("/test/start", &config).unwrap()),
+            _ => {
+                thief.prepare("t", &config).unwrap();
+                thief.start("t");
+            }
+        }
+        until("load", || !server.requests().is_empty());
+        if let Test::Draining = kind {
+            thief.report("t", 0).unwrap();
+            let stop = ReportRequest {
+                test: test("t"),
+                heard_ms: 0,
+            };
+            thief.send::<Value>("/cluster/stop", &stop).unwrap();
+            assert!(!other.is_free());
+        }
+
+        taken_back(&machine, &thief, &other);
+        tls.refresh();
+        until("the agent is free", || other.is_free());
+        let error = other.why_it_ended();
+        for part in [
+            "its leader \"leader1\" (serial",
+            &thief.serial.to_string(),
+            "your certificate has been revoked",
+        ] {
+            assert!(error.contains(part), "{kind:?}: {error}");
+        }
+        let sent = server.requests().len();
+        std::thread::sleep(SECOND);
+        assert_eq!(server.requests().len(), sent, "{kind:?}");
+    }
+}
+
+/// Nobody renews the certificate for a test that was started by hand.
+#[test]
+fn a_test_ends_with_the_time_of_a_certificate() {
+    let machine = Machine::new();
+    let agent = start_agent(machine.server(Kind::Agent));
+    let leader = Leader {
+        client: client(&machine.client(Kind::Leader, Kind::Agent)),
+        ..Leader::new(&machine, "any", &agent)
+    };
+    leader
+        .send::<Value>("/test/start", &config("127.0.0.1:1"))
+        .unwrap();
+    machine.wait(89 * DAY);
+    std::thread::sleep(2 * SECOND);
+    assert!(!leader.is_free());
+    machine.wait(2 * DAY);
+    let other = Leader::new(&machine, "leader2", &agent);
+    until("the agent is free", || other.is_free());
+    let error = other.why_it_ended();
+    assert!(
+        error.contains("your certificate was valid until"),
+        "{error}"
+    );
+}
+
+/// It may have got the new one because somebody has a copy of the old one. Then the list
+/// comes to the agent as soon as the leader has both.
+#[test]
+fn a_leader_with_a_new_certificate_keeps_its_test() {
+    type Command = fn(&Leader);
+    let report: Command = |leader| drop(leader.report("t", 0).unwrap());
+    let change_rate: Command = |leader| {
+        let done = leader.send::<Value>("/cluster/rate", &rate("t", 2));
+        done.unwrap();
+    };
+    // As a leader does that has got no answer.
+    let prepare_again: Command =
+        |leader| drop(leader.prepare("t", &config("127.0.0.1:1")).unwrap());
+    for (with_new, with_old, brings_it, goes_on) in [
+        // It says so with the list itself, or with a command before that, whoever still uses
+        // the old one.
+        (None, None, true, true),
+        (Some(report), None, false, true),
+        (Some(change_rate), None, false, true),
+        (Some(prepare_again), None, false, true),
+        (Some(report), Some(report), false, true),
+        // The agent cannot know that there is another certificate.
+        (None, Some(report), false, false),
+    ] {
+        let machine = Machine::new();
+        let agent = start_agent(machine.server(Kind::Agent));
+        let [old, new] = [(); 2].map(|()| Leader::new(&machine, "leader1", &agent));
+        old.prepare("t", &config("127.0.0.1:1")).unwrap();
+        old.start("t");
+        for (leader, command) in [(&new, with_new), (&old, with_old)] {
+            if let Some(command) = command {
+                command(leader);
+            }
+        }
+        let list = old.list_with_it(&machine);
+        new.revoked_during(brings_it.then_some("t"), &list).unwrap();
+        std::thread::sleep(2 * SECOND);
+        assert_eq!(
+            !new.is_free(),
+            goes_on,
+            "{with_new:?} {with_old:?} {brings_it}"
+        );
+    }
 }
 
 /// Otherwise somebody with the certificate of a leader could make the answers of the agent

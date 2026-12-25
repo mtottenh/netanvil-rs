@@ -8,6 +8,7 @@ use compio::driver::ToSharedFd;
 use compio::net::{TcpStream, UdpSocket};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
+use crate::local_ports::{self, Ports};
 use crate::pool::Closing;
 
 /// Requested UDP socket buffer size. The kernel caps it at `net.core.*mem_max`.
@@ -53,8 +54,31 @@ pub fn close_socket<T: 'static>(socket: impl ToSharedFd<T>) -> Option<Closing> {
 /// which [`close_socket`] waits for. A socket that counts towards a limit thus
 /// has to be with its [`Lease`](crate::Lease) already.
 pub async fn connect(socket: &TcpStream, target: SocketAddr) -> io::Result<()> {
-    let op = Connect::new(socket.to_shared_fd(), SockAddr::from(target));
-    compio::runtime::submit(op).await.0.map(drop)
+    connect_from(local_ports::choices(socket, target), socket, target).await
+}
+
+/// Try these local ports first, and all others only if they are taken.
+async fn connect_from(
+    choices: Option<[Ports; 4]>,
+    socket: &TcpStream,
+    target: SocketAddr,
+) -> io::Result<()> {
+    let attempt = || async {
+        let op = Connect::new(socket.to_shared_fd(), SockAddr::from(target));
+        compio::runtime::submit(op).await.0.map(drop)
+    };
+    if let Some(choices) = choices {
+        for ports in choices {
+            // If this fails, the kernel chooses from all ports, as it would have.
+            let _ = local_ports::allow(socket, Some(ports));
+            match attempt().await {
+                Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {}
+                result => return result,
+            }
+        }
+        let _ = local_ports::allow(socket, None);
+    }
+    attempt().await
 }
 
 impl ConnectOptions {
@@ -138,15 +162,10 @@ fn connect_udp(socket: &Socket, source: Option<IpAddr>, target: SocketAddr) -> i
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsRawFd;
-
     use netanvil_types::{ClientError, ExecutionError};
 
     use super::*;
     use crate::error::classify_connect;
-
-    /// Not in `libc` yet.
-    const IP_LOCAL_PORT_RANGE: libc::c_int = 51;
 
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
@@ -184,21 +203,10 @@ mod tests {
     #[test]
     fn a_lack_of_ports_is_told_from_other_errors() {
         let taken = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        let port = u32::from(taken.local_addr().unwrap().port());
+        let port = taken.local_addr().unwrap().port();
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
-        let ports = port << 16 | port;
-        // SAFETY: the pointer is to an integer of the given size.
-        let result = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::IPPROTO_IP,
-                IP_LOCAL_PORT_RANGE,
-                std::ptr::from_ref(&ports).cast(),
-                size_of_val(&ports) as libc::socklen_t,
-            )
-        };
-        if result != 0 {
-            eprintln!("needs Linux 6.3: {}", io::Error::last_os_error());
+        if let Err(e) = local_ports::allow(&socket, Some(port..=port)) {
+            eprintln!("needs Linux 6.3: {e}");
             return;
         }
         let error = connect_udp(&socket, None, addr("127.0.0.1:9")).unwrap_err();
@@ -210,6 +218,73 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    /// A socket for a connection to `listener`, the port of which is taken.
+    /// `None` before Linux 6.3.
+    fn socket_to(listener: &std::net::TcpListener) -> Option<(TcpStream, SocketAddr)> {
+        let target = listener.local_addr().unwrap();
+        let socket = ConnectOptions::default().tcp_socket(target).unwrap();
+        match local_ports::allowed(&socket) {
+            Ok(ports) => assert_eq!(ports, None),
+            Err(e) => {
+                eprintln!("needs Linux 6.3: {e}");
+                return None;
+            }
+        }
+        Some((socket, target))
+    }
+
+    #[compio::test]
+    async fn the_kernel_does_not_search_all_ports() {
+        for ip in ["127.0.0.1", "::1"] {
+            // Without IPv6 on this machine, there is nothing to connect to.
+            let Ok(listener) = std::net::TcpListener::bind((ip, 0)) else {
+                continue;
+            };
+            let Some((socket, target)) = socket_to(&listener) else {
+                return;
+            };
+            connect(&socket, target).await.unwrap();
+            let ports = local_ports::allowed(&socket).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            assert!(
+                ports
+                    .as_ref()
+                    .is_some_and(|ports| ports.len() <= 64 && ports.contains(&port)),
+                "{port} of {ports:?}"
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn any_other_port_will_do_if_these_are_taken() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let Some((socket, target)) = socket_to(&listener) else {
+            return;
+        };
+        let taken = [(); 4].map(|()| target.port()..=target.port());
+        connect_from(Some(taken), &socket, target).await.unwrap();
+        assert_eq!(local_ports::allowed(&socket).unwrap(), None);
+    }
+
+    #[compio::test]
+    async fn the_choice_of_somebody_else_stays() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let Some((socket, target)) = socket_to(&listener) else {
+            return;
+        };
+        let taken = Some(target.port()..=target.port());
+        local_ports::allow(&socket, taken.clone()).unwrap();
+        let error = classify_connect(connect(&socket, target).await.unwrap_err());
+        assert!(
+            matches!(
+                error,
+                ExecutionError::Client(ClientError::PortsExhausted(_))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(local_ports::allowed(&socket).unwrap(), taken);
     }
 
     #[compio::test]

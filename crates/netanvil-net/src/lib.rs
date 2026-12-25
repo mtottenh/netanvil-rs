@@ -26,6 +26,7 @@ mod connect;
 mod descriptors;
 mod error;
 mod health;
+mod local_ports;
 mod message;
 mod metered;
 mod oneshot;

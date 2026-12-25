@@ -169,6 +169,10 @@ mentioned. *netanvil-cli* never changes any of these settings.
 	longer than a minute. For loopback targets, the kernel only waits for a
 	second.
 
+	Before Linux 6.3, a new connection takes up to a millisecond of CPU time
+	once half of the ports are in use for its address and port, or cannot be
+	used yet. Response times are longer then.
+
 	Reuse connections (*--connection-policy* _keepalive_), use more target
 	addresses, ports or agents, or widen the range
 	(*sysctl -w net.ipv4.ip_local_port_range="1024 65535"*). If services on

@@ -78,6 +78,16 @@ similar error. It is not repeated, because the server may have acted on it. A
 server that announces the end of a connection, with `Connection: close` or the
 `GOAWAY` of HTTP/2, avoids this.
 
+A new TCP connection needs a local port. The kernel tries every second port before
+the others. Once those are all in use for a target, or rest after a connection, its
+search takes up to a millisecond of CPU time per connection, and responses that
+arrive meanwhile wait. So `netanvil-net` names a few ports to choose from
+(`IP_LOCAL_PORT_RANGE`, since Linux 6.3), and all others only if these are taken. The
+ports have their turn one after the other for each target, so each rests as long as
+possible. The workers share the count, as they share the ports. Like the kernel, this
+leaves every second port alone while it can: a program that binds a socket to any
+free port needs one that is not in use for any target.
+
 compio comes from a fork with linked SQE support for io_uring (see the
 `[patch.crates-io]` section in the workspace `Cargo.toml`), which
 `netanvil-test-server` uses.

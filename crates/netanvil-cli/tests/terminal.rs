@@ -193,6 +193,30 @@ fn keys_change_the_test() {
     assert_eq!(result.json()["error"], missing);
 }
 
+/// Four connections, and each request needs one for half a second. The others wait for
+/// them after they have started, so without a word it would look like a slow target.
+#[test]
+fn requests_that_wait_for_a_connection_are_not_the_fault_of_the_target() {
+    let _alone = alone();
+    let server = recording::http_after(Duration::from_millis(500));
+    let mut command = view(&server, "--rps 100 --max-connections 4 --duration 10m");
+    let mut terminal = Terminal::run(&mut command, SIZE, None, None);
+    terminal.wait_for_text(" requests wait for a connection");
+    let seen = terminal.screen.text();
+    let client = seen.lines().find(|line| line.starts_with(" Client"));
+    assert!(client.unwrap().contains(" WAITS "), "{seen}");
+    assert!(!seen.contains(" SLOW "), "{seen}");
+    terminal.send("3");
+    terminal.wait_for_text("in flight wait for a connection");
+    // The page of the worker says so, too.
+    terminal.send("2");
+    terminal.wait_for_text("worker 0");
+    terminal.send("\x1b[B\r");
+    terminal.wait_for_text("of these, wait for a connection");
+    terminal.signal(libc::SIGTERM);
+    terminal.end();
+}
+
 /// The view asks for the plan with each new figure, so it only gets the steps of now.
 #[test]
 fn a_long_plan_shows_the_step_of_now() {

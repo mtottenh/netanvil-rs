@@ -481,7 +481,7 @@ impl Agent {
         let (ready_tx, ready_rx) = flume::bounded(1);
         let (error_tx, error_rx) = flume::bounded(1);
         let progress = Progress::default();
-        let insight = Insight::new(self.machine.clone(), self.log.clone());
+        let insight = Insight::new(self.machine.clone(), &config, self.log.clone());
         let (gate_tx, gate_rx) = match &owner {
             Some(_) => {
                 let (tx, rx) = flume::bounded(1);

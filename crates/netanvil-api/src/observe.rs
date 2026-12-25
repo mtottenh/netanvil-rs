@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use netanvil_core::placement::CoreLayout;
 use netanvil_core::{is_late, WorkerWindow, WorkersUpdate};
 use netanvil_proto::live::{
-    rounded, By, Cause, Delays, Failed, Figures, Kind, Others, Role, Sibling, Thread, Time, User,
+    rounded, By, Cause, Connections, Delays, Failed, Figures, Kind, Others, Role, Sibling, Thread,
+    Time, User,
 };
 use netanvil_topology::usage::{CpuTimes, Kernel, Programs, ThreadTimes, Use, Uses};
 use netanvil_topology::{affinity, set_affinity, CpuId, CpuSet, Topology};
@@ -109,6 +110,8 @@ pub struct Threads {
     process: i32,
     ids: BTreeMap<Role, i32>,
     before: Option<Before>,
+    /// Of each worker.
+    connections: Connections,
     /// Requests that each worker had in flight at the last look.
     in_flight: Vec<Option<u64>>,
 }
@@ -144,10 +147,17 @@ const LEAST: f64 = 0.005;
 const MAX_WORKERS: usize = 1_000;
 
 impl Threads {
-    /// `throttled` tells how often this process was stopped so far because it had
-    /// used up the CPU time that it may use, if there is such a limit.
-    pub fn new(throttled: impl Fn() -> Option<u64> + Send + 'static) -> Self {
-        Self::on(Kernel::default(), Topology::detect(), throttled)
+    /// `connections` are those of each worker. `throttled` tells how often this process was
+    /// stopped so far because it had used up the CPU time that it may use, if there is such
+    /// a limit.
+    pub fn new(
+        connections: Connections,
+        throttled: impl Fn() -> Option<u64> + Send + 'static,
+    ) -> Self {
+        Self {
+            connections,
+            ..Self::on(Kernel::default(), Topology::detect(), throttled)
+        }
     }
 
     fn on(
@@ -163,6 +173,7 @@ impl Threads {
             process: std::process::id() as i32,
             ids: BTreeMap::new(),
             before: None,
+            connections: Connections::default(),
             in_flight: Vec::new(),
         }
     }
@@ -251,7 +262,7 @@ impl Threads {
                 Role::Timer => timer(interval),
                 Role::Worker(worker) => {
                     let before = &mut self.in_flight[usize::from(worker)];
-                    worker_thread(interval, usize::from(worker), before)
+                    worker_thread(interval, usize::from(worker), self.connections, before)
                 }
             };
             thread.cpus = cpus.map(|cpus| cpus.to_string());
@@ -424,14 +435,19 @@ fn thread(role: Role, figures: Figures) -> Thread {
     }
 }
 
-fn worker_thread(interval: &Interval, worker: usize, in_flight: &mut Option<u64>) -> Thread {
+fn worker_thread(
+    interval: &Interval,
+    worker: usize,
+    connections: Connections,
+    in_flight: &mut Option<u64>,
+) -> Thread {
     let window = &interval.workers[worker];
     let asked = interval.rate() / interval.workers.len() as f64;
     let covered = match window.worker_ns {
         0 => interval.length,
         ns => Duration::from_nanos(ns),
     };
-    let figures = Figures::of_worker(window, covered, Some(asked), *in_flight);
+    let figures = Figures::of_worker(window, covered, Some(asked), connections, *in_flight);
     if window.in_flight.is_some() {
         *in_flight = window.in_flight;
     }
@@ -1031,7 +1047,7 @@ mod tests {
         });
         let thread = thread.unwrap();
         has_name.recv().unwrap();
-        let mut threads = Threads::new(|| None);
+        let mut threads = Threads::new(Connections::default(), || None);
         let looked = threads.look(&on_time(), false);
         let allowed = netanvil_topology::affinity(netanvil_topology::Thread::Current).unwrap();
         assert_eq!(looked[0].cpus, Some(allowed.to_string()));

@@ -40,7 +40,10 @@ says where you are.
 
 *3* Latency
 	p50, p90 and p99, from the time that requests were due and from their start. The
-	difference is time that they have waited in the client.
+	difference is time that they have waited in the client before they started. If they
+	wait for a free connection, too, that is a part of the time from the start, and a
+	line says so. Another one says how many requests got no answer, because the
+	percentiles do not include those.
 
 *4* Failures
 	How many requests failed, for each reason, and which agents see that. Like the
@@ -84,6 +87,13 @@ says where you are.
 	is late if it hands them out more than 1 ms late on average. This side is the
 	reason, not the target.
 
+*WAITS*
+	More than 10% of the requests in flight wait for a free connection, and more than
+	chance explains. The view says how long a request needs its connection and how many
+	more connections the rate needs. Whether the target or *--max-connections* should
+	change is for you to say. This is only known for HTTP/1.1, TCP and Redis, and not
+	with a plugin, which may send its requests to anywhere.
+
 *LOW*
 	Less than 99% of the rate that was asked for is sent, and none of the above says why.
 
@@ -91,13 +101,14 @@ A question mark or a dash is something that is not known, which is not the same 
 
 What is lightly shaded should not be there: in a chart of the rate, requests that were
 asked for and not done, and in one of the latency, time that requests have waited in the
-client.
+client before they started.
 
 The view applies these limits to each interval, agent and thread. If most threads have
 the same trouble, it is one of their agent, and if most agents have it, one of the test.
 The result says whether the client or the server was saturated during the whole test. It
 has nearly the same limits, but for the rate it is 90%. So trouble that was
-short, or that only some of the threads had, can be missing there.
+short, or that only some of the threads had, can be missing there. And it cannot tell a
+wait for a connection from a slow target.
 
 # KEYS
 

@@ -173,6 +173,35 @@ fn a_test_without_agents_begins_at_its_machine() {
 }
 
 /// Whoever watches a test on a leader stays until they leave, also after its end.
+/// Requests that wait in the client for a connection have started, so the time from their
+/// start says little about the target.
+#[test]
+fn too_few_connections_are_not_a_slow_target() {
+    let from_start = Quantiles {
+        p50: Some(2_810.0),
+        p90: Some(3_004.0),
+        p99: Some(3_071.0),
+    };
+    let few = |figures: &mut Figures, agents: u64| {
+        let per_sec = 4_000.0 * agents as f64;
+        (figures.sent, figures.done) = (Some(per_sec), Some(per_sec));
+        (figures.response, figures.service) = (from_start, from_start);
+        // Each agent has 800 connections, and the target needs one for 200 ms.
+        figures.in_flight = Some(12_000 * agents);
+        figures.waiting = Some(11_200 * agents);
+        figures.unanswered = Some(211.0 * agents as f64);
+    };
+    let mut app = with("fine", |now| {
+        few(&mut now.figures, 12);
+        for node in &mut now.nodes {
+            few(&mut node.figures, 1);
+        }
+    });
+    compare("connections_1_test", &mut app, 80, 24);
+    keys(&mut app, "enter");
+    compare("connections_3_latency", &mut app, 80, 24);
+}
+
 /// With one agent, there is nobody to tell it from.
 #[test]
 fn a_single_agent_is_not_called_the_only_one() {

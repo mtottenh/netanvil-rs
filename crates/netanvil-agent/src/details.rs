@@ -18,9 +18,10 @@ use netanvil_api::observe::{keep_off, Interval, Threads};
 use netanvil_core::placement::CoreLayout;
 use netanvil_core::{ProgressUpdate, WorkersObserver, WorkersUpdate};
 use netanvil_proto::cluster::{Details, DetailsRequest};
-use netanvil_proto::live::Thread;
+use netanvil_proto::live::{Connections, Thread};
 use netanvil_proto::log::Log;
 use netanvil_runner::Machine;
+use netanvil_types::TestConfig;
 
 use crate::progress::Recorder;
 
@@ -38,6 +39,8 @@ pub(crate) struct Insight(Arc<Inner>);
 
 struct Inner {
     machine: Machine,
+    /// Of each worker.
+    connections: Connections,
     log: Option<Arc<Log>>,
     /// The last line before this test.
     last_line: u64,
@@ -72,9 +75,10 @@ struct Answer {
 
 impl Insight {
     /// For a test that is going to run on this machine.
-    pub fn new(machine: Machine, log: Option<Arc<Log>>) -> Self {
+    pub fn new(machine: Machine, config: &TestConfig, log: Option<Arc<Log>>) -> Self {
         Self(Arc::new(Inner {
             machine,
+            connections: Connections::new(config),
             last_line: log.as_ref().map_or(0, |log| log.last()),
             log,
             created: Instant::now(),
@@ -171,7 +175,7 @@ impl Inner {
     fn look(&self, questions: &Receiver<Question>, answers: &flume::Sender<Answer>) {
         step_back();
         let machine = self.machine.clone();
-        let mut threads = Threads::new(move || machine.quota_used_up());
+        let mut threads = Threads::new(self.connections, move || machine.quota_used_up());
         threads.begin();
         let (mut has_place, mut has_looked) = (false, false);
         while let Ok(Question { number, closely }) = questions.recv_timeout(INTEREST) {
@@ -274,7 +278,7 @@ mod tests {
 
     impl Test {
         fn new(log: Option<Arc<Log>>) -> Self {
-            let insight = Insight::new(Machine::this(), log);
+            let insight = Insight::new(Machine::this(), &TestConfig::default(), log);
             let recorder = Rc::new(Progress::default().recorder());
             let runtime = tokio::runtime::Builder::new_current_thread();
             Self {

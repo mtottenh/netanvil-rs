@@ -577,7 +577,7 @@ impl App {
             Item::Problem(topic) if topic.place == self.place => {
                 self.show(match topic.word {
                     Word::Fails | Word::Low => Screen::Failures,
-                    Word::Slow | Word::Late => Screen::Latency,
+                    Word::Slow | Word::Late | Word::Waits => Screen::Latency,
                     _ => Screen::Log,
                 });
             }

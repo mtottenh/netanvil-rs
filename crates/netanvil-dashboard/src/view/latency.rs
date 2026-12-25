@@ -11,6 +11,7 @@ use super::chart::Chart;
 use super::parts::*;
 use super::Page;
 use crate::app::Item;
+use crate::findings::waits_for_connections;
 use crate::fmt;
 use crate::model::Place;
 
@@ -45,6 +46,11 @@ impl Page<'_> {
         } else {
             self.numbers(middle, buf);
         }
+        let notes = self.about_latencies();
+        let (here, members) = split(members, notes.len() as u16);
+        for (y, note) in (0..here.height).zip(notes) {
+            clip(Line::from(note), here.width).render(row(here, y), buf);
+        }
         let members = gap(members);
         if members.height >= 3 {
             self.bars(members, buf);
@@ -59,7 +65,49 @@ impl Page<'_> {
         });
         let chart = Chart::new(series, self.look.solid());
         let title = format!("{title}, ms");
-        self.chart(area, buf, &title, Some(("target", "late")), chart);
+        self.chart(
+            area,
+            buf,
+            &title,
+            Some((self.from_start().0, "late")),
+            chart,
+        );
+    }
+
+    /// What the solid part of a bar is: a word, and that with the other part. It is not all
+    /// the target's if requests wait for a connection.
+    pub fn from_start(&self) -> (&'static str, &'static str) {
+        let shown = self.app.index().map_or(0, |last| last + 1);
+        let moments = self.app.model.history.range(0..shown).rev();
+        let figures = moments.filter_map(|moment| moment.figures(&self.app.place));
+        // At the end of a test, there are none.
+        let mut latest = figures.filter(|figures| figures.done.is_some());
+        match latest.next().is_some_and(waits_for_connections) {
+            true => ("from start", "█ from start ░ late"),
+            false => ("target", "█ target ░ late"),
+        }
+    }
+
+    /// What the numbers do not say by themselves.
+    fn about_latencies(&self) -> Vec<String> {
+        const WORTH_A_LINE: f64 = 0.001;
+        let Some(f) = self.app.figures() else {
+            return Vec::new();
+        };
+        let waiting = f.waiting.zip(f.in_flight);
+        let waiting = waiting.filter(|_| waits_for_connections(f));
+        let waiting = waiting.map(|(waiting, all)| {
+            let part = fmt::part(waiting as f64 / all as f64);
+            format!(
+                " {part} of those in flight wait for a connection: part of the time from the start"
+            )
+        });
+        let unanswered = f.unanswered_part().filter(|part| *part >= WORTH_A_LINE);
+        let unanswered = unanswered.map(|part| {
+            let part = fmt::part(part);
+            format!(" {part} got no answer: slower than all of these, and not in the percentiles")
+        });
+        waiting.into_iter().chain(unanswered).collect()
     }
 
     fn numbers(&self, area: Rect, buf: &mut Buffer) {
@@ -153,7 +201,7 @@ impl Page<'_> {
         let columns = [
             left("", names, 0),
             right("ms", 8, 0),
-            left("█ target ░ late", 0, 0),
+            left(self.from_start().1, 0, 0),
         ];
         self.table(area, buf, &columns, &items, |item, widths| {
             let Some((name, service, response)) = of(item) else {

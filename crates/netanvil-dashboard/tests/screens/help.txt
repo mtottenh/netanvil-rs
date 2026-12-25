@@ -6,19 +6,19 @@
  Client   │ l            the log of what is chosen                  │ostgres (…
  Agents   │ /            find agents or threads; in the log, search │
 ─ Rate/s  │ e w i d, f   level of the log; unfold repeated lines    │ere ───────
- 120k ┤▁▁▁│ o            another order                              │         ░
+ 120k ┤▁▁▁│ o, z         another order; charts of the whole test    │         ░
       ┤███│ Space, ← →   stand still, and go through the past       │ ░   ░░  ░
   60k ┤███│ b            back to when the chosen problem began      │░░░░╌░░░░░░
-      ┤███│ z            charts of the whole test                   │███████████
       ┤███│ p, h, r      pause, hold at a rate, release             │███████████
-─ Problems│ s, S         stop, stop at once; both write the result  │─── since ─
-▶  LATE   │ Ctrl-C       stop with a result; again: at once         │ (pi… 2:51
-─ Agents 1│ q            leave the view, the test goes on           │───────────
-  lg-07   │  LOST        an agent does not answer (at first: LOST?) │          ┃
-  lg-01   │  STUCK       a thread does not report                   │          ┃
-  lg-02   │  FAILS       more than 5% of the requests fail          │          ┃
-  lg-03   │  SLOW        answers take over 5 s, or do not come      │          ┃
-  lg-04   │  LATE        requests start more than 1 ms late         │          │
+      ┤███│ s, S         stop, stop at once; both write the result  │███████████
+─ Problems│ Ctrl-C       stop with a result; again: at once         │─── since ─
+▶  LATE   │ q            leave the view, the test goes on           │ (pi… 2:51
+─ Agents 1│  LOST        an agent does not answer (at first: LOST?) │───────────
+  lg-07   │  STUCK       a thread does not report                   │          ┃
+  lg-01   │  FAILS       more than 5% of the requests fail          │          ┃
+  lg-02   │  SLOW        answers take over 5 s, or do not come      │          ┃
+  lg-03   │  LATE        requests start more than 1 ms late         │          ┃
+  lg-04   │  WAITS       requests wait for a connection             │          │
   lg-05   │  LOW         less is sent than was asked for            │          │
   lg-06   │ ░            should not be there; – is not known        │          │
  ↑↓ choose╰─────────────────────────────────────────────────────────╯ve

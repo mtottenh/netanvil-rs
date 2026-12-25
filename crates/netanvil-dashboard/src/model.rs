@@ -381,7 +381,7 @@ impl Model {
         let begun = problems.iter().filter(is_told);
         let begun = begun.filter(|p| p.since == at).map(|p| {
             let level = match p.word() {
-                Word::Silent | Word::Late | Word::Low => Level::Warn,
+                Word::Silent | Word::Late | Word::Waits | Word::Low => Level::Warn,
                 _ => Level::Error,
             };
             (at, p.place().clone(), p.word(), level, p.text.clone())

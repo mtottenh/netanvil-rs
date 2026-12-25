@@ -12,7 +12,8 @@ use netanvil_core::{ProgressUpdate, WorkerCommand, WorkersObserver, WorkersUpdat
 use netanvil_dashboard::model::THIS_MACHINE;
 use netanvil_dashboard::{App, Command, CtrlC, Source};
 use netanvil_proto::live::{
-    About, Control, Figures, Measured, Node, Phase, Role, Signals, Snapshot, State, Thread,
+    About, Connections, Control, Figures, Measured, Node, Phase, Role, Signals, Snapshot, State,
+    Thread,
 };
 use netanvil_proto::log::Log;
 use netanvil_runner::{Hooks, Machine};
@@ -97,6 +98,7 @@ pub fn show(
     };
     let (is_ready, ready) = flume::bounded(1);
     let machine = Machine::this();
+    let connections = Connections::new(config);
     let source = Local {
         news,
         lost: sender.lost.clone(),
@@ -105,8 +107,8 @@ pub fn show(
         controller: None,
         rate: config.rate.clone(),
         output,
-        threads: Threads::new(move || machine.quota_used_up()),
-        snapshots: Snapshots::new(config.warmup_duration),
+        threads: Threads::new(connections, move || machine.quota_used_up()),
+        snapshots: Snapshots::new(config.warmup_duration, connections),
     };
     let about = About::new(config, None, false);
     // The third interrupt ends this program, whatever the test does.
@@ -304,6 +306,8 @@ impl Source for Local {
 /// Makes snapshots of what the test says.
 struct Snapshots {
     warmup: Duration,
+    /// Of each worker.
+    connections: Connections,
     count: u64,
     /// When the test began to send, and the latest state of it.
     began: Option<Instant>,
@@ -316,9 +320,10 @@ struct Snapshots {
 }
 
 impl Snapshots {
-    fn new(warmup: Option<Duration>) -> Self {
+    fn new(warmup: Option<Duration>, connections: Connections) -> Self {
         Self {
             warmup: warmup.unwrap_or_default(),
+            connections,
             count: 0,
             began: None,
             is_draining: false,
@@ -368,6 +373,7 @@ impl Snapshots {
         let figures = Figures::new(&Measured {
             length: covered,
             due: Some(interval.due * part),
+            connections: self.connections.of(interval.workers.len()),
             counts,
             totals: tick.totals,
             dropped_total: tick.dropped,
@@ -418,7 +424,9 @@ mod tests {
     fn run(config: TestConfig) -> (Vec<Snapshot>, netanvil_core::TestResult) {
         let interval: Rc<RefCell<_>> = Rc::default();
         let told = Rc::new(RefCell::new(Vec::new()));
-        let snapshots = Rc::new(RefCell::new(Snapshots::new(config.warmup_duration)));
+        let connections = Connections::new(&config);
+        let snapshots = Snapshots::new(config.warmup_duration, connections);
+        let snapshots = Rc::new(RefCell::new(snapshots));
         told.borrow_mut().push(snapshots.borrow_mut().first());
         let (also_told, also_snapshots) = (told.clone(), snapshots.clone());
         let on_drain = move || {
@@ -453,8 +461,8 @@ mod tests {
             controller: None,
             rate: RateConfig::Static { rps: 200.0 },
             output: Output::new(Arc::new(Log::new(10))),
-            threads: Threads::new(|| None),
-            snapshots: Snapshots::new(None),
+            threads: Threads::new(Connections::default(), || None),
+            snapshots: Snapshots::new(None, Connections::default()),
         };
         let mut app = App::new(About::default(), Instant::now());
         ready.0.send(()).unwrap();

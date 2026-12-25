@@ -12,7 +12,9 @@ use super::chart::Chart;
 use super::parts::*;
 use super::Page;
 use crate::app::{App, Item};
-use crate::findings::{catches_up, is_low, seconds, word_of_thread, Problem, Side, Word};
+use crate::findings::{
+    catches_up, is_low, seconds, waits_for_connections, word_of_thread, Problem, Side, Word,
+};
 use crate::fmt;
 use crate::model::{median, Place};
 
@@ -166,6 +168,7 @@ impl Page<'_> {
             Word::Fails,
             Word::Slow,
             Word::Late,
+            Word::Waits,
             Word::Low,
         ];
         let mut between = "  ";
@@ -176,6 +179,7 @@ impl Page<'_> {
         for word in troubles.into_iter().filter(|word| count(*word) > 0) {
             let name = match (word, count(word)) {
                 (Word::Fails, 2..) => "fail".into(),
+                (Word::Waits, 2..) => "wait".into(),
                 _ => word.text().to_lowercase(),
             };
             let text = format!("{between}{} {name}", count(word));
@@ -370,6 +374,21 @@ impl Page<'_> {
         let (Some(done), Some(failed)) = (f.done, f.failed_by_target()) else {
             return self.not_known();
         };
+        let fails = match failed > 0.0 {
+            true => format!("{} fail", fmt::part(failed)),
+            false => "none fail".into(),
+        };
+        if waits_for_connections(f) {
+            // Not from the start, because that is where they wait.
+            let time = fmt::ms(f.time_on_connection());
+            let got = fmt::known(f.sent, |sent| fmt::rate(sent, 11));
+            let text = format!("gets {got}/s and needs {time} ms for each on average, {fails}");
+            // Whether it copes with the others, too, is not known.
+            return match is_low(f, app.figures_before(&app.place), now.interval) {
+                true => (Word::Unknown, text),
+                false => (Word::Ok, text),
+            };
+        }
         let mut text = match f.service.p99.map(|p99| fmt::ms(Some(p99))) {
             // Whether that is the target or the way there.
             Some(p99) => match self.p99_of_the_others(now) {
@@ -378,10 +397,7 @@ impl Page<'_> {
             },
             None => String::new(),
         };
-        text += &match failed > 0.0 {
-            true => format!("{} fail", fmt::part(failed)),
-            false => "none fail".into(),
-        };
+        text += &fails;
         if f.sent.is_some_and(|sent| done < 0.95 * sent) {
             text += &format!(", it answers {}/s", fmt::rate(done, 11));
         }
@@ -440,7 +456,8 @@ impl Page<'_> {
             Some((f.service.p99?, f.response.p99?))
         });
         let chart = Chart::new(series, self.look.solid());
-        self.chart(area, buf, "p99, ms", Some(("target", "late here")), chart);
+        let parts = (self.from_start().0, "late here");
+        self.chart(area, buf, "p99, ms", Some(parts), chart);
     }
 
     fn failure_chart(&self, area: Rect, buf: &mut Buffer) {

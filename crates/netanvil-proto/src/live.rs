@@ -8,7 +8,7 @@
 //! `None` always means "unknown", never zero. Times without a unit in their name
 //! are in milliseconds if they are latencies, and otherwise in seconds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use netanvil_metrics::WorkerWindow;
@@ -16,8 +16,8 @@ use netanvil_types::config::{ConstraintConfig, InternalMetric, MetricRef, Signal
 use netanvil_types::target::without_secrets;
 use netanvil_types::text::printable;
 use netanvil_types::{
-    ClientSignal, ControllerType, ControllerView, Counts, MetricsSummary, Protocol, RateConfig,
-    SaturationInfo, ServerSignal, TestConfig,
+    ClientSignal, ControllerType, ControllerView, Counts, HttpVersion, MetricsSummary, Protocol,
+    RateConfig, SaturationInfo, ServerSignal, TestConfig, Waited,
 };
 use serde::{Deserialize, Serialize};
 
@@ -156,9 +156,13 @@ pub struct Figures {
     #[serde(default, skip_serializing_if = "Quantiles::is_unknown")]
     pub response: Quantiles,
     /// The same from their start. The difference is the time that they waited in the
-    /// client.
+    /// client before that. The wait for a connection is a part of both.
     #[serde(default, skip_serializing_if = "Quantiles::is_unknown")]
     pub service: Quantiles,
+    /// Requests per second that waited for an answer in vain. They have no latency, but
+    /// are slower than all that have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<f64>,
     /// Part of the requests that started more than a millisecond late.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late: Option<f64>,
@@ -166,6 +170,9 @@ pub struct Figures {
     pub delays: Option<Delays>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_flight: Option<u64>,
+    /// How many of these wait for a connection, at least. They are not sent yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<u64>,
     /// `None` if there is no limit, too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_flight_limit: Option<u64>,
@@ -467,11 +474,63 @@ fn mean_ms(sum_ns: u64, count: u64) -> f64 {
     rounded(sum_ns as f64 / count.max(1) as f64 / 1e6)
 }
 
+/// How many requests can be on connections at the same time, `None` if that is not known.
+///
+/// The others wait for one, in the client. The engine takes that for a part of the time that
+/// the target needs, and does not say how many they are. But if more are in flight than there
+/// can be connections, at least the rest has none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Connections(Option<u64>);
+
+impl Connections {
+    /// Those of one worker, as long as the test keeps its targets.
+    pub fn new(config: &TestConfig) -> Self {
+        let is_http = config.protocol_kind() == Protocol::Http;
+        let most = match config.max_connections() {
+            // Requests share a connection, and the server says how many.
+            _ if is_http && config.http_version != HttpVersion::Http1 => None,
+            0 if is_http => Some(u64::MAX),
+            // The limits of the machine, or sockets instead of connections.
+            0 => None,
+            // It can send to any target.
+            _ if config.plugin.is_some() => None,
+            of_each => {
+                let targets: BTreeSet<_> = config.targets.iter().map(|t| host_of(t)).collect();
+                Some(of_each.saturating_mul(targets.len()) as u64)
+            }
+        };
+        Self(most)
+    }
+
+    /// Those of so many workers.
+    pub fn of(self, workers: usize) -> Self {
+        let most = self.0.filter(|_| workers > 0);
+        Self(most.map(|most| most.saturating_mul(workers as u64)))
+    }
+
+    fn waiting(self, in_flight: u64) -> Option<u64> {
+        Some(in_flight.saturating_sub(self.0?))
+    }
+
+    /// The requests that are on their way to the target.
+    fn used(self, in_flight: u64) -> u64 {
+        in_flight - self.waiting(in_flight).unwrap_or(0)
+    }
+}
+
+/// What a connection leads to.
+fn host_of(target: &str) -> &str {
+    let rest = target.split_once("://").map_or(target, |(_, rest)| rest);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    &rest[..end]
+}
+
 /// What the engine measured in a while, for a test or a node.
 pub struct Measured<'a> {
     pub length: Duration,
     /// Requests that were due in this time.
     pub due: Option<f64>,
+    pub connections: Connections,
     /// What had an outcome in this time, and since the end of the warm-up.
     pub counts: Counts,
     pub totals: Counts,
@@ -484,11 +543,23 @@ pub struct Measured<'a> {
     pub saturation: &'a SaturationInfo,
 }
 
-/// How many requests were sent: those with an outcome that were, and those that
-/// are in flight now but were not before.
-fn sent(counts: &Counts, before: Option<u64>, now: Option<u64>) -> Option<u64> {
-    let started = counts.requests.saturating_sub(counts.not_issued);
-    Some(started.saturating_add(now?).saturating_sub(before?))
+/// How many requests were sent: those with an outcome that were, and those that are in
+/// flight now but were not before. One that waits for a connection is not sent yet, and
+/// most of those that fail in this client meanwhile have waited for too long.
+fn sent(
+    counts: &Counts,
+    connections: Connections,
+    before: Option<u64>,
+    now: Option<u64>,
+) -> Option<u64> {
+    let (before, now) = (before?, now?);
+    let never_sent = match connections.waiting(before.max(now)) {
+        None | Some(0) => counts.not_issued,
+        Some(_) => counts.client_errors,
+    };
+    let started = counts.requests.saturating_sub(never_sent);
+    let sent = started.saturating_add(connections.used(now));
+    Some(sent.saturating_sub(connections.used(before)))
 }
 
 fn failures(secs: f64, counts: &Counts, dropped: u64, totals: Option<(&Counts, u64)>) -> Failures {
@@ -536,9 +607,11 @@ impl Figures {
         let per_sec = |count: f64| known(count / secs);
         let sent = sent(
             &measured.counts,
+            measured.connections,
             measured.in_flight_before,
             window.in_flight,
         );
+        let waiting = |in_flight| measured.connections.waiting(in_flight);
         let [response, service] = latencies(window);
         // Without requests, the engine says zero.
         let had_requests = window.total_requests > 0;
@@ -557,7 +630,9 @@ impl Figures {
                 tasks: ms(saturation.task_delay_mean_ns),
                 longest: ms(saturation.scheduling_delay_max_ns),
             }),
+            unanswered: per_sec(Waited::new(&measured.counts, 0).unanswered as f64),
             in_flight: window.in_flight,
+            waiting: window.in_flight.and_then(waiting),
             in_flight_limit: limit(saturation.in_flight_capacity),
             failed: Some(failures(
                 secs,
@@ -573,13 +648,15 @@ impl Figures {
         window: &WorkerWindow,
         length: Duration,
         asked: Option<f64>,
+        connections: Connections,
         in_flight_before: Option<u64>,
     ) -> Self {
         let secs = length.as_secs_f64().max(1e-3);
         let per_sec = |count: f64| known(count / secs);
         let counts = &window.counts;
         let requests = counts.requests;
-        let sent = sent(counts, in_flight_before, window.in_flight);
+        let sent = sent(counts, connections, in_flight_before, window.in_flight);
+        let waiting = |in_flight| connections.waiting(in_flight);
         Self {
             asked: asked.and_then(known),
             sent: sent.and_then(|sent| per_sec(sent as f64)),
@@ -599,7 +676,9 @@ impl Figures {
                 tasks: mean_ms(window.task_delay_sum_ns, requests),
                 longest: ms(window.longest_delay_ns),
             }),
+            unanswered: per_sec(Waited::new(counts, 0).unanswered as f64),
             in_flight: window.in_flight,
+            waiting: window.in_flight.and_then(waiting),
             in_flight_limit: limit(window.in_flight_capacity),
             failed: Some(failures(secs, counts, window.dropped, None)),
         }
@@ -668,7 +747,9 @@ impl Figures {
                 tasks: delay(|delays| delays.tasks).unwrap_or_default(),
                 longest,
             }),
+            unanswered: sum(|part| part.unanswered),
             in_flight: count(|part| part.in_flight),
+            waiting: count(|part| part.waiting),
             in_flight_limit: count(|part| part.in_flight_limit),
             failed,
         }
@@ -715,6 +796,26 @@ impl Figures {
     pub fn achieved(&self) -> Option<f64> {
         let asked = self.asked.filter(|asked| *asked > 0.0)?;
         Some(self.sent? / asked)
+    }
+
+    /// The part of the requests that waited for an answer in vain, without those that show
+    /// nothing about how long it takes, such as the rejected ones.
+    pub fn unanswered_part(&self) -> Option<f64> {
+        let (failed, unanswered) = (self.failed.as_ref()?, self.unanswered?);
+        let is_done = |kind: &Kind| kind.is_of_target() || *kind == Kind::FailedHere;
+        let failures = Kind::ALL.into_iter().filter(is_done);
+        let failures: f64 = failures.map(|kind| failed.of(kind).per_sec).sum();
+        let all = (self.done? - failures).max(0.0) + unanswered;
+        (all > 0.0).then(|| unanswered / all)
+    }
+
+    /// How long a request uses a connection on average, in milliseconds. Known if all are
+    /// in use, because some requests wait for one.
+    pub fn time_on_connection(&self) -> Option<f64> {
+        let waiting = self.waiting.filter(|n| *n > 0)?;
+        let used = self.in_flight?.checked_sub(waiting)?;
+        let sent = self.sent.filter(|sent| *sent > 0.0)?;
+        Some(used as f64 / sent * 1e3)
     }
 
     /// Part of the requests that were due that was done. It is low if this side does
@@ -1168,6 +1269,7 @@ fn describe(metric: &MetricRef) -> (String, &'static str, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_types::{PluginConfig, PluginType, ProtocolConfig};
     use serde_json::json;
 
     fn seconds(secs: u64) -> Duration {
@@ -1176,9 +1278,19 @@ mod tests {
 
     /// 2 s in which 300 requests were due.
     fn figures(window: &MetricsSummary, saturation: &SaturationInfo, counts: Counts) -> Figures {
+        with_connections(Connections::default(), window, saturation, counts)
+    }
+
+    fn with_connections(
+        connections: Connections,
+        window: &MetricsSummary,
+        saturation: &SaturationInfo,
+        counts: Counts,
+    ) -> Figures {
         Figures::new(&Measured {
             length: seconds(2),
             due: Some(300.0),
+            connections,
             counts,
             totals: Counts {
                 rejected: 70,
@@ -1272,17 +1384,122 @@ mod tests {
         window.delayed = 25;
         window.response_p99_ns = Some(7_000_000);
         window.in_flight = Some(3);
-        let figures = Figures::of_worker(&window, seconds(2), Some(26.0), Some(1));
+        let of =
+            |connections| Figures::of_worker(&window, seconds(2), Some(26.0), connections, Some(1));
+        let figures = of(Connections::default());
         assert_eq!((figures.asked, figures.sent), (Some(26.0), Some(26.0)));
         assert_eq!((figures.late, figures.response.p99), (Some(0.5), Some(7.0)));
         assert_eq!(figures.delays.unwrap().tasks, 2.0);
         let dropped = figures.failed(Kind::Dropped).unwrap();
         assert_eq!((dropped.per_sec, dropped.total), (2.0, 0));
-        let silent = Figures::of_worker(&WorkerWindow::default(), seconds(2), None, None);
+        assert_eq!(figures.waiting, None);
+        let figures = of(Connections(Some(2)));
+        assert_eq!((figures.sent, figures.waiting), (Some(25.5), Some(1)));
+        let nothing = WorkerWindow::default();
+        let silent = Figures::of_worker(&nothing, seconds(2), None, Connections(Some(2)), None);
         assert_eq!(
-            (silent.late, silent.sent, silent.done),
-            (None, None, Some(0.0))
+            (silent.late, silent.sent, silent.done, silent.waiting),
+            (None, None, Some(0.0), None)
         );
+    }
+
+    #[test]
+    fn a_request_without_a_connection_is_not_sent() {
+        let window = MetricsSummary {
+            total_requests: 100,
+            in_flight: Some(214),
+            ..Default::default()
+        };
+        let counts = Counts {
+            requests: 100,
+            errors: 20,
+            client_errors: 20,
+            unanswered: 20,
+            ..Default::default()
+        };
+        let of = |connections| {
+            with_connections(connections, &window, &SaturationInfo::default(), counts)
+        };
+        // 10 were in flight at the beginning, and all of them had a connection. Those that
+        // failed never got one.
+        let few = of(Connections(Some(40)));
+        assert_eq!((few.sent, few.waiting), (Some(55.0), Some(174)));
+        let time = few.time_on_connection().unwrap();
+        assert!((time - 727.3).abs() < 0.1, "{time} ms");
+        assert_eq!(few.unanswered_part(), Some(0.2));
+        let enough = of(Connections(Some(214)));
+        assert_eq!((enough.sent, enough.waiting), (Some(152.0), Some(0)));
+        assert_eq!(enough.time_on_connection(), None);
+        // Not known is not the same as nobody.
+        let unknown = of(Connections(None));
+        assert_eq!((unknown.sent, unknown.waiting), (Some(152.0), None));
+
+        let whole = Figures::sum(&[&few, &enough], Quantiles::default(), Quantiles::default());
+        assert_eq!((whole.waiting, whole.in_flight), (Some(174), Some(428)));
+        assert_eq!(whole.unanswered_part(), Some(0.2));
+        let whole = Figures::sum(
+            &[&few, &unknown],
+            Quantiles::default(),
+            Quantiles::default(),
+        );
+        assert_eq!(whole.waiting, None);
+    }
+
+    #[test]
+    fn how_many_requests_can_have_a_connection() {
+        let of_three_workers = |targets: &[&str], change: fn(&mut TestConfig)| {
+            let mut config = TestConfig {
+                targets: targets.iter().map(|target| target.to_string()).collect(),
+                ..Default::default()
+            };
+            config.connections.max_connections_per_core = Some(5);
+            change(&mut config);
+            Connections::new(&config).of(3).0
+        };
+        let one = ["http://target:80/a", "http://target:80/b?c=://d"];
+        assert_eq!(of_three_workers(&one, |_| ()), Some(15));
+        let two = ["http://target:80/a", "https://other"];
+        assert_eq!(of_three_workers(&two, |_| ()), Some(30));
+
+        // As many as there are requests.
+        let no_limit = |config: &mut TestConfig| {
+            config.connections.max_connections_per_core = None;
+        };
+        assert_eq!(of_three_workers(&one, no_limit), Some(u64::MAX));
+        // It is not known how many requests share a connection, or where a plugin sends them.
+        let shared = |config: &mut TestConfig| config.http_version = HttpVersion::Http2;
+        assert_eq!(of_three_workers(&one, shared), None);
+        let shared = |config: &mut TestConfig| {
+            config.http_version = HttpVersion::Http2c;
+            config.connections.max_connections_per_core = None;
+        };
+        assert_eq!(of_three_workers(&one, shared), None);
+        let plugin = |config: &mut TestConfig| {
+            config.plugin = Some(PluginConfig {
+                plugin_type: PluginType::Lua,
+                source: Vec::new(),
+                limits: Default::default(),
+            });
+        };
+        assert_eq!(of_three_workers(&one, plugin), None);
+
+        let tcp = |config: &mut TestConfig| {
+            config.protocol = Some(ProtocolConfig::Tcp(Default::default()));
+            config.connections.max_connections_per_core = None;
+        };
+        assert_eq!(of_three_workers(&["tcp://a:1", "a:1"], tcp), Some(300));
+        let no_limit = |config: &mut TestConfig| {
+            config.protocol = Some(ProtocolConfig::Tcp(Default::default()));
+            config.connections.max_connections_per_core = Some(0);
+        };
+        assert_eq!(of_three_workers(&["a:1"], no_limit), None);
+        let udp = |config: &mut TestConfig| {
+            config.protocol = Some(ProtocolConfig::Udp(Default::default()));
+            config.connections.max_connections_per_core = None;
+        };
+        assert_eq!(of_three_workers(&["a:1"], udp), None);
+        // Nobody knows yet how many workers there are.
+        assert_eq!(Connections(Some(5)).of(0), Connections(None));
     }
 
     #[test]

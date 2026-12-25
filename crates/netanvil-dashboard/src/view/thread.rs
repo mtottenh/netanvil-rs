@@ -19,7 +19,7 @@ use crate::model::{is_reduced, median, workers};
 type Compared = (&'static str, fn(&Figures) -> Option<f64>, Style2, bool);
 type Style2 = fn(f64) -> String;
 
-const COMPARED: [Compared; 8] = [
+const COMPARED: [Compared; 9] = [
     ("requests/s", |f| f.sent, |n| fmt::rate(n, 16), false),
     ("started more than 1 ms late", |f| f.late, fmt::part, true),
     ("p99 from when it was due, ms", |f| f.response.p99, ms, true),
@@ -43,7 +43,23 @@ const COMPARED: [Compared; 8] = [
         true,
     ),
     ("in flight", |f| Some(f.in_flight? as f64), fmt::count, true),
+    (WAITING, |f| Some(f.waiting? as f64), fmt::count, true),
 ];
+
+/// Only there if some do.
+const WAITING: &str = "of these, wait for a connection";
+
+/// Those that say something about this one. The timer thread sends nothing itself.
+fn compared(thread: &Thread) -> Vec<Compared> {
+    let rows = COMPARED.into_iter().filter(|(what, pick, ..)| {
+        let own = pick(&thread.figures);
+        match *what == WAITING {
+            true => own.is_some_and(|n| n > 0.0),
+            false => thread.role != Role::Timer || own.is_some(),
+        }
+    });
+    rows.collect()
+}
 
 fn ms(value: f64) -> String {
     fmt::ms(Some(value))
@@ -155,7 +171,7 @@ impl Page<'_> {
             self.who_else(more, buf, thread);
             rest = below;
         }
-        let compared = if thread.role == Role::Timer { 4 } else { 9 };
+        let compared = 1 + compared(thread).len() as u16;
         if is_high {
             let height = rest.height.saturating_sub(compared + 6).clamp(6, 14);
             let (chart, below) = split(rest, height);
@@ -295,10 +311,7 @@ impl Page<'_> {
                 Span::styled(title, look.dim()).render(here, buf);
             }
         }
-        // The timer thread sends nothing itself.
-        let lines = COMPARED.into_iter();
-        let lines = lines.filter(|(_, pick, ..)| is_worker || pick(&thread.figures).is_some());
-        for (y, (what, pick, how, more_is_bad)) in lines.enumerate() {
+        for (y, (what, pick, how, more_is_bad)) in compared(thread).into_iter().enumerate() {
             let here = row(body, y as u16);
             if here.height == 0 {
                 break;

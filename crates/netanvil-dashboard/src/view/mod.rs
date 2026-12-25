@@ -131,7 +131,7 @@ impl Look {
         match word {
             Word::Ok => self.good(),
             Word::Unknown | Word::Note => self.dim(),
-            Word::Late | Word::Low => self.warn(),
+            Word::Late | Word::Waits | Word::Low => self.warn(),
             _ => self.bad(),
         }
     }

@@ -15,8 +15,8 @@ use netanvil_proto::cluster::{
 };
 use netanvil_proto::history::History;
 use netanvil_proto::live::{
-    latencies, rounded, About, AboutNode, Control, Figures, Measured, Node, Phase, Quantiles, Role,
-    Signals, Snapshot, State, Thread,
+    latencies, rounded, About, AboutNode, Connections, Control, Figures, Measured, Node, Phase,
+    Quantiles, Role, Signals, Snapshot, State, Thread,
 };
 use netanvil_proto::log::{Level, Line, Log};
 use netanvil_types::{ControllerView, Counts, MetricsSummary, NodeId, RateConfig, TestConfig};
@@ -168,6 +168,8 @@ struct Test {
     about: (u64, About),
     rate: RateConfig,
     warmup: Duration,
+    /// Of each worker.
+    connections: Connections,
     /// `Warmup` is part of `Running`.
     phase: Phase,
     /// When it began to send.
@@ -246,6 +248,7 @@ pub(crate) struct Seen<'a> {
     pub error: Option<&'a str>,
     /// What it said about its machine.
     pub notes: &'a [String],
+    pub workers: usize,
     /// When it answered the last time.
     pub answered: Instant,
     pub report: Option<&'a Arc<WindowReport>>,
@@ -309,6 +312,7 @@ impl Live {
             about: (1, about),
             rate: config.rate.clone(),
             warmup: config.warmup_duration.unwrap_or_default(),
+            connections: Connections::new(config),
             phase: Phase::Preparing,
             began: None,
             history: History::new(MOMENTS),
@@ -599,7 +603,8 @@ impl Test {
             // Nobody knows more than what has happened.
             told.end = told.end.max(report.elapsed_secs.min(now));
             let agent = self.agents.entry(seen.id.0.clone()).or_default();
-            let Some(window) = agent.advance(report) else {
+            let connections = self.connections.of(seen.workers);
+            let Some(window) = agent.advance(report, connections) else {
                 continue;
             };
             told.length = told.length.max(window.length);
@@ -754,14 +759,14 @@ fn trouble(snapshot: &Snapshot) -> usize {
 
 impl Agent {
     /// Take in its latest report. Returns what is new in it, if something is.
-    fn advance(&mut self, report: &Arc<WindowReport>) -> Option<Window> {
+    fn advance(&mut self, report: &Arc<WindowReport>, connections: Connections) -> Option<Window> {
         let nothing = Arc::default();
         let last = self.report.as_ref().unwrap_or(&nothing);
         if self.report.is_some() && report.seq <= last.seq {
             return None;
         }
         // Its totals never decrease, unless it is broken.
-        let window = between(last, report);
+        let window = between(last, report, connections);
         let figures = window.as_ref().map(|window| window.figures.clone());
         self.figures = figures.unwrap_or_default();
         if self.figures.asked.is_none() && self.figures.done.is_some() {
@@ -777,7 +782,7 @@ impl Agent {
     }
 }
 
-fn between(last: &WindowReport, now: &WindowReport) -> Option<Window> {
+fn between(last: &WindowReport, now: &WindowReport, connections: Connections) -> Option<Window> {
     let counts = now.totals.since(last.totals)?;
     let histograms = now.histograms.since(&last.histograms)?;
     let nothing = Load::default();
@@ -816,6 +821,7 @@ fn between(last: &WindowReport, now: &WindowReport) -> Option<Window> {
     let figures = Figures::new(&Measured {
         length,
         due: load.map(|load| load.due - before.due),
+        connections,
         counts,
         totals: now.measured,
         dropped_total: load.map_or(0, |load| load.dropped_measured),
@@ -925,6 +931,7 @@ mod tests {
                     state: *state,
                     error: error.as_deref(),
                     notes: &[],
+                    workers: 2,
                     answered: self.1.get(&id.0).copied().unwrap_or_else(Instant::now),
                     report: report.as_ref(),
                 });
@@ -1032,6 +1039,31 @@ mod tests {
         begin(&live, "t-2");
         let news = live.look(&TestId("t-2".into()), &Question::default());
         assert!(news.about.is_some() && news.snapshots.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_without_a_connection_are_not_the_targets() {
+        let live = Live::new(Arc::new(Log::new(100)));
+        let mut config = TestConfig {
+            targets: vec!["http://target/".into()],
+            ..Default::default()
+        };
+        // Of each worker, and an agent has two of them.
+        config.connections.max_connections_per_core = Some(2);
+        live.begin(&id(), true, &config);
+        let mut agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            agents.report(0, 100, 10);
+            agents.report(1, 100, 10);
+            agents.heartbeat(&live);
+        }
+        let now = new(&live, 0).pop().unwrap();
+        // Five are in flight at each of them.
+        let waiting = |figures: &Figures| (figures.in_flight, figures.waiting);
+        assert_eq!(waiting(&now.nodes[0].figures), (Some(5), Some(1)));
+        assert_eq!(waiting(&now.figures), (Some(10), Some(2)));
     }
 
     /// Another test can begin in the same moment, before anybody has asked again.

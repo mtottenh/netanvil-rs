@@ -639,7 +639,11 @@ impl MadeUp {
                     tasks: rounded(tasks_ms),
                     longest: rounded(delay * 2.4),
                 }),
+                unanswered: Some(rounded(
+                    per_sec.get(&Kind::TimedOut).copied().unwrap_or(0.0),
+                )),
                 in_flight: Some((done * load.slow * 1.3 / 1000.0) as u64),
+                waiting: Some(0),
                 in_flight_limit: Some(4096),
                 failed,
             },

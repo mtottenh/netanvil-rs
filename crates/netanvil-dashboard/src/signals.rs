@@ -152,7 +152,7 @@ extern "C" fn end_at_once(signal: c_int) {
 /// nothing that a signal handler may not call.
 pub fn end_now(signal: c_int) {
     terminal::restore(terminal::PATIENCE);
-    interrupt_others(|| ());
+    pass_ctrl_c_on();
     // SAFETY: the default action runs no code of this process.
     unsafe {
         libc::signal(signal, libc::SIG_DFL);
@@ -262,8 +262,20 @@ pub fn interrupt() {
 /// in front of the terminal get it now, after `work`, and this process gets it once more: a
 /// script that runs it ends as well.
 pub fn interrupt_others(work: impl FnOnce()) {
-    if IS_CTRL_C_OURS.swap(false, SeqCst) {
+    if IS_CTRL_C_OURS.load(SeqCst) {
+        // Something else may end this process before `work` is done.
+        let mut handlers = Handlers::default();
+        for signal in [libc::SIGHUP, libc::SIGQUIT, libc::SIGTERM] {
+            handlers.add(signal, end_at_once);
+        }
         work();
+        pass_ctrl_c_on();
+    }
+}
+
+/// Calls nothing that a signal handler may not call.
+fn pass_ctrl_c_on() {
+    if IS_CTRL_C_OURS.swap(false, SeqCst) {
         send_to_all(libc::SIGINT);
     }
 }

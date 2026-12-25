@@ -110,7 +110,12 @@ fn the_program() {
         assert!(is_gone());
     }
     note("the report");
-    netanvil_dashboard::interrupt_others(|| ());
+    netanvil_dashboard::interrupt_others(|| {
+        if plan == "wait for readers" {
+            note("time for readers");
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    });
 }
 
 struct Program {
@@ -384,25 +389,38 @@ fn ctrl_c_is_for_a_script_as_well_when_the_view_does_not_read_it_any_more() {
 /// Its end comes at once then, but the script has to know of Ctrl-C all the same.
 #[test]
 fn ctrl_c_is_for_a_script_as_well_if_something_else_ends_the_program() {
+    ctrl_c_and_then("run", "waiting for the last requests", libc::SIGHUP);
+    for signal in [libc::SIGHUP, libc::SIGQUIT, libc::SIGTERM] {
+        ctrl_c_and_then("wait for readers", "time for readers", signal);
+    }
+}
+
+/// The signal is only for the program, when it has said `text`.
+fn ctrl_c_and_then(plan: &str, text: &str, signal: libc::c_int) {
     let id = tempfile::NamedTempFile::new().unwrap();
     let script = r#"
         trap 'echo "the script, too"' INT
         sh -c 'echo $$ > "$ID"; exec "$0" "$@"' "$0" "$@"
         echo "the next one"
     "#;
-    let mut command = command("run", &["sh", "-c", script]);
+    let mut command = command(plan, &["sh", "-c", script]);
     command.env("ID", id.path());
     let mut terminal = Terminal::run(&mut command, (80, 24), None, None);
     terminal.wait_for_text("checkout-soak");
     terminal.send("\x03");
     terminal.wait_for_text("waiting for the last requests");
+    if plan == "wait for readers" {
+        interrupt_again(&mut terminal);
+    }
+    terminal.wait_for_text(text);
     let id = std::fs::read_to_string(id.path()).unwrap();
     // SAFETY: this only sends a signal.
-    unsafe { libc::kill(id.trim().parse().unwrap(), libc::SIGHUP) };
+    unsafe { libc::kill(id.trim().parse().unwrap(), signal) };
     terminal.end();
     let expected = ["a line of the log", "the script, too", "the next one"];
     assert_in_order(&terminal, &expected);
-    assert!(!terminal.screen.normal().contains("the report"));
+    let has_report = terminal.screen.normal().contains("the report");
+    assert_eq!(has_report, plan == "wait for readers");
 }
 
 /// Then the end of the program has nothing to do with it.

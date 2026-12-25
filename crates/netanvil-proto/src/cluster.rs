@@ -479,8 +479,8 @@ pub struct Load {
     /// The longest that a request waited, in each of the latest windows: that which this
     /// report is about, the one before it, and so on.
     pub longest_delays_ns: Vec<u64>,
-    /// How many connections the machine allows each worker to have at the same time, if the
-    /// protocol minds that.
+    /// How many connections, or sockets if each request needs one, each worker can have on
+    /// this machine at the same time. Absent if the protocol does not mind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connections: Option<u64>,
 }

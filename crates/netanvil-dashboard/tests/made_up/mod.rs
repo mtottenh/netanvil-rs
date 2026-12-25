@@ -269,6 +269,8 @@ impl MadeUp {
             interval: Some(1.0),
             on_agents: self.which != 4,
             nodes: nodes.collect(),
+            needs: Needs::Connection,
+            ..Default::default()
         }
     }
 
@@ -653,9 +655,9 @@ impl MadeUp {
                 )),
                 in_flight: Some((done * load.slow * 1.3 / 1000.0) as u64),
                 waiting: Some(0),
-                busy_connections: None,
                 in_flight_limit: Some(4096),
                 failed,
+                ..Default::default()
             },
         };
         let others = Others {

@@ -17,7 +17,7 @@ use netanvil_types::target::{TargetChanges, Targets};
 use netanvil_types::{
     ConnectionPolicy, EventLogOutput, NetAnvilError, PlannedLoad, Protocol, ProtocolConfig,
     RequestExecutor, RequestGenerator, RequestTransformer, Result, TcpProtocolConfig, TcpTestMode,
-    TestConfig, TlsClientConfig, ValueDistribution,
+    TestConfig, TlsClientConfig, UdpProtocolConfig, ValueDistribution,
 };
 
 use crate::machine::Machine;
@@ -187,9 +187,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assemb
             let executor_config = netanvil_udp::UdpConfig {
                 request_timeout: timeout,
                 matching: udp.matching,
-                max_sockets: udp
-                    .max_sockets
-                    .unwrap_or_else(|| socket_budget(machine, &config)),
+                max_sockets: udp_sockets(machine, &config, &udp),
                 loss_timeout: udp.loss_timeout,
                 ..Default::default()
             };
@@ -298,13 +296,24 @@ fn workers(config: &TestConfig) -> usize {
     netanvil_core::placement::worker_count(config.num_cores)
 }
 
-/// How many connections this machine allows each worker to have at the same time, to all
-/// targets together. `None` for protocols that do not mind.
+/// How many connections, or sockets if each request needs one, each worker can have on this
+/// machine at the same time, to all targets together. `None` for HTTP, which does not mind.
 ///
 /// Not to be called from a pinned thread: that may not know how many workers there are.
-pub fn allowed_connections(config: &TestConfig) -> Option<u64> {
-    let minds = matches!(config.protocol_kind(), Protocol::Tcp | Protocol::Redis);
-    minds.then(|| connection_limits(config).1 as u64)
+pub fn allowed_connections(machine: &Machine, config: &TestConfig) -> Option<u64> {
+    let allowed = match &config.protocol {
+        None => return None,
+        Some(ProtocolConfig::Tcp(_) | ProtocolConfig::Redis(_)) => connection_limits(config).1,
+        Some(ProtocolConfig::Udp(udp)) => udp_sockets(machine, config, udp),
+        Some(ProtocolConfig::Dns(_)) => socket_budget(machine, config),
+    };
+    Some(allowed as u64)
+}
+
+/// UDP sockets per worker.
+fn udp_sockets(machine: &Machine, config: &TestConfig, udp: &UdpProtocolConfig) -> usize {
+    let configured = udp.max_sockets;
+    configured.unwrap_or_else(|| socket_budget(machine, config))
 }
 
 /// Connections per core: to each target, and in total.
@@ -617,20 +626,29 @@ mod tests {
 
     #[test]
     fn some_protocols_mind_how_many_connections_the_machine_allows() {
-        let allowed = |protocol: Option<ProtocolConfig>| {
-            allowed_connections(&TestConfig {
-                num_cores: 3,
-                protocol,
-                ..Default::default()
-            })
+        let machine = Machine::this();
+        let config = |protocol| TestConfig {
+            num_cores: 3,
+            protocol,
+            ..Default::default()
         };
-        let share = Some(netanvil_net::connection_budget(3) as u64);
+        let allowed = |protocol| allowed_connections(&machine, &config(protocol));
+        assert_eq!(allowed(None), None);
         assert_eq!(
             allowed(Some(ProtocolConfig::Tcp(Default::default()))),
-            share
+            Some(netanvil_net::connection_budget(3) as u64)
         );
-        // These do without a limit, or have one for sockets.
-        assert_eq!(allowed(None), None);
-        assert_eq!(allowed(Some(ProtocolConfig::Udp(Default::default()))), None);
+        // Sockets also need a port each.
+        let sockets = Some(socket_budget(&machine, &config(None)) as u64);
+        let dns = ProtocolConfig::Dns(Default::default());
+        assert_eq!(allowed(Some(dns)), sockets);
+        let udp = |max_sockets| {
+            Some(ProtocolConfig::Udp(UdpProtocolConfig {
+                max_sockets,
+                ..Default::default()
+            }))
+        };
+        assert_eq!(allowed(udp(None)), sockets);
+        assert_eq!(allowed(udp(Some(7))), Some(7));
     }
 }

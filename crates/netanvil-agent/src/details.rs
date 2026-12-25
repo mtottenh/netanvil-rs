@@ -77,7 +77,7 @@ struct Answer {
 impl Insight {
     /// For a test that is going to run on this machine.
     pub fn new(machine: Machine, config: &TestConfig, log: Option<Arc<Log>>) -> Self {
-        let allowed_connections = netanvil_runner::allowed_connections(config);
+        let allowed_connections = netanvil_runner::allowed_connections(&machine, config);
         Self(Arc::new(Inner {
             machine,
             connections: Connections::new(config).up_to(allowed_connections),
@@ -369,7 +369,7 @@ mod tests {
         assert!(load.connections.is_some());
         assert_eq!(
             load.connections,
-            netanvil_runner::allowed_connections(&config)
+            netanvil_runner::allowed_connections(&Machine::this(), &config)
         );
     }
 

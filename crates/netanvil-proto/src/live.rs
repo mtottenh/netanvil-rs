@@ -17,7 +17,8 @@ use netanvil_types::target::without_secrets;
 use netanvil_types::text::printable;
 use netanvil_types::{
     BeforePause, ClientSignal, ControllerType, ControllerView, Counts, HttpVersion, MetricsSummary,
-    Protocol, RateConfig, SaturationInfo, ServerSignal, TestConfig, Waited,
+    Protocol, ProtocolConfig, RateConfig, SaturationInfo, SchedulerConfig, ServerSignal,
+    TcpTestMode, TestConfig, UdpMatching, ValueDistribution, Waited,
 };
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +56,10 @@ fn is_no_time(secs: &Secs) -> bool {
     *secs == 0.0
 }
 
+fn is_not(so: &bool) -> bool {
+    !so
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -87,9 +92,76 @@ pub struct About {
     /// Whether it runs on agents. Otherwise there is one node, which is this
     /// machine.
     pub on_agents: bool,
+    /// What its requests can wait for in the client.
+    #[serde(default)]
+    pub needs: Needs,
+    /// They can be for different targets.
+    #[serde(default, skip_serializing_if = "is_not")]
+    pub several_targets: bool,
+    /// It does not wait for answers, so nobody knows what the target does with the requests.
+    #[serde(default, skip_serializing_if = "is_not")]
+    pub no_answers: bool,
+    /// Requests are due at random times, so in some intervals there are more than in others.
+    #[serde(default, skip_serializing_if = "is_not")]
+    pub is_random: bool,
     /// More about the nodes, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub nodes: BTreeMap<String, AboutNode>,
+}
+
+/// What a request has to itself while it is under way. If there are too few of them, the
+/// next one has to wait, and what helps depends on what it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Needs {
+    /// Nobody has said, or the server chooses.
+    #[default]
+    Unknown,
+    /// All requests share what there is.
+    Nothing,
+    /// `--max-connections` says how many there are to each target.
+    Connection,
+    /// `--udp-max-sockets` says how many there are.
+    UdpSocket,
+    /// The machine says how many there are.
+    DnsSocket,
+    /// The server says how many of them the connection of each worker can have.
+    Stream,
+}
+
+impl Needs {
+    fn of(config: &TestConfig) -> Self {
+        match &config.protocol {
+            None => match config.http_version {
+                HttpVersion::Http1 => Self::Connection,
+                HttpVersion::Http2 | HttpVersion::Http2c => Self::Stream,
+                HttpVersion::Auto => Self::Unknown,
+            },
+            Some(ProtocolConfig::Tcp(_) | ProtocolConfig::Redis(_)) => Self::Connection,
+            // Without a reply, or with a number in it, one socket is enough for all.
+            Some(ProtocolConfig::Udp(udp)) => match udp.expect_response {
+                true if udp.matching == UdpMatching::Raw => Self::UdpSocket,
+                _ => Self::Nothing,
+            },
+            Some(ProtocolConfig::Dns(_)) => Self::DnsSocket,
+        }
+    }
+}
+
+/// Whether a request is done when it is written, because nothing comes back.
+fn gets_no_answers(config: &TestConfig) -> bool {
+    match &config.protocol {
+        Some(ProtocolConfig::Udp(udp)) => !udp.expect_response,
+        Some(ProtocolConfig::Tcp(tcp)) => match tcp.mode {
+            TcpTestMode::Echo => !tcp.expect_response,
+            TcpTestMode::Sink => true,
+            TcpTestMode::RR | TcpTestMode::CRR => {
+                matches!(tcp.response_size, ValueDistribution::Fixed(0))
+            }
+            TcpTestMode::Source | TcpTestMode::Bidir => false,
+        },
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -170,13 +242,17 @@ pub struct Figures {
     pub delays: Option<Delays>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_flight: Option<u64>,
-    /// How many of these wait for a connection, at least. They are not sent yet.
+    /// How many of these wait for a connection or a socket, at least. They are not sent yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<u64>,
     /// How many connections there are, if none of them was free since the last snapshot.
     /// Then, they took all requests that were `sent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy_connections: Option<u64>,
+    /// Requests wait although the test allows more connections: the limit on open files does
+    /// not.
+    #[serde(default, skip_serializing_if = "is_not")]
+    pub too_few_files: bool,
     /// `None` if there is no limit, too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_flight_limit: Option<u64>,
@@ -482,7 +558,8 @@ fn mean_ms(sum_ns: u64, count: u64) -> f64 {
     rounded(sum_ns as f64 / count.max(1) as f64 / 1e6)
 }
 
-/// How many connections there can be at the same time, if that is known.
+/// How many connections there can be at the same time, or sockets if each request needs one,
+/// as far as that is known.
 ///
 /// A request that has to wait for one counts as in flight. The engine adds that time to what
 /// the target needs, and does not say how many they are. But if more are in flight than there
@@ -493,29 +570,37 @@ pub struct Connections {
     to_each_target: Option<u64>,
     /// If there is more than one, nobody knows how many requests are for which.
     targets: u64,
-    /// To all targets together, if there is a limit.
+    /// To all targets together.
     in_total: Option<u64>,
+    /// There is such a limit, also if nobody has said which.
+    is_limited: bool,
+    /// Requests that were sent are given up, too, if others need the room.
+    gives_up_sent: bool,
 }
 
 impl Connections {
     /// Those of one worker, as long as the test keeps its targets.
     pub fn new(config: &TestConfig) -> Self {
         let is_http = config.protocol_kind() == Protocol::Http;
-        let to_each_target = match config.max_connections() {
-            // Requests share a connection, and the server says how many.
-            _ if is_http && config.http_version != HttpVersion::Http1 => None,
-            0 if is_http => Some(u64::MAX),
-            // The limits of the machine, or sockets instead of connections.
-            0 => None,
-            // It can send to any target.
-            _ if config.plugin.is_some() => None,
-            most => Some(most as u64),
-        };
         let targets = config.targets.iter().map(|t| origin_of(t, is_http));
+        let targets = targets.collect::<BTreeSet<_>>().len().max(1) as u64;
+        let needs = Needs::of(config);
+        let is_socket = matches!(needs, Needs::UdpSocket | Needs::DnsSocket);
+        let most = match config.max_connections() {
+            0 => u64::MAX,
+            most => most as u64,
+        };
         Self {
-            to_each_target,
-            targets: targets.collect::<BTreeSet<_>>().len().max(1) as u64,
+            to_each_target: match needs {
+                Needs::Unknown | Needs::Stream => None,
+                Needs::Nothing | Needs::UdpSocket | Needs::DnsSocket => Some(u64::MAX),
+                Needs::Connection => Some(most),
+            },
+            // A plugin can send to any.
+            targets: config.plugin.as_ref().map_or(targets, |_| u64::MAX),
             in_total: None,
+            is_limited: is_socket || (needs == Needs::Connection && !is_http),
+            gives_up_sent: matches!(config.protocol_kind(), Protocol::Udp | Protocol::Dns),
         }
     }
 
@@ -538,7 +623,9 @@ impl Connections {
     fn limits(self) -> Option<(u64, u64)> {
         let in_total = self.in_total.unwrap_or(u64::MAX);
         let to_each = self.to_each_target?.min(in_total);
-        Some((to_each, to_each.saturating_mul(self.targets).min(in_total)))
+        let is_known = to_each < u64::MAX || !self.is_limited;
+        let of_all = to_each.saturating_mul(self.targets).min(in_total);
+        is_known.then_some((to_each, of_all))
     }
 
     /// How many requests wait for one, at least, if so many are in flight.
@@ -550,6 +637,16 @@ impl Connections {
             all if all > to_each => None,
             _ => Some(0),
         }
+    }
+
+    /// Whether some of so many requests in flight wait, and would do so with any limit of the
+    /// test, because this machine allows fewer connections than the test does to one target.
+    fn lack_files(self, in_flight: Option<u64>) -> bool {
+        let limits = self.in_total.zip(self.to_each_target);
+        let is_lower = limits.is_some_and(|(all, to_each)| all < to_each);
+        // For sockets, there is only one limit, which can be that of an option.
+        let is_lower = is_lower && !self.gives_up_sent;
+        is_lower && in_flight.and_then(|n| self.waiting(n)) > Some(0)
     }
 
     /// The requests that are on their way to the target.
@@ -595,7 +692,8 @@ pub struct Measured<'a> {
 
 /// How many requests were sent: those with an outcome that were, and those that are in
 /// flight now but were not before. One that waits for a connection is not sent yet. If some
-/// time out while others wait, it can be less, because nobody knows whether they had one.
+/// time out or are given up while others wait, it can be less, because nobody knows whether
+/// they had one.
 fn sent(
     counts: &Counts,
     connections: Connections,
@@ -603,20 +701,24 @@ fn sent(
     now: Option<u64>,
 ) -> Option<u64> {
     let (before, now) = (before?, now?);
-    let never_sent = match connections.to_each_target {
-        // With these protocols, the client only gives a request up while it waits for a
-        // connection.
-        Some(_) => counts.client_errors,
-        None => counts.not_issued,
+    let never_sent = match connections.gives_up_sent {
+        true => counts.not_issued,
+        // With connections, the client hardly ever gives a request up that it has sent.
+        false => counts.client_errors,
     };
     let started = counts.requests.saturating_sub(never_sent);
     let sent = started.saturating_add(connections.used(now));
     Some(sent.saturating_sub(connections.used(before)))
 }
 
-/// Whether so few requests timed out that it does not matter if they had a connection.
-fn few_timed_out(counts: &Counts) -> bool {
-    counts.timeouts * 100 <= counts.requests
+/// Whether nearly all requests that had a connection were answered, so that how many there
+/// were says how long the target needs. Nobody knows whether those that timed out had one.
+fn are_answered(counts: &Counts, connections: Connections) -> bool {
+    let given_up = match connections.gives_up_sent {
+        true => counts.client_errors,
+        false => 0,
+    };
+    (counts.timeouts + given_up) * 100 <= counts.requests
 }
 
 fn failures(secs: f64, counts: &Counts, dropped: u64, totals: Option<(&Counts, u64)>) -> Failures {
@@ -666,7 +768,7 @@ impl Figures {
         let (before, now) = (measured.in_flight_before, window.in_flight);
         let sent = sent(&measured.counts, connections, before, now);
         let sent = sent.and_then(|sent| per_sec(sent as f64));
-        let is_certain = few_timed_out(&measured.counts);
+        let is_certain = are_answered(&measured.counts, connections);
         let [response, service] = latencies(window);
         // Without requests, the engine says zero.
         let had_requests = window.total_requests > 0;
@@ -689,6 +791,7 @@ impl Figures {
             in_flight: now,
             waiting: now.and_then(|now| connections.waiting(now)),
             busy_connections: connections.all_busy(before, now).filter(|_| is_certain),
+            too_few_files: connections.lack_files(now),
             in_flight_limit: limit(saturation.in_flight_capacity),
             failed: Some(failures(
                 secs,
@@ -714,7 +817,7 @@ impl Figures {
         let (before, now) = (in_flight_before, window.in_flight);
         let sent = sent(counts, connections, before, now);
         let sent = sent.and_then(|sent| per_sec(sent as f64));
-        let is_certain = few_timed_out(counts);
+        let is_certain = are_answered(counts, connections);
         Self {
             asked: asked.and_then(known),
             sent,
@@ -738,6 +841,7 @@ impl Figures {
             in_flight: now,
             waiting: now.and_then(|now| connections.waiting(now)),
             busy_connections: connections.all_busy(before, now).filter(|_| is_certain),
+            too_few_files: connections.lack_files(now),
             in_flight_limit: limit(window.in_flight_capacity),
             failed: Some(failures(secs, counts, window.dropped, None)),
         }
@@ -814,6 +918,7 @@ impl Figures {
             in_flight: count(|part| part.in_flight),
             waiting: Some(waiting).filter(|waiting| is_certain || *waiting > 0),
             busy_connections: count(|part| part.busy_connections),
+            too_few_files: known.iter().any(|part| part.too_few_files),
             in_flight_limit: count(|part| part.in_flight_limit),
             failed,
         }
@@ -1132,6 +1237,10 @@ impl About {
             warmup: config.warmup_duration.map(|warmup| warmup.as_secs_f64()),
             interval: Some(config.control_interval.as_secs_f64()),
             on_agents,
+            needs: Needs::of(config),
+            several_targets: Connections::new(config).targets > 1,
+            no_answers: gets_no_answers(config),
+            is_random: matches!(config.scheduler, SchedulerConfig::Poisson { .. }),
             nodes: BTreeMap::new(),
         }
     }
@@ -1333,7 +1442,7 @@ fn describe(metric: &MetricRef) -> (String, &'static str, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netanvil_types::{PluginConfig, PluginType, ProtocolConfig};
+    use netanvil_types::{PluginConfig, PluginType, TcpProtocolConfig, UdpProtocolConfig};
     use serde_json::json;
 
     fn seconds(secs: u64) -> Duration {
@@ -1529,9 +1638,9 @@ mod tests {
         };
         assert_eq!(mostly_unanswered(1), Some(10));
         assert_eq!(mostly_unanswered(2), None);
-        // With other protocols, they can have failed later.
+        // Nobody knows how many streams there are.
         let unknown = of(Connections::default());
-        assert_eq!(known(&unknown), (Some(152.0), None, None));
+        assert_eq!(known(&unknown), (Some(142.0), None, None));
 
         let sum = |parts: [&Figures; 2]| {
             let whole = Figures::sum(&parts, Quantiles::default(), Quantiles::default());
@@ -1551,8 +1660,64 @@ mod tests {
         Connections {
             to_each_target: Some(connections),
             targets: 1,
-            in_total: None,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_datagram_that_was_given_up_may_have_been_sent() {
+        let window = MetricsSummary {
+            total_requests: 100,
+            in_flight: Some(214),
+            ..Default::default()
+        };
+        let sockets = Connections {
+            is_limited: true,
+            gives_up_sent: true,
+            ..up_to(u64::MAX)
+        };
+        let of = |given_up, in_total| {
+            let counts = Counts {
+                requests: 100,
+                errors: given_up,
+                client_errors: given_up,
+                not_issued: 4,
+                ..Default::default()
+            };
+            let connections = sockets.up_to(in_total);
+            let saturation = SaturationInfo::default();
+            let f = with_connections(connections, &window, &saturation, counts);
+            (f.sent, f.waiting, f.busy_connections)
+        };
+        // Those that were not issued are certain, and of the other 16 nobody knows.
+        assert_eq!(of(20, Some(10)), (Some(48.0), Some(204), None));
+        assert_eq!(of(1, Some(10)), (Some(48.0), Some(204), Some(10)));
+        // An agent of an earlier release does not say how many there are.
+        assert_eq!(of(20, None), (Some(150.0), None, None));
+    }
+
+    #[test]
+    fn the_limit_on_open_files_can_be_what_holds_requests_back() {
+        let lacks = |connections: Connections, in_flight| connections.lack_files(Some(in_flight));
+        let few = up_to(100).up_to(Some(80));
+        assert!(lacks(few, 81));
+        assert!(!lacks(few, 80), "there is room for all");
+        assert!(
+            !lacks(up_to(100).up_to(Some(100)), 200),
+            "it allows as many"
+        );
+        assert!(!lacks(up_to(100), 200));
+        let to_several = Connections { targets: 3, ..few };
+        assert!(lacks(to_several, 81));
+        // They can all be for one of them, which may only have 100.
+        assert!(!lacks(to_several.up_to(Some(150)), 200));
+        // There is only this limit, and an option for it.
+        let sockets = Connections {
+            is_limited: true,
+            gives_up_sent: true,
+            ..up_to(u64::MAX)
+        };
+        assert!(!lacks(sockets.up_to(Some(10)), 20));
     }
 
     #[test]
@@ -1588,7 +1753,7 @@ mod tests {
             config.connections.max_connections_per_core = None;
         };
         assert_eq!(of_three_workers(&one, no_limit), Some(u64::MAX));
-        // It is not known how many requests share a connection, or where a plugin sends them.
+        // It is not known how many requests share a connection.
         let shared = |config: &mut TestConfig| config.http_version = HttpVersion::Http2;
         assert_eq!(of_three_workers(&one, shared), None);
         let shared = |config: &mut TestConfig| {
@@ -1596,6 +1761,8 @@ mod tests {
             config.connections.max_connections_per_core = None;
         };
         assert_eq!(of_three_workers(&one, shared), None);
+        // A plugin can send to any target, but only if there are more requests than one may
+        // get, some of them may wait.
         let plugin = |config: &mut TestConfig| {
             config.plugin = Some(PluginConfig {
                 plugin_type: PluginType::Lua,
@@ -1603,25 +1770,117 @@ mod tests {
                 limits: Default::default(),
             });
         };
-        assert_eq!(of_three_workers(&one, plugin), None);
+        assert_eq!(of_three_workers(&one, plugin), Some(u64::MAX));
+        let mut config = TestConfig::default();
+        config.connections.max_connections_per_core = Some(5);
+        plugin(&mut config);
+        let waiting = |in_flight| Connections::new(&config).waiting(in_flight);
+        assert_eq!((waiting(5), waiting(6)), (Some(0), None));
 
         let tcp = |config: &mut TestConfig| {
             config.protocol = Some(ProtocolConfig::Tcp(Default::default()));
             config.connections.max_connections_per_core = None;
         };
         assert_eq!(of_three_workers(&["tcp://a:1", "a:1"], tcp), Some(300));
-        let no_limit = |config: &mut TestConfig| {
-            config.protocol = Some(ProtocolConfig::Tcp(Default::default()));
-            config.connections.max_connections_per_core = Some(0);
-        };
-        assert_eq!(of_three_workers(&["a:1"], no_limit), None);
-        let udp = |config: &mut TestConfig| {
-            config.protocol = Some(ProtocolConfig::Udp(Default::default()));
-            config.connections.max_connections_per_core = None;
-        };
-        assert_eq!(of_three_workers(&["a:1"], udp), None);
         // Nobody knows yet how many workers there are.
         assert_eq!(up_to(5).of(0).to_each_target, None);
+    }
+
+    fn of_protocol(protocol: ProtocolConfig) -> TestConfig {
+        TestConfig {
+            protocol: Some(protocol),
+            ..Default::default()
+        }
+    }
+
+    fn udp(change: impl FnOnce(&mut UdpProtocolConfig)) -> TestConfig {
+        let mut udp = UdpProtocolConfig::default();
+        change(&mut udp);
+        of_protocol(ProtocolConfig::Udp(udp))
+    }
+
+    fn tcp(change: impl FnOnce(&mut TcpProtocolConfig)) -> TestConfig {
+        let mut tcp = TcpProtocolConfig::default();
+        change(&mut tcp);
+        of_protocol(ProtocolConfig::Tcp(tcp))
+    }
+
+    #[test]
+    fn how_many_the_machine_allows_can_be_the_only_limit() {
+        // Of 50 requests in flight, if it allows 20 and if it has not said that.
+        let waiting = |config: &TestConfig| {
+            let connections = Connections::new(config);
+            let of = |machine| connections.up_to(machine).waiting(50);
+            (of(Some(20)), of(None))
+        };
+        let mut no_limit = tcp(|_| ());
+        no_limit.connections.max_connections_per_core = Some(0);
+        assert_eq!(waiting(&no_limit), (Some(30), None));
+        assert_eq!(waiting(&udp(|_| ())), (Some(30), None));
+        let dns = of_protocol(ProtocolConfig::Dns(Default::default()));
+        assert_eq!(waiting(&dns), (Some(30), None));
+        // The default is 100.
+        assert_eq!(waiting(&tcp(|_| ())), (Some(30), Some(0)));
+        // These share a socket.
+        let sequenced = udp(|udp| udp.matching = UdpMatching::Sequenced);
+        assert_eq!(waiting(&sequenced).1, Some(0));
+        let no_answers = udp(|udp| udp.expect_response = false);
+        assert_eq!(waiting(&no_answers).1, Some(0));
+    }
+
+    #[test]
+    fn the_kind_of_a_test_says_what_can_be_known() {
+        let about = |config: &TestConfig| About::new(config, None, false);
+        let needs = |config: &TestConfig| about(config).needs;
+        let http = |http_version| TestConfig {
+            http_version,
+            ..Default::default()
+        };
+        assert_eq!(needs(&http(HttpVersion::Http1)), Needs::Connection);
+        assert_eq!(needs(&http(HttpVersion::Http2)), Needs::Stream);
+        assert_eq!(needs(&http(HttpVersion::Http2c)), Needs::Stream);
+        assert_eq!(needs(&http(HttpVersion::Auto)), Needs::Unknown);
+        assert_eq!(needs(&tcp(|_| ())), Needs::Connection);
+        let redis = of_protocol(ProtocolConfig::Redis(Default::default()));
+        assert_eq!(needs(&redis), Needs::Connection);
+        assert_eq!(needs(&udp(|_| ())), Needs::UdpSocket);
+        let sequenced = udp(|udp| udp.matching = UdpMatching::Sequenced);
+        assert_eq!(needs(&sequenced), Needs::Nothing);
+        let dns = of_protocol(ProtocolConfig::Dns(Default::default()));
+        assert_eq!(needs(&dns), Needs::DnsSocket);
+
+        // What is written and never answered.
+        let no_answers = |config: &TestConfig| about(config).no_answers;
+        assert!(no_answers(&udp(|udp| udp.expect_response = false)));
+        assert!(no_answers(&tcp(|tcp| tcp.expect_response = false)));
+        assert!(no_answers(&tcp(|tcp| tcp.mode = TcpTestMode::Sink)));
+        assert!(no_answers(&tcp(|tcp| {
+            tcp.mode = TcpTestMode::RR;
+            tcp.response_size = ValueDistribution::Fixed(0);
+        })));
+        for mode in [TcpTestMode::Echo, TcpTestMode::Source, TcpTestMode::Bidir] {
+            assert!(!no_answers(&tcp(|tcp| tcp.mode = mode)), "{mode}");
+        }
+        assert!(![udp(|_| ()), dns, redis, http(HttpVersion::Http1)]
+            .iter()
+            .any(no_answers));
+
+        let targets = |targets: &[&str]| TestConfig {
+            targets: targets.iter().map(|target| target.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(!about(&targets(&["http://a/1", "http://a/2"])).several_targets);
+        assert!(about(&targets(&["http://a/1", "http://b/1"])).several_targets);
+
+        let random = TestConfig {
+            scheduler: SchedulerConfig::Poisson { seed: None },
+            ..Default::default()
+        };
+        assert!(about(&random).is_random && !about(&tcp(|_| ())).is_random);
+        // A leader of an earlier release says nothing about this.
+        let json = json!({"name": "a", "what": "b", "on_agents": true});
+        let earlier: About = serde_json::from_value(json).unwrap();
+        assert_eq!((earlier.needs, earlier.is_random), (Needs::Unknown, false));
     }
 
     #[test]

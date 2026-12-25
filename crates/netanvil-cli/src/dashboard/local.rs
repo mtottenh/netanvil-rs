@@ -98,7 +98,7 @@ pub fn show(
     let (is_ready, ready) = flume::bounded(1);
     let machine = Machine::this();
     // The thread of the view may not know how many workers there are.
-    let allowed_connections = netanvil_runner::allowed_connections(config);
+    let allowed_connections = netanvil_runner::allowed_connections(&machine, config);
     let connections = Connections::new(config).up_to(allowed_connections);
     let source = Local {
         news,

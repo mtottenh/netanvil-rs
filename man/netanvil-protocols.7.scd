@@ -189,11 +189,12 @@ got no reply.
 
 A request that was sent after a wait and timed out counts as a timeout of the
 target if it had at least half of *--timeout* and as much as other requests
-needed, or if the target has answered later requests. Otherwise it counts as a
-client-side error. If the target has answered nothing for one and a half times
-*--timeout*, or longer if its replies take more than a quarter of *--timeout*, all
-requests that waited count as timeouts of the target, whether they got a connection
-or not. All of this also applies to Redis and HTTP.
+needed, or if the target has answered later requests. If it was sent before enough
+replies were known, it must have had a little more than others needed. Otherwise it
+counts as a client-side error. If the target has answered nothing for one and a
+half times *--timeout*, or longer if its replies take more than a quarter of
+*--timeout*, all requests that waited count as timeouts of the target, whether they
+got a connection or not. All of this also applies to Redis and HTTP.
 
 Running out of local
 ports or file descriptors is reported as a client-side error as well.
@@ -343,8 +344,9 @@ sequenced* helps as well if the server supports it: it needs no socket per
 request, so nothing queues up for one.
 
 A datagram that was sent after such a wait and got no reply is counted as lost if
-it had as much time as others needed, and at least half of *--timeout*. If it had
-less than that, the target must have answered later ones when the reply was
+it had as much time as others needed, and at least half of *--timeout*. If it was
+sent before enough replies were known, that is a little more than others needed. If
+it had less, the target must have answered later ones when the reply was
 overdue, or nothing at all for longer than *--timeout*. Otherwise the datagram was
 given up, because the target may have paused or become slower.
 

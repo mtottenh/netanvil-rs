@@ -24,7 +24,8 @@ use netanvil_api::SharedState;
 use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::*;
 use netanvil_serve::{
-    Access, ApiResponse, HealthPort, JsonBody, Permission, Port, Refused, Route, Routes, Service,
+    Access, ApiResponse, Caller, HealthPort, JsonBody, Permission, Port, Refused, Route, Routes,
+    Service,
 };
 
 use crate::cluster;
@@ -249,8 +250,15 @@ async fn get_info(State(state): State<Agent>) -> Json<NodeDescription> {
 
 async fn post_test_start(
     State(state): State<Agent>,
+    caller: Caller,
     JsonBody(config): JsonBody<TestConfig>,
 ) -> Result<Json<ApiResponse>, Refused> {
+    let leader = caller.who();
+    tracing::info!(
+        leader = %leader.name,
+        serial = %leader.serial,
+        "starting a test without a leader's control"
+    );
     let started = state.start(config).await;
     let refused = started.map_err(|e| match e {
         StartError::Busy(with) => Refused::conflict(format!("test already running: {with}")),

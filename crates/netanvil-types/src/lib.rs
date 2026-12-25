@@ -53,7 +53,7 @@ pub use load::PlannedLoad;
 pub use metrics::{
     ClientSignal, ConnectionWaits, LatencyPercentiles, LossRange, MetricsSnapshot, MetricsSummary,
     PacketCounterDeltas, RateDecision, SaturationAssessment, SaturationInfo, ServerSignal,
-    TcpHealthSnapshot,
+    TcpHealthSnapshot, WorkerDrops,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;

@@ -17,16 +17,6 @@ use netanvil_serve::{Kind, Mark, Name, Usage};
 use crate::access::help_on_places;
 use crate::output::{note, print, Failure};
 
-/// Whom certificates are made for. No service would accept those of others.
-pub const KINDS: [Kind; 6] = [
-    Kind::Agent,
-    Kind::Server,
-    Kind::Leader,
-    Kind::Operator,
-    Kind::Signal,
-    Kind::Metrics,
-];
-
 /// What one machine needs to try everything.
 const FOR_A_TRY_OUT: [Kind; 4] = [Kind::Agent, Kind::Server, Kind::Leader, Kind::Operator];
 
@@ -134,8 +124,8 @@ enum Action {
 }
 
 fn kind() -> impl TypedValueParser<Value = Kind> {
-    PossibleValuesParser::new(KINDS.map(Kind::as_str))
-        .map(|word| word.parse().expect("one of KINDS"))
+    PossibleValuesParser::new(Kind::ALL.iter().map(|kind| kind.as_str()))
+        .map(|word| word.parse().expect("one of them"))
 }
 
 fn help_on_addresses() -> String {
@@ -147,7 +137,10 @@ fn help_on_addresses() -> String {
 }
 
 fn help_on_lifetimes() -> String {
-    let longest = KINDS.map(|kind| format!("{} for {kind}", Lifetime::longest(kind)));
+    let longest = Kind::ALL.iter();
+    let longest: Vec<_> = longest
+        .map(|kind| format!("{} for {kind}", Lifetime::longest(*kind)))
+        .collect();
     format!(
         "How long the certificate is valid, such as 30d, 12h or 90m. Default and maximum: {}",
         longest.join(", ")
@@ -251,12 +244,8 @@ fn fill(dir: &Dir, ca: &Ca, kinds: &[Kind], now: SystemTime, directory: &str) ->
     let mut said = format!("{error}. For another CA, use --certs with another directory");
     // Those of the first time may have ended.
     let has = |kind: &Kind| files::exists(&dir.certificate(*kind)).unwrap_or(false);
-    let own: Vec<_> = KINDS
-        .iter()
-        .copied()
-        .filter(has)
-        .map(Kind::as_str)
-        .collect();
+    let own = Kind::ALL.iter().copied().filter(has);
+    let own: Vec<_> = own.map(Kind::as_str).collect();
     if *path == dir.of_ca() && !own.is_empty() {
         let own = own.join(" ");
         said += &format!(
@@ -444,8 +433,8 @@ fn renew(
         requests.push(describe_request(&unsigned, now, directory));
         Ok(())
     };
-    let mut kinds = KINDS.into_iter().filter(|kind| kinds.contains(kind));
-    let result = kinds.try_for_each(&mut one);
+    let kinds = Kind::ALL.iter().filter(|kind| kinds.contains(kind));
+    let result = kinds.copied().try_for_each(&mut one);
     if !signed.is_empty() {
         summaries += &start_again(dir, &signed);
         requests.insert(0, summaries);
@@ -765,14 +754,12 @@ mod tests {
 
     use super::*;
 
-    /// All others would find that theirs is of no use.
     #[test]
-    fn everybody_who_counts_somewhere_can_get_a_certificate() {
+    fn nobody_gets_a_certificate_that_is_of_no_use() {
         let ports = [Port::Agent, Port::Test, Port::LeaderServer];
         for kind in Kind::ALL {
             let counts = ports.iter().any(|port| !port.permissions(*kind).is_empty());
-            let is_known = counts || kind.usage() == Usage::Server;
-            assert_eq!(KINDS.contains(kind), is_known, "{kind}");
+            assert!(counts || kind.usage() == Usage::Server, "{kind}");
         }
     }
 
@@ -861,7 +848,7 @@ mod tests {
         let name = |path: PathBuf| path.file_name().unwrap().to_str().unwrap().to_owned();
         let places = Places::new(Some("certs".into())).unwrap();
         let dir = places.for_new_files().unwrap();
-        for kind in KINDS {
+        for kind in Kind::ALL.iter().copied() {
             let (key, certificate) = (name(dir.key(kind)), name(dir.certificate(kind)));
             has(format!("_{key}_, _{certificate}_"));
             has(format!("_{}_", name(dir.request(kind))));

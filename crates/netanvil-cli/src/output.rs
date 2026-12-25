@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use anyhow::Context;
 use netanvil_core::{Report, TestResult};
-use netanvil_distributed::result_store::StoredTestResult;
+use netanvil_distributed::result_store::{StoredNodeResult, StoredTestResult};
 use netanvil_types::text::printable;
-use netanvil_types::{ClientSignal, SaturationAssessment, Verdict};
+use netanvil_types::{ClientSignal, SaturationAssessment, Verdict, WorkerDrops};
 
 /// The arguments or the configuration are wrong. The same as clap's.
 pub const USAGE: u8 = 2;
@@ -325,6 +325,10 @@ impl Printable for StoredTestResult {
             if let Some(error) = &node.error {
                 writeln!(out, "      {}: {}", node.status, printable(error))?;
             }
+            let behind = node.workers_behind.unwrap_or(0);
+            if let Some(workers) = WorkerDrops::describe_worst(&node.worst_workers, behind) {
+                writeln!(out, "      behind others: {workers}")?;
+            }
             for warning in &node.warnings {
                 writeln!(out, "      warning: {}", printable(warning))?;
             }
@@ -348,7 +352,12 @@ fn latency(ms: Option<f64>) -> String {
 }
 
 fn saturation(result: &StoredTestResult) -> String {
-    let client = || ClientSignal::describe_all(&result.client_signals);
+    // Agents that are short of capacity in another way say nothing about the cause of
+    // the drops. If nobody has any, `describe_all` does not blame single workers.
+    let drops = |n: &&StoredNodeResult| n.client_signals.contains(&ClientSignal::Backpressure);
+    let mut too_busy = result.nodes.iter().filter(drops);
+    let only_some_workers = too_busy.all(|node| node.only_some_workers_behind == Some(true));
+    let client = || ClientSignal::describe_all(&result.client_signals, only_some_workers);
     match result.saturation {
         None => "unknown".into(),
         Some(SaturationAssessment::Healthy) => "none".into(),
@@ -361,7 +370,65 @@ fn saturation(result: &StoredTestResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netanvil_distributed::result_store::StoredNodeResult;
+
+    #[test]
+    fn a_report_names_the_agents_whose_workers_are_behind() {
+        let node = |id: &str, workers_behind| StoredNodeResult {
+            node_id: id.into(),
+            client_signals: vec![ClientSignal::Backpressure],
+            workers_behind: Some(workers_behind),
+            only_some_workers_behind: Some(workers_behind == 1),
+            worst_workers: (workers_behind > 0)
+                .then_some(WorkerDrops {
+                    worker: 5,
+                    cpu: Some(12),
+                    requests_due: 200,
+                    backpressure_drops: 150,
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let report = |nodes: Vec<StoredNodeResult>| {
+            let signals = nodes.iter().flat_map(|n| n.client_signals.clone());
+            let result = StoredTestResult {
+                client_signals: signals.collect(),
+                nodes,
+                saturation: Some(SaturationAssessment::ClientSaturated),
+                ..Default::default()
+            };
+            result.report().unwrap()
+        };
+        let one = report(vec![node("a", 1)]);
+        assert!(one.contains("only some workers"), "{one}");
+        let line = "behind others: worker 5 (CPU 12) dropped 150 of its 200 requests (75.0%)";
+        let after = one.split("    a: ").nth(1).unwrap();
+        assert!(after.lines().nth(1).unwrap().trim() == line, "{one}");
+        // The other workers of this one do not keep up either.
+        let all = report(vec![node("a", 3)]);
+        assert!(all.contains("add more cores or nodes"), "{all}");
+        // Nor do those of another agent.
+        let more = report(vec![node("a", 1), node("b", 0)]);
+        assert!(more.contains("add more cores or nodes"), "{more}");
+        // One that drops nothing does not matter for the cause of the drops.
+        let late = || StoredNodeResult {
+            client_signals: vec![ClientSignal::LateStarts],
+            ..node("b", 0)
+        };
+        let other = report(vec![node("a", 1), late()]);
+        assert!(other.contains("only some workers"), "{other}");
+        // Unless there are none. One worker may still have dropped a few requests.
+        let few = StoredNodeResult {
+            client_signals: vec![ClientSignal::LateStarts],
+            ..node("a", 1)
+        };
+        let none = report(vec![few, late()]);
+        assert!(none.contains("add more cores or nodes"), "{none}");
+        let both = report(vec![node("a", 3), node("b", 0)]);
+        assert!(both.contains("(75.0%), and 2 more\n"), "{both}");
+        assert!(both.contains("add more cores or nodes"), "{both}");
+        assert_eq!(both.matches("behind others").count(), 1, "{both}");
+    }
 
     #[test]
     fn a_report_shows_control_characters_without_obeying_them() {

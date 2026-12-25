@@ -24,8 +24,12 @@ metrics. Without certificates, none of them starts any more. A `test` without
 - *Tokens* of a program that was built from source in between are gone. Their options
   and variables are errors now, which say what to do.
 - *Programs that use the API of a leader or a test*, such as `curl`, have to use
-  `https` and need a certificate for an `operator`. Those that only send signals need
-  one for `signal`.
+  `https` and need a certificate. The one for an `operator` lets them do everything. At
+  `leader-server`, one for a `submitter` is enough for a program that submits tests
+  without a plugin, and one for a `viewer` if it only looks at them. Those that only
+  send signals need one for `signal`.
+- *Tests that a daemon has stored before* belong to nobody, so only an `operator` can
+  see everything in them and cancel those that are still waiting.
 - *Prometheus* needs `scheme: https`, and a certificate for `metrics` in its
   `tls_config`. This also goes for `--metrics-port`.
   [examples/prometheus.yml](../examples/prometheus.yml) is complete.
@@ -98,9 +102,9 @@ to get the old number, which was the number of CPUs minus 2.
   used to fail. Do not compare it with that of results from earlier releases then. The
   latency is the same as before. The wait is in the report and in the `saturation` part
   of JSON results as `connection_wait_mean_ns`, `connection_wait_max_ns` and
-  `connection_wait_ratio`, in results of a leader as `connection_wait_mean_ms`, in the
-  event log as `connection_wait_us`, and in the metrics for Prometheus. `total_us` in
-  the event log still contains it.
+  `connection_wait_ratio`, in results of a leader as `connection_wait_mean_ms`, and
+  in the metrics for Prometheus. The event log has a new column `connection_wait_us`
+  before `total_us`, which still contains it, so read its columns by name.
 - **A test in which requests wait for a connection for longer than the server takes to
   answer them counts as limited by the client** (`TooFewConnections`). It used to
   be healthy, or the server was said to answer slowly. There is a new reason for a
@@ -110,7 +114,8 @@ to get the old number, which was the number of CPUs minus 2.
   slower than all of them. It used to be the 95th percentile of the others, as in the
   report, unless more than 5% got no answer. So a test can fail that has passed. The
   verdict says how many there were, and JSON has them as `unanswered`. Limits and
-  setpoints of an adaptive rate use the same percentile.
+  setpoints of an adaptive rate use the same percentile, except that requests not sent
+  at the limit of `--max-in-flight` do not raise it above the slowest answer.
 - **An adaptive rate with a latency limit is also lowered when more than half of all
   requests fail**, however fast the others are.
 - **The rate in `step` mode changes at the times of the steps**, no longer at the end
@@ -292,7 +297,9 @@ own still carry it.
     length of the configured body (0 without one). The right one is sent where one is
     needed, so the header can be left out. With a plugin, which generates the bodies,
     any number is accepted.
-- Leader and agents have to be of the same release.
+- Leader and agents have to be of the same release. A leader refuses agents with another
+  version of the cluster protocol: among other things, they would measure the service
+  time differently.
 - In a test for an agent, `POST /test/start`, the two fields for external metrics are
   one, so that neither can be missing:
 

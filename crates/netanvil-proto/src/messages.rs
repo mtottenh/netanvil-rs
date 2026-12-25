@@ -49,10 +49,10 @@ pub struct MetricsView {
     /// Total bytes received across all cores (cumulative).
     #[serde(default)]
     pub bytes_received: u64,
-    /// Send throughput in megabits per second.
+    /// Send throughput in megabits per second, on average since the warmup.
     #[serde(default)]
     pub throughput_send_mbps: f64,
-    /// Receive throughput in megabits per second.
+    /// Receive throughput in megabits per second, on average since the warmup.
     #[serde(default)]
     pub throughput_recv_mbps: f64,
     /// Latencies over the whole test: (upper bound in nanoseconds, cumulative

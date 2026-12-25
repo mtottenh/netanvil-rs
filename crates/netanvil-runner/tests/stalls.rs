@@ -216,14 +216,16 @@ fn a_slow_start_is_not_hidden_by_requests_that_it_made_time_out() {
         };
         let result = test_server(protocol, server, Duration::from_secs(1), 10);
         let counts = result.counts;
-        // As many as this machine made it, and a tenth more would be allowed.
-        let unanswered = result.unanswered as f64 / result.total_requests as f64;
-        let percentile = 100.0 - unanswered * 110.0;
+        // This is the fifth slowest answer. At least the first ten took 700 ms, one
+        // on each connection.
+        let answered = counts.requests - counts.errors;
+        let all = answered + result.unanswered;
+        let percentile = (answered - 4) as f64 * 100.0 / all as f64;
         let judge = |criterion: String| {
             let verdict = result.judge(&[criterion.parse().unwrap()]);
             verdict.criteria[1].clone()
         };
-        let judged = judge(format!("latency-p{percentile:.2} < 100"));
+        let judged = judge(format!("latency-p{percentile:.3} < 100"));
         assert!(!judged.met, "{protocol} {judged}: {counts:?}");
         assert!(judged.actual.is_some(), "{protocol} {judged}: {counts:?}");
         assert_eq!(judged.unanswered, Some(result.unanswered), "{protocol}");

@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::reply_times::ReplyTimes;
+use crate::reply_times::{with_margin, ReplyTimes};
 
 /// How many probes count. If this is higher, it takes longer to notice that a
 /// target became slower. If it is lower, a target that is slow for a part of the
@@ -56,9 +56,7 @@ impl Probes {
                 None => return Duration::ZERO,
             },
         };
-        // Never ask for all of the timeout, or nothing would be sent to a target
-        // that is that slow.
-        usual + (usual / 4).min(timeout.saturating_sub(usual) / 2)
+        with_margin(usual, timeout)
     }
 
     /// `None` if too little is known.
@@ -235,6 +233,31 @@ mod tests {
         // What was calculated is not used for longer than what it is based on.
         assert_eq!(needed(now + VALID_FOR - ms(1)), ms(850));
         assert_eq!(needed(now + VALID_FOR), ms(0));
+    }
+
+    #[test]
+    fn what_was_calculated_does_not_outlive_news() {
+        let (replies, now) = (Rc::<ReplyTimes>::default(), Instant::now());
+        let needed = || replies.probes.time_to_reply(TIMEOUT, now);
+        let answered = |took| Probe::start(&replies, now - took).unwrap().answered(now);
+        (0..3).for_each(|_| answered(ms(400)));
+        assert_eq!(needed(), ms(500));
+        (0..4).for_each(|_| answered(ms(4)));
+        assert_eq!(needed(), ms(5));
+    }
+
+    #[test]
+    fn what_was_calculated_is_as_old_as_the_oldest_probe() {
+        let (replies, start) = (Rc::<ReplyTimes>::default(), Instant::now());
+        let needed = |at| replies.probes.time_to_reply(TIMEOUT, start + at);
+        for (at, took) in [(0, 4), (4000, 400), (5000, 4), (6000, 400)] {
+            let now = start + ms(at);
+            let probe = Probe::start(&replies, now - ms(took)).unwrap();
+            probe.answered(now);
+        }
+        assert_eq!(needed(ms(9000)), ms(5));
+        // Two of the other three were slow.
+        assert_eq!(needed(ms(10_000)), ms(500));
     }
 
     #[test]

@@ -397,6 +397,10 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
         self.packet_source.forget_outstanding();
     }
 
+    fn counts(&self) -> Counts {
+        self.counts.get()
+    }
+
     fn snapshot(&self) -> MetricsSnapshot {
         let now = Instant::now();
         let pkt_deltas = self.packet_source.take_packet_deltas();

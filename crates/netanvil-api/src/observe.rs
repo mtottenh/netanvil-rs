@@ -131,9 +131,12 @@ const NOISE: f64 = 0.02;
 const WAITS: f64 = 0.05;
 /// A CPU that is so busy has no time left.
 const FULL: f64 = 0.95;
-/// If others take that much of the time of a CPU, they come first, whatever else is
+/// Interrupts that take that much of the time of a CPU come first, whatever else is
 /// wrong.
 const MUCH: f64 = 0.25;
+/// If what others took is less than this part of what a thread lacks, it would gain
+/// little without them.
+const LITTLE: f64 = 1.0 / 3.0;
 /// Less than that is not worth a name.
 const LEAST: f64 = 0.005;
 /// The names of threads are cut after 15 bytes, so with more workers than this, some
@@ -495,7 +498,8 @@ fn cause(thread: &Thread, interval: &Interval, was_throttled: bool) -> Option<Ca
     // Also with all of its CPU, it could not do what it should.
     let taken = time.waits + others.interrupts + others.stolen;
     let achieved = thread.figures.achieved().unwrap_or(1.0);
-    if time.works + taken > FULL && taken < MUCH && time.works > achieved {
+    let lacks = time.works / achieved - time.works;
+    if time.works + taken > FULL && taken < LITTLE * lacks {
         return Some(Cause::NoTimeLeft);
     }
     if time.waits > WAITS {
@@ -784,9 +788,16 @@ mod tests {
         // Here, what others take is what it needs.
         let interrupts = Cause::CpuTaken(By::Interrupts);
         assert_eq!(cause(1.0, 91, 6, [0, 6, 0]), interrupts);
-        // Half of a CPU is too little for any load.
+        // With all of its CPU, it would do twice as much.
         let programs = Cause::CpuTaken(By::Programs);
         assert_eq!(cause(0.3, 50, 50, [0, 0, 0]), programs);
+        // But not if it needs that of several. The next interval is a little different,
+        // and the cause is the same.
+        for (works, waits) in [(79, 21), (76, 24), (73, 27)] {
+            assert_eq!(cause(0.3, works, waits, [0, 0, 0]), Cause::NoTimeLeft);
+        }
+        // Without them, it would do all of it.
+        assert_eq!(cause(0.8, 76, 24, [0, 0, 0]), programs);
         // There is time left, so it is something else.
         assert_eq!(cause(0.3, 50, 1, [49, 0, 0]), Cause::Unclear);
     }

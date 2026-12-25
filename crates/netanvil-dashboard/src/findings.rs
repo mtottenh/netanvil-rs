@@ -12,7 +12,7 @@
 
 use netanvil_proto::history::History;
 use netanvil_proto::live::{
-    About, By, Cause, Figures, Kind, Node, Role, Secs, Snapshot, State, Thread,
+    About, By, Cause, Figures, Kind, Node, Role, Secs, Snapshot, State, Thread, Time,
 };
 use netanvil_types::{ClientSignal, ServerSignal};
 
@@ -119,6 +119,8 @@ impl Problem {
 const LATE: f64 = 0.10;
 const FAILING: f64 = 0.05;
 const TOO_LOW: f64 = 0.99;
+/// Less than this part of the time is not called waiting for a CPU.
+const WAITS: f64 = 0.05;
 /// A target that answers fewer requests than are sent falls behind. A single
 /// interval with fewer answers says little.
 const ANSWERED: f64 = 0.90;
@@ -184,6 +186,18 @@ fn against(by: By, thread: &Thread) -> String {
     }
 }
 
+fn no_time_left(time: Time) -> String {
+    let works = fmt::part(time.works);
+    // Others take the rest, which is worth a word, but not the reason.
+    match time.waits > WAITS {
+        true => format!(
+            "has no time left, works {works}, waits {}",
+            fmt::part(time.waits)
+        ),
+        false => format!("has no time left, works {works}"),
+    }
+}
+
 /// What is wrong with a thread, and what helps.
 fn describe(cause: Cause, thread: &Thread) -> (String, String) {
     let time = thread.time.unwrap_or_default();
@@ -196,7 +210,7 @@ fn describe(cause: Cause, thread: &Thread) -> (String, String) {
             against(By::Quota, thread),
         ),
         // The thread itself does not notice these.
-        Cause::CpuTaken(by @ (By::Interrupts | By::Hypervisor)) if time.waits < 0.05 => {
+        Cause::CpuTaken(by @ (By::Interrupts | By::Hypervisor)) if time.waits < WAITS => {
             let (who, part) = match by {
                 By::Interrupts => ("interrupts", others.map_or(0.0, |o| o.interrupts)),
                 _ => ("the hypervisor", others.map_or(0.0, |o| o.stolen)),
@@ -218,15 +232,15 @@ fn describe(cause: Cause, thread: &Thread) -> (String, String) {
             )
         }
         Cause::NoTimeLeft if is_timer => (
-            format!("has no time left, works {}", fmt::part(time.works)),
+            no_time_left(time),
             "One thread hands out all requests, and cannot do more on this CPU. Use more agents, \
              or a lower rate."
                 .into(),
         ),
         Cause::NoTimeLeft => (
-            format!("has no time left, works {}", fmt::part(time.works)),
-            "Its CPU does nothing else and is not fast enough for its part of the load. Use more \
-             workers (--cores) or more agents, or make the requests cheaper to generate."
+            no_time_left(time),
+            "Its CPU is not fast enough for its part of the load. Use more workers (--cores) or \
+             more agents, or make the requests cheaper to generate."
                 .into(),
         ),
         Cause::SlowTasks => {
@@ -800,7 +814,7 @@ mod tests {
                 "c/worker 2 STUCK has not reported for 0 s",
                 "a/worker 1 LATE waits 52% of the time for CPU 3",
                 "b LATE 3 of 4 workers have no time left",
-                "c/worker 0 LATE has no time left, works 41%",
+                "c/worker 0 LATE has no time left, works 41%, waits 52%",
                 "c/worker 1 LATE waits 52% of the time for CPU 3",
             ]
         );

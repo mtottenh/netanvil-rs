@@ -1,0 +1,547 @@
+//! The way into a leader, for those in its list of users and for nobody else.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use netanvil_certs::{Clock, Details, Error, Files, LeaderFiles, Looks, Notice, UserCa};
+use netanvil_serve::{
+    network, Answer, Audit, Door, Kind, LoggedIn, Refused, ServerTls, Visit, Who,
+};
+use rustls::pki_types::CertificateDer;
+use rustls::ServerConfig;
+use tokio::sync::Semaphore;
+use tracing::Level;
+
+use crate::desk::{self, Desk};
+use crate::issuer::unavailable;
+use crate::messages::{Again, Message, Reply};
+use crate::{Failure, Granted, Issuer, Method, Outcome, Proven, Unfinished, Users};
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The access to a leader at which people log in.
+///
+/// It is the [`Door`] for those who want to do that. For all others it is the
+/// [`ServerTls`]: they need a certificate from there, and what it says about them has to be
+/// in the list of users at this moment, for each request. So whoever is removed from the
+/// list can do nothing any more, even on an open connection.
+pub struct Entrance(Arc<Inner>);
+
+struct Inner {
+    tls: Arc<LeaderFiles>,
+    issuer: Issuer,
+    list: List,
+    /// At all files, those of `tls` and the `list`.
+    looks: Looks,
+    audit: Audit,
+    desk: Desk<Unfinished>,
+    /// Whoever has it can use the disk.
+    turns: Arc<Semaphore>,
+}
+
+impl Entrance {
+    /// How many logins can use the disk at the same time. All others wait, and nobody waits
+    /// for them who does something else.
+    const TURNS: usize = 4;
+
+    /// How many logins can wait until their client says something more.
+    pub const MAX_UNFINISHED: usize = desk::MAX;
+
+    /// How many of them can be from one address.
+    pub const MAX_UNFINISHED_PER_CLIENT: usize = desk::MAX_PER_CLIENT;
+
+    /// `files` are those of the leader in its cluster. `list` is the file with the users,
+    /// which has to exist. The CA for them is in the directory `ca`, and a new one is made
+    /// if there is none.
+    pub fn new(
+        files: &Files,
+        list: &Path,
+        ca: &Path,
+        methods: Vec<Box<dyn Method>>,
+        audit: Audit,
+        clock: Clock,
+    ) -> Result<Arc<Self>, Error> {
+        let users = Users::read(list)?;
+        UserCa::open(ca, clock.now())?;
+        Ok(Arc::new(Self(Arc::new(Inner {
+            tls: files.leader(ca, clock)?,
+            issuer: Issuer::new(ca.into(), list.into(), methods),
+            list: List::new(list.into(), users),
+            looks: Looks::default(),
+            audit,
+            desk: Desk::new(),
+            turns: Arc::new(Semaphore::new(Self::TURNS)),
+        }))))
+    }
+
+    /// Read the list of users and all certificates again, and use what is new. Returns what
+    /// people should know now.
+    pub fn refresh(&self) -> Vec<Notice> {
+        self.0.refresh()
+    }
+
+    /// Do this again and again for as long as somebody uses it, and write the result to the
+    /// log. See [`Files::READ_AGAIN`].
+    pub fn keep_fresh(self: &Arc<Self>) -> std::io::Result<()> {
+        let who = "this leader".to_string();
+        netanvil_certs::keep_fresh(self, |entrance| &entrance.0.looks, Self::refresh, who)
+    }
+
+    /// Deal with a message of somebody who wants to log in.
+    async fn log_in(&self, visit: Visit) -> Result<Reply, Failure> {
+        let Inner {
+            tls,
+            issuer,
+            desk,
+            turns,
+            ..
+        } = &*self.0;
+        let Visit {
+            client,
+            connection,
+            message,
+        } = visit;
+        self.0.is_kept_fresh().map_err(unavailable)?;
+        let now = || tls.now();
+        let (outcome, taken) = match Message::read(&message)? {
+            Message::Start(start) => (issuer.start(start, connection, now).await?, None),
+            Message::Next(next) => {
+                let (taken, login) = desk.take(next.id()?)?;
+                let outcome = issuer.next(login, next.message, connection, now);
+                (outcome.await?, Some(taken))
+            }
+        };
+        match outcome {
+            Outcome::Unfinished(login) => {
+                let (reply, wait) = (login.reply().clone(), login.wait(now()));
+                let id = match taken {
+                    Some(taken) => taken.put_back(login),
+                    None => {
+                        let rest = login.rest(now());
+                        desk.keep(network(client.ip()), login, rest)?
+                    }
+                };
+                Ok(Reply::Again(Again {
+                    id: id.to_string(),
+                    after: whole_seconds(wait),
+                    reply,
+                }))
+            }
+            Outcome::Proven(proven) => {
+                let turn = turns.clone().acquire_owned().await.map_err(unavailable)?;
+                let inner = self.0.clone();
+                // Not on a thread that serves everybody, as it waits for the disk. If the
+                // client hangs up, it is recorded all the same that he has logged in.
+                let given = tokio::task::spawn_blocking(move || {
+                    let _turn = turn;
+                    inner.finish(proven, client)
+                });
+                given.await.map_err(unavailable)?.map(Reply::Certificate)
+            }
+        }
+    }
+}
+
+/// Whoever comes a little too early has to wait again.
+fn whole_seconds(time: Duration) -> u64 {
+    time.as_secs() + u64::from(time.subsec_nanos() > 0)
+}
+
+impl Inner {
+    /// Whether somebody still [looks at the files](Self::refresh). An error in the program
+    /// can end that.
+    fn still_looks(&self) -> Result<(), String> {
+        self.tls.still_looks()?;
+        self.list.still_looks()
+    }
+
+    /// The same, and whether that has happened lately. Otherwise nobody would notice any
+    /// more who is removed.
+    fn is_kept_fresh(&self) -> Result<(), String> {
+        let is_fresh = self.still_looks();
+        let is_fresh = is_fresh.and_then(|()| self.looks.check(Instant::now()));
+        is_fresh.map_err(|why| format!("this leader {why}"))
+    }
+
+    fn refresh(&self) -> Vec<Notice> {
+        let mut notices = self.tls.refresh();
+        notices.extend(self.list.refresh(self.tls.now()));
+        notices
+    }
+
+    fn finish(&self, proven: Proven, client: SocketAddr) -> Result<String, Failure> {
+        let record = |granted: &Granted| {
+            let Granted {
+                user,
+                proof,
+                certificate,
+            } = granted;
+            let who = Who {
+                name: user.name.clone(),
+                user: Some(user.id().to_string()),
+                serial: certificate.serial.clone(),
+            };
+            let login = LoggedIn {
+                who: &who,
+                kind: user.role,
+                method: &proof.method,
+                subject: &proof.subject,
+            };
+            self.audit.record_login(client, &login)
+        };
+        let certificate = self.issuer.finish(proven, || self.tls.now(), record)?;
+        // He may have been added to the list just now.
+        netanvil_certs::log(self.refresh());
+        Ok(certificate)
+    }
+}
+
+impl Door for Entrance {
+    fn config(&self) -> Arc<ServerConfig> {
+        self.0.tls.door()
+    }
+
+    fn answer(&self, visit: Visit) -> Pin<Box<dyn Future<Output = Answer> + Send + '_>> {
+        Box::pin(async move {
+            let client = visit.client;
+            let reply = self.log_in(visit).await;
+            let reply = reply.and_then(|r| serde_json::to_string(&r).map_err(unavailable));
+            reply.map_err(|failure| {
+                let refused = refused(&failure);
+                let why = failure.reason();
+                self.0.audit.record_refused_login(client, &refused, why);
+                refused
+            })
+        })
+    }
+}
+
+fn refused(failure: &Failure) -> Refused {
+    let answer = failure.answer();
+    match failure {
+        Failure::Unusable(_) => Refused::invalid(answer),
+        Failure::Refused(_) => Refused::forbidden(answer),
+        Failure::Unavailable(_) => Refused::unavailable(answer),
+    }
+}
+
+impl ServerTls for Entrance {
+    fn kind(&self) -> Kind {
+        Kind::Server
+    }
+
+    fn config(&self) -> Arc<ServerConfig> {
+        self.0.tls.config()
+    }
+
+    fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), Refused> {
+        let Inner { tls, list, .. } = &*self.0;
+        self.0.is_kept_fresh().map_err(Refused::unavailable)?;
+        let certificate = tls.check(certificates).map_err(|why| {
+            Refused::forbidden(format!("{why}. To log in again: netanvil-cli login"))
+        })?;
+        let users = list.present();
+        let users = users.as_ref().as_ref().map_err(|_| {
+            Refused::unavailable(
+                "nobody can use this leader at the moment, because its list of users cannot be \
+                 read. The log of the leader says why",
+            )
+        })?;
+        let owner = users.owner(&certificate, tls.now());
+        owner.map(drop).map_err(Refused::forbidden)
+    }
+
+    fn user(&self, certificate: &CertificateDer<'static>) -> Option<String> {
+        let login = Details::read(certificate).ok()?.login?;
+        Some(login.user.to_string())
+    }
+
+    fn until(&self) -> SystemTime {
+        self.0.tls.until()
+    }
+}
+
+/// The list of users as it was read last. If it could not be read, there is no list: with
+/// an older one, somebody could come back who was removed.
+struct List {
+    path: PathBuf,
+    /// What counts for each request. That does not wait while somebody reads the file.
+    present: RwLock<Arc<Result<Users, String>>>,
+    /// When people have heard that there is no list. Only whoever has this reads the file,
+    /// so that nobody goes back to an older one.
+    said: Mutex<Option<SystemTime>>,
+}
+
+impl List {
+    fn new(path: PathBuf, users: Users) -> Self {
+        Self {
+            path,
+            present: RwLock::new(Arc::new(Ok(users))),
+            said: Mutex::default(),
+        }
+    }
+
+    fn present(&self) -> Arc<Result<Users, String>> {
+        self.present.read().unwrap().clone()
+    }
+
+    /// Whether somebody still reads the file. An error in the program can end that.
+    fn still_looks(&self) -> Result<(), String> {
+        match self.said.is_poisoned() {
+            false => Ok(()),
+            true => Err(
+                "cannot look at its list of users any more because of an error in the program, and \
+                 has to be started again"
+                    .into(),
+            ),
+        }
+    }
+
+    fn refresh(&self, now: SystemTime) -> Option<Notice> {
+        let mut said = self.said.lock().unwrap();
+        let list = Arc::new(Users::read(&self.path).map_err(|e| e.to_string()));
+        let is_new = list != self.present();
+        if is_new {
+            *self.present.write().unwrap() = list.clone();
+            *said = None;
+        }
+        let is_time = |said| now.duration_since(said).map_or(true, |since| since >= DAY);
+        match &*list {
+            Ok(users) if is_new => Some(Notice {
+                level: Level::INFO,
+                text: format!(
+                    "the list of users in {} has changed, and has {} of them now",
+                    self.path.display(),
+                    users.iter().count()
+                ),
+            }),
+            Err(why) if said.is_none_or(is_time) => {
+                let text = format!(
+                    "{why}. Until somebody repairs that, nobody can use this leader. Tests that \
+                     have begun go on"
+                );
+                *said = Some(now);
+                Some(Notice {
+                    level: Level::ERROR,
+                    text,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use netanvil_certs::testing::Machine;
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::{Binding, BoxFuture, Exchange, Step, Subject, Unproven};
+
+    /// Asks for a second message, and the content of that is the subject.
+    struct Asks;
+
+    impl Method for Asks {
+        fn id(&self) -> &'static str {
+            "asks"
+        }
+
+        fn start(&self, _: Value, _: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
+            Box::pin(async {
+                Ok(Step::Ask {
+                    reply: Value::Null,
+                    not_before: Duration::ZERO,
+                    then: Box::new(Asks),
+                })
+            })
+        }
+    }
+
+    impl Exchange for Asks {
+        fn next(
+            self: Box<Self>,
+            message: Value,
+            _: Binding,
+        ) -> BoxFuture<'static, Result<Step, Unproven>> {
+            Box::pin(async move { Ok(Step::Proven(Subject(message.to_string()))) })
+        }
+    }
+
+    /// With no user in the list.
+    fn entrance(machine: &Machine, dir: &Path) -> Arc<Entrance> {
+        let list = dir.join("users.json");
+        Users::change(&list, machine.now(), |_| Ok(())).unwrap();
+        let files = machine.dir().files(Kind::Server);
+        let methods: Vec<Box<dyn Method>> = vec![Box::new(Asks)];
+        let (audit, clock) = (Audit::default(), machine.clock());
+        Entrance::new(&files, &list, &dir.join("ca"), methods, audit, clock).unwrap()
+    }
+
+    async fn say(entrance: &Entrance, message: Value) -> Result<Value, Refused> {
+        let visit = Visit {
+            client: ([192, 0, 2, 1], 1234).into(),
+            connection: [7; 32],
+            message: message.to_string().into(),
+        };
+        let answer = entrance.answer(visit).await;
+        answer.map(|answer| serde_json::from_str(&answer).unwrap())
+    }
+
+    fn start() -> Value {
+        let request = netanvil_certs::NewKey::new().unwrap().request().unwrap();
+        json!({
+            "version": 1,
+            "name": "ann",
+            "method": "asks",
+            "request": request,
+            "message": null,
+        })
+    }
+
+    fn next(again: &Value) -> Value {
+        json!({"version": 1, "id": again["again"]["id"], "message": "somebody"})
+    }
+
+    /// Nobody has to come back for that, and no message is needed.
+    #[tokio::test(start_paused = true)]
+    async fn an_unfinished_login_ends_by_itself() {
+        let (machine, tmp) = (Machine::new(), tempfile::tempdir().unwrap());
+        let entrance = entrance(&machine, tmp.path());
+        let logins = || entrance.0.desk.count();
+        let time = Duration::from_secs(60 * Issuer::MINUTES);
+        let first = say(&entrance, start()).await.unwrap();
+        tokio::time::sleep(time / 2).await;
+        machine.wait(time / 2);
+        let second = say(&entrance, start()).await.unwrap();
+        assert_eq!(logins(), 2);
+        tokio::time::sleep(time / 2 + Duration::from_secs(1)).await;
+        machine.wait(time / 2 + Duration::from_secs(1));
+        assert_eq!(logins(), 1);
+        let refused = say(&entrance, next(&first)).await.unwrap_err();
+        assert!(refused.error.contains("this login is over"), "{refused:?}");
+        // The second one gets as far as the list, in which nobody is.
+        let refused = say(&entrance, next(&second)).await.unwrap_err();
+        assert!(
+            refused.error.contains("the login was refused"),
+            "{refused:?}"
+        );
+        assert_eq!(logins(), 0);
+    }
+
+    /// The disk may take its time.
+    #[test]
+    fn nobody_waits_while_the_list_is_read() {
+        let (machine, tmp) = (Machine::new(), tempfile::tempdir().unwrap());
+        let list = &entrance(&machine, tmp.path()).0.list;
+        let _reading = list.said.lock().unwrap();
+        assert!(list.present().is_ok());
+    }
+
+    /// Not every ten seconds, but also if the clock was wrong.
+    #[test]
+    fn people_hear_every_day_that_there_is_no_list() {
+        let (machine, tmp) = (Machine::new(), tempfile::tempdir().unwrap());
+        let list = &entrance(&machine, tmp.path()).0.list;
+        std::fs::remove_file(&list.path).unwrap();
+        let now = machine.now();
+        for (time, is_said) in [
+            (now, true),
+            (now + DAY / 2, false),
+            (now + DAY, true),
+            (now, true),
+            (now, false),
+        ] {
+            assert_eq!(list.refresh(time).is_some(), is_said, "{time:?}");
+        }
+    }
+
+    /// Otherwise nobody would notice who is removed from then on.
+    #[tokio::test]
+    async fn nobody_comes_in_when_nobody_looks_at_the_files_any_more() {
+        let looks: [(fn(&Machine, &Inner), &str); 2] = [
+            (
+                |machine, entrance| {
+                    // There is no such time, so whoever asks for it panics.
+                    machine.wait(Duration::MAX);
+                    entrance.refresh();
+                },
+                "files",
+            ),
+            (
+                |_, entrance| {
+                    let _reading = entrance.list.said.lock();
+                    panic!("expected");
+                },
+                "list of users",
+            ),
+        ];
+        for (look, what) in looks {
+            let (machine, tmp) = (Machine::new(), tempfile::tempdir().unwrap());
+            let entrance = entrance(&machine, tmp.path());
+            // Whoever has no certificate is refused as well, but in another way.
+            assert_eq!(entrance.check(&[]).unwrap_err().status, 403);
+            let looked = std::thread::scope(|threads| {
+                let look = threads.spawn(|| look(&machine, &entrance.0));
+                look.join()
+            });
+            looked.unwrap_err();
+            let refused = entrance.check(&[]).unwrap_err();
+            assert_eq!(refused.status, 503, "{refused:?}");
+            let expected = format!("this leader cannot look at its {what} any more");
+            assert!(refused.error.starts_with(&expected), "{refused:?}");
+            // Another login would be of no use.
+            let refused = say(&entrance, start()).await.unwrap_err();
+            assert_eq!(refused.status, 503, "{refused:?}");
+        }
+    }
+
+    /// A disk in the network can stop answering.
+    #[tokio::test]
+    async fn nobody_comes_in_while_a_look_does_not_end() {
+        let (machine, tmp) = (Machine::new(), tempfile::tempdir().unwrap());
+        let entrance = entrance(&machine, tmp.path());
+        let is_good = entrance.check(&[]).unwrap_err();
+        assert_eq!(is_good.status, 403);
+        entrance.0.looks.miss();
+        for refused in [
+            entrance.check(&[]).unwrap_err(),
+            say(&entrance, start()).await.unwrap_err(),
+        ] {
+            assert_eq!(refused.status, 503, "{refused:?}");
+        }
+        let error = entrance.check(&[]).unwrap_err().error;
+        let expected = "this leader has not been able to look at its files for ";
+        assert!(error.starts_with(expected), "{error}");
+        entrance.0.looks.end_look();
+        assert_eq!(entrance.check(&[]).unwrap_err(), is_good);
+    }
+
+    #[tokio::test]
+    async fn a_client_hears_what_is_wrong_with_its_message() {
+        let (machine, tmp) = (Machine::new(), tempfile::tempdir().unwrap());
+        let entrance = entrance(&machine, tmp.path());
+        let changed = |field: &str, value: Value| {
+            let mut start = start();
+            start[field] = value;
+            start
+        };
+        for (message, status, reason) in [
+            (json!([]), 400, "no message for a login"),
+            (changed("version", 2.into()), 400, "version 1 of the login"),
+            (changed("method", "sso".into()), 400, "with: asks"),
+            (changed("request", "PEM".into()), 400, "certificate request"),
+            (changed("name", "Ann B".into()), 400, "name"),
+            (next(&json!({"again": {"id": "1"}})), 400, "ID"),
+        ] {
+            let refused = say(&entrance, message.clone()).await.unwrap_err();
+            assert_eq!(refused.status, status, "{message}: {refused:?}");
+            assert!(refused.error.contains(reason), "{message}: {refused:?}");
+        }
+        assert_eq!(entrance.0.desk.count(), 0);
+    }
+}

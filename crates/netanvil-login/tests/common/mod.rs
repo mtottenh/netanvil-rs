@@ -7,9 +7,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::prelude::{Engine, BASE64_STANDARD, BASE64_STANDARD_NO_PAD};
-use netanvil_certs::{Details, UserCa};
+use netanvil_certs::Details;
 use netanvil_login::{
-    Binding, Failure, Granted, Issuer, Method, Outcome, Proof, Prover, SshKey, Start, Unfinished,
+    Answer, Binding, Failure, Granted, Issuer, Method, Proof, Prover, SshKey, Start, Unfinished,
     User, Users,
 };
 use netanvil_serve::Kind;
@@ -63,6 +63,14 @@ pub struct Leader {
     pub disk_is_full: AtomicBool,
 }
 
+/// What a message has led to.
+pub enum Outcome {
+    /// To a certificate, in PEM form.
+    Certificate(String),
+    /// To another message.
+    Unfinished(Unfinished),
+}
+
 impl Leader {
     pub fn new() -> Self {
         Self::with(vec![Box::new(SshKey)])
@@ -74,8 +82,8 @@ impl Leader {
 
     pub fn with_clock(clock: Clock, methods: Vec<Box<dyn Method>>) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let ca = UserCa::open(&tmp.path().join("ca"), now()).unwrap();
-        let issuer = Issuer::new(ca, tmp.path().join("users.json"), methods);
+        let [ca, users] = ["ca", "users.json"].map(|name| tmp.path().join(name));
+        let issuer = Issuer::new(ca, users, methods);
         Self {
             tmp,
             issuer,
@@ -126,9 +134,8 @@ impl Leader {
     }
 
     pub async fn start(&self, start: Start) -> Result<Outcome, Failure> {
-        let write = |login: &Granted| self.write(login);
         let time = || self.clock.time();
-        self.issuer.start(start, CONNECTION, time, write).await
+        self.finish(self.issuer.start(start, CONNECTION, time).await?)
     }
 
     pub async fn next(
@@ -137,10 +144,19 @@ impl Leader {
         message: Value,
         connection: [u8; 32],
     ) -> Result<Outcome, Failure> {
-        let write = |login: &Granted| self.write(login);
         let time = || self.clock.time();
-        let next = self.issuer.next(login, message, connection, time, write);
-        next.await
+        let next = self.issuer.next(login, message, connection, time);
+        self.finish(next.await?)
+    }
+
+    fn finish(&self, outcome: netanvil_login::Outcome) -> Result<Outcome, Failure> {
+        let proven = match outcome {
+            netanvil_login::Outcome::Proven(proven) => proven,
+            netanvil_login::Outcome::Unfinished(login) => return Ok(Outcome::Unfinished(login)),
+        };
+        let write = |login: &Granted| self.write(login);
+        let certificate = self.issuer.finish(proven, || self.clock.time(), write);
+        certificate.map(Outcome::Certificate)
     }
 
     /// Log in with one message. That has to work.
@@ -392,7 +408,7 @@ impl Prover for Signs<'_> {
         Ok(json!({ "signature": in_lines(&signature) }))
     }
 
-    fn answer(&mut self, _: Value, _: &Binding) -> Result<Value, String> {
+    fn answer(&mut self, _: Value) -> Result<Answer, String> {
         unreachable!("one message is enough")
     }
 }

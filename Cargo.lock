@@ -2601,17 +2601,24 @@ name = "netanvil-login"
 version = "0.1.36"
 dependencies = [
  "base64 0.22.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "netanvil-certs",
  "netanvil-serve",
  "rcgen",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
  "ssh-key",
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls",
+ "tracing",
+ "utoipa",
 ]
 
 [[package]]

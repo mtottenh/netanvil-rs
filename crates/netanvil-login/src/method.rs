@@ -17,6 +17,9 @@ use crate::Binding;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The side of the leader.
+///
+/// It must not keep a thread busy while it waits for something, and nobody waits for it
+/// longer than [`Issuer::PATIENCE`](crate::Issuer::PATIENCE).
 pub trait Method: Send + Sync {
     /// What it is called in the list of users and in the first message.
     fn id(&self) -> &'static str;
@@ -73,7 +76,11 @@ pub trait Prover {
     /// The first message.
     fn first(&mut self, to: &Binding) -> Result<Value, String>;
 
-    /// The next message, which is sent after the wait. This can show somebody
-    /// what to do.
-    fn answer(&mut self, reply: Value, to: &Binding) -> Result<Value, String>;
+    /// Deal with a reply. This can show somebody what to do, so it is called at once. What
+    /// it returns makes the next message, when the wait is over and there is a new
+    /// connection for it.
+    fn answer(&mut self, reply: Value) -> Result<Answer, String>;
 }
+
+/// See [`Prover::answer`].
+pub type Answer = Box<dyn FnOnce(&Binding) -> Result<Value, String>>;

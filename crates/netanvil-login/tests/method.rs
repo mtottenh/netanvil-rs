@@ -9,8 +9,8 @@ use std::time::Duration;
 use common::*;
 use netanvil_certs::Details;
 use netanvil_login::{
-    Binding, BoxFuture, Exchange, Failure, Method, Outcome, Proof, Prover, SshKey, Start, Step,
-    Subject, Unproven,
+    Answer, Binding, BoxFuture, Exchange, Failure, Issuer, Method, Proof, Prover, SshKey, Start,
+    Step, Subject, Unproven,
 };
 use netanvil_serve::Kind;
 use rcgen::CertificateParams;
@@ -80,8 +80,8 @@ impl Prover for Generous {
         Ok(greedy())
     }
 
-    fn answer(&mut self, _: Value, _: &Binding) -> Result<Value, String> {
-        Ok(greedy())
+    fn answer(&mut self, _: Value) -> Result<Answer, String> {
+        Ok(Box::new(|_| Ok(greedy())))
     }
 }
 
@@ -372,6 +372,65 @@ async fn a_login_ends_after_a_while() {
             // The service was not asked any more, so its answer is for the next login.
             log_in(&leader).await.unwrap();
         }
+    }
+}
+
+/// It waits for something that never comes, for the first message or for a later one.
+struct Deaf {
+    from_the_start: bool,
+}
+
+impl Method for Deaf {
+    fn id(&self) -> &'static str {
+        "deaf"
+    }
+
+    fn start(&self, _: Value, _: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
+        Box::pin(async {
+            if self.from_the_start {
+                std::future::pending::<()>().await;
+            }
+            Ok(Step::Ask {
+                reply: Value::Null,
+                not_before: Duration::ZERO,
+                then: Box::new(Deaf {
+                    from_the_start: false,
+                }),
+            })
+        })
+    }
+}
+
+impl Exchange for Deaf {
+    fn next(self: Box<Self>, _: Value, _: Binding) -> BoxFuture<'static, Result<Step, Unproven>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// The clock of the runtime goes on by itself when there is nothing else to do.
+#[tokio::test(start_paused = true)]
+async fn nobody_waits_for_a_method_that_never_answers() {
+    for from_the_start in [true, false] {
+        let leader = Leader::with(vec![Box::new(Deaf { from_the_start })]);
+        let mut start = ann();
+        start.method = "deaf".into();
+        let begin = tokio::time::Instant::now();
+        let failure = match leader.start(start).await {
+            Err(failure) => failure,
+            Ok(outcome) => {
+                assert!(!from_the_start);
+                let next = leader.next(unfinished(outcome), Value::Null, CONNECTION);
+                next.await.err().unwrap()
+            }
+        };
+        assert_eq!(begin.elapsed().as_secs(), Issuer::PATIENCE.as_secs());
+        assert!(matches!(failure, Failure::Unavailable(_)), "{failure:?}");
+        let reason = failure.reason();
+        assert!(
+            reason.starts_with("deaf has not come to an end"),
+            "{reason}"
+        );
+        assert!(!failure.answer().contains("deaf"));
     }
 }
 

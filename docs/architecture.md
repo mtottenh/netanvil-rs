@@ -1851,17 +1851,19 @@ by a single crate: a second one that wants it has to add a row.
 | Library | Only for (`netanvil-`) |
 |---|---|
 | `compio` | `core`, `net`, `http`, `tcp`, `udp`, `dns`, `redis`, `test-servers` |
-| `tokio` | `serve`, `api`, `agent`, `distributed`, `cli` |
+| `tokio` | `serve`, `login`, `api`, `agent`, `distributed`, `cli` |
 | `flume` | `core`, `http`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
 | `axum` | `serve`, `api`, `agent`, `distributed` |
-| `hyper` | `http`, `serve`, `distributed` |
+| `hyper` | `http`, `serve`, `login`, `distributed` |
+| `hyper-util` | `serve`, `login` |
+| `http-body-util` | `http`, `login` |
 | `h2` | `http` |
 | `reqwest` | `distributed` |
-| `rustls` | `http`, `serve`, `certs`, `distributed`, `cli` |
+| `rustls` | `http`, `serve`, `certs`, `login`, `distributed`, `cli` |
 | `x509-parser` | `serve`, `certs` |
 | `ring` | `certs`, `login`, `distributed` |
 | `time` | `serve`, `certs`, `login` |
-| `tokio-rustls` | `serve` |
+| `tokio-rustls` | `serve`, `login` |
 | `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `memchr`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa` | every crate |
 
 Two crates are at the bottom of everything, so these are all the libraries that they

@@ -20,7 +20,7 @@ use ssh_key::{HashAlg, Mpint, PublicKey, SshSig};
 
 use crate::method::BoxFuture;
 use crate::start::sha256;
-use crate::{Binding, Method, Prover, Step, Subject, Unproven};
+use crate::{Answer, Binding, Method, Proof, Prover, Step, Subject, Unproven};
 
 /// Of the method, on both sides.
 const ID: &str = "ssh-key";
@@ -30,6 +30,11 @@ const ID: &str = "ssh-key";
 const NAMESPACE: &str = "netanvil-login";
 
 const ACCEPTED: &str = "Ed25519 and ECDSA with P-256, also in hardware";
+
+/// How the types of SSH certificates end. These hold a key and what a CA says about its
+/// owner, but no list of users has such a CA.
+const CERTIFICATE: &str = "-cert-v01@openssh.com";
+const NO_CERTIFICATES: &str = "SSH certificates are not accepted. Use the file of the key itself";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,20 +47,34 @@ struct Message {
 pub struct SshKey;
 
 impl SshKey {
-    /// The owner of the key with this public part, which is the content of a file
-    /// like `id_ed25519.pub`. The name is the fingerprint that `ssh-keygen -l`
+    /// What the owner of the key with this public part can prove. It is the content of a
+    /// file like `id_ed25519.pub`. The name is the fingerprint that `ssh-keygen -l`
     /// shows.
-    pub fn owner(public: &str) -> Result<Subject, String> {
+    pub fn proof(public: &str) -> Result<Proof, String> {
+        let kind = public.split_whitespace().next();
+        if kind.is_some_and(|kind| kind.ends_with(CERTIFICATE)) {
+            return Err(NO_CERTIFICATES.into());
+        }
         let key = PublicKey::from_openssh(public.trim())
             .map_err(|e| quoted("this is not the public part of an SSH key", e))?;
-        Key::new(key.key_data()).map(|key| key.owner())
+        let Subject(subject) = Key::new(key.key_data())?.owner();
+        Ok(Proof {
+            method: ID.into(),
+            subject,
+        })
     }
 
     fn verify(message: Value, to: &Binding) -> Result<Subject, String> {
         let damaged = |e| quoted("the SSH signature is damaged", e);
         let message: Message = serde_json::from_value(message)
             .map_err(|_| format!("the message for {ID} is not an SSH signature"))?;
-        let signature = SshSig::from_pem(&message.signature).map_err(damaged)?;
+        let sent = content(&message.signature);
+        let signature = SshSig::from_pem(&message.signature).map_err(|e| {
+            if is_by_a_certificate(&sent) {
+                return NO_CERTIFICATES.into();
+            }
+            damaged(e)
+        })?;
         let version = signature.version();
         if version != SshSig::VERSION {
             return Err(damaged(ssh_key::Error::Version { number: version }));
@@ -67,10 +86,6 @@ impl SshKey {
         // The library passes over some mistakes, such as a wrong length of a part
         // whose end is clear anyway. Here every byte between the first and the last
         // line counts.
-        let mut lines = message.signature.lines();
-        lines.next();
-        lines.next_back();
-        let sent: String = lines.collect();
         if sent != BASE64_STANDARD.encode(key.written(&signature).map_err(damaged)?) {
             return Err("the SSH signature has an unknown form".into());
         }
@@ -79,6 +94,22 @@ impl SshKey {
         key.check(&signed, &signature)?;
         Ok(key.owner())
     }
+}
+
+/// What is between the first line of a signature and the last one.
+fn content(signature: &str) -> String {
+    let mut lines = signature.lines();
+    lines.next();
+    lines.next_back();
+    lines.collect()
+}
+
+/// `ssh-keygen` signs with one if somebody gives it that file, and then it says so in place of
+/// the key. The library cannot read that.
+fn is_by_a_certificate(content: &str) -> bool {
+    let content = BASE64_STANDARD.decode(content).unwrap_or_default();
+    let mut parts = content.windows(CERTIFICATE.len());
+    parts.any(|part| part == CERTIFICATE.as_bytes())
 }
 
 /// These errors can repeat what they are about, and that is from somebody else.
@@ -288,7 +319,7 @@ impl Prover for SshKeygen {
         Ok(message)
     }
 
-    fn answer(&mut self, _: Value, _: &Binding) -> Result<Value, String> {
+    fn answer(&mut self, _: Value) -> Result<Answer, String> {
         Err(format!(
             "the leader asks something, but {ID} has no more to say"
         ))
@@ -368,7 +399,7 @@ mod tests {
         client.program = path("missing").into();
         let error = client.first(&TO).unwrap_err();
         assert!(error.contains("missing"), "{error}");
-        assert!(client.answer(Value::Null, &TO).is_err());
+        assert!(client.answer(Value::Null).is_err());
     }
 
     #[test]

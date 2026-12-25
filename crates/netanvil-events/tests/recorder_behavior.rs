@@ -66,6 +66,7 @@ fn make_result(
         },
         status,
         bytes_sent,
+        bytes_received: response_size,
         response_size,
         error,
         response_headers: headers,

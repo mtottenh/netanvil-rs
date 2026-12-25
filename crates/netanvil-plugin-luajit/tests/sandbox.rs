@@ -53,6 +53,7 @@ fn response() -> ExecutionResult {
         timing: TimingBreakdown::default(),
         status: Some(200),
         bytes_sent: 0,
+        bytes_received: 2,
         response_size: 2,
         error: None,
         response_headers: Some(vec![("a".into(), "b".into())]),

@@ -27,7 +27,7 @@ use netanvil_plugin::error::{PluginError, Result};
 use netanvil_plugin::spec::{
     wrong_part, wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
 };
-use netanvil_plugin::types::{BodyForm, ResponseConfig};
+use netanvil_plugin::types::{one_value_per_name, BodyForm, ResponseConfig};
 use netanvil_types::{PluginLimits, Protocol};
 
 use crate::engine::{call, string, Cache, Engine, Functions, Scope, BUFFERS_IN_MEMORY};
@@ -230,7 +230,8 @@ fn response_args<'s>(
     };
     let headers = if wanted.headers {
         let (mut names, mut values) = (Vec::new(), Vec::<v8::Local<v8::Value>>::new());
-        for (name, value) in result.response_headers.iter().flatten() {
+        let headers = result.response_headers.as_deref().unwrap_or_default();
+        for (name, value) in one_value_per_name(headers).iter() {
             names.push(string(scope, name)?.into());
             values.push(string(scope, value)?.into());
         }

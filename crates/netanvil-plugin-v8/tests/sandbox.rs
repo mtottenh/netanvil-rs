@@ -588,6 +588,34 @@ fn dns_responses_are_not_text() {
     assert!(error.contains("a DNS response is not text"), "{error}");
 }
 
+/// The same as in the other languages.
+#[test]
+fn all_values_of_a_header_arrive() {
+    let script = "
+        let seen = [];
+        function on_response(r) {
+            seen = [...r.headers['set-cookie'].split('\\n'), r.headers.vary, r.headers.server];
+        }
+        const generate = () => ({ method: 'GET', url: 'http://t/' + seen.join('|') });";
+    let mut generator = load(script).unwrap();
+    let header = |(name, value): (&str, &str)| (name.to_string(), value.to_string());
+    let headers = [
+        ("set-cookie", "a=1; expires=Thu, 01 Jan 2026 00:00:00 GMT"),
+        ("set-cookie", "b=2"),
+        ("server", "s"),
+        ("vary", "origin"),
+        ("vary", "accept, cookie"),
+    ];
+    generator.on_response(&ExecutionResult {
+        response_headers: Some(headers.map(header).to_vec()),
+        ..response()
+    });
+    assert_eq!(
+        url(&mut generator).unwrap(),
+        "a=1; expires=Thu, 01 Jan 2026 00:00:00 GMT|b=2|origin, accept, cookie|s"
+    );
+}
+
 /// The scripts in the repository do not need what is missing.
 #[test]
 fn the_examples_run() {

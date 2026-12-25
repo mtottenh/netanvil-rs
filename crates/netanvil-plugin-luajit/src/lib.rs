@@ -23,7 +23,7 @@ use netanvil_plugin::hybrid::{GeneratorConfig, WeightedPattern};
 use netanvil_plugin::spec::{
     wrong_part, wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
 };
-use netanvil_plugin::types::{BodyForm, ResponseConfig};
+use netanvil_plugin::types::{one_value_per_name, BodyForm, ResponseConfig};
 use netanvil_types::{PluginLimits, Protocol};
 
 use crate::sandbox::{lua_error, Sandbox};
@@ -140,8 +140,10 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
             return;
         };
         let call = |lua: &Lua| {
-            let headers = result.response_headers.as_ref().filter(|_| wanted.headers);
+            let headers = result.response_headers.as_deref();
             let headers = headers
+                .filter(|_| wanted.headers)
+                .map(one_value_per_name)
                 .map(|h| lua.create_table_from(h.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
                 .transpose()?;
             let body = result

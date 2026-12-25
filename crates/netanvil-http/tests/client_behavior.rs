@@ -182,6 +182,31 @@ fn only_the_named_headers_are_captured() {
     assert_eq!(result.response_size, 1);
 }
 
+/// What scripts get relies on this. They have one value per name, so values that
+/// follow each other are joined.
+#[test]
+fn values_of_a_header_are_captured_together() {
+    let server = canned(
+        b"HTTP/1.1 200 OK\r\nSet-Cookie: a\r\nVia: 1\r\nset-cookie: b\r\nVia: 2\r\ncontent-length: 0\r\n\r\n",
+    );
+    let result = block_on(async {
+        let executor = HttpExecutor::with_config(capture_all(HttpConfig::default()));
+        send(&executor, get(server.url())).await
+    });
+    let headers = result.response_headers.unwrap();
+    let captured: Vec<_> = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+    assert_eq!(
+        captured,
+        [
+            "set-cookie: a",
+            "set-cookie: b",
+            "via: 1",
+            "via: 2",
+            "content-length: 0"
+        ]
+    );
+}
+
 // --- Requests ---
 
 #[test]

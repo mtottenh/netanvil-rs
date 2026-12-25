@@ -36,7 +36,7 @@ use crate::spec::{
     wrong_part, wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
 };
 use crate::stack::with_large_stack;
-use crate::types::{BodyForm, ResponseConfig};
+use crate::types::{one_value_per_name, BodyForm, ResponseConfig};
 use crate::watchdog::Watch;
 
 /// Parsing cannot be interrupted, so it must not take long.
@@ -477,7 +477,8 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for RhaiGenerator<S> {
                     return Err(format!("{text} {}", body.len()).into());
                 }
             }
-            let headers = result.response_headers.as_ref().filter(|_| wanted.headers);
+            let headers = result.response_headers.as_deref();
+            let headers = headers.filter(|_| wanted.headers).map(one_value_per_name);
             let headers = optional(headers, |headers| {
                 let pairs = headers.iter().map(|(name, value)| {
                     let value = Dynamic::from(value.clone());

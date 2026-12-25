@@ -258,6 +258,10 @@ own still carry it.
   function was never called.
 - `headers` can also be a map, such as `{ ["X-User"] = "1" }`. Requests with such a
   table were sent without these headers.
+- **`on_response` gets all values of a header that comes several times**, as one
+  string: with line breaks between cookies (`set-cookie`), and with `", "` between the
+  values of other headers. Scripts in Lua, Rhai and JavaScript used to get only the
+  last value.
 - `weight` in hybrid plugins has an effect. All patterns were used equally often.
 - A plugin that does not stop costs the test its success, but no longer its result:
   see `stuck_threads`.

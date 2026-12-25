@@ -503,6 +503,40 @@ fn new_targets_are_taken_if_the_script_can_see_them() {
     }
 }
 
+/// The same as in the other languages.
+#[test]
+fn all_values_of_a_header_arrive() {
+    let script = r#"
+        let seen = [];
+        fn on_response(r) {
+            seen = r.headers["set-cookie"].split("\n");
+            seen.push(r.headers["vary"]);
+            seen.push(r.headers["server"]);
+        }
+        fn generate(ctx) {
+            let text = "";
+            for s in seen { text += (if text == "" { "" } else { "|" }) + s; }
+            #{ url: "http://t/" + text }
+        }"#;
+    let mut generator = load_with(script, PATIENT).unwrap();
+    let header = |(name, value): (&str, &str)| (name.to_string(), value.to_string());
+    let headers = [
+        ("set-cookie", "a=1; expires=Thu, 01 Jan 2026 00:00:00 GMT"),
+        ("set-cookie", "b=2"),
+        ("server", "s"),
+        ("vary", "origin"),
+        ("vary", "accept, cookie"),
+    ];
+    generator.on_response(&ExecutionResult {
+        response_headers: Some(headers.map(header).to_vec()),
+        ..response(Vec::new())
+    });
+    assert_eq!(
+        url(&mut generator).unwrap(),
+        "a=1; expires=Thu, 01 Jan 2026 00:00:00 GMT|b=2|origin, accept, cookie|s"
+    );
+}
+
 #[test]
 fn a_failed_callback_is_reported_once_by_the_next_generate() {
     let script = "

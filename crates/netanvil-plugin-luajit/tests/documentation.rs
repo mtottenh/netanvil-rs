@@ -42,6 +42,39 @@ fn scripts() -> Vec<(usize, String)> {
     scripts
 }
 
+fn response(request_id: u64, headers: &[(&str, &str)]) -> ExecutionResult {
+    let now = Instant::now();
+    let owned = |(name, value): &(&str, &str)| (name.to_string(), value.to_string());
+    ExecutionResult {
+        request_id,
+        intended_time: now,
+        actual_time: now,
+        sent_time: now,
+        dispatch_time: now,
+        timing: TimingBreakdown::default(),
+        status: Some(200),
+        bytes_sent: 1,
+        response_size: 2,
+        error: None,
+        response_headers: Some(headers.iter().map(owned).collect()),
+        response_body: Some(b"ok"[..].into()),
+    }
+}
+
+fn context(request_id: u64) -> RequestContext {
+    let now = Instant::now();
+    RequestContext {
+        request_id,
+        intended_time: now,
+        actual_time: now,
+        sent_time: now,
+        dispatch_time: now,
+        core_id: 0,
+        is_sampled: false,
+        session_id: None,
+    }
+}
+
 /// Call the script for a while, with a response before each request.
 fn run<S: PluginSpec>(script: &str, target: &str) -> Result<(), String>
 where
@@ -50,32 +83,9 @@ where
     let mut generator =
         LuaJitGenerator::<S>::new(script, &[target.to_string()]).map_err(|e| e.to_string())?;
     for request_id in 0..50 {
-        let now = Instant::now();
-        generator.on_response(&ExecutionResult {
-            request_id,
-            intended_time: now,
-            actual_time: now,
-            sent_time: now,
-            dispatch_time: now,
-            timing: TimingBreakdown::default(),
-            status: Some(200),
-            bytes_sent: 1,
-            response_size: 2,
-            error: None,
-            response_headers: Some(vec![("x-session-token".into(), "token".into())]),
-            response_body: Some(b"ok"[..].into()),
-        });
+        generator.on_response(&response(request_id, &[("x-session-token", "token")]));
         generator
-            .generate(&RequestContext {
-                request_id,
-                intended_time: now,
-                actual_time: now,
-                sent_time: now,
-                dispatch_time: now,
-                core_id: 0,
-                is_sampled: false,
-                session_id: None,
-            })
+            .generate(&context(request_id))
             .map_err(|e| format!("request {request_id}: {e}"))?;
     }
     Ok(())
@@ -98,4 +108,23 @@ fn the_scripts_in_the_documentation_run() {
         };
         result.unwrap_or_else(|e| panic!("docs/plugins.md:{line}: {e}"));
     }
+}
+
+#[test]
+fn the_script_that_keeps_cookies_sends_all_of_them() {
+    let scripts = scripts();
+    let mut scripts = scripts.iter().map(|(_, script)| script);
+    let script = scripts.find(|s| s.contains("set-cookie")).unwrap();
+    let targets = ["http://127.0.0.1:80".to_string()];
+    let mut generator = LuaJitGenerator::<HttpRequestSpec>::new(script, &targets).unwrap();
+    let headers = [
+        ("set-cookie", "a=1; expires=Thu, 01 Jan 2026 00:00:00 GMT"),
+        ("set-cookie", "b=2, 3"),
+    ];
+    generator.on_response(&response(0, &headers));
+    let request = generator.generate(&context(1)).unwrap();
+    // Lua has no order for them.
+    let mut cookies: Vec<_> = request.headers[0].1.split("; ").collect();
+    cookies.sort();
+    assert_eq!(cookies, ["a=1", "b=2, 3"]);
 }

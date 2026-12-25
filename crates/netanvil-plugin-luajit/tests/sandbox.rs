@@ -824,6 +824,40 @@ fn responses_arrive_as_the_script_asked() {
     .contains("'body' must be a boolean or \"bytes\""));
 }
 
+/// The same as in the other languages.
+#[test]
+fn all_values_of_a_header_arrive() {
+    let script = "
+        local seen = {}
+        function on_response(r)
+            for cookie in r.headers['set-cookie']:gmatch('[^\\n]+') do
+                table.insert(seen, cookie)
+            end
+            table.insert(seen, r.headers.vary)
+            table.insert(seen, r.headers.server)
+        end
+        function generate()
+            return { method = 'GET', url = 'http://t/' .. table.concat(seen, '|') }
+        end";
+    let mut generator = load(script).unwrap();
+    let header = |(name, value): (&str, &str)| (name.to_string(), value.to_string());
+    let headers = [
+        ("set-cookie", "a=1; expires=Thu, 01 Jan 2026 00:00:00 GMT"),
+        ("set-cookie", "b=2"),
+        ("server", "s"),
+        ("vary", "origin"),
+        ("vary", "accept, cookie"),
+    ];
+    generator.on_response(&ExecutionResult {
+        response_headers: Some(headers.map(header).to_vec()),
+        ..response()
+    });
+    assert_eq!(
+        url(&mut generator).unwrap(),
+        "a=1; expires=Thu, 01 Jan 2026 00:00:00 GMT|b=2|origin, accept, cookie|s"
+    );
+}
+
 /// The functions that the sandbox replaces work like the originals.
 #[test]
 fn library_functions_keep_their_meaning() {

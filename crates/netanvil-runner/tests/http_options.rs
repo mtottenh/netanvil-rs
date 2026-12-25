@@ -67,7 +67,8 @@ fn results(config: TestConfig) -> Vec<ExecutionResult> {
     all
 }
 
-const RESPONSE: &str = "HTTP/1.1 200 OK\r\nX-Load: 42.5\r\nX-Cache: HIT\r\nX-Other: 1\r\n\
+const RESPONSE: &str = "HTTP/1.1 200 OK\r\nX-Load: 42.5\r\nX-Cache: HIT\r\n\
+                        Set-Cookie: a=1\r\nX-Other: 1\r\nSet-Cookie: b=2\r\n\
                         Content-MD5: 5d41402abc4b2a76b9719d911017c592\r\n\
                         Content-Length: 5\r\n\r\nhello";
 
@@ -126,7 +127,8 @@ fn plugins_receive_the_whole_response() {
         function response_config() return {{ headers = true, body = true }} end
         function on_response(r)
             if r.body == 'hello' then
-                seen = r.status .. '-' .. r.headers['x-cache'] .. '-' .. r.body
+                local cookies = r.headers['set-cookie']:gsub('\\n', '-')
+                seen = r.status .. '-' .. r.headers['x-cache'] .. '-' .. cookies .. '-' .. r.body
             end
         end",
         server.addr
@@ -141,7 +143,7 @@ fn plugins_receive_the_whole_response() {
         ..config("")
     };
     run(config, Hooks::default()).unwrap();
-    assert_eq!(server.distinct(), ["GET /200-HIT-hello HTTP/1.1"]);
+    assert_eq!(server.distinct(), ["GET /200-HIT-a=1-b=2-hello HTTP/1.1"]);
 }
 
 #[test]

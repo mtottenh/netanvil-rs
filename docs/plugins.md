@@ -1315,6 +1315,33 @@ message), `headers` (a table by name, with names in lower case) and `body`. The
 last two are there if `response_config` asks for them; without that function,
 the headers are. What they are depends on the [protocol](#responses-of-each-protocol).
 
+If a header comes several times, its values are in one string, in their order and
+with `", "` between them. For `set-cookie`, whose values contain commas, it is a line
+break instead. So a search in the string finds a cookie in whichever header it was.
+This script sends back all cookies that it has got:
+
+```lua
+local cookies = {}
+
+function on_response(result)
+    local received = result.headers and result.headers["set-cookie"] or ""
+    for cookie in received:gmatch("[^\n]+") do
+        local name, value = cookie:match("^([^=;]+)=([^;]*)")
+        if name then cookies[name] = value end
+    end
+end
+
+function generate(ctx)
+    local list = {}
+    for name, value in pairs(cookies) do
+        table.insert(list, name .. "=" .. value)
+    end
+    local headers = {}
+    if #list > 0 then headers.Cookie = table.concat(list, "; ") end
+    return { method = "GET", url = "http://example.com/", headers = headers }
+end
+```
+
 **ctx fields:** `request_id` (u64), `core_id` (int), `is_sampled` (bool), `session_id` (int or nil).
 The last two are not used yet: they are always `false` and `nil`.
 

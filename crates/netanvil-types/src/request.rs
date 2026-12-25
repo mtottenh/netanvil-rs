@@ -95,7 +95,8 @@ pub struct ExecutionResult {
     pub response_size: u64,
     pub error: Option<ExecutionError>,
     /// Response headers, populated when capture_headers is enabled on the executor.
-    /// Each entry is (header_name, header_value).
+    /// Each entry is (header_name, header_value). The values of a header that came
+    /// several times follow each other, in their order.
     pub response_headers: Option<Vec<(String, String)>>,
     /// Content of the response, if the executor was told to keep it and a complete
     /// one arrived. The body for HTTP; the message without framing for TCP, and

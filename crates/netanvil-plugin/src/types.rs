@@ -4,6 +4,8 @@
 //! fully serializable (no Instant fields). The plugin runtimes convert
 //! between these and the real types at the boundary.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use netanvil_types::Protocol;
@@ -197,6 +199,27 @@ impl ResponseConfig {
     }
 }
 
+/// Response headers for a script, whose table has room for one value per name.
+///
+/// The values of a header that came several times become one string, with a
+/// comma between them, as RFC 9110 (5.3) allows. Only cookies may not be joined
+/// like that, because commas are a part of them. They get a line break, which
+/// no value contains, so that a script can tell them apart.
+pub fn one_value_per_name(headers: &[(String, String)]) -> Cow<'_, [(String, String)]> {
+    // The values of one name follow each other. Most responses have only one.
+    let same_name = |a: &(String, String), b: &(String, String)| a.0 == b.0;
+    if !headers.windows(2).any(|two| same_name(&two[0], &two[1])) {
+        return headers.into();
+    }
+    let join = |same: &[(String, String)]| {
+        let name = same[0].0.clone();
+        let values: Vec<&str> = same.iter().map(|(_, value)| value.as_str()).collect();
+        let separator = if name == "set-cookie" { "\n" } else { ", " };
+        (name, values.join(separator))
+    };
+    headers.chunk_by(same_name).map(join).collect()
+}
+
 /// Fixed-layout result for zero-copy passing to WASM plugins.
 ///
 /// Mirrors `RawContext` but for the response path. The fixed numeric fields
@@ -262,4 +285,46 @@ pub struct ResponseVarData {
     pub headers: Vec<(String, String)>,
     #[serde(default)]
     pub body: Option<Vec<u8>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers<const N: usize>(pairs: [(&str, &str); N]) -> Vec<(String, String)> {
+        let owned = |(name, value): (&str, &str)| (name.to_string(), value.to_string());
+        pairs.map(owned).to_vec()
+    }
+
+    #[test]
+    fn repeated_headers_become_one() {
+        let joined = one_value_per_name(&headers([
+            ("via", "a"),
+            ("set-cookie", "x=1; path=/"),
+            ("set-cookie", "y=1, 2"),
+            ("set-cookie", "x=3"),
+            ("vary", "origin"),
+            ("vary", "accept, cookie"),
+        ]))
+        .into_owned();
+        let expected = headers([
+            ("via", "a"),
+            ("set-cookie", "x=1; path=/\ny=1, 2\nx=3"),
+            ("vary", "origin, accept, cookie"),
+        ]);
+        assert_eq!(joined, expected);
+    }
+
+    /// Scripts get the headers of every response.
+    #[test]
+    fn nothing_is_copied_without_repeated_headers() {
+        for headers in [
+            headers([]),
+            headers([("via", "a")]),
+            headers([("via", "a"), ("vary", "a"), ("set-cookie", "a")]),
+        ] {
+            let same = one_value_per_name(&headers);
+            assert!(matches!(same, Cow::Borrowed(same) if same == headers));
+        }
+    }
 }

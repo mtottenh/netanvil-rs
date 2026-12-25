@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use netanvil_metrics::histogram::quantile_ns;
 use netanvil_metrics::{AggregateMetrics, LatencyHistograms};
-use netanvil_types::{Counts, HeaderCounts, LossRange, PacketCounterDeltas, SaturationInfo};
+use netanvil_types::{
+    Counts, HeaderCounts, LossRange, PacketCounterDeltas, SaturationInfo, Waited,
+};
 use serde::Serialize;
 
 /// Final test results returned after a load test completes.
@@ -58,6 +60,11 @@ pub struct TestResult {
     pub broken: u64,
     /// Requests that the load generator could not issue.
     pub client_errors: u64,
+    /// Requests that waited in vain, whatever became of them: some of the errors
+    /// above, all `abandoned_requests`, and those not sent at the in-flight limit.
+    /// The latencies do not include them, but pass/fail criteria count them as
+    /// slower than all others.
+    pub unanswered: u64,
     /// Requests that were sent or queued, but had no outcome when the drain
     /// timeout expired. Not part of `total_requests`. If there are
     /// `stuck_threads`, this includes everything they have not reported.
@@ -174,6 +181,7 @@ impl TestResult {
             not_connected: counts.not_connected,
             broken: counts.broken(),
             client_errors: counts.client_errors,
+            unanswered: Waited::new(&counts, total.abandoned_requests()).unanswered,
             abandoned_requests: total.abandoned_requests(),
             packets_sent: packets.sent,
             packets_received: packets.received,

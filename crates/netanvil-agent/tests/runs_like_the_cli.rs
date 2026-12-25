@@ -194,6 +194,29 @@ fn an_agent_sends_what_the_cli_sends() {
 }
 
 #[test]
+fn an_agent_applies_the_limit_on_tcp_responses() {
+    let agent = Agent::start();
+    let server = recording::tcp_echo();
+    for (max_response_bytes, is_ok) in [(3, true), (2, false)] {
+        let tcp = ProtocolConfig::Tcp(TcpProtocolConfig {
+            payload: b"tcp".to_vec(),
+            framing: TcpFraming::LengthPrefixed { width: 4 },
+            max_response_bytes,
+            ..Default::default()
+        });
+        let config = config("tcp", &server, Some(tcp));
+        assert_eq!(agent.start_test(&config), (200, "".into()));
+        let result = agent.finish();
+        let errors = match is_ok {
+            true => 0,
+            false => result["total_requests"].as_u64().unwrap(),
+        };
+        assert_eq!(result["total_errors"], errors, "{result}");
+        assert!(result["total_requests"].as_u64() > Some(0));
+    }
+}
+
+#[test]
 fn unusable_tests_are_refused_and_leave_the_agent_idle() {
     let agent = Agent::start();
     let server = recording::http();

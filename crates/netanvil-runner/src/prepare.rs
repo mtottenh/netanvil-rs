@@ -127,6 +127,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start>
                     tcp.framing.clone(),
                     tcp.expect_response,
                 )
+                .with_response_max_bytes(tcp.max_response_bytes)
                 .with_mode(tcp.mode)
                 .with_request_size_dist(tcp.request_size.clone())
                 .with_response_size_dist(tcp.response_size.clone());

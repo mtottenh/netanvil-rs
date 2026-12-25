@@ -362,11 +362,10 @@ fn latency(ms: Option<f64>) -> String {
 }
 
 fn saturation(result: &StoredTestResult) -> String {
-    let lacks_capacity = |n: &&StoredNodeResult| {
-        let mut signals = n.client_signals.iter();
-        signals.any(|signal| signal.is_lack_of_capacity())
-    };
-    let mut too_busy = result.nodes.iter().filter(lacks_capacity);
+    // Agents that are short of capacity in another way say nothing about the cause of
+    // the drops. If nobody has any, `describe_all` does not blame single workers.
+    let drops = |n: &&StoredNodeResult| n.client_signals.contains(&ClientSignal::Backpressure);
+    let mut too_busy = result.nodes.iter().filter(drops);
     let only_some_workers = too_busy.all(|node| node.only_some_workers_behind == Some(true));
     let client = || ClientSignal::describe_all(&result.client_signals, only_some_workers);
     match result.saturation {
@@ -400,11 +399,12 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let report = |nodes| {
+        let report = |nodes: Vec<StoredNodeResult>| {
+            let signals = nodes.iter().flat_map(|n| n.client_signals.clone());
             let result = StoredTestResult {
+                client_signals: signals.collect(),
                 nodes,
                 saturation: Some(SaturationAssessment::ClientSaturated),
-                client_signals: vec![ClientSignal::Backpressure],
                 ..Default::default()
             };
             result.report().unwrap()
@@ -420,6 +420,20 @@ mod tests {
         // Nor do those of another agent.
         let more = report(vec![node("a", 1), node("b", 0)]);
         assert!(more.contains("add more cores or nodes"), "{more}");
+        // One that drops nothing does not matter for the cause of the drops.
+        let late = || StoredNodeResult {
+            client_signals: vec![ClientSignal::LateStarts],
+            ..node("b", 0)
+        };
+        let other = report(vec![node("a", 1), late()]);
+        assert!(other.contains("only some workers"), "{other}");
+        // Unless there are none. One worker may still have dropped a few requests.
+        let few = StoredNodeResult {
+            client_signals: vec![ClientSignal::LateStarts],
+            ..node("a", 1)
+        };
+        let none = report(vec![few, late()]);
+        assert!(none.contains("add more cores or nodes"), "{none}");
         let both = report(vec![node("a", 3), node("b", 0)]);
         assert!(both.contains("(75.0%), and 2 more\n"), "{both}");
         assert!(both.contains("add more cores or nodes"), "{both}");

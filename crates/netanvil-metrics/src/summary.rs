@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use netanvil_types::{Counts, MetricsSummary, ResponseSignalConfig, SignalValues};
+use netanvil_types::{
+    Counts, LatencyPercentiles, MetricsSummary, ResponseSignalConfig, SignalValues, Waited,
+};
 
 use crate::histogram::{quantile_ns, LatencyHistograms};
 
@@ -16,6 +18,9 @@ pub fn summarize(
 ) -> MetricsSummary {
     let secs = length.as_secs_f64().max(0.001);
     let (response, service) = (&histograms.response_time, &histograms.service_time);
+    // In a window, there are no abandoned requests yet.
+    let waited = Waited::new(counts, 0);
+    let of_all = |q| quantile_ns(response, waited.quantile_of_answered(q).unwrap_or(1.0));
     MetricsSummary {
         total_requests: counts.requests,
         total_errors: counts.errors,
@@ -24,6 +29,11 @@ pub fn summarize(
         latency_p50_ns: quantile_ns(response, 0.50),
         latency_p90_ns: quantile_ns(response, 0.90),
         latency_p99_ns: quantile_ns(response, 0.99),
+        latency_of_all: LatencyPercentiles {
+            p50_ns: of_all(0.50),
+            p90_ns: of_all(0.90),
+            p99_ns: of_all(0.99),
+        },
         service_time_p50_ns: quantile_ns(service, 0.50),
         service_time_p90_ns: quantile_ns(service, 0.90),
         service_time_p99_ns: quantile_ns(service, 0.99),

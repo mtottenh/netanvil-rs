@@ -816,6 +816,31 @@ fn summary_of(report: MetricsSnapshot) -> String {
     netanvil_core::Report::new(&result_of(report)).to_string()
 }
 
+/// Without them, the latencies look better the more requests get no answer.
+#[test]
+fn the_summary_says_how_many_requests_the_latencies_do_not_include() {
+    let mut report = snapshot(1000);
+    let not_included = |summary: &str| -> Vec<u64> {
+        let lines = summary
+            .lines()
+            .filter(|line| line.contains("not included:"));
+        lines
+            .map(|line| line.split_whitespace().nth(2).unwrap().parse().unwrap())
+            .collect()
+    };
+    assert_eq!(not_included(&summary_of(report.clone())), [0; 0]);
+    report.counts.errors = 40;
+    report.counts.client_errors = 30;
+    report.counts.unanswered = 25;
+    report.counts.in_flight_drops = 3;
+    report.abandoned_requests = 2;
+    let summary = summary_of(report.clone());
+    // Neither do the service times.
+    assert_eq!(not_included(&summary), [30, 30], "{summary}");
+    let json = serde_json::to_value(result_of(report)).unwrap();
+    assert_eq!(json["unanswered"], 30, "{json}");
+}
+
 #[test]
 fn the_summary_does_not_blame_the_server_for_the_in_flight_limit_alone() {
     let mut withheld = snapshot(1000);
@@ -888,6 +913,12 @@ fn the_summary_names_a_worker_only_if_it_is_worse_than_the_others() {
     );
     assert!(!summary.contains("add more cores"), "{summary}");
     assert!(line.ends_with(&format!("[{expected}]")), "{line}");
+
+    // It is worse, but the other one does not keep up either.
+    let (summary, _) = summary_with([330, 890]);
+    assert!(summary.contains("Behind others: worker 1"), "{summary}");
+    assert!(summary.contains("add more cores"), "{summary}");
+    assert!(!summary.contains("check what else runs"), "{summary}");
 
     let (summary, line) = summary_with([450, 450]);
     assert!(!summary.contains("Behind others"), "{summary}");

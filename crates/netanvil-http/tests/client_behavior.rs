@@ -580,6 +580,105 @@ fn a_connection_survives_the_cancellation_of_its_waiter() {
     assert_eq!(server.accepted(), 1);
 }
 
+/// The rest of it will never be sent, so waiting for that would only keep the
+/// connection's place under the limit.
+#[test]
+fn the_connection_of_a_request_that_timed_out_while_it_was_sent_is_closed_at_once() {
+    let server = raw_server(|number, mut stream| {
+        if number % 2 == 0 {
+            stream.read_exact(&mut [0; 100_000]).unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+            return;
+        }
+        read_request(&stream);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+    });
+    block_on(async {
+        let mut waits = Vec::new();
+        // The machine may be busy, but not every time.
+        for _ in 0..5 {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                max_connections: 1,
+                ..timeout(300)
+            });
+            let result = send(&executor, endless_upload(server.url())).await;
+            assert!(matches!(result.error, Some(ExecutionError::Timeout)));
+            let start = Instant::now();
+            let _ = send(&executor, get(server.url())).await;
+            waits.push(start.elapsed());
+        }
+        // Connections that end in order may take 250 ms.
+        let shortest = waits.iter().min().unwrap();
+        assert!(*shortest < Duration::from_millis(125), "{waits:?}");
+    });
+}
+
+/// As documented in netanvil-protocols(7).
+#[test]
+fn heads_of_responses_are_limited() {
+    // A header of 16 bytes for each `count`, and one that makes the head `size` bytes long.
+    let head = |count: usize, size: usize| {
+        let start = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n";
+        let more = "x-header: abcd\r\n".repeat(count - 2);
+        let used = start.len() + more.len() + "x: \r\n\r\n".len();
+        let long = "a".repeat(size.saturating_sub(used));
+        format!("{start}{more}x: {long}\r\n\r\n")
+    };
+    for (count, size, is_ok) in [
+        (100, 0, true),
+        (101, 0, false),
+        (3, 400_000, true),
+        (3, 417_792, true),
+        (3, 500_000, false),
+    ] {
+        let response = head(count, size);
+        let sent = response.clone();
+        let server = raw_server(move |_, mut stream| {
+            read_request(&stream);
+            let _ = stream.write_all(sent.as_bytes());
+            let _ = stream.read(&mut [0]);
+        });
+        let result = block_on(async {
+            let executor = HttpExecutor::with_config(timeout(5000));
+            send(&executor, get(server.url())).await
+        });
+        let case = format!(
+            "{count} headers, {} bytes: {:?}",
+            response.len(),
+            result.error
+        );
+        assert_eq!(result.error.is_none(), is_ok, "{case}");
+        if !is_ok {
+            assert!(
+                matches!(result.error, Some(ExecutionError::Http(_))),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// The names, the values and 32 bytes for each header count.
+#[test]
+fn http2_headers_of_responses_are_limited() {
+    for (count, length, is_ok) in [(1, 15_000, true), (200, 1, true), (1, 17_000, false)] {
+        let server = hyper_server(None, move |_| async move {
+            let mut response = Response::new(full(""));
+            for n in 0..count {
+                let name = http::HeaderName::from_bytes(format!("x-{n}").as_bytes()).unwrap();
+                let value = "a".repeat(length).parse().unwrap();
+                response.headers_mut().insert(name, value);
+            }
+            response
+        });
+        let result = block_on(async {
+            let executor = HttpExecutor::with_config(version(HttpVersion::Http2c));
+            send(&executor, get(server.url("http"))).await
+        });
+        let case = format!("{count} of {length}: {:?}", result.error);
+        assert_eq!(result.error.is_none(), is_ok, "{case}");
+    }
+}
+
 #[test]
 fn an_unfinished_response_is_an_error_and_its_connection_is_not_reused() {
     let response = b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhello";

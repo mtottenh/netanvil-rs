@@ -156,6 +156,14 @@ Details of what counts as a failure, and what is counted:
   is one.
 - A response without a length ends with the connection. Over TLS, the server
   must announce that with close_notify, or the response counts as cut off.
+- A server that closes an idle connection may do that just when a request is written
+  to it. The request then counts as "exchange failed". It is not repeated,
+  because the server may have processed it. A test that shows such errors now and
+  then uses its connections less often than the server expects: set the keep-alive
+  timeout of the server to more than the time between two requests on a connection.
+- The head of a response is limited to 100 headers and about 400 KiB with HTTP/1,
+  and to 16 KiB with HTTP/2, where the names, the values and 32 bytes for each header
+  count. A response with more is a failure.
 - A request that an HTTP/2 server did not process, because it ended the
   connection, is sent again on another one, up to 32 times. One that it refuses
   (REFUSED_STREAM) is sent again twice, after 10 and 100 ms, so such a server

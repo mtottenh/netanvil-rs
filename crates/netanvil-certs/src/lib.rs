@@ -63,10 +63,11 @@ pub use user_ca::{Login, UserCa};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("{}: {source}", .path.display())]
+    #[error("{}: {error}", .path.display())]
     Io {
         path: PathBuf,
-        source: std::io::Error,
+        /// Not called `source`, or it would be shown twice.
+        error: std::io::Error,
     },
     /// Nothing is replaced.
     #[error("{} exists already, so nothing was changed", .0.display())]

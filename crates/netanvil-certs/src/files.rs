@@ -477,13 +477,13 @@ pub fn above(path: &Path) -> &Path {
 
 impl Error {
     pub(crate) fn io(path: &Path) -> impl Fn(io::Error) -> Self + use<'_> {
-        move |source| match source.kind() {
+        move |error| match error.kind() {
             io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty => {
                 Self::Exists(path.into())
             }
             _ => Self::Io {
                 path: path.into(),
-                source,
+                error,
             },
         }
     }

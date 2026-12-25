@@ -1911,6 +1911,7 @@ fn a_mistake_changes_nothing() {
     ] {
         let error = user.fail(args, code);
         assert!(error.contains(expected), "{args}: {error}");
+        assert!(error.matches("(os error").count() < 2, "twice: {error}");
         assert!(!error.contains("PRIVATE KEY"), "{args}");
         assert_eq!(user.contents(), before, "{args}");
     }

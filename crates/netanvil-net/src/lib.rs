@@ -46,7 +46,8 @@ pub use attempt::{Attempt, REPLY_STALLED};
 pub use buffer::BufferCache;
 pub use connect::{close_socket, connect, ConnectOptions};
 pub use descriptors::{
-    connection_budget, descriptor_limit, raise_descriptor_limit, socket_budget, MAX_SOCKETS,
+    connection_budget, descriptor_limit, is_out_of_descriptors, raise_descriptor_limit,
+    socket_budget, MAX_SOCKETS,
 };
 pub use error::{classify_connect, classify_io, invalid_request};
 pub use fast_open::{classify_fast_open, fast_open_outcome, was_never_open, write_opening};

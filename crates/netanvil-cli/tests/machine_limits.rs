@@ -118,6 +118,35 @@ fn a_test_without_files_for_connections_is_refused() {
     assert!(server.connections() > 0);
 }
 
+/// Somewhere below that, all of them are in use when the program counts them, and it takes
+/// one more to do so.
+#[test]
+fn a_test_is_refused_however_few_files_are_left() {
+    let _alone = alone();
+    let server = recording::http();
+    let url = format!("http://{}/", server.addr);
+    let load = ["--cores", "8", "--rps", "20", "--duration", "500ms"];
+    let args = [&["test", "--url", &url][..], &load].concat();
+    let mut refused = 0;
+    for files in 6..=16 {
+        // The shell would need some for a redirection.
+        let output = limited(files, "", "off", &args).output().unwrap();
+        let said = String::from_utf8(output.stderr).unwrap();
+        match said.contains("cannot wait for signals") {
+            // It does not come that far.
+            true => assert_eq!(refused, 0, "{files}: {said}"),
+            false => {
+                assert_eq!(output.status.code(), Some(2), "{files}: {said}");
+                let why = "too few open files for 8 workers";
+                assert!(said.contains(why), "{files}: {said}");
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused > 3);
+    assert_eq!(server.connections(), 0);
+}
+
 #[test]
 fn a_warning_is_part_of_the_result() {
     let _alone = alone();

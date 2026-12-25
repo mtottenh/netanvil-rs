@@ -14,6 +14,8 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
+use netanvil_net::is_out_of_descriptors;
+
 /// How long the kernel keeps the port of a connection that this side closed
 /// first. Not configurable.
 pub(crate) const TIME_WAIT: Duration = Duration::from_secs(60);
@@ -101,7 +103,11 @@ impl Machine {
     /// Files that this process has open for good, and how many it may have.
     pub(crate) fn open_files(&self) -> Option<(u64, u64)> {
         let limit = self.open_file_limit?;
-        let open = fs::read_dir(self.root.join("proc/self/fd")).ok()?.flatten();
+        let open = match fs::read_dir(self.root.join("proc/self/fd")) {
+            Ok(open) => open.flatten(),
+            // It takes one more to look.
+            Err(e) => return is_out_of_descriptors(&e).then_some((limit, limit)),
+        };
         let lasting = LazyCell::new(|| self.lasting_sockets());
         let stays_open = open.filter(|entry| {
             // The limit is one for their numbers. A file that was opened before the

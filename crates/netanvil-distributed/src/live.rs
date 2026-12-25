@@ -101,6 +101,10 @@ pub struct News {
 const MOMENTS: usize = 300;
 /// The latest ones have all threads, for somebody who misses a few.
 const WITH_THREADS: usize = 4;
+/// What an agent has said about its threads is news for so many heartbeats. It looks at
+/// whole seconds, so one answer can come just before there is something new. If nobody
+/// watches any more, there are no such answers, and nobody knows how the threads are.
+const THREADS_ARE_NEWS: u32 = 2;
 /// Whoever has not asked for that long does not watch any more.
 const INTEREST: Duration = Duration::from_secs(10);
 /// Agents that get ready or come to an end are asked much more often than that.
@@ -155,6 +159,8 @@ struct Agent {
     figures: Figures,
     signals: Signals,
     threads: Vec<Thread>,
+    /// How many heartbeats ago it told about them.
+    threads_age: u32,
     /// The latest line of its log that is in that of the leader.
     line: Option<u64>,
     /// When it was asked for details the last time.
@@ -270,7 +276,7 @@ impl Live {
             if !details.threads.is_empty() {
                 details.threads.truncate(MOST_THREADS);
                 details.threads.iter_mut().for_each(Thread::make_harmless);
-                agent.threads = details.threads;
+                (agent.threads, agent.threads_age) = (details.threads, 0);
             }
         });
     }
@@ -356,6 +362,8 @@ impl Test {
         };
         if is_heartbeat {
             self.measure(&mut snapshot, agents);
+            let agents = self.agents.values_mut();
+            agents.for_each(|agent| agent.threads_age = agent.threads_age.saturating_add(1));
         }
         // Such a moment has nothing that is not in the next one.
         let is_replaced = match last_phase {
@@ -418,9 +426,10 @@ impl Test {
     /// An agent without its figures.
     fn node(&self, seen: &Seen<'_>) -> Node {
         let known = self.agents.get(&seen.id.0);
-        let is_sending = seen.state == State::Running;
+        let is_news = seen.state == State::Running
+            && known.is_some_and(|agent| agent.threads_age < THREADS_ARE_NEWS);
         let threads = known.map_or(&[][..], |agent| &agent.threads).iter();
-        let threads = threads.map(|thread| match is_sending {
+        let threads = threads.map(|thread| match is_news {
             true => thread.clone(),
             false => at_rest(thread),
         });
@@ -910,6 +919,48 @@ mod tests {
         assert_eq!(new(&live, end.number), []);
     }
 
+    /// Otherwise a worker that was late when somebody left would be so for whoever comes
+    /// next, and all the time between.
+    #[tokio::test(start_paused = true)]
+    async fn threads_that_nobody_asks_about_are_not_known() {
+        let live = live();
+        let mut agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        let mut heartbeat = |tells: bool| {
+            if tells {
+                let cause = Some(Cause::NoTimeLeft);
+                let threads = vec![Thread { cause, ..worker(0) }];
+                let lines = Vec::new();
+                live.take(&NodeId("one".into()), Details { threads, lines });
+            }
+            agents.report(0, 100, 10);
+            agents.heartbeat(&live);
+        };
+        for tells in [true, false, true, false, false, false, true] {
+            heartbeat(tells);
+        }
+        let question = Question {
+            agent: Some("one".into()),
+            ..Default::default()
+        };
+        let snapshots = live.look(&id(), &question).snapshots;
+        let is_known = snapshots.iter().map(|now| {
+            let one = &now.nodes[0];
+            let threads = one.threads.iter();
+            let known = threads
+                .clone()
+                .filter(|thread| thread.cause.is_some())
+                .count();
+            let busy = one.busy.iter().flatten().count();
+            assert_eq!((busy, one.busy.len()), (known, 1), "{one:?}");
+            // Which threads there are is known all the time.
+            assert!(threads.len() == 1 || now.number < 4);
+            known == 1
+        });
+        let expected = [true, true, true, true, false, false, true];
+        assert_eq!(is_known.collect::<Vec<_>>(), expected);
+    }
+
     /// Nobody waits for the beginning of such a test.
     #[tokio::test(start_paused = true)]
     async fn a_test_that_never_began_is_over_too() {
@@ -1238,16 +1289,16 @@ mod tests {
             cause: Some(Cause::NoTimeLeft),
             ..worker(1)
         };
-        for name in ["one", "two"] {
-            let details = Details {
-                threads: vec![worker(0), in_trouble.clone()],
-                lines: vec![],
-            };
-            live.take(&NodeId(name.into()), details);
-        }
-        // No news is no reason to forget them.
-        live.take(&NodeId("one".into()), Details::default());
-        for _ in 0..10 {
+        for n in 0..10 {
+            for name in ["one", "two"] {
+                // No news is no reason to forget them.
+                let threads = match n % 2 {
+                    0 => vec![worker(0), in_trouble.clone()],
+                    _ => vec![],
+                };
+                let lines = vec![];
+                live.take(&NodeId(name.into()), Details { threads, lines });
+            }
             agents.heartbeat(&live);
         }
         let question = Question {

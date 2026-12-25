@@ -316,8 +316,7 @@ impl Page<'_> {
             return (Word::Late, text);
         }
         let about = &app.model.about;
-        let is_slow = app.problems().iter().any(|p| p.word() == Word::Slow);
-        let unsent = may_be_unsent(about, app.back_from_here(), &app.place, is_slow);
+        let unsent = self.may_be_unsent();
         let at_most = unsent.map_or("", |_| "at most ");
         let mut text = format!("{at_most}{} of {} requests/s", width(sent), width(asked));
         if is_part {
@@ -362,6 +361,13 @@ impl Page<'_> {
         (word, text)
     }
 
+    /// Why nobody knows how many of the requests were sent, if that is so.
+    fn may_be_unsent(&self) -> Option<&'static str> {
+        let app = self.app;
+        let is_slow = app.problems().iter().any(|p| p.word() == Word::Slow);
+        may_be_unsent(&app.model.about, app.back_from_here(), &app.place, is_slow)
+    }
+
     fn target(&self) -> (Word, String) {
         let app = self.app;
         if let Some((problem, more)) = self.first_of(Side::Target) {
@@ -403,7 +409,9 @@ impl Page<'_> {
             let got = fmt::known(f.sent, |sent| fmt::rate(sent, 11));
             let usage = usage(app.back_from_here(), &app.place);
             let Some(time) = usage.map(|usage| fmt::ms(Some(usage.time()))) else {
-                let text = format!("gets {got}/s, {fails}. How long it needs is not known");
+                let at_most = self.may_be_unsent().map_or("", |_| "at most ");
+                let text =
+                    format!("gets {at_most}{got}/s, {fails}. How long it needs is not known");
                 return (Word::Unknown, text);
             };
             // Not from the start, because that is where they wait.

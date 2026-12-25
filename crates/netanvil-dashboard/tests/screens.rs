@@ -246,6 +246,40 @@ fn the_load_is_not_ok_if_nobody_knows_what_was_sent() {
     );
 }
 
+/// The client gives up requests that wait for a socket for too long, and also those that
+/// have one but no answer, if others need it.
+#[test]
+fn a_target_does_not_get_what_waits_for_a_socket() {
+    let first_lines = |given_up: f64| {
+        let mut app = with("fine", |now| {
+            now.nodes.truncate(1);
+            now.control = None;
+            let failed = Failed {
+                per_sec: given_up,
+                total: 1_000,
+            };
+            for figures in [&mut now.figures, &mut now.nodes[0].figures] {
+                (figures.asked, figures.sent) = (Some(200.0), Some(200.0));
+                (figures.done, figures.busy_connections) = (Some(200.0), None);
+                (figures.in_flight, figures.waiting) = (Some(340), Some(290));
+                figures.failed = Some([(Kind::FailedHere, failed)].into_iter().collect());
+            }
+        });
+        app.model.about.needs = Needs::UdpSocket;
+        lines(&mut app, &[" Load", " Target"])
+    };
+    assert_eq!(
+        first_lines(150.0),
+        " Load     ?      at most 200 of 200 requests/s, as some end unsent\n \
+         Target   ?      gets at most 200/s, none fail. How long it needs is not known"
+    );
+    assert_eq!(
+        first_lines(0.0),
+        " Load     ok     200 of 200 requests/s\n \
+         Target   ?      gets 200/s, none fail. How long it needs is not known"
+    );
+}
+
 /// How many requests wait for a stream of HTTP/2 is not known, and that they do makes the
 /// target look slow.
 #[test]

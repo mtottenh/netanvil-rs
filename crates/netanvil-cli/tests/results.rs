@@ -331,7 +331,14 @@ fn everything_that_runs_a_test_has_the_same_metrics() {
         names.iter().filter(is_own).cloned().collect()
     };
     let own = ["netanvil_node_", "netanvil_active_nodes "];
-    assert!(leader.iter().any(|name| name.starts_with(own[0])));
+    // Without values, a name is missing.
+    for name in [
+        "requests_total counter",
+        "certificate_end_timestamp_seconds gauge",
+    ] {
+        let name = format!("{}{name}", own[0]);
+        assert!(leader.contains(&name), "{name} is not in {leader:?}");
+    }
     assert_eq!(without(&leader, &own), of_test);
     // Its rate is that of the leader.
     let arbiter = ["netanvil_arbiter_"];

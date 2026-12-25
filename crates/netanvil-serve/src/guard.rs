@@ -42,9 +42,10 @@ pub(crate) struct Peer {
 
 impl Peer {
     /// Whether there is room for this connection. Somebody who may do nothing here
-    /// takes no place from others.
+    /// needs none.
     pub fn has_room(&self, limits: &Limits) -> bool {
-        self.client.is_nobody() || self.place.prove(self.client.comes_first(), limits)
+        let holder = self.client.holder();
+        holder.is_none_or(|holder| self.place.prove(holder, limits))
     }
 }
 

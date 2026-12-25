@@ -1190,7 +1190,7 @@ the service only sees its certificate, and all its users can do the same.
 
 | What | Limit |
 |------|-------|
-| Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, whoever controls everything there, which is a leader at an agent and an operator at a leader or test, takes the place of somebody who does not. Any other client gets status 503. A certificate that is accepted counts from the end of the handshake |
+| Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, another one makes room for the new one as described below, or the new client gets status 503. A certificate that is accepted counts from the end of the handshake |
 | Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, a random one of them has to make room for the new one |
 | Head of a request | 16 KiB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
@@ -1203,6 +1203,20 @@ through with a probability of about e^(-r·t/n). A TLS handshake takes several r
 trips. With 4096 places and *t* = 100 ms, that is 98% at 1000 connections per second,
 30% at 50,000. A client behind the same address as the attacker has only a quarter of
 the places. Connections that are already proven stay open.
+
+With one certificate, somebody keeps at most 32 connections when others need a place.
+A client that has proven who it is and finds none, or none for its address, takes that
+of another one, for which the service looks in this order:
+
+1. of the certificate with the most connections, if it has more than 32 and more than
+   the certificate of the new client;
+2. of somebody who does not control everything there, if the new client does, which is
+   a leader at an agent and an operator at a leader or test, and has fewer than 32;
+3. of the certificate with the most connections among those that are equal to the new
+   client in this respect, if it has more than that client.
+
+So nobody can keep all others out with one certificate, and clients that only look at
+something never keep out those who control it.
 
 At most 128 connections wait until they are accepted. More would let more clients in
 during a flood, but later: each would wait for as long as the service needs for all

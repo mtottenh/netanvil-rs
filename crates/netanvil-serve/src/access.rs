@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::guard::Peer;
+use crate::limits::Holder;
 use crate::{Kind, Mark, Name, Permission, Refused, Serial};
 
 /// What a service is.
@@ -196,9 +197,14 @@ impl Client {
         self.can(|p| !p.only_reads())
     }
 
-    /// Whether others have to make room for it.
-    pub fn comes_first(&self) -> bool {
-        self.can(Permission::controls_everything)
+    /// Who takes a place with this connection. Somebody who may do nothing here takes none
+    /// from others.
+    pub fn holder(&self) -> Option<Holder> {
+        let caller = self.caller.as_ref().ok().filter(|_| !self.is_nobody())?;
+        Some(Holder {
+            id: caller.who.serial.to_string(),
+            comes_first: self.can(Permission::controls_everything),
+        })
     }
 
     fn can(&self, is_that: impl Fn(Permission) -> bool) -> bool {
@@ -478,7 +484,8 @@ mod tests {
                 let client = rules.client(ADDRESS, vec![certificate]);
                 let reads = client.may(Permission::ReadMetrics);
                 assert_eq!(client.is_nobody(), !reads, "{port:?} {kind}");
-                assert!(!client.can_change() && !client.comes_first());
+                assert!(!client.can_change());
+                assert!(client.holder().is_none_or(|holder| !holder.comes_first));
                 let expected = match kind {
                     Kind::Metrics => true,
                     Kind::Viewer | Kind::Operator => port != Port::Agent,

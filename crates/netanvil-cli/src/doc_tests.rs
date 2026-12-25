@@ -1680,9 +1680,22 @@ fn limits_of_services() -> Vec<Place> {
         HealthPort::TIMEOUT.as_secs(),
         HealthPort::MAX_HEAD_BYTES / 1024
     );
+    let kept = Service::KEPT_CONNECTIONS_PER_CERTIFICATE;
     places.extend(
         [
             ("**Health.**", probes),
+            (
+                "With one certificate, somebody keeps",
+                format!("at most {kept} connections"),
+            ),
+            (
+                "1. of the certificate with the most connections",
+                format!("more than {kept} and more than"),
+            ),
+            (
+                "1. of the certificate with the most connections",
+                format!("fewer than {kept};"),
+            ),
             (
                 "So connections that somebody opens",
                 format!("With {unproven} places"),

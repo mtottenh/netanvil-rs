@@ -186,6 +186,9 @@ impl Service {
     /// be.
     pub const MAX_CONNECTIONS_PER_CLIENT: usize = 64;
 
+    /// As many with the same certificate stay open when somebody else finds no place.
+    pub const KEPT_CONNECTIONS_PER_CERTIFICATE: usize = 32;
+
     /// Connections of all others, if the process may open enough files. They do not
     /// take places from those who have proven it.
     pub const MAX_UNPROVEN_CONNECTIONS: usize = 4096;

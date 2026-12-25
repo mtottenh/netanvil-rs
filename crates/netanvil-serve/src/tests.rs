@@ -251,11 +251,14 @@ type Connection = StreamOwned<ClientConnection, TcpStream>;
 
 /// The handshake begins when something is sent.
 fn connect(addr: SocketAddr, kind: Option<&str>) -> Connection {
+    connect_with(addr, CA.client_config(kind).into())
+}
+
+fn connect_with(addr: SocketAddr, config: Arc<ClientConfig>) -> Connection {
     let stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
-    let config = CA.client_config(kind).into();
     let connection = ClientConnection::new(config, "localhost".try_into().unwrap());
     StreamOwned::new(connection.unwrap(), stream)
 }
@@ -1153,6 +1156,39 @@ fn there_is_always_a_place_for_whoever_controls_everything() {
             assert_eq!(found, expected, "{port:?}: {next} after {there}");
         }
     }
+}
+
+/// Somebody who has the key of a leader cannot keep the others away from an agent, who may
+/// have come to say that this key does not count any more.
+#[test]
+fn nobody_keeps_others_out_with_one_certificate() {
+    let addr = start(bind(Port::Agent), |s| {
+        s.guard.limits.connections = 5;
+        s.guard.limits.kept_per_holder = 3;
+    });
+    let drive = "POST /drive HTTP/1.1\r\nHost: x\r\n\r\n";
+    let see = "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n";
+    let config = Arc::new(CA.client_config(Some(LEADER)));
+    let mut all: Vec<_> = (0..5).map(|_| connect_with(addr, config.clone())).collect();
+    let mut answers = |request: &str, expected: usize| {
+        let answers = all.iter_mut().filter_map(|stream| ask(stream, request));
+        let answers: Vec<_> = answers.collect();
+        assert_eq!(answers.len(), expected);
+        assert!(answers.iter().all(|answer| answer.contains(" 200 ")));
+    };
+    answers(drive, 5);
+    let mut others = Vec::new();
+    for (kind, request, left) in [(LEADER, drive, 4), (METRICS, see, 3)] {
+        let mut other = connect(addr, Some(kind));
+        assert!(ask(&mut other, request).unwrap().contains(" 200 "));
+        answers(drive, left);
+        others.push(other);
+    }
+    // It does not get them back.
+    let answer = ask(&mut connect_with(addr, config), drive).unwrap();
+    assert!(answer.contains(" 503 "), "{answer}");
+    assert!(ask(&mut others[0], drive).unwrap().contains(" 200 "));
+    assert!(ask(&mut others[1], see).is_some());
 }
 
 /// The same certificate may be worth a lot elsewhere.

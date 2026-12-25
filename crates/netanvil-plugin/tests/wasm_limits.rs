@@ -238,6 +238,7 @@ fn a_failed_callback_is_reported_once_by_the_next_generate() {
     assert_eq!(url(&mut generator).unwrap(), "http://a/1");
 
     let mut generator = load(&module(&[("update", LOOP)], "")).unwrap();
+    assert!(generator.target_changes().check().is_ok());
     generator.update_targets(vec!["http://new/".to_string()].into());
     let error = url(&mut generator).unwrap_err();
     assert!(error.contains("update_targets() took longer"), "{error}");

@@ -398,6 +398,27 @@ fn a_failed_callback_is_reported_once_by_the_next_generate() {
     assert!(url(&mut generator).is_ok());
 }
 
+/// It may define the function at any time.
+#[test]
+fn new_targets_are_taken_unless_the_script_cannot_see_them() {
+    let generate = "function generate(ctx) return { url = 'http://a/' } end";
+    for (script, taken) in [
+        (generate.to_string(), false),
+        (format!("{generate} function update_targets(t) end"), true),
+        (
+            format!("{generate} function init() update_targets = function(t) end end"),
+            true,
+        ),
+        (
+            "function generate(ctx) update_targets = print return { url = 'http://a/' } end".into(),
+            true,
+        ),
+    ] {
+        let changes = load(&script).unwrap().target_changes();
+        assert_eq!(changes.check().is_ok(), taken, "{script}");
+    }
+}
+
 #[test]
 fn memory_is_limited() {
     let hoards = [
@@ -800,7 +821,7 @@ fn responses_arrive_as_the_script_asked() {
         "function generate() end function on_response() end
         function response_config() return { body = 'yes' } end"
     )
-    .contains("'body' must be a boolean"));
+    .contains("'body' must be a boolean or \"bytes\""));
 }
 
 /// The functions that the sandbox replaces work like the originals.

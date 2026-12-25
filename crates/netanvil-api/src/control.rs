@@ -297,6 +297,9 @@ async fn put_targets<C: Controls>(
     JsonBody(request): JsonBody<UpdateTargetsRequest>,
 ) -> Answer<ApiResponse> {
     let test = controls.test(Purpose::Change)?;
+    // Whoever executes the command could only ignore it.
+    let changes = test.shown.target_changes().ok_or_else(not_started)?;
+    changes.check().map_err(Refused::conflict)?;
     let targets = resolve(protocol_of(&test)?, request.targets).await?;
     // The lookup may have taken longer than the test.
     controls.test(Purpose::Change)?;
@@ -371,6 +374,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
+    use netanvil_types::target::TargetChanges;
+
     use super::*;
 
     #[tokio::test]
@@ -413,10 +418,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_targets_are_refused_unless_the_test_takes_them() {
+        #[derive(Clone)]
+        struct Runs(RunningTest);
+        impl Controls for Runs {
+            fn test(&self, _: Purpose) -> Result<RunningTest, Refused> {
+                Ok(self.0.clone())
+            }
+            fn shown(&self) -> SharedState {
+                self.0.shown.clone()
+            }
+            fn stop(&self) -> Result<(), Refused> {
+                unreachable!()
+            }
+        }
+        let (commands, received) = flume::unbounded();
+        let shown = SharedState::new();
+        shown.set_test(&Default::default());
+        let put = || {
+            let targets = vec!["http://localhost/".into()];
+            let shown = shown.clone();
+            let commands = commands.clone();
+            let request = JsonBody(UpdateTargetsRequest { targets });
+            put_targets(State(Runs(RunningTest { shown, commands })), request)
+        };
+        let refused = put().await.unwrap_err();
+        assert_eq!(refused.status, StatusCode::CONFLICT, "still loading");
+        shown.set_target_changes(TargetChanges::Refused("fixed"));
+        let refused = put().await.unwrap_err();
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert!(received.is_empty());
+        shown.set_target_changes(TargetChanges::Taken);
+        assert!(put().await.is_ok());
+        assert_eq!(received.len(), 1);
+        // That was the answer of this test, and the next one is loading.
+        shown.set_test(&Default::default());
+        let refused = put().await.unwrap_err();
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
     async fn new_targets_are_not_for_a_test_that_ends_during_the_lookup() {
         let (commands, received) = flume::unbounded();
         let shown = SharedState::new();
         shown.set_test(&Default::default());
+        shown.set_target_changes(TargetChanges::Taken);
         let controls = EndsSoon {
             test: RunningTest { shown, commands },
             was_looked_at: Arc::default(),

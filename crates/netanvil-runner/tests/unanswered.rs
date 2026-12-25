@@ -567,14 +567,26 @@ fn ipv6_targets_are_reached() {
 /// Handles datagrams by `behaviour`: `None` drops one, otherwise the answer is
 /// sent after that time. All have to take equally long.
 fn udp_server(behaviour: impl Fn(Duration) -> Option<Duration> + Send + 'static) -> SocketAddr {
+    punctual_udp_server(behaviour, Duration::MAX).0
+}
+
+/// The same, and how many replies it sent this much later than it was told to,
+/// because it got no processor.
+fn punctual_udp_server(
+    behaviour: impl Fn(Duration) -> Option<Duration> + Send + 'static,
+    tolerance: Duration,
+) -> (SocketAddr, Arc<AtomicU64>) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
     let replies = socket.try_clone().unwrap();
     let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>, SocketAddr)>();
+    let late = Arc::new(AtomicU64::new(0));
+    let count = late.clone();
     std::thread::spawn(move || {
         for (due, reply, peer) in rx {
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
             let _ = replies.send_to(&reply, peer);
+            count.fetch_add((due.elapsed() >= tolerance).into(), SeqCst);
         }
     });
     std::thread::spawn(move || {
@@ -593,7 +605,7 @@ fn udp_server(behaviour: impl Fn(Duration) -> Option<Duration> + Send + 'static)
             tx.send((now + delay, buf[..len].to_vec(), peer)).unwrap();
         }
     });
-    addr
+    (addr, late)
 }
 
 /// Everything in flight is lost, up to the limit. The requests that wait for
@@ -697,7 +709,10 @@ fn a_backlog_that_is_not_sent_is_not_blamed_on_the_server() {
 /// sockets for a third of the requests only.
 #[test]
 fn a_lack_of_sockets_is_not_blamed_on_the_server() {
-    let addr = udp_server(|_| Some(Duration::from_millis(150)));
+    // A request that is sent has more than 175 ms left for the reply. If it got
+    // none, the server was held up for longer than the difference.
+    let delay = Duration::from_millis(150);
+    let (addr, late) = punctual_udp_server(move |_| Some(delay), Duration::from_millis(25));
     let result = result_of(TestConfig {
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 200.0 },
@@ -712,8 +727,11 @@ fn a_lack_of_sockets_is_not_blamed_on_the_server() {
         )
     });
     assert!(result.total_errors > 200, "{}", result.total_errors);
-    assert_eq!(result.client_errors, result.total_errors);
-    assert_eq!(result.packets_lost, 0);
+    // None, unless the machine is so busy that the server really was too late.
+    let blamed = result.total_errors - result.client_errors;
+    let late = late.load(SeqCst);
+    assert!(blamed <= late, "{blamed} timeouts, {late} late replies");
+    assert_eq!(result.packets_lost, blamed);
     assert_eq!(
         result.saturation.assessment,
         SaturationAssessment::ClientSaturated,

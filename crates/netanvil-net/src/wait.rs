@@ -350,6 +350,28 @@ mod tests {
         }
     }
 
+    /// [`ReplyTimes::has_lost`] is stricter if nothing was known.
+    #[test]
+    fn it_is_noted_whether_the_time_was_known_to_be_enough() {
+        type Rule = fn(&ConnectionWait, &Rc<ReplyTimes>) -> bool;
+        let ends: Rule = |wait, replies| wait.ends(replies).is_ok();
+        for passes in [ends, ConnectionWait::can_be_answered] {
+            let replies = Rc::<ReplyTimes>::default();
+            // It may have to wait more than once.
+            let wait = wait(100 * MS, Duration::ZERO);
+            assert!(passes(&wait, &replies));
+            assert!(!wait.had_enough_time.get());
+            for _ in 0..3 {
+                std::thread::sleep(10 * MS);
+                over(&replies, 10 * MS, None);
+            }
+            assert!(passes(&wait, &replies));
+            assert!(wait.had_enough_time.get());
+            assert!(passes(&wait, &Rc::default()));
+            assert!(!wait.had_enough_time.get());
+        }
+    }
+
     /// Before others that had the whole timeout could have been answered, the
     /// client may be to blame. Afterwards it is not, not even for a request that
     /// never got a connection, as the target kept all of them busy.

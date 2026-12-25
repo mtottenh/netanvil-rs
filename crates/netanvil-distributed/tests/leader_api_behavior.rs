@@ -233,12 +233,18 @@ fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
     assert!(!error.contains("c2VjcmV0"), "{error}");
     let (reason, new) = error.split_once("current format: ").unwrap();
     assert!(reason.contains("release 0.1.36 and older"), "{error}");
-    let new: serde_json::Value = serde_json::from_str(new).unwrap();
+    let mut new: serde_json::Value = serde_json::from_str(new).unwrap();
     assert_eq!(
         (&new["cores"], &new["error_threshold"]),
         (&3.into(), &500.into())
     );
+    // What was left out has to be filled in, or it would be sent like this.
+    let (status, answer) = post(&addr, "/tests", &new.to_string());
+    assert_eq!(status, 400, "{answer}");
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("headers has"), "{error}");
     assert!(state.queue.list().is_empty());
+    new["headers"][0][1] = "c2VjcmV0".into();
     let (status, answer) = post(&addr, "/tests", &new.to_string());
     assert_eq!(status, 200, "{answer}");
 

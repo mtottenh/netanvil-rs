@@ -83,7 +83,8 @@ pub struct ExecutionResult {
     pub dispatch_time: Instant,
     pub timing: TimingBreakdown,
     /// The target's own verdict in terms of its protocol: an HTTP status, a DNS
-    /// response code, 0 to 2 for Redis. Only for scripts and the event log;
+    /// response code, 0 to 2 for Redis (success, null, error). None for TCP and
+    /// UDP, which have no such thing. Only for scripts and the event log;
     /// everything else uses the [`outcome`](Self::outcome).
     pub status: Option<u16>,
     /// Bytes sent to the target, also if the request failed. Includes what the
@@ -96,8 +97,10 @@ pub struct ExecutionResult {
     /// Response headers, populated when capture_headers is enabled on the executor.
     /// Each entry is (header_name, header_value).
     pub response_headers: Option<Vec<(String, String)>>,
-    /// Response body bytes, populated when capture_body is enabled on the executor.
-    /// Only captured for a configurable percentage of requests.
+    /// Content of the response, if the executor was told to keep it and a complete
+    /// one arrived. The body for HTTP; the message without framing for TCP, and
+    /// without our sequence number for UDP; the DNS message; the reply as it is on
+    /// the wire for Redis. Never only a part of it.
     /// Uses `bytes::Bytes` for zero-copy sharing (reference-counted, no memcpy).
     pub response_body: Option<Bytes>,
 }

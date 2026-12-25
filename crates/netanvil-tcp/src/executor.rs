@@ -46,6 +46,8 @@ pub struct TcpConfig {
     pub idle_timeout: Option<Duration>,
     pub policy: ConnectionPolicy,
     pub connect: ConnectOptions,
+    /// Put the content of responses into the results. Costs a copy of each.
+    pub keep_response_bodies: bool,
 }
 
 impl Default for TcpConfig {
@@ -57,6 +59,7 @@ impl Default for TcpConfig {
             idle_timeout: None,
             policy: ConnectionPolicy::KeepAlive,
             connect: ConnectOptions::default(),
+            keep_response_bodies: false,
         }
     }
 }
@@ -93,6 +96,7 @@ impl Default for TcpConfig {
 pub struct TcpExecutor {
     request_timeout: Duration,
     connect: ConnectOptions,
+    keep_response_bodies: bool,
     reuse: ReusePolicy,
     pool: Pool<Agreement, TcpConn>,
     /// Sizes seen in RR mode so far; `None` before the first request.
@@ -135,6 +139,7 @@ impl TcpExecutor {
         Self {
             request_timeout: config.request_timeout,
             connect: config.connect,
+            keep_response_bodies: config.keep_response_bodies,
             reuse: ReusePolicy::new(config.policy),
             pool: Pool::new(PoolConfig {
                 max_connections: config.max_connections,
@@ -206,7 +211,8 @@ impl TcpExecutor {
             if first && per_request_sizes {
                 expect_sizes_ack(stream, inbound, attempt).await?;
             }
-            receive(stream, inbound, spec, to_write, attempt).await
+            let body = self.keep_response_bodies.then(Vec::new);
+            receive(stream, inbound, spec, to_write, attempt, body).await
         };
         let (buf, ()) = if concurrent {
             attempt.write_started();
@@ -348,13 +354,15 @@ fn append_payload(
 }
 
 /// Receive what `spec` expects back. `written` is the size of the request on
-/// the wire.
+/// the wire. If there is a `body`, the content of the reply is collected in it
+/// and becomes part of the result, unless the mode has no replies.
 async fn receive(
     stream: &compio::net::TcpStream,
     inbound: &mut Inbound,
     spec: &TcpRequestSpec,
     written: usize,
     attempt: &Attempt,
+    mut body: Option<Vec<u8>>,
 ) -> Result<(), ExecutionError> {
     let reader = match inbound {
         Inbound::Drained(drain) => {
@@ -378,24 +386,28 @@ async fn receive(
     // which counts there.
     let is_endless = spec.mode == TcpTestMode::Source;
     let mut stream = Metered::new(stream, (!is_endless).then_some(attempt));
+    let mut collect = |part: &[u8]| {
+        if let Some(body) = &mut body {
+            body.extend_from_slice(part);
+        }
+    };
     let read = async {
         if reader.buffered().is_empty() {
             reader.fill(&mut stream, expected).await?;
         }
         attempt.first_byte();
         if spec.mode != TcpTestMode::Echo {
-            let progress = |n| {
-                if is_endless {
-                    attempt.received(n as u64);
-                }
+            let consumed = |part: &[u8]| match is_endless {
+                true => attempt.received(part.len() as u64),
+                false => collect(part),
             };
-            return reader.skip(&mut stream, expected, progress).await;
+            return reader.skip(&mut stream, expected, consumed).await;
         }
         let max = spec.response_max_bytes;
         let raw = matches!(spec.framing, TcpFraming::Raw);
         attempt.framed_reply(raw.then_some(expected as u64), mismatch_hint(&spec.framing));
         let incomplete = raw && reader.buffered().len() < expected;
-        let read = framing::read_framed(&mut stream, reader, &spec.framing, written, max);
+        let read = framing::read_framed(&mut stream, reader, &spec.framing, written, max, collect);
         if incomplete {
             warn_if_stalled(read, expected, attempt).await
         } else {
@@ -425,6 +437,9 @@ async fn receive(
             reader.buffered().len(),
             attempt.bytes_received() - reader.buffered().len() as u64,
         )));
+    }
+    if let Some(body) = body.filter(|_| !is_endless) {
+        attempt.body(body);
     }
     Ok(())
 }

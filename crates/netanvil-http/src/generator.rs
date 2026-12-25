@@ -1,7 +1,7 @@
 //! Built-in HTTP request generator.
 
 use bytes::Bytes;
-use netanvil_types::target::Targets;
+use netanvil_types::target::{TargetChanges, Targets};
 use netanvil_types::{GenerateError, HttpRequestSpec, RequestContext, RequestGenerator};
 
 /// Simple request generator that round-robins through configured URLs.
@@ -56,6 +56,10 @@ impl RequestGenerator for SimpleGenerator {
             self.targets = normalize(targets.into_names());
             self.index = 0;
         }
+    }
+
+    fn target_changes(&self) -> TargetChanges {
+        TargetChanges::Taken
     }
 }
 

@@ -106,6 +106,11 @@ impl RequestGenerator for ApiWorkloadGenerator {
             self.base_url = url;
         }
     }
+
+    // Without this, `PUT /targets` would be refused.
+    fn target_changes(&self) -> netanvil_types::target::TargetChanges {
+        netanvil_types::target::TargetChanges::Taken
+    }
 }
 
 // ---------------------------------------------------------------------------

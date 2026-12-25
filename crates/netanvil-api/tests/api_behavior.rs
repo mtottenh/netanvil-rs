@@ -134,6 +134,7 @@ fn with_api_test(
 
     // As the CLI does.
     shared_state.set_test(&config);
+    shared_state.set_target_changes(netanvil_types::target::TargetChanges::Taken);
     let progress_state = shared_state.clone();
     let _ = connected(http_test(config), test)
         .on_progress(move |update| progress_state.update_from_progress(update))

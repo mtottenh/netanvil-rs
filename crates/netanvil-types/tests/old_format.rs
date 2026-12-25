@@ -311,6 +311,165 @@ fn old_gains_in_a_request_are_never_taken_for_new_ones() {
     }
 }
 
+/// 0.1.36 took these beside gains of one's own, which it ignored.
+#[test]
+fn settings_of_the_tuning_are_kept_beside_old_gains() {
+    let gains = |duration| json!({"kp": 0.1, "ki": 0.2, "kd": 0.3, "autotune_duration": duration, "smoothing": 0.5});
+    let expected = json!({"autotune_duration": "5s", "smoothing": 0.5});
+    let [tagged, _] = with_gains(gains(json!("5s")), json!({"tracking_gain": 0.5}));
+    let [_, other] = with_gains(gains(json!({"secs": 5, "nanos": 0})), json!({}));
+    for old in [tagged.clone(), other] {
+        let (_, shown) = shown_rate(&old);
+        assert_eq!(shown["constraints"][0]["gains"], expected);
+    }
+    assert_eq!(gains_of(&read_rate(&tagged).unwrap()), expected);
+}
+
+/// The reason, and what is shown.
+fn shown_rate(old: &Value) -> (String, Value) {
+    let explanation = explain_rate(old).unwrap();
+    let (reason, shown) = explanation.split_once("current format: ").unwrap();
+    (reason.to_owned(), serde_json::from_str(shown).unwrap())
+}
+
+#[test]
+fn a_proportional_gain_alone_is_explained_in_the_old_format() {
+    let [tagged, old] = with_gains(json!({"kp": 0.1}), json!({}));
+    let (reason, shown) = shown_rate(&old);
+    assert!(reason.contains("other units"), "{reason}");
+    let automatic = to_json(&GainsConfig::default());
+    assert_eq!(shown["constraints"][0]["gains"], automatic);
+    // This is a mistake in the current one, about which serde says what is missing.
+    assert_eq!(explain_rate(&tagged), None);
+}
+
+#[test]
+fn what_an_old_test_did_by_default_is_written_out() {
+    let (stored, start) = written_by_0_1_36();
+    let shown = |old: &Value| -> Value {
+        let explanation = explain_test(old).unwrap();
+        let (_, shown) = explanation.split_once("current format: ").unwrap();
+        serde_json::from_str(shown).unwrap()
+    };
+    for name in ["udp", "dns", "http"] {
+        let mut old = stored[name]["spec"].clone();
+        old.as_object_mut().unwrap().remove("timeout");
+        assert_eq!(shown(&old)["timeout"], "30s", "{name}");
+    }
+    // Somebody has chosen the default of today.
+    let mut chosen = written_by_8caa32d()["udp"].clone();
+    chosen["timeout"] = Value::Null;
+    assert_eq!(shown(&chosen)["timeout"], Value::Null);
+
+    let missing = |given: Option<&str>| {
+        let mut metric = json!({"name": "load"});
+        if let Some(given) = given {
+            metric["on_missing"] = given.into();
+        }
+        for (test, form) in [(&stored["http"]["spec"], 0), (&start["http"], 1)] {
+            let old = with_gains(json!({}), json!({"metric": metric}))[form].clone();
+            let mut test = test.clone();
+            test["rate"] = old.clone();
+            let expected = given.unwrap_or("Ignore");
+            let metric = &shown(&test)["rate"]["constraints"][0]["metric"];
+            assert_eq!(metric["on_missing"], expected);
+            if form == 1 {
+                let (_, rate) = shown_rate(&old);
+                assert_eq!(rate["constraints"][0]["metric"], *metric);
+            }
+        }
+    };
+    missing(None);
+    missing(Some("Hold"));
+}
+
+/// serde says that something is there twice, or that it must not be `null`. Neither
+/// makes it an old test, and which of two values counts is not for us to say.
+#[test]
+fn a_mistake_in_the_current_format_does_not_make_it_old() {
+    let test = r#"{"targets": ["http://a/"], "duration": "5s", "duration": "6s",
+        "rate": {"type": "Static", "rps": 1}}"#;
+    let error = serde_json::from_str::<TestConfig>(test).unwrap_err();
+    assert!(error.to_string().contains("duplicate field"), "{error}");
+    assert_eq!(explain_test(&serde_json::from_str(test).unwrap()), None);
+
+    let mut with_null = to_json(&TestConfig::default());
+    for (option, null) in [
+        ("method", Value::Null),
+        ("connections", json!({"connect_timeout": null})),
+    ] {
+        with_null[option] = null;
+        assert!(serde_json::from_value::<TestConfig>(with_null.clone()).is_err());
+        assert_eq!(explain_test(&with_null), None, "{option}");
+    }
+    let minimal = json!({"targets": ["http://a/"], "duration": "5s", "method": null,
+        "rate": {"type": "Static", "rps": 1}});
+    assert_eq!(explain_test(&minimal), None);
+    let rate = r#"{"type": "Static", "rps": 1, "rps": 2}"#;
+    assert!(serde_json::from_str::<RateConfig>(rate).is_err());
+    assert_eq!(explain_rate(&serde_json::from_str(rate).unwrap()), None);
+}
+
+#[test]
+fn every_duration_of_a_rate_is_translated() {
+    let old = json!({"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 9.0}, "constraints": [],
+        "warmup": {"rps": 2.0, "duration": {"secs": 1, "nanos": 0}},
+        "cooldown": {"feedback_delay": {"secs": 2, "nanos": 500_000_000}},
+        "floor": {"window": {"secs": 3, "nanos": 0}}}});
+    let rate = to_json(&read_rate(&old).unwrap());
+    assert_eq!(rate["warmup"]["duration"], "1s");
+    assert_eq!(rate["cooldown"]["feedback_delay"], "2.5s");
+    assert_eq!(rate["floor"]["window"], "3s");
+}
+
+/// Somebody may send back what was shown without looking at it.
+#[test]
+fn a_test_with_a_placeholder_is_refused() {
+    let test = |option: &str, value: &Value| {
+        let mut test = to_json(&TestConfig::default());
+        if option == "protocol" {
+            test["targets"] = json!(["redis://a:1"]);
+        }
+        if option == "tls_client" {
+            test["targets"] = json!(["https://a/"]);
+        }
+        test[option] = value.clone();
+        serde_json::from_value::<TestConfig>(test).unwrap()
+    };
+    for mark in ["[fill in]", "[hidden]"] {
+        let redis = |name: &str, value: Value| {
+            let mut redis = json!({"type": "Redis"});
+            redis[name] = value;
+            ("protocol", redis)
+        };
+        for (option, value) in [
+            ("targets", json!(["http://b/", format!("http://a/{mark}")])),
+            ("targets", json!([format!("http://a/b?{mark}")])),
+            ("headers", json!([["X-A", mark]])),
+            ("body", json!(mark)),
+            (
+                "external_metrics",
+                json!({"url": format!("http://a/{mark}"), "field": "x"}),
+            ),
+            redis("password", json!(mark)),
+            redis("command", json!(mark)),
+            redis("args", json!(["a", mark])),
+            ("tls_client", json!({"client_cert": mark})),
+        ] {
+            let error = test(option, &value).validate().unwrap_err().to_string();
+            assert!(error.contains(option), "{option}: {error}");
+            assert!(error.contains("original"), "{option}: {error}");
+        }
+    }
+    for (option, value) in [
+        ("headers", json!([["X-A", "is [hidden] here"]])),
+        ("body", json!({"base64": "/w=="})),
+        ("targets", json!(["http://a/b?c=[hidden]&d=1"])),
+    ] {
+        test(option, &value).validate().unwrap();
+    }
+}
+
 /// They were only ever written by code between two releases.
 #[test]
 fn limits_of_plugins_in_milliseconds_can_be_read() {
@@ -588,6 +747,10 @@ fn an_explanation_shows_the_same_test() {
     }
     for (name, old) in all() {
         let old = &old["rate"];
+        if serde_json::from_value::<RateConfig>(old.clone()).is_ok() {
+            assert_eq!(explain_rate(old), None, "{name}");
+            continue;
+        }
         let explanation = explain_rate(old).unwrap_or_else(|| panic!("{name}"));
         let (_, shown) = explanation.split_once("current format: ").unwrap();
         let shown: RateConfig = serde_json::from_str(shown).unwrap();

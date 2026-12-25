@@ -280,7 +280,10 @@ thing. Now a field has the name of its option everywhere, and durations are text
 | `"rate": {"type": "Static", "rps": 5}` | `"rate": {"Static": {"rps": 5}}` | `"rate": {"type": "Static", "rps": 5}`, also in a file for `--rate-config` |
 
 - The old format is refused. The error shows the same test in the new one, without what
-  may be secret, and `--rate-config` does so too.
+  may be secret, and `--rate-config` does so too. Where the default has changed, it has
+  the old one: `"timeout": "30s"`, which is shorter for UDP and DNS now, and
+  `"on_missing": "Ignore"`. A test that still has `[fill in]` or `[hidden]` in the place of
+  a value is refused.
 - For an agent, all fields but `targets`, `duration` and `rate` can now be left out.
 - `config` in the answer to `GET /tests/{id}` has the new names as well, and durations
   in their usual form: a test with `"5m"` has `"300s"` there.

@@ -14,7 +14,9 @@ use crate::config::{
     ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpMatching, UdpProtocolConfig,
 };
 use crate::error::{NetAnvilError, Result};
+use crate::hidden::HIDDEN;
 use crate::kinds::{is_encrypted, Protocol};
+use crate::old_format::PLACEHOLDER;
 use crate::target::{check_target, quoted};
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
@@ -120,6 +122,12 @@ impl TestConfig {
     /// Check the configuration, returning an error that names the offending
     /// field and value.
     pub fn validate(&self) -> Result<()> {
+        if let Some(name) = self.placeholder() {
+            return fail(format!(
+                "{name} has {HIDDEN:?} or {PLACEHOLDER:?}, which only stands for a value that \
+                 was not shown: replace it by the original one"
+            ));
+        }
         let protocol = self.protocol_kind();
         self.validate_targets(protocol)?;
         self.validate_rates()?;
@@ -221,6 +229,48 @@ impl TestConfig {
                 self.validate_protocol(options)
             }
         }
+    }
+
+    /// The first option in which something stands for a value that this program did not
+    /// repeat. It would be sent as it is.
+    fn placeholder(&self) -> Option<&'static str> {
+        let is_one = |text: &str| text == HIDDEN || text == PLACEHOLDER;
+        // There, it is what comes after the host or a question mark.
+        let ends_with_one = |url: &String| url.ends_with(HIDDEN) || url.ends_with(PLACEHOLDER);
+        let any = |texts: &[String]| texts.iter().any(|text| is_one(text));
+        let (password, command, args) = match &self.protocol {
+            Some(ProtocolConfig::Redis(redis)) => (
+                redis.password.as_deref(),
+                redis.command.as_str(),
+                redis.args.as_slice(),
+            ),
+            _ => (None, "", [].as_slice()),
+        };
+        let tls = self.tls_client.iter();
+        let mut pem = tls.flat_map(|tls| [&tls.client_cert, &tls.client_key, &tls.ca_cert]);
+        let body = self.body.as_ref().map_or([].as_slice(), |body| &body.0);
+        let source = self.external_metrics.as_ref();
+        [
+            ("targets", self.targets.iter().any(ends_with_one)),
+            (
+                "headers",
+                self.headers.iter().any(|(n, v)| is_one(n) || is_one(v)),
+            ),
+            ("body", std::str::from_utf8(body).is_ok_and(is_one)),
+            (
+                "external_metrics.url",
+                source.is_some_and(|source| ends_with_one(&source.url)),
+            ),
+            ("protocol.password", password.is_some_and(is_one)),
+            ("protocol.command", is_one(command)),
+            ("protocol.args", any(args)),
+            (
+                "tls_client",
+                pem.any(|pem| pem.as_deref().is_some_and(is_one)),
+            ),
+        ]
+        .into_iter()
+        .find_map(|(name, is_there)| is_there.then_some(name))
     }
 
     /// The names of the external signals that the test measures itself. Others

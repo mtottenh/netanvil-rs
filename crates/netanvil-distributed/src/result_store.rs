@@ -17,7 +17,7 @@ use netanvil_metrics::histogram::quantile_ns;
 use netanvil_proto::cluster::random_id;
 use netanvil_types::{
     ClientSignal, Criterion, HeaderCounts, LossRange, Measured, PacketCounterDeltas,
-    SaturationAssessment, Verdict,
+    SaturationAssessment, Verdict, Waited,
 };
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +67,10 @@ pub struct StoredTestResult {
     /// Requests without an outcome when the drain timeout expired.
     #[serde(default)]
     pub abandoned_requests: Option<u64>,
+    /// Requests that waited in vain: some of the errors, all `abandoned_requests`
+    /// and all `in_flight_drops`. The latencies do not include them.
+    #[serde(default)]
+    pub unanswered: Option<u64>,
     /// What became of datagrams, in UDP and DNS tests.
     #[serde(default)]
     pub packets: Option<PacketCounterDeltas>,
@@ -176,6 +180,7 @@ impl StoredTestResult {
             generator_errors: Some(r.counts.generator_errors),
             in_flight_drops: Some(r.counts.in_flight_drops),
             abandoned_requests: Some(r.abandoned_requests),
+            unanswered: Some(Waited::new(&r.counts, r.abandoned_requests).unanswered),
             packets: Some(r.packets),
             packet_loss: r.packets.loss(),
             duration_secs: secs,
@@ -705,6 +710,7 @@ mod tests {
             (stored.in_flight_drops, stored.abandoned_requests),
             (Some(11), Some(1))
         );
+        assert_eq!(stored.unanswered, Some(5 + 11 + 1));
         let verdict = stored.verdict.unwrap();
         let actual: Vec<_> = verdict.criteria[1..]
             .iter()

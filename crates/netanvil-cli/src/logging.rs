@@ -125,8 +125,8 @@ impl<S: Subscriber> Layer<S> for Capture {
 }
 
 /// Lines that say again and again how a test is going: a view has all of that and more, and
-/// they would push out what matters. And those about the clients of a service, with their
-/// addresses, which are nobody's business but that of whoever runs it.
+/// they would push out what matters. And those about others who use this program, or about
+/// their tests, which are nobody's business but that of whoever runs it.
 fn is_left_out(about: &Metadata<'_>, by: Program) -> bool {
     let has = |name: &&str| about.fields().field(name).is_some();
     let is_told = by == Program::Agent && about.target().starts_with("netanvil_core::");
@@ -134,11 +134,19 @@ fn is_left_out(about: &Metadata<'_>, by: Program) -> bool {
     about.target() == PROGRESS
         || WITH_EVERY_TICK.iter().any(has)
         || is_told && OF_THE_LEADER.iter().any(has)
-        || is_for_others && about.target().starts_with(SERVICE)
+        || is_for_others && ABOUT_OTHERS.iter().any(|m| about.target().starts_with(m))
 }
 
-/// The crate with all services. Its audit log is among these lines.
-const SERVICE: &str = "netanvil_serve::";
+/// Where such lines come from. The audit log is among them, and what an agent says about
+/// all its leaders, and a leader about all its tests.
+const ABOUT_OTHERS: [&str; 6] = [
+    "netanvil_serve::",
+    "netanvil_agent::cluster",
+    "netanvil_agent::server",
+    "netanvil_distributed::leader_api",
+    "netanvil_distributed::result_store",
+    "netanvil_distributed::test_queue",
+];
 
 /// Names that only such lines have: those of the coordinator, about external signals,
 /// and of a leader about its controller.
@@ -215,15 +223,53 @@ mod tests {
         let says = || {
             tracing::info!(target: "netanvil_serve::audit", "audit: {{}}");
             tracing::warn!(target: "netanvil_serve::server", "cannot accept a connection");
+            tracing::info!(target: "netanvil_agent::cluster", leader = "x", "preparing a test");
+            tracing::info!(target: "netanvil_distributed::test_queue", test_id = "x", "ended");
             tracing::info!("test started");
         };
-        assert_eq!(kept(Program::WithView, says).len(), 3);
+        assert_eq!(kept(Program::WithView, says).len(), 5);
         for by in [Program::LeaderServer, Program::Agent] {
             let lines = kept(by, says);
             assert_eq!(lines, [(Level::Info, None, "test started".into())]);
         }
         let audit = include_str!("../../netanvil-serve/src/audit.rs");
         assert_eq!(audit.matches("!(\"audit: {line}\")").count(), 2);
+    }
+
+    /// Also if somebody adds one.
+    #[test]
+    fn all_lines_about_others_are_known() {
+        let mut found = Vec::new();
+        for name in ["agent", "api", "distributed", "login"] {
+            let sources = format!("{}/../netanvil-{name}/src", env!("CARGO_MANIFEST_DIR"));
+            for file in std::fs::read_dir(sources).unwrap() {
+                let file = file.unwrap().path();
+                let code = std::fs::read_to_string(&file).unwrap();
+                let module = file.file_stem().unwrap().to_string_lossy().into_owned();
+                // A macro ends at the first semicolon.
+                let lines = code.split("tracing::").skip(1);
+                let mut lines = lines.filter_map(|line| line.split(';').next());
+                let names = [
+                    "leader = ",
+                    "serial = ",
+                    "client = ",
+                    "test_id = ",
+                    ".who()",
+                ];
+                if lines.any(|line| names.iter().any(|name| line.contains(name))) {
+                    found.push(format!("netanvil_{name}::{module}"));
+                }
+            }
+        }
+        found.sort();
+        let expected = [
+            "netanvil_agent::cluster",
+            "netanvil_agent::server",
+            "netanvil_distributed::leader_api",
+            "netanvil_distributed::test_queue",
+        ];
+        assert_eq!(found, expected);
+        assert!(expected.iter().all(|module| ABOUT_OTHERS.contains(module)));
     }
 
     /// The names are those of the real ones.

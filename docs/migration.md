@@ -531,6 +531,9 @@ These no longer compile:
   each protocol that has some. `TestConfig::protocol` is no `Option` any more, and HTTP is
   its default. `TestConfig::protocol_kind()` is `protocol.kind()`, and
   `protocol.http()` has the options of HTTP, if it is one.
+- `RedisProtocolConfig::password`, `RedisConfig::password` and the certificates and the
+  key of `TlsClientConfig` are a `Secret`, which does not print what it is. Make one with
+  `.into()`, and read it with `reveal()`. `TlsClientConfig::has_private_key` is gone.
 - `HttpRequestSpec::body` is an `Option<Bytes>` instead of an `Option<Vec<u8>>`. Add
   `.into()` to the vector. `SimpleGenerator::with_body` takes the same, and so does
   `generator_factory`, which has the body as a third argument.

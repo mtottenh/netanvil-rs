@@ -9,6 +9,7 @@ use crate::distribution::{CountDistribution, ValueDistribution};
 use crate::dns_spec::DnsQueryType;
 use crate::kinds::{PluginType, Protocol};
 use crate::parse::{self, format_duration, ParseError};
+use crate::secret::Secret;
 use crate::signal::MetricsSource;
 use crate::target::has_credentials;
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
@@ -514,14 +515,12 @@ impl Default for DnsProtocolConfig {
     }
 }
 
-/// Redis test options. The password is left out of the `Debug` output, which
-/// ends up in logs.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+/// Redis test options.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RedisProtocolConfig {
     /// Optional AUTH password.
-    #[serde(deserialize_with = "without_values::text")]
-    pub password: Option<String>,
+    pub password: Option<Secret>,
     /// Database number (SELECT).
     pub db: Option<u16>,
     /// Command sent when no plugin is configured.
@@ -529,25 +528,6 @@ pub struct RedisProtocolConfig {
     /// Arguments sent when no plugin is configured.
     pub args: Vec<String>,
     pub connections: ConnectionConfig,
-}
-
-impl std::fmt::Debug for RedisProtocolConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            password,
-            db,
-            command,
-            args,
-            connections,
-        } = self;
-        f.debug_struct("RedisProtocolConfig")
-            .field("password", &password.as_ref().map(|_| "[redacted]"))
-            .field("db", db)
-            .field("command", command)
-            .field("args", args)
-            .field("connections", connections)
-            .finish()
-    }
 }
 
 impl Default for RedisProtocolConfig {
@@ -795,7 +775,7 @@ impl TestConfig {
                     args: _,
                     connections: _,
                 } = redis;
-                secrets.extend(password);
+                secrets.extend(password.as_mut().map(Secret::text_mut));
             }
             ProtocolConfig::Tcp(_) | ProtocolConfig::Udp(_) | ProtocolConfig::Dns(_) => {}
         }
@@ -1171,19 +1151,19 @@ pub enum ConnectionPolicy {
 /// Certificates and keys are given as the path of a PEM file or as the PEM
 /// text itself. The text travels with the test to agents; a path has to exist
 /// on each of them.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsClientConfig {
     /// Client certificate (leaf + optional chain).
-    #[serde(default, deserialize_with = "without_values::text")]
-    pub client_cert: Option<String>,
+    #[serde(default)]
+    pub client_cert: Option<Secret>,
     /// Client private key (PKCS#1, PKCS#8 or SEC1).
-    #[serde(default, deserialize_with = "without_values::text")]
-    pub client_key: Option<String>,
+    #[serde(default)]
+    pub client_key: Option<Secret>,
     /// CA certificate for server verification. When set with
     /// `verify_server: true`, only this CA is trusted.
-    #[serde(default, deserialize_with = "without_values::text")]
-    pub ca_cert: Option<String>,
+    #[serde(default)]
+    pub ca_cert: Option<Secret>,
     /// Whether to verify the server's certificate. Default: true.
     #[serde(default = "default_true", deserialize_with = "without_values::boolean")]
     pub verify_server: bool,
@@ -1298,15 +1278,16 @@ impl TlsClientConfig {
             ("CA certificate", &mut self.ca_cert),
         ] {
             let Some(source) = source else { continue };
-            if Self::is_inline_pem(source) {
+            if Self::is_inline_pem(source.reveal()) {
                 continue;
             }
-            let data = std::fs::read(&*source)
+            let data = std::fs::read(source.reveal())
                 .map_err(|e| format!("cannot read the file with the {what}: {e}"))?;
             *source = String::from_utf8(data)
                 .ok()
                 .filter(|text| Self::is_inline_pem(text))
-                .ok_or_else(|| format!("the file with the {what} is not in PEM format"))?;
+                .ok_or_else(|| format!("the file with the {what} is not in PEM format"))?
+                .into();
         }
         Ok(())
     }
@@ -1327,42 +1308,15 @@ impl TlsClientConfig {
         } = self;
         let certs = [client_cert, ca_cert];
         let with_key = move |pem: &&mut String| holds_key(pem) || **pem == placeholder;
-        let certs = certs.into_iter().flatten().filter(with_key);
-        certs.chain(client_key)
-    }
-
-    /// Whether these settings contain a private key or the path of one. A PEM
-    /// file with a certificate can hold its key as well.
-    pub fn has_private_key(&self) -> bool {
-        let certs = [&self.client_cert, &self.ca_cert];
-        self.client_key.is_some() || certs.into_iter().flatten().any(|pem| holds_key(pem))
+        let certs = certs.into_iter().flatten().map(Secret::text_mut);
+        let key = client_key.as_mut().map(Secret::text_mut);
+        certs.filter(with_key).chain(key)
     }
 }
 
-/// Leaves out the private key.
+/// A PEM file with a certificate can hold its key as well.
 fn holds_key(pem: &str) -> bool {
     pem.contains("PRIVATE KEY-----")
-}
-
-impl std::fmt::Debug for TlsClientConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let show = |pem: &Option<String>| {
-            let pem = pem.as_deref();
-            pem.map(|pem| if holds_key(pem) { "[hidden]" } else { pem }.to_owned())
-        };
-        f.debug_struct("TlsClientConfig")
-            .field("client_cert", &show(&self.client_cert))
-            .field("client_key", &self.client_key.as_ref().map(|_| "[hidden]"))
-            .field("ca_cert", &show(&self.ca_cert))
-            .field("verify_server", &self.verify_server)
-            .field("sni_override", &self.sni_override)
-            .field("cipher_list", &self.cipher_list)
-            .field(
-                "disable_session_resumption",
-                &self.disable_session_resumption,
-            )
-            .finish()
-    }
 }
 
 /// Configuration for extracting a numeric signal from response headers.
@@ -2186,7 +2140,6 @@ mod tests {
             ..tls
         };
         assert!(!format!("{tls:?}").contains("secret"));
-        assert!(tls.has_private_key());
 
         let combined = "-----BEGIN CERTIFICATE-----\n-----BEGIN EC PRIVATE KEY-----\nsecret";
         let tls = TlsClientConfig {
@@ -2194,8 +2147,6 @@ mod tests {
             ..Default::default()
         };
         assert!(!format!("{tls:?}").contains("secret"));
-        assert!(tls.has_private_key());
-        assert!(!TlsClientConfig::default().has_private_key());
     }
 
     #[test]

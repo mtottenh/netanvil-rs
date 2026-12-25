@@ -22,6 +22,7 @@ pub mod placement;
 pub mod rank;
 pub mod redis_spec;
 pub mod request;
+mod secret;
 pub mod signal;
 pub mod submission;
 pub mod target;
@@ -67,6 +68,7 @@ pub use request::{
     ClientError, Delays, ExecutionError, ExecutionResult, FastOpen, HttpRequestSpec,
     LatencyEvidence, Outcome, ProtocolSpec, RequestContext, TimingBreakdown,
 };
+pub use secret::Secret;
 pub use signal::{read_answer, MetricsSource, SignalStore, MAX_SIGNAL_BYTES, SIGNAL_LIFETIME};
 pub use submission::{Artifacts, SubmissionPolicy};
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};

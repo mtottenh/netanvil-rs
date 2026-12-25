@@ -20,7 +20,7 @@ use netanvil_types::{
     ConnectionConfig, Criterion, DnsProtocolConfig, DnsQueryType, EventLogOutput,
     HttpProtocolConfig, MetricsSource, PluginConfig, PluginLimits, PluginType, Protocol,
     ProtocolConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig, SchedulerConfig,
-    TcpFraming, TcpProtocolConfig, TcpTestMode, TestConfig, UdpMatching, UdpProtocolConfig,
+    Secret, TcpFraming, TcpProtocolConfig, TcpTestMode, TestConfig, UdpMatching, UdpProtocolConfig,
     ValueDistribution, CONTROL_INTERVALS,
 };
 
@@ -1063,7 +1063,7 @@ impl RedisArgs {
 }
 
 /// Errors do not repeat anything of the password.
-fn password(file: Option<&Path>, from_environment: Option<OsString>) -> Result<Option<String>> {
+fn password(file: Option<&Path>, from_environment: Option<OsString>) -> Result<Option<Secret>> {
     let (source, text) = match (file, from_environment) {
         (Some(path), _) => {
             let source = format!("--redis-password-file {}", path.display());
@@ -2299,9 +2299,9 @@ mod tests {
         };
         assert_eq!(password(None, None).unwrap(), None);
         let environment = password(None, Some("a b".into())).unwrap();
-        assert_eq!(environment.as_deref(), Some("a b"));
+        assert_eq!(environment.as_ref().map(Secret::reveal), Some("a b"));
         let file = from_file(b"from-file\r\n", Some("other")).unwrap();
-        assert_eq!(file.as_deref(), Some("from-file"));
+        assert_eq!(file.as_ref().map(Secret::reveal), Some("from-file"));
 
         for bad in [&b""[..], b"\n", b"c2VjcmV0\nc2VjcmV0", b"c2VjcmV0\xff"] {
             let error = format!("{:#}", from_file(bad, None).unwrap_err());
@@ -2319,7 +2319,10 @@ mod tests {
         let ProtocolConfig::Redis(redis) = &config.protocol else {
             panic!("not Redis");
         };
-        assert_eq!(redis.password.as_deref(), Some("c2VjcmV0"));
+        assert_eq!(
+            redis.password.as_ref().map(Secret::reveal),
+            Some("c2VjcmV0")
+        );
         assert!(!format!("{config:?}").contains("c2VjcmV0"));
     }
 }

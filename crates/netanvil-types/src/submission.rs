@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{EventLogOutput, HttpProtocolConfig, ProtocolConfig, TlsClientConfig};
-use crate::{NetAnvilError, Result, TestConfig};
+use crate::{NetAnvilError, Result, Secret, TestConfig};
 
 /// What the operator allows in submitted tests.
 #[derive(Debug, Clone)]
@@ -270,9 +270,9 @@ fn check_http(http: &HttpProtocolConfig) -> Result<()> {
 }
 
 /// Certificates and keys have to be part of the test.
-fn check_pem(field: &str, source: &Option<String>) -> Result<()> {
+fn check_pem(field: &str, source: &Option<Secret>) -> Result<()> {
     match source {
-        Some(source) if !TlsClientConfig::is_inline_pem(source) => refuse(format!(
+        Some(source) if !TlsClientConfig::is_inline_pem(source.reveal()) => refuse(format!(
             "{field} has to be PEM text, as submitted tests cannot name files"
         )),
         _ => Ok(()),
@@ -414,9 +414,9 @@ mod tests {
     fn certificates_are_part_of_the_test() {
         let policy = SubmissionPolicy::for_agent(Some("/somewhere".into()));
         let set: [fn(&mut TlsClientConfig, String); 3] = [
-            |tls, s| tls.client_cert = Some(s),
-            |tls, s| tls.client_key = Some(s),
-            |tls, s| tls.ca_cert = Some(s),
+            |tls, s| tls.client_cert = Some(s.into()),
+            |tls, s| tls.client_key = Some(s.into()),
+            |tls, s| tls.ca_cert = Some(s.into()),
         ];
         for set in set {
             let with = |source: &str| {

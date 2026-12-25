@@ -251,14 +251,17 @@ impl TestConfig {
                     ("protocol.body", std::str::from_utf8(body).is_ok_and(is_one)),
                     (
                         "protocol.tls_client",
-                        pem.any(|pem| pem.as_deref().is_some_and(is_one)),
+                        pem.any(|pem| pem.as_ref().is_some_and(|pem| is_one(pem.reveal()))),
                     ),
                 ]);
             }
             ProtocolConfig::Redis(redis) => options.extend([
                 (
                     "protocol.password",
-                    redis.password.as_deref().is_some_and(is_one),
+                    redis
+                        .password
+                        .as_ref()
+                        .is_some_and(|password| is_one(password.reveal())),
                 ),
                 ("protocol.command", is_one(&redis.command)),
                 ("protocol.args", any(&redis.args)),

@@ -7,7 +7,7 @@ use anyhow::Result;
 use netanvil_types::parse::{format_duration, parse_duration};
 use netanvil_types::{
     ConnectionConfig, ConnectionPolicy, CountDistribution, DnsMode, HttpProtocolConfig,
-    HttpVersion, InFlightCap, TlsClientConfig,
+    HttpVersion, InFlightCap, Secret, TlsClientConfig,
 };
 
 use crate::parsing::{distribution, parse_bandwidth, parse_http_version, ConnectionPolicyName};
@@ -186,9 +186,9 @@ impl HttpClientArgs {
             || self.target_insecure;
         if is_set {
             let mut tls = TlsClientConfig {
-                ca_cert: self.target_ca,
-                client_cert: self.target_cert,
-                client_key: self.target_key,
+                ca_cert: self.target_ca.map(Secret::from),
+                client_cert: self.target_cert.map(Secret::from),
+                client_key: self.target_key.map(Secret::from),
                 sni_override: self.target_sni,
                 verify_server: !self.target_insecure,
                 cipher_list: self.target_ciphers,
@@ -285,9 +285,18 @@ mod tests {
         let args = ["--target-ca", &ca, "--target-cert", &cert];
         let args = [&args[..], &["--target-key", &key, "--target-sni", "a.b"]].concat();
         let tls = apply(&args).unwrap().tls_client.unwrap();
-        assert_eq!(tls.ca_cert.as_deref(), Some("-----BEGIN CA-----"));
-        assert_eq!(tls.client_cert.as_deref(), Some("-----BEGIN CERT-----"));
-        assert_eq!(tls.client_key.as_deref(), Some("-----BEGIN KEY-----"));
+        assert_eq!(
+            tls.ca_cert.as_ref().map(Secret::reveal),
+            Some("-----BEGIN CA-----")
+        );
+        assert_eq!(
+            tls.client_cert.as_ref().map(Secret::reveal),
+            Some("-----BEGIN CERT-----")
+        );
+        assert_eq!(
+            tls.client_key.as_ref().map(Secret::reveal),
+            Some("-----BEGIN KEY-----")
+        );
         assert_eq!(tls.sni_override.as_deref(), Some("a.b"));
         assert!(tls.verify_server);
 

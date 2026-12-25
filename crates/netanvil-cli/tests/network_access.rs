@@ -478,7 +478,7 @@ fn a_test_cannot_choose_files_of_an_agent() {
     let mut key = config(None, None);
     key.targets = vec!["https://127.0.0.1:1/".into()];
     key.protocol.http_mut().unwrap().tls_client = Some(TlsClientConfig {
-        ca_cert: Some(file(dir.path(), "ca.pem", "x")),
+        ca_cert: Some(file(dir.path(), "ca.pem", "x").into()),
         ..Default::default()
     });
     let (status, answer) = start(&addr, &key);
@@ -1256,7 +1256,7 @@ fn a_leader_cannot_choose_files_of_an_agent() {
     request.config.control_trace = None;
     let dir = tempfile::tempdir().unwrap();
     request.config.protocol.http_mut().unwrap().tls_client = Some(TlsClientConfig {
-        ca_cert: Some(file(dir.path(), "ca.pem", "x")),
+        ca_cert: Some(file(dir.path(), "ca.pem", "x").into()),
         ..Default::default()
     });
     let (status, answer) = prepare(&request);
@@ -1326,9 +1326,9 @@ fn an_agent_uses_the_certificates_in_a_test() {
         ..Default::default()
     };
     let good = TlsClientConfig {
-        ca_cert: Some(read(&trusted)),
-        client_cert: Some(read(&certificate)),
-        client_key: Some(key.clone()),
+        ca_cert: Some(read(&trusted).into()),
+        client_cert: Some(read(&certificate).into()),
+        client_key: Some(key.clone().into()),
         ..Default::default()
     };
     let agent = Running::start(command(&AGENT).env("RUST_LOG", "trace,wasmtime=off,cranelift=off"));

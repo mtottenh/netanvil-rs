@@ -17,7 +17,7 @@ use netanvil_net::{
 use netanvil_types::redis_spec::RedisRequestSpec;
 use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext};
 use netanvil_types::target::Targets;
-use netanvil_types::{ConnectionPolicy, Protocol, RequestExecutor};
+use netanvil_types::{ConnectionPolicy, Protocol, RequestExecutor, Secret};
 
 use crate::resp::{self, RespValue};
 
@@ -25,14 +25,12 @@ use crate::resp::{self, RespValue};
 const WRITE_BUFFER: usize = 1024;
 
 /// Configuration of a [`RedisExecutor`].
-///
-/// Not `Debug`, to keep the password out of logs.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct RedisConfig {
     /// Limit for a whole request, including the wait for a free connection.
     pub request_timeout: Duration,
     /// Sent with AUTH on new connections.
-    pub password: Option<String>,
+    pub password: Option<Secret>,
     /// Database to SELECT on new connections.
     pub db: Option<u16>,
     /// Connections open at once per core and target. 0 = unlimited.
@@ -137,7 +135,7 @@ impl RedisExecutor {
         Self::with_auth(timeout, None, None)
     }
 
-    pub fn with_auth(timeout: Duration, password: Option<String>, db: Option<u16>) -> Self {
+    pub fn with_auth(timeout: Duration, password: Option<Secret>, db: Option<u16>) -> Self {
         Self::with_config(RedisConfig {
             request_timeout: timeout,
             password,
@@ -239,7 +237,8 @@ impl RedisExecutor {
             .map_err(classify_connect)?;
         attempt.connected(connecting.elapsed());
         if let Some(password) = &self.config.password {
-            self.set_up(lease.conn(), "AUTH", password.clone()).await?;
+            self.set_up(lease.conn(), "AUTH", password.reveal().to_owned())
+                .await?;
         }
         if let Some(db) = self.config.db {
             self.set_up(lease.conn(), "SELECT", db.to_string()).await?;

@@ -936,7 +936,43 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     /// together: the rate, limits that apply to the whole test and signals from
     /// outside.
     fn config_for_agents(&self) -> TestConfig {
+        // Without `..`, so that a new field needs a decision.
+        let TestConfig {
+            targets,
+            duration,
+            scheduler,
+            cores,
+            timeout,
+            max_in_flight,
+            warmup,
+            drain_timeout,
+            spin,
+            plugin,
+            protocol,
+            event_log,
+            rate: _,
+            control_interval: _,
+            max_requests: _,
+            max_errors: _,
+            max_refused: _,
+            max_bytes: _,
+            external_metrics: _,
+            control_trace: _,
+            criteria: _,
+        } = self.config.clone();
         TestConfig {
+            targets,
+            duration,
+            scheduler,
+            cores,
+            timeout,
+            max_in_flight,
+            warmup,
+            drain_timeout,
+            spin,
+            plugin,
+            protocol,
+            event_log,
             // The rate comes with the start.
             rate: RateConfig::Static { rps: 0.0 },
             control_interval: REPORT_INTERVAL,
@@ -947,7 +983,6 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             external_metrics: None,
             control_trace: None,
             criteria: Vec::new(),
-            ..self.config.clone()
         }
     }
 

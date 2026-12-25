@@ -50,8 +50,8 @@ pub fn build_tls_config(
     // --- Client authentication ---
     let mut client_config = match (&config.client_cert, &config.client_key) {
         (Some(cert), Some(key)) => {
-            let cert_pem = read_pem("client certificate", cert)?;
-            let key_pem = read_pem("client key", key)?;
+            let cert_pem = read_pem("client certificate", cert.reveal())?;
+            let key_pem = read_pem("client key", key.reveal())?;
 
             let certs = parse_certs("client certificate", &cert_pem)?;
             // The parser's error can quote the key.
@@ -112,7 +112,7 @@ fn build_root_store(config: &TlsClientConfig) -> Result<rustls::RootCertStore, B
     let mut root_store = rustls::RootCertStore::empty();
 
     if let Some(ca_path) = &config.ca_cert {
-        let ca_pem = read_pem("CA certificate", ca_path)?;
+        let ca_pem = read_pem("CA certificate", ca_path.reveal())?;
         let certs = parse_certs("CA certificate", &ca_pem)?;
         let (added, _ignored) = root_store.add_parsable_certificates(certs);
         if added == 0 {

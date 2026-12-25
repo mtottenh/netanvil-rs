@@ -633,7 +633,12 @@ impl Coordinator {
                 }
                 return;
             }
-            WorkerCommand::UpdateTargets(targets) => TimerCommand::UpdateTargets(targets),
+            WorkerCommand::UpdateTargets(targets) => {
+                if let Some(watch) = &mut self.workers_watch {
+                    watch.new_targets(&targets);
+                }
+                TimerCommand::UpdateTargets(targets)
+            }
             WorkerCommand::UpdateMetadata(headers) => TimerCommand::UpdateMetadata(headers),
             WorkerCommand::Stop => {
                 let at = *self.stopped.get_or_insert_with(Instant::now);

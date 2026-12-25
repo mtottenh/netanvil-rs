@@ -6,6 +6,7 @@
 use std::time::{Duration, Instant};
 
 use netanvil_metrics::WorkerWindow;
+use netanvil_types::target::Targets;
 use netanvil_types::MetricsSnapshot;
 
 use crate::saturation::SaturationDetector;
@@ -49,6 +50,9 @@ pub trait WorkersObserver {
 
     /// Called at each tick before `on_progress`.
     fn update(&mut self, update: &WorkersUpdate);
+
+    /// Somebody has given the running test other targets.
+    fn new_targets(&mut self, _targets: &Targets) {}
 }
 
 /// The observer and what it is going to be told.
@@ -81,6 +85,10 @@ impl WorkersWatch {
         if self.is_interested {
             self.windows[worker].add(report);
         }
+    }
+
+    pub fn new_targets(&mut self, targets: &Targets) {
+        self.observer.new_targets(targets);
     }
 
     pub fn tick(&mut self, now: Instant, saturation: &SaturationDetector, timer: &TimerStats) {

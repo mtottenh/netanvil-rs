@@ -178,6 +178,11 @@ impl Threads {
         }
     }
 
+    /// The test has other targets now, and with them other limits.
+    pub fn set_connections(&mut self, of_each_worker: Connections) {
+        self.connections = of_each_worker;
+    }
+
     /// The next interval begins now. The threads should be there already.
     pub fn begin(&mut self) {
         self.begin_at(Instant::now());

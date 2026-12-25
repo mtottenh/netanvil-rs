@@ -17,8 +17,9 @@ use netanvil_proto::live::{
 };
 use netanvil_proto::log::Log;
 use netanvil_runner::{Hooks, Machine};
+use netanvil_types::target::Targets;
 use netanvil_types::{
-    ControllerView, Counts, HoldCommand, MetricsSummary, RateConfig, SaturationInfo, TestConfig,
+    ControllerView, Counts, HoldCommand, MetricsSummary, SaturationInfo, TestConfig,
 };
 
 use super::{note, without_view, IsOpen, Output, View};
@@ -45,6 +46,8 @@ struct Sender {
 
 enum News {
     Tick(Box<Tick>),
+    /// What the test sends to from now on.
+    Targets(Vec<String>),
     /// The test sends no more requests.
     Draining(Instant),
 }
@@ -72,6 +75,11 @@ impl Tick {
             saturation: update.saturation.clone(),
         }
     }
+}
+
+/// It is called like its target.
+fn about(config: &TestConfig) -> About {
+    About::new(config, None, false)
 }
 
 /// Show the view, if that is possible, and connect it with the test that these `hooks`
@@ -105,15 +113,14 @@ pub fn show(
         ready: ready.clone(),
         commands,
         controller: None,
-        rate: config.rate.clone(),
+        config: config.clone(),
         output,
         threads: Threads::new(connections, move || machine.quota_used_up()),
         snapshots: Snapshots::new(config.warmup_duration, connections),
     };
-    let about = About::new(config, None, false);
     // The third interrupt ends this program, whatever the test does.
     let ctrl_c = CtrlC::Count(2);
-    let view = match View::show(about, ctrl_c, &ENDS, is_open.clone(), source) {
+    let view = match View::show(about(config), ctrl_c, &ENDS, is_open, source) {
         Ok(view) => view,
         Err(why) => {
             without_view(&why);
@@ -125,7 +132,7 @@ pub fn show(
     }
     let (thread, interval) = (view.thread_id(), Rc::default());
     let onlooker = Onlooker {
-        is_open,
+        news: sender.clone(),
         interval: Rc::clone(&interval),
     };
     let hooks = hooks
@@ -171,19 +178,23 @@ impl Sender {
 
 /// Keeps what the workers did until the rest is known.
 struct Onlooker {
-    is_open: IsOpen,
+    news: Sender,
     interval: Rc<RefCell<Option<Interval>>>,
 }
 
 impl WorkersObserver for Onlooker {
     fn is_interested(&self) -> bool {
-        self.is_open.load(Relaxed)
+        self.news.is_open.load(Relaxed)
     }
 
     fn update(&mut self, update: &WorkersUpdate) {
         if !update.workers.is_empty() {
             *self.interval.borrow_mut() = Some(update.into());
         }
+    }
+
+    fn new_targets(&mut self, targets: &Targets) {
+        self.news.send(News::Targets(targets.names().to_vec()));
     }
 }
 
@@ -195,7 +206,7 @@ struct Local {
     commands: flume::Sender<WorkerCommand>,
     /// Where the controller is going to say how it is.
     controller: Option<flume::Receiver<ControllerView>>,
-    rate: RateConfig,
+    config: TestConfig,
     output: Output,
     threads: Threads,
     snapshots: Snapshots,
@@ -233,6 +244,13 @@ impl Local {
                     app.model.push(self.snapshots.next(&tick, threads), tick.at);
                     self.ask_controller();
                 }
+                News::Targets(targets) => {
+                    self.config.targets = targets;
+                    let connections = Connections::new(&self.config);
+                    self.snapshots.connections = connections;
+                    self.threads.set_connections(connections);
+                    app.model.describe(about(&self.config));
+                }
                 News::Draining(at) => {
                     if let Some(snapshot) = self.snapshots.draining(at) {
                         app.model.push(snapshot, at);
@@ -254,7 +272,7 @@ impl Source for Local {
         let mut is_new = self.take_news(app);
         if let Some(answer) = self.controller.as_ref().map(|c| c.try_recv()) {
             if let Ok(view) = &answer {
-                let (control, held) = Control::of(view, &self.rate);
+                let (control, held) = Control::of(view, &self.config.rate);
                 app.model.set_control(Some(control.clone()), held);
                 (self.snapshots.control, self.snapshots.held) = (Some(control), held);
                 is_new = true;
@@ -418,6 +436,7 @@ mod tests {
     use super::*;
     use netanvil_proto::live::Kind;
     use netanvil_test_servers::recording;
+    use netanvil_types::RateConfig;
     use std::sync::atomic::AtomicBool;
 
     /// Runs a real test, and returns what a view of it would be told, and the result.
@@ -434,7 +453,7 @@ mod tests {
             also_told.borrow_mut().extend(snapshot);
         };
         let hooks = Hooks::new().on_drain(on_drain).watch_workers(Onlooker {
-            is_open: Arc::new(AtomicBool::new(true)),
+            news: sender().0,
             interval: interval.clone(),
         });
         let also_told = told.clone();
@@ -447,26 +466,78 @@ mod tests {
         (told.take(), result)
     }
 
+    fn sender() -> (Sender, Receiver<News>) {
+        let (news, received) = sync_channel(8);
+        let sender = Sender {
+            news,
+            lost: Arc::default(),
+            is_open: Arc::new(AtomicBool::new(true)),
+        };
+        (sender, received)
+    }
+
+    /// The view of a test that has just begun, what tells it the news, and what it asks.
+    fn began(config: TestConfig) -> (Local, App, Sender, flume::Receiver<WorkerCommand>) {
+        let (sender, news) = sender();
+        let (is_ready, ready) = flume::bounded(1);
+        let (commands, received) = flume::unbounded();
+        let mut app = App::new(about(&config), Instant::now());
+        let mut view = Local {
+            news,
+            lost: Arc::default(),
+            ready,
+            commands,
+            controller: None,
+            output: Output::new(Arc::new(Log::new(10))),
+            threads: Threads::new(Connections::new(&config), || None),
+            snapshots: Snapshots::new(None, Connections::new(&config)),
+            config,
+        };
+        is_ready.send(()).unwrap();
+        view.update(&mut app);
+        (view, app, sender, received)
+    }
+
+    /// A second in which a worker did this much, and what is in flight after it.
+    fn tick(requests: u64, in_flight: u64) -> News {
+        let worker = netanvil_core::WorkerWindow {
+            counts: Counts {
+                requests,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let interval = Interval {
+            is_first: false,
+            length: Duration::from_secs(1),
+            due: 200.0,
+            handed_out: 200,
+            missed: 0,
+            workers: vec![worker],
+            silent: vec![None],
+        };
+        News::Tick(Box::new(Tick {
+            at: Instant::now(),
+            elapsed: Duration::from_secs(1),
+            interval,
+            totals: Counts::default(),
+            dropped: 0,
+            window: MetricsSummary {
+                in_flight: Some(in_flight),
+                ..Default::default()
+            },
+            saturation: SaturationInfo::default(),
+        }))
+    }
+
     /// The controller answers a little later than there are new figures. Whoever pauses
     /// the test in that moment wants to come back to the rate that is held.
     #[test]
     fn a_held_rate_stays_held_until_something_else_is_known() {
-        let (news, ready) = (sync_channel(8), flume::bounded(1));
-        let (commands, received) = flume::unbounded();
-        let mut view = Local {
-            news: news.1,
-            lost: Arc::default(),
-            ready: ready.1,
-            commands,
-            controller: None,
+        let (mut view, mut app, news, received) = began(TestConfig {
             rate: RateConfig::Static { rps: 200.0 },
-            output: Output::new(Arc::new(Log::new(10))),
-            threads: Threads::new(Connections::default(), || None),
-            snapshots: Snapshots::new(None, Connections::default()),
-        };
-        let mut app = App::new(About::default(), Instant::now());
-        ready.0.send(()).unwrap();
-        view.update(&mut app);
+            ..Default::default()
+        });
         assert_eq!(app.latest().unwrap().held, None);
         let answer = |held: Option<f64>| {
             let Ok(WorkerCommand::ControllerInBrief { response_tx }) = received.recv() else {
@@ -484,31 +555,10 @@ mod tests {
                 held_rps: held,
             });
         };
-        let tick = || {
-            let interval = Interval {
-                is_first: true,
-                length: Duration::from_secs(1),
-                due: 200.0,
-                handed_out: 200,
-                missed: 0,
-                workers: vec![Default::default()],
-                silent: vec![None],
-            };
-            let tick = Tick {
-                at: Instant::now(),
-                elapsed: Duration::from_secs(1),
-                interval,
-                totals: Counts::default(),
-                dropped: 0,
-                window: MetricsSummary::default(),
-                saturation: SaturationInfo::default(),
-            };
-            news.0.send(News::Tick(Box::new(tick))).unwrap();
-        };
         answer(Some(50.0));
         view.update(&mut app);
         assert_eq!(app.latest().unwrap().held, Some(50.0));
-        tick();
+        news.send(tick(200, 0));
         view.update(&mut app);
         let now = app.latest().unwrap();
         assert_eq!((now.at, now.held), (1.0, Some(50.0)));
@@ -516,9 +566,37 @@ mod tests {
         answer(None);
         view.update(&mut app);
         assert_eq!(app.latest().unwrap().held, None);
-        tick();
+        news.send(tick(200, 0));
         view.update(&mut app);
         assert_eq!(app.latest().unwrap().held, None);
+    }
+
+    /// Each target has its own connections.
+    #[test]
+    fn whoever_gives_the_test_other_targets_sees_them() {
+        let (mut view, mut app, news, _commands) = began(TestConfig {
+            targets: vec!["http://one/".into()],
+            connections: netanvil_types::ConnectionConfig {
+                max_connections_per_core: Some(30),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        news.send(tick(200, 50));
+        view.update(&mut app);
+        assert_eq!(app.model.about.name, "http://one");
+        assert_eq!(app.latest().unwrap().figures.waiting, Some(20));
+
+        let mut onlooker = Onlooker {
+            news: news.clone(),
+            interval: Rc::default(),
+        };
+        let targets = ["http://two/", "http://three/"].map(String::from);
+        onlooker.new_targets(&Targets::from(targets.to_vec()));
+        news.send(tick(200, 50));
+        view.update(&mut app);
+        assert_eq!(app.model.about.name, "http://two and 1 more");
+        assert_eq!(app.latest().unwrap().figures.waiting, Some(0));
     }
 
     #[test]

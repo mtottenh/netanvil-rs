@@ -11,6 +11,7 @@ use netanvil_core::{
     Limits, TimerCommand, WorkerCommand, WorkerControl, WorkersObserver, WorkersUpdate,
 };
 use netanvil_metrics::HdrMetricsCollector;
+use netanvil_types::target::Targets;
 use netanvil_types::{
     Counts, Criterion, ExecutionResult, HoldCommand, MetricsCollector, MetricsSnapshot,
     MetricsSummary, RateController, RateDecision, SaturationAssessment, ServerSignal,
@@ -598,6 +599,11 @@ impl WorkersObserver for Listener {
         let requests: Vec<_> = update.workers.iter().map(|w| w.counts.requests).collect();
         self.0.borrow_mut().push(format!("workers {requests:?}"));
     }
+
+    fn new_targets(&mut self, targets: &Targets) {
+        let targets = targets.names();
+        self.0.borrow_mut().push(format!("targets {targets:?}"));
+    }
 }
 
 #[test]
@@ -606,14 +612,26 @@ fn the_observer_hears_of_the_workers_before_the_progress() {
     let told = Rc::new(RefCell::new(Vec::new()));
     fake.coordinator
         .watch_workers(Box::new(Listener(told.clone())));
+    let (commands, received) = flume::unbounded();
+    fake.coordinator.set_external_commands(received);
     let also = told.clone();
     fake.coordinator
         .on_progress(move |_| also.borrow_mut().push("progress".into()));
     fake.metrics_tx.send(snapshot(4)).unwrap();
     fake.metrics_tx.send(snapshot(3)).unwrap();
     fake.coordinator.tick();
+    let targets = Targets::from(vec!["http://other/".to_string()]);
+    commands
+        .send(WorkerCommand::UpdateTargets(targets))
+        .unwrap();
     fake.coordinator.tick();
-    let expected = ["workers [7]", "progress", "workers [0]", "progress"];
+    let expected = [
+        "workers [7]",
+        "progress",
+        "targets [\"http://other/\"]",
+        "workers [0]",
+        "progress",
+    ];
     assert_eq!(*told.borrow(), expected);
 }
 

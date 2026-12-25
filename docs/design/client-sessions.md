@@ -1,9 +1,11 @@
 # Simulated clients with sessions
 
 **Status:** design for decision, based on `main` at `13934eb`. Nothing of it is built. *Measured*
-figures come from a prototype outside the repository, *simulated* ones from small models. A second
-design, made without sight of this one, came to the same clock, queue and first language. It
-differs mainly in decisions 2 and 6.
+figures come from a
+[prototype](https://github.com/mtottenh/netanvil-rs/tree/claude/keen-keller-za5b1a-prototype/prototype)
+on a branch of its own, *simulated* ones from small models there. A second design, made without
+sight of this one, came to the same clock, queue and first language. It differs mainly in
+decisions 2 and 6.
 
 A **session** is one visit: it arrives, takes steps that depend on each other, pauses in between,
 and leaves. Sessions start on schedule, whatever the server does. Each later step is due when the

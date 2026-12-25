@@ -79,11 +79,26 @@ pub(crate) enum Topic {
     CaEnds(Fingerprint),
     CaEnded(Fingerprint),
     NoList(Fingerprint),
-    /// There is no room for this list.
-    NoRoom(Fingerprint),
+    /// Somebody has brought this list, but it does not count here.
+    OnlyByHand(Fingerprint),
+    /// There is no room for this list in the files.
+    LeftOut(Fingerprint),
     /// The files have an older list than this one of the same CA, or none.
     OldFile(Fingerprint),
     OldList(Fingerprint),
+}
+
+impl Topic {
+    /// Whether it is not even said again on the next day.
+    fn is_said_once(&self) -> bool {
+        matches!(self, Self::OfAnotherCa(_))
+    }
+}
+
+/// Whether to say something again that was said `last` then.
+fn is_due(last: SystemTime, now: SystemTime) -> bool {
+    // Somebody can have set the clock back.
+    now.duration_since(last).map_or(true, |since| since >= DAY)
 }
 
 /// Notices that are not said again and again.
@@ -96,6 +111,9 @@ pub(crate) struct Notices<'a> {
 
 impl<'a> Notices<'a> {
     pub fn new(said: &'a mut HashMap<Topic, SystemTime>, now: SystemTime) -> Self {
+        // Whatever is due again needs no entry. Some topics come from others, who could make
+        // as many as they like.
+        said.retain(|topic, last| topic.is_said_once() || !is_due(*last, now));
         Self {
             said,
             now,
@@ -109,11 +127,10 @@ impl<'a> Notices<'a> {
 
     /// Say this now if it is so, and again every day as long as it is so.
     fn daily(&mut self, topic: Topic, level: Level, is_so: bool, text: impl FnOnce() -> String) {
-        let since = |last: &SystemTime| self.now.duration_since(*last);
-        let is_due = |last: &SystemTime| since(last).map_or(true, |since| since >= DAY);
+        let last = self.said.get(&topic);
         if !is_so {
             self.said.remove(&topic);
-        } else if self.said.get(&topic).is_none_or(is_due) {
+        } else if last.is_none_or(|last| is_due(*last, self.now)) {
             self.said.insert(topic, self.now);
             self.say(level, text());
         }
@@ -340,8 +357,10 @@ impl<T> Drop for Failing<T> {
 struct Believed<V> {
     trust: Arc<Trust>,
     verifier: Arc<V>,
-    /// What is older in the files, or missing there.
+    /// What is older in the files, or missing there, and belongs there.
     kept: Vec<Kept>,
+    /// What is missing there because there is no room for it.
+    left_out: Vec<Kept>,
 }
 
 /// One side of connections: a service or a client.
@@ -389,7 +408,7 @@ impl<S: Side> Live<S> {
     pub fn start(files: &Files, kind: Kind, peer: Kind, clock: Clock) -> Result<Self, Error> {
         let now = clock.now();
         let content = files.read_trust()?;
-        let trust = Self::believed(files, peer, files.trust(&content)?)?;
+        let trust = Self::believed(files, peer, files.trust(&content)?, Vec::new())?;
         files.check_cas(&trust.trust, now)?;
         let trust = Part::new(content, trust);
         let content = files.read_own()?;
@@ -416,12 +435,22 @@ impl<S: Side> Live<S> {
         })
     }
 
-    fn believed(files: &Files, peer: Kind, trust: Trust) -> Result<Believed<S::Verifier>, Error> {
+    /// `kept` is what the files do not have.
+    fn believed(
+        files: &Files,
+        peer: Kind,
+        trust: Trust,
+        kept: Vec<Kept>,
+    ) -> Result<Believed<S::Verifier>, Error> {
         let verifier = S::verifier(peer, &trust).map_err(Error::file(&files.trusted))?;
+        let for_file = trust.lists_for_file();
+        let has_room = |kept: &Kept| for_file.contains(&&kept.list);
+        let (kept, left_out) = kept.into_iter().partition(has_room);
         Ok(Believed {
             verifier: Arc::new(verifier),
             trust: Arc::new(trust),
-            kept: Vec::new(),
+            kept,
+            left_out,
         })
     }
 
@@ -465,8 +494,7 @@ impl<S: Side> Live<S> {
             let mut trust = files.trust(content)?;
             let kept = trust.keep(&before.trust);
             let kept = kept.map_err(Error::file(&files.lists()))?;
-            let believed = Self::believed(files, self.peer, trust)?;
-            Ok(Believed { kept, ..believed })
+            Self::believed(files, self.peer, trust, kept)
         });
         // A list in use can be newer: somebody has brought it, or has put an older file
         // there.
@@ -564,21 +592,17 @@ impl<S: Side> Live<S> {
             said,
             ..
         } = &mut *read;
-        let mut notices = Notices {
-            said,
-            now: self.clock.now(),
-            new: Vec::new(),
-        };
+        let mut notices = Notices::new(said, self.clock.now());
         let mut new = Trust::clone(&trust.value.trust);
         let mut taken = Vec::new();
         for list in lists {
             match new.take(&list, between)? {
                 Taken::Yes => taken.push(list),
                 Taken::No => {}
-                Taken::NoRoom(why) => {
+                Taken::OnlyByHand(why) => {
                     let (ca, lists) = (list.name_of_ca(), self.files.lists());
                     let lists = lists.display();
-                    notices.daily(Topic::NoRoom(list.id()), Level::WARN, true, || {
+                    notices.daily(Topic::OnlyByHand(list.id()), Level::WARN, true, || {
                         format!(
                             "somebody has brought a new list of the CA {ca}, but it does not \
                              count here: {why}. So what this CA has revoked since the last one is \
@@ -594,8 +618,8 @@ impl<S: Side> Live<S> {
         let text = format!("has got a new list: from now on, trusts {}", describe(&new));
         let in_files = self.files.trust(&trust.content);
         let kept = in_files.map_err(|e| e.to_string())?.keep(&new)?;
-        let believed = Self::believed(&self.files, self.peer, new).map_err(|e| e.to_string())?;
-        trust.value = Believed { kept, ..believed };
+        let believed = Self::believed(&self.files, self.peer, new, kept);
+        trust.value = believed.map_err(|e| e.to_string())?;
         brought.extend(taken);
         brought.retain(|list| trust.value.trust.lists().any(|used| used == list));
         *self.side.write().unwrap() = Self::make(&trust.value, &own.value, &self.clock);
@@ -612,9 +636,11 @@ impl<S: Side> Live<S> {
             return Ok(None);
         };
         let mut present = self.files.trust(&self.files.read_trust()?)?;
-        let older = present.keep(trust).map_err(Error::file(&lists))?;
+        let mut older = present.keep(trust).map_err(Error::file(&lists))?;
+        let for_file = present.lists_for_file();
+        older.retain(|kept| for_file.contains(&&kept.list));
         if !older.is_empty() {
-            let content = List::to_pem(present.lists()).into_bytes();
+            let content = List::to_pem(for_file).into_bytes();
             files::change(&[Step::Public(lists, content)])?;
         }
         Ok(Some(older))
@@ -717,6 +743,14 @@ impl<S: Side> Live<S> {
                      that knows all revoked certificates after a restart"
                 )
             });
+            let has_no_room = believed.left_out.iter().any(|kept| kept.list == *list);
+            notices.daily(Topic::LeftOut(list.id()), Level::WARN, has_no_room, || {
+                format!(
+                    "there is no room in {lists} for the list of the CA {ca}, so it only counts \
+                     until the next start. This CA has been revoked itself, so that only matters \
+                     if it has another certificate with the same key"
+                )
+            });
             let is_old = list.until().is_some_and(|until| now >= until);
             let topic = Topic::OldList(list.id());
             notices.daily(topic, Level::WARN, is_old, || {
@@ -738,7 +772,7 @@ fn another(files: &Files, kind: Kind) -> String {
     }
 }
 
-/// The CAs for people, with what they have revoked.
+/// The CAs for people, with what they have revoked. It is the same as before if they are.
 fn describe(trust: &Trust) -> String {
     let cas = trust.cas.iter().map(|ca| match ca.list() {
         Some(list) => format!("CA {ca}, whose list is {list}"),
@@ -746,6 +780,9 @@ fn describe(trust: &Trust) -> String {
     });
     let others = trust.others.iter();
     let others = others.map(|list| format!("a list of the CA {}: {list}", list.name_of_ca()));
+    // Their order depends on who has been here.
+    let mut others: Vec<_> = others.collect();
+    others.sort();
     cas.chain(others).collect::<Vec<_>>().join("; ")
 }
 
@@ -1466,6 +1503,32 @@ mod tests {
             Some(ENDED_BY_AN_ERROR.into())
         );
         assert_eq!(watch.look(&looks, late(late(again))), None);
+    }
+
+    /// Others choose what some of them are about, and there is no end to that.
+    #[test]
+    fn what_was_said_is_only_remembered_as_long_as_it_matters() {
+        let every_day = Topic::OnlyByHand(Fingerprint::of(&[1]));
+        let once = Topic::OfAnotherCa(Serial::from_bytes(&[1]));
+        let start = SystemTime::now();
+        let mut said = HashMap::new();
+        let mut notices = Notices::new(&mut said, start);
+        notices.daily(every_day.clone(), Level::WARN, true, String::new);
+        notices.once(once.clone(), Level::WARN, true, String::new);
+        assert_eq!(notices.new.len(), 2);
+        let minute = Duration::from_secs(60);
+        for (now, remembered) in [
+            (start + DAY - minute, vec![&every_day, &once]),
+            // Somebody has set the clock back.
+            (start - minute, vec![&once]),
+        ] {
+            let mut said = said.clone();
+            Notices::new(&mut said, now);
+            assert_eq!(said.len(), remembered.len());
+            assert!(remembered.iter().all(|topic| said.contains_key(topic)));
+        }
+        Notices::new(&mut said, start + DAY);
+        assert_eq!(said.into_keys().collect::<Vec<_>>(), [once]);
     }
 
     /// Files at which each look lasts until the test says what it finds.

@@ -1213,13 +1213,20 @@ another leader uses the agent. The agent takes only what is newer, up to 1 MB, w
 it, and only lists of these CAs and of those that one of them has signed itself. So a thief
 with a leader's key can neither undo a list nor make one up. Whoever has the key of a CA in
 between can make as many others below it as he likes, so the lists of CAs further below have
-to be put into the file by hand. A list of a CA in between may fill 128 KiB, and all of them
-together 512 KiB, half of the file, so there is room for the one that revokes such a CA.
-Lists of CAs that a trusted one has revoked do not count there, but stay, as a CA can have
-another certificate with the same key. A list for which there is no room is named in the log
-once a day. A list that is only for some of the certificates of its CA has no answer about
-the others and would lock them out, so it does not come from a leader, unless it replaces one
-of the same kind.
+to be put into the file by hand. So has a list that is only for some of the certificates of
+its CA, unless it replaces one of the same kind: it has no answer about the others, and would
+lock them out. If a leader brings one of either kind, the log of the agent says so, once a
+day.
+
+A list of a CA in between may fill 128 KiB, and all of them together 512 KiB, half of the
+file, so there is room for the one that revokes such a CA. Those that somebody has put into
+the file count there as well. The log names a list for which there is no room. Lists of CAs
+that a trusted one has revoked do not count, and stay, as a CA can have another certificate
+with the same key. But whenever the agent writes the file, all of these together get only as
+much room as a single other one, and only what the others leave. The largest ones are left
+out first. They count until the next start, and the log names them once a day. After a start,
+an agent only knows that a CA has been revoked once somebody comes with a certificate of this
+CA. Until then, its list counts like any other.
 
 The agent goes by a new list at once, also for the test that it is running, and then writes
 it into its file, unless that is impossible. If somebody puts an older one there, or takes it
@@ -1421,7 +1428,9 @@ If none of them is there, one of the connections of the same certificate makes r
 address with the most of them, if it has at least two more there than the address of the new
 client, so that no place goes back and forth. So nobody can keep all others out with one
 certificate, nobody can keep out the owner of a certificate with a copy of it from elsewhere,
-and clients that only look at something never keep out those who control it. At a leader
+and clients that only look at something never keep out those who control it. But with a copy
+and many addresses, somebody can end open connections of the owner, until there are no more of
+them than from each of these addresses. Only revoking the certificate ends that. At a leader
 daemon, all certificates of one user count as a single one here, because everybody can log in
 as often as they want.
 

@@ -392,6 +392,10 @@ _crl.pem_
 	_ca.crt_ has signed itself. Lists of CAs further below, and lists that are only
 	for some of the certificates of a CA, have to be on each machine.
 
+	A list of such a CA that comes from a leader may have 128 KiB, and it is only
+	taken if the lists of all these CAs fit into 512 KiB, with those that you have
+	added. If they need more, add all of them on each machine yourself.
+
 _ca/_
 	The CA itself, on one machine only: its key _ca.key_, its certificate, its
 	list, and in _issued_ a copy of each certificate that it has signed. Keep a

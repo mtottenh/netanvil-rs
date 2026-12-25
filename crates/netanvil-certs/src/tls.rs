@@ -206,6 +206,7 @@ impl Files {
     pub const ROOM_FOR_CAS_BETWEEN: usize = files::MAX_BYTES as usize / 2;
 
     /// The same for each of these CAs, or one of them could leave no room for the others.
+    /// Those that are revoked have as much together.
     pub const ROOM_FOR_ONE_CA: usize = Self::ROOM_FOR_CAS_BETWEEN / 4;
 }
 
@@ -219,8 +220,8 @@ pub(crate) enum Taken {
     Yes,
     /// It is not newer, or none of these CAs has signed it.
     No,
-    /// It would count, but there is no room for it.
-    NoRoom(String),
+    /// It would only count if somebody put it into the file, for this reason.
+    OnlyByHand(String),
 }
 
 impl Trust {
@@ -295,6 +296,30 @@ impl Trust {
         }
     }
 
+    /// What to write into the file, which can only be so large. Lists of revoked CAs belong
+    /// there, too, as such a CA can have another certificate with the same key. But after a
+    /// start, nobody knows any more that they are of revoked CAs. So they must not take much
+    /// room from others.
+    pub fn lists_for_file(&self) -> Vec<&List> {
+        let size = |lists: &[&List]| List::to_pem(lists.iter().copied()).len();
+        let is_of_revoked =
+            |list: &&List| self.others.contains(list) && self.is_of_revoked_ca(list);
+        let (mut revoked, mut lists): (Vec<_>, Vec<_>) = self.lists().partition(is_of_revoked);
+        let rest = (files::MAX_BYTES as usize).saturating_sub(size(&lists));
+        // Without the largest ones, the most of them stay. If two have the same size, it is
+        // always the same one that stays, in whatever order they are here.
+        revoked.sort_by_cached_key(|list| (list.pem().len(), list.id()));
+        while size(&revoked) > rest.min(Files::ROOM_FOR_ONE_CA) {
+            revoked.pop();
+        }
+        lists.append(&mut revoked);
+        lists
+    }
+
+    fn is_of_revoked_ca(&self, list: &List) -> bool {
+        list.signer().is_some_and(|ca| self.has_revoked(ca))
+    }
+
     /// Whether one of these CAs has revoked this one. Its key may still be in another
     /// certificate.
     fn has_revoked(&self, ca: &CertificateDer) -> bool {
@@ -317,46 +342,61 @@ impl Trust {
     /// brought it. Only the owner of a trusted CA can make more of these, but whoever has
     /// the key of one of them can make as many others below it as he likes.
     pub fn take(&mut self, list: &List, between: &[CertificateDer]) -> Result<Taken, String> {
-        let (mut is_known, mut is_new) = (false, false);
+        let only_for_some = "it is only for some of the certificates of this CA, and nobody could \
+                             come with another one then";
+        let (mut is_known, mut taken) = (false, Taken::No);
         for ca in &mut self.cas {
             // Two CAs can have the same name, but no file can have the lists of both then.
             is_known |= list.names(&parse(&ca.der)?);
-            if list.is_signed_by(&ca.der)? && list.may_replace(ca.list()) {
-                ca.list = Some(list.clone());
-                is_new = true;
+            if !list.is_signed_by(&ca.der)? || !list.replaces(ca.list()) {
+                continue;
             }
+            taken = match list.leaves_some_out(ca.list()) {
+                true => Taken::OnlyByHand(only_for_some.into()),
+                false => {
+                    ca.list = Some(list.clone());
+                    Taken::Yes
+                }
+            };
         }
-        if is_new {
-            return Ok(Taken::Yes);
-        }
-        let Some(ca) = between.last().filter(|_| !is_known) else {
-            return Ok(Taken::No);
+        let Some((ca, below)) = between.split_last().filter(|_| !is_known) else {
+            return Ok(taken);
         };
+        if !list.is_signed_by(ca)? {
+            // One that cannot be checked is not known as theirs, and that is all.
+            let signer = |ca: &&CertificateDer| list.is_signed_by(ca).unwrap_or(false);
+            let present = below.iter().find(signer).map(|ca| self.list_of(ca));
+            return Ok(match present {
+                Some(Ok(present)) if list.replaces(present) => {
+                    Taken::OnlyByHand("none of the trusted CAs has signed this CA itself".into())
+                }
+                _ => Taken::No,
+            });
+        }
         // `webpki` accepts nothing of a CA with a list that it may not sign.
         let signer = parse(ca)?;
         let usage = signer.key_usage().ok().flatten();
         let may_sign = usage.is_none_or(|usage| usage.value.crl_sign());
-        let is_genuine = may_sign && list.is_signed_by(ca)?;
-        if !is_genuine || !list.may_replace(self.list_of(ca)?) {
+        let present = self.list_of(ca)?;
+        if !may_sign || !list.replaces(present) {
             return Ok(Taken::No);
+        }
+        if list.leaves_some_out(present) {
+            return Ok(Taken::OnlyByHand(only_for_some.into()));
         }
         let (for_one, for_all) = (Files::ROOM_FOR_ONE_CA, Files::ROOM_FOR_CAS_BETWEEN);
         let size = list.pem().len();
         if size > for_one {
-            return Ok(Taken::NoRoom(format!(
+            return Ok(Taken::OnlyByHand(format!(
                 "it has {size} bytes, and there is only room for {for_one}"
             )));
         }
         let others = self.others.iter().filter(|other| !other.has_same_ca(list));
         let others: Vec<_> = others.chain([list]).cloned().collect();
-        // Those of revoked CAs stay, as a CA can have another certificate with the same key.
-        // But they take no room from others.
-        let counted = others.iter().filter(|other| {
-            let signer = other.signer();
-            !signer.is_some_and(|ca| self.has_revoked(ca))
-        });
+        // Those of revoked CAs take no room from others.
+        let counted = others.iter().filter(|list| !self.is_of_revoked_ca(list));
         match List::to_pem(counted).len() {
-            size if size > for_all => Ok(Taken::NoRoom(format!(
+            size if size > for_all => Ok(Taken::OnlyByHand(format!(
                 "all lists of such CAs together would have {size} bytes, and there is only room \
                  for {for_all}"
             ))),

@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
-use netanvil_certs::testing::{self, Machine};
+use netanvil_certs::testing::{self, Machine, OpenCa};
 use netanvil_certs::{Ca, ClientFiles, Dir, Places, Scope, ServerFiles};
 use netanvil_proto::cluster::*;
-use netanvil_serve::{Access, ClientTls, Kind, Port, Serial, ServerTls};
+use netanvil_serve::{Access, Caller, ClientTls, Kind, Port, Serial, ServerTls};
 use netanvil_test_servers::recording;
 use netanvil_types::{Placement, PluginConfig, PluginType, RateConfig, TestConfig};
 use serde::de::DeserializeOwned;
@@ -39,7 +39,17 @@ struct Leader {
 
 impl Leader {
     fn new(machine: &Machine, name: &str, agent: &str) -> Self {
-        let (files, caller) = machine.somebody(Port::Agent, Kind::Leader, name);
+        Self::with(machine.somebody(Port::Agent, Kind::Leader, name), agent)
+    }
+
+    fn of(ca: &OpenCa, machine: &Machine, name: &str, agent: &str) -> Self {
+        Self::with(
+            machine.somebody_of(ca, Port::Agent, Kind::Leader, name),
+            agent,
+        )
+    }
+
+    fn with((files, caller): (Arc<ClientFiles>, Caller), agent: &str) -> Self {
         Self {
             client: client(&files),
             agent: agent.into(),
@@ -251,6 +261,43 @@ fn a_revoked_leader_loses_the_agent() {
     assert_eq!(numbers(second.revoked(&before).unwrap()), new);
     let error = first.report("u", 0).unwrap_err();
     assert!(error.contains("CertificateRevoked"), "{error}");
+}
+
+/// In a company, there often is another CA between the one that everybody trusts and the
+/// certificates. An agent gets to know it when somebody shows it.
+#[test]
+fn a_leader_brings_the_list_of_the_ca_between_too() {
+    let machine = Machine::new();
+    let agent = start_agent(machine.server(Kind::Agent));
+    let ca = machine.ca_between("operations");
+    let [first, second] = ["first", "second"].map(|name| Leader::of(&ca, &machine, name, &agent));
+    let numbers = |lists: RevocationLists| -> Vec<_> {
+        let lists = lists.into_iter();
+        lists.map(|list| (list.ca, list.number)).collect()
+    };
+    let known = numbers(second.info().revocation_lists);
+    let of_between = |number: Option<&str>| ("CN=operations".into(), number.map(String::from));
+    assert_eq!((known.len(), &known[1]), (2, &of_between(None)));
+
+    // That the other one has revoked something says nothing about these.
+    let of_root = Leader::new(&machine, "third", &agent).list_with_it(&machine);
+    let new = numbers(second.revoked(&of_root).unwrap());
+    assert_ne!(new[0], known[0]);
+    assert_eq!(new[1], of_between(None));
+    first.prepare("t", &config("127.0.0.1:1")).unwrap();
+
+    let list = ca.list(7, &[first.serial.clone()]);
+    let newest = numbers(second.revoked(&list).unwrap());
+    assert_eq!(newest, [new[0].clone(), of_between(Some("7"))]);
+    let error = first.report("t", 0).unwrap_err();
+    assert!(
+        error.contains("403") && error.contains("revoked"),
+        "{error}"
+    );
+    second.prepare("u", &config("127.0.0.1:1")).unwrap();
+    // It is nobody else's business.
+    let another = Leader::new(&machine, "another", &agent);
+    assert_eq!(numbers(another.info().revocation_lists), newest[..1]);
 }
 
 /// A leader can have begun with a command before that.

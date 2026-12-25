@@ -10,10 +10,44 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use netanvil_serve::{Access, Caller, ClientTls, Kind, Mark, Port, Serial, Usage};
-use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, RevokedCertParams, SanType, SerialNumber,
+};
 use rustls::{ClientConnection, StreamOwned};
 
 use crate::{files, Ca, ClientFiles, Clock, Dir, Files, Id, Lifetime, Scope, ServerFiles};
+
+/// A CA of which a test has the key.
+pub struct OpenCa {
+    certificate: Certificate,
+    key: KeyPair,
+    /// What is shown with each certificate, unless everybody has this CA in a file.
+    chain: String,
+}
+
+impl OpenCa {
+    /// Its list with this number, in which these certificates are.
+    pub fn list(&self, number: u64, revoked: &[Serial]) -> String {
+        let now = SystemTime::now();
+        let revoked = revoked.iter().map(|serial| RevokedCertParams {
+            serial_number: SerialNumber::from_slice(serial.as_bytes()),
+            revocation_time: now.into(),
+            reason_code: None,
+            invalidity_date: None,
+        });
+        let list = CertificateRevocationListParams {
+            this_update: now.into(),
+            next_update: (now + Lifetime::longest(Kind::Agent).as_duration()).into(),
+            crl_number: number.into(),
+            issuing_distribution_point: None,
+            revoked_certs: revoked.collect(),
+            key_identifier_method: self.certificate.params().key_identifier_method.clone(),
+        };
+        let list = list.signed_by(&self.certificate, &self.key).unwrap();
+        list.pem().unwrap()
+    }
+}
 
 /// A machine with certificates of all kinds. Its files are gone when it is
 /// dropped.
@@ -100,10 +134,21 @@ impl Machine {
     /// Somebody with a certificate of this kind and with this name: how they use such
     /// a service, and how it knows them.
     pub fn somebody(&self, port: Port, kind: Kind, name: &str) -> (Arc<ClientFiles>, Caller) {
+        self.somebody_of(&self.ca(), port, kind, name)
+    }
+
+    /// The same with a certificate from this CA.
+    pub fn somebody_of(
+        &self,
+        ca: &OpenCa,
+        port: Port,
+        kind: Kind,
+        name: &str,
+    ) -> (Arc<ClientFiles>, Caller) {
         let name = name.parse().unwrap();
         let mark = Mark { kind, name }.to_string();
         let id = Id::new().unwrap().to_string();
-        let files = self.odd(&id, &[&mark], Some(Usage::Client));
+        let files = self.odd_of(ca, &id, &[&mark], Some(Usage::Client));
         let server = match port {
             Port::Agent => Kind::Agent,
             Port::Test | Port::LeaderServer => Kind::Server,
@@ -125,11 +170,38 @@ impl Machine {
     /// usage, if it says so. The CA has really signed it, but with another program:
     /// this one only makes some of them.
     pub fn odd(&self, name: &str, marks: &[&str], usage: Option<Usage>) -> Files {
-        let read = |name| std::fs::read_to_string(self.dir.of_ca().join(name)).unwrap();
-        let ca_key = KeyPair::from_pem(&read("ca.key")).unwrap();
-        let ca = CertificateParams::from_ca_cert_pem(&read("ca.crt")).unwrap();
-        let ca = ca.self_signed(&ca_key).unwrap();
+        self.odd_of(&self.ca(), name, marks, usage)
+    }
 
+    /// The one that everybody trusts.
+    fn ca(&self) -> OpenCa {
+        let read = |name| std::fs::read_to_string(self.dir.of_ca().join(name)).unwrap();
+        let key = KeyPair::from_pem(&read("ca.key")).unwrap();
+        let ca = CertificateParams::from_ca_cert_pem(&read("ca.crt")).unwrap();
+        OpenCa {
+            certificate: ca.self_signed(&key).unwrap(),
+            key,
+            chain: String::new(),
+        }
+    }
+
+    /// Another CA that this one has signed, as companies often have it. Nobody has it in a
+    /// file, so it is shown with each certificate.
+    pub fn ca_between(&self, name: &str) -> OpenCa {
+        let above = self.ca();
+        let mut ca = CertificateParams::default();
+        ca.distinguished_name.push(DnType::CommonName, name);
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate().unwrap();
+        let certificate = ca.signed_by(&key, &above.certificate, &above.key).unwrap();
+        OpenCa {
+            chain: certificate.pem(),
+            certificate,
+            key,
+        }
+    }
+
+    fn odd_of(&self, ca: &OpenCa, name: &str, marks: &[&str], usage: Option<Usage>) -> Files {
         let addresses = ["localhost", "127.0.0.1"].map(String::from);
         let mut params = CertificateParams::new(addresses).unwrap();
         let marks = marks.iter().map(|mark| (*mark).try_into().unwrap());
@@ -142,13 +214,13 @@ impl Machine {
             .into_iter()
             .collect();
         let key = KeyPair::generate().unwrap();
-        let certificate = params.signed_by(&key, &ca, &ca_key).unwrap();
+        let certificate = params.signed_by(&key, &ca.certificate, &ca.key).unwrap();
         let odd = Files {
             trusted: self.dir.trusted(),
             certificate: self.dir.path().join(format!("{name}.crt")),
             key: self.dir.path().join(format!("{name}.key")),
         };
-        files::create(&odd.certificate, certificate.pem()).unwrap();
+        files::create(&odd.certificate, certificate.pem() + &ca.chain).unwrap();
         files::create(&odd.key, key.serialize_pem()).unwrap();
         odd
     }

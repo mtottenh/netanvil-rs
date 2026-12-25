@@ -13,7 +13,7 @@ use netanvil_distributed::{
     DistributedCoordinator, DistributedTestResult, HttpNodeClient, NodeClient, NodeError,
 };
 use netanvil_proto::cluster::{NodeDescription, TestRef, PROTOCOL_VERSION};
-use netanvil_serve::{Access, ClientTls, Kind, ServerTls, Usage};
+use netanvil_serve::{Access, ClientTls, Kind, Port, ServerTls, Usage};
 use netanvil_test_servers::recording;
 use netanvil_types::{NodeId, NodeInfo, NodeState, RateConfig, TestConfig};
 use rustls::{ServerConnection, StreamOwned};
@@ -288,6 +288,27 @@ fn a_certificate_that_has_ended_and_a_wrong_clock_are_explained() {
         let expected = "by its clock, the certificate of this leader is not valid now";
         assert!(said.contains(expected), "{said}");
     }
+
+    // These two last longer than their CA.
+    let lasting_agent = machine.odd("lasting", &["netanvil:agent:a"], Some(Usage::Server));
+    let (lasting_leader, _) = machine.somebody(Port::Agent, Kind::Leader, "lasting");
+    let (clock, shows) = clock();
+    let tls = lasting_agent.server(Kind::Agent, clock).unwrap();
+    let agent = start_agent(Access {
+        tls,
+        allowed_hosts: Vec::new(),
+    });
+    *shows.lock().unwrap() = now + 6 * 365 * DAY;
+    let said = error(lasting_leader.clone(), &agent);
+    assert!(
+        said.contains("this CA has ended by the ca.crt there"),
+        "{said}"
+    );
+    *shows.lock().unwrap() = now;
+    machine.wait(6 * 365 * DAY);
+    let said = error(lasting_leader, &agent);
+    let expected = "its certificate does not count here: the CA sha256:";
+    assert!(said.contains(expected), "{said}");
 }
 
 /// An agent and a leader on the same machine, who both read its files.

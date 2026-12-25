@@ -347,9 +347,13 @@ _agent.new.key_, _agent.new.csr_, _agent.new.crt_ and so on
 _crl.pem_
 	What the CAs in _ca.crt_ have revoked, with one list for each of them, see
 	*REVOKING*. Everybody can read it. A CA without a list cannot revoke anything
-	here, and there is a warning about it. If there are other CAs between one of these
-	and its certificates, all of them need a list or none. Services replace it when a
-	leader brings a newer one.
+	here, and there is a warning about it. Services replace it when a leader brings a
+	newer one.
+
+	If there are other CAs between one of these and its certificates, add their lists
+	to this file yourself. A leader passes on those of the CAs that are in its own
+	certificate file. Lists that are only for some of the certificates of a CA have to
+	be on each machine.
 
 _ca/_
 	The CA itself, on one machine only: its key _ca.key_, its certificate, its

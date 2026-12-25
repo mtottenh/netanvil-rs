@@ -170,11 +170,11 @@ impl ServerTls for Tls {
     }
 
     // Only an agent asks for these.
-    fn revocation_lists(&self) -> Vec<RevocationList> {
+    fn revocation_lists(&self, _: &[CertificateDer<'static>]) -> Vec<RevocationList> {
         unimplemented!()
     }
 
-    fn take_lists(&self, _: &str) -> Result<(), String> {
+    fn take_lists(&self, _: &str, _: &[CertificateDer<'static>]) -> Result<(), String> {
         unimplemented!()
     }
 

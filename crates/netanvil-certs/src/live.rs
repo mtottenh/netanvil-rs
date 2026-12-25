@@ -11,7 +11,6 @@ use std::time::{Duration, SystemTime};
 use netanvil_serve::{ClientTls, Kind, Name, RevocationList, Serial, ServerTls};
 use rustls::client::Resumption;
 use rustls::pki_types::{CertificateDer, UnixTime};
-use rustls::server::danger::ClientCertVerifier;
 use rustls::server::NoServerSessionStorage;
 use rustls::sign::SingleCertAndKey;
 use rustls::time_provider::TimeProvider;
@@ -22,8 +21,8 @@ use crate::certificate::{how_to_renew, utc};
 use crate::files::{self, Step};
 use crate::list::Number;
 use crate::tls::{
-    is_of_another_ca, provider, unix_time, Clients, Own, OwnContent, Servers, Trust, TrustContent,
-    Validity, LOCK,
+    is_of_another_ca, provider, unix_time, CaWithoutList, Clients, Own, OwnContent, Servers, Trust,
+    TrustContent, Validity, LOCK,
 };
 use crate::{Dir, Error, Files, Fingerprint, Lifetime, List, Places};
 
@@ -80,9 +79,9 @@ enum Topic {
     CaEnds(Fingerprint),
     CaEnded(Fingerprint),
     NoList(Fingerprint),
-    /// The files have an older one than this.
-    OldFile(Fingerprint),
-    OldList(Fingerprint, Number),
+    /// The files have an older list of this CA than the one in use.
+    OldFile(String),
+    OldList(String, Number),
 }
 
 /// Notices that are not said again and again.
@@ -187,7 +186,7 @@ struct Believed<V> {
     trust: Arc<Trust>,
     verifier: Arc<V>,
     /// The CAs whose list is older in the files, or missing there.
-    kept: Vec<Fingerprint>,
+    kept: Vec<String>,
 }
 
 /// One side of connections: a service or a client.
@@ -197,6 +196,9 @@ trait Side: Sized + Send + Sync + 'static {
 
     /// `peer` is what the other side has to be.
     fn verifier(peer: Kind, trust: &Trust) -> Result<Self::Verifier, String>;
+
+    /// What the verifier has noticed so far.
+    fn cas_without_list(verifier: &Self::Verifier) -> Vec<CaWithoutList>;
 
     fn new(trust: Arc<Trust>, verifier: Arc<Self::Verifier>, own: &Own, clock: &Clock) -> Self;
 }
@@ -230,7 +232,7 @@ impl<S: Side> Live<S> {
         let trust = Part::new(content, trust);
         let content = files.read_own()?;
         let own = files.own(&content, kind, files.dir(kind), now)?;
-        if trust.value.trust.has_revoked(&own.serial) {
+        if trust.value.trust.has_revoked(&own.certificate.cert[0]) {
             let revoked = format!("it has been revoked. {}", another(files, kind));
             return Err(Error::file(&files.certificate)(revoked));
         }
@@ -312,7 +314,7 @@ impl<S: Side> Live<S> {
         // A list in use can be newer: somebody has brought it, or has put an older file
         // there.
         let stored = match trust.value.kept.is_empty() {
-            true => Ok(false),
+            true => Ok(()),
             false => self.store(&trust.value.trust),
         };
         let new_own = own.refresh(files.read_own(), |content, _| {
@@ -358,13 +360,14 @@ impl<S: Side> Live<S> {
                 files.certificate.display()
             )
         });
-        self.about_trust(&trust.value, &stored, &mut notices);
+        self.about_trust(&trust.value, stored.as_ref().err(), &mut notices);
         notices.new
     }
 
     /// Go by these lists where they are newer than those in use, whoever has brought them.
-    /// The next [`refresh`](Self::refresh) also writes them into the files.
-    fn take(&self, lists: &str) -> Result<Vec<Notice>, String> {
+    /// The CAs `between` that somebody and a trusted one count as well. The next
+    /// [`refresh`](Self::refresh) also writes the lists into the files.
+    fn take(&self, lists: &str, between: &[CertificateDer]) -> Result<Vec<Notice>, String> {
         if lists.len() as u64 > files::MAX_BYTES {
             return Err(format!(
                 "lists of revoked certificates have {} bytes at most, and these have {}",
@@ -376,11 +379,12 @@ impl<S: Side> Live<S> {
         let mut read = self.read.lock().unwrap();
         let Read { trust, own, .. } = &mut *read;
         let mut new = Trust::clone(&trust.value.trust);
+        let mut is_new = false;
         for list in &lists {
-            // One that no CA here has signed changes nothing.
-            new.take(list)?;
+            // One that none of these CAs has signed changes nothing.
+            is_new |= new.take(list, between)?;
         }
-        if new.newest_lists() == trust.value.trust.newest_lists() {
+        if !is_new {
             return Ok(Vec::new());
         }
         let text = format!("has got a new list: from now on, trusts {}", describe(&new));
@@ -395,12 +399,12 @@ impl<S: Side> Live<S> {
         }])
     }
 
-    /// Write these lists into the files where those are older or missing. Returns false if
-    /// that has to wait, because somebody else is changing the files.
-    fn store(&self, trust: &Trust) -> Result<bool, Error> {
+    /// Write these lists into the files where those are older or missing. That has to wait
+    /// if somebody else is changing the files.
+    fn store(&self, trust: &Trust) -> Result<(), Error> {
         let lists = self.files.lists();
         let Some(_lock) = files::try_lock(&files::above(&lists).join(LOCK))? else {
-            return Ok(false);
+            return Ok(());
         };
         let mut present = self.files.trust(&self.files.read_trust()?)?;
         let older = present.keep(trust).map_err(Error::file(&lists))?;
@@ -408,14 +412,14 @@ impl<S: Side> Live<S> {
             let content = List::to_pem(present.lists()).into_bytes();
             files::change(&[Step::Public(lists, content)])?;
         }
-        Ok(true)
+        Ok(())
     }
 
     fn about_own(&self, own: &Own, trust: &Trust, notices: &mut Notices) {
         let (now, until) = (notices.now, own.validity.until);
         let place = self.files.certificate.display();
         let another = another(&self.files, self.kind);
-        let revoked = trust.has_revoked(&own.serial);
+        let revoked = trust.has_revoked(&own.certificate.cert[0]);
         notices.daily(
             Topic::Revoked(own.serial.clone()),
             Level::ERROR,
@@ -449,10 +453,10 @@ impl<S: Side> Live<S> {
         );
     }
 
-    fn about_trust<V>(
+    fn about_trust(
         &self,
-        believed: &Believed<V>,
-        stored: &Result<bool, Error>,
+        believed: &Believed<S::Verifier>,
+        not_stored: Option<&Error>,
         notices: &mut Notices,
     ) {
         let now = notices.now;
@@ -485,29 +489,38 @@ impl<S: Side> Live<S> {
                      still accepted here"
                 )
             });
+        }
+        for CaWithoutList { id, name } in S::cas_without_list(&believed.verifier) {
+            notices.once(Topic::NoList(id), Level::WARN, true, || {
+                format!(
+                    "there is no list of the CA {id} in {lists}. Its name is {name:?}, and it is \
+                     between a CA in {place} and a certificate that somebody uses. So whatever \
+                     it has revoked is still accepted here"
+                )
+            });
+        }
+        for (ca, list) in believed.trust.lists_by_ca() {
+            let is_kept = believed.kept.contains(&ca);
             // If somebody else is changing the files, there is another attempt soon.
-            let not_stored = stored.as_ref().err();
-            let not_stored = not_stored.filter(|_| believed.kept.contains(&id));
-            let topic = Topic::OldFile(id);
+            let not_stored = not_stored.filter(|_| is_kept);
+            let topic = Topic::OldFile(ca.clone());
             notices.daily(topic, Level::ERROR, not_stored.is_some(), || {
                 let why = not_stored.map(Error::to_string).unwrap_or_default();
                 format!(
-                    "the list of the CA {id} in {lists} is older than the one in use, or missing, \
+                    "the list of the CA {ca} in {lists} is older than the one in use, or missing, \
                      and cannot be replaced from here: {why}. Put the newest one there, as only \
                      that knows all revoked certificates after a restart"
                 )
             });
-            if let Some(list) = &ca.list {
-                let is_old = list.until().is_some_and(|until| now >= until);
-                let topic = Topic::OldList(id, list.number().clone());
-                notices.daily(topic, Level::WARN, is_old, || {
-                    format!(
-                        "the list of the CA {id} in {lists} was to be replaced by {}. There is a \
-                         new one where the CA is, after each certificate that it signs",
-                        list.until().map(utc).unwrap_or_default()
-                    )
-                });
-            }
+            let is_old = list.until().is_some_and(|until| now >= until);
+            let topic = Topic::OldList(ca.clone(), list.number().clone());
+            notices.daily(topic, Level::WARN, is_old, || {
+                format!(
+                    "the list of the CA {ca} in {lists} was to be replaced by {}. There is a \
+                     new one where the CA is, after each certificate that it signs",
+                    list.until().map(utc).unwrap_or_default()
+                )
+            });
         }
     }
 }
@@ -522,14 +535,13 @@ fn another(files: &Files, kind: Kind) -> String {
 
 /// The CAs for people, with what they have revoked.
 fn describe(trust: &Trust) -> String {
-    let each = trust.cas.iter().map(|ca| {
-        let id = ca.fingerprint();
-        match &ca.list {
-            Some(list) => format!("CA {id}, whose list is {list}"),
-            None => format!("CA {id}, which has no list"),
-        }
+    let cas = trust.cas.iter().map(|ca| match ca.list() {
+        Some(list) => format!("CA {ca}, whose list is {list}"),
+        None => format!("CA {ca}, which has no list"),
     });
-    each.collect::<Vec<_>>().join("; ")
+    let others = trust.others.iter();
+    let others = others.map(|list| format!("a list of the CA {}: {list}", list.name_of_ca()));
+    cas.chain(others).collect::<Vec<_>>().join("; ")
 }
 
 impl Validity {
@@ -603,6 +615,10 @@ impl Side for ServerSide {
         Clients::new(trust)
     }
 
+    fn cas_without_list(clients: &Clients) -> Vec<CaWithoutList> {
+        clients.cas_without_list()
+    }
+
     fn new(trust: Arc<Trust>, clients: Arc<Clients>, own: &Own, clock: &Clock) -> Self {
         let mut config = ServerConfig::builder_with_details(provider(), Arc::new(clock.clone()))
             .with_safe_default_protocol_versions()
@@ -629,12 +645,27 @@ impl ServerFiles {
 
     /// The same as [`take_lists`](ServerTls::take_lists). Returns what people should
     /// know now.
-    pub fn take(&self, lists: &str) -> Result<Vec<Notice>, String> {
-        let mut notices = self.live.take(lists)?;
+    pub fn take(
+        &self,
+        lists: &str,
+        client: &[CertificateDer<'static>],
+    ) -> Result<Vec<Notice>, String> {
+        let between = self.between(client)?;
+        let mut notices = self.live.take(lists, &between)?;
         if !notices.is_empty() {
             notices.extend(self.refresh());
         }
         Ok(notices)
+    }
+
+    /// The CAs between a trusted one and the certificate of a client that is still good.
+    fn between(
+        &self,
+        client: &[CertificateDer<'static>],
+    ) -> Result<Vec<CertificateDer<'static>>, String> {
+        let now = unix_time(self.live.clock.now())?;
+        let between = self.live.side().clients.between(client, now);
+        between.map_err(|e| what_has_changed(&e))
     }
 
     /// See [`ClientFiles::keep_fresh`].
@@ -653,27 +684,23 @@ impl ServerTls for ServerFiles {
     }
 
     fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), String> {
-        let (certificate, others) = certificates
-            .split_first()
-            .ok_or("a client certificate is required")?;
         let is_fresh = self.live.is_kept_fresh();
         is_fresh.map_err(|why| format!("this {} {why}", self.kind()))?;
-        let now = unix_time(self.live.clock.now())?;
-        let clients = self.live.side().clients.clone();
-        let checked = clients.verify_client_cert(certificate, others, now);
-        checked.map(drop).map_err(|e| what_has_changed(&e))
+        self.between(certificates).map(drop)
     }
 
     fn until(&self) -> SystemTime {
         self.live.side().until
     }
 
-    fn revocation_lists(&self) -> Vec<RevocationList> {
-        self.live.side().trust.newest_lists()
+    fn revocation_lists(&self, client: &[CertificateDer<'static>]) -> Vec<RevocationList> {
+        // Whoever is not let in any more hears nothing about its CAs.
+        let between = self.between(client).unwrap_or_default();
+        self.live.side().trust.newest_lists(&between)
     }
 
-    fn take_lists(&self, lists: &str) -> Result<(), String> {
-        self.take(lists).map(log)
+    fn take_lists(&self, lists: &str, client: &[CertificateDer<'static>]) -> Result<(), String> {
+        self.take(lists, client).map(log)
     }
 
     fn may_run_code(&self) -> Result<(), String> {
@@ -715,6 +742,10 @@ fn what_has_changed(error: &rustls::Error) -> String {
             time(not_after),
             time(now)
         ),
+        rustls::Error::NoCertificatesPresented => "a client certificate is required".into(),
+        rustls::Error::InvalidCertificate(CertificateError::Other(why)) => {
+            format!("your certificate does not count here any more: {why}")
+        }
         e => format!("your certificate is not good any more: {e}"),
     }
 }
@@ -734,6 +765,10 @@ impl Side for ClientSide {
 
     fn verifier(peer: Kind, trust: &Trust) -> Result<Servers, String> {
         Servers::new(peer, trust)
+    }
+
+    fn cas_without_list(servers: &Servers) -> Vec<CaWithoutList> {
+        servers.cas_without_list()
     }
 
     fn new(trust: Arc<Trust>, servers: Arc<Servers>, own: &Own, clock: &Clock) -> Self {
@@ -823,8 +858,11 @@ impl ClientTls for ClientFiles {
     }
 
     fn revocation_lists(&self) -> (Vec<RevocationList>, String) {
-        let trust = &self.0.side().trust;
-        (trust.newest_lists(), trust.lists_of_cas())
+        let side = self.0.side();
+        // Whoever gets them sees the same certificates.
+        let between = &side.own.certificate.cert[1..];
+        let trust = &side.trust;
+        (trust.newest_lists(between), trust.lists_for_others(between))
     }
 }
 
@@ -921,9 +959,9 @@ mod tests {
             dir.revoke(&ca, &[serial], SystemTime::now()).unwrap()
         };
         let mut in_use = Trust::clone(&agent.live.side().trust);
-        assert_eq!(in_use.take(&revoke(&other)), Ok(true));
+        assert_eq!(in_use.take(&revoke(&other), &[]), Ok(true));
         revoke(&ours);
-        assert!(agent.live.store(&in_use).unwrap());
+        agent.live.store(&in_use).unwrap();
         let newest = of_ca(&ours) + &of_ca(&other);
         assert_eq!(fs::read_to_string(ours.revoked()).unwrap(), newest);
     }

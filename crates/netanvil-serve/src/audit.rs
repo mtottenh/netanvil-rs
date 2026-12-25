@@ -247,6 +247,7 @@ fn about_certificate(error: &rustls::Error) -> Option<&'static str> {
         Revoked => "the certificate has been revoked",
         UnknownIssuer | BadSignature => "the certificate comes from another CA",
         InvalidPurpose | InvalidPurposeContext { .. } => "the certificate is not for a client",
+        Other(_) => "its CA is not valid now, or nobody knows whether it was revoked",
         _ => "the certificate is not valid",
     })
 }

@@ -123,8 +123,10 @@ impl Dir {
             .and_then(|cas| Trust::new(cas, before.trust.others.clone()))
             .map_err(Error::file(&from))?;
         // Those of CAs that would not be trusted any more are not needed.
-        for list in before.trust.cas.iter().filter_map(|ca| ca.list.as_ref()) {
-            trust.take(list).map_err(Error::file(&self.revoked()))?;
+        for list in before.trust.cas.iter().filter_map(TrustedCa::list) {
+            for ca in &mut trust.cas {
+                ca.take(list).map_err(Error::file(&self.revoked()))?;
+            }
         }
         for (path, list) in lists {
             trust.take_new(&list).map_err(Error::file(path))?;

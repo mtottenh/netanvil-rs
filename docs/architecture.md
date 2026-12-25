@@ -1067,22 +1067,33 @@ open.
 
 **Taking certificates back.** `certs revoke` writes a list, signed by the CA, which each
 machine with a leader has to get as `crl.pem`. There is one list for each CA, and the one
-with the highest number counts, whoever brings it. For a CA with a list, a certificate
-counts only if that list has an answer about it. A CA without one, for example one of a
-company, is accepted with a warning that nothing can be revoked. A list whose date is over
-still counts, also with a warning: it would help nobody if all agents stood still because
-of a forgotten file.
+with the highest number counts, whoever brings it. A list whose date is over still counts,
+with a warning: it would help nobody if all agents stood still because of a forgotten file.
 
-Agents get the list from their leaders. `GET /info` says for each CA which one an agent
-goes by, and a leader that has another one sends its own (`/cluster/revoked`): before a
-test, every 60 seconds during one, and a daemon also between tests. That needs no lease, so
-it works while another leader uses the agent. The agent takes only what one of its own CAs
-has signed and what is newer, up to 1 MB, whoever sends it. So a thief with a leader's key can
-neither undo a list nor make one up. The agent goes by it at once, also for the test that it is
-running, and then writes it into its file, unless that is impossible. A leader names its own
-test when it sends lists, because the agent may not have seen yet that it has another
-certificate now. If the agent's list is newer than the leader's, the leader says that its own
-file is old.
+In a company, there can be other CAs between the one in `ca.crt` and a certificate. Each of
+them counts for itself. If there is a list of a CA, it has to have an answer about what this
+CA has signed on the way to the certificate, and that must not be revoked. Without a list,
+nobody can know, so whatever the CA has signed is accepted, with a warning about this CA.
+So no list locks out what another CA has signed. `webpki` checks both, for one way after the
+other from the certificate to a trusted CA. Only `netanvil-certs` decides which lists it
+gets, by their signatures: names of CAs are not unique.
+
+Agents get the list from their leaders. `GET /info` says which one an agent goes by for each
+CA in its `ca.crt`, and for each one between those and the certificate of whoever asks. A
+leader that has another one sends its own (`/cluster/revoked`): before a test, every 60
+seconds during one, and a daemon also between tests. That needs no lease, so it works while
+another leader uses the agent. The agent takes only what one of these CAs has signed and
+what is newer, up to 1 MB, whoever sends it. So a thief with a leader's key can neither undo
+a list nor make one up. Lists of CAs in between never fill more than half of that, so there
+is room for the one that revokes such a CA. A list that is only for some of the certificates
+of its CA has no answer about the others and would lock them out, so it does not come from a
+leader, unless it replaces one of the same kind.
+
+The agent goes by a new list at once, also for the test that it is running, and then writes
+it into its file, unless that is impossible. If somebody puts an older one there, the agent
+puts its own back, as it would only know the file after a restart. A leader names its own test
+when it sends lists, because the agent may not have seen yet that it has another certificate
+now. If the agent's list is newer than the leader's, the leader says that its own file is old.
 
 **Who has used an agent.** With a copy of a leader's key, somebody is this leader for every
 agent. Only the leader itself can notice that, so agents help it: `GET /info` and the answer

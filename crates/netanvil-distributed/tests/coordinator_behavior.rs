@@ -95,6 +95,8 @@ struct Fake {
     used_meanwhile: Option<LastUse>,
     lists: RevocationLists,
     refuses_lists: bool,
+    /// As if they were only for some certificates.
+    ignores_lists: bool,
 
     config: Option<PrepareRequest>,
     prepared: Option<Instant>,
@@ -156,6 +158,7 @@ fn agent(id: &str) -> Fake {
         used_meanwhile: None,
         lists: Vec::new(),
         refuses_lists: false,
+        ignores_lists: false,
         config: None,
         prepared: None,
         started: None,
@@ -460,6 +463,7 @@ impl NodeClient for Cluster {
             }
             for list in serde_json::from_str::<RevocationLists>(&request.lists).unwrap() {
                 let same_ca = a.lists.iter_mut().filter(|own| own.ca == list.ca);
+                let same_ca = same_ca.filter(|_| !a.ignores_lists);
                 for own in same_ca.filter(|own| own.number < list.number) {
                     *own = list.clone();
                 }
@@ -2540,6 +2544,10 @@ async fn agents_get_the_lists_of_their_leader() {
             refuses_lists: true,
             ..with("stubborn", &[list("X", Some(1))])
         },
+        Fake {
+            ignores_lists: true,
+            ..with("without", &[list("X", None)])
+        },
     ]);
     *cluster.1.borrow_mut() = vec![list("X", Some(2)), list("Y", None), list("Z", Some(1))];
     let agents: Arc<Mutex<Vec<AgentStatus>>> = Arc::default();
@@ -2577,6 +2585,9 @@ async fn agents_get_the_lists_of_their_leader() {
         }
         let (_, warnings) = status("stubborn");
         assert!(warnings[0].contains("cannot be told") && warnings[0].contains("too long"));
+        let (_, warnings) = status("without");
+        let expected = "has no list of what the CA X has revoked, and does not take that";
+        assert!(warnings[0].contains(expected), "{warnings:?}");
 
         // Somebody revokes a certificate, or the reason is gone.
         cluster.1.borrow_mut()[0] = list("X", Some(4));

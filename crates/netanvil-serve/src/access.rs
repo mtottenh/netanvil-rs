@@ -85,21 +85,22 @@ pub trait ServerTls: Send + Sync {
     /// When the certificate of the service ends.
     fn until(&self) -> SystemTime;
 
-    /// The newest list of revoked certificates of each CA that the service trusts.
-    fn revocation_lists(&self) -> Vec<RevocationList>;
+    /// The newest list of revoked certificates of each CA that the service trusts, and of
+    /// each CA between those and the certificate of a client, who has shown all of them.
+    fn revocation_lists(&self, client: &[CertificateDer<'static>]) -> Vec<RevocationList>;
 
-    /// Refuse the certificates in these lists from now on, given in PEM form, if a CA that
-    /// the service trusts has signed them. Older ones than the present change nothing, and
-    /// neither do those of other CAs. It does not matter who has brought them.
-    fn take_lists(&self, lists: &str) -> Result<(), String>;
+    /// Refuse the certificates in these lists from now on, given in PEM form, if one of
+    /// these CAs has signed them. Older ones than the present change nothing, and neither
+    /// do those of other CAs. It does not matter which client has brought them.
+    fn take_lists(&self, lists: &str, client: &[CertificateDer<'static>]) -> Result<(), String>;
 
     /// Whether the service may run code of its clients. An error says why not: if that
     /// code broke out, it would find something that is worth more than the service.
     fn may_run_code(&self) -> Result<(), String>;
 }
 
-/// The newest list of revoked certificates of a CA that somebody trusts. Two of them are
-/// the same if all of this is.
+/// The newest list of revoked certificates of a CA. Two of them are the same if all of
+/// this is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevocationList {
     /// The name of the CA.
@@ -139,8 +140,8 @@ pub trait ClientTls: Send + Sync {
     /// Who the client is for a service.
     fn name(&self) -> Name;
 
-    /// The newest list of revoked certificates of each CA that the client trusts, and all
-    /// of them in PEM form.
+    /// The newest list of revoked certificates of each CA that the client trusts, and of
+    /// those between them and its own certificate. Also all of these lists in PEM form.
     fn revocation_lists(&self) -> (Vec<RevocationList>, String);
 }
 

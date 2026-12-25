@@ -153,9 +153,12 @@ async fn prepare(
     Ok(prepared(test, address))
 }
 
-/// What this agent goes by.
-pub(crate) fn revocation_lists(agent: &Agent) -> RevocationLists {
-    let lists = agent.tls.revocation_lists().into_iter();
+/// What this agent goes by, as far as it is about the CAs of whoever asks.
+pub(crate) fn revocation_lists(agent: &Agent, caller: &Caller) -> RevocationLists {
+    let lists = agent
+        .tls
+        .revocation_lists(caller.certificates())
+        .into_iter();
     lists
         .map(|list| RevocationList {
             ca: list.ca,
@@ -173,15 +176,15 @@ async fn revoked(State(agent): State<Agent>, caller: Caller, body: Bytes) -> Ans
             test.continue_for(&caller);
         }
     }
-    let tls = agent.tls.clone();
+    let (tls, leader) = (agent.tls.clone(), caller.certificates().clone());
     // It writes files.
-    let taken = tokio::task::spawn_blocking(move || tls.take_lists(&lists)).await;
+    let taken = tokio::task::spawn_blocking(move || tls.take_lists(&lists, &leader)).await;
     taken
         .unwrap_or_else(|e| Err(format!("cannot take the lists: {e}")))
         .map_err(|e| Refused(RefusalCode::Invalid, e))?;
     agent.check_certificates();
     Ok(Json(RevokedAnswer {
-        revocation_lists: revocation_lists(&agent),
+        revocation_lists: revocation_lists(&agent, &caller),
     }))
 }
 

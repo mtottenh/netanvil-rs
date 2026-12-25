@@ -239,9 +239,10 @@ fn no_test() -> Refused {
 
 async fn get_info(
     State(state): State<Agent>,
+    caller: Caller,
     ClientAddress(address): ClientAddress,
 ) -> Json<NodeDescription> {
-    let revocation_lists = cluster::revocation_lists(&state);
+    let revocation_lists = cluster::revocation_lists(&state, &caller);
     let node = state.lock();
     Json(NodeDescription {
         node: NodeInfo {

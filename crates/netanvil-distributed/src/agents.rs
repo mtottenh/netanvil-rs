@@ -130,14 +130,22 @@ pub(crate) async fn share_lists(
         tracing::info!("the agent at {addr} has got the list of revoked certificates");
         return None;
     };
+    if theirs.number.is_none() {
+        return Some(format!(
+            "has no list of what the CA {} has revoked, and does not take that of this leader. \
+             Put it into the crl.pem on that machine, or it accepts certificates that have been \
+             revoked",
+            printable(&own.ca)
+        ));
+    }
     let describe = |list: &RevocationList| {
         let known = [&list.number, &list.issued].map(|known| known.as_deref().unwrap_or("none"));
         format!("{} of {}", printable(known[0]), printable(known[1]))
     };
     Some(format!(
         "has another list of what the CA {} has revoked: number {}, and this leader has number {}. \
-         Copy the newest crl.pem from where the CA is to the machine of this leader, or it may \
-         trust agents whose certificates have been revoked",
+         Copy the newest crl.pem from where the CA is to both machines, or one of them may accept \
+         certificates that have been revoked",
         printable(&own.ca),
         describe(theirs),
         describe(own)

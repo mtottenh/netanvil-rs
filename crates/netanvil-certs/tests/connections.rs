@@ -358,14 +358,17 @@ fn a_ca_that_has_ended_vouches_for_nobody() {
         [by_agent, connect(&leader, &agent, "localhost").map(drop)]
     };
     assert_eq!(connect_at(end - DAY / 2), [Ok(()), Ok(())]);
-    for (time, reason) in [
-        (start - DAY, "not valid yet"),
-        (end, "expired"),
-        (end + DAY, "expired"),
+    let name = format!("the CA {} is valid from", ca.fingerprint());
+    for (time, advice) in [
+        (start - DAY, "check the clock"),
+        (end, "certs renew ca"),
+        (end + DAY, "certs renew ca"),
     ] {
         for (refused, side) in connect_at(time).into_iter().zip(["server: ", "client: "]) {
             let error = refused.unwrap_err();
-            assert!(error.starts_with(side) && error.contains(reason), "{error}");
+            assert!(error.starts_with(side), "{error}");
+            // Not the certificate, which is good for longer.
+            assert!(error.contains(&name) && error.contains(advice), "{error}");
         }
     }
 
@@ -491,11 +494,7 @@ fn what_cannot_work_is_said_at_the_start() {
         (trust(&damaged), "damaged", "is damaged"),
         (trust(&nonsense), "nonsense", "is damaged"),
         (trust(&good.certificate), "agent.crt", "not that of a CA"),
-        (
-            trust(&ended_ca.dir.trusted()),
-            "ca.crt",
-            "the CA is valid from",
-        ),
+        (trust(&ended_ca.dir.trusted()), "ca.crt", "the CA sha256:"),
         (trust(&any_ca), "any-ca", "others can change it"),
         (
             show(&any_certificate),

@@ -388,6 +388,13 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
             timestamp(until),
             Kind::Leader
         ),
+        // Agents only say so in these two cases.
+        AlertReceived(AlertDescription::CertificateUnknown) => {
+            "it knows the CA of the certificate of this leader, but does not accept the \
+             certificate: this CA has ended by the ca.crt there, or the crl.pem there does not \
+             say whether the certificate has been revoked. Put the newest ones on that machine"
+                .into()
+        }
         AlertReceived(AlertDescription::CertificateRevoked) => format!(
             "the certificate of this leader has been revoked: {RENEW} {}",
             Kind::Leader
@@ -688,6 +695,11 @@ mod tests {
                 AlertReceived(AlertDescription::DecryptError),
                 NOW + HOUR,
                 &["it does not trust", "the same ca.crt"],
+            ),
+            (
+                AlertReceived(AlertDescription::CertificateUnknown),
+                NOW + HOUR,
+                &["it knows the CA", "Put the newest ones on that machine"],
             ),
             (
                 ended,

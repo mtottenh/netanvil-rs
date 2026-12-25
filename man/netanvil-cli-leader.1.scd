@@ -194,7 +194,7 @@ test, see the *--target-* options in *netanvil-protocols*(7).
 	output comes afterwards. Without a terminal, there is only that one. See
 	*netanvil-dashboard*(7). While somebody looks, the agents tell this leader more
 	about their threads, including the names of other programs that use the same
-	CPUs. Agents of an earlier release do not, and are shown without that.
+	CPUs.
 
 *--event-log-dir* _NAME_
 	Log every request (Arrow IPC) on the agents. This is the name of a new

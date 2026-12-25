@@ -233,7 +233,7 @@ what a test sends is only for those who may change it. For all others, each text
 could say so is _[hidden]_. If the test has a plugin, that is every error and every line
 of the log. If not, it is only the lines of the log below the level _info_.
 
-An agent of an earlier release does not tell this. It has a row with its figures like the
+An agent of a release that cannot tell this yet has a row with its figures like the
 others, but no threads and no log.
 
 # THE TERMINAL

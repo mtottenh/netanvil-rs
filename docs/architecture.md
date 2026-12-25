@@ -704,9 +704,10 @@ rate for it would make the next one look worse still.
 
 If too many requests got no answer, the latency is not known, only that it is
 longer than some time, and a setpoint has no error to work with. It takes the
-largest possible one for each window in which such requests ended. To prove that
-they are rare again takes hundreds of requests, which is minutes at a low rate.
-Repeating the error until then would integrate one event again and again. So the
+largest possible one for each window in which such requests ended (automatic gains
+use an average, which a single such window moves only part of the way there). To
+prove that they are rare again takes hundreds of requests, which is minutes at a low
+rate. Repeating the error until then would integrate one event again and again. So the
 rate is held in the windows after it, and only until so many requests were answered
 in a row that the failures cannot have gone on as they were (`Evidence::is_over`).
 While the target fails, each window has failures of its own, at the latest after

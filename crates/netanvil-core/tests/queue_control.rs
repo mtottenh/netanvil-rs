@@ -577,7 +577,13 @@ fn a_target_that_loses_every_third_window_gets_less_load() {
     for seed in 1..=3 {
         let mut queue = pausing(seed, 0.0, 0.0);
         queue.timeout_s = 10.0;
-        queue.lost = Box::new(|t| if t as u64 % 3 == 0 { 1.0 } else { 0.0 });
+        queue.lost = Box::new(|t| {
+            if (t as u64).is_multiple_of(3) {
+                1.0
+            } else {
+                0.0
+            }
+        });
         let gains = json!({ "kp": 0.05, "ki": 0.005 });
         let mut sim = Loop::new(setpoint_alone(&gains, 1000.0), 1.0, 1800.0);
         let result = run(&mut sim, &mut queue, 1800.0);

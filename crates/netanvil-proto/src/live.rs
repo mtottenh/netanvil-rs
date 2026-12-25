@@ -18,7 +18,7 @@ use netanvil_types::text::printable;
 use netanvil_types::{
     BeforePause, ClientSignal, ControllerType, ControllerView, Counts, HttpVersion, MetricsSummary,
     Protocol, ProtocolConfig, RateConfig, SaturationInfo, SchedulerConfig, ServerSignal,
-    TcpTestMode, TestConfig, UdpMatching, ValueDistribution, Waited,
+    TcpTestMode, TestConfig, UdpMatching, Waited,
 };
 use serde::{Deserialize, Serialize};
 
@@ -152,14 +152,10 @@ impl Needs {
 fn gets_no_answers(config: &TestConfig) -> bool {
     match &config.protocol {
         Some(ProtocolConfig::Udp(udp)) => !udp.expect_response,
-        Some(ProtocolConfig::Tcp(tcp)) => match tcp.mode {
-            TcpTestMode::Echo => !tcp.expect_response,
-            TcpTestMode::Sink => true,
-            TcpTestMode::RR | TcpTestMode::CRR => {
-                matches!(tcp.response_size, ValueDistribution::Fixed(0))
-            }
-            TcpTestMode::Source | TcpTestMode::Bidir => false,
-        },
+        Some(ProtocolConfig::Tcp(tcp)) => {
+            let is_exchange = matches!(tcp.mode, TcpTestMode::RR | TcpTestMode::CRR);
+            !tcp.awaits_replies() || is_exchange && tcp.response_size.is_zero()
+        }
         _ => false,
     }
 }
@@ -1442,7 +1438,9 @@ fn describe(metric: &MetricRef) -> (String, &'static str, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netanvil_types::{PluginConfig, PluginType, TcpProtocolConfig, UdpProtocolConfig};
+    use netanvil_types::{
+        PluginConfig, PluginType, TcpProtocolConfig, UdpProtocolConfig, ValueDistribution,
+    };
     use serde_json::json;
 
     fn seconds(secs: u64) -> Duration {
@@ -1853,13 +1851,23 @@ mod tests {
         let no_answers = |config: &TestConfig| about(config).no_answers;
         assert!(no_answers(&udp(|udp| udp.expect_response = false)));
         assert!(no_answers(&tcp(|tcp| tcp.expect_response = false)));
-        assert!(no_answers(&tcp(|tcp| tcp.mode = TcpTestMode::Sink)));
-        assert!(no_answers(&tcp(|tcp| {
-            tcp.mode = TcpTestMode::RR;
-            tcp.response_size = ValueDistribution::Fixed(0);
-        })));
-        for mode in [TcpTestMode::Echo, TcpTestMode::Source, TcpTestMode::Bidir] {
-            assert!(!no_answers(&tcp(|tcp| tcp.mode = mode)), "{mode}");
+        let exchange = |mode, size| {
+            tcp(move |tcp| {
+                tcp.mode = mode;
+                tcp.response_size = ValueDistribution::Fixed(size);
+            })
+        };
+        for (mode, size, answers) in [
+            (TcpTestMode::Echo, 0, true),
+            (TcpTestMode::RR, 1, true),
+            (TcpTestMode::RR, 0, false),
+            (TcpTestMode::CRR, 0, false),
+            (TcpTestMode::Source, 1, true),
+            (TcpTestMode::Sink, 0, false),
+            // What comes back there belongs to no request.
+            (TcpTestMode::Bidir, 1, false),
+        ] {
+            assert_eq!(no_answers(&exchange(mode, size)), !answers, "{mode} {size}");
         }
         assert!(![udp(|_| ()), dns, redis, http(HttpVersion::Http1)]
             .iter()

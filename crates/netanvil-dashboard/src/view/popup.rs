@@ -45,7 +45,7 @@ pub fn question(app: &App, look: Look, question: &Question, area: Rect, buf: &mu
     let now = app.latest();
     let nodes = now.map_or(0, |now| now.nodes.len());
     let has_begun = now.is_some_and(|now| now.phase != Phase::Preparing);
-    let who = match app.model.about.on_agents {
+    let who = match nodes > 1 {
         true => format!("of the whole test (all {nodes} agents)"),
         false => "of the whole test".into(),
     };

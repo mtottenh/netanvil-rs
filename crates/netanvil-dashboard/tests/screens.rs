@@ -16,7 +16,7 @@ use netanvil_dashboard::model::Place;
 use netanvil_dashboard::{view, Action, App, Command, Key, Look};
 use netanvil_proto::live::*;
 use netanvil_proto::log::{Level, Line};
-use netanvil_types::ControllerType;
+use netanvil_types::{ControllerType, ServerSignal};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
@@ -173,6 +173,25 @@ fn a_test_without_agents_begins_at_its_machine() {
 }
 
 /// Whoever watches a test on a leader stays until they leave, also after its end.
+/// With one agent, there is nobody to tell it from.
+#[test]
+fn a_single_agent_is_not_called_the_only_one() {
+    let mut app = with("fine", |now| {
+        now.nodes.truncate(1);
+        now.nodes[0].figures.service.p99 = Some(6_000.0);
+        now.nodes[0].signals.target = vec![ServerSignal::SlowResponses];
+    });
+    let screen = text(&draw(&mut app, 100, 30));
+    let expected = " Target   SLOW   lg-01: p99 is 6,000 ms from the start";
+    assert!(screen.contains(expected), "{screen}");
+    keys(&mut app, "p");
+    let question = text(&draw(&mut app, 100, 30));
+    assert!(
+        question.contains("The rate of the whole test goes to 0."),
+        "{question}"
+    );
+}
+
 #[test]
 fn a_test_that_is_over() {
     let mut app = app("agents");

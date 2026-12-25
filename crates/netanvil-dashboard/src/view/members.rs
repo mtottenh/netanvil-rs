@@ -190,7 +190,7 @@ impl Page<'_> {
         let word = match node.state {
             State::Preparing => Span::styled(" loads", look.dim()),
             State::Running if is_starting => Span::styled(" ready", look.good()),
-            State::Draining => Span::styled(" waits", look.dim()),
+            State::Draining => Span::styled(" ends", look.dim()),
             State::Finished => Span::styled(" done", look.dim()),
             _ => {
                 let word = app.moment().map_or(Word::Unknown, |m| m.word(place));

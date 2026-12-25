@@ -4,7 +4,7 @@
  Load     ?      the test failed: 1 of 24 agents failed: lg-11 (10.0.0.11:9090)
  Target   ?      nothing is sent any more
  Client   LOST   lg-11: no answer for 24 s
- Agents   0/24   ··········!·············  1 lost
+ Agents   23/24  ■■■■■■■■■■!■■■■■■■■■■■■■  done, 1 lost
 ─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
  200k ┤╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌     240 ┤                   ░
       ┤███████████████████████████████         ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░

@@ -112,8 +112,19 @@ impl Page<'_> {
         let Some(moment) = app.moment().filter(|_| area.height > 0) else {
             return;
         };
+        // Then they have no figures any more, and are done or not.
+        let is_over = matches!(moment.now.phase, Phase::Draining | Phase::Finished);
         let (what, words) = match &app.place {
+            Place::Test if is_over => {
+                let nodes = moment.now.nodes.iter().zip(&moment.words);
+                let words = nodes.map(|(node, word)| match node.state {
+                    State::Finished if !word.is_trouble() => Word::Ok,
+                    _ => *word,
+                });
+                ("Agents", words.collect())
+            }
             Place::Test => ("Agents", moment.words.clone()),
+            Place::Node(_) if is_over => ("Threads", Vec::new()),
             Place::Node(name) => {
                 let node = moment.now.node(name);
                 ("Threads", node.map_or(Vec::new(), words_of_threads))
@@ -158,6 +169,10 @@ impl Page<'_> {
             Word::Low,
         ];
         let mut between = "  ";
+        if is_over {
+            line.push(Span::raw("  done"));
+            between = ", ";
+        }
         for word in troubles.into_iter().filter(|word| count(*word) > 0) {
             let name = match (word, count(word)) {
                 (Word::Fails, 2..) => "fail".into(),
@@ -335,8 +350,9 @@ impl Page<'_> {
     fn target(&self) -> (Word, String) {
         let app = self.app;
         if let Some((problem, more)) = self.first_of(Side::Target) {
+            let has_others = app.now().is_some_and(|now| now.nodes.len() > 1);
             let only = match problem.place() {
-                Place::Node(_) if app.place == Place::Test && more == 0 => "only ",
+                Place::Node(_) if app.place == Place::Test && more == 0 && has_others => "only ",
                 _ => "",
             };
             let more = match more {

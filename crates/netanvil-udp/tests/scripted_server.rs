@@ -19,6 +19,7 @@ use netanvil_types::{
     RequestExecutor, RequestGenerator,
 };
 use netanvil_udp::{SimpleUdpGenerator, UdpConfig, UdpExecutor, UdpMatching, UdpRequestSpec};
+use socket2::SockRef;
 
 const BOTH: [UdpMatching; 2] = [UdpMatching::Raw, UdpMatching::Sequenced];
 
@@ -53,6 +54,9 @@ fn serve_on(
     mut handler: impl FnMut(&UdpSocket, SocketAddr, &[u8], usize) + Send + 'static,
 ) -> Server {
     let socket = UdpSocket::bind(bind).unwrap();
+    // The kernel limits this.
+    let buffer = SockRef::from(&socket).set_recv_buffer_size(4 << 20);
+    buffer.unwrap();
     let addr = socket.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Seen::default()));
     let log = seen.clone();
@@ -185,7 +189,9 @@ async fn overlapping_requests_get_their_own_replies() {
 /// have arrived. More than it takes from the socket in one go.
 #[compio::test]
 async fn replies_in_the_socket_count_if_the_worker_was_held_up() {
-    const REQUESTS: usize = 200;
+    // Small datagrams that fit into the sockets on both sides, even with the buffers
+    // that the kernel allows by default.
+    const REQUESTS: usize = 400;
     let timeout = Duration::from_millis(500);
     for matching in BOTH {
         let server = echo_server();
@@ -197,7 +203,10 @@ async fn replies_in_the_socket_count_if_the_worker_was_held_up() {
         });
         let spec = spec(server.addr, b"ping");
         let hold_up = async {
+            let start = Instant::now();
             while server.datagrams() < REQUESTS {
+                let arrived = server.datagrams();
+                assert!(start.elapsed() < 20 * timeout, "only {arrived} arrived");
                 compio::time::sleep(Duration::from_millis(1)).await;
             }
             std::thread::sleep(timeout + Duration::from_millis(50));
@@ -218,6 +227,13 @@ async fn a_reply_in_the_socket_counts_before_its_request_gives_up() {
         let (answer, may_answer) = std::sync::mpsc::channel::<()>();
         let server = serve(move |s, peer, data, _| {
             may_answer.recv().unwrap();
+            if matching == UdpMatching::Sequenced {
+                // More than the worker takes in the turns that a request still gets.
+                // Nobody waits for these.
+                for _ in 0..400 {
+                    s.send_to(&u64::MAX.to_be_bytes(), peer).unwrap();
+                }
+            }
             s.send_to(data, peer).unwrap();
         });
         let executor = UdpExecutor::with_config(UdpConfig {

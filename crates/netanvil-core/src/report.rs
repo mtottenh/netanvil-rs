@@ -254,9 +254,7 @@ impl fmt::Display for ProgressLine<'_> {
         let remaining = format_duration_short(u.remaining);
 
         // If significant bytes are flowing, show throughput alongside RPS
-        let secs = u.elapsed.as_secs_f64().max(0.001);
-        let send_mbps = u.counts.bytes_sent as f64 * 8.0 / secs / 1_000_000.0;
-        let recv_mbps = u.counts.bytes_received as f64 * 8.0 / secs / 1_000_000.0;
+        let (send_mbps, recv_mbps) = u.throughput_mbps();
         let has_throughput = send_mbps > 0.1 || recv_mbps > 0.1;
 
         if has_throughput {

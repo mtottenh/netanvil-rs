@@ -1,7 +1,6 @@
 //! Decides whether the client or the server limits the achieved load.
 
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use netanvil_metrics::AggregateMetrics;
@@ -9,7 +8,7 @@ use netanvil_types::{
     ClientSignal, MetricsSnapshot, SaturationAssessment, SaturationInfo, ServerSignal,
 };
 
-use crate::timer_thread::TimerStats;
+use crate::timer_thread::{HandoutCounts, TimerStats};
 
 /// The requests of the last few ticks, for a rate that does not jump.
 struct RecentLoad {
@@ -120,8 +119,7 @@ pub(crate) struct SaturationDetector {
     /// Requests that were due since the end of the warmup.
     expected: f64,
     /// Counters of the timer thread at the last tick.
-    dispatched: u64,
-    dropped: u64,
+    handed_out: HandoutCounts,
     last_assessment: SaturationAssessment,
     in_flight_limit_warned: bool,
 }
@@ -154,8 +152,7 @@ impl SaturationDetector {
             // Workers report twice per tick.
             report_interval: control_interval / 2,
             expected: 0.0,
-            dispatched: 0,
-            dropped: 0,
+            handed_out: HandoutCounts::default(),
             last_assessment: SaturationAssessment::Healthy,
             in_flight_limit_warned: false,
         }
@@ -190,7 +187,7 @@ impl SaturationDetector {
     /// Requests that the timer thread has dropped so far, not counting those of
     /// the warmup.
     pub fn dropped(&self, timer: &TimerStats) -> u64 {
-        timer.dropped_measured.load(Ordering::Relaxed)
+        timer.total_measured().dropped
     }
 
     /// Completed requests per second during the last few ticks.
@@ -229,19 +226,19 @@ impl SaturationDetector {
         let expected = std::mem::take(&mut self.due_before);
         self.recent.push(now, tick.total_requests(), expected);
 
-        let dispatched = timer.dispatched.load(Ordering::Relaxed);
-        let dropped = timer.dropped.load(Ordering::Relaxed);
+        let handed_out = timer.total();
+        let new = handed_out.since(self.handed_out);
+        self.handed_out = handed_out;
         let longest_silence = 2 * self.report_interval + REPORT_GRACE;
         let responsive =
             |w: &WorkerLoad| now.saturating_duration_since(w.reported_at) <= longest_silence;
         let mut load = Load {
             expected,
-            dispatched: dispatched - self.dispatched,
-            dropped: dropped - self.dropped,
+            dispatched: new.dispatched,
+            dropped: new.dropped,
             ..self.in_flight_load()
         };
         let unresponsive = !self.workers.iter().all(responsive);
-        (self.dispatched, self.dropped) = (dispatched, dropped);
         let service_p99 = total.service_time_histogram().value_at_quantile(0.99);
         load.stalled = self.stall.is_stalled(
             now,
@@ -773,7 +770,7 @@ mod tests {
     fn assess_a_silent_worker(fails: bool) -> (Vec<SaturationInfo>, SaturationInfo) {
         let start = Instant::now();
         let hour = Duration::from_secs(3600);
-        let timer = TimerStats::new();
+        let timer = TimerStats::new(1);
         let mut detector = SaturationDetector::new(1, start, hour, 1000 * MS);
         let mut total = AggregateMetrics::new();
         let mut infos = Vec::new();

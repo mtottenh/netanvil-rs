@@ -255,8 +255,18 @@ of its own:
 | `SaturationDetector` | Load since the last tick, stalls, unresponsive workers | |
 | `Threads` | Waiting for threads and noticing their failures | |
 
-In a test on one node, `Limits` are checked every 100 ms, not once per tick, and
-workers report as often if there are any. A leader checks them when its agents
+Merging a snapshot takes long compared with everything else that the coordinator
+does, because of its histograms: about 0.1 ms if the latencies are close together,
+0.2 ms if they spread over a factor of 1000. So each one is merged only once,
+into an aggregate of the tick. The total gets that aggregate with the tick, which
+is the same as merging the snapshots themselves, and so does the rate controller,
+together with that of the warmup. Merging reads only the range of values that
+occurred, unless that is large.
+
+In a test on one node, `Limits` are checked every 100 ms, not once per tick. If
+there are any, each worker sends its counts as often (`Counting`), without
+histograms. They are only used for the limits; everything else comes from the
+snapshots, of which there are two per control interval. A leader checks them when its agents
 have reported, see [Distributed mode](#distributed-testing). Requests that are in flight then still complete, so the error
 and byte counts can end up above their limits. `max_requests` is exact: the timer
 thread has a permit (`SendPermit`) for a number of requests that count for the
@@ -1629,7 +1639,7 @@ layer:
    processing in I/O workers may delay `recv_async()`, increasing the gap
    between fire event receipt and actual request dispatch.
 
-3. **Histogram merge cost.** At high core counts (32+), periodic histogram
-   merges in the coordinator could become a bottleneck. Pre-aggregated counters
-   for the rate controller (full histogram merge only for final reporting) may
-   be needed.
+3. **Clearing histograms.** With 256 workers and a control interval of 1 s, the
+   coordinator needs 5 to 11% of a CPU for the snapshots. A third of that or more
+   is for clearing them before they go back to the worker: 720 kB each, even if
+   only a few counters were used. `hdrhistogram` cannot clear a range.

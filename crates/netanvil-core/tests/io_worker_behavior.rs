@@ -11,14 +11,14 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use netanvil_core::in_flight::InFlightLimit;
-use netanvil_core::io_worker::{io_worker_loop, IoWorkerConfig, WorkerMetrics};
+use netanvil_core::io_worker::{io_worker_loop, Counting, IoWorkerConfig, WorkerMetrics};
 use netanvil_core::timer_thread::HANDOUT_LEAD;
 use netanvil_core::{ScheduledRequest, WorkerControl};
 use netanvil_http::{HeaderTransformer, NoopTransformer, SimpleGenerator};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    EventRecorder, ExecutionResult, GenerateError, HttpRequestSpec, MetricsCollector,
+    Counts, EventRecorder, ExecutionResult, GenerateError, HttpRequestSpec, MetricsCollector,
     MetricsSnapshot, NoopEventRecorder, RequestContext, RequestExecutor, RequestGenerator,
     RequestTransformer, TimingBreakdown,
 };
@@ -563,6 +563,47 @@ fn reports_are_sent_without_any_requests() {
     assert_eq!(driver.join().unwrap(), 3);
 }
 
+/// The numbers are totals, whether or not there was a snapshot in between.
+#[test]
+fn a_worker_tells_what_it_has_counted_between_its_snapshots() {
+    for snapshot_interval in [Duration::from_secs(60), Duration::from_millis(15)] {
+        let (fire_tx, fire_rx) = flume::unbounded();
+        let (counts_tx, counts_rx) = flume::unbounded::<Counts>();
+        let driver = std::thread::spawn(move || {
+            for total in [5, 10] {
+                (0..5).for_each(|_| fire_tx.send(due_now()).unwrap());
+                let mut requests = 0;
+                while requests < total {
+                    let counts = counts_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(counts.requests >= requests, "{requests}, then {counts:?}");
+                    requests = counts.requests;
+                }
+                assert_eq!(requests, total);
+                // Several more messages with the same number.
+                for _ in 0..5 {
+                    let counts = counts_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert_eq!(counts.requests, total);
+                }
+            }
+        });
+        let snapshots = run_worker(
+            |config| {
+                config.metrics_interval = snapshot_interval;
+                config.counting = Some(Counting {
+                    tx: counts_tx,
+                    interval: Duration::from_millis(10),
+                });
+            },
+            fire_rx,
+            None,
+            |_, _| std::future::ready(()),
+        );
+        driver.join().unwrap();
+        let requests = snapshots.iter().map(|s| s.counts.requests).sum::<u64>();
+        assert_eq!(requests, 10);
+    }
+}
+
 #[test]
 fn an_overloaded_worker_still_completes_requests_and_reports() {
     // The fire channel is never empty while the test runs, and every request
@@ -718,6 +759,9 @@ impl MetricsCollector for SpyCollector {
     }
     fn record_generator_error(&self, error: &GenerateError) {
         self.inner.record_generator_error(error);
+    }
+    fn counts(&self) -> Counts {
+        self.inner.counts()
     }
     fn snapshot(&self) -> MetricsSnapshot {
         self.inner.snapshot()

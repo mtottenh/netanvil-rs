@@ -1,9 +1,8 @@
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use netanvil_metrics::AggregateMetrics;
 use netanvil_types::{
-    HoldCommand, MetricsSnapshot, NetAnvilError, RateController, RateDecision, Result,
+    Counts, HoldCommand, MetricsSnapshot, NetAnvilError, RateController, RateDecision, Result,
 };
 
 use crate::command::{TimerCommand, WorkerCommand, WorkerControl};
@@ -18,8 +17,8 @@ use crate::scheduler::is_valid_rate;
 use crate::threads::Threads;
 use crate::timer_thread::{SendPermit, TimerThreadHandle};
 
-/// How often to compare the results with the limits, if there are any. Workers
-/// report as often.
+/// How often to compare the counts with the limits, if there are any. Workers tell
+/// them as often.
 pub(crate) const LIMIT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A test takes longer than planned if its last request was sent late by more
@@ -47,14 +46,19 @@ pub struct Coordinator {
     timer_handle: TimerThreadHandle,
     /// How long workers wait for outstanding requests after the test.
     drain_timeout: Duration,
-    /// Everything since the last tick, for the rate controller.
+    /// Everything measured since the last tick. The total and the rate controller
+    /// get it with the tick, because merging histograms takes long.
     tick_aggregate: AggregateMetrics,
+    /// The same for the warmup, which only the rate controller gets.
+    tick_warmup: AggregateMetrics,
+    /// What each worker has counted since the end of the warmup, for the limits.
+    worker_counts: Vec<Counts>,
     /// Whether a worker has reported since the last tick.
     reported: bool,
     /// Everything since the end of the warmup, for the results.
     total_aggregate: AggregateMetrics,
-    /// Requests of which a worker has reported the outcome, including those of
-    /// the warmup.
+    /// Requests of which a worker has reported the outcome, without those of the
+    /// warmup.
     reported_requests: u64,
     test_duration: Duration,
     control_interval: Duration,
@@ -120,6 +124,8 @@ impl Coordinator {
             timer_handle,
             drain_timeout: Duration::ZERO,
             tick_aggregate: AggregateMetrics::new(),
+            tick_warmup: AggregateMetrics::new(),
+            worker_counts: vec![Counts::default(); num_workers],
             reported: false,
             total_aggregate: AggregateMetrics::new(),
             reported_requests: 0,
@@ -203,8 +209,7 @@ impl Coordinator {
         &mut self,
         configs: Vec<netanvil_types::config::ResponseSignalConfig>,
     ) {
-        self.tick_aggregate.set_signal_configs(configs.clone());
-        self.total_aggregate.set_signal_configs(configs);
+        self.tick_aggregate.set_signal_configs(configs);
     }
 
     /// Set a pushed signal source, read each tick.
@@ -267,7 +272,7 @@ impl Coordinator {
 
             if limit_reached
                 || self.start_time.elapsed() >= self.test_duration
-                || self.limits.reached(&self.total_aggregate.counts())
+                || self.limits_reached()
             {
                 // Too late to have cut anything off.
                 self.stopped = None;
@@ -315,10 +320,11 @@ impl Coordinator {
             abort(&self.timer_handle, &self.io_workers);
         }
         self.collect();
+        self.total_aggregate.merge_aggregate(&self.tick_aggregate);
         let stats = &self.timer_handle.stats;
         // Threads that are stuck do not report what they abandon. After an immediate
         // stop, a worker can also end before the timer thread sends its last requests.
-        let dispatched = stats.dispatched.load(Ordering::Relaxed);
+        let dispatched = stats.total_measured().dispatched;
         let unreported = dispatched.saturating_sub(self.reported_requests);
         self.total_aggregate.add_abandoned(unreported);
         let total = &self.total_aggregate;
@@ -421,7 +427,7 @@ impl Coordinator {
                 return Ok(false);
             }
             self.collect();
-            if self.limits.reached(&self.total_aggregate.counts()) {
+            if self.limits_reached() {
                 return Ok(true);
             }
         }
@@ -431,18 +437,29 @@ impl Coordinator {
         self.permit.as_ref().and_then(SendPermit::used_up_since)
     }
 
+    fn limits_reached(&self) -> bool {
+        let mut sum = Counts::default();
+        self.worker_counts.iter().for_each(|counts| sum += *counts);
+        self.limits.reached(&sum)
+    }
+
     /// Take what the workers have reported.
     fn collect(&mut self) {
         for (i, worker) in self.io_workers.iter().enumerate() {
             while let Ok(snapshot) = worker.metrics_rx.try_recv() {
-                self.tick_aggregate.merge(&snapshot);
-                if !snapshot.warmup {
-                    self.total_aggregate.merge(&snapshot);
+                match snapshot.warmup {
+                    true => self.tick_warmup.merge(&snapshot),
+                    false => {
+                        self.tick_aggregate.merge(&snapshot);
+                        self.reported_requests += outcomes(&snapshot);
+                    }
                 }
                 self.saturation.observe(i, &snapshot);
-                self.reported_requests += outcomes(&snapshot);
                 self.reported = true;
                 recycle(worker, snapshot);
+            }
+            if let Some(counts) = worker.counts_rx.try_iter().last() {
+                self.worker_counts[i] = counts;
             }
         }
         self.saturation.pause(self.used_up_since());
@@ -459,6 +476,9 @@ impl Coordinator {
         }
 
         self.collect();
+        self.total_aggregate.merge_aggregate(&self.tick_aggregate);
+        self.tick_aggregate.merge_aggregate(&self.tick_warmup);
+        self.tick_warmup.reset();
         let mut summary = self.tick_aggregate.to_summary();
         let reported = std::mem::take(&mut self.reported);
         summary.in_flight = reported.then(|| self.saturation.in_flight());
@@ -497,6 +517,7 @@ impl Coordinator {
             let elapsed = self.start_time.elapsed();
             callback(&ProgressUpdate {
                 elapsed,
+                measured: elapsed.saturating_sub(self.measure_from - self.start_time),
                 remaining: self.test_duration.saturating_sub(elapsed),
                 current_rps,
                 target_rps,

@@ -16,8 +16,8 @@ use netanvil_types::config::{ConstraintConfig, InternalMetric, MetricRef, Signal
 use netanvil_types::target::without_secrets;
 use netanvil_types::text::printable;
 use netanvil_types::{
-    ClientSignal, ControllerType, ControllerView, Counts, HttpVersion, MetricsSummary, Protocol,
-    RateConfig, SaturationInfo, ServerSignal, TestConfig, Waited,
+    BeforePause, ClientSignal, ControllerType, ControllerView, Counts, HttpVersion, MetricsSummary,
+    Protocol, RateConfig, SaturationInfo, ServerSignal, TestConfig, Waited,
 };
 use serde::{Deserialize, Serialize};
 
@@ -375,6 +375,10 @@ pub struct Control {
     pub kind: ControllerType,
     /// The rate that it wants, also while another one is held.
     pub wants: f64,
+    /// While somebody pauses the test: the rate before that. The snapshots may not show it,
+    /// because it lasted only for a moment, or the pause is long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_pause: Option<BeforePause>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub least: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1154,6 +1158,9 @@ impl About {
 impl Control {
     fn make_harmless(&mut self) {
         bound(&mut self.wants, MOST);
+        if let Some(before) = &mut self.before_pause {
+            bound(&mut before.rps, MOST);
+        }
         bound_if_known(&mut self.no_increase_for, LONGEST);
         for value in [&mut self.least, &mut self.most] {
             bound_if_known(value, MOST);
@@ -1206,6 +1213,7 @@ impl Control {
         Self {
             kind: view.info.controller_type,
             wants: rounded(view.info.current_rps),
+            before_pause: view.before_pause,
             least: number("min_rps"),
             most: number("max_rps"),
             is_exploring: params["phase"] == "warmup",
@@ -1736,6 +1744,7 @@ mod tests {
             },
             held: false,
             held_rps: None,
+            before_pause: None,
         }
     }
 
@@ -1877,8 +1886,20 @@ mod tests {
         let mut view = view(ControllerType::Static, json!({"rps": 1000.0}));
         view.held = true;
         view.held_rps = Some(0.0);
+        // Somebody goes on with this one, so it has all its digits.
+        let before = BeforePause {
+            rps: 1234.5678,
+            held: true,
+        };
+        view.before_pause = Some(before);
         let (control, held) = Control::of(&view, &fixed);
         assert_eq!((control.wants, held), (1000.0, Some(0.0)));
+        assert_eq!(control.before_pause, Some(before));
+        // What `GET /controller` answers stays as it was.
+        assert_eq!(
+            serde_json::to_value(&view).unwrap()["before_pause"],
+            json!(null)
+        );
         view.held = false;
         assert_eq!(Control::of(&view, &fixed), (control, None));
     }
@@ -1910,6 +1931,10 @@ mod tests {
             control: Some(Control {
                 kind: ControllerType::Step,
                 wants: 1.0,
+                before_pause: Some(BeforePause {
+                    rps: 2.0,
+                    held: true,
+                }),
                 least: None,
                 most: None,
                 is_exploring: false,
@@ -1997,7 +2022,11 @@ mod tests {
             part: 7.0,
         };
         node.threads[0].others.as_mut().unwrap().users = vec![user; 100];
+        let control = snapshot.control.as_mut().unwrap();
+        control.before_pause.as_mut().unwrap().rps = f64::MAX;
         snapshot.make_harmless();
+        let before = snapshot.control.as_ref().unwrap().before_pause;
+        assert_eq!(before.map(|before| before.rps), Some(1e15));
         let node = &snapshot.nodes[0];
         assert_eq!(node.figures.done, Some(1e15));
         // What is no number is not known, which is not the same as 0.

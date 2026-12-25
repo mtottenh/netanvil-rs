@@ -1945,6 +1945,7 @@ mod tests {
             info,
             held: false,
             held_rps: None,
+            before_pause: None,
         });
         (agents.0[7].1, agents.0[7].2) = (State::Failed, Some("ä".repeat(100_000)));
         let count = 200;

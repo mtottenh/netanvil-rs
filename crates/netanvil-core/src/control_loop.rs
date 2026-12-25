@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use netanvil_types::{
-    ControllerInfo, ControllerView, HoldCommand, HoldState, MetricsSummary, RateController,
+    BeforePause, ControllerInfo, ControllerView, HoldCommand, HoldState, MetricsSummary,
+    RateController,
 };
 
 /// The rate controller of a test and the hold that can override it.
@@ -12,6 +13,8 @@ pub struct ControlLoop {
     /// `None` until load generation starts.
     controller: Option<Box<dyn RateController>>,
     hold: HoldState,
+    /// What a hold at 0 has replaced, so that whoever ends it can go back to that.
+    before_pause: Option<BeforePause>,
     rate: f64,
     /// Somebody has given a command that can change the rate, and that has not
     /// taken effect yet.
@@ -23,6 +26,7 @@ impl Default for ControlLoop {
         Self {
             controller: None,
             hold: HoldState::Released,
+            before_pause: None,
             rate: 0.0,
             commanded: false,
         }
@@ -34,6 +38,10 @@ impl ControlLoop {
     pub fn start(&mut self, mut controller: Box<dyn RateController>) {
         self.rate = controller.current_rate();
         if let HoldState::Held { rps } = self.hold {
+            if self.is_paused() {
+                let (rps, held) = (self.rate, false);
+                let _ = self.before_pause.get_or_insert(BeforePause { rps, held });
+            }
             controller.pause(rps);
         }
         self.controller = Some(controller);
@@ -83,9 +91,27 @@ impl ControlLoop {
         }
     }
 
+    fn is_paused(&self) -> bool {
+        matches!(self.hold, HoldState::Held { rps } if rps == 0.0)
+    }
+
+    /// The rate that is meant to apply now, even if it has not taken effect yet.
+    fn chosen(&self) -> Option<BeforePause> {
+        let (rps, held) = match self.hold {
+            HoldState::Held { rps } => (rps, true),
+            HoldState::Released => (self.controller.as_ref()?.current_rate(), false),
+        };
+        Some(BeforePause { rps, held })
+    }
+
     /// Takes effect with the next update.
     pub fn hold(&mut self, command: HoldCommand) {
         self.commanded = true;
+        let is_pause = matches!(command, HoldCommand::Hold(rps) if rps == 0.0);
+        // Another pause goes on with the first one.
+        if !(is_pause && self.is_paused()) {
+            self.before_pause = self.chosen().filter(|_| is_pause);
+        }
         match command {
             HoldCommand::Hold(rps) => {
                 tracing::info!(rps, "rate hold engaged");
@@ -157,6 +183,7 @@ impl ControlLoop {
             info,
             held: held_rps.is_some(),
             held_rps,
+            before_pause: self.before_pause,
         }
     }
 
@@ -303,6 +330,32 @@ mod tests {
         assert_eq!(control.update(None), 50.0);
         assert_eq!(control.view().unwrap().held_rps, Some(50.0));
         assert_eq!(rate(&control), -1.0, "the controller knows about it");
+    }
+
+    /// Whatever has happened since then.
+    #[test]
+    fn a_pause_knows_what_it_has_replaced() {
+        let before = |early: &[Option<f64>], commands: &[Option<f64>]| {
+            let mut control = ControlLoop::default();
+            let command = |rate: &Option<f64>| rate.map_or(HoldCommand::Release, HoldCommand::Hold);
+            early.iter().for_each(|rate| control.hold(command(rate)));
+            control.start(Box::new(Counting(100.0)));
+            commands.iter().for_each(|rate| control.hold(command(rate)));
+            let before = control.view().unwrap().before_pause;
+            before.map(|before| (before.rps, before.held))
+        };
+        let (pause, hold, release) = (Some(0.0), Some(7.0), None);
+        for commands in [&[][..], &[hold], &[pause, hold], &[hold, pause, release]] {
+            assert_eq!(before(&[], commands), None, "{commands:?}");
+        }
+        assert_eq!(before(&[], &[pause]), Some((100.0, false)));
+        // Without a tick between them, too.
+        assert_eq!(before(&[], &[hold, pause]), Some((7.0, true)));
+        assert_eq!(before(&[], &[hold, release, pause]), Some((7.0, false)));
+        assert_eq!(before(&[], &[hold, pause, pause]), Some((7.0, true)));
+        assert_eq!(before(&[], &[pause, hold, pause]), Some((7.0, true)));
+        assert_eq!(before(&[pause], &[]), Some((100.0, false)));
+        assert_eq!(before(&[hold, pause], &[pause]), Some((7.0, true)));
     }
 
     #[test]

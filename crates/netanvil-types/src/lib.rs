@@ -42,7 +42,9 @@ pub use config::{
     TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsClientConfig,
     UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
-pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
+pub use controller::{
+    BeforePause, ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState,
+};
 pub use counts::{Counts, HeaderCounts, HeaderValues, SignalValues};
 pub use criteria::{Criterion, Judgement, Measured, Verdict};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};

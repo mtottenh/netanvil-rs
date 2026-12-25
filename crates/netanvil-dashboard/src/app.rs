@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use netanvil_proto::live::{About, Figures, Kind, Phase, Role, Secs, Snapshot};
 use netanvil_proto::log::Level;
 use netanvil_types::text::printable;
-use netanvil_types::{check_rps, ControllerType};
+use netanvil_types::{check_rps, BeforePause, ControllerType};
 
 use crate::findings::{self, Problem, Topic, Word};
 use crate::fmt;
@@ -178,9 +178,6 @@ pub struct App {
     pub clock: Instant,
     /// Rows of the list on the screen, for PgUp and PgDn.
     pub page: usize,
-    /// The rate that the test has, or had before its pause, as somebody has chosen it here.
-    /// The snapshots after the one with this number know better.
-    chosen_rate: Option<(u64, Rate)>,
     rows: RefCell<Option<(RowsOf, Rc<Vec<Row>>)>>,
 }
 
@@ -189,23 +186,6 @@ struct Notice {
     since: Instant,
     /// Nobody knows whether this was done, except the snapshots after that one.
     doubt: Option<(Command, u64)>,
-}
-
-/// What the rate of a test is meant to be.
-#[derive(Debug, Clone, Copy)]
-struct Rate {
-    per_sec: f64,
-    is_held: bool,
-}
-
-impl Rate {
-    fn of(now: &Snapshot) -> Self {
-        let wants = now.control.as_ref().map(|control| control.wants);
-        Self {
-            per_sec: now.held.or(wants).or(now.figures.asked).unwrap_or(0.0),
-            is_held: now.held.is_some(),
-        }
-    }
 }
 
 /// What the rows of the log depend on.
@@ -245,7 +225,6 @@ impl App {
             outcome: None,
             clock: now,
             page: 10,
-            chosen_rate: None,
             rows: RefCell::default(),
         }
     }
@@ -868,66 +847,25 @@ impl App {
             return None;
         }
         Some(match question {
-            Question::Pause => self.hold(0.0),
-            Question::GoOn => {
-                let resume = self.resume();
-                self.choose(self.rate_before_pause());
-                match resume {
-                    Resume::Held(rate) => vec![Command::Hold(rate)],
-                    // The controller goes on from the rate that was held last.
-                    Resume::From(rate) => vec![Command::Hold(rate), Command::Release],
-                    Resume::Planned => vec![Command::Release],
-                }
-            }
-            Question::Release => {
-                let released = self.latest().map(|now| {
-                    Rate::of(&Snapshot {
-                        held: None,
-                        ..now.clone()
-                    })
-                });
-                self.choose(released);
-                vec![Command::Release]
-            }
+            Question::Pause => vec![Command::Hold(0.0)],
+            Question::GoOn => match self.resume() {
+                Resume::Held(rate) => vec![Command::Hold(rate)],
+                // The controller goes on from the rate that was held last.
+                Resume::From(rate) => vec![Command::Hold(rate), Command::Release],
+                Resume::Planned => vec![Command::Release],
+            },
+            Question::Release => vec![Command::Release],
             Question::StopNow => vec![Command::StopNow],
             Question::Stop | Question::Hold(_) => vec![Command::Stop],
         })
     }
 
-    fn hold(&mut self, rate: f64) -> Vec<Command> {
-        let is_pause = rate == 0.0;
-        self.choose(match is_pause {
-            true => self.rate_before_pause(),
-            false => Some(Rate {
-                per_sec: rate,
-                is_held: true,
-            }),
-        });
-        vec![Command::Hold(rate)]
-    }
-
-    fn choose(&mut self, rate: Option<Rate>) {
-        self.chosen_rate = rate.map(|rate| (self.number(), rate));
-    }
-
-    /// The rate that the test has if it does not pause.
-    fn rate_before_pause(&self) -> Option<Rate> {
-        let mut history = self.model.history.iter().rev().map(|moment| &moment.now);
-        let seen = history.find(|now| now.held != Some(0.0));
-        match self.chosen_rate {
-            // Nobody has changed it since then. The history does not show it yet, or keeps
-            // only some moments of that time.
-            Some((number, rate)) if seen.is_none_or(|seen| seen.number <= number) => Some(rate),
-            _ => seen.map(Rate::of),
-        }
-    }
-
     pub fn resume(&self) -> Resume {
         let control = self.latest().and_then(|now| now.control.as_ref());
         let is_adaptive = control.is_some_and(|control| control.kind == ControllerType::Arbiter);
-        match self.rate_before_pause() {
-            Some(rate) if rate.is_held => Resume::Held(rate.per_sec),
-            Some(rate) if is_adaptive && rate.per_sec > 0.0 => Resume::From(rate.per_sec),
+        match control.and_then(|control| control.before_pause) {
+            Some(BeforePause { rps, held: true }) => Resume::Held(rps),
+            Some(BeforePause { rps, .. }) if is_adaptive && rps > 0.0 => Resume::From(rps),
             _ => Resume::Planned,
         }
     }
@@ -943,7 +881,7 @@ impl App {
             }
             Key::Enter => {
                 if let Some(rate) = rate_of(&typed) {
-                    return Some(self.hold(rate));
+                    return Some(vec![Command::Hold(rate)]);
                 }
             }
             _ => {}

@@ -680,6 +680,7 @@ fn a_long_plan_shows_where_it_is() {
             now.control = Some(Control {
                 kind: ControllerType::Step,
                 wants: 1_500.0,
+                before_pause: None,
                 least: None,
                 most: None,
                 is_exploring: false,
@@ -731,6 +732,7 @@ fn many_limits_do_not_hide_the_one_that_matters() {
             now.control = Some(Control {
                 kind: ControllerType::Arbiter,
                 wants: 100.0,
+                before_pause: None,
                 least: Some(20.0),
                 most: Some(1000.0),
                 is_exploring: false,
@@ -969,6 +971,7 @@ fn what_the_controller_does_is_what_it_has_done() {
             now.control = Some(Control {
                 kind: ControllerType::Arbiter,
                 wants: wants[0],
+                before_pause: None,
                 least: Some(20.0),
                 most: Some(1000.0),
                 is_exploring: false,

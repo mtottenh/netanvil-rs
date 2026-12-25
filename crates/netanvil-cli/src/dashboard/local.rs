@@ -542,6 +542,7 @@ mod tests {
                 info,
                 held: held.is_some(),
                 held_rps: held,
+                before_pause: None,
             });
         };
         answer(Some(50.0));

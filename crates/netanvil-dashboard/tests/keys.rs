@@ -329,6 +329,12 @@ fn an_answer_that_comes_too_fast_is_none() {
     assert_eq!(app.key(Key::Enter), Some(hold));
 }
 
+/// The view shows the first digits of this rate.
+fn goes_on_from(told: &[Command], rate: f64) -> bool {
+    let is_near = |held: f64| (held / rate - 1.0).abs() < 1e-5;
+    matches!(told, [Command::Hold(held), Command::Release] if is_near(*held))
+}
+
 /// A pause ends with what was there before it.
 #[test]
 fn going_on_after_a_pause() {
@@ -360,10 +366,8 @@ fn going_on_after_a_pause() {
     let (mut test, mut app) = MadeUp::at_its_point("target");
     let wants = app.latest().unwrap().control.as_ref().unwrap().wants;
     assert_eq!(tell(&mut app, &mut test, "p y"), [Command::Hold(0.0)]);
-    assert_eq!(
-        tell(&mut app, &mut test, "p y"),
-        [Command::Hold(wants), Command::Release]
-    );
+    let told = tell(&mut app, &mut test, "p y");
+    assert!(goes_on_from(&told, wants), "{told:?}, {wants}");
     // Also if somebody else has paused it.
     test.apply(Command::Hold(0.0));
     (0..3).for_each(|_| test.step(&mut app));
@@ -405,6 +409,35 @@ fn going_on_after_a_pause() {
     (0..3).for_each(|_| test.step(&mut app));
     assert_eq!(tell(&mut app, &mut test, "y"), [Command::Hold(0.0)]);
     assert_eq!(tell(&mut app, &mut test, "p y"), [Command::Hold(80.0)]);
+}
+
+/// Whoever opens the view during a long pause has not seen what was before it, and the
+/// history of the leader may not show it any more.
+#[test]
+fn going_on_after_a_pause_that_somebody_else_began() {
+    let commands = |which: &str, before: &[Command]| {
+        let (mut test, mut app) = MadeUp::at_its_point(which);
+        before.iter().for_each(|command| test.apply(*command));
+        test.apply(Command::Hold(0.0));
+        test.step(&mut app);
+        let wants = app.latest().unwrap().control.as_ref().unwrap().wants;
+        let mut later = App::new(app.model.about.clone(), app.clock);
+        test.step(&mut later);
+        let told = press(&mut later, "p y");
+        assert_eq!(told, press(&mut app, "p y"), "{which} {before:?}");
+        let [Action::Tell(commands)] = &told[..] else {
+            panic!("{told:?}")
+        };
+        (commands.clone(), wants)
+    };
+    let held = [Command::Hold(300.0), Command::Hold(100.0)];
+    for which in ["fine", "target"] {
+        assert_eq!(commands(which, &held).0, [Command::Hold(100.0)]);
+    }
+    assert_eq!(commands("fine", &[]).0, [Command::Release]);
+    let (told, wants) = commands("target", &[]);
+    assert!(wants > 1_000.0, "{wants}");
+    assert!(goes_on_from(&told, wants), "{told:?}, {wants}");
 }
 
 /// It says so only as long as that is true.

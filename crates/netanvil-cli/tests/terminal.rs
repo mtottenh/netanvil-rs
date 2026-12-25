@@ -852,6 +852,12 @@ impl Daemon {
         self.operator.get(url).send().unwrap().json().unwrap()
     }
 
+    fn hold(&self, id: &str, rate: f64) {
+        let url = format!("https://{}/tests/{id}/hold", self.addr);
+        let request = self.operator.put(url).json(&json!({"rps": rate}));
+        request.send().unwrap().error_for_status().unwrap();
+    }
+
     fn watch(&self, more: &str) -> Command {
         cli(&format!("watch --leader {} {more}", self.addr))
     }
@@ -900,9 +906,14 @@ fn a_test_can_be_watched_from_elsewhere() {
     assert_in_order(&terminal.screen.normal(), &[&last_words]);
     assert_eq!(leader.get(&id, "")["status"], "running");
 
-    // Whoever leaves at once has said it nevertheless.
+    // No snapshot shows the rate just before this pause.
+    leader.hold(&id, 40.0);
+    leader.hold(&id, 0.0);
     let mut terminal = Terminal::run(leader.watch("--test ").arg(&id), SIZE, None, None);
-    terminal.wait_for_text("of 100 requests/s");
+    terminal.wait_for_text("PAUSED");
+    answer(&mut terminal, "p", "40/s again, as before the pause");
+    terminal.wait_for_text("HELD at 40/s");
+    // Whoever leaves at once has said it nevertheless.
     answer(&mut terminal, "s", "Stop the test?");
     terminal.send("q");
     assert!(terminal.end().success());

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use netanvil_dashboard::{App, Command};
 use netanvil_proto::live::*;
 use netanvil_proto::log::{Level, Line};
-use netanvil_types::{ClientSignal, ControllerType, ServerSignal};
+use netanvil_types::{BeforePause, ClientSignal, ControllerType, ServerSignal};
 
 /// Names, what they show, and how many seconds have passed when they begin.
 pub const TESTS: [(&str, &str, u32); 6] = [
@@ -84,6 +84,7 @@ pub struct MadeUp {
     starts: u32,
     incidents: Vec<Incident>,
     held: Option<f64>,
+    before_pause: Option<BeforePause>,
     stopped: Option<u32>,
     totals: Vec<Vec<BTreeMap<Kind, f64>>>,
     last_drop: Vec<u32>,
@@ -194,6 +195,7 @@ impl MadeUp {
             starts: 0,
             incidents: Vec::new(),
             held: None,
+            before_pause: None,
             stopped: None,
             totals: Vec::new(),
             last_drop: Vec::new(),
@@ -302,6 +304,13 @@ impl MadeUp {
     }
 
     pub fn apply(&mut self, command: Command) {
+        let is_pause = command == Command::Hold(0.0);
+        if !(is_pause && self.held == Some(0.0)) {
+            self.before_pause = is_pause.then(|| BeforePause {
+                rps: self.held.unwrap_or(self.rate),
+                held: self.held.is_some(),
+            });
+        }
         let text = match command {
             Command::Hold(rate) => {
                 self.held = Some(rate);
@@ -706,6 +715,7 @@ impl MadeUp {
             return Control {
                 kind: ControllerType::Static,
                 wants: self.rate,
+                before_pause: self.before_pause,
                 least: None,
                 most: None,
                 is_exploring: false,
@@ -755,6 +765,7 @@ impl MadeUp {
         Control {
             kind: ControllerType::Arbiter,
             wants: rounded(self.rate),
+            before_pause: self.before_pause,
             least: Some(100.0),
             most: Some(self.most),
             is_exploring: false,

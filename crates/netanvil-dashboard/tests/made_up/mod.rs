@@ -450,7 +450,7 @@ impl MadeUp {
         });
         let mut threads: Vec<_> = workers.collect();
         let parts: Vec<_> = threads.iter().map(|t| &t.figures).collect();
-        let figures = combine(&parts, sends.then_some(load.asked));
+        let mut figures = combine(&parts, sends.then_some(load.asked));
         let polls = 0.10 + load.asked / 200_000.0 + self.noise() * 0.02;
         threads.insert(
             0,
@@ -472,6 +472,17 @@ impl MadeUp {
                 cause: None,
             },
         );
+        let is_silent = sends && gone.is_some_and(|from| from < self.tick);
+        if is_silent {
+            figures = Figures {
+                asked: figures.asked,
+                ..figures.only_totals()
+            };
+            for thread in &mut threads {
+                (thread.time, thread.others, thread.silent) = (None, None, None);
+                (thread.figures, thread.cause) = (Figures::default(), None);
+            }
+        }
         let is_stuck = threads.iter().any(|t| t.cause == Some(Cause::Silent));
         let of_workers = threads.iter().filter(|thread| thread.role != Role::Timer);
         let busy = of_workers.map(|worker| Some((worker.time?.works * 100.0) as u8));
@@ -484,6 +495,7 @@ impl MadeUp {
             name: self.name(n),
             state: match phase {
                 _ if lost => State::Lost,
+                _ if is_silent => State::Silent,
                 Phase::Preparing if self.tick < ready_at => State::Preparing,
                 Phase::Draining => State::Draining,
                 Phase::Finished => State::Finished,

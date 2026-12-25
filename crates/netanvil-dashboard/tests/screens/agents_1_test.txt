@@ -1,14 +1,14 @@
  checkout-soak  POST https://shop.example/checkout                                                                              RUNNING  3:48 of 10:00  1 s old
  ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
-  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 63!
+  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 64!
  Load     ok     176,948 of 180,000 requests/s
  Target   FAILS  only lg-18: 31% of the requests: no connection
  Client   LOST   lg-11: no answer for 24 s  (+2 more)
  Agents   20/24  ■■■■!■■■■■!■■■■■■!■■!■■■  1 lost, 1 stuck, 1 fails, 1 late
 
 ─ Rate/s  █ done ░ not done ──────────────────────── last 0:57 ─  ─ Problems 4 ───────────────────────────────────────────────────────────────────────── since ─
- 200k ┤╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌  ▶  LOST   lg-11             no answer for 24 s                                           3:35
-      ┤█████████████████████████████████████████████████████████     STUCK  lg-21 › worker 5  has not reported for 78 s                                    2:30
+ 200k ┤╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌   ╌ ╌╌   ╌╌╌╌╌╌╌╌╌╌╌╌╌╌  ▶  LOST   lg-11             no answer for 24 s                                           3:35
+      ┤█████████████████████████████████░░░█░██░░░██████████████     STUCK  lg-21 › worker 5  has not reported for 78 s                                    2:30
       ┤█████████████████████████████████████████████████████████     FAILS  lg-18             31% of the requests: no connection                           1:36
       ┤█████████████████████████████████████████████████████████     LATE   lg-05             8 of 8 workers have no time left                             0:01
       ┤█████████████████████████████████████████████████████████           Connection timed out. It stops to send by itself, as every agent does without its
@@ -19,7 +19,7 @@
       ┤█████████████████████████████████████████████████████████    lg-11      LOST           –      –      –        –       – ········ no answer for 24 s     ┃
 ─ p99, ms  █ target ░ late here ──────────────────── last 0:57 ─    lg-21      STUCK      6,845    87%  0.02%       40   0.03% ▄▄▄▄▄!▄▄ worker 5: has not repor┃
   240 ┤                                                             lg-18      FAILS      7,819  99.9%  0.02%       40     31% ▄▄▄▄▅▄▄▄ 31% of the requests: no┃
-      ┤  ░    ░                        ░   ░   ░   ░░               lg-05      LATE       5,885    75%    97%      359   0.03% !!!!!!!! 8 of 8 workers have no…┃
+      ┤  ░    ░                        ░   ░ ░ ░   ░░               lg-05      LATE       5,885    75%    97%      359   0.03% !!!!!!!! 8 of 8 workers have no…┃
       ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ ░░░░ ░░░░░    lg-01      ok         7,821  99.9%  0.02%       39   0.03% ▅▄▄▄▄▄▄▄ ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄┃
       ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    lg-02      ok         7,821  99.9%  0.02%       40   0.03% ▄▄▄▄▄▅▄▄ ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄┃
       ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    lg-03      ok         7,820  99.9%  0.02%       41   0.03% ▄▄▄▄▄▄▄▄ ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄┃

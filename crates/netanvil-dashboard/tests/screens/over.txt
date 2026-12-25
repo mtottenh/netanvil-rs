@@ -1,6 +1,6 @@
  checkout-soak  POST https://shop.example/checkout          OVER  3:48 of 10:00
  ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
-  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 63!
+  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 64!
  Load     ?      the test failed: 1 of 24 agents failed: lg-11 (10.0.0.11:9090)
  Target   ?      nothing is sent any more
  Client   LOST   lg-11: no answer for 24 s

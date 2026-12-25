@@ -211,6 +211,24 @@ fn a_leader_that_does_not_answer() {
 }
 
 #[test]
+fn an_agent_without_news() {
+    let mut test = MadeUp::new("agents", Instant::now());
+    let mut app = test.app(206);
+    compare("no_news_1_test", &mut app, 80, 24);
+    app.go(Place::Node("lg-11".into()), Screen::Overview);
+    compare("no_news_2_agent", &mut app, 80, 24);
+    // As soon as it is lost, the others do its work, and the log does not say that it was
+    // well in between.
+    (0..14).for_each(|_| test.step(&mut app));
+    compare("no_news_3_lost", &mut app, 80, 24);
+    let log = app.model.log.iter().filter(|line| line.noticed.is_some());
+    let log = log.filter(|line| line.node.as_deref() == Some("lg-11"));
+    let log: Vec<_> = log.map(|line| (line.at, line.text.as_str())).collect();
+    let expected = [(205.0, "no news for 1 s"), (215.0, "no answer for 11 s")];
+    assert_eq!(log, expected);
+}
+
+#[test]
 fn looking_back() {
     let mut app = app("worker");
     keys(&mut app, "b");
@@ -463,6 +481,97 @@ fn more_than_was_asked_for_is_not_ok() {
     assert_eq!(load(5.0, 9.0), " Load     ok     9 of 5 requests/s");
     let few = " Load     ok     20,400 of 20,000 requests/s";
     assert_eq!(load(20_000.0, 20_400.0), few);
+}
+
+/// The part of an agent that is not known is not left out as if it was not there, and
+/// whatever is too little without it is still that.
+#[test]
+fn the_load_has_no_silent_gaps() {
+    let load = |states: &[(State, Option<f64>, Option<f64>)], asked: Option<f64>| {
+        let mut test = MadeUp::new("fine", Instant::now());
+        let mut app = test.app(20);
+        let nodes = states.iter().zip(["lg-01", "lg-02", "lg-03"]);
+        let nodes = nodes.map(|(&(state, asked, sent), name)| Node {
+            name: name.into(),
+            state,
+            figures: Figures {
+                asked,
+                sent,
+                done: sent,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let nodes: Vec<_> = nodes.collect();
+        let told = nodes.iter().filter_map(|node| node.figures.sent);
+        let is_known = !states.iter().any(|(state, _, sent)| {
+            let is_running = *state == State::Running;
+            is_running && sent.is_none()
+        });
+        let sent = Some(told.sum()).filter(|sent| *sent > 0.0 && is_known);
+        let latest = app.latest().unwrap();
+        let now = Snapshot {
+            number: latest.number + 1,
+            figures: Figures {
+                asked,
+                sent,
+                done: sent,
+                ..Default::default()
+            },
+            nodes,
+            ..latest.clone()
+        };
+        app.model.push(now, app.clock);
+        let screen = text(&draw(&mut app, 100, 30));
+        let line = screen.lines().find(|line| line.starts_with(" Load"));
+        line.expect("the load").to_string()
+    };
+    let (well, slow) = (
+        (State::Running, Some(100.0), Some(100.0)),
+        (State::Running, Some(100.0), Some(50.0)),
+    );
+    let silent = (State::Silent, Some(100.0), None);
+    let new = (State::Running, None, None);
+    for (states, asked, expected) in [
+        (
+            &[well, well, well][..],
+            Some(300.0),
+            "ok     300 of 300 requests/s",
+        ),
+        (
+            &[well, well, new],
+            None,
+            "?      known of only 2 of 3 agents",
+        ),
+        (&[new, new, new], None, "?      no figures yet"),
+        (
+            &[silent, silent, silent],
+            None,
+            "?      no news of any agent",
+        ),
+        (
+            &[well, well, silent],
+            Some(300.0),
+            "?      200 of 300 requests/s, and no news of lg-03",
+        ),
+        (
+            &[well, silent, silent],
+            Some(300.0),
+            "?      100 of 300 requests/s, and no news of 2 agents",
+        ),
+        (
+            &[slow, slow, silent],
+            Some(300.0),
+            "LOW    100 of 300 requests/s, 33%, and no news of lg-03",
+        ),
+        (
+            &[well, well, well],
+            None,
+            "?      300 requests/s, of an unknown number",
+        ),
+    ] {
+        assert_eq!(load(states, asked), format!(" Load     {expected}"));
+    }
 }
 
 /// The first interval of a test began before anybody looked at its threads.

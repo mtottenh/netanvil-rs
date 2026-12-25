@@ -14,7 +14,7 @@
 ─ Problems│ s, S         stop, stop at once; both write the result  │─── since ─
 ▶  LATE   │ Ctrl-C       stop with a result; again: at once         │ (pi… 2:51
 ─ Agents 1│ q            leave the view, the test goes on           │───────────
-  lg-07   │  LOST        an agent does not answer                   │          ┃
+  lg-07   │  LOST        an agent does not answer (at first: LOST?) │          ┃
   lg-01   │  STUCK       a thread does not report                   │          ┃
   lg-02   │  FAILS       more than 5% of the requests fail          │          ┃
   lg-03   │  SLOW        answers take over 5 s, or do not come      │          ┃

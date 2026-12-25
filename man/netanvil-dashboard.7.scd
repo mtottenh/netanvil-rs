@@ -55,8 +55,14 @@ says where you are.
 
 # WORDS AND SIGNS
 
+*LOST?*
+	An agent does not answer, or has had nothing new to say for a few seconds. Nobody
+	knows what it does. Its part is missing in the figures of the test, and the first
+	line says so.
+
 *LOST*
-	An agent has not answered for longer than it may.
+	That went on for longer than it may. The other agents take over its share of the
+	rate.
 
 *STUCK*
 	A thread has not reported.
@@ -78,9 +84,11 @@ says where you are.
 *LOW*
 	Less than 99% of the rate that was asked for is sent, and none of the above says why.
 
+A question mark or a dash is something that is not known, which is not the same as 0.
+
 What is lightly shaded should not be there: in a chart of the rate, requests that were
 asked for and not done, and in one of the latency, time that requests have waited in the
-client. A dash is something that is not known, which is not the same as 0.
+client.
 
 The view applies these limits to each interval, agent and thread. If most threads have
 the same trouble, it is one of their agent, and if most agents have it, one of the test.
@@ -198,7 +206,7 @@ could say so is _[hidden]_. If the test has a plugin, that is every error and ev
 of the log. If not, it is only the lines of the log below the level _info_.
 
 An agent of an earlier release does not tell this. It has a row with its figures like the
-others, but no threads and no log, and nobody knows how much of its share it has sent.
+others, but no threads and no log.
 
 # THE TERMINAL
 

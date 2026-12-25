@@ -1,6 +1,6 @@
 //! Is it going well, and if not, where is the trouble? For a test and for an agent.
 
-use netanvil_proto::live::{Kind, Node, Phase, Role, Snapshot, State};
+use netanvil_proto::live::{Figures, Kind, Node, Phase, Role, Snapshot, State};
 use netanvil_proto::log::Level;
 use netanvil_types::ControllerType;
 use ratatui::buffer::Buffer;
@@ -150,6 +150,7 @@ impl Page<'_> {
         }
         let troubles = [
             Word::Lost,
+            Word::Silent,
             Word::Stuck,
             Word::Fails,
             Word::Slow,
@@ -198,14 +199,25 @@ impl Page<'_> {
         // Delays and latencies are those of requests that are done.
         let is_quiet = app.figures().filter(|f| f.done == Some(0.0));
         let sent = is_quiet.and_then(|f| f.sent);
+        let nodes = app.now().map_or(&[][..], |now| &now.nodes);
+        let nodes = nodes.iter().filter(|_| app.place == Place::Test);
+        let have_told = nodes.clone().filter(|n| n.figures.done.is_some());
         let text = match (state, phase) {
-            (Some(State::Lost), _) => "not known while the agent does not answer",
+            (Some(State::Silent | State::Lost), _) => "not known while the agent does not answer",
             (Some(State::Failed), _) => "it does not take part any more",
             (_, Some(Phase::Draining | Phase::Finished)) => "nothing is sent any more",
             _ if is_paused => "not known while nothing is sent",
             (_, None) => "the test has not started yet",
             _ if sent == Some(0.0) => "nothing was sent in the last interval",
             _ if sent.is_some() => "nothing was answered in the last interval",
+            _ if have_told.clone().count() > 0 => {
+                let (told, all) = (have_told.count(), nodes.count());
+                return (
+                    Word::Unknown,
+                    format!("known of only {told} of {all} agents"),
+                );
+            }
+            _ if nodes.clone().any(|n| n.state == State::Silent) => "no news of any agent",
             _ => "no figures yet",
         };
         (Word::Unknown, text.into())
@@ -249,23 +261,36 @@ impl Page<'_> {
             let outcome = app.outcome.as_deref().unwrap_or("the test is over");
             return (Word::Unknown, outcome.into());
         }
-        let (Some(sent), Some(asked)) = (f.sent, f.asked) else {
+        let width = |n| fmt::rate(n, 11);
+        let Some(sent) = f.sent else {
             let (word, mut text) = self.not_known();
             let interval = app.model.about.interval;
-            if let Some(interval) = interval.filter(|interval| now.at < *interval) {
+            let interval = interval.filter(|interval| now.interval == 0.0 && now.at < *interval);
+            if let Some(interval) = interval {
                 text += &format!(", the first come after {}", seconds(interval));
             }
             return (word, text);
         };
+        let Some(asked) = f.asked else {
+            let text = format!("{} requests/s, of an unknown number", width(sent));
+            return (Word::Unknown, text);
+        };
         if now.held == Some(0.0) && asked <= 0.0 {
             return (Word::Ok, "paused by hand: nothing is sent".into());
         }
-        let width = |n| fmt::rate(n, 11);
         let mut text = format!("{} of {} requests/s", width(sent), width(asked));
         if is_part {
             text += ", its share";
         }
-        let word = if is_low(f, now.interval) {
+        let is_silent = |node: &&Node| node.state == State::Silent && !is_part;
+        let silent: Vec<_> = now.nodes.iter().filter(is_silent).collect();
+        // They may have sent all that they should, but not more.
+        let of_silent = silent.iter().filter_map(|node| node.figures.asked);
+        let at_most = Figures {
+            sent: Some(sent + of_silent.sum::<f64>()),
+            ..f.clone()
+        };
+        let mut word = if is_low(&at_most, now.interval) {
             text += &format!(", {}", fmt::known(f.achieved(), fmt::part));
             Word::Low
         } else if catches_up(f, now.interval) {
@@ -274,6 +299,16 @@ impl Page<'_> {
         } else {
             Word::Ok
         };
+        if !silent.is_empty() {
+            text += &match silent[..] {
+                [only] => format!(", and no news of {}", only.name),
+                _ => format!(", and no news of {} agents", silent.len()),
+            };
+            // The others can do what they should.
+            if word == Word::Ok {
+                word = Word::Unknown;
+            }
+        }
         let control = now.control.as_ref().filter(|_| app.is_top());
         if now.held.is_some() {
             text += ". Held by hand";
@@ -367,7 +402,8 @@ impl Page<'_> {
         let place = &self.app.place;
         let series = self.series(area.width, |moment| {
             let f = moment.figures(place)?;
-            Some((f.done?, f.asked?))
+            let done = f.done?;
+            Some((done, f.asked.unwrap_or(done)))
         });
         let chart = Chart::new(series, self.look.good());
         self.chart(area, buf, "Rate/s", Some(("done", "not done")), chart);

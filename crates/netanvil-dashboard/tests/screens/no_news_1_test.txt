@@ -1,0 +1,24 @@
+ checkout-soak  POST https://shop.example/che…  RUNNING  3:26 of 10:00  1 s old
+ ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 51!
+ Load     ?      169,884 of 180,000 requests/s, and no news of lg-11
+ Target   FAILS  only lg-18: 31% of the requests: no connection
+ Client   LOST?  lg-11: no news for 2 s  (+2 more)
+ Agents   20/24  ■■■■!■■■■■!■■■■■■!■■!■■■  1 lost?, 1 stuck, 1 fails, 1 late
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+ 200k ┤╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌    240 ┤
+      ┤████████████████████████████████        ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+ 100k ┤████████████████████████████████    120 ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+      ┤████████████████████████████████        ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+      ┤████████████████████████████████        ┤████████████████████████████████
+─ Problems 4 ─────────────────────────────────────────────────────────── since ─
+▶  LOST?  lg-11             no news for 2 s                                3:25┃
+   STUCK  lg-21 › worker 5  has not reported for 56 s                      2:30┃
+   FAILS  lg-18             31% of the requests: no connection             1:36│
+─ Agents 24 ────────── rate/s── done── late─ p99, ms─ failed─ threads───────────
+  lg-11      LOST?          –      –      –        –       – ········          ┃
+  lg-21      STUCK      6,558    87%  0.02%       40   0.02% ▄▄▄▄▄!▄▄          │
+  lg-18      FAILS      7,496  99.9%  0.02%       40     31% ▄▄▄▄▄▄▄▄          │
+  lg-05      LATE       5,945    79%    97%      396   0.02% !!!!!!!!          │
+  lg-01      ok         7,494  99.9%  0.02%       40   0.02% ▄▄▄▄▄▄▄▄          │
+ ↑↓ choose  Enter open  l log  p pause  s stop  h hold  ? help  q leave

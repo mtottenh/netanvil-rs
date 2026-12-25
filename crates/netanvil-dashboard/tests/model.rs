@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use made_up::MadeUp;
 use netanvil_dashboard::model::{Model, Place};
 use netanvil_dashboard::App;
-use netanvil_proto::live::{About, Cause, Figures, Node, Phase, Role, Snapshot, State};
+use netanvil_proto::live::{About, Cause, Figures, Node, Phase, Role, Snapshot, State, Thread};
 use netanvil_proto::log::{Level, Line};
 
 fn noticed(app: &App) -> Vec<String> {
@@ -49,6 +49,74 @@ fn a_problem_of_most_agents_is_told_once_and_shown_on_each() {
     app.go(Place::Node("lg-04".into()), app.screen);
     assert_eq!(app.problems().len(), 1);
     assert!(!app.problems()[0].text.contains("seen by"));
+}
+
+/// Two agents are late, and later it is known that one worker of each is. That is no end,
+/// and neither is an agent that goes from `LOST?` to `LOST`.
+#[test]
+fn a_problem_that_is_known_better_goes_on() {
+    let start = Instant::now();
+    let about = About {
+        on_agents: true,
+        ..Default::default()
+    };
+    let mut app = App::new(about, start);
+    let figures = |late| Figures {
+        done: Some(100.0),
+        sent: Some(100.0),
+        asked: Some(100.0),
+        late: Some(late),
+        ..Default::default()
+    };
+    let worker = |number, cause: Option<Cause>| Thread {
+        role: Role::Worker(number),
+        cpus: None,
+        time: None,
+        others: None,
+        silent: None,
+        figures: figures(if cause.is_some() { 0.9 } else { 0.0 }),
+        cause,
+    };
+    for number in 1..=50 {
+        let (late, threads) = match number {
+            1..=10 => (0.9, vec![]),
+            11..=20 => {
+                let others = (1..4).map(|number| worker(number, None));
+                let late = worker(0, Some(Cause::NoTimeLeft));
+                (0.3, others.chain([late]).collect())
+            }
+            _ => (0.0, vec![]),
+        };
+        let node = |name: &str| Node {
+            name: name.into(),
+            state: match number {
+                31..=34 if name == "b" => State::Silent,
+                35..=40 if name == "b" => State::Lost,
+                _ => State::Running,
+            },
+            age: Some(0.0),
+            figures: figures(late),
+            threads: threads.clone(),
+            ..Default::default()
+        };
+        let now = Snapshot {
+            figures: figures(late),
+            nodes: vec![node("a"), node("b")],
+            ..snapshot(number, number as f64, Phase::Running)
+        };
+        app.model.push(now, start);
+    }
+    let expected = [
+        "1 -  Warn 2 of 2 agents are too slow for the rate",
+        "11 a worker 0 Warn has no time left, works 0%",
+        "11 b worker 0 Warn has no time left, works 0%",
+        "23 a worker 0 Info no longer LATE, after 0",
+        "23 b worker 0 Info no longer LATE, after 0",
+        "31 b  Warn no news for 0 s",
+        "35 b  Error no answer for 0 s",
+        "43 b  Info no longer LOST, after 0",
+    ];
+    assert_eq!(noticed(&app), expected);
 }
 
 fn snapshot(number: u64, at: f64, phase: Phase) -> Snapshot {

@@ -23,6 +23,8 @@ use crate::model::{workers, Moment, Place};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Word {
     Lost,
+    /// It may be lost.
+    Silent,
     Stuck,
     Fails,
     Slow,
@@ -38,6 +40,7 @@ impl Word {
     pub fn text(self) -> &'static str {
         match self {
             Self::Lost => "LOST",
+            Self::Silent => "LOST?",
             Self::Stuck => "STUCK",
             Self::Fails => "FAILS",
             Self::Slow => "SLOW",
@@ -547,6 +550,15 @@ fn gone(node: &Node, here: &Place) -> Problem {
             error.map_or("failed".into(), |error| format!("failed: {error}")),
             "It does not take part any more. Its log may say more.".into(),
         ),
+        State::Silent => (
+            match node.age {
+                Some(age) => format!("no news for {}", seconds(age)),
+                None => "no news".into(),
+            },
+            "Nobody knows what it does, so its part of the figures is missing. If that goes on, it \
+             counts as lost, and the others take over its share."
+                .into(),
+        ),
         _ => (
             match node.age {
                 Some(age) => format!("no answer for {}", seconds(age)),
@@ -560,12 +572,16 @@ fn gone(node: &Node, here: &Place) -> Problem {
             ),
         ),
     };
-    Problem::new(here, Side::Client, Word::Lost, text, advice)
+    let word = match node.state {
+        State::Silent => Word::Silent,
+        _ => Word::Lost,
+    };
+    Problem::new(here, Side::Client, word, text, advice)
 }
 
 fn of_node(node: &Node, interval: Secs, was_behind: bool, on_agents: bool) -> Vec<Problem> {
     let here = Place::Node(node.name.clone());
-    if matches!(node.state, State::Lost | State::Failed) {
+    if matches!(node.state, State::Silent | State::Lost | State::Failed) {
         return vec![gone(node, &here)];
     }
     let mut problems = Vec::new();

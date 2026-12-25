@@ -105,7 +105,7 @@ pub struct AboutNode {
 pub struct Node {
     pub name: String,
     pub state: State,
-    /// How old its latest report is.
+    /// How long ago it has told something new.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub age: Option<Secs>,
     /// Why it does not take part in the test any more.
@@ -129,6 +129,8 @@ pub enum State {
     #[default]
     Preparing,
     Running,
+    /// Nobody knows what it did since the last snapshot. It counts as lost if that goes on.
+    Silent,
     /// It waits for its last requests.
     Draining,
     Finished,
@@ -586,7 +588,9 @@ impl Figures {
     /// The figures of a whole from those of its parts, such as of a test from those of
     /// its agents. Latencies cannot be added up, so they are given.
     ///
-    /// A part of which only the totals are known does not send any more.
+    /// A part of which only the totals are known does not send any more. If it was
+    /// `asked` for something, nobody knows what became of that: the whole has done what the
+    /// others have done, of what all were asked for.
     pub fn sum(parts: &[&Self], response: Quantiles, service: Quantiles) -> Self {
         let known: Vec<_> = parts.iter().filter(|part| part.done.is_some()).collect();
         let failed = Kind::ALL.into_iter().map(|kind| {
@@ -613,6 +617,8 @@ impl Figures {
             let sum = known.iter().map(|part| of(part)).sum::<Option<f64>>();
             sum.map(rounded)
         };
+        let of_others = parts.iter().filter(|part| part.done.is_none());
+        let asked_of_others: f64 = of_others.filter_map(|part| part.asked).sum();
         let count = |of: fn(&Self) -> Option<u64>| {
             let mut parts = known.iter().map(|part| of(part));
             parts.try_fold(0_u64, |sum, part| Some(sum.saturating_add(part?)))
@@ -630,7 +636,7 @@ impl Figures {
         let delay = |of: fn(&Delays) -> f64| mean(&|part| part.delays.as_ref().map(of));
         let longest = known.iter().filter_map(|part| Some(part.delays?.longest));
         Self {
-            asked: sum(|part| part.asked),
+            asked: sum(|part| part.asked).map(|asked| rounded(asked + asked_of_others)),
             sent: sum(|part| part.sent),
             done: sum(|part| part.done),
             response,
@@ -1249,7 +1255,16 @@ mod tests {
         let parts = [&busy, &idle.only_totals(), &Figures::default()];
         let whole = Figures::sum(&parts, p99(9.0), p99(8.0));
         assert_eq!((whole.done, whole.in_flight), (Some(300.0), Some(3)));
+        assert_eq!(whole.asked, Some(310.0));
         assert_eq!(whole.failed(Kind::Rejected), Some(failed(2.0, 10)));
+        // The other one should have sent something.
+        let silent = Figures {
+            asked: Some(110.0),
+            ..idle.only_totals()
+        };
+        let whole = Figures::sum(&[&busy, &silent], p99(9.0), p99(8.0));
+        let rates = (whole.asked, whole.sent, whole.done);
+        assert_eq!(rates, (Some(420.0), Some(305.0), Some(300.0)));
         // What one does not know, nobody knows of all.
         let mut odd = idle.clone();
         odd.asked = None;

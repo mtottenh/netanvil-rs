@@ -371,9 +371,9 @@ impl Model {
         let is_told = |p: &&Problem| p.word().is_trouble() && !p.is_part;
         let begun = problems.iter().filter(is_told);
         let begun = begun.filter(|p| p.since == at).map(|p| {
-            let level = match p.word() <= Word::Slow {
-                true => Level::Error,
-                false => Level::Warn,
+            let level = match p.word() {
+                Word::Silent | Word::Late | Word::Low => Level::Warn,
+                _ => Level::Error,
             };
             (p.place().clone(), p.word(), level, p.text.clone())
         });
@@ -383,7 +383,19 @@ impl Model {
             let later = self.history.range(first + 1..);
             let later = later.flat_map(|moment| &moment.problems);
             let later: Vec<_> = later.chain(problems).map(|p| &p.topic).collect();
-            let gone = gone.filter(|p| !later.contains(&&p.topic));
+            // It may only be known better: of a thread and not of the whole agent, or of an
+            // agent that was silent and is lost now.
+            let goes_on = |p: &&Problem| {
+                problems.iter().any(|now| {
+                    let is_same = match now.word() {
+                        Word::Lost => p.word() <= Word::Silent,
+                        word => word == p.word() && now.topic.side == p.topic.side,
+                    };
+                    let (here, there) = (p.place(), now.place());
+                    is_same && (here.contains(there) || there.contains(here))
+                })
+            };
+            let gone = gone.filter(|p| !later.contains(&&p.topic) && !goes_on(p));
             news.extend(gone.map(|p| {
                 let word = p.word().text();
                 let text = format!("no longer {word}, after {}", fmt::clock(at - p.since));

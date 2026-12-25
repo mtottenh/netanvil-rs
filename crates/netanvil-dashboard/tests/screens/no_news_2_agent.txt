@@ -1,0 +1,24 @@
+ checkout-soak › lg-11                          RUNNING  3:26 of 10:00  1 s old
+ ━━━━━━━━━━━━━━━━━━━━━━━━━━▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+  1 Overview   2 Threads   3 Latency   4 Failures   6 Log 1!
+ Load     ?      not known while the agent does not answer
+ Target   ?      not known while the agent does not answer
+ Client   LOST?  no news for 2 s
+ Threads  0/9    ·········
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+   8k ┤▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅       50 ┤ ▁ ▁  ▁ ▁▁▁▁▁  ▁▁    ▁     ▁▁
+      ┤██████████████████████████████          ┤███████▇█████████▇▇▇████▆▇████
+   4k ┤██████████████████████████████       25 ┤██████████████████████████████
+      ┤██████████████████████████████          ┤██████████████████████████████
+      ┤██████████████████████████████          ┤██████████████████████████████
+─ Problems 1 ─────────────────────────────────────────────────────────── since ─
+▶  LOST?  lg-11  no news for 2 s                                           3:25
+         Nobody knows what it does, so its part of the figures is missing. If
+         that goes on, it counts as lost, and the others take over its share.
+─ Threads 9 ─────── CPU─ █ works ░ waits─ others─── rate/s── late─ p99, ms──────
+  timer     ?         1 –                      –         –      –              ┃
+  worker 0  ?         2 –                      –         –      –        –     ┃
+  worker 1  ?         3 –                      –         –      –        –     ┃
+  worker 2  ?         4 –                      –         –      –        –     │
+  worker 3  ?         5 –                      –         –      –        –     │
+ ↑↓ choose  Enter open  Esc back  l log  [ ] next  p pause  ? help  q leave

@@ -1095,6 +1095,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 node.limit = None;
             }
         }
+        if let Some(live) = &self.live {
+            let mut shares = vec![0.0; self.nodes.len()];
+            among.iter().for_each(|&i| shares[i] = self.nodes[i].rps);
+            live.share_out(self.nodes.iter().map(|node| &node.id).zip(shares));
+        }
     }
 
     /// Decide how many requests each of the agents in `among` may send, so that
@@ -1588,7 +1593,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             },
             error: node.error.as_deref(),
             notes: &node.warnings,
-            age: node.reported.elapsed(),
+            answered: node.reported,
             report: node.report.as_ref(),
         });
         live.tell(&agents.collect::<Vec<_>>(), is_heartbeat);

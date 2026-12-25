@@ -175,7 +175,7 @@ pub fn help(app: &App, look: Look, area: Rect, buf: &mut Buffer) {
         Line::from(vec![word, Span::raw(space), Span::raw(what.to_string())])
     };
     lines.extend([
-        word(Word::Lost, "an agent does not answer"),
+        word(Word::Lost, "an agent does not answer (at first: LOST?)"),
         word(Word::Stuck, "a thread does not report"),
         word(Word::Fails, "more than 5% of the requests fail"),
         word(Word::Slow, "answers take over 5 s, or do not come"),

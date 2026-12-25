@@ -1522,6 +1522,15 @@ the answer, `load` in the window) are optional and only for people to look at. W
 does not know them, or what is in them, ignores them, so they do not need a new
 version of the protocol.
 
+An agent that does not answer is not lost before its lease is over, but nobody knows
+what it does meanwhile. So it is `silent` in the snapshots from the first question
+without an answer, and also if its answers have had nothing new for 2.5 seconds. Then
+it has no figures but the rate that it was asked for, which the leader knows better
+than the agent does. Without that, the figures of the whole test would look complete:
+200 of 200 requests per second, and not 200 of 300. The same holds for the seconds
+before every agent has told something, when only the totals of the whole test are
+there.
+
 `GET /tests/{id}/live` has what is new since the last answer: snapshots, lines of the
 log, the description of the test if it has changed, how old all of this is, and
 whether whoever asks may change the test, so that `watch` offers no key that would be

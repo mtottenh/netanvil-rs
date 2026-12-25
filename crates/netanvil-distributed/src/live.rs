@@ -5,7 +5,7 @@
 //! The coordinator adds what it learns with each heartbeat, and whoever watches asks for
 //! what is new. Agents only say more than they do anyway while somebody does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -129,6 +129,10 @@ const WITH_THREADS: usize = 4;
 /// whole seconds, so one answer can come just before there is something new. If nobody
 /// watches any more, there are no such answers, and nobody knows how the threads are.
 const THREADS_ARE_NEWS: u32 = 2;
+/// For the same reason, its figures are news for so long, if it answers.
+const FIGURES_ARE_NEWS: Duration = Duration::from_millis(2_500);
+/// Changes of its share that are kept. A report is about a few seconds.
+const CHANGES: usize = 100;
 /// Whoever has not asked for that long does not watch any more.
 const INTEREST: Duration = Duration::from_secs(10);
 /// Agents that get ready or come to an end are asked much more often than that.
@@ -180,6 +184,9 @@ struct Test {
 #[derive(Default)]
 struct Agent {
     report: Option<Arc<WindowReport>>,
+    /// When it told something new the last time.
+    told: Option<Instant>,
+    share: Share,
     figures: Figures,
     signals: Signals,
     threads: Vec<Thread>,
@@ -193,6 +200,37 @@ struct Agent {
     closely: Option<Instant>,
 }
 
+/// The rate at which an agent was told to send: from when, as time of the test.
+#[derive(Default)]
+struct Share(VecDeque<(f64, f64)>);
+
+impl Share {
+    fn change(&mut self, at: f64, rate: f64) {
+        if self.0.back().is_some_and(|(_, last)| *last == rate) {
+            return;
+        }
+        if self.0.len() == CHANGES {
+            self.0.pop_front();
+        }
+        self.0.push_back((at, rate));
+    }
+
+    /// On average between two times, if that is known.
+    fn mean(&self, begin: f64, end: f64) -> Option<f64> {
+        let since = self.0.front()?.0;
+        if !end.is_finite() || !(since..end).contains(&begin) {
+            return None;
+        }
+        let next = self.0.iter().skip(1).map(|(at, _)| *at);
+        let next = next.chain([f64::INFINITY]);
+        let requests = self.0.iter().zip(next).map(|((from, rate), to)| {
+            let secs = to.min(end) - from.max(begin);
+            rate * secs.max(0.0)
+        });
+        Some(rounded(requests.sum::<f64>() / (end - begin)))
+    }
+}
+
 /// An agent as the coordinator knows it.
 pub(crate) struct Seen<'a> {
     pub id: &'a NodeId,
@@ -201,8 +239,8 @@ pub(crate) struct Seen<'a> {
     pub error: Option<&'a str>,
     /// What it said about its machine.
     pub notes: &'a [String],
-    /// Since its latest answer.
-    pub age: Duration,
+    /// When it answered the last time.
+    pub answered: Instant,
     pub report: Option<&'a Arc<WindowReport>>,
 }
 
@@ -211,6 +249,16 @@ struct Window {
     length: Duration,
     figures: Figures,
     histograms: LatencyHistograms,
+}
+
+/// What all agents have told since the last heartbeat.
+#[derive(Default)]
+struct Told {
+    histograms: Option<LatencyHistograms>,
+    /// The longest time that one of them has told about.
+    length: Duration,
+    /// The end of the latest second that one of them has told about.
+    end: f64,
 }
 
 fn is_recent(time: Option<Instant>, limit: Duration) -> bool {
@@ -275,7 +323,7 @@ impl Live {
     /// What to ask an agent for, together with its next report.
     pub(crate) fn wants(&self, id: &NodeId) -> Option<DetailsRequest> {
         self.with_test(|test, _| {
-            let is_watched = is_recent(test.asked, INTEREST);
+            let is_watched = test.is_watched();
             let agent = test.agents.entry(id.0.clone()).or_default();
             if !is_watched || is_recent(agent.asked, DETAILS_INTERVAL) {
                 return None;
@@ -313,6 +361,17 @@ impl Live {
         });
     }
 
+    /// Every agent has a new share of the rate.
+    pub(crate) fn share_out<'a>(&self, shares: impl Iterator<Item = (&'a NodeId, f64)>) {
+        self.with_test(|test, _| {
+            let at = test.time().as_secs_f64();
+            for (id, rate) in shares {
+                let agent = test.agents.entry(id.0.clone()).or_default();
+                agent.share.change(at, rate);
+            }
+        });
+    }
+
     /// How the agents are. With a heartbeat, there are new figures.
     pub(crate) fn tell(&self, agents: &[Seen<'_>], is_heartbeat: bool) {
         self.with_test(|test, _| test.tell(agents, is_heartbeat));
@@ -335,6 +394,15 @@ impl Live {
 }
 
 impl Test {
+    fn is_watched(&self) -> bool {
+        is_recent(self.asked, INTEREST)
+    }
+
+    /// How long it has been sending.
+    fn time(&self) -> Duration {
+        self.began.map_or(Duration::ZERO, |began| began.elapsed())
+    }
+
     fn describe(&mut self, agents: &[Seen<'_>]) {
         let (number, about) = &mut self.about;
         for agent in agents {
@@ -371,9 +439,11 @@ impl Test {
                 return;
             }
         }
-        let at = self.began.map_or(Duration::ZERO, |began| began.elapsed());
+        let number = last.map_or(1, |last| last.number + 1);
+        let told = is_heartbeat.then(|| self.take_in(agents));
+        let at = self.time();
         let mut snapshot = Snapshot {
-            number: last.map_or(1, |last| last.number + 1),
+            number,
             at: at.as_secs_f64(),
             phase: match self.phase {
                 Phase::Running if at < self.warmup => Phase::Warmup,
@@ -381,11 +451,14 @@ impl Test {
             },
             held: self.held,
             control: self.control.clone(),
-            nodes: agents.iter().map(|agent| self.node(agent)).collect(),
+            nodes: agents
+                .iter()
+                .map(|agent| self.node(agent, is_heartbeat && self.is_silent(agent)))
+                .collect(),
             ..Default::default()
         };
-        if is_heartbeat {
-            self.measure(&mut snapshot, agents);
+        if let Some(told) = told {
+            self.measure(&mut snapshot, told);
             let agents = self.agents.values_mut();
             agents.for_each(|agent| agent.threads_age = agent.threads_age.saturating_add(1));
         }
@@ -429,10 +502,9 @@ impl Test {
         if last.is_some_and(|last| last.phase == Phase::Preparing) {
             self.history.pop();
         }
-        let at = self.began.map_or(Duration::ZERO, |began| began.elapsed());
         let end = Snapshot {
             number,
-            at: at.as_secs_f64(),
+            at: self.time().as_secs_f64(),
             phase: self.phase,
             held: self.held,
             control: self.control.clone(),
@@ -444,10 +516,24 @@ impl Test {
         self.taken = Instant::now();
     }
 
-    /// An agent without its figures.
-    fn node(&self, seen: &Seen<'_>) -> Node {
+    /// Whether nobody knows what an agent did since the last heartbeat, although it should
+    /// send.
+    fn is_silent(&self, seen: &Seen<'_>) -> bool {
+        if seen.state != State::Running {
+            return false;
+        }
         let known = self.agents.get(&seen.id.0);
-        let is_news = seen.state == State::Running
+        let is_nonsense = known.is_some_and(|a| a.report.is_some() && a.figures.done.is_none());
+        let told = known.and_then(|agent| agent.told).max(self.began);
+        let is_news = told.is_none_or(|told| told.elapsed() < FIGURES_ARE_NEWS);
+        seen.answered < self.taken || is_nonsense || !is_news
+    }
+
+    /// An agent without its figures.
+    fn node(&self, seen: &Seen<'_>, is_silent: bool) -> Node {
+        let known = self.agents.get(&seen.id.0);
+        let state = if is_silent { State::Silent } else { seen.state };
+        let is_news = state == State::Running
             && known.is_some_and(|agent| agent.threads_age < THREADS_ARE_NEWS);
         let threads = known.map_or(&[][..], |agent| &agent.threads).iter();
         let threads = threads.map(|thread| match is_news {
@@ -457,11 +543,16 @@ impl Test {
         let threads: Vec<_> = threads.collect();
         let workers = threads.iter().filter(|thread| thread.role != Role::Timer);
         let busy = workers.map(|worker| Some((worker.time?.works * 100.0) as u8));
-        let is_known = matches!(seen.state, State::Running | State::Draining | State::Lost);
+        let last_word = match state {
+            State::Running | State::Draining | State::Lost => Some(seen.answered),
+            // It can have answered since then, but nothing new.
+            State::Silent => known.and_then(|agent| agent.told).or(self.began),
+            _ => None,
+        };
         Node {
             name: seen.id.0.clone(),
-            state: seen.state,
-            age: is_known.then(|| rounded(seen.age.as_secs_f64())),
+            state,
+            age: last_word.map(|time| rounded(time.elapsed().as_secs_f64())),
             error: seen.error.map(String::from),
             busy: busy.collect(),
             threads,
@@ -469,29 +560,53 @@ impl Test {
         }
     }
 
-    /// Add what the latest reports say.
-    fn measure(&mut self, snapshot: &mut Snapshot, agents: &[Seen<'_>]) {
-        let mut all: Option<LatencyHistograms> = None;
-        let mut length = Duration::ZERO;
-        // The end of the latest second that somebody has told about.
-        let mut end: f64 = 0.0;
-        for (seen, node) in agents.iter().zip(&mut snapshot.nodes) {
+    /// Take in the latest reports.
+    fn take_in(&mut self, agents: &[Seen<'_>]) -> Told {
+        let mut told = Told::default();
+        let now = self.time().as_secs_f64();
+        for seen in agents {
+            let Some(report) = seen.report else { continue };
+            // Nobody knows more than what has happened.
+            told.end = told.end.max(report.elapsed_secs.min(now));
             let agent = self.agents.entry(seen.id.0.clone()).or_default();
-            if let Some(window) = seen.report.and_then(|report| agent.advance(report)) {
-                length = length.max(window.length);
-                match &mut all {
-                    Some(all) => all.merge(&window.histograms),
-                    None => all = Some(window.histograms),
-                }
+            let Some(window) = agent.advance(report) else {
+                continue;
+            };
+            told.length = told.length.max(window.length);
+            match &mut told.histograms {
+                Some(all) => all.merge(&window.histograms),
+                None => told.histograms = Some(window.histograms),
             }
-            end = seen
-                .report
-                .map_or(end, |report| end.max(report.elapsed_secs));
-            if seen.state == State::Running {
+        }
+        told
+    }
+
+    /// Add what the agents did.
+    fn measure(&mut self, snapshot: &mut Snapshot, told: Told) {
+        if let Some(all) = told.histograms {
+            self.latencies = latencies(&summarize(&Counts::default(), &all, told.length));
+        }
+        let before = self.history.back().map_or(0.0, |last| last.interval);
+        snapshot.interval = match told.length.is_zero() {
+            true => before,
+            false => told.length.as_secs_f64(),
+        };
+        snapshot.lag = rounded((snapshot.at - told.end).max(0.0));
+        let begin = (told.end - snapshot.interval).max(0.0);
+        for node in &mut snapshot.nodes {
+            let Some(agent) = self.agents.get(&node.name) else {
+                continue;
+            };
+            if node.state == State::Running {
                 node.figures = agent.figures.clone();
                 node.signals = agent.signals.clone();
             } else {
                 node.figures = agent.figures.only_totals();
+            }
+            if matches!(node.state, State::Silent | State::Lost | State::Failed) {
+                // Nobody else was told to send this as long as it was thought to do so.
+                let asked = agent.share.mean(begin, told.end);
+                node.figures.asked = asked.filter(|asked| *asked > 0.0);
             }
             let signals = &mut snapshot.signals;
             for signal in &node.signals.target {
@@ -505,18 +620,15 @@ impl Test {
                 }
             }
         }
-        if let Some(all) = all {
-            self.latencies = latencies(&summarize(&Counts::default(), &all, length));
-        }
-        let before = self.history.back().map_or(0.0, |last| last.interval);
-        snapshot.interval = match length.is_zero() {
-            true => before,
-            false => length.as_secs_f64(),
-        };
-        snapshot.lag = rounded((snapshot.at - end).max(0.0));
         let parts: Vec<_> = snapshot.nodes.iter().map(|node| &node.figures).collect();
         let [response, service] = self.latencies;
-        snapshot.figures = Figures::sum(&parts, response, service);
+        let whole = Figures::sum(&parts, response, service);
+        // The first reports do not come all at once.
+        let is_new = |node: &Node| node.state == State::Running && node.figures.done.is_none();
+        snapshot.figures = match snapshot.nodes.iter().any(is_new) {
+            true => whole.only_totals(),
+            false => whole,
+        };
     }
 
     fn look(&mut self, log: &Log, question: &Question) -> News {
@@ -589,7 +701,7 @@ fn at_rest(thread: &Thread) -> Thread {
 /// Of several moments of which only one can be kept, it is that with the most trouble.
 fn trouble(snapshot: &Snapshot) -> usize {
     let is_in_trouble = |node: &&Node| {
-        matches!(node.state, State::Lost | State::Failed)
+        matches!(node.state, State::Silent | State::Lost | State::Failed)
             || !node.signals.is_empty()
             || node.threads.iter().any(|thread| thread.cause.is_some())
     };
@@ -599,16 +711,24 @@ fn trouble(snapshot: &Snapshot) -> usize {
 impl Agent {
     /// Take in its latest report. Returns what is new in it, if something is.
     fn advance(&mut self, report: &Arc<WindowReport>) -> Option<Window> {
-        let window = match &self.report {
-            Some(last) if report.seq <= last.seq => return None,
-            Some(last) => between(last, report),
-            None => between(&WindowReport::default(), report),
-        };
-        self.report = Some(report.clone());
-        self.signals = Signals::from(&report.saturation);
+        let nothing = Arc::default();
+        let last = self.report.as_ref().unwrap_or(&nothing);
+        if self.report.is_some() && report.seq <= last.seq {
+            return None;
+        }
         // Its totals never decrease, unless it is broken.
+        let window = between(last, report);
         let figures = window.as_ref().map(|window| window.figures.clone());
         self.figures = figures.unwrap_or_default();
+        if self.figures.asked.is_none() && self.figures.done.is_some() {
+            // An agent of an earlier release does not say what it had to send.
+            self.figures.asked = self.share.mean(last.elapsed_secs, report.elapsed_secs);
+        }
+        if window.is_some() {
+            self.told = Some(Instant::now());
+        }
+        self.report = Some(report.clone());
+        self.signals = Signals::from(&report.saturation);
         window
     }
 }
@@ -725,12 +845,22 @@ mod tests {
     /// Name, state, error and latest report.
     type MadeUp = (NodeId, State, Option<String>, Option<Arc<WindowReport>>);
 
-    struct Agents(Vec<MadeUp>);
+    struct Agents(Vec<MadeUp>, HashMap<String, Instant>);
 
     impl Agents {
         fn new(state: State) -> Self {
             let agent = |name: &str| (NodeId(name.into()), state, None, None);
-            Self(vec![agent("one"), agent("two")])
+            Self(vec![agent("one"), agent("two")], HashMap::new())
+        }
+
+        /// It does not answer any more. The last time was just before the latest snapshot.
+        fn silence(&mut self, agent: usize) {
+            let answered = Instant::now() - Duration::from_millis(1);
+            self.1.insert(self.0[agent].0 .0.clone(), answered);
+        }
+
+        fn share_out(&self, live: &Live, rates: [f64; 2]) {
+            live.share_out(self.0.iter().map(|agent| &agent.0).zip(rates));
         }
 
         fn enter(&mut self, state: State) {
@@ -751,7 +881,7 @@ mod tests {
                     state: *state,
                     error: error.as_deref(),
                     notes: &[],
-                    age: Duration::ZERO,
+                    answered: self.1.get(&id.0).copied().unwrap_or_else(Instant::now),
                     report: report.as_ref(),
                 });
             }
@@ -859,6 +989,158 @@ mod tests {
         assert_eq!(live.look(&id(), &Question::default()), News::default());
         let news = live.look(&TestId("t-2".into()), &Question::default());
         assert!(news.about.is_some() && news.snapshots.is_empty());
+    }
+
+    /// Otherwise all would look fine until it counts as lost.
+    #[tokio::test(start_paused = true)]
+    async fn nobody_knows_what_a_silent_agent_does() {
+        let live = live();
+        let mut agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        agents.share_out(&live, [120.0, 320.0]);
+        let second = || tokio::time::advance(Duration::from_secs(1));
+        let rates = |f: &Figures| (f.asked, f.sent, f.done);
+        let latest = || new(&live, 0).pop().unwrap();
+        second().await;
+        agents.report(0, 100, 10);
+        agents.report(1, 300, 20);
+        agents.heartbeat(&live);
+        let all = (Some(440.0), Some(410.0), Some(400.0));
+        assert_eq!(rates(&latest().figures), all);
+
+        agents.silence(1);
+        second().await;
+        agents.report(0, 100, 10);
+        agents.heartbeat(&live);
+        // It was asked to send this, and nobody knows whether it has.
+        let now = latest();
+        let [one, two] = &now.nodes[..] else {
+            panic!("{now:?}");
+        };
+        assert_eq!([one.state, two.state], [State::Running, State::Silent]);
+        assert_eq!((one.age, two.age), (Some(0.0), Some(1.0)));
+        assert_eq!(rates(&two.figures), (Some(320.0), None, None));
+        let without = (Some(440.0), Some(100.0), Some(100.0));
+        assert_eq!(rates(&now.figures), without);
+        assert_eq!(now.figures.response.p50.map(f64::round), Some(10.0));
+        // What it has done before is part of the whole.
+        assert_eq!(now.figures.failed(Kind::Dropped).unwrap().total, 60);
+
+        // Half a second later the other one gets its share.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        agents.share_out(&live, [440.0, 0.0]);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        agents.0[1].1 = State::Lost;
+        agents.report(0, 100, 10);
+        agents.heartbeat(&live);
+        let now = latest();
+        assert_eq!(rates(&now.nodes[1].figures), (Some(160.0), None, None));
+        assert_eq!(rates(&now.figures), (Some(280.0), Some(100.0), Some(100.0)));
+        second().await;
+        agents.report(0, 420, 10);
+        agents.heartbeat(&live);
+        let now = latest();
+        assert_eq!(rates(&now.nodes[1].figures), (None, None, None));
+        assert_eq!(rates(&now.figures), (Some(440.0), Some(420.0), Some(420.0)));
+
+        // It is back.
+        agents.1.clear();
+        agents.0[1].1 = State::Running;
+        second().await;
+        agents.report(0, 100, 10);
+        agents.report(1, 300, 20);
+        agents.heartbeat(&live);
+        assert_eq!(latest().nodes[1].state, State::Running);
+        assert_eq!(latest().figures.done, Some(400.0));
+    }
+
+    /// An agent can answer without having anything to say.
+    #[tokio::test(start_paused = true)]
+    async fn old_news_are_no_news() {
+        let live = live();
+        let mut agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        let mut states = Vec::new();
+        for second in 1..=6 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            agents.report(0, 100, 10);
+            if second == 1 || second == 6 {
+                agents.report(1, 100, 10);
+            }
+            agents.heartbeat(&live);
+            let now = new(&live, 0).pop().unwrap();
+            let two = &now.nodes[1];
+            states.push((two.state, two.age, now.figures.done));
+        }
+        let known = |age, done| (State::Running, Some(age), Some(done));
+        let silent = |age| (State::Silent, Some(age), Some(100.0));
+        // Its seconds do not end when it is asked, so nothing new may come once or twice.
+        let expected = [
+            known(0.0, 200.0),
+            known(0.0, 200.0),
+            known(0.0, 200.0),
+            silent(3.0),
+            silent(4.0),
+            known(0.0, 200.0),
+        ];
+        assert_eq!(states, expected);
+    }
+
+    /// The first who has told something is not the whole test.
+    #[tokio::test(start_paused = true)]
+    async fn a_whole_is_not_known_before_all_its_parts() {
+        let live = live();
+        let mut agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        agents.share_out(&live, [120.0, 120.0]);
+        let mut seen = Vec::new();
+        for second in 1..=3 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            agents.report(0, 100, 10);
+            if second == 2 {
+                agents.report(1, 100, 10);
+            }
+            agents.heartbeat(&live);
+            let now = new(&live, 0).pop().unwrap();
+            let of_one = now.nodes[0].figures.done;
+            let failed = now.figures.failed(Kind::Rejected).unwrap().total;
+            seen.push((of_one, now.figures.done, now.figures.asked, failed));
+        }
+        let expected = [
+            (Some(100.0), None, None, 2),
+            (Some(100.0), Some(200.0), Some(240.0), 6),
+            (Some(100.0), Some(200.0), Some(240.0), 8),
+        ];
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn a_share_is_the_mean_of_what_was_asked_for() {
+        let mut share = Share::default();
+        assert_eq!(share.mean(0.0, 1.0), None);
+        for (at, rate) in [(0.5, 100.0), (1.0, 100.0), (2.5, 300.0), (4.0, 0.0)] {
+            share.change(at, rate);
+        }
+        assert_eq!(share.0.len(), 3);
+        // Nobody knows what it was before.
+        assert_eq!(share.mean(0.0, 1.0), None);
+        assert_eq!(share.mean(1.0, 2.0), Some(100.0));
+        assert_eq!(share.mean(2.0, 3.0), Some(200.0));
+        assert_eq!(share.mean(2.0, 6.0), Some(125.0));
+        assert_eq!(share.mean(5.0, 6.0), Some(0.0));
+        for (begin, end) in [
+            (2.0, 2.0),
+            (3.0, 2.0),
+            (f64::NAN, 2.0),
+            (1.0, f64::INFINITY),
+        ] {
+            assert_eq!(share.mean(begin, end), None);
+        }
+        for n in 0..1_000 {
+            share.change(10.0 + f64::from(n), f64::from(n));
+        }
+        assert_eq!(share.0.len(), CHANGES);
+        assert_eq!(share.mean(1_008.0, 1_010.0), Some(998.5));
     }
 
     /// Also a day later, and with the numbers of the result.
@@ -1138,11 +1420,15 @@ mod tests {
         assert_eq!(failed(&now.figures, Kind::Rejected), (4.0, 10));
         assert_eq!(now.figures.in_flight, Some(10));
 
-        // Without anything new, these are the latest figures.
-        tokio::time::advance(Duration::from_secs(3)).await;
+        // Without anything new, these are the latest figures, but not for long.
+        tokio::time::advance(Duration::from_secs(1)).await;
         agents.heartbeat(&live);
         let same = new(&live, 0).pop().unwrap();
-        assert_eq!((same.figures, same.lag), (now.figures, 3.5));
+        assert_eq!((same.figures, same.lag), (now.figures, 1.5));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        agents.heartbeat(&live);
+        let old = new(&live, 0).pop().unwrap();
+        assert_eq!((old.figures.done, old.lag), (None, 3.5));
 
         // What is lost sends nothing, but what it did is part of the whole.
         agents.0[1].1 = State::Lost;
@@ -1172,18 +1458,21 @@ mod tests {
                 ..Default::default()
             };
         };
+        agents.share_out(&live, [150.0, 150.0]);
         for _ in 0..2 {
+            tokio::time::advance(Duration::from_secs(1)).await;
             agents.report(0, 100, 10);
             agents.report(1, 100, 10);
             old(&mut agents.0[0].3);
             agents.heartbeat(&live);
         }
         let now = new(&live, 0).pop().unwrap();
+        // The leader knows what it told it to do, and the other one what it was.
         let figures = &now.nodes[0].figures;
-        assert_eq!((figures.asked, figures.sent), (None, Some(100.0)));
+        assert_eq!((figures.asked, figures.sent), (Some(150.0), Some(100.0)));
         assert_eq!(figures.failed(Kind::Dropped).unwrap().per_sec, 7.0);
-        // Nobody knows it of the whole test then.
-        assert_eq!((now.figures.asked, now.figures.sent), (None, Some(200.0)));
+        let rates = (now.figures.asked, now.figures.sent);
+        assert_eq!(rates, (Some(270.0), Some(200.0)));
         assert_eq!(now.signals.client, [ClientSignal::LateStarts]);
         assert_eq!(now.nodes[1].signals, Signals::default());
     }

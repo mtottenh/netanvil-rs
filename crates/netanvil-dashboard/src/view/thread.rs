@@ -1,7 +1,7 @@
 //! One thread: what is wrong with it, how it spends its time, who else uses its CPU,
 //! and how it differs from the others that do the same.
 
-use netanvil_proto::live::{Figures, Node, Others, Role, Thread};
+use netanvil_proto::live::{Figures, Node, Others, Role, State, Thread};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -101,7 +101,10 @@ impl Page<'_> {
         let word = word_of_thread(thread);
         let text = match &problem {
             Some(problem) => wrap(&problem.advice, width),
-            None if word == Word::Unknown => vec!["no figures yet".into()],
+            None if word == Word::Unknown => vec![match node.state {
+                State::Silent | State::Lost => "not known while the agent does not answer".into(),
+                _ => "no figures yet".into(),
+            }],
             None => vec!["It keeps up: its requests start on time.".into()],
         };
         let height = text.len() as u16 + u16::from(problem.is_some());

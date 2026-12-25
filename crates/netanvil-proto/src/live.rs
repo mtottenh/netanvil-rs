@@ -246,7 +246,7 @@ pub struct Figures {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy_connections: Option<u64>,
     /// Requests wait although the test allows more connections: the limit on open files does
-    /// not.
+    /// not. For several, this is so wherever requests wait.
     #[serde(default, skip_serializing_if = "is_not")]
     pub too_few_files: bool,
     /// `None` if there is no limit, too.
@@ -897,6 +897,9 @@ impl Figures {
         let waiting = waiting.fold(0, u64::saturating_add);
         let is_certain = known.iter().all(|part| part.waiting.is_some());
         let longest = known.iter().filter_map(|part| Some(part.delays?.longest));
+        let mut that_wait = known.iter().filter(|part| part.waiting > Some(0));
+        // Otherwise, the test can allow some of them more.
+        let have_all_too_few_files = waiting > 0 && that_wait.all(|part| part.too_few_files);
         Self {
             asked: sum(|part| part.asked).map(|asked| rounded(asked + asked_of_others)),
             sent: sum(|part| part.sent),
@@ -914,7 +917,7 @@ impl Figures {
             in_flight: count(|part| part.in_flight),
             waiting: Some(waiting).filter(|waiting| is_certain || *waiting > 0),
             busy_connections: count(|part| part.busy_connections),
-            too_few_files: known.iter().any(|part| part.too_few_files),
+            too_few_files: have_all_too_few_files,
             in_flight_limit: count(|part| part.in_flight_limit),
             failed,
         }
@@ -1651,6 +1654,16 @@ mod tests {
         // At least.
         assert_eq!(sum([&full, &unknown]), (Some(204), None));
         assert_eq!(sum([&enough, &unknown]), (None, None));
+        // More connections help one of them as long as it has the files for them.
+        let too_few = Figures {
+            too_few_files: true,
+            ..full.clone()
+        };
+        let lack_files = |parts: [&Figures; 2]| {
+            Figures::sum(&parts, Quantiles::default(), Quantiles::default()).too_few_files
+        };
+        assert!(lack_files([&too_few, &too_few]) && lack_files([&too_few, &enough]));
+        assert!(!lack_files([&too_few, &full]) && !lack_files([&enough, &enough]));
     }
 
     /// To a single target.

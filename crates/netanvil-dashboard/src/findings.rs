@@ -638,6 +638,8 @@ struct Seen<'a> {
     /// It can also have been a few.
     some_waited: bool,
     usage: Option<Usage>,
+    /// On so many of these agents, the limit on open files allows no more connections.
+    too_few_files_on: (usize, usize),
 }
 
 impl Seen<'_> {
@@ -704,27 +706,35 @@ impl Seen<'_> {
     }
 
     /// How to get more connections: the option for that, and what else there is to say.
-    fn how_to_get_more(&self) -> (&'static str, &'static str) {
+    fn how_to_get_more(&self) -> (&'static str, String) {
         if self.figures.too_few_files {
             let files = " The limit on open files (ulimit -n) allows no more here, whatever \
                          --max-connections says.";
-            return ("", files);
+            return ("", files.into());
         }
-        match self.about.needs {
-            Needs::Connection => (" (--max-connections)", ""),
-            Needs::UdpSocket => (" (--udp-max-sockets)", ""),
+        let (option, mut more) = match self.about.needs {
+            Needs::Connection => (" (--max-connections)", String::new()),
+            Needs::UdpSocket => (" (--udp-max-sockets)", String::new()),
             Needs::DnsSocket => (
                 "",
                 " More workers (--cores) or agents have more of them, and so has each with a \
-                 higher limit on open files (ulimit -n).",
+                 higher limit on open files (ulimit -n)."
+                    .into(),
             ),
             Needs::Stream => (
                 "",
                 " The server says how many there are on a connection. Each worker has one, so \
-                 more workers (--cores) or agents can have more of them.",
+                 more workers (--cores) or agents can have more of them."
+                    .into(),
             ),
-            Needs::Nothing | Needs::Unknown => ("", ""),
+            Needs::Nothing | Needs::Unknown => ("", String::new()),
+        };
+        if let (few @ 1.., all) = self.too_few_files_on {
+            more += &format!(
+                " On {few} of {all} agents, the limit on open files (ulimit -n) allows no more."
+            );
         }
+        (option, more)
     }
 
     /// What helps if there are too few connections. Whether the target should need less time
@@ -973,6 +983,7 @@ fn of_node(node: &Node, now: &Snapshot, history: &History<Moment>, about: &About
         have_waited: have_waited(back_from(now, history), &here),
         some_waited: some_waited(back_from(now, history), &here),
         usage: usage(back_from(now, history), &here),
+        too_few_files_on: (0, 1),
     };
     let has = |problems: &[Problem], word| problems.iter().any(|p: &Problem| p.word() == word);
     let is_stuck = seen.client.contains(&ClientSignal::UnresponsiveWorker);
@@ -1064,6 +1075,8 @@ pub fn find(about: &About, now: &Snapshot, history: &History<Moment>) -> (Vec<Pr
 fn join(about: &About, now: &Snapshot, history: &History<Moment>, problems: &mut Vec<Problem>) {
     let takes_part = |node: &&Node| matches!(node.state, State::Running | State::Draining);
     let running = now.nodes.iter().filter(takes_part).count();
+    let have_too_few_files = |node: &&Node| node.figures.too_few_files;
+    let too_few_files = now.nodes.iter().filter(have_too_few_files).count();
     let test = Seen {
         about,
         place: &Place::Test,
@@ -1076,6 +1089,7 @@ fn join(about: &About, now: &Snapshot, history: &History<Moment>, problems: &mut
         have_waited: have_waited(back_from(now, history), &Place::Test),
         some_waited: some_waited(back_from(now, history), &Place::Test),
         usage: usage(back_from(now, history), &Place::Test),
+        too_few_files_on: (too_few_files, running),
     };
     let of_test = [
         (Side::Target, Word::Fails, test.fails()),
@@ -1498,6 +1512,7 @@ mod tests {
             have_waited: false,
             some_waited: false,
             usage: None,
+            too_few_files_on: (0, 1),
         }
     }
 
@@ -1561,6 +1576,53 @@ mod tests {
             advice.ends_with(" A single one of the targets can be the reason."),
             "{advice}"
         );
+    }
+
+    /// The machine of one agent allows fewer connections than the test does.
+    #[test]
+    fn an_option_that_helps_only_some_agents_is_still_named() {
+        let waits = |connections: u64, too_few_files| Figures {
+            asked: Some(150.0),
+            sent: Some(connections as f64),
+            done: Some(connections as f64),
+            in_flight: Some(1_000),
+            waiting: Some(1_000 - connections),
+            busy_connections: Some(connections),
+            too_few_files,
+            ..figures(150.0, 0.0)
+        };
+        let advice = |agents: [Figures; 2]| {
+            let quantiles = Quantiles::default();
+            let whole = Figures::sum(&[&agents[0], &agents[1]], quantiles, quantiles);
+            let nodes = ["few", "many"].into_iter().zip(agents);
+            let nodes = nodes.map(|(name, figures)| Node {
+                figures,
+                ..node(name, &[None])
+            });
+            let mut now = snapshot(nodes.collect());
+            (now.figures, now.interval) = (whole, 10.0);
+            let about = About {
+                on_agents: true,
+                needs: Needs::Connection,
+                ..Default::default()
+            };
+            let (problems, _) = find(&about, &now, &History::new(10));
+            let mut whole = problems.into_iter().filter(|p| *p.place() == Place::Test);
+            let whole = whole.next().unwrap();
+            assert_eq!(whole.word(), Word::Waits);
+            whole.advice
+        };
+        assert_eq!(
+            advice([waits(80, true), waits(100, false)]),
+            "All 180 connections are in use, and a request needs one for 1,000 ms on average. The \
+             rate needs at least about 1.7 times as many (--max-connections), or a faster target. \
+             On 1 of 2 agents, the limit on open files (ulimit -n) allows no more."
+        );
+        assert!(advice([waits(80, true), waits(80, true)]).ends_with(
+            "about 1.9 times as many, or a faster target. The limit on open files (ulimit -n) \
+             allows no more here, whatever --max-connections says."
+        ));
+        assert!(advice([waits(100, false), waits(100, false)]).ends_with("or a faster target."));
     }
 
     /// Requests are given up after too long a wait, but not always for lack of a connection.

@@ -720,14 +720,20 @@ fn server_signals(load: &Load, metrics: &AggregateMetrics) -> Vec<ServerSignal> 
     let limit_reached =
         ratio(withheld, requests + withheld) > 0.01 || (requests == 0 && load.at_in_flight_limit());
 
-    let errors = metrics.total_errors() - metrics.counts().client_errors;
+    // Those that failed inside the client may never have got to the server, and a queue
+    // can have any number of them.
+    let client_errors = metrics.counts().client_errors;
+    let errors = ratio(
+        metrics.total_errors() - client_errors,
+        requests - client_errors,
+    );
     // Most requests that have no answer are then in the queue for connections, and
     // the server has never seen them. It may still be too slow, but this does not
     // show it.
     let only_queued = waits_dominate(metrics) && !load.ended_in_silence;
 
     present([
-        (ServerSignal::Errors, ratio(errors, requests) > 0.05),
+        (ServerSignal::Errors, errors > 0.05),
         (ServerSignal::SlowResponses, service_p99_ns > 5_000_000_000),
         (ServerSignal::InFlightLimit, limit_reached && !only_queued),
         (ServerSignal::NoResponses, load.stalled),
@@ -1281,6 +1287,11 @@ mod tests {
             (vec![ClientSignal::TooFewConnections], vec![])
         );
         assert_eq!(signals(10, 0, 0, 0), (vec![], vec![ServerSignal::Errors]));
+        // Of those that the server got, half failed, or few.
+        let waits = vec![ClientSignal::TooFewConnections];
+        let blamed = vec![ServerSignal::Errors];
+        assert_eq!(signals(98, 96, 0, 0), (waits.clone(), blamed));
+        assert_eq!(signals(52, 50, 0, 0), (waits, vec![]));
     }
 
     /// Ticks of a second with one worker that is silent after 3 seconds, and

@@ -647,6 +647,7 @@ impl TestConfig {
             external_metrics,
             tls_client,
             protocol,
+            connections,
 
             // Often what makes a test understandable later.
             headers: _,
@@ -660,7 +661,6 @@ impl TestConfig {
             cores: _,
             timeout: _,
             max_in_flight: _,
-            connections: _,
             control_interval: _,
             error_threshold: _,
             bandwidth: _,
@@ -684,12 +684,30 @@ impl TestConfig {
         if let Some(tls) = tls_client {
             secrets.extend(tls.private_keys(NOT_STORED));
         }
-        if let Some(ProtocolConfig::Redis(RedisProtocolConfig { password, .. })) = protocol {
-            secrets.extend(password);
+        match protocol {
+            Some(ProtocolConfig::Redis(redis)) => {
+                let RedisProtocolConfig {
+                    password,
+                    db: _,
+                    command: _,
+                    args: _,
+                } = redis;
+                secrets.extend(password);
+            }
+            None
+            | Some(ProtocolConfig::Tcp(_) | ProtocolConfig::Udp(_) | ProtocolConfig::Dns(_)) => {}
         }
+        let ConnectionConfig {
+            max_connections: _,
+            connect_timeout: _,
+            connection_policy: _,
+            dns_mode: _,
+        } = connections;
+        let metrics_url = external_metrics
+            .iter_mut()
+            .map(|MetricsSource { url, field: _ }| url);
         // Targets with a password are refused, but older releases stored them.
-        let urls = external_metrics.iter_mut().map(|source| &mut source.url);
-        let urls = urls.chain(targets);
+        let urls = metrics_url.chain(targets);
         secrets.extend(urls.filter(|url| **url == NOT_STORED || has_credentials(url)));
         secrets
     }
@@ -1227,10 +1245,19 @@ impl TlsClientConfig {
         &'a mut self,
         placeholder: &'a str,
     ) -> impl Iterator<Item = &'a mut String> {
-        let certs = [&mut self.client_cert, &mut self.ca_cert];
+        let Self {
+            client_cert,
+            client_key,
+            ca_cert,
+            verify_server: _,
+            sni_override: _,
+            cipher_list: _,
+            disable_session_resumption: _,
+        } = self;
+        let certs = [client_cert, ca_cert];
         let with_key = move |pem: &&mut String| holds_key(pem) || **pem == placeholder;
         let certs = certs.into_iter().flatten().filter(with_key);
-        certs.chain(&mut self.client_key)
+        certs.chain(client_key)
     }
 
     /// Whether these settings contain a private key or the path of one. A PEM

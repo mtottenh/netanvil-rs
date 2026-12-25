@@ -23,16 +23,24 @@ metrics. Without certificates, none of them starts any more. A `test` without
   gone.
 - *Tokens* of a program that was built from source in between are gone. Their options
   and variables are errors now, which say what to do.
-- *Programs that use the API of a leader or a test*, such as `curl`, have to use
-  `https` and need a certificate. The one for an `operator` lets them do everything. At
-  `leader-server`, one for a `submitter` is enough for a program that submits tests
-  without a plugin, and one for a `viewer` if it only looks at them. Those that only
-  send signals need one for `signal`.
+- *Whoever uses `leader-server`* logs in there with an SSH key, and gets a certificate for a
+  short time. The daemon does not start without a list of its users, so add them first:
+  `netanvil-cli users add NAME --as ROLE --ssh-key FILE.pub`. This shows the command with which
+  they log in. An `operator` can do everything, a `submitter` is enough for a program that
+  submits tests without a plugin, and a `viewer` for one that only looks at them. Programs
+  such as `curl` have to use `https` and the files that `netanvil-cli login` shows.
+- *The directory for the results of `leader-server`* also has the CA for these users, so one
+  that others can change is refused, such as a volume of a container. Name a new directory
+  in the volume, such as `--results-dir /results/netanvil`, and move there what is in it. A
+  pod also needs `fsGroupChangePolicy: OnRootMismatch`, see the example for Kubernetes.
+- *Programs that use the API of a `test`* have to use `https` as well. They need a certificate
+  of the CA for the cluster: that for an `operator` lets them do everything, and that for a
+  `signal` is enough to send signals.
 - *Tests that a daemon has stored before* belong to nobody, so only an `operator` can
   see everything in them and cancel those that are still waiting.
 - *Prometheus* needs `scheme: https`, and a certificate for `metrics` in its
-  `tls_config`. This also goes for `--metrics-port`.
-  [examples/prometheus.yml](../examples/prometheus.yml) is complete.
+  `tls_config`. This also goes for `--metrics-port`. For a `leader-server` it logs in from a
+  timer. [examples/prometheus.yml](../examples/prometheus.yml) is complete.
 - *Direct use of an agent*, without a leader, needs the certificate of a leader.
 - *An agent beside a leader* refuses tests with a plugin if it can read the key of the
   leader, or another private key beside its own. Let both run as users of their own, with

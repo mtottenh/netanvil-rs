@@ -2,6 +2,7 @@
 //! exit code says.
 
 mod clients;
+mod logins;
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -10,6 +11,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use clients::https;
+use logins::Logins;
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing::machine;
 use netanvil_serve::Kind;
@@ -901,6 +903,8 @@ fn a_signal_that_was_ignored_at_the_start_stays_ignored() {
         "leader-server --listen 127.0.0.1:0 --workers 127.0.0.1:1 --results-dir {}",
         dir.path().display()
     );
+    // It needs a list of its users.
+    Logins::at(dir.path());
     let agent = start_agent(None);
     // Only SIGINT is ignored, so the daemon can be ended.
     for (command, moment, then, code) in [
@@ -1326,6 +1330,7 @@ fn stored_tests(dir: &std::path::Path) -> Vec<Value> {
     let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
     files
         .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .filter(|path| !path.ends_with("users.json"))
         .map(|path| serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap())
         .collect()
 }
@@ -1353,6 +1358,7 @@ fn end_daemon(
 ) -> (Ended, String) {
     use std::io::{BufRead, BufReader, Read};
     let agent = start_agent(None);
+    let client = https(&Logins::at(dir).files(Kind::Operator));
     let mut child = cli(&format!(
         "leader-server --workers {agent} --listen 127.0.0.1:0 --results-dir {}",
         dir.display()
@@ -1376,7 +1382,6 @@ fn end_daemon(
         .nth(1)
         .unwrap_or_else(|| panic!("{line}"));
     let addr = addr.split_whitespace().next().unwrap().to_owned();
-    let client = https(&machine().dir().files(Kind::Operator));
     let test = serde_json::json!({
         "targets": [format!("http://{target}/")],
         "rate": { "type": "Static", "rps": 50.0 },

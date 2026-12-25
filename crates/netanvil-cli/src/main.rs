@@ -169,9 +169,8 @@ enum Commands {
         #[arg(long, required = true, value_delimiter = ',', value_parser = agent_address)]
         workers: Vec<String>,
 
-        /// Directory for storing test results
-        #[arg(long, default_value = "/opt/netanvil-rs/results")]
-        results_dir: String,
+        #[command(flatten)]
+        daemon: access::DaemonFiles,
 
         /// How many tests to keep after their end. Beyond that, whoever has the most
         /// loses the oldest one
@@ -217,6 +216,19 @@ enum Commands {
 
     /// Make the certificates that every service and its clients need
     Certs(commands::certs::Args),
+
+    /// Say who can log in at the leader daemon of this machine, and as what
+    Users(commands::users::Args),
+
+    /// Get a certificate for the API of a leader daemon
+    ///
+    /// The leader has to know the public part of an SSH key of yours, see 'netanvil-cli
+    /// users add'. ssh-keygen proves that you have the key, and may ask for its passphrase.
+    /// The same command gets the next certificate, and needs nothing else then.
+    Login(commands::login::LoginArgs),
+
+    /// Delete the certificate of a login and its key
+    Logout(commands::login::LogoutArgs),
 }
 
 // A limit outside of what a test may ask for would refuse every plugin, or never
@@ -545,7 +557,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
         Commands::LeaderServer {
             listen,
             workers,
-            results_dir,
+            daemon,
             max_results,
             audit_log,
             metrics_port,
@@ -564,7 +576,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             commands::leader_server::run(
                 listen,
                 workers,
-                results_dir,
+                daemon,
                 max_results,
                 audit_log,
                 metrics_port,
@@ -579,6 +591,9 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
         }
 
         Commands::Certs(args) => commands::certs::run(args),
+        Commands::Users(args) => commands::users::run(args),
+        Commands::Login(args) => commands::login::log_in(args),
+        Commands::Logout(args) => commands::login::log_out(args),
     }
 }
 

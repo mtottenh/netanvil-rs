@@ -1,15 +1,16 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
 
+use netanvil_certs::files;
 use netanvil_distributed::{
     LeaderApiState, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue,
 };
-use netanvil_serve::{Audit, HealthPort, Port, Service};
+use netanvil_serve::{Access, Audit, HealthPort, Port, Service};
 use netanvil_types::{MetricsSource, SubmissionPolicy};
 
-use crate::access::{self, ApiFiles, Certificates, ClusterFiles, Exposure};
+use crate::access::{self, ApiFiles, Certificates, ClusterFiles, DaemonFiles, Exposure};
 use crate::commands::signals::Signals;
 use crate::output::Failure;
 
@@ -17,7 +18,7 @@ use crate::output::Failure;
 pub fn run(
     listen: String,
     workers: Vec<String>,
-    results_dir: String,
+    daemon: DaemonFiles,
     max_results: usize,
     audit_log: Option<PathBuf>,
     metrics_port: Option<u16>,
@@ -28,7 +29,6 @@ pub fn run(
     no_submitted_metrics_url: bool,
     external_metrics: Option<MetricsSource>,
 ) -> Result<(), Failure> {
-    let health_listen = exposure.health_listen;
     let settings = || {
         let artifact_dir = exposure.artifact_dir()?;
         access::refuse_tokens(&[
@@ -37,10 +37,33 @@ pub fn run(
             access::METRICS_TOKEN,
         ])?;
         let certificates = Certificates::new(certs)?;
-        let access = certificates.leader_api(api_files, exposure)?;
-        anyhow::Ok((artifact_dir, access, certificates.leader(files)?))
+        let api_files = certificates.api(api_files)?;
+        let tls = certificates.leader(files)?;
+        daemon.check()?;
+        anyhow::Ok((artifact_dir, api_files, tls))
     };
-    let (artifact_dir, access, tls) = settings().map_err(Failure::usage)?;
+    let (artifact_dir, api_files, tls) = settings().map_err(Failure::usage)?;
+
+    let results = daemon.results();
+    let results_dir = results.display();
+    files::create_dir_all(results).context("cannot create --results-dir")?;
+    // The CA for users is in it.
+    files::check_dir(results).context(
+        "cannot use --results-dir, where only the user of the daemon may change anything. In a \
+         volume of a container, name a directory that does not exist yet. It stays as it is if a \
+         pod has fsGroupChangePolicy: OnRootMismatch",
+    )?;
+    // Without a record of who does what, there is no leader for several people.
+    let audit_log = audit_log.unwrap_or_else(|| results.join("audit.jsonl"));
+    let audit = Audit::to(audit_log.clone())
+        .with_context(|| format!("cannot write the audit log {}", audit_log.display()))?;
+    let entrance = daemon.entrance(&api_files, audit.clone());
+    let entrance = entrance.map_err(Failure::usage)?;
+    let health_listen = exposure.health_listen;
+    let access = Access {
+        tls: entrance.clone(),
+        allowed_hosts: exposure.allowed_host,
+    };
 
     tracing::info!(
         listen = %listen,
@@ -52,9 +75,10 @@ pub fn run(
         "starting leader daemon"
     );
 
-    // Nothing else is touched if another one is running already.
+    // No test is touched if another one is running already.
     let mut api = Service::bind(Port::LeaderServer, &listen, access.clone())
         .with_context(|| format!("cannot listen on {listen}"))?;
+    api.set_door(entrance);
     let mut metrics = metrics_port
         .map(|port| super::listen_for_metrics(Port::LeaderServer, port, access))
         .transpose()?;
@@ -74,16 +98,12 @@ pub fn run(
     }
 
     // Open result store.
-    let store = ResultStore::open(&results_dir, max_results)
-        .context(format!("failed to open results directory: {results_dir}"))?;
+    let store = ResultStore::open(results, max_results)
+        .with_context(|| format!("failed to open results directory: {results_dir}"))?;
 
     let loaded = store.list();
     tracing::info!(stored_tests = loaded.len(), "loaded test history from disk");
 
-    // Without a record of who does what, there is no leader for several people.
-    let audit_log = audit_log.unwrap_or_else(|| Path::new(&results_dir).join("audit.jsonl"));
-    let audit = Audit::to(audit_log.clone())
-        .with_context(|| format!("cannot write the audit log {}", audit_log.display()))?;
     for service in [&mut api].into_iter().chain(&mut metrics) {
         service.set_audit(audit.clone());
     }

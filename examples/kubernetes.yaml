@@ -19,9 +19,16 @@
 #     --from-file leader/leader.crt --from-file leader/leader.key \
 #     --from-file leader/server.crt --from-file leader/server.key
 #
-# Whoever uses the leader needs a certificate as well, for example for an operator.
-# There is no public image: build one with netanvil-cli in it. It needs io_uring, which
-# the seccomp profile RuntimeDefault may forbid.
+# Whoever uses the leader logs in there with an SSH key. This makes a list of these users
+# with Ann, whose public key is in ann.pub:
+#
+#   cp cluster/ca.crt leader
+#   netanvil-cli users add ann --as operator --ssh-key ann.pub --users users/users.json --certs leader
+#   kubectl create secret generic netanvil-users --from-file users/users.json
+#
+# It shows the command with which she logs in, with the fingerprint of the CA in leader. There
+# is no public image: build one with netanvil-cli in it. It needs io_uring, which the seccomp
+# profile RuntimeDefault may forbid.
 #
 # The certificate that the leader shows its agents ends after 90 days, and those of the
 # agents and of the API after 365 days. Get the next one before that, and replace the
@@ -47,6 +54,12 @@
 #   kubectl create secret generic netanvil-agents \
 #     --from-file cluster/ca.crt --from-file cluster/crl.pem \
 #     --from-file agents/agent.crt --from-file agents/agent.key \
+#     --dry-run=client -o yaml | kubectl apply -f -
+#
+# When somebody must not use the leader any more, no key has to be revoked:
+#
+#   netanvil-cli users remove ann --users users/users.json
+#   kubectl create secret generic netanvil-users --from-file users/users.json \
 #     --dry-run=client -o yaml | kubectl apply -f -
 
 apiVersion: v1
@@ -136,12 +149,15 @@ spec:
       securityContext:
         runAsUser: 1000
         fsGroup: 1000
+        # Or else the group could change everything in a persistent volume after the next start,
+        # and the daemon would refuse that.
+        fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: leader
           image: registry.example.com/netanvil
           command: ["netanvil-cli"]
           args: ["leader-server", "--certs", "/certs", "--health-listen", "0.0.0.0:8081",
-            "--results-dir", "/results", "--workers",
+            "--users", "/users/users.json", "--results-dir", "/results/netanvil", "--workers",
             "agent-0.agents.default.svc.cluster.local:9090,agent-1.agents.default.svc.cluster.local:9090"]
           ports:
             - containerPort: 8080
@@ -157,6 +173,9 @@ spec:
             - name: certs
               mountPath: /certs
               readOnly: true
+            - name: users
+              mountPath: /users
+              readOnly: true
             - name: results
               mountPath: /results
       volumes:
@@ -164,7 +183,13 @@ spec:
           secret:
             secretName: netanvil-leader
             defaultMode: 0400
+        - name: users
+          secret:
+            secretName: netanvil-users
+            defaultMode: 0400
         # Use a persistent volume to keep results, waiting tests, and audit.jsonl, which has
-        # who changed what.
+        # who changed what. The CA for the users is there as well. With a new one, everybody
+        # has to log in again. The daemon makes a directory of its own in the volume, as it
+        # refuses one that others can change.
         - name: results
           emptyDir: {}

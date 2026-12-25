@@ -663,8 +663,8 @@ netanvil-cli leader --workers agent1:9090,agent2:9090 \
 An agent takes no plugins if it finds a private key beside its own, such as that of a leader:
 let it run as a user of its own, see *AN AGENT BESIDE A LEADER* in netanvil-cli-certs(1).
 
-A plugin is a program that all agents run, so a leader daemon only takes it from somebody
-with the certificate of an `operator`.
+A plugin is a program that all agents run, so a leader daemon only takes it from an
+`operator`, see netanvil-cli-users(1).
 
 In a test for a leader daemon (`POST /tests`), `source` is the file in Base64, and
 `plugin_type` is `Hybrid`, `Lua`, `Rhai`, `Wasm` or `Js`:

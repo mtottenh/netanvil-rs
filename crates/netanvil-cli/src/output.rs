@@ -14,6 +14,20 @@ use netanvil_types::{ClientSignal, SaturationAssessment, Verdict, WorkerDrops};
 
 use crate::stderr::Stderr;
 
+/// A table in which each column is as wide as it has to be.
+pub fn columns(lines: &[Vec<String>]) -> String {
+    let mut table = String::new();
+    for line in lines {
+        for (column, text) in line.iter().enumerate() {
+            let width = lines.iter().map(|line| line[column].len()).max();
+            table += &format!("  {text:<0$}", width.unwrap_or_default());
+        }
+        table.truncate(table.trim_end().len());
+        table.push('\n');
+    }
+    table
+}
+
 /// The arguments or the configuration are wrong. The same as clap's.
 pub const USAGE: u8 = 2;
 /// The test was completed, but did not meet all criteria.

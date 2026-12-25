@@ -30,6 +30,15 @@ pub enum Port {
 impl Port {
     pub const ALL: [Self; 3] = [Self::Agent, Self::Test, Self::LeaderServer];
 
+    /// Whether its clients get their certificates by logging in there. Then the CA of the
+    /// cluster signs nothing for them.
+    pub const fn has_users(self) -> bool {
+        match self {
+            Self::LeaderServer => true,
+            Self::Agent | Self::Test => false,
+        }
+    }
+
     /// Whose certificates count here. All others are of no use, even if the same
     /// CA has signed them.
     const fn kinds(self) -> &'static [Kind] {
@@ -402,6 +411,9 @@ impl Caller {
             _ if kinds.contains(&Kind::Leader.as_str()) => {
                 "People use agents through a leader".into()
             }
+            _ if rules.port.has_users() => {
+                "The administrator of this leader can change that: netanvil-cli users set".into()
+            }
             [one] => format!("To ask for one: netanvil-cli certs request --as {one}"),
             _ => "To ask for one: netanvil-cli certs request --as KIND".into(),
         };
@@ -604,8 +616,8 @@ mod tests {
                     Some(Permission::SubmitPlugin),
                 ),
                 "to submit plugins that all agents then run you need a certificate of kind \
-                 operator, and yours is of kind submitter (ci). To ask for one: netanvil-cli \
-                 certs request --as operator",
+                 operator, and yours is of kind submitter (ci). The administrator of this leader \
+                 can change that: netanvil-cli users set",
             ),
             (
                 refusal(
@@ -615,7 +627,8 @@ mod tests {
                     Some(Permission::SubmitTest),
                 ),
                 "to submit tests you need a certificate of kind submitter or operator, and yours \
-                 is of kind metrics (p1). To ask for one: netanvil-cli certs request --as KIND",
+                 is of kind metrics (p1). The administrator of this leader can change that: \
+                 netanvil-cli users set",
             ),
         ] {
             assert_eq!(said, expected);

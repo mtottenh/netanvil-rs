@@ -2451,6 +2451,7 @@ dependencies = [
  "netanvil-certs",
  "netanvil-core",
  "netanvil-distributed",
+ "netanvil-login",
  "netanvil-plugin",
  "netanvil-proto",
  "netanvil-runner",

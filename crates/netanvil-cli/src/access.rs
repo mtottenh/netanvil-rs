@@ -2,14 +2,15 @@
 //! clients.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use netanvil_certs::files::{self, quoted};
-use netanvil_certs::{Clock, Files, Places};
-use netanvil_serve::{Access, ClientTls, Kind, Usage};
+use netanvil_certs::{Clock, Files, Places, UserCa};
+use netanvil_login::{Entrance, SshKey};
+use netanvil_serve::{Access, Audit, ClientTls, Kind, Usage};
 
 pub fn help_on_places() -> String {
     format!(
@@ -48,7 +49,9 @@ impl ClusterFiles {
 /// The same for the API of a leader, and its metrics.
 #[derive(clap::Args)]
 pub struct ApiFiles {
-    /// The CAs of the clients of the HTTP API (PEM), instead of ca.crt in --certs
+    /// The CA that has signed --api-tls-cert (PEM), instead of ca.crt in --certs.
+    /// Whoever logs in gets it, to recognise the leader. Nobody gets in with a
+    /// certificate of this CA
     #[arg(long, value_name = "PATH", requires_all = ["api_tls_cert", "api_tls_key"])]
     api_tls_ca: Option<PathBuf>,
 
@@ -77,6 +80,73 @@ fn together(ca: Option<PathBuf>, cert: Option<PathBuf>, key: Option<PathBuf>) ->
     })
 }
 
+/// Where a leader daemon keeps what it needs again after a restart.
+#[derive(clap::Args)]
+pub struct DaemonFiles {
+    /// Directory for storing test results. The CA for the certificates of users is there
+    /// as well
+    #[arg(long, global = true, value_name = "DIR", default_value = Places::OF_THE_DAEMON)]
+    results_dir: PathBuf,
+
+    /// File with the list of users, for whom 'netanvil-cli users' is [default: users.json
+    /// in --results-dir]
+    #[arg(long, global = true, value_name = "FILE")]
+    users: Option<PathBuf>,
+}
+
+impl DaemonFiles {
+    pub fn results(&self) -> &Path {
+        &self.results_dir
+    }
+
+    /// The list of users.
+    pub fn list(&self) -> PathBuf {
+        let given = self.users.clone();
+        given.unwrap_or_else(|| self.results_dir.join("users.json"))
+    }
+
+    /// The directory of the CA for users.
+    pub fn ca(&self) -> PathBuf {
+        self.results_dir.join(UserCa::DIR)
+    }
+
+    /// An error if nobody could log in anyway.
+    pub fn check(&self) -> Result<()> {
+        let list = self.list();
+        if !files::exists(&list)? {
+            bail!(
+                "nobody can use the leader yet, as there is no list of users {}. For the first \
+                 one: netanvil-cli users add{} NAME --as operator --ssh-key FILE.pub",
+                list.display(),
+                self.options()
+            );
+        }
+        Ok(())
+    }
+
+    /// Where people log in, and whom the API lets in for that. `api` are its certificates.
+    pub fn entrance(&self, api: &Files, audit: Audit) -> Result<Arc<Entrance>> {
+        let methods = vec![Box::new(SshKey) as _];
+        let (list, ca) = (self.list(), self.ca());
+        let entrance = Entrance::new(api, &list, &ca, methods, audit, Clock::system());
+        let entrance = entrance.context("cannot let anybody in")?;
+        entrance.keep_fresh().context(UNWATCHED)?;
+        Ok(entrance)
+    }
+
+    /// What another command needs to use the same ones, with a space in front.
+    pub fn options(&self) -> String {
+        let mut options = String::new();
+        if self.results_dir != Path::new(Places::OF_THE_DAEMON) {
+            options += &format!(" --results-dir {}", quoted(&self.results_dir));
+        }
+        if let Some(list) = &self.users {
+            options += &format!(" --users {}", quoted(list));
+        }
+        options
+    }
+}
+
 /// The certificates of this machine.
 pub struct Certificates {
     places: Places,
@@ -99,9 +169,9 @@ impl Certificates {
         self.service("the agent", Kind::Agent, files.files(), exposure)
     }
 
-    pub fn leader_api(&self, files: ApiFiles, exposure: Exposure) -> Result<Access> {
-        let what = "the API of the leader";
-        self.service(what, Kind::Server, files.files(), exposure)
+    /// For the API of a leader daemon, which has users of its own.
+    pub fn api(&self, files: ApiFiles) -> Result<Files> {
+        self.files("the API of the leader", Kind::Server, files.files())
     }
 
     /// For what a single test offers. `what` it is, is for people.
@@ -196,7 +266,7 @@ pub struct Exposure {
     /// Host names of web sites whose pages may use this service from the browser of
     /// somebody with a certificate. Comma-separated.
     #[arg(long, value_name = "NAMES", value_delimiter = ',')]
-    allowed_host: Vec<String>,
+    pub allowed_host: Vec<String>,
 
     /// Directory in which submitted tests may create files (control traces and
     /// event logs). Without it, tests that ask for one are refused.
@@ -233,7 +303,8 @@ impl Exposure {
 
 /// Instead of tokens, which older programs had.
 const INSTEAD_OF_TOKENS: &str = "there are no tokens any more, as each client has a certificate. \
-                                 To make some: netanvil-cli certs --help";
+                                 To make some: netanvil-cli certs --help. Whoever uses a leader \
+                                 daemon logs in there: netanvil-cli users --help";
 
 /// Options of older programs, and what there is instead.
 const GONE: [(&str, &str); 7] = [
@@ -252,8 +323,8 @@ const GONE: [(&str, &str); 7] = [
     ),
     (
         "--api-trusted-san",
-        "the certificate of a client says what it may do. To sign one: netanvil-cli certs sign \
-         FILE --as operator --name NAME",
+        "the list of users says who may do what. To add somebody: netanvil-cli users add NAME \
+         --as operator --ssh-key FILE.pub",
     ),
     (
         "--allow-unencrypted-target-key",

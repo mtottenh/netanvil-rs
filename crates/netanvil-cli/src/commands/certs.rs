@@ -7,16 +7,16 @@ use std::process::ExitCode;
 use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use netanvil_certs::files::{self, quoted};
 use netanvil_certs::{
-    utc, Address, Ca, Delivery, Details, Dir, Error, Lifetime, List, Places, Request, Scope,
+    utc, Address, Ca, Delivery, Details, Dir, Error, Files, Lifetime, List, Places, Request, Scope,
     TrustedCa, Unsigned,
 };
-use netanvil_serve::{Kind, Mark, Name, Serial, Usage};
+use netanvil_serve::{Kind, Mark, Name, Port, Serial, Usage};
 
 use crate::access::help_on_places;
-use crate::output::{note, print, Failure};
+use crate::output::{columns, note, print, Failure};
 
 /// What one machine needs to try everything.
 const FOR_A_TRY_OUT: [Kind; 4] = [Kind::Agent, Kind::Server, Kind::Leader, Kind::Operator];
@@ -59,7 +59,8 @@ enum Action {
         addresses: Vec<Address>,
 
         /// Whom the certificate is for. server is for the APIs and metrics of
-        /// leaders and tests, all others but agent are clients
+        /// leaders and tests, all others but agent are clients. The users of a leader
+        /// daemon need none from here: they log in there
         #[arg(long = "as", value_name = "KIND", default_value = "agent", value_parser = kind())]
         kind: Kind,
     },
@@ -152,17 +153,47 @@ enum Renewable {
 /// The word for the CA, which is not one of the kinds.
 const CA: &str = "ca";
 
+/// Where the certificates count that the CA of a cluster signs. Whoever uses a leader daemon
+/// logs in there instead.
+fn ports() -> impl Iterator<Item = Port> {
+    Port::ALL.into_iter().filter(|port| !port.has_users())
+}
+
+/// Whom this CA signs certificates for.
+pub(crate) fn kinds() -> impl Iterator<Item = Kind> {
+    let counts = |kind| ports().any(|port| !port.permissions(kind).is_empty());
+    let all = Kind::ALL.iter().copied();
+    all.filter(move |kind| kind.usage() == Usage::Server || counts(*kind))
+}
+
 fn renewable() -> impl TypedValueParser<Value = Renewable> {
-    let words = Kind::ALL.iter().map(|kind| kind.as_str()).chain([CA]);
-    PossibleValuesParser::new(words).map(|word| match word == CA {
-        true => Renewable::Ca,
-        false => Renewable::Own(word.parse().expect("one of them")),
+    let words = words().chain([PossibleValue::new(CA)]);
+    PossibleValuesParser::new(words).try_map(|word| match word == CA {
+        true => Ok(Renewable::Ca),
+        false => signed(&word).map(Renewable::Own),
     })
 }
 
 fn kind() -> impl TypedValueParser<Value = Kind> {
-    PossibleValuesParser::new(Kind::ALL.iter().map(|kind| kind.as_str()))
-        .map(|word| word.parse().expect("one of them"))
+    PossibleValuesParser::new(words()).try_map(|word| signed(&word))
+}
+
+/// The words for all kinds. Only those that can be signed here are shown.
+fn words() -> impl Iterator<Item = PossibleValue> {
+    let all = Kind::ALL.iter();
+    all.map(|kind| PossibleValue::new(kind.as_str()).hide(signed(kind.as_str()).is_err()))
+}
+
+/// The kind with this name, if the CA of a cluster signs certificates for it.
+fn signed(word: &str) -> Result<Kind, String> {
+    let kind = word.parse()?;
+    match kinds().any(|signed| signed == kind) {
+        true => Ok(kind),
+        false => Err(format!(
+            "only a leader daemon has use for a {kind}, and gives the certificate itself to those \
+             in its list of users. There: netanvil-cli users add. Here: netanvil-cli login"
+        )),
+    }
 }
 
 fn help_on_addresses() -> String {
@@ -174,10 +205,8 @@ fn help_on_addresses() -> String {
 }
 
 fn help_on_lifetimes() -> String {
-    let longest = Kind::ALL.iter();
-    let longest: Vec<_> = longest
-        .map(|kind| format!("{} for {kind}", Lifetime::longest(*kind)))
-        .collect();
+    let longest = kinds().map(|kind| format!("{} for {kind}", Lifetime::longest(kind)));
+    let longest: Vec<_> = longest.collect();
     format!(
         "How long the certificate is valid, such as 30d, 12h or 90m. Default and maximum: {}",
         longest.join(", ")
@@ -284,8 +313,8 @@ pub fn run(args: Args) -> Result<ExitCode, Failure> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn fill(dir: &Dir, ca: &Ca, kinds: &[Kind], now: SystemTime, directory: &str) -> Result<()> {
-    let Err(error) = dir.init(ca, kinds, now) else {
+fn fill(dir: &Dir, ca: &Ca, wanted: &[Kind], now: SystemTime, directory: &str) -> Result<()> {
+    let Err(error) = dir.init(ca, wanted, now) else {
         return Ok(());
     };
     let Error::Exists(path) = &error else {
@@ -294,7 +323,7 @@ fn fill(dir: &Dir, ca: &Ca, kinds: &[Kind], now: SystemTime, directory: &str) ->
     let mut said = format!("{error}. For another CA, use --certs with another directory");
     // Those of the first time may have ended.
     let has = |kind: &Kind| files::exists(&dir.certificate(*kind)).unwrap_or(false);
-    let own = Kind::ALL.iter().copied().filter(has);
+    let own = kinds().filter(has);
     let own: Vec<_> = own.map(Kind::as_str).collect();
     if *path == dir.of_ca() && !own.is_empty() {
         let own = own.join(" ");
@@ -319,7 +348,7 @@ fn try_out(dir: &Dir, now: SystemTime, directory: &str) -> Result<String> {
          netanvil-cli test --api-port 8081{directory} {LOAD}\n  \
          curl {} https://localhost:8081/status\n",
         dir.path().display(),
-        options_of_curl(dir, Kind::Operator),
+        options_of_curl(&dir.files(Kind::Operator)),
     ))
 }
 
@@ -493,8 +522,7 @@ fn renew(
         Ok(())
     };
     let is_wanted = |kind: &Kind| what.contains(&Renewable::Own(*kind));
-    let mut kinds = Kind::ALL.iter().copied().filter(is_wanted);
-    let result = kinds.try_for_each(one);
+    let result = kinds().filter(is_wanted).try_for_each(one);
     if !signed.is_empty() {
         summaries += &now_in_use(dir, &signed);
         said.push(summaries);
@@ -519,7 +547,7 @@ fn how_to_use(dir: &Dir, kind: Kind, directory: &str) -> String {
         _ => {
             return format!(
                 "Use it like this:\n  curl {} ...",
-                options_of_curl(dir, kind)
+                options_of_curl(&dir.files(kind))
             )
         }
     };
@@ -534,12 +562,17 @@ fn command_to_sign(kind: Kind, copy: &str, name: Option<&str>) -> String {
 }
 
 /// How other programs are told who they are.
-fn options_of_curl(dir: &Dir, kind: Kind) -> String {
+pub fn options_of_curl(files: &Files) -> String {
+    let Files {
+        trusted,
+        certificate,
+        key,
+    } = files;
     format!(
         "--cacert {} --cert {} --key {}",
-        quoted(&dir.trusted()),
-        quoted(&dir.certificate(kind)),
-        quoted(&dir.key(kind)),
+        quoted(trusted),
+        quoted(certificate),
+        quoted(key),
     )
 }
 
@@ -827,8 +860,10 @@ fn describe(details: &Details, ca: &Ca, left_out: &[&str], others: &[Details]) -
 
 /// What somebody with a certificate of this kind can do. Nothing for services.
 fn rights(kind: Kind) -> String {
-    let rights = kind.permissions().iter().map(|p| p.what_for());
-    rights.collect::<Vec<_>>().join(", ")
+    let there: Vec<_> = ports().flat_map(|port| port.permissions(kind)).collect();
+    let rights = kind.permissions().iter().filter(|p| there.contains(p));
+    let rights: Vec<_> = rights.map(|p| p.what_for()).collect();
+    rights.join(", ")
 }
 
 fn addresses(details: &Details) -> String {
@@ -930,7 +965,7 @@ fn table<'a>(
     let line = |one: &Details| {
         let Mark { kind, name } = &one.mark;
         let (kind, serial) = (kind.as_str().to_owned(), one.serial.to_string());
-        [
+        vec![
             kind,
             name.to_string(),
             validity(one),
@@ -938,35 +973,30 @@ fn table<'a>(
             addresses(one),
         ]
     };
-    let lines: Vec<_> = all.into_iter().map(line).collect();
-    let mut table = String::new();
-    for line in &lines {
-        for (column, text) in line.iter().enumerate() {
-            let width = lines.iter().map(|line| line[column].len()).max();
-            table += &format!("  {text:<0$}", width.unwrap_or_default());
-        }
-        table.truncate(table.trim_end().len());
-        table.push('\n');
-    }
-    table
+    columns(&all.into_iter().map(line).collect::<Vec<_>>())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::time::{Duration, UNIX_EPOCH};
 
     use netanvil_certs::PublicKey;
-    use netanvil_serve::Port;
 
     use super::*;
 
+    /// Written down once more.
     #[test]
     fn nobody_gets_a_certificate_that_is_of_no_use() {
-        let ports = [Port::Agent, Port::Test, Port::LeaderServer];
-        for kind in Kind::ALL {
-            let counts = ports.iter().any(|port| !port.permissions(*kind).is_empty());
-            assert!(counts || kind.usage() == Usage::Server, "{kind}");
-        }
+        let signed: HashSet<_> = kinds().map(Kind::as_str).collect();
+        let expected = "agent server leader metrics viewer signal operator";
+        assert_eq!(signed, expected.split(' ').collect());
+        // It is not said that an operator could submit anything there.
+        assert_eq!(
+            rights(Kind::Operator),
+            "read metrics, see all tests and their results, send signals that change the rate of a \
+             test, change and stop all tests and see everything in them"
+        );
     }
 
     #[test]
@@ -1126,7 +1156,7 @@ mod tests {
         let name = |path: PathBuf| path.file_name().unwrap().to_str().unwrap().to_owned();
         let places = Places::new(Some("certs".into())).unwrap();
         let dir = places.for_new_files().unwrap();
-        for kind in Kind::ALL.iter().copied() {
+        for kind in kinds() {
             let (key, certificate) = (name(dir.key(kind)), name(dir.certificate(kind)));
             has(format!("_{key}_, _{certificate}_"));
             has(format!("_{}_", name(dir.request(kind))));

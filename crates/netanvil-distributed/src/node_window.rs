@@ -28,8 +28,9 @@ pub struct NodeWindow {
     pub request_rate: f64,
     pub send_bps: f64,
     pub recv_bps: f64,
-    /// See [`Counts::many_gave_up`].
-    pub many_gave_up: bool,
+    /// Of these, the requests that did not fail inside the client. Those that fail
+    /// there for a lack of local ports, for example, are not load.
+    pub issued_rate: f64,
     pub histograms: LatencyHistograms,
 }
 
@@ -102,7 +103,7 @@ impl NodeWindows {
                 request_rate: added.requests as f64 / secs,
                 send_bps: added.bytes_sent as f64 / secs,
                 recv_bps: added.bytes_received as f64 / secs,
-                many_gave_up: added.many_gave_up(),
+                issued_rate: added.requests.saturating_sub(added.not_issued) as f64 / secs,
                 histograms: new_samples,
             };
             let last = report.clone();

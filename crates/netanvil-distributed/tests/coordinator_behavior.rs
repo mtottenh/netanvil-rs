@@ -1458,8 +1458,8 @@ async fn a_saturated_agent_gets_what_it_can_do() {
     );
 }
 
-/// Its requests take longer on their way, so they wait for connections. But it
-/// sends them all, and there is nothing that the others could do better.
+/// Its requests take longer on their way, so they wait for connections, and some are
+/// given up. There is nothing that the others could do better.
 #[tokio::test(start_paused = true)]
 async fn an_agent_whose_requests_wait_for_connections_keeps_its_share() {
     let waits: fn(&mut WindowReport) = |w| {
@@ -1472,7 +1472,7 @@ async fn an_agent_whose_requests_wait_for_connections_keeps_its_share() {
         w.totals.client_errors = w.totals.requests / 2;
         w.totals.errors = w.totals.client_errors;
     };
-    for (lies, keeps_its_share) in [(waits, true), (gives_up, false)] {
+    for lies in [waits, gives_up] {
         let distant = Fake {
             // Fewer answers than requests at first, as the queue grows.
             latency: 2.0,
@@ -1483,10 +1483,33 @@ async fn an_agent_whose_requests_wait_for_connections_keeps_its_share() {
         run(&cluster, coordinator(&cluster, config(20))).await;
         for id in ["a", "b"] {
             let rates = cluster.get(id).rates;
-            let is_kept = rates.iter().all(|(_, rps)| *rps == 50.0);
-            assert_eq!(is_kept, keeps_its_share, "{id} {rates:?}");
+            assert!(rates.iter().all(|(_, rps)| *rps == 50.0), "{id} {rates:?}");
         }
     }
+}
+
+/// It has no local ports for half of its requests. They count as completed, but it
+/// did not send them.
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_cannot_send_its_requests_gets_what_it_did_send() {
+    let half = |w: &mut WindowReport| {
+        w.saturation.assessment = SaturationAssessment::ClientSaturated;
+        w.saturation.client_signals = vec![ClientSignal::Errors];
+        w.totals.not_issued = w.totals.requests / 2;
+        w.totals.client_errors = w.totals.not_issued;
+        w.totals.errors = w.totals.not_issued;
+    };
+    let short_of_ports = Fake {
+        lies: Some(half),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), short_of_ports]);
+    run(&cluster, coordinator(&cluster, config(20))).await;
+    let rates = cluster.get("b").rates;
+    assert_eq!(rates[0].1, 50.0);
+    assert!(rates.iter().any(|(_, rps)| *rps < 30.0), "{rates:?}");
+    let others = cluster.get("a").rates;
+    assert!(others.iter().any(|(_, rps)| *rps > 70.0), "{others:?}");
 }
 
 #[tokio::test(start_paused = true)]

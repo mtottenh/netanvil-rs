@@ -1454,8 +1454,10 @@ on one node. The same goes for an agent that goes on after the end of the durati
 An agent's weight is the number of I/O workers it runs. An agent that reports
 itself saturated gets what it has shown it can do, and the others take the rest
 as long as they are not saturated themselves. An agent whose requests only wait for
-connections keeps its share, unless more than 5% are given up: it sends everything, and
-the results would depend on the way to the target if others did that. A share that is too small to
+connections keeps its share, even if some are given up: the others have as many per
+worker, and the results would depend on the way to the target if they took over. An agent
+that fails requests itself, for example without local ports, gets the rate of those that
+it did send. A share that is too small to
 schedule is a rate of 0.
 
 `start` tells an agent which place its workers have among those of all agents. So

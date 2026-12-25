@@ -37,7 +37,7 @@ use tokio::time::Instant;
 
 use crate::allocation::{allocate, divide, Capacity};
 use crate::client::{NodeClient, NodeError};
-use crate::node_window::{NodeWindow, NodeWindows};
+use crate::node_window::NodeWindows;
 
 /// Length of the agents' measurement windows.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -1045,10 +1045,10 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             let (Some(report), Some(window)) = (&node.report, self.windows.of(&node.id)) else {
                 continue;
             };
-            node.limit = match is_overloaded(&report.saturation, window) {
+            node.limit = match is_overloaded(&report.saturation) {
                 true => {
                     // Never so low that it could not show an improvement.
-                    let achieved = window.request_rate.max(node.rps / 10.0).max(MIN_RPS);
+                    let achieved = window.issued_rate.max(node.rps / 10.0).max(MIN_RPS);
                     Some(node.limit.unwrap_or(f64::MAX).min(achieved))
                 }
                 // Until it does not matter any more or the agent falls behind.
@@ -1626,11 +1626,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
 /// Whether an agent shows signs that it cannot send as much as it should, so that
 /// others can do better.
 ///
-/// Waits for a connection alone are none: the agent sends everything, and the
-/// result should not depend on how far each agent is from the target.
-fn is_overloaded(saturation: &SaturationInfo, window: &NodeWindow) -> bool {
-    let only_waits =
-        saturation.client_signals == [ClientSignal::TooFewConnections] && !window.many_gave_up;
+/// A lack of connections alone is none, even if requests are given up. The others
+/// have as many per worker and would not do better, and the result should not depend
+/// on how far each agent is from the target.
+fn is_overloaded(saturation: &SaturationInfo) -> bool {
+    let only_waits = saturation.client_signals == [ClientSignal::TooFewConnections];
     let is_client_saturated = matches!(
         saturation.assessment,
         SaturationAssessment::ClientSaturated | SaturationAssessment::BothSaturated

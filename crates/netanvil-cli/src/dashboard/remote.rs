@@ -20,7 +20,7 @@ use netanvil_proto::log::Log;
 use netanvil_types::HoldCommand;
 use tokio::sync::Notify;
 
-use super::{without_view, IsOpen, Output, View};
+use super::{note, without_view, IsOpen, Output, View};
 
 /// Knows how the test is, and takes commands for it.
 pub trait Leader {
@@ -525,6 +525,11 @@ fn take_in(app: &mut App, answer: Answer, arrived: Instant) {
         app.model.write(line, arrived);
     }
     if let Some(end) = how_it_ended(&answer.info).filter(|_| !news.more) {
+        // The leader forgets the figures of a test soon after the next one has begun.
+        if app.latest().is_some_and(|now| now.phase != Phase::Finished) {
+            let text = "(the last figures of this test are missing: the leader has them no more)";
+            app.model.write(note(text.into()), arrived);
+        }
         app.end(&end, arrived);
     }
 }
@@ -750,6 +755,17 @@ pub mod tests {
         assert_eq!((phases.len(), phases[4]), (6, Phase::Running));
         assert_eq!(phases[5], Phase::Finished);
         assert_eq!(app.outcome.as_deref(), Some("the test is completed"));
+        // This leader does not say how it was then.
+        let lines = |app: &App| {
+            app.model
+                .log
+                .iter()
+                .map(|entry| entry.text.clone())
+                .collect()
+        };
+        let lines_then: Vec<_> = lines(&app);
+        assert_eq!(lines_then.len(), 1);
+        assert!(lines_then[0].contains("figures of this test are missing"));
         assert_eq!(leader.questions.borrow().len(), 3);
         // Somebody looks at another agent.
         app.place = netanvil_dashboard::model::Place::Node("a".into());
@@ -757,7 +773,36 @@ pub mod tests {
         for_a_while(&mut serve, 5 * EVERY).await;
         assert_eq!(leader.questions.borrow().len(), 4);
         view.update(&mut app);
-        assert_eq!(app.model.history.len(), 6);
+        assert_eq!((app.model.history.len(), lines(&app)), (6, lines_then));
+    }
+
+    #[test]
+    fn nothing_is_missing_if_the_leader_knows_the_end() {
+        let mut app = app(Instant::now());
+        for (status, phase) in [
+            (TestStatus::Running, Phase::Running),
+            (TestStatus::Completed, Phase::Finished),
+        ] {
+            let number = app.latest().map_or(0, |last| last.number) + 1;
+            let snapshot = Snapshot {
+                number,
+                phase,
+                ..Default::default()
+            };
+            let answer = Answer {
+                release: String::new(),
+                info: test("t", status),
+                may_change: false,
+                news: News {
+                    snapshots: vec![snapshot],
+                    ..Default::default()
+                },
+            };
+            take_in(&mut app, answer, Instant::now());
+        }
+        assert_eq!(app.outcome.as_deref(), Some("the test is completed"));
+        assert_eq!(app.model.history.len(), 2);
+        assert!(app.model.log.is_empty());
     }
 
     #[test]

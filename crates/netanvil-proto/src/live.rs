@@ -399,8 +399,9 @@ pub struct Plan {
     pub most: f64,
     /// Which step the first one of `near` is.
     pub first: usize,
-    /// When each step begins, and its rate.
-    pub near: Vec<(Secs, f64)>,
+    /// When each step begins or has begun, and its rate. Without a time if somebody has
+    /// jumped to a later one: then it was at another time, or never.
+    pub near: Vec<(Option<Secs>, f64)>,
 }
 
 /// A rule of an adaptive controller.
@@ -1071,9 +1072,13 @@ impl Plan {
     fn new(params: &serde_json::Value) -> Option<Self> {
         let steps = params["steps"].as_array()?;
         let number = |name: &str| usize::try_from(params[name].as_u64()?).ok();
-        let near = steps.iter().take(MAX_STEPS);
+        let begins = |i: usize| params["begins_secs"].get(i);
+        let near = steps.iter().take(MAX_STEPS).enumerate();
         let near: Vec<_> = near
-            .filter_map(|step| Some((step["offset_secs"].as_f64()?, step["rps"].as_f64()?)))
+            .filter_map(|(i, step)| {
+                let begins = begins(i).unwrap_or(&step["offset_secs"]);
+                Some((begins.as_f64(), step["rps"].as_f64()?))
+            })
             .collect();
         let most = near.iter().map(|step| step.1).fold(0.0, f64::max);
         Some(Self {
@@ -1088,7 +1093,7 @@ impl Plan {
     fn make_harmless(&mut self) {
         self.near.truncate(MAX_STEPS);
         for (at, rate) in &mut self.near {
-            bound(at, LONGEST);
+            at.iter_mut().for_each(|at| bound(at, LONGEST));
             bound(rate, MOST);
         }
         bound(&mut self.most, MOST);
@@ -1505,15 +1510,17 @@ mod tests {
             (86_400, 7_050, 7_000)
         );
         assert_eq!((part.most, part.near.len()), (9_000.0, 100));
-        assert_eq!(part.near[50], (7_050.0, 3_525.0));
+        assert_eq!(part.near[50], (Some(7_050.0), 3_525.0));
         // All of a short one.
-        let all = plan(json!({"current_step_index": 1, "steps": steps(0..3)}));
+        let all = plan(json!({
+            "current_step_index": 1, "steps": steps(0..3), "begins_secs": [null, 9.0, 10.0],
+        }));
         let expected = Plan {
             count: 3,
             current: 1,
             most: 1.0,
             first: 0,
-            near: vec![(0.0, 0.0), (1.0, 0.5), (2.0, 1.0)],
+            near: vec![(None, 0.0), (Some(9.0), 0.5), (Some(10.0), 1.0)],
         };
         assert_eq!(all, Some(expected));
         assert_eq!(plan(json!({"rps": 3.0})), None);
@@ -1523,12 +1530,12 @@ mod tests {
             current: usize::MAX,
             most: f64::NAN,
             first: usize::MAX,
-            near: vec![(f64::MAX, -1.0); 1_000],
+            near: vec![(Some(f64::MAX), -1.0); 1_000],
         };
         odd.make_harmless();
         assert_eq!(
             (odd.most, odd.near.len(), odd.near[0]),
-            (0.0, 100, (LONGEST, 0.0))
+            (0.0, 100, (Some(LONGEST), 0.0))
         );
         assert_eq!((odd.count, odd.current), (odd.first + 100, odd.first + 100));
     }
@@ -1592,7 +1599,7 @@ mod tests {
                     current: 4,
                     most: 3.0,
                     first: 4,
-                    near: vec![(1.0, 2.0)],
+                    near: vec![(Some(1.0), 2.0), (None, 3.0)],
                 }),
             }),
             nodes: vec![Node {

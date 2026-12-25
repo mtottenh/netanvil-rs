@@ -547,7 +547,7 @@ fn a_long_plan_shows_where_it_is() {
         keys(&mut app, "5");
         app
     };
-    let near = (43_150..43_250).map(|n| (n as f64, 1_000.0 + (n % 10) as f64 * 100.0));
+    let near = (43_150..43_250).map(|n| (Some(n as f64), 1_000.0 + (n % 10) as f64 * 100.0));
     let mut app = of(Plan {
         count: 86_400,
         current: 43_205,
@@ -556,8 +556,8 @@ fn a_long_plan_shows_where_it_is() {
         near: near.collect(),
     });
     compare("plan_1_near", &mut app, 80, 24);
-    // All of a short one, in a window that has room for more.
-    let steps = vec![(0.0, 500.0), (60.0, 1_500.0), (120.0, 0.0)];
+    // All of a short one, after somebody has jumped to its second step.
+    let steps = vec![(None, 500.0), (Some(190.0), 1_500.0), (Some(250.0), 0.0)];
     let mut app = of(Plan {
         count: 3,
         current: 1,
@@ -565,7 +565,7 @@ fn a_long_plan_shows_where_it_is() {
         first: 0,
         near: steps,
     });
-    compare("plan_2_all", &mut app, 80, 24);
+    compare("plan_2_jumped", &mut app, 80, 24);
 }
 
 /// Somebody looks for what holds the rate back, and not for what there is room for.

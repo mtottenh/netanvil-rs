@@ -599,7 +599,7 @@ fn whoever_watches_a_long_schedule_gets_what_is_near() {
             (plan.count, plan.near.len(), plan.most),
             (20_000, 100, 21.0)
         );
-        let (at, _) = plan.near[plan.current - plan.first];
+        let at = plan.near[plan.current - plan.first].0.unwrap();
         assert!((at - plan.current as f64 / 100.0).abs() < 1e-6, "{plan:?}");
         last = last.max(plan.current);
     }

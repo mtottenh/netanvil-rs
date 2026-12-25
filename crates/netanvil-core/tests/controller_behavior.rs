@@ -145,15 +145,27 @@ fn step_controller_tells_the_near_part_of_a_long_schedule() {
         let current = params["current_step_index"].as_u64().unwrap();
         (first, current, steps.len(), params["step_count"].clone())
     };
+    // When the current step and those next to it begin.
+    let begin = |ctrl: &StepRateController| {
+        let (first, current, ..) = near(ctrl);
+        let params = ctrl.controller_info_in_brief().params;
+        let of = |index: u64| params["begins_secs"][(index - first) as usize].as_f64();
+        [of(current - 1), of(current), of(current + 1)]
+    };
     let mut ctrl = new(86_400);
     assert_eq!(near(&ctrl), (0, 0, 100, json!(86_400)));
     clock.advance(Duration::from_secs(49));
     assert_eq!(near(&ctrl), (0, 49, 100, json!(86_400)));
     clock.advance(Duration::from_secs(951));
     assert_eq!(near(&ctrl), (950, 1_000, 100, json!(86_400)));
+    assert_eq!(begin(&ctrl), [Some(999.0), Some(1_000.0), Some(1_001.0)]);
+    clock.advance(Duration::from_millis(500));
     ctrl.apply_update("jump_to_step", &json!({ "step_index": 86_390 }))
         .unwrap();
     assert_eq!(near(&ctrl), (86_300, 86_390, 100, json!(86_400)));
+    assert_eq!(begin(&ctrl), [None, Some(1_000.5), Some(1_001.5)]);
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(begin(&ctrl), [Some(1_000.5), Some(1_001.5), Some(1_002.5)]);
     let highest = |ctrl: &StepRateController| {
         let params = ctrl.controller_info_in_brief().params;
         params["highest_rps"].as_f64().unwrap()

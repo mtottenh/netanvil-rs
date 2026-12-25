@@ -21,6 +21,7 @@ pub struct StepRateController {
     applied: usize,
     /// Somebody has changed the rate since the coordinator last asked for it.
     was_edited: bool,
+    began: Instant,
     /// Moment and schedule position from which elapsed time is counted.
     reference: (Instant, Duration),
     clock: Arc<dyn Clock>,
@@ -45,6 +46,7 @@ impl StepRateController {
             applied: 0,
             was_edited: false,
             steps,
+            began: start_time,
             reference: (start_time, Duration::ZERO),
             clock,
         })
@@ -86,6 +88,14 @@ impl StepRateController {
         self.steps
             .partition_point(|(offset, _)| *offset <= position)
             .saturating_sub(1)
+    }
+
+    /// When a step begins or has begun, in seconds since the start. `None` if somebody has
+    /// jumped to a later one: then it was at another time, or never.
+    fn begins(&self, index: usize) -> Option<f64> {
+        let (at, position) = self.reference;
+        let later = self.steps[index].0.checked_sub(position)?;
+        Some((at.saturating_duration_since(self.began) + later).as_secs_f64())
     }
 
     /// What there is to know, with these steps.
@@ -175,7 +185,9 @@ impl RateController for StepRateController {
         let count = self.steps.len();
         let first = self.current_step_index().saturating_sub(NEAR / 2);
         let first = first.min(count.saturating_sub(NEAR));
-        let mut info = self.info(first..count.min(first + NEAR));
+        let near = first..count.min(first + NEAR);
+        let mut info = self.info(near.clone());
+        info.params["begins_secs"] = near.map(|index| self.begins(index)).collect();
         info.params["first_step_index"] = first.into();
         info.params["step_count"] = count.into();
         info.params["highest_rps"] = self.highest_rps.into();

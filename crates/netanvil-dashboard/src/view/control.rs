@@ -120,9 +120,10 @@ impl Page<'_> {
             };
             let part = (rate / plan.most.max(1.0)).min(1.0);
             let cells = (part * bar).round() as usize;
+            let at = at.map_or("–".into(), fmt::clock);
             Line::from(vec![
                 Span::styled(mark, look.key()),
-                Span::styled(format!("{:>8}  ", fmt::clock(*at)), look.dim()),
+                Span::styled(format!("{at:>8}  "), look.dim()),
                 Span::styled(format!("{:>12}/s  ", fmt::chosen_rate(*rate, 12)), style),
                 Span::styled(LYING.repeat(cells), look.good()),
             ])

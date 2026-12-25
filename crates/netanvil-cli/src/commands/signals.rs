@@ -25,6 +25,9 @@ const LAST_WORDS: Duration = Duration::from_millis(500);
 /// The first signal that arrived since this program handles them, or 0.
 static RECEIVED: AtomicI32 = AtomicI32::new(0);
 
+/// Whether this program is ending, and what signals do is settled.
+static IS_ENDING: Mutex<bool> = Mutex::new(false);
+
 /// What asks this program to end: Ctrl-C and `kill`. A signal that was ignored when
 /// this program was started stays ignored. A shell without job control wants that for
 /// commands in the background, and `nohup` for its command.
@@ -96,6 +99,10 @@ pub fn is_ignored(signal: libc::c_int) -> bool {
 /// Lets signals end this program again. Handlers stay for good otherwise, so
 /// nobody could interrupt a write that blocks.
 fn default_actions() {
+    let is_ending = lock(&IS_ENDING);
+    if *is_ending {
+        return;
+    }
     let handled = [libc::SIGINT, libc::SIGTERM].into_iter();
     for signal in handled.filter(|&signal| !is_ignored(signal)) {
         // SAFETY: the default action runs no code of this program. Tokio
@@ -116,6 +123,8 @@ pub fn end_if_interrupted() {
 
 fn die_of(signal: libc::c_int) -> ! {
     default_actions();
+    // The next one may set handlers of its own, which other threads must not take away.
+    *lock(&IS_ENDING) = true;
     netanvil_dashboard::interrupt_others(let_readers_finish);
     // SAFETY: both are always safe to call. An ordinary exit would take apart what
     // other threads are still using.
@@ -252,8 +261,8 @@ impl Interrupts {
     }
 }
 
-fn lock(test: &Mutex<Interruptible>) -> MutexGuard<'_, Interruptible> {
-    test.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The first signal does not arrive again.

@@ -371,6 +371,28 @@ fn ctrl_c_in_the_view_ends_a_script_that_runs_one_test_after_the_other() {
     }
 }
 
+/// The same if something else ends the program while others still read its result, such as
+/// `timeout`.
+#[test]
+fn sigterm_right_after_ctrl_c_in_the_view_ends_a_script_too() {
+    let _alone = alone();
+    let (server, process) = (recording::http(), Output::new());
+    let test = view(&server, "--rps 20 --duration 10m --output json");
+    // By then, the program has long decided how signals end it.
+    let script = r#"sh -c 'echo $$ > PROCESS; exec "$0" "$@"' "$0" "$@" |
+            (cat > /dev/null; sleep 0.3; kill $(cat PROCESS))
+        echo "the next one" >&2"#;
+    let script = script.replace("PROCESS", process.path.to_str().unwrap());
+    let mut script = in_script(&script, &test);
+    let mut terminal = Terminal::run(&mut script, SIZE, None, None);
+    terminal.wait_for_text("of 20 requests/s");
+    terminal.send(CTRL_C);
+    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
+    assert!(terminal.is_restored());
+    let normal = terminal.screen.normal();
+    assert!(!normal.contains("the next one"), "{normal}");
+}
+
 /// Whoever starts it like that, for example in the background of a script, wants that.
 #[test]
 fn a_test_that_ignores_ctrl_c_says_how_to_stop_it() {

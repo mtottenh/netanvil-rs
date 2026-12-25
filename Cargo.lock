@@ -2636,6 +2636,7 @@ dependencies = [
  "libc",
  "memchr",
  "netanvil-sampling",
+ "netanvil-test-servers",
  "netanvil-topology",
  "netanvil-types",
  "rand 0.8.8",

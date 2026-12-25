@@ -31,8 +31,9 @@ const IP_LOCAL_PORT_RANGE: libc::c_int = 51;
 const STEP: u64 = 45_337;
 
 /// How many connections were opened to each target, as each has all ports to
-/// itself. Some targets may share a counter. That does no harm: each then skips
-/// the turns of the others.
+/// itself. Some targets may share a counter. Each then skips the turns of the
+/// others, so with two of them in turns, each gets only half of the pairs. It needs
+/// second ports sooner then, but does not run out of ports.
 ///
 /// The cores share the ports, so they share this as well. They only use it to
 /// open a connection, which locks tables in the kernel anyway.
@@ -134,6 +135,10 @@ pub(crate) fn allowed(socket: &impl AsRawFd) -> io::Result<Option<Ports>> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::os::unix::net::UnixStream;
+
+    use netanvil_test_servers::network;
+    use socket2::{Domain, Socket, Type};
 
     use super::*;
 
@@ -150,7 +155,7 @@ mod tests {
     /// No socket knows the option before Linux 6.3, and a Unix socket never does.
     #[test]
     fn nothing_changes_if_the_kernel_cannot_be_told() {
-        let (socket, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (socket, _other) = UnixStream::pair().unwrap();
         assert_eq!(choices(&socket, "127.0.0.1:9".parse().unwrap()), None);
     }
 
@@ -160,6 +165,24 @@ mod tests {
         assert_eq!(parse_range("5000\t5001\n"), Some(5000..=5001));
         for range in ["5000\t5000\n", "5000\n", "a\tb\n", ""] {
             assert_eq!(parse_range(range), None, "{range:?}");
+        }
+    }
+
+    /// An agent can run several tests, and the range be changed between them.
+    #[test]
+    fn each_worker_reads_the_range_itself() {
+        for range in ["20000\t20999", "30000\t30999"] {
+            network::private(&[("ip_local_port_range", range)], || {
+                let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+                if let Err(e) = allowed(&socket) {
+                    eprintln!("needs Linux 6.3: {e}");
+                    return;
+                }
+                let range = parse_range(range).unwrap();
+                for ports in choices(&socket, "127.0.0.1:9".parse().unwrap()).unwrap() {
+                    assert!(range.contains(ports.start()), "{ports:?} of {range:?}");
+                }
+            });
         }
     }
 

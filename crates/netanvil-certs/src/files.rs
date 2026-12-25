@@ -4,7 +4,7 @@
 //! one that exists. What others could have read or changed is not used.
 
 use std::ffi::CString;
-use std::fs::{DirBuilder, File, Metadata, OpenOptions, Permissions};
+use std::fs::{DirBuilder, File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 
-/// None of these files is nearly as large.
-const MAX_BYTES: u64 = 1024 * 1024;
+/// None of these files is nearly as large. The documentation gives this, and is tested
+/// with it.
+pub const MAX_BYTES: u64 = 1024 * 1024;
 
 /// How many symbolic links are followed one after the other. As many as by Linux.
 const MAX_LINKS: usize = 40;
@@ -118,6 +119,53 @@ pub fn read(path: &Path, rule: Rule) -> Result<Vec<u8>, Error> {
     let metadata = file.metadata().map_err(Error::io(path))?;
     rule.check_metadata(&metadata).map_err(Error::file(path))?;
     read_all(file, path)
+}
+
+/// Whether this process gets the content of a file, whoever may read it besides.
+pub(crate) fn is_open_to_us(path: &Path) -> Result<bool, Error> {
+    Ok(open_to_us(path)?.is_some())
+}
+
+fn open_to_us(path: &Path) -> Result<Option<File>, Error> {
+    let open = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path);
+    if_open(open, path)
+}
+
+/// What somebody wanted from a file or directory, if that is there and open to this
+/// process.
+pub(crate) fn if_open<T>(result: io::Result<T>, path: &Path) -> Result<Option<T>, Error> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if is_missing(&e) || e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        Err(e) => Err(Error::io(path)(e)),
+    }
+}
+
+/// Whether this process can read a private key in this file, whatever its name is: one in
+/// PEM format, or one in a file that is called a container for keys.
+pub(crate) fn has_key(path: &Path) -> Result<bool, Error> {
+    /// Encrypted ones and those of other programs have this, too.
+    const KEY: &[u8] = b"PRIVATE KEY-----";
+    /// PKCS #12, which is not text.
+    const CONTAINERS: [&str; 2] = ["p12", "pfx"];
+    let Some(file) = open_to_us(path)? else {
+        return Ok(false);
+    };
+    let ends_with = |name: &str| {
+        path.extension()
+            .is_some_and(|end| end.eq_ignore_ascii_case(name))
+    };
+    if CONTAINERS.into_iter().any(ends_with) {
+        return Ok(true);
+    }
+    let mut content = Vec::new();
+    file.take(MAX_BYTES)
+        .read_to_end(&mut content)
+        .map_err(Error::io(path))?;
+    Ok(content.windows(KEY.len()).any(|part| part == KEY))
 }
 
 /// The content of a file from anybody. Nothing in it may be believed.
@@ -270,8 +318,24 @@ pub(crate) fn change(steps: &[Step]) -> Result<(), Error> {
 /// Wait until nobody else changes a file, and let others wait until the result is
 /// dropped. Without this, one of two changes at the same time would be lost.
 pub fn lock(path: &Path) -> Result<File, Error> {
-    // Not the file itself, as `replace` puts another one in its place. It stays,
-    // because others may already wait for it.
+    let (lock, path) = lock_file(path)?;
+    lock.lock().map_err(Error::io(&path))?;
+    Ok(lock)
+}
+
+/// The same without waiting: `None` if somebody else has it.
+pub(crate) fn try_lock(path: &Path) -> Result<Option<File>, Error> {
+    let (lock, path) = lock_file(path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(Error::io(&path)(e)),
+    }
+}
+
+/// Not the file itself, as `replace` puts another one in its place. It stays, because
+/// others may already wait for it.
+fn lock_file(path: &Path) -> Result<(File, PathBuf), Error> {
     let path = path.with_extension("lock");
     let lock = OpenOptions::new()
         .write(true)
@@ -285,8 +349,7 @@ pub fn lock(path: &Path) -> Result<File, Error> {
             Ok(lock)
         })
         .map_err(Error::io(&path))?;
-    lock.lock().map_err(Error::io(&path))?;
-    Ok(lock)
+    Ok((lock, path))
 }
 
 /// A file that is deleted again unless it gets the name for which it was made.

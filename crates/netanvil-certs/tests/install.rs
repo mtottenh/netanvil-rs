@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::*;
-use netanvil_certs::{files, Ca, Delivery, Error, Fingerprint, Scope};
+use netanvil_certs::{files, Ca, Clock, Delivery, Error, Fingerprint, Scope};
 use netanvil_serve::Kind;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, SanType};
 
@@ -63,7 +63,8 @@ fn a_new_machine_gets_its_certificate_and_a_ca() {
     let before = contents(machine.tmp.path());
     let look = |files: &[PathBuf]| {
         let delivery = machine.dir.delivery(files, now()).unwrap();
-        assert_eq!(delivery.details().mark.to_string(), "netanvil:agent:a");
+        let mark = &delivery.details().unwrap().mark;
+        assert_eq!(mark.to_string(), "netanvil:agent:a");
         assert_eq!(delivery.new_cas(), [fingerprint(&cluster)]);
         assert_eq!(delivery.lost_cas(), []);
         // Somebody may still say no.
@@ -84,8 +85,8 @@ fn a_new_machine_gets_its_certificate_and_a_ca() {
     assert_eq!(names(&machine), expected);
     assert_eq!(machine.own(Kind::Agent), certificate(&files[1]));
     assert_eq!(machine.trusted(), cluster.trusted());
-    let service = machine.dir.files(Kind::Agent).server(Kind::Agent, now());
-    service.unwrap();
+    let files = machine.dir.files(Kind::Agent);
+    files.server(Kind::Agent, Clock::new(now)).unwrap();
 }
 
 #[test]
@@ -195,10 +196,8 @@ fn what_does_not_fit_changes_nothing() {
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
     let time = now();
     for (files, time, expected) in [
-        (vec![], time, "certs sign"),
-        (vec![&ca], time, "certs sign"),
         (vec![&nothing], time, "nothing.crt"),
-        (vec![&key], time, "there is no certificate in it"),
+        (vec![&key], time, "neither a certificate nor a list"),
         (vec![&elsewhere], time, "agent.key: this is not the key of"),
         (
             vec![&elsewhere, &ca],
@@ -222,7 +221,7 @@ fn what_does_not_fit_changes_nothing() {
         (vec![&of_a_client], time, "is not for a server"),
         (vec![&own], time + 366 * DAY, "certs renew agent"),
         (vec![&own], time - DAY, "check the clock of this machine"),
-        (vec![&own], time + 6 * 365 * DAY, "certs init"),
+        (vec![&own], time + 6 * 365 * DAY, "certs renew ca"),
     ] {
         let files: Vec<_> = files.into_iter().cloned().collect();
         let Err(error) = machine.dir.delivery(&files, time) else {
@@ -275,7 +274,8 @@ fn a_certificate_can_come_with_the_ca_between() {
         .unwrap()
         .install()
         .unwrap();
-    let service = machine.dir.files(Kind::Agent).server(Kind::Agent, now());
+    let clock = Clock::new(now);
+    let service = machine.dir.files(Kind::Agent).server(Kind::Agent, clock);
     service.unwrap();
     let chain = [between.der().clone()];
     let accepted = server(&cluster.trusted(), own.der(), &chain, "agent.example");
@@ -495,15 +495,15 @@ fn a_directory_says_who_the_machine_is() {
         let error = error.to_string();
         assert!(error.ends_with(&expected), "{error}");
     }
-    let [(ca, until)] = machine.dir.trusted_cas().unwrap()[..] else {
+    let [ca] = &machine.dir.trusted_cas().unwrap()[..] else {
         panic!("one CA");
     };
-    assert_eq!(ca, fingerprint(&cluster));
-    assert_eq!(until, cluster.dir.ca().unwrap().until());
-    assert_eq!(ca, cluster.dir.ca().unwrap().fingerprint());
+    assert_eq!(ca.fingerprint(), fingerprint(&cluster));
+    assert_eq!(ca.until(), cluster.dir.ca().unwrap().until());
+    assert_eq!(ca.fingerprint(), cluster.dir.ca().unwrap().fingerprint());
 
     let new = waiting_agent();
-    assert_eq!(new.dir.trusted_cas().unwrap(), []);
+    assert!(new.dir.trusted_cas().unwrap().is_empty());
     // One that others can change says nothing for sure.
     let path = machine.dir.certificate(Kind::Agent);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();

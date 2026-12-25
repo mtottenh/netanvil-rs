@@ -4,25 +4,29 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::future::Future;
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use netanvil_proto::cluster::{
-    NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest,
-    StartRequest, StopRequest, TestOutcome, TestReport, TestRequest,
+    NodeDescription, PrepareAnswer, PrepareRequest, RateRequest, Refusal, RefusalCode,
+    ReportRequest, RevocationList, RevocationLists, RevokedAnswer, RevokedRequest, StartRequest,
+    StopRequest, TestOutcome, TestReport, TestRequest,
 };
-use netanvil_serve::{timestamp, Credentials, Mark, Name, MAX_BODY_BYTES};
+use netanvil_serve::{timestamp, ClientTls, Kind, Mark, Name, MAX_BODY_BYTES};
 use netanvil_types::text::printable;
 use reqwest::header::CONTENT_TYPE;
 use reqwest::tls::TlsInfo;
 use rustls::pki_types::UnixTime;
-use rustls::{AlertDescription, CertificateError};
+use rustls::{AlertDescription, CertificateError, ClientConfig};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Largest accepted answer. The longest are reports, usually with less than
-/// 100 KB.
-const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
+/// Largest accepted report or result. They usually have less than 100 KB.
+const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
+
+/// The same for all other answers. Some of what they say comes into the log each time, and
+/// to everybody who asks this leader about its agents.
+pub const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 /// How many connections are tried for a request, if they end before it is sent.
 const MAX_CONNECTIONS: usize = 5;
@@ -38,24 +42,44 @@ pub enum NodeError {
     Refused { code: RefusalCode, message: String },
 }
 
+/// The certificate that an agent has shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCertificate {
+    /// Whose it is. It can say nothing about that, see `netanvil-cli-certs(1)`.
+    pub name: Option<Name>,
+    pub until: SystemTime,
+    pub der: Vec<u8>,
+}
+
 /// The requests of `netanvil_proto::cluster`, to the agent at an address.
 ///
 /// Implementations need no timeouts: the caller drops a future that takes too
 /// long.
 pub trait NodeClient {
-    /// The name in the certificate of the agent there, once it has answered. All
-    /// later answers come from the same one. The certificate can have none, see
-    /// `netanvil-cli-certs(1)`.
-    fn certificate(&self, _addr: &str) -> Option<Name> {
-        None
-    }
+    /// The certificate of the agent there, once it has answered. All later answers
+    /// come from one with the same name.
+    fn certificate(&self, addr: &str) -> Option<AgentCertificate>;
+
+    /// Whether that one is still good after this time. An error says how to get one
+    /// that is, and otherwise there can be something that people should know.
+    fn agent_lasts(&self, addr: &str, time: Duration) -> Result<Option<String>, String>;
+
+    /// The same about the certificate of the leader.
+    fn leader_lasts(&self, time: Duration) -> Result<Option<String>, String>;
+
+    /// The name in the certificate of the leader.
+    fn name(&self) -> Name;
+
+    /// The newest list of revoked certificates of each CA that the leader trusts, and all
+    /// of them in PEM form.
+    fn revocation_lists(&self) -> (RevocationLists, String);
 
     fn describe(&self, addr: &str) -> impl Future<Output = Result<NodeDescription, NodeError>>;
     fn prepare(
         &self,
         addr: &str,
         request: &PrepareRequest,
-    ) -> impl Future<Output = Result<(), NodeError>>;
+    ) -> impl Future<Output = Result<PrepareAnswer, NodeError>>;
     fn start(
         &self,
         addr: &str,
@@ -81,24 +105,34 @@ pub trait NodeClient {
         addr: &str,
         request: &TestRequest,
     ) -> impl Future<Output = Result<TestOutcome, NodeError>>;
+
+    /// Have the agent refuse more certificates. That has nothing to do with a test.
+    fn revoke(
+        &self,
+        addr: &str,
+        request: &RevokedRequest,
+    ) -> impl Future<Output = Result<RevokedAnswer, NodeError>>;
 }
 
 /// Agents reached over HTTPS, with certificates on both sides. Made for one test:
 /// an answer from another agent than the first one at an address is an error.
 pub struct HttpNodeClient {
-    client: reqwest::Client,
-    /// When the certificate of the leader ends.
-    until: SystemTime,
-    /// The name in the certificate that each address has shown.
-    names: Mutex<HashMap<String, Option<Name>>>,
+    tls: Arc<dyn ClientTls>,
+    connections: Mutex<Connections>,
+    /// What each address has shown last.
+    agents: Mutex<HashMap<String, AgentCertificate>>,
 }
 
-impl HttpNodeClient {
-    /// The `credentials` are those of the leader. They decide whom it believes to
-    /// be an agent.
-    pub fn new(credentials: Credentials) -> Result<Self, String> {
+/// Those that began with the same certificates and CAs.
+struct Connections {
+    config: Arc<ClientConfig>,
+    client: reqwest::Client,
+}
+
+impl Connections {
+    fn new(config: Arc<ClientConfig>) -> Result<Self, String> {
         let client = reqwest::Client::builder()
-            .use_preconfigured_tls((*credentials.tls).clone())
+            .use_preconfigured_tls((*config).clone())
             // Agents are not web sites: a proxy for those cannot reach them.
             .no_proxy()
             // Nor do they send the leader anywhere else.
@@ -106,11 +140,29 @@ impl HttpNodeClient {
             .tls_info(true)
             .build()
             .map_err(|e| format!("cannot set up the client for agents: {}", chain(&e)))?;
+        Ok(Self { config, client })
+    }
+}
+
+impl HttpNodeClient {
+    /// `tls` has the certificate of the leader, and decides whom it believes to be an
+    /// agent.
+    pub fn new(tls: Arc<dyn ClientTls>) -> Result<Self, String> {
         Ok(Self {
-            client,
-            until: credentials.until,
-            names: Mutex::default(),
+            connections: Mutex::new(Connections::new(tls.config())?),
+            tls,
+            agents: Mutex::default(),
         })
+    }
+
+    /// For the next request. Connections with what is not good any more are gone.
+    fn client(&self) -> Result<reqwest::Client, NodeError> {
+        let config = self.tls.config();
+        let mut connections = self.connections.lock().unwrap();
+        if !Arc::ptr_eq(&connections.config, &config) {
+            *connections = Connections::new(config).map_err(NodeError::NoAnswer)?;
+        }
+        Ok(connections.client.clone())
     }
 
     async fn command<T: DeserializeOwned>(
@@ -118,10 +170,11 @@ impl HttpNodeClient {
         addr: &str,
         command: &str,
         request: &impl Serialize,
+        max_bytes: usize,
     ) -> Result<T, NodeError> {
         let url = format!("https://{addr}/cluster/{command}");
-        let request = self.client.post(url).json(request);
-        self.answer(addr, request).await
+        let request = self.client()?.post(url).json(request);
+        self.answer(addr, request, max_bytes).await
     }
 
     async fn order(
@@ -130,7 +183,8 @@ impl HttpNodeClient {
         command: &str,
         request: &impl Serialize,
     ) -> Result<(), NodeError> {
-        let _: serde_json::Value = self.command(addr, command, request).await?;
+        let answer = self.command(addr, command, request, MAX_ANSWER_BYTES);
+        let _: serde_json::Value = answer.await?;
         Ok(())
     }
 
@@ -138,8 +192,9 @@ impl HttpNodeClient {
         &self,
         addr: &str,
         request: reqwest::RequestBuilder,
+        max_bytes: usize,
     ) -> Result<T, NodeError> {
-        serde_json::from_slice(&self.body(addr, request).await?)
+        serde_json::from_slice(&self.body(addr, request, max_bytes).await?)
             .map_err(|e| NodeError::NoAnswer(format!("cannot understand the answer: {e}")))
     }
 
@@ -148,6 +203,7 @@ impl HttpNodeClient {
         &self,
         addr: &str,
         request: reqwest::RequestBuilder,
+        max_bytes: usize,
     ) -> Result<Vec<u8>, NodeError> {
         let send = async || {
             let request = request.try_clone().expect("its body is not a stream");
@@ -156,10 +212,14 @@ impl HttpNodeClient {
         let mut response = until_sent(send).await.map_err(|e| self.no_answer(&e))?;
         self.check_name(addr, &response)?;
         let status = response.status();
+        let max_bytes = match status.is_success() {
+            true => max_bytes,
+            false => MAX_ANSWER_BYTES,
+        };
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| self.no_answer(&e))? {
-            if body.len() + chunk.len() > MAX_ANSWER_BYTES {
-                let message = format!("the answer is longer than {MAX_ANSWER_BYTES} bytes");
+            if body.len() + chunk.len() > max_bytes {
+                let message = format!("the answer is longer than {max_bytes} bytes");
                 return Err(NodeError::NoAnswer(message));
             }
             body.extend_from_slice(&chunk);
@@ -185,34 +245,36 @@ impl HttpNodeClient {
     /// Whether this comes from the agent that has answered first. What an agent says
     /// about itself proves nothing, but its certificate was checked.
     fn check_name(&self, addr: &str, answer: &reqwest::Response) -> Result<(), NodeError> {
-        let info = answer.extensions().get::<TlsInfo>();
-        let certificate = info.and_then(TlsInfo::peer_certificate);
-        let Some(Ok(mark)) = certificate.map(Mark::read) else {
-            let why = "nobody can read its certificate";
-            return Err(NodeError::NoAnswer(why.into()));
-        };
-        let name = mark.map(|mark| mark.name);
-        let mut names = self.names.lock().unwrap();
-        let known = names.entry(addr.into()).or_default();
-        match &known {
-            Some(first) if name.as_ref() != Some(first) => {
-                let other = name.map_or("nobody".into(), |name| name.to_string());
-                Err(NodeError::NoAnswer(format!(
-                    "this answer comes from an agent with the certificate of {other}, but the \
-                     test has begun with the one of {first}"
-                )))
-            }
-            _ => {
-                *known = name;
-                Ok(())
-            }
+        let shown = self.shown(answer).map_err(NodeError::NoAnswer)?;
+        let mut agents = self.agents.lock().unwrap();
+        let first = agents.get(addr).and_then(|first| first.name.as_ref());
+        let name = shown.name.as_ref();
+        if let Some(first) = first.filter(|first| name != Some(first)) {
+            let other = name.map_or("nobody", Name::as_str);
+            return Err(NodeError::NoAnswer(format!(
+                "this answer comes from an agent with the certificate of {other}, but the test \
+                 has begun with the one of {first}"
+            )));
         }
+        agents.insert(addr.into(), shown);
+        Ok(())
+    }
+
+    fn shown(&self, answer: &reqwest::Response) -> Result<AgentCertificate, String> {
+        let info = answer.extensions().get::<TlsInfo>();
+        let der = info.and_then(TlsInfo::peer_certificate);
+        let der = der.ok_or("nobody knows its certificate")?.to_vec();
+        Ok(AgentCertificate {
+            name: Mark::read(&der)?.map(|mark| mark.name),
+            until: self.tls.server_until(&der)?,
+            der,
+        })
     }
 
     fn no_answer(&self, error: &reqwest::Error) -> NodeError {
         let about_tls = causes::<rustls::Error>(error).next();
         let known = match about_tls {
-            Some(e) => meaning(e, self.until, SystemTime::now()),
+            Some(e) => meaning(e, self.tls.until(), self.tls.now()),
             None if !is_closed(error) => None,
             None if error.is_connect() => Some(
                 "it closed the connection without showing a certificate, so it is something else \
@@ -316,9 +378,14 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
         }
         InvalidCertificate(CertificateError::ExpiredContext { time, not_after }) => format!(
             "its certificate was valid until {}, and here it is {}. If this clock is right, \
-             {RENEW} agent",
+             {RENEW} {}",
             utc(*not_after),
-            utc(*time)
+            utc(*time),
+            Kind::Agent
+        ),
+        InvalidCertificate(CertificateError::Revoked) => format!(
+            "its certificate has been revoked. If the agent is to go on, {RENEW} {}",
+            Kind::Agent
         ),
         InvalidCertificate(CertificateError::NotValidYetContext { time, not_before }) => format!(
             "its certificate is not valid before {}, but here it is {}. Check the clock of this \
@@ -328,8 +395,20 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
         ),
         // Whatever is wrong with the dates.
         AlertReceived(AlertDescription::CertificateExpired) if now >= until => format!(
-            "the certificate of this leader was valid until {}: {RENEW} leader",
-            timestamp(until)
+            "the certificate of this leader was valid until {}: {RENEW} {}",
+            timestamp(until),
+            Kind::Leader
+        ),
+        // Agents only say so in these two cases.
+        AlertReceived(AlertDescription::CertificateUnknown) => {
+            "it knows the CA of the certificate of this leader, but does not accept the \
+             certificate: this CA has ended by the ca.crt there, or the crl.pem there does not \
+             say whether the certificate has been revoked. Put the newest ones on that machine"
+                .into()
+        }
+        AlertReceived(AlertDescription::CertificateRevoked) => format!(
+            "the certificate of this leader has been revoked: {RENEW} {}",
+            Kind::Leader
         ),
         AlertReceived(AlertDescription::CertificateExpired) => format!(
             "by its clock, the certificate of this leader is not valid now. Here it is {}, and \
@@ -344,17 +423,47 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
 }
 
 impl NodeClient for HttpNodeClient {
-    fn certificate(&self, addr: &str) -> Option<Name> {
-        self.names.lock().unwrap().get(addr).cloned()?
+    fn certificate(&self, addr: &str) -> Option<AgentCertificate> {
+        let agents = self.agents.lock().unwrap();
+        agents.get(addr).cloned()
+    }
+
+    fn agent_lasts(&self, addr: &str, time: Duration) -> Result<Option<String>, String> {
+        let agents = self.agents.lock().unwrap();
+        let shown = agents.get(addr).ok_or("it has shown no certificate yet")?;
+        self.tls.server_lasts(&shown.der, time)
+    }
+
+    fn leader_lasts(&self, time: Duration) -> Result<Option<String>, String> {
+        self.tls.lasts(time)
+    }
+
+    fn name(&self) -> Name {
+        self.tls.name()
+    }
+
+    fn revocation_lists(&self) -> (RevocationLists, String) {
+        let (lists, pem) = self.tls.revocation_lists();
+        let lists = lists.into_iter().map(|list| RevocationList {
+            ca: list.ca,
+            number: list.number,
+            issued: list.issued,
+        });
+        (lists.collect(), pem)
     }
 
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
         let url = format!("https://{addr}/info");
-        let body = self.body(addr, self.client.get(url)).await?;
+        let request = self.client()?.get(url);
+        let body = self.body(addr, request, MAX_ANSWER_BYTES).await?;
         NodeDescription::read(&body).map_err(NodeError::NoAnswer)
     }
 
-    async fn prepare(&self, addr: &str, request: &PrepareRequest) -> Result<(), NodeError> {
+    async fn prepare(
+        &self,
+        addr: &str,
+        request: &PrepareRequest,
+    ) -> Result<PrepareAnswer, NodeError> {
         let body = serde_json::to_vec(request).map_err(|e| NodeError::NoAnswer(e.to_string()))?;
         if body.len() > MAX_BODY_BYTES {
             // The agent would close the connection before it is sent.
@@ -368,10 +477,10 @@ impl NodeClient for HttpNodeClient {
             });
         }
         let url = format!("https://{addr}/cluster/prepare");
-        let request = self.client.post(url);
+        let request = self.client()?.post(url);
         let request = request.header(CONTENT_TYPE, "application/json");
-        let _: serde_json::Value = self.answer(addr, request.body(body)).await?;
-        Ok(())
+        self.answer(addr, request.body(body), MAX_ANSWER_BYTES)
+            .await
     }
 
     async fn start(&self, addr: &str, request: &StartRequest) -> Result<(), NodeError> {
@@ -383,7 +492,8 @@ impl NodeClient for HttpNodeClient {
     }
 
     async fn report(&self, addr: &str, request: &ReportRequest) -> Result<TestReport, NodeError> {
-        self.command(addr, "report", request).await
+        self.command(addr, "report", request, MAX_REPORT_BYTES)
+            .await
     }
 
     async fn stop(&self, addr: &str, request: &StopRequest) -> Result<(), NodeError> {
@@ -391,7 +501,17 @@ impl NodeClient for HttpNodeClient {
     }
 
     async fn result(&self, addr: &str, request: &TestRequest) -> Result<TestOutcome, NodeError> {
-        self.command(addr, "result", request).await
+        self.command(addr, "result", request, MAX_REPORT_BYTES)
+            .await
+    }
+
+    async fn revoke(
+        &self,
+        addr: &str,
+        request: &RevokedRequest,
+    ) -> Result<RevokedAnswer, NodeError> {
+        self.command(addr, "revoked", request, MAX_ANSWER_BYTES)
+            .await
     }
 }
 
@@ -593,6 +713,11 @@ mod tests {
                 &["it does not trust", "the same ca.crt"],
             ),
             (
+                AlertReceived(AlertDescription::CertificateUnknown),
+                NOW + HOUR,
+                &["it knows the CA", "Put the newest ones on that machine"],
+            ),
+            (
                 ended,
                 NOW + HOUR,
                 &[
@@ -625,6 +750,22 @@ mod tests {
                 NOW,
                 &[
                     "the certificate of this leader was valid until 2026-01-01T00:00:00Z",
+                    "netanvil-cli certs renew leader",
+                ],
+            ),
+            (
+                InvalidCertificate(CertificateError::Revoked),
+                NOW + HOUR,
+                &[
+                    "its certificate has been revoked",
+                    "netanvil-cli certs renew agent",
+                ],
+            ),
+            (
+                AlertReceived(AlertDescription::CertificateRevoked),
+                NOW + HOUR,
+                &[
+                    "the certificate of this leader has been revoked",
                     "netanvil-cli certs renew leader",
                 ],
             ),

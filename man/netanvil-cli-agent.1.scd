@@ -29,6 +29,9 @@ one has no effect if the test is ending already, for whatever reason.
 A test that was started by hand, with *POST /test/start*, can be changed while it
 sends requests, see *HTTP API*.
 
+Every test ends at once, without waiting for anything, if the certificate with which
+somebody controls it is revoked or ends, unless the leader has shown a new one.
+
 Whoever controls an agent can run code and generate load on its machine. So an
 agent does not start without certificates, and only obeys clients with one for a
 leader. See *CERTIFICATES*.
@@ -124,8 +127,22 @@ certificate is signed by the CA in _ca.crt_ and says that they are
 
 Everybody else is refused, also with a certificate of the same CA, and the log says
 so. So the key of one agent is of no use at another, and people need the API of a
-leader, which writes down what they change. The certificates are read at the start.
-Restart the agent for new ones.
+leader, which writes down what they change.
+
+The agent reads its files again every 10 seconds, also during a test, so a new
+certificate, CA or list of revoked certificates (_crl.pem_) needs no restart. Each
+request is checked against the present ones. The agent warns when it is time for its
+next certificate, see *RENEWAL* in *netanvil-cli-certs*(1).
+
+Leaders bring their list of revoked certificates. If it is newer and the CA has signed it,
+the agent goes by it and writes it into _crl.pem_. A list of a CA between one in _ca.crt_ and
+the certificates only comes from a leader if a CA in _ca.crt_ has signed that one itself, see
+_crl.pem_ under *FILES* in *netanvil-cli-certs*(1). It also tells its leaders which of them
+has used it last, see *REVOKING* in *netanvil-cli-certs*(1). All uses are in its log.
+
+An agent that can read a private key other than its own, such as that of a leader or of the
+CA, refuses every test with a plugin, see *AN AGENT BESIDE A LEADER* in
+*netanvil-cli-certs*(1).
 
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable
@@ -134,7 +151,8 @@ Restart the agent for new ones.
 
 *--tls-ca* _PATH_, *--tls-cert* _PATH_, *--tls-key* _PATH_
 	CA, certificate and key (PEM) if they have other names or are somewhere
-	else. It is an error if only some of the three are given.
+	else. It is an error if only some of the three are given. The list of
+	revoked certificates is then _crl.pem_ beside the file of the CA.
 
 *--allowed-host* _NAMES_
 	Comma-separated list of host names. Web pages from these hosts may use the
@@ -155,8 +173,9 @@ them are but *POST /stop*. In addition, there are:
 - *GET /docs* -- a page for the browser about all endpoints, with the fields of most
   bodies and answers.
 - *POST /cluster/prepare*, *POST /cluster/start*, *POST /cluster/rate*,
-  *POST /cluster/report*, *POST /cluster/stop*, *POST /cluster/result* -- the commands
-  of a leader. They can change with every release.
+  *POST /cluster/report*, *POST /cluster/stop*, *POST /cluster/result*,
+  *POST /cluster/revoked* -- the commands of a leader. They can change with every
+  release.
 
 # METRICS OPTIONS
 
@@ -207,6 +226,12 @@ Agent with a port of its own for Prometheus:
 Agent in Kubernetes, with a port for the probes:
 
 	netanvil-cli agent --health-listen 0.0.0.0:8081
+
+End whatever test an agent runs, for example because somebody has got into a machine with a
+leader. This needs the certificate of a leader. The second time, the agent does not wait
+for requests in flight any more:
+
+	curl --cacert ca.crt --cert leader.crt --key leader.key -X POST https://10.0.0.2:9090/stop
 
 Under a typical systemd unit, _ExecStart_ would be:
 

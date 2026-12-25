@@ -3,21 +3,22 @@
 
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use netanvil_agent::AgentServer;
-use netanvil_certs::testing::machine;
+use netanvil_certs::testing::{self, machine};
+use netanvil_certs::ServerFiles;
 use netanvil_distributed::leader_api::{self, LeaderApiState};
 use netanvil_distributed::{
     CancelResult, EnqueueError, LeaderMetricsState, NotSent, QueueConfig, ResultStore, TestId,
     TestQueue, TestStatus,
 };
-use netanvil_serve::{Audit, Caller, Kind, Permission, Port, Service, Who};
+use netanvil_serve::{Access, Audit, Caller, ClientTls, Kind, Permission, Port, Service, Who};
 use netanvil_test_servers::recording;
 use netanvil_types::{PluginConfig, PluginType, TestConfig, HIDDEN};
 use serde_json::{json, Value};
-use tokio::task::{spawn_local, LocalSet};
+use tokio::task::{spawn_blocking, spawn_local, LocalSet};
 use tokio::time::{sleep, timeout};
 
 /// Runs until somebody stops it.
@@ -49,12 +50,12 @@ fn caller(kind: Kind, name: &str) -> Caller {
 
 /// Let the queue run its tests on this agent until the test ends.
 fn run(queue: &TestQueue, agent: &str) {
+    let tls = machine().client(Kind::Leader, Kind::Agent);
     let config = QueueConfig {
         workers: vec![agent.into()],
-        credentials: machine().client(Kind::Leader, Kind::Agent),
+        tls: tls.clone(),
         external_metrics: None,
-        agents: Arc::default(),
-        leader_metrics: LeaderMetricsState::new(),
+        leader_metrics: LeaderMetricsState::new(tls),
     };
     let queue = queue.clone();
     spawn_local(async move { queue.run_scheduler(config).await });
@@ -415,9 +416,9 @@ struct Client {
 
 impl Client {
     fn new(kind: Kind, name: &str) -> Self {
-        let (credentials, caller) = machine().somebody(Port::LeaderServer, kind, name);
+        let (tls, caller) = machine().somebody(Port::LeaderServer, kind, name);
         let http = reqwest::Client::builder()
-            .use_preconfigured_tls((*credentials.tls).clone())
+            .use_preconfigured_tls((*tls.config()).clone())
             .no_proxy();
         Self {
             http: http.build().unwrap(),
@@ -446,14 +447,20 @@ impl Client {
 
 /// The API of a leader until the test ends.
 fn serve(queue: &TestQueue, audit: Audit) -> String {
-    let access = machine().access(Kind::Server);
+    serve_with(queue, audit, machine().server(Kind::Server))
+}
+
+fn serve_with(queue: &TestQueue, audit: Audit, tls: Arc<ServerFiles>) -> String {
+    let access = Access {
+        tls,
+        allowed_hosts: Vec::new(),
+    };
     let mut service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
     service.set_audit(audit);
     let addr = service.local_addr().unwrap().to_string();
     let state = Arc::new(LeaderApiState {
         queue: queue.clone(),
-        agents: Arc::new(Mutex::new(Vec::new())),
-        leader_metrics: LeaderMetricsState::new(),
+        leader_metrics: LeaderMetricsState::new(machine().client(Kind::Leader, Kind::Agent)),
     });
     spawn_local(async move { leader_api::serve(service, state).await });
     addr
@@ -585,6 +592,48 @@ async fn an_error_in_a_result_is_only_for_whoever_sees_the_plugin() {
             // That there was one can be known.
             assert_eq!(answer.contains(HIDDEN), !sees_it, "{kind}: {answer}");
         }
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+/// Whoever submits it can have begun with that before.
+#[tokio::test]
+async fn no_test_comes_from_a_certificate_that_has_been_revoked() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(&dir.path().join("results"));
+        let machine = machine();
+        let tls = machine.server(Kind::Server);
+        let audit = Audit::to(dir.path().join("audit")).unwrap();
+        let addr = serve_with(&queue, audit, tls.clone());
+        let ann = machine.somebody(Port::LeaderServer, Kind::Submitter, "ann");
+        let (files, revoked) = (ann.0, ann.1.who().serial.clone());
+        let submit = move || {
+            let mut stream = testing::connect(&addr, &*files, Duration::from_secs(20));
+            let body = json!(endless()).to_string();
+            testing::begin(&mut stream, "POST /tests", body.len());
+            (stream, body)
+        };
+        // The leader runs on this thread.
+        let begun = spawn_blocking(move || [(); 2].map(|()| submit()));
+        let [good, bad] = begun.await.unwrap();
+        let send = |(mut stream, body): (_, String)| {
+            let answer = spawn_blocking(move || testing::ask(&mut stream, &body));
+            async { answer.await.unwrap() }
+        };
+        let answer = send(good).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+
+        let ca = machine.dir().ca().unwrap();
+        machine
+            .dir()
+            .revoke(&ca, &[revoked], machine.now())
+            .unwrap();
+        tls.refresh();
+        let answer = send(bad).await;
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert!(answer.contains("has been revoked"), "{answer}");
+        assert_eq!(queue.list().len(), 1);
     };
     LocalSet::new().run_until(test).await;
 }

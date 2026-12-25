@@ -14,7 +14,7 @@ use clients::https;
 use netanvil_certs::testing::machine;
 use netanvil_serve::Kind;
 use netanvil_test_servers::recording;
-use netanvil_types::{ConnectionConfig, ConnectionPolicy, RateConfig, TestConfig};
+use netanvil_types::{ConnectionConfig, ConnectionPolicy, RateConfig, TestConfig, MORE_FILES};
 use serde_json::Value;
 
 /// Every test has a spinning timer thread at real-time priority. If there are few
@@ -172,6 +172,15 @@ fn a_warning_is_part_of_the_result() {
     // And before the test, in the log.
     let (_, said) = run(100, "warn", &args);
     assert_eq!(said.matches(ABOUT_ABANDONED).count(), 2, "{said}");
+    // Then some fail, and the report and the log say what to do about that.
+    let advice = format!("client-side failure: Too many open files (os error 24). {MORE_FILES}");
+    assert_eq!(
+        said.matches(&format!("first: {advice}")).count(),
+        1,
+        "{said}"
+    );
+    let logged = format!("a request failed: {advice}");
+    assert_eq!(said.matches(&logged).count(), 1, "{said}");
     let logged = said.find(ABOUT_ABANDONED).unwrap();
     assert!(logged < said.find(&in_the_result).unwrap(), "{said}");
 

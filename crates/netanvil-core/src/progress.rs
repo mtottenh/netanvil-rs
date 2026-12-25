@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use netanvil_metrics::LatencyBuckets;
-use netanvil_types::{Counts, FirstErrors, MetricsSummary, PacketCounterDeltas, SaturationInfo};
+use netanvil_types::{
+    ControllerMetric, Counts, FirstErrors, MetricsSummary, PacketCounterDeltas, SaturationInfo,
+};
 
 /// Snapshot of live progress during a test, emitted each tick.
 #[derive(Debug, Clone)]
@@ -30,7 +32,7 @@ pub struct ProgressUpdate {
     /// Protocol-level packet counters (cumulative).
     pub packets: PacketCounterDeltas,
     /// Metrics of the rate controller, with the names that Prometheus knows them by.
-    pub controller_state: Vec<(&'static str, f64)>,
+    pub controller_state: Vec<ControllerMetric>,
 }
 
 impl ProgressUpdate {

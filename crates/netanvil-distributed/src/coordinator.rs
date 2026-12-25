@@ -1892,6 +1892,8 @@ mod tests {
         report.packets.lost = 9;
         let result = last_known_result(&report, Duration::from_secs(5));
         assert_eq!(result.tally.packets, report.packets);
+        // So that nobody takes its last window for the whole test.
+        assert!(result.is_partial);
         assert_eq!(result.duration_secs, 7.0);
         assert_eq!(result.tally.counts.requests, 70);
         assert_eq!(result.tally.histograms.response_time.len(), 70);

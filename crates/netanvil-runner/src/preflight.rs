@@ -10,7 +10,7 @@
 use netanvil_core::timer_thread::timer_cpu_share;
 use netanvil_types::{
     ConnectionPolicy, CountDistribution, HttpVersion, NetAnvilError, PlannedLoad, Protocol,
-    ProtocolConfig, Result, TcpTestMode, TestConfig, UdpMatching, ValueDistribution,
+    ProtocolConfig, Result, TcpTestMode, TestConfig, UdpMatching, ValueDistribution, MORE_FILES,
 };
 
 use crate::machine::{LocalPorts, Machine, TIME_WAIT};
@@ -21,11 +21,6 @@ use crate::servers::{Destinations, Server};
 /// is always ready to keep io_uring from sleeping, and, if it may spin, the
 /// kernel's count of how long it waited for a CPU.
 const FILES_PER_WORKER: u64 = 4;
-
-/// What to do if a process may open too few files.
-pub const MORE_FILES: &str =
-    "Raise the hard limit on open files (LimitNOFILE= of a systemd service, \
-                          --ulimit nofile= of a container, or /etc/security/limits.conf)";
 
 const MORE_PORTS: &str = "use more target addresses, ports or agents, or widen the range";
 

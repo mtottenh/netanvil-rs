@@ -43,12 +43,14 @@ pub use config::{
     TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsClientConfig,
     UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
-pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
+pub use controller::{
+    ControllerInfo, ControllerMetric, ControllerType, ControllerView, HoldCommand, HoldState,
+};
 pub use counts::{Counts, FastOpenCounts, HeaderCounts, HeaderValues, SignalValues};
 pub use criteria::{Criterion, Judgement, Measured, Verdict};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
-pub use error::{NetAnvilError, Result};
+pub use error::{NetAnvilError, Result, MORE_FILES};
 pub use failure::{FailureKind, FirstError, FirstErrors};
 pub use hidden::HIDDEN;
 pub use kinds::{PluginType, Protocol};

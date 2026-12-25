@@ -183,7 +183,15 @@ latest control interval is in an object `window`, which is `null` when no test r
 | `latency_p50_ms` and the like, `throughput_send_mbps`, `throughput_recv_mbps`, `saturation` | the same in `window`. The throughput of an agent was that since the start |
 | `error_rate` | `error_ratio` since the start, `window.error_ratio` |
 | `packets_sent`, `packets_received`, `packets_lost` | `packets.sent`, `packets.received`, `packets.lost`; `packets` is `null` for other protocols than UDP and DNS |
+| `timeout_count` | `timeouts` |
+| `saturation.in_flight_drops` | `in_flight_drops`, since the start |
+| `saturation.in_flight_count`, `saturation.in_flight_capacity` | `window.in_flight`, and `window.in_flight_limit`, which is `null` without a limit. No longer in the result |
+| `active_nodes` (leader) | `active` of each of the `agents[]` |
 | `latency_buckets` | only for Prometheus |
+
+The messages in `first_errors` are `[hidden]` for clients that may not change the test, as
+with a certificate for `metrics` or, at a leader or a test, a `viewer`: they can tell what
+the target answers, and quote a plugin.
 
 Metrics for Prometheus have the same names everywhere, and units as Prometheus wants
 them. All begin with `netanvil_`:
@@ -201,6 +209,8 @@ them. All begin with `netanvil_`:
 | `node_latency_p99_seconds` | `node_window_latency_seconds{quantile="0.99"}` |
 | `arbiter_ceiling`, `arbiter_floor`, `arbiter_failure_rate` | `arbiter_ceiling_requests_per_second` and so on |
 | `arbiter_backoff_count` | `arbiter_backoffs_total` |
+| `arbiter_cooldown_remaining` | `arbiter_cooldown_remaining_seconds` |
+| `arbiter_exploration_progress`, `arbiter_ticks_since_increase` | gone |
 
 Those of the arbiter now have the label `node_id` like all others. An agent without a
 test only has `netanvil_test_running 0`, instead of zeros for everything. After a test,

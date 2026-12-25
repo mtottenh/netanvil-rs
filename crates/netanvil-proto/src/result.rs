@@ -11,7 +11,7 @@ use netanvil_metrics::histogram::quantile_ns;
 use netanvil_types::{
     ClientSignal, Counts, FailureKind, FastOpenCounts, FirstError, FirstErrors, HeaderCounts,
     LossRange, PacketCounterDeltas, SaturationAssessment, SaturationInfo, ServerSignal, Verdict,
-    Waited, WorkerDrops,
+    Waited, WorkerDrops, HIDDEN,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -298,6 +298,14 @@ impl Totals {
             tcp_fast_open: counts.fast_open.any(),
             md5_mismatches: Some(counts.md5_mismatches),
             event_log_drops: Some(counts.event_log_drops),
+        }
+    }
+
+    /// The messages of failed requests can name the targets, tell what these answer, and
+    /// quote the code of a plugin. Which kinds of errors there are can be known.
+    pub fn hide_messages(&mut self) {
+        for error in self.first_errors.iter_mut().flatten() {
+            error.message = HIDDEN.into();
         }
     }
 
@@ -684,6 +692,24 @@ mod tests {
         let unknown = SaturationSection::default;
         assert_eq!(merged(&[unknown(), unknown()]), (None, None));
         assert_eq!(merged(&[unknown(), late()]), (Some(0), Some(false)));
+    }
+
+    #[test]
+    fn the_longest_latency_is_not_a_percentile() {
+        let mut tally = Tally::default();
+        let latencies = &mut tally.histograms;
+        for times in [&mut latencies.response_time, &mut latencies.service_time] {
+            times.record_n(1_000_000, 999).unwrap();
+            times.record(3_000_000).unwrap();
+        }
+        let figures = Figures::new(1.0, &tally);
+        for (p99, max) in [
+            (figures.latency_p99_ms, figures.latency_max_ms),
+            (figures.service_time_p99_ms, figures.service_time_max_ms),
+        ] {
+            assert!((p99.unwrap() - 1.0).abs() < 0.01, "{p99:?}");
+            assert!((max.unwrap() - 3.0).abs() < 0.01, "{max:?}");
+        }
     }
 
     /// Everything that can be in a result and in the live view, as a guard against changes

@@ -85,7 +85,9 @@ measurements there are:
 	can be about anything that the plugin has access to.
 
 *agents*
-	With *leader*, the same measurements for each agent.
+	With *leader*, the same measurements for each agent. If one was lost, the
+	totals of the test only have what is known of it, and its own
+	_abandoned_requests_, _unanswered_ and _stuck_threads_ are _null_.
 
 *verdict*
 	Whether the test was completed and has _passed_, and the _criteria_ with

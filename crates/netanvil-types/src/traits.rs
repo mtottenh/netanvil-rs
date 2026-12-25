@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use crate::controller::{ControllerInfo, ControllerType};
+use crate::controller::{ControllerInfo, ControllerMetric, ControllerType};
 use crate::counts::Counts;
 use crate::metrics::{MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision};
 use crate::request::{ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext};
@@ -388,10 +388,9 @@ pub trait RateController {
     /// stays authoritative.
     fn resume_from(&mut self, _rps: f64) {}
 
-    /// Metrics of this controller, with the names that Prometheus knows them by.
-    /// A name that ends with `_total` is that of a counter, all others are gauges.
+    /// Metrics of this controller, for Prometheus.
     /// Default: empty (no custom state to export).
-    fn controller_state(&self) -> Vec<(&'static str, f64)> {
+    fn controller_state(&self) -> Vec<ControllerMetric> {
         Vec::new()
     }
 

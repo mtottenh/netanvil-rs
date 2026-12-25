@@ -197,7 +197,7 @@ mod tests {
     use super::*;
     use netanvil_metrics::histogram::new_latency_histogram;
     use netanvil_metrics::LatencyBuckets;
-    use netanvil_types::{Counts, MetricsSummary, SaturationInfo};
+    use netanvil_types::{ControllerMetric, Counts, MetricsSummary, SaturationInfo};
     use std::time::Duration;
 
     fn progress() -> ProgressUpdate {
@@ -236,7 +236,11 @@ mod tests {
                 ..Default::default()
             },
             packets: Default::default(),
-            controller_state: vec![("netanvil_arbiter_in_cooldown", 1.0)],
+            controller_state: vec![ControllerMetric {
+                name: "netanvil_arbiter_in_cooldown",
+                help: "",
+                value: 1.0,
+            }],
         }
     }
 
@@ -271,6 +275,16 @@ mod tests {
                 "netanvil_arbiter_in_cooldown 1",
                 "netanvil_requests_per_second 940",
             ],
+        );
+        // In the unit of its name.
+        let body = state.prometheus();
+        let mut lines = body.lines();
+        let sum = lines.find_map(|l| l.strip_prefix("netanvil_latency_seconds_sum "));
+        let sum: f64 = sum.unwrap().parse().unwrap();
+        let expected = 100.0 * 0.004 + 9388.0 * 0.008;
+        assert!(
+            (sum / expected - 1.0).abs() < 0.001,
+            "{sum}, not {expected}"
         );
     }
 

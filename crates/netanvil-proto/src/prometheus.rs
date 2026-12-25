@@ -34,12 +34,13 @@ pub fn write(view: Option<&LiveView>, node_id: Option<&str>) -> String {
         out.totals(view);
         out.window(view, window);
         out.agents(view.agents.as_deref());
-        for (name, value) in &view.controller_state {
-            let kind = match name.ends_with("_total") {
+        for metric in &view.controller_state {
+            let kind = match metric.name.ends_with("_total") {
                 true => "counter",
                 false => "gauge",
             };
-            out.family(name, kind, None, [(&[][..], Some(value))]);
+            let sample = [(&[][..], Some(metric.value))];
+            out.family(metric.name, kind, metric.help, sample);
         }
     }
     out.text
@@ -56,7 +57,7 @@ pub fn write_uses<'a>(agents: impl Iterator<Item = (&'a str, u64)>) -> String {
     out.family(
         "netanvil_node_unknown_uses_total",
         "counter",
-        Some("How often somebody else has used the agent in the name of this leader."),
+        "How often somebody else has used the agent in the name of this leader.",
         flat(&agents.collect::<Vec<_>>()),
     );
     out.text
@@ -90,7 +91,7 @@ impl Writer<'_> {
         self.family(
             "netanvil_failures_total",
             "counter",
-            Some("Errors by what became of the request."),
+            "Errors by what became of the request.",
             failures,
         );
         for (name, help, count) in [
@@ -181,7 +182,7 @@ impl Writer<'_> {
             self.family(
                 "netanvil_tcp_fast_open_connections_total",
                 "counter",
-                Some("Connections opened with TCP Fast Open, by what became of the data."),
+                "Connections opened with TCP Fast Open, by what became of the data.",
                 samples.map(|(label, count)| (&label[..], Some(count))),
             );
         }
@@ -200,7 +201,7 @@ impl Writer<'_> {
 
     fn histogram(&mut self, view: &LiveView) {
         let name = "netanvil_latency_seconds";
-        self.head(name, "histogram", Some("Latency of successful requests."));
+        self.head(name, "histogram", "Latency of successful requests.");
         let bucket = format!("{name}_bucket");
         for (bound, count) in view.latencies.cumulative() {
             self.sample(&bucket, &[("le", &bound.to_string())], count);
@@ -250,7 +251,7 @@ impl Writer<'_> {
                 (&[("quantile", "0.9")][..], secs(p90)),
                 (&[("quantile", "0.99")][..], secs(p99)),
             ];
-            self.family(name, "gauge", Some(help), samples);
+            self.family(name, "gauge", help, samples);
         }
         self.gauge(
             "in_flight_requests",
@@ -379,13 +380,13 @@ impl Writer<'_> {
         self.family(
             "netanvil_node_requests_total",
             "counter",
-            Some("Requests with an outcome, by agent."),
+            "Requests with an outcome, by agent.",
             flat(&each(agents, |agent| Some(agent.total_requests))),
         );
         self.family(
             "netanvil_node_active",
             "gauge",
-            Some("Whether the agent generates load (0 or 1)."),
+            "Whether the agent generates load (0 or 1).",
             flat(&each(agents, |agent| Some(u8::from(agent.active)))),
         );
         let rate = |agent: &LiveAgent| {
@@ -395,7 +396,7 @@ impl Writer<'_> {
         self.family(
             "netanvil_node_requests_per_second",
             "gauge",
-            Some("Requests completed per second in the latest window, by agent."),
+            "Requests completed per second in the latest window, by agent.",
             flat(&each(agents, rate)),
         );
         let p99 = agents.iter().map(|agent| {
@@ -407,13 +408,13 @@ impl Writer<'_> {
         self.family(
             "netanvil_node_window_latency_seconds",
             "gauge",
-            Some("Latency of the successful requests of the latest window, by agent."),
+            "Latency of the successful requests of the latest window, by agent.",
             p99.iter().map(|(labels, value)| (&labels[..], *value)),
         );
         self.family(
             "netanvil_node_certificate_end_timestamp_seconds",
             "gauge",
-            Some("When the certificate of the agent ends."),
+            "When the certificate of the agent ends.",
             flat(&each(agents, |agent| agent.certificate_until)),
         );
         self.labels = labels;
@@ -421,12 +422,12 @@ impl Writer<'_> {
 
     fn counter(&mut self, name: &str, help: &str, value: Option<u64>) {
         let name = format!("netanvil_{name}");
-        self.family(&name, "counter", Some(help), [(&[][..], value)]);
+        self.family(&name, "counter", help, [(&[][..], value)]);
     }
 
     fn gauge(&mut self, name: &str, help: &str, value: Option<impl Display>) {
         let name = format!("netanvil_{name}");
-        self.family(&name, "gauge", Some(help), [(&[][..], value)]);
+        self.family(&name, "gauge", help, [(&[][..], value)]);
     }
 
     /// Write the samples that have a value, if there are any.
@@ -434,7 +435,7 @@ impl Writer<'_> {
         &mut self,
         name: &str,
         kind: &str,
-        help: Option<&str>,
+        help: &str,
         samples: impl IntoIterator<Item = (Labels<'l>, Option<impl Display>)>,
     ) {
         let mut has_head = false;
@@ -447,10 +448,8 @@ impl Writer<'_> {
         }
     }
 
-    fn head(&mut self, name: &str, kind: &str, help: Option<&str>) {
-        if let Some(help) = help {
-            self.line(format_args!("# HELP {name} {help}"));
-        }
+    fn head(&mut self, name: &str, kind: &str, help: &str) {
+        self.line(format_args!("# HELP {name} {help}"));
         self.line(format_args!("# TYPE {name} {kind}"));
     }
 
@@ -498,7 +497,9 @@ mod tests {
     use crate::result::{SaturationSection, Totals};
     use netanvil_metrics::histogram::new_latency_histogram;
     use netanvil_metrics::LatencyBuckets;
-    use netanvil_types::{Counts, FastOpenCounts, FirstErrors, PacketCounterDeltas};
+    use netanvil_types::{
+        ControllerMetric, Counts, FastOpenCounts, FirstErrors, PacketCounterDeltas,
+    };
 
     fn view() -> LiveView {
         let counts = Counts {
@@ -525,6 +526,11 @@ mod tests {
         let mut latencies = new_latency_histogram();
         latencies.record_n(200_000, 60).unwrap();
         latencies.record_n(2_000_000_000, 30).unwrap();
+        let metric = |name, value| ControllerMetric {
+            name,
+            help: "What it is.",
+            value,
+        };
         LiveView {
             elapsed_secs: 5.5,
             remaining_secs: 4.5,
@@ -548,8 +554,8 @@ mod tests {
             agents: None,
             latencies: LatencyBuckets::of(&latencies),
             controller_state: vec![
-                ("netanvil_arbiter_floor_requests_per_second", 7.0),
-                ("netanvil_arbiter_backoffs_total", 3.0),
+                metric("netanvil_arbiter_floor_requests_per_second", 7.0),
+                metric("netanvil_arbiter_backoffs_total", 3.0),
             ],
         }
     }
@@ -609,6 +615,7 @@ mod tests {
                 "netanvil_workers_behind{node_id=\"n1\"} 2",
                 "netanvil_timer_delay_mean_seconds{node_id=\"n1\"} 0.0005",
                 "netanvil_spin_ratio{node_id=\"n1\"} 0.25",
+                "# HELP netanvil_arbiter_floor_requests_per_second What it is.",
                 "# TYPE netanvil_arbiter_floor_requests_per_second gauge",
                 "netanvil_arbiter_floor_requests_per_second{node_id=\"n1\"} 7",
                 "# TYPE netanvil_arbiter_backoffs_total counter",

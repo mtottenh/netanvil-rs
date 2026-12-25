@@ -21,10 +21,10 @@ use serde_json::{json, Value};
 use tokio::task::{spawn_blocking, spawn_local, LocalSet};
 use tokio::time::{sleep, timeout};
 
-/// Runs until somebody stops it.
 /// What the message of a request says that nobody accepted.
 const REFUSED: &str = "onnection refused";
 
+/// Runs until somebody stops it.
 fn endless() -> TestConfig {
     let test = json!({
         "targets": ["http://127.0.0.1:1/"],
@@ -601,6 +601,8 @@ async fn an_error_in_a_result_is_only_for_whoever_sees_the_plugin() {
         let error = &mut entry["result"]["agents"][0]["error"];
         assert_eq!(*error, json!(null));
         *error = json!("word-in-plugin");
+        // The error of all repeats that of each agent.
+        entry["result"]["error"] = json!("1 of 1 agents failed: other-word");
         std::fs::write(&file, entry.to_string()).unwrap();
 
         let addr = serve(&open(dir.path()), Audit::default());
@@ -613,7 +615,9 @@ async fn an_error_in_a_result_is_only_for_whoever_sees_the_plugin() {
             let client = Client::new(kind, "x");
             let (status, answer) = client.ask(&addr, "GET", &path, json!(null)).await;
             assert_eq!(status, 200, "{answer}");
-            assert_eq!(answer.contains("word-in-plugin"), sees_it, "{kind}");
+            for word in ["word-in-plugin", "other-word"] {
+                assert_eq!(answer.contains(word), sees_it, "{kind}: {word}");
+            }
             // That there was one can be known.
             assert_eq!(answer.contains(HIDDEN), !sees_it, "{kind}: {answer}");
         }

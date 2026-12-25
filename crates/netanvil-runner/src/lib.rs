@@ -41,7 +41,6 @@ use netanvil_types::{Placement, Result, TestConfig};
 
 pub use machine::{has_no_file_left, Machine};
 pub use plugin::allow_js_plugins;
-pub use preflight::MORE_FILES;
 pub use prepare::{prepare, prepare_on, PreparedTest};
 
 /// Optional connections between a running test and its caller.

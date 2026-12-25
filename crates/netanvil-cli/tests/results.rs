@@ -926,8 +926,13 @@ fn interrupt_after(
     let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
     let mut seen = String::new();
     for (i, expected) in moments.iter().enumerate() {
-        let line = log.find(|line| line.as_ref().unwrap().contains(expected));
-        seen += &line.expect("the command ended too early").unwrap();
+        let has_come = log.any(|line| {
+            let line = line.unwrap();
+            seen += &line;
+            seen.push('\n');
+            line.contains(expected)
+        });
+        assert!(has_come, "the command ended too early: {seen}");
         if let Some(before) = before.take() {
             before();
         }
@@ -939,9 +944,9 @@ fn interrupt_after(
         // SAFETY: it is a child that nobody has waited for yet.
         assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
     }
-    let rest = std::thread::spawn(move || log.map_while(Result::ok).collect::<String>());
+    let rest = std::thread::spawn(move || log.map_while(Result::ok).collect::<Vec<_>>());
     let mut ended = Ended::new(child.wait_with_output().unwrap());
-    ended.stderr = seen + rest.join().unwrap().as_str();
+    ended.stderr = seen + rest.join().unwrap().join("\n").as_str();
     ended
 }
 
@@ -973,6 +978,11 @@ fn a_test_that_is_interrupted_has_a_result() {
         let error = result["error"].as_str().unwrap();
         assert!(error.contains("stopped by a signal"), "{error}");
         assert_eq!(result["verdict"]["passed"], false);
+        // Signals cannot raise the rate, so they do not raise this limit.
+        // 50 per second, for at most 30 seconds each.
+        let limit = if options.contains("api") { 4096 } else { 1500 };
+        let logged = format!("limit of requests in flight per worker limit={limit}\n");
+        assert!(ended.stderr.contains(&logged), "{}", ended.stderr);
         let sent = server.requests().len() as u64;
         assert!(sent > 0);
         let finished = result["total_requests"].as_u64().unwrap();

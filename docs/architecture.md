@@ -1020,7 +1020,7 @@ permission that a client needs for it:
 
 | Permission | For | Who has it |
 |------------|-----|------------|
-| `ReadMetrics` | `GET /metrics`, `/metrics/prometheus` and `/health` of every service | `operator`, `submitter`, `viewer`, `metrics` |
+| `ReadMetrics` | `GET /metrics`, `/metrics/prometheus` and `/health` of every service. The messages of failed requests are only shown to those who may change the test, as a target or a plugin has written them | `operator`, `submitter`, `viewer`, `metrics` |
 | `ReadTests` | Everything else that can be read in the API of a leader or a test | `operator`, `submitter`, `viewer` |
 | `PushSignal` | `PUT .../signal` there | `operator`, `signal` |
 | `SubmitTest` | `POST /tests` | `operator`, `submitter` |

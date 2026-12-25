@@ -10,7 +10,7 @@ use netanvil_certs::testing;
 use netanvil_proto::cluster::*;
 use netanvil_serve::{ClientTls, Kind};
 use netanvil_test_servers::recording::{self, Recording};
-use netanvil_types::{EventLogOutput, Placement, RateConfig, TestConfig};
+use netanvil_types::{EventLogOutput, FirstErrors, Placement, RateConfig, TestConfig, HIDDEN};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -24,6 +24,8 @@ struct Agent {
     url: String,
     leader: reqwest::blocking::Client,
     monitoring: reqwest::blocking::Client,
+    /// Where there is nothing but metrics.
+    metrics_url: String,
     /// `at_ms` of the latest report, which every request confirms.
     heard: Cell<u64>,
 }
@@ -39,6 +41,8 @@ fn start_agent_in(artifacts: Option<&std::path::Path>) -> Agent {
         server.set_artifact_dir(dir.into());
     }
     let url = format!("https://{}", server.local_addr().unwrap());
+    let metrics = server.serve_metrics("127.0.0.1:0", testing::access(Kind::Agent));
+    let metrics_url = format!("https://{}", metrics.unwrap());
     std::thread::spawn(move || server.run());
     let client = |kind| {
         let certificate = testing::client(kind, Kind::Agent);
@@ -52,6 +56,7 @@ fn start_agent_in(artifacts: Option<&std::path::Path>) -> Agent {
         url,
         leader: client(Kind::Leader),
         monitoring: client(Kind::Metrics),
+        metrics_url,
         heard: Cell::new(0),
     }
 }
@@ -751,6 +756,52 @@ fn a_test_that_cannot_run_says_why() {
     let report = agent.await_phase("b", TestPhase::Finished);
     assert!(report.error.unwrap().contains("no-such-host.invalid"));
     assert!(agent.is_idle());
+}
+
+/// They can quote the plugin, and only the leader may see that.
+#[test]
+fn messages_of_errors_are_only_for_the_leader() {
+    let _alone = alone();
+    let (agent, server) = (start_agent(), recording::http());
+    // Without any request there would be no result.
+    let source = format!(
+        "n = 0 function generate(ctx) n = n + 1 if n % 2 == 0 then error('word-in-plugin') end \
+         return {{ method = 'GET', url = 'http://{}/' }} end",
+        server.addr
+    );
+    let test = TestConfig {
+        plugin: Some(netanvil_types::PluginConfig {
+            plugin_type: netanvil_types::PluginType::Lua,
+            source: source.into(),
+            limits: Default::default(),
+        }),
+        ..config(&server, 4)
+    };
+    let is_hidden = || {
+        for url in [&agent.url, &agent.metrics_url] {
+            let answer = agent.monitoring.get(format!("{url}/metrics")).send();
+            let said: Value = answer.unwrap().json().unwrap();
+            let error = json!({ "outcome": "generator_error", "message": HIDDEN });
+            assert_eq!(said["first_errors"], json!([error]), "{said}");
+        }
+    };
+    let told = |errors: &FirstErrors<f64>| errors.list()[0].message.contains("word-in-plugin");
+    assert_eq!(agent.prepare("t", LONG, &test), None);
+    agent.await_phase("t", TestPhase::Ready);
+    assert_eq!(agent.rate("start", "t", 1, 50.0), None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let window = loop {
+        assert!(Instant::now() < deadline);
+        match agent.report("t").window {
+            Some(window) if !window.first_errors.is_empty() => break window,
+            _ => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    assert!(told(&window.first_errors));
+    is_hidden();
+    let result = agent.result("t").result.unwrap();
+    assert!(told(&result.tally.first_errors));
+    is_hidden();
 }
 
 /// The default limit for request bodies is 2 MB.

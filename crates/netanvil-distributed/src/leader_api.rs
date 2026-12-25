@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use netanvil_proto::cluster::{RevocationList, TestRef};
-use netanvil_proto::result::Totals;
 use netanvil_proto::{
     HoldResponse, LiveView, PushSignalRequest, ReleaseResponse, ResultDocument,
     UpdateControllerRequest, UpdateRateRequest,
@@ -116,25 +115,18 @@ fn hide_errors(test: &mut TestInfo, result: Option<&mut ResultDocument>) {
     if has_plugin {
         hide(&mut result.error);
     }
-    hide_messages(&mut result.figures.totals);
+    result.figures.totals.hide_messages();
     for agent in result.agents.iter_mut().flatten() {
         if has_plugin {
             hide(&mut agent.error);
         }
-        hide_messages(&mut agent.figures.totals);
+        agent.figures.totals.hide_messages();
     }
 }
 
 fn hide(text: &mut Option<String>) {
     if text.is_some() {
         *text = Some(HIDDEN.into());
-    }
-}
-
-/// The messages of failed requests can name the targets, and tell what these answer.
-fn hide_messages(totals: &mut Totals) {
-    for error in totals.first_errors.iter_mut().flatten() {
-        error.message = HIDDEN.into();
     }
 }
 
@@ -316,7 +308,7 @@ async fn get_test(
     let mut resp = serde_json::to_value(&info).unwrap_or_default();
     if let Some(mut progress) = progress {
         if !sees_all {
-            hide_messages(&mut progress.totals);
+            progress.totals.hide_messages();
         }
         resp["progress"] = serde_json::to_value(&progress).unwrap_or_default();
     }
@@ -384,7 +376,7 @@ async fn get_metrics(
     };
     let test = state.queue.get_info(&id);
     if !test.is_some_and(|test| sees_all(&caller, &test)) {
-        hide_messages(&mut progress.totals);
+        progress.totals.hide_messages();
     }
     Ok(Json(progress))
 }

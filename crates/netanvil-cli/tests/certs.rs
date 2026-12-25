@@ -658,6 +658,46 @@ fn the_next_leader_tells_agents_what_has_been_revoked() {
     assert!(code == 1 && stderr.contains(reason), "{code}: {stderr}");
 }
 
+/// Whatever it was told to use itself: a plugin could use the others somewhere else.
+#[test]
+fn an_agent_looks_for_other_keys_in_the_usual_places() {
+    let [admin, machine] = [User::new(), User::new()];
+    admin.succeed("init --cluster --certs cluster");
+    admin.succeed("request --as leader --certs cluster");
+    admin.succeed("sign cluster/leader.csr --as leader --name a --yes --certs cluster");
+    let said = machine.succeed("request localhost --certs own");
+    follow(&said, &machine, &admin, "cluster", "");
+    let agent = agent(&machine, "--certs own");
+    let target = recording::http();
+    let plugin = format!(
+        "function generate() return {{ method = 'GET', url = 'http://{}/' }} end",
+        target.addr
+    );
+    fs::write(admin.path("plugin.lua"), plugin).unwrap();
+    let run = || {
+        leader(
+            &admin,
+            "--certs cluster --plugin plugin.lua",
+            &agent,
+            &target,
+        )
+    };
+    let (code, stderr) = run();
+    assert_eq!(code, 0, "{stderr}");
+    for name in [".config/netanvil/operator.key"] {
+        let key = machine.path(name);
+        fs::create_dir_all(key.parent().unwrap()).unwrap();
+        fs::write(&key, "-----BEGIN PRIVATE KEY-----\n").unwrap();
+        let before = target.requests().len();
+        let (code, stderr) = run();
+        assert!(code == 2 && stderr.contains(name), "{code}: {stderr}");
+        assert_eq!(target.requests().len(), before);
+        fs::remove_file(&key).unwrap();
+        let (code, stderr) = run();
+        assert_eq!(code, 0, "{stderr}");
+    }
+}
+
 /// Where the CA is, everything happens at once.
 #[test]
 fn a_try_out_is_renewed_and_revoked_in_one_step() {

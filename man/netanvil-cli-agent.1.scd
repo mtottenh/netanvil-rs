@@ -138,8 +138,9 @@ Leaders bring their list of revoked certificates. If it is newer and the CA has 
 the agent goes by it and writes it into _crl.pem_. It also tells its leaders which of them
 has used it last, see *REVOKING* in *netanvil-cli-certs*(1). All uses are in its log.
 
-An agent that can read the key of a leader, of an operator or of the CA refuses every
-test with a plugin, see *AN AGENT BESIDE A LEADER* in *netanvil-cli-certs*(1).
+An agent that can read a private key other than its own, such as that of a leader or of the
+CA, refuses every test with a plugin, see *AN AGENT BESIDE A LEADER* in
+*netanvil-cli-certs*(1).
 
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable

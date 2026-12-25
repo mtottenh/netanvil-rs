@@ -1837,6 +1837,19 @@ fn limits_of_certificates() -> Vec<Place> {
                 format!("has {} KiB", MAX_ANSWER_BYTES / 1024),
             ],
         ),
+        (
+            page,
+            paragraph(
+                page,
+                "It looks for others in the directory of its own files",
+            ),
+            vec![format!("more than {} files", Files::MAX_SEARCHED)],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "**Keys beside plugins.**"),
+            vec![format!("more than {} files", Files::MAX_SEARCHED)],
+        ),
         (page, section(page, "# LIFETIMES"), lifetimes),
         (
             page,

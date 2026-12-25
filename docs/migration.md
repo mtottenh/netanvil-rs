@@ -35,8 +35,8 @@ metrics. Without certificates, none of them starts any more. A `test` without
   [examples/prometheus.yml](../examples/prometheus.yml) is complete.
 - *Direct use of an agent*, without a leader, needs the certificate of a leader.
 - *An agent beside a leader* refuses tests with a plugin if it can read the key of the
-  leader, of an operator or of the CA. Let both run as users of their own, with a
-  directory for each. After `certs init` without `--cluster`, nothing has to be changed.
+  leader, or another private key beside its own. Let both run as users of their own, with
+  a directory for each. After `certs init` without `--cluster`, nothing has to be changed.
 - *Probes* of Kubernetes and load balancers, which have no certificate, cannot use
   `/health` of a leader any more. There is a port for them, if you want it:
   `--health-listen 0.0.0.0:8081`, also for agents.

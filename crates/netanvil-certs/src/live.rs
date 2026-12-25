@@ -17,6 +17,7 @@ use rustls::time_provider::TimeProvider;
 use rustls::{CertificateError, ClientConfig, ServerConfig};
 use tracing::Level;
 
+use crate::beside::key_to_other_machines;
 use crate::certificate::{how_to_renew, utc};
 use crate::files::{self, Step};
 use crate::list::Number;
@@ -775,23 +776,21 @@ impl ServerTls for ServerFiles {
     }
 
     fn may_run_code(&self) -> Result<(), String> {
-        let files = &self.live.files;
-        let own = [&files.trusted, &files.certificate, &files.key];
-        let own = own.map(|path| Dir::at(files::above(path).into()));
-        for dir in own.iter().chain(&self.others) {
-            let found = dir.key_to_other_machines();
-            let found = found.map_err(|e| format!("cannot look for keys beside this one: {e}"));
-            if let Some(key) = found? {
-                return Err(format!(
-                    "this {} runs no plugins, because it can read {}: whoever broke out of a \
-                     plugin could control other machines with that key. Let it run as a user \
-                     who cannot read that, see AN AGENT BESIDE A LEADER in netanvil-cli-certs(1)",
-                    self.kind(),
-                    key.display()
-                ));
-            }
+        let who = self.kind();
+        match key_to_other_machines(&self.live.files, &self.others) {
+            Ok(None) => Ok(()),
+            Ok(Some(key)) => Err(format!(
+                "this {who} runs no plugins, because it can read the private key in {}. Whoever \
+                 broke out of a plugin could use it, for example to control other machines. \
+                 Remove it if nobody needs it, or let the {who} run as a user who cannot read \
+                 it, see AN AGENT BESIDE A LEADER in netanvil-cli-certs(1)",
+                key.display()
+            )),
+            Err(e) => Err(format!(
+                "this {who} runs no plugins, because it cannot look for other private keys \
+                 beside its own: {e}"
+            )),
         }
-        Ok(())
     }
 }
 

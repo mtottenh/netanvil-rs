@@ -123,15 +123,49 @@ pub fn read(path: &Path, rule: Rule) -> Result<Vec<u8>, Error> {
 
 /// Whether this process gets the content of a file, whoever may read it besides.
 pub(crate) fn is_open_to_us(path: &Path) -> Result<bool, Error> {
+    Ok(open_to_us(path)?.is_some())
+}
+
+fn open_to_us(path: &Path) -> Result<Option<File>, Error> {
     let open = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path);
-    match open {
-        Ok(_) => Ok(true),
-        Err(e) if is_missing(&e) || e.kind() == io::ErrorKind::PermissionDenied => Ok(false),
+    if_open(open, path)
+}
+
+/// What somebody wanted from a file or directory, if that is there and open to this
+/// process.
+pub(crate) fn if_open<T>(result: io::Result<T>, path: &Path) -> Result<Option<T>, Error> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if is_missing(&e) || e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
         Err(e) => Err(Error::io(path)(e)),
     }
+}
+
+/// Whether this process can read a private key in this file, whatever its name is: one in
+/// PEM format, or one in a file that is called a container for keys.
+pub(crate) fn has_key(path: &Path) -> Result<bool, Error> {
+    /// Encrypted ones and those of other programs have this, too.
+    const KEY: &[u8] = b"PRIVATE KEY-----";
+    /// PKCS #12, which is not text.
+    const CONTAINERS: [&str; 2] = ["p12", "pfx"];
+    let Some(file) = open_to_us(path)? else {
+        return Ok(false);
+    };
+    let ends_with = |name: &str| {
+        path.extension()
+            .is_some_and(|end| end.eq_ignore_ascii_case(name))
+    };
+    if CONTAINERS.into_iter().any(ends_with) {
+        return Ok(true);
+    }
+    let mut content = Vec::new();
+    file.take(MAX_BYTES)
+        .read_to_end(&mut content)
+        .map_err(Error::io(path))?;
+    Ok(content.windows(KEY.len()).any(|part| part == KEY))
 }
 
 /// The content of a file from anybody. Nothing in it may be believed.

@@ -268,27 +268,9 @@ impl Dir {
         files::old(&self.key(kind))
     }
 
-    /// A key in this directory that this process can read, although it is worth more than
-    /// anything that an agent needs: with that of a leader or of the CA, somebody controls
-    /// every agent, and an operator can have plugins run on all of them.
-    ///
-    /// Those from a try-out do not count, as they are of no use for other machines. This
-    /// goes by what the CAs can sign.
-    pub(crate) fn key_to_other_machines(&self) -> Result<Option<PathBuf>, Error> {
-        let names = [Self::key, Self::next_key, Self::old_key];
-        let keys = [Kind::Leader, Kind::Operator].map(|kind| names.map(|name| name(self, kind)));
-        let [ca, key_of_ca] = Ca::files(&self.of_ca());
-        for (cas, keys) in [(self.trusted(), keys.concat()), (ca, vec![key_of_ca])] {
-            if are_for_this_machine(&cas) {
-                continue;
-            }
-            for key in keys {
-                if files::is_open_to_us(&key)? {
-                    return Ok(Some(key));
-                }
-            }
-        }
-        Ok(None)
+    /// All keys of this kind that can be in this directory.
+    pub(crate) fn keys(&self, kind: Kind) -> [PathBuf; 3] {
+        [self.key(kind), self.next_key(kind), self.old_key(kind)]
     }
 
     /// The directory of the CA, which is on one machine only.
@@ -531,7 +513,7 @@ impl Dir {
 
 /// Whether the CAs in a file can only vouch for servers on this machine. If the file
 /// cannot be read, nobody says so.
-fn are_for_this_machine(cas: &Path) -> bool {
+pub(crate) fn are_for_this_machine(cas: &Path) -> bool {
     let Ok(Ok(cas)) = files::read(cas, Rule::Trusted).map(|pem| certificates(&pem)) else {
         return false;
     };
@@ -585,7 +567,7 @@ impl Ca {
         files::create(&certificate, self.certificate_pem())
     }
 
-    fn files(dir: &Path) -> [PathBuf; 2] {
+    pub(crate) fn files(dir: &Path) -> [PathBuf; 2] {
         ["ca.crt", "ca.key"].map(|name| dir.join(name))
     }
 }
@@ -593,7 +575,6 @@ impl Ca {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Scope;
 
     fn places(named: Option<&str>, variable: Option<&str>, home: Option<&str>) -> Vec<PathBuf> {
         let os = |text: Option<&str>| text.map(OsString::from);
@@ -625,57 +606,6 @@ mod tests {
         };
         assert_eq!(all("b"), paths(&[usual[0], usual[1], "b"]));
         assert_eq!(all(""), paths(&usual));
-    }
-
-    /// Whatever its name is, it is still good. Only those of a try-out are of no use
-    /// elsewhere, and only as long as nobody trusts another CA as well.
-    #[test]
-    fn a_key_to_other_machines_is_found() {
-        let tmp = tempfile::tempdir().unwrap();
-        let now = SystemTime::now();
-        let [cluster, try_out] = [Scope::Cluster, Scope::ThisMachine].map(|scope| {
-            let dir = Dir(tmp.path().join(format!("{scope:?}")));
-            dir.init(&Ca::new(scope, now).unwrap(), Kind::ALL, now)
-                .unwrap();
-            dir
-        });
-        assert_eq!(try_out.key_to_other_machines().unwrap(), None);
-        let key = std::fs::read(cluster.key(Kind::Leader)).unwrap();
-        let of_ca = cluster.of_ca().join("ca.key");
-        let mut keys = vec![of_ca.clone()];
-        for kind in [Kind::Leader, Kind::Operator] {
-            keys.extend([
-                cluster.key(kind),
-                cluster.next_key(kind),
-                cluster.old_key(kind),
-            ]);
-        }
-        for path in &keys {
-            let _ = std::fs::remove_file(path);
-        }
-        // All others are still there.
-        assert!(cluster.key(Kind::Agent).exists() && cluster.key(Kind::Submitter).exists());
-        assert_eq!(cluster.key_to_other_machines().unwrap(), None);
-        for path in &keys {
-            std::fs::write(path, &key).unwrap();
-            let found = cluster.key_to_other_machines().unwrap();
-            assert_eq!(found.as_ref(), Some(path));
-            std::fs::remove_file(path).unwrap();
-        }
-
-        let both = [&try_out, &cluster].map(|dir| std::fs::read(dir.trusted()).unwrap());
-        let leader = Some(try_out.key(Kind::Leader));
-        std::fs::write(try_out.trusted(), both.concat()).unwrap();
-        assert_eq!(try_out.key_to_other_machines().unwrap(), leader);
-        // Then nobody knows which CA it is.
-        std::fs::remove_file(try_out.trusted()).unwrap();
-        assert_eq!(try_out.key_to_other_machines().unwrap(), leader);
-        std::fs::remove_file(try_out.key(Kind::Leader)).unwrap();
-        std::fs::remove_file(try_out.key(Kind::Operator)).unwrap();
-        assert_eq!(try_out.key_to_other_machines().unwrap(), None);
-        std::fs::remove_file(try_out.of_ca().join("ca.crt")).unwrap();
-        let of_ca = Some(try_out.of_ca().join("ca.key"));
-        assert_eq!(try_out.key_to_other_machines().unwrap(), of_ca);
     }
 
     #[test]

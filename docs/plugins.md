@@ -629,7 +629,7 @@ netanvil-cli leader --workers agent1:9090,agent2:9090 \
   --rps 20000 --duration 60s
 ```
 
-An agent takes no plugins if it can read the key of a leader, of an operator or of the CA:
+An agent takes no plugins if it finds a private key beside its own, such as that of a leader:
 let it run as a user of its own, see *AN AGENT BESIDE A LEADER* in netanvil-cli-certs(1).
 
 A plugin is a program that all agents run, so a leader daemon only takes it from somebody

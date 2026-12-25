@@ -288,16 +288,18 @@ certificates for all machines.
 # AN AGENT BESIDE A LEADER
 
 Agents run the code of plugins. If a plugin ever got out of its limits, it could read
-whatever the agent can read. So an agent refuses every test with a plugin as long as it
-can read one of these keys, which are good for all machines, and names the file:
+whatever the agent can read. With the key of a leader, an operator or a CA, it could control
+all machines. So an agent refuses every test with a plugin as long as it can read a private
+key that is not its own, and names the file. Its own keys are the one that it uses, and all
+with the names _agent.key_, _agent.new.key_ and _agent.key.old_.
 
-- the key of a leader or an operator: _leader.key_, _operator.key_, and those that are not used
-  yet or not any more, such as _leader.new.key_ and _leader.key.old_
-- the key of the CA, _ca/ca.key_
-
-It looks for them in the directory of its own files, in that of _NETANVIL_CERTS_, in
-_~/.config/netanvil_ and in _/etc/netanvil_, each time that it gets a plugin. *It does not
-find keys in other places.* Those are up to you. Tests without a plugin run all the same.
+It looks for others in the directory of its own files, in that of _NETANVIL_CERTS_, in
+_~/.config/netanvil_, in _/etc/netanvil_ and in all directories below these, each time that
+it gets a plugin. It knows keys in PEM format by their content, and files of the type PKCS
+#12 by their names: they end with _.p12_ or _.pfx_. If there are more than 1000 files in all
+these directories, it runs no plugins either, so do not put the files of the agent straight
+into a home directory. *It does not find keys in other places or formats.* Those are up to
+you. Tests without a plugin run all the same.
 
 If both have to be on one machine, let the agent run as another user than the leader, with a
 directory of its own, and keep that of the leader closed for it:
@@ -310,8 +312,8 @@ An agent that runs as root can read every key, so there it never runs a plugin b
 
 A try-out (*init* without *--cluster*) has all keys in one directory, and plugins run
 there. Its keys are of no use for other machines, as its CA can only vouch for servers on
-the machine itself. The agent looks at what the CAs in the _ca.crt_ beside a key can sign,
-and all of them have to be of this kind.
+the machine itself. The agent looks at what the CAs in the _ca.crt_ in the directory of a
+key can sign, and all of them have to be of this kind.
 
 # FILES
 

@@ -1029,6 +1029,8 @@ struct Stretch {
     behind_in: usize,
     /// How many are in flight before and after, if they are answered one day.
     late: f64,
+    /// So many of them can come sooner or later than the others.
+    in_turn: f64,
     /// So many can be missing by chance.
     by_chance: f64,
 }
@@ -1088,6 +1090,14 @@ impl Stretch {
         });
         let late = 2.0 * late.fold(f64::NAN, f64::max);
         let late = late.min(both);
+        // If all answers take about the same time, they come in the order of the requests. Then
+        // chance only decides about those that are next.
+        let in_turn = these.iter().filter_map(|now| {
+            let times = &now.figures.service;
+            let differ = (times.p99? - times.p50?).max(0.0) / 1e3;
+            Some(now.figures.sent? * (differ + secs))
+        });
+        let in_turn = in_turn.fold(f64::NAN, f64::max);
         let is_known = behind_in > too_long;
         Some(Self {
             got,
@@ -1095,6 +1105,8 @@ impl Stretch {
             missing: if is_exact { more } else { more.min(got - done) },
             behind_in,
             late,
+            // In a short one, some of the others can be missing, too.
+            in_turn: if length > too_long { in_turn } else { late },
             by_chance: by_chance(about, if is_known { late } else { both }),
         })
     }
@@ -1121,7 +1133,8 @@ impl Stretch {
     /// soon called slow again.
     fn is_better_than(&self, answered: f64, about: &About) -> bool {
         let as_before = (1.0 - answered) * self.got;
-        let by_chance = 0.7 * by_chance(about, self.late + answered * as_before);
+        let late = self.late.min(self.in_turn);
+        let by_chance = 0.7 * by_chance(about, late + answered * as_before);
         as_before - self.missing > by_chance
     }
 }
@@ -1348,13 +1361,31 @@ mod tests {
         }
     }
 
-    /// How much was sent and answered in a second, and how long most answers took.
-    type Second = (f64, f64, Option<f64>);
+    /// How much was sent and answered in a second, and how long the answers took.
+    type Second<T> = (f64, f64, T);
+
+    trait Times {
+        fn quantiles(self) -> Quantiles;
+    }
+
+    impl Times for Quantiles {
+        fn quantiles(self) -> Quantiles {
+            self
+        }
+    }
+
+    /// All of them took the same time.
+    impl Times for Option<f64> {
+        fn quantiles(self) -> Quantiles {
+            let (p50, p90, p99) = (self, self, self);
+            Quantiles { p50, p90, p99 }
+        }
+    }
 
     /// In which of these seconds the target is called slow, because it answers too little. The
     /// leader can say that some were longer than what the agent has reported about.
     fn slow_in(
-        seconds: impl IntoIterator<Item = Second>,
+        seconds: impl IntoIterator<Item = Second<impl Times>>,
         interval: impl Fn(usize) -> Secs,
     ) -> Vec<bool> {
         let parts = answered_in(|sent| sent, seconds, interval);
@@ -1365,7 +1396,7 @@ mod tests {
     /// was sent is not always what was asked for.
     fn answered_in(
         asked: impl Fn(f64) -> f64,
-        seconds: impl IntoIterator<Item = Second>,
+        seconds: impl IntoIterator<Item = Second<impl Times>>,
         interval: impl Fn(usize) -> Secs,
     ) -> Vec<Option<f64>> {
         let mut history = History::new(200);
@@ -1378,8 +1409,7 @@ mod tests {
             let figures = &mut now.nodes[0].figures;
             (figures.asked, figures.sent) = (Some(asked(sent)), Some(sent));
             figures.done = Some(done);
-            let (p50, p90, p99) = (time, time, time);
-            figures.service = Quantiles { p50, p90, p99 };
+            figures.service = time.quantiles();
             figures.in_flight = Some(in_flight as u64);
             let (problems, words) = find(&About::default(), &now, &history);
             let first = problems.first().map(|p| (p.word(), p.text.clone()));
@@ -1403,7 +1433,7 @@ mod tests {
 
     /// After how many of these seconds the target is called slow, because it answers too
     /// little.
-    fn slow_after(seconds: impl IntoIterator<Item = Second>) -> Option<usize> {
+    fn slow_after(seconds: impl IntoIterator<Item = Second<impl Times>>) -> Option<usize> {
         let seconds = slow_in(seconds, |_| 1.0);
         seconds.iter().position(|is_slow| *is_slow).map(|at| at + 1)
     }
@@ -2219,8 +2249,14 @@ mod tests {
     }
 
     /// What a target gets and answers if it can work on only so many requests at a time, each
-    /// for so many seconds on average, but on some far longer than on others.
-    fn answers_of(at_a_time: usize, secs: f64, rate: f64, length: usize) -> Vec<Second> {
+    /// for so many seconds on average, but on some far longer than on others. Some hang.
+    fn answers_of(
+        at_a_time: usize,
+        secs: f64,
+        rate: f64,
+        length: usize,
+        hangs: impl Fn(usize) -> bool,
+    ) -> Vec<Second<Quantiles>> {
         let mut random = 1_u64;
         let mut free_at = vec![0.0_f64; at_a_time];
         let mut seconds = vec![(0.0, Vec::new()); length];
@@ -2229,18 +2265,25 @@ mod tests {
             random = random.wrapping_add(1_442_695_040_888_963_407);
             let part = (random >> 11) as f64 / (1_u64 << 53) as f64;
             let begin = n as f64 / rate;
+            seconds[begin as usize].0 += 1.0;
+            if hangs(n) {
+                continue;
+            }
             let first = free_at.iter_mut().min_by(|a, b| a.total_cmp(b)).unwrap();
             let end = begin.max(*first) - secs * (1.0 - part).ln();
             *first = end;
-            seconds[begin as usize].0 += 1.0;
             if let Some(second) = seconds.get_mut(end as usize) {
                 second.1.push((end - begin) * 1e3);
             }
         }
         let seconds = seconds.into_iter().map(|(sent, mut times)| {
             times.sort_by(f64::total_cmp);
-            let p90 = times.get((times.len() * 9).div_ceil(10).saturating_sub(1));
-            (sent, times.len() as f64, p90.copied())
+            let of = |percent: usize| {
+                let most = (times.len() * percent).div_ceil(100);
+                times.get(most.saturating_sub(1)).copied()
+            };
+            let (p50, p90, p99) = (of(50), of(90), of(99));
+            (sent, times.len() as f64, Quantiles { p50, p90, p99 })
         });
         seconds.collect()
     }
@@ -2250,7 +2293,7 @@ mod tests {
     #[test]
     fn a_target_is_not_slow_by_chance() {
         for (secs, rate) in [(0.5, 5.0), (1.0, 5.0), (1.0, 10.0), (2.0, 20.0)] {
-            let copes = answers_of(200, secs, rate, 3_000);
+            let copes = answers_of(200, secs, rate, 3_000, |_| false);
             assert_eq!(slow_after(copes.clone()), None, "{secs} s, {rate}/s");
             // Now and then the report of another agent is late, so the interval is longer than
             // what this one has reported about.
@@ -2259,7 +2302,8 @@ mod tests {
         }
         // Each of these can do four fifths of the rate.
         for (secs, rate) in [(1.0, 5.0), (0.5, 10.0), (0.1, 50.0)] {
-            let after = slow_after(answers_of(4, secs, rate, 60)).unwrap_or(60);
+            let after = slow_after(answers_of(4, secs, rate, 60, |_| false));
+            let after = after.unwrap_or(60);
             assert!(after < 30, "{secs} s, {rate}/s: after {after} s");
         }
     }
@@ -2378,6 +2422,33 @@ mod tests {
         assert!(slow[43..].iter().all(|is_slow| *is_slow));
     }
 
+    /// If the others take some seconds, more or fewer of them are in flight by chance.
+    #[test]
+    fn that_some_are_never_answered_is_not_hidden_by_the_others() {
+        // Most of them take 2 s, but some far longer.
+        for (every, rate) in [(6, 10.0), (8, 20.0)] {
+            let slow = slow_in(answers_of(500, 2.0, rate, 600, |n| n % every == 0), |_| 1.0);
+            let fine = slow.iter().take_while(|is_slow| !**is_slow).count();
+            assert!(fine < 25, "{rate}/s: after {fine} s");
+            assert!(!slow[fine..].contains(&false), "{rate}/s: {slow:?}");
+        }
+        // All of them take 4 s, and in four seconds, a fifth more is sent, or less.
+        let mut sent_before = 0;
+        let mut waiting = std::collections::VecDeque::from([0; 4]);
+        let some_hang = (0..200).map(|t| {
+            let sent = [10, 12, 8][t / 4 % 3];
+            let hang = (sent_before + sent) / 6 - sent_before / 6;
+            sent_before += sent;
+            waiting.push_back(sent - hang);
+            let done = waiting.pop_front().unwrap();
+            let time = (done > 0).then_some(4_000.0);
+            (f64::from(sent), f64::from(done), time)
+        });
+        let parts = answered_in(|_| 10.0, some_hang, |_| 1.0);
+        assert_eq!(parts.iter().position(Option::is_some), Some(26));
+        assert!(parts[26..].iter().all(Option::is_some), "{parts:?}");
+    }
+
     /// The numbers of requests in flight before and now can both be a bit off.
     #[test]
     fn many_in_flight_can_become_some_more_by_chance() {
@@ -2445,19 +2516,23 @@ mod tests {
             let over = seconds[40..].iter().position(|is_slow| !is_slow);
             assert_eq!(over, Some(2), "{rate}/s");
         }
+        // Each second one was not answered.
+        let fine = (1.0, 1.0, Some(50.0));
+        let half = [fine, (1.0, 0.0, None)].into_iter().cycle().take(40);
+        let slow = slow_in(half.chain([fine; 40]), |_| 1.0);
+        assert_eq!(slow[40..].iter().position(|is_slow| !is_slow), Some(13));
         // It gets far less, or nothing.
         assert_eq!(ends_after(50.0, 5.0), Some(0));
         assert_eq!(ends_after(50.0, 0.0), Some(0));
         // It takes longer, but answers all.
-        let fine = [(30.0, 30.0, Some(50.0)); 9].into_iter();
-        let longer = fine.chain([(30.0, 0.0, None); 3]);
-        let longer = longer.chain([(30.0, 30.0, Some(3_000.0)); 20]);
-        let slow = slow_in(longer, |_| 1.0);
-        let slow: Vec<_> = (1..).zip(slow).filter(|(_, slow)| *slow).collect();
-        assert_eq!(
-            slow.first().zip(slow.last()),
-            Some((&(12, true), &(14, true)))
-        );
+        for (rate, slow) in [(30.0, 12..=14), (5.0, 12..=17)] {
+            let fine = [(rate, rate, Some(50.0)); 9].into_iter();
+            let longer = fine.chain([(rate, 0.0, None); 3]);
+            let longer = longer.chain([(rate, rate, Some(3_000.0)); 50]);
+            let seconds = (1..).zip(slow_in(longer, |_| 1.0));
+            let seconds = seconds.filter_map(|(second, is_slow)| is_slow.then_some(second));
+            assert!(seconds.eq(slow), "{rate}/s");
+        }
     }
 
     /// Somebody lets it recover, and wants to know whether it copes now.

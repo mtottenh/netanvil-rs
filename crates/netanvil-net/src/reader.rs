@@ -65,21 +65,21 @@ impl StreamReader {
         }
     }
 
-    /// Consume exactly `n` bytes, reading as needed and discarding them.
-    /// `progress` is told about bytes as they are consumed.
+    /// Consume exactly `n` bytes, reading as needed. They are discarded, except
+    /// that `consumed` gets to see them, in parts, as they arrive.
     pub async fn skip<S: AsyncRead>(
         &mut self,
         stream: &mut S,
         n: usize,
-        mut progress: impl FnMut(usize),
+        mut consumed: impl FnMut(&[u8]),
     ) -> io::Result<()> {
         let mut left = n;
         loop {
             let take = left.min(self.buffered().len());
             if take > 0 {
+                consumed(&self.buffered()[..take]);
                 self.consume(take);
                 left -= take;
-                progress(take);
             }
             if left == 0 {
                 return Ok(());
@@ -101,15 +101,15 @@ impl StreamReader {
         Ok(out)
     }
 
-    /// Consume everything up to and including `delimiter`. Fails if there are
-    /// more than `max` bytes before it. `progress` is told about those bytes
-    /// as they are consumed.
+    /// Consume everything up to and including `delimiter`. `consumed` gets to
+    /// see what is before it, in parts, as it arrives. Fails if that is more
+    /// than `max` bytes.
     pub async fn skip_until<S: AsyncRead>(
         &mut self,
         stream: &mut S,
         delimiter: &[u8],
         max: usize,
-        mut progress: impl FnMut(usize),
+        mut consumed: impl FnMut(&[u8]),
     ) -> io::Result<()> {
         let mut left = max;
         loop {
@@ -119,14 +119,15 @@ impl StreamReader {
                 found.unwrap_or((self.buffered().len() + 1).saturating_sub(delimiter.len()));
             left = left.checked_sub(before).ok_or_else(|| too_long(max))?;
             if before > 0 {
+                consumed(&self.buffered()[..before]);
                 self.consume(before);
-                progress(before);
             }
             if found.is_some() {
                 self.consume(delimiter.len());
                 return Ok(());
             }
-            self.fill(stream, 0).await?;
+            // A reply that was long so far probably goes on.
+            self.fill(stream, max - left).await?;
         }
     }
 
@@ -199,13 +200,12 @@ mod tests {
     async fn delimiter_split_across_reads() {
         let mut s = Chunks::new(&[b"ab", b"c\r", b"\nde\r\nf"]);
         let mut r = StreamReader::new();
-        for expected in [3, 2] {
-            let mut len = 0;
-            let skip = r.skip_until(&mut s, b"\r\n", 100, |n| len += n);
+        for (before, rest) in [(&b"abc"[..], &b"de\r\nf"[..]), (b"de", b"f")] {
+            let mut seen = Vec::new();
+            let skip = r.skip_until(&mut s, b"\r\n", 100, |part| seen.extend_from_slice(part));
             skip.await.unwrap();
-            assert_eq!(len, expected);
+            assert_eq!((&seen[..], r.buffered()), (before, rest));
         }
-        assert_eq!(r.buffered(), b"f");
     }
 
     #[compio::test]
@@ -229,9 +229,10 @@ mod tests {
     async fn eof_is_an_error() {
         let mut s = Chunks::new(&[b"abc"]);
         let mut r = StreamReader::new();
-        let mut received = 0;
-        let e = r.skip(&mut s, 4, |n| received += n).await.unwrap_err();
+        let mut received = Vec::new();
+        let skip = r.skip(&mut s, 4, |part| received.extend_from_slice(part));
+        let e = skip.await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
-        assert_eq!(received, 3);
+        assert_eq!(received, b"abc");
     }
 }

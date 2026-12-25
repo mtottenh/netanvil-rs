@@ -3,7 +3,8 @@
 //! The write side is synchronous and refuses payloads the framing cannot
 //! represent: a truncated length or an embedded delimiter would make the peer
 //! see different messages from the ones being measured. The read side only
-//! determines how long a response is; its content is discarded.
+//! determines how long a response is; its content is discarded unless the caller
+//! collects it.
 
 use std::cell::RefCell;
 use std::io;
@@ -112,25 +113,34 @@ fn unsupported_width(width: u8) -> ExecutionError {
     ))
 }
 
-/// Read one framed response, reporting its payload bytes to `progress` as they
-/// arrive.
+/// Read one framed response.
 ///
 /// `sent` is the number of bytes written, which is what a raw echo returns.
 /// `max_bytes` limits responses whose size the server decides. Bytes beyond
 /// the response stay in `reader`.
+///
+/// `body` gets to see the response in parts, without what the framing adds:
+/// neither length prefix nor delimiter. Padding to a fixed size cannot be told
+/// from the content.
 pub async fn read_framed<S: AsyncRead>(
     stream: &mut S,
     reader: &mut StreamReader,
     framing: &TcpFraming,
     sent: usize,
     max_bytes: usize,
-    progress: impl FnMut(usize),
+    body: impl FnMut(&[u8]),
 ) -> io::Result<()> {
     match framing {
-        TcpFraming::Raw => reader.skip(stream, sent, progress).await,
+        TcpFraming::Raw => reader.skip(stream, sent, body).await,
         TcpFraming::Delimiter(delimiter) => {
-            let skip = reader.skip_until(stream, delimiter, max_bytes, progress);
-            skip.await
+            let skip = reader.skip_until(stream, delimiter, max_bytes, body);
+            skip.await.map_err(|e| match e.kind() {
+                io::ErrorKind::InvalidData => io::Error::new(
+                    e.kind(),
+                    format!("{e}; check --delimiter, or raise --max-response-bytes"),
+                ),
+                _ => e,
+            })
         }
         TcpFraming::LengthPrefixed { width } => {
             let header = reader.take(stream, *width as usize).await?;
@@ -140,12 +150,15 @@ pub async fn read_framed<S: AsyncRead>(
             if len > max_bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("response of {len} bytes exceeds the limit of {max_bytes}"),
+                    format!(
+                        "response of {len} bytes exceeds the limit of {max_bytes}; \
+                         check --framing, or raise --max-response-bytes"
+                    ),
                 ));
             }
-            reader.skip(stream, len, progress).await
+            reader.skip(stream, len, body).await
         }
-        TcpFraming::FixedSize(size) => reader.skip(stream, *size, progress).await,
+        TcpFraming::FixedSize(size) => reader.skip(stream, *size, body).await,
     }
 }
 
@@ -287,10 +300,12 @@ mod tests {
         let mut stream = &b"\0\x05helloNEXT"[..];
         let mut reader = StreamReader::new();
         let framing = TcpFraming::LengthPrefixed { width: 2 };
-        let mut len = 0;
-        let read = read_framed(&mut stream, &mut reader, &framing, 0, 100, |n| len += n);
+        let mut body = Vec::new();
+        let read = read_framed(&mut stream, &mut reader, &framing, 0, 100, |part| {
+            body.extend_from_slice(part)
+        });
         read.await.unwrap();
-        assert_eq!(len, 5);
+        assert_eq!(body, b"hello");
         assert_eq!(reader.buffered(), b"NEXT");
     }
 

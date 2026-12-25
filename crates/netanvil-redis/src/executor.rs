@@ -11,8 +11,8 @@ use compio::io::AsyncRead;
 use compio::net::TcpStream;
 use netanvil_net::{
     classify_connect, classify_io, close_socket, connect, probe, Attempt, BufferCache, Checkout,
-    Closing, ConnectOptions, Lease, Message, Pool, PoolConfig, Reusable, ReusePolicy, SocketState,
-    StreamReader, Uses,
+    Closing, ConnectOptions, Lease, Message, Metered, Pool, PoolConfig, Reusable, ReusePolicy,
+    SocketState, StreamReader, Uses,
 };
 use netanvil_types::redis_spec::RedisRequestSpec;
 use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext};
@@ -46,6 +46,9 @@ pub struct RedisConfig {
     /// Larger replies are an error.
     pub max_response_bytes: usize,
     pub connect: ConnectOptions,
+    /// Put replies into the results, as they are on the wire. Costs a copy of
+    /// each.
+    pub keep_response_bodies: bool,
 }
 
 impl Default for RedisConfig {
@@ -60,6 +63,7 @@ impl Default for RedisConfig {
             policy: ConnectionPolicy::KeepAlive,
             max_response_bytes: 64 * 1024 * 1024,
             connect: ConnectOptions::default(),
+            keep_response_bodies: false,
         }
     }
 }
@@ -99,21 +103,22 @@ struct Replies {
 }
 
 impl Replies {
-    /// Read the next one and return it with its size. `arrived` is called with
-    /// its first byte.
+    /// Read the next one. `arrived` is called with its first byte, and `raw`
+    /// gets to see it as it is on the wire.
     async fn next<S: AsyncRead>(
         &mut self,
         stream: &mut S,
         max_bytes: usize,
         arrived: impl FnOnce(),
-    ) -> io::Result<(RespValue, usize)> {
+        raw: impl FnMut(&[u8]),
+    ) -> io::Result<RespValue> {
         if self.reader.buffered().is_empty() {
             self.reader.fill(stream, self.last_len).await?;
         }
         arrived();
-        let (reply, len) = resp::read_outcome(stream, &mut self.reader, max_bytes).await?;
+        let (reply, len) = resp::read_outcome(stream, &mut self.reader, max_bytes, raw).await?;
         self.last_len = len;
-        Ok((reply, len))
+        Ok(reply)
     }
 }
 
@@ -208,7 +213,7 @@ impl RedisExecutor {
         target: SocketAddr,
         attempt: &Attempt,
     ) -> Result<Lease<SocketAddr, Conn>, ExecutionError> {
-        let vacancy = match self.pool.acquire_for(&target, attempt).await {
+        let vacancy = match self.pool.acquire_for(&target, attempt).await? {
             Checkout::Reused(lease) => return Ok(lease),
             Checkout::Vacant(vacancy) => vacancy,
         };
@@ -266,12 +271,12 @@ impl RedisExecutor {
     ) -> Result<RespValue, ExecutionError> {
         let mut message = Message::new(self.write_buffers.take());
         resp::append_command(&mut message, command, args);
-        let len = message.len();
-        let BufResult(result, buf) = message.write_to(&mut conn.stream).await;
+        let mut stream = Metered::new(&conn.stream, attempt);
+        let BufResult(result, buf) = message.write_to(&mut stream).await;
         self.write_buffers.give(buf);
         result.map_err(|e| classify_io("write", e))?;
         if let Some(attempt) = attempt {
-            attempt.sent(len as u64);
+            attempt.sent();
         }
 
         let max = self.config.max_response_bytes;
@@ -280,10 +285,18 @@ impl RedisExecutor {
                 attempt.first_byte();
             }
         };
-        let reply = conn.replies.next(&mut conn.stream, max, arrived).await;
-        let (reply, len) = reply.map_err(|e| classify_io("read", e))?;
-        if let Some(attempt) = attempt {
-            attempt.received(len as u64);
+        // Not for commands that nobody asked for.
+        let keeps = attempt.filter(|_| self.config.keep_response_bodies);
+        let mut body = keeps.map(|attempt| (attempt, Vec::new()));
+        let raw = |part: &[u8]| {
+            if let Some((_, body)) = &mut body {
+                body.extend_from_slice(part);
+            }
+        };
+        let reply = conn.replies.next(&mut stream, max, arrived, raw).await;
+        let reply = reply.map_err(|e| classify_io("read", e))?;
+        if let Some((attempt, body)) = body {
+            attempt.body(body);
         }
         Ok(reply)
     }
@@ -322,10 +335,10 @@ mod tests {
                 reads: 0,
             };
             let mut arrived = 0;
-            let next = replies.next(&mut stream, 1 << 20, || arrived += 1);
-            let (value, size) = next.await.unwrap();
+            let next = replies.next(&mut stream, 1 << 20, || arrived += 1, |_| ());
+            let value = next.await.unwrap();
             assert_eq!(value, RespValue::BulkString(Some(vec![])));
-            assert_eq!((size, arrived), (reply.len(), 1));
+            assert_eq!((replies.last_len, arrived), (reply.len(), 1));
             assert_eq!(stream.reads, expected);
         }
     }

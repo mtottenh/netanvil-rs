@@ -273,6 +273,10 @@ struct PayloadArgs {
     #[arg(long, default_value = r"\r\n")]
     delimiter: String,
 
+    /// Largest response of a TCP server, for length-prefix and delimiter framing
+    #[arg(long, value_name = "N", default_value_t = TcpProtocolConfig::default().max_response_bytes)]
+    max_response_bytes: usize,
+
     /// Don't wait for a response of a TCP or UDP server
     #[arg(long)]
     no_response: bool,
@@ -486,7 +490,7 @@ const RULES: &[(For, &[&str])] = &[
     ),
     (
         For::TcpModes(&[TcpTestMode::Echo]),
-        &["framing", "delimiter", "no_response"],
+        &["framing", "delimiter", "max_response_bytes", "no_response"],
     ),
     (
         For::TcpModes(&[
@@ -523,6 +527,17 @@ const RULES: &[(For, &[&str])] = &[
     (
         For::TcpModes(&[TcpTestMode::RR, TcpTestMode::CRR]),
         &["error_rate"],
+    ),
+    // The mode crr is all about new connections.
+    (
+        For::TcpModes(&[
+            TcpTestMode::Echo,
+            TcpTestMode::RR,
+            TcpTestMode::Sink,
+            TcpTestMode::Source,
+            TcpTestMode::Bidir,
+        ]),
+        &["connection_policy", "persistent_ratio", "conn_lifetime"],
     ),
     (For::Together("event_log_dir"), &["event_sample_rate"]),
     (
@@ -568,6 +583,7 @@ const RULES: &[(For, &[&str])] = &[
         &[
             "framing",
             "delimiter",
+            "max_response_bytes",
             "mode",
             "request_size",
             "response_size",
@@ -950,6 +966,7 @@ impl PayloadArgs {
             request_size,
             response_size,
             expect_response: !self.no_response,
+            max_response_bytes: self.max_response_bytes,
             latency_us: self.latency_us,
             error_rate: self.error_rate,
         })
@@ -1231,6 +1248,11 @@ mod tests {
             "--framing delimiter",
             "tcp://a:1",
             "tcp://a:1 --delimiter x",
+        ),
+        (
+            "--framing delimiter",
+            "tcp://a:1",
+            "tcp://a:1 --max-response-bytes 5",
         ),
         ("--payload x", "tcp://a:1", "tcp://a:1 --no-response"),
         ("", "udp://a:1", "udp://a:1 --no-response"),
@@ -1610,7 +1632,8 @@ mod tests {
         ("--payload-file @file", "", "http tcp udp"),
         ("--no-response", "", "tcp udp"),
         ("--framing length-prefix:2", "", "tcp"),
-        ("--delimiter x", "--framing delimiter", "tcp"),
+        ("--delimiter y", "--framing delimiter", "tcp"),
+        ("--max-response-bytes 5", "--framing length-prefix:2", "tcp"),
         ("--mode maerts", "", "tcp"),
         ("--request-size 5", "--mode rr", "tcp"),
         ("--response-size 5", "--mode rr", "tcp"),
@@ -1675,12 +1698,21 @@ mod tests {
         ("--payload-hex 00", "echo rr crr stream bidir"),
         ("--payload-file @file", "echo rr crr stream bidir"),
         ("--framing length-prefix:2", "echo"),
-        ("--framing delimiter --delimiter x", "echo"),
+        ("--framing delimiter --delimiter y", "echo"),
+        ("--max-response-bytes 5 --framing delimiter", "echo"),
         ("--no-response", "echo"),
         ("--request-size 5", "rr crr stream bidir"),
         ("--response-size 5", "rr crr maerts bidir"),
         ("--latency-us 5", "rr crr maerts"),
         ("--error-rate 5", "rr crr"),
+        (
+            "--connection-policy keep-alive",
+            "echo rr stream maerts bidir",
+        ),
+        (
+            "--connection-policy mixed --conn-lifetime fixed:5",
+            "echo rr stream maerts bidir",
+        ),
         ("--timeout 5s", "echo rr crr stream maerts bidir"),
     ];
 
@@ -2034,10 +2066,10 @@ mod tests {
 
     #[test]
     fn tcp_options() {
-        let options = tcp("--payload-hex 00ff --framing delimiter --delimiter \\x00");
+        let options = tcp("--payload-hex 00ff --framing delimiter --delimiter \\x01");
         assert_eq!(options.payload, [0, 0xff]);
         assert!(options.request_size.is_zero() && options.response_size.is_zero());
-        assert_eq!(options.framing, TcpFraming::Delimiter(vec![0]));
+        assert_eq!(options.framing, TcpFraming::Delimiter(vec![1]));
         let options = tcp("--payload-hex 00ff --mode crr");
         assert_eq!(options.mode, TcpTestMode::CRR);
         assert_eq!(options.request_size, ValueDistribution::Fixed(2));

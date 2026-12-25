@@ -111,8 +111,9 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 	it: see *netanvil-cli-test*(1).
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _30s_ for HTTP, TCP and Redis, _5s_ for
-	UDP and DNS.
+	Per-request timeout. A reply that has arrived by then still counts, also if
+	the agent only gets to it later. Default: _30s_ for HTTP, TCP and Redis,
+	_5s_ for UDP and DNS.
 
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core of each agent: _auto_, _unlimited_

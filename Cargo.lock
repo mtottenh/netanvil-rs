@@ -2463,6 +2463,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "signal-hook-registry",
  "tempfile",
  "tokio",
  "tracing",

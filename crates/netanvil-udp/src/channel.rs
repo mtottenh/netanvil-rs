@@ -6,6 +6,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::rc::Rc;
 
+use bytes::Bytes;
 use compio::buf::BufResult;
 use compio::net::UdpSocket;
 use compio::runtime::JoinHandle;
@@ -24,8 +25,9 @@ const BURST: usize = 64;
 
 /// How the wait for a reply ended.
 pub(crate) enum Reply {
-    /// Size of the datagram, sequence number included.
-    Received(usize),
+    /// Size of the datagram, sequence number included, and its content without
+    /// that if the channel keeps it.
+    Received(usize, Option<Bytes>),
     /// The socket reported an error, e.g. that the port is unreachable.
     Failed(io::Error),
 }
@@ -45,6 +47,7 @@ struct State {
     socket: UdpSocket,
     waiting: RefCell<HashMap<u64, Sender<Reply>>>,
     tracker: Rc<RefCell<LossTracker>>,
+    keep_bodies: bool,
     /// Latest error that no waiting request was told about.
     error: RefCell<Option<io::Error>>,
     /// The reader stopped; nothing will be received any more.
@@ -52,11 +55,12 @@ struct State {
 }
 
 impl Channel {
-    pub fn open(socket: UdpSocket, tracker: Rc<RefCell<LossTracker>>) -> Self {
+    pub fn open(socket: UdpSocket, tracker: Rc<RefCell<LossTracker>>, keep_bodies: bool) -> Self {
         let state = Rc::new(State {
             socket,
             waiting: RefCell::default(),
             tracker,
+            keep_bodies,
             error: RefCell::default(),
             closed: Cell::new(false),
         });
@@ -139,7 +143,9 @@ impl State {
         }
         if let Some(waiter) = self.waiting.borrow_mut().remove(&seq) {
             // An abandoned request has already been accounted for.
-            let _ = waiter.send(Reply::Received(datagram.len()));
+            let body = || Bytes::copy_from_slice(&datagram[SEQ_LEN..]);
+            let body = self.keep_bodies.then(body);
+            let _ = waiter.send(Reply::Received(datagram.len(), body));
         }
     }
 
@@ -223,7 +229,7 @@ mod tests {
     #[compio::test]
     async fn refusal_spares_the_datagram_that_was_not_refused() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let channel = Channel::open(socket, Rc::default());
+        let channel = Channel::open(socket, Rc::default(), false);
         let mut earlier = channel.expect(1);
         let mut current = channel.expect(2);
         let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
@@ -231,7 +237,10 @@ mod tests {
 
         assert!(matches!(earlier.reply().await, Reply::Failed(_)));
         channel.state.on_datagram(&2u64.to_be_bytes());
-        assert!(matches!(current.reply().await, Reply::Received(SEQ_LEN)));
+        assert!(matches!(
+            current.reply().await,
+            Reply::Received(SEQ_LEN, None)
+        ));
         assert!(channel.take_error().is_none());
     }
 
@@ -243,7 +252,7 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = socket.local_addr().unwrap();
         let tracker = Rc::new(RefCell::new(LossTracker::new()));
-        let channel = Channel::open(socket, tracker.clone());
+        let channel = Channel::open(socket, tracker.clone(), false);
         let mut expected: Vec<_> = (0..BURST as u64)
             .map(|_| channel.expect(tracker.borrow_mut().reserve()))
             .collect();

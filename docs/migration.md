@@ -99,6 +99,13 @@ to get the old number, which was the number of CPUs minus 2.
   because a connection was refused. So they can be lower or higher than before for
   the same target. Latency fields and `error_rate` in JSON are `null` if there is
   nothing to calculate them from. They used to be 0.
+- **Requests without an answer raise the latency in `--require`.** If 4% of all
+  got none, `latency-p95` is nearly the highest latency of the others, as these are
+  slower than all of them. It used to be the 95th percentile of the others, as in the
+  report, unless more than 5% got no answer. So a test can fail that has passed. The
+  verdict says how many there were, and JSON has them as `unanswered`. Limits and
+  setpoints of an adaptive rate use the same percentile, except that requests not sent
+  at the limit of `--max-in-flight` do not raise it above the slowest answer.
 - **An adaptive rate with a latency limit is also lowered when more than half of all
   requests fail**, however fast the others are.
 - **The rate in `step` mode changes at the times of the steps**, no longer at the end
@@ -114,9 +121,14 @@ to get the old number, which was the number of CPUs minus 2.
 - **DNS replies with a response code such as SERVFAIL or REFUSED are errors**, as
   the query was not answered. Only NOERROR and NXDOMAIN are not. They used to count
   as successful.
-- **`leader` stops its agents when it is interrupted** with Ctrl-C or `kill`, prints
-  the result so far, and ends with 1. It used to end at once, and the agents went on
-  without it. Interrupt it twice for that.
+- **`test` and `leader` have a result when they are interrupted** with Ctrl-C or
+  `kill`: they stop the load, wait for the requests in flight, and print it. They used to
+  end at once, and the agents went on without their leader. A second signal ends the
+  wait, and a third one the program. As before, it is ended by the signal in the eyes
+  of a shell, which then ends its loop or script and has the status 130 or 143. A CI
+  runner that kills after some seconds may need a shorter `--drain-timeout`.
+- **`agent` and `leader-server` end with 2 if a certificate is missing** or cannot be
+  used, as the other commands do. It was 1.
 
 ### Names of delays
 
@@ -180,6 +192,9 @@ These were ignored and are errors now:
   other than with `echo`, sizes with `echo`, `--request-size` with `maerts`,
   `--response-size` with `stream`, `--latency-us` other than with `rr`, `crr` and
   `maerts`, and `--error-rate` other than with `rr` and `crr`.
+- `--connection-policy` other than `keepalive`, and with it `--conn-lifetime`, with
+  `--mode crr`. Every request has a connection of its own there. Leave them out, or
+  use `--mode rr`.
 - `--target-*` without an `https://` target or a plugin.
 - `--ramp-multiplier`, `--baseline-floor` and `--ramp-max-errors` together with a
   limit of one's own that takes their place.
@@ -231,6 +246,16 @@ own still carry it.
   expression like `cond and x or nil` in the middle of a list gives. It used to end
   at the gap. This applies to lists of headers, of `args` of Redis and of URL
   patterns. Add entries with `table.insert` instead.
+- `on_response` gets the body for TCP, UDP, DNS and Redis too, if `response_config`
+  asks for it. It was always nil. A plugin that asks where there is never a body, such
+  as in the TCP mode `sink`, no longer loads. Nor does a Rhai or JavaScript plugin for
+  DNS with `body: true`, because a DNS message is not text: use `body: "bytes"`, or
+  leave it out.
+- Responses that wait for `on_response` can have `--plugin-memory` bytes on each core.
+  More are dropped, as more than 1024 already were, and the log now says so.
+- In JavaScript, a body that is not UTF-8 is a string in which such bytes are
+  replaced, as in Rhai. It was null. `body: "bytes"` in `response_config` gives the
+  bytes, in both languages.
 - A Rhai plugin that defines `generate`, `init`, `update_targets`, `on_response` or
   `response_config` only with another number of parameters no longer loads. Such a
   function was never called.
@@ -250,7 +275,8 @@ own still carry it.
   have no effect are refused. That is `tls_client` without an `https://` target or a
   plugin, `control_trace` without an adaptive rate, `method` with a plugin, everything
   that is only for another protocol, such as `method` and `error_status_threshold` for
-  a `udp://` target, and in the section of the protocol:
+  a `udp://` target, a `connection_policy` for TCP in mode `crr`, and in the section
+  of the protocol:
   - TCP: `framing` other than `raw` and `expect_response: false` except in mode
     `echo`, `request_size` in `echo` and `maerts`, `response_size` in `echo` and
     `stream`, `payload_hex` in `maerts`, `latency_us` and `error_rate` as on the
@@ -299,10 +325,11 @@ they accept and refuse, see [Control API](architecture.md#control-api).
 | `GET /status` during that time | `running` | `draining` |
 | `GET /status` before the first control interval is over | An empty state | `running`, or `starting` while an agent prepares the test |
 | The first `POST /stop` to an agent during that time | Ended the test at once, without waiting | No effect, only a second one ends the test at once. That is also so with `test --api-port` |
+| `PUT /targets` if a plugin would ignore new targets, for example a hybrid one | 200, without effect | 409, see [plugins](plugins.md#new-targets-while-a-test-runs) |
 | `PUT /signal` to an agent without a test, or with that of a leader | 200, without effect | 409 |
 | `PUT /tests/{id}/hold`, `rate`, `signal` and `controller`, `DELETE /tests/{id}/hold` and `GET /tests/{id}/controller` with an unknown ID | 409 | 404 |
 | The same requests about a test that is being cancelled, or waits for its last requests | 200, without effect | 409 |
-| `DELETE /tests/{id}` when the load has ended by itself | The test was cancelled, although nothing was missing | No effect, the `action` is `waiting`. A second one cancels the test. The same goes for Ctrl-C and `kill` with `leader` and `leader-server` |
+| `DELETE /tests/{id}` when the load has ended by itself | The test was cancelled, although nothing was missing | No effect, the `action` is `waiting`. A second one cancels the test. The same goes for Ctrl-C and `kill` with `leader` |
 | A second `DELETE /tests/{id}` | No effect | Ends the wait for the last requests. Agents that do not confirm it within 4 seconds count as lost |
 | A method that a path does not have | 405 without a body | 405 with the reason as JSON |
 
@@ -331,6 +358,13 @@ configuration and of `PUT /headers` into the new field `shared_headers`. An exec
 or transformer of your own that only reads `headers` does not see them.
 `HttpRequestSpec::all_headers()` yields those of both fields. Names in
 `shared_headers` are in lower case.
+
+**`RequestGenerator::target_changes` says whether a generator takes new targets.** One of
+your own with `update_targets` also needs this method, which returns
+`TargetChanges::Taken`. Without it, `netanvil-runner` reports that new targets would be
+ignored. Whoever runs a test for `SharedState` has to pass
+`PreparedTest::target_changes()` to `SharedState::set_target_changes`, or `PUT /targets` is
+refused.
 
 These no longer compile:
 

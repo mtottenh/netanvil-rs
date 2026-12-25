@@ -726,10 +726,10 @@ async fn commands_change_the_rate_at_once() {
     use serde_json::{json, Value};
     let hold = |rps: f64| ("hold", json!(rps));
     let release = || ("release", json!(null));
-    let adaptive = json!({ "Adaptive": {
+    let adaptive = json!({ "type": "Adaptive",
         "bounds": { "min_rps": 20.0, "max_rps": 1000.0 },
         "constraints": [],
-    }});
+    });
     let steps = vec![(secs(0.0), 20.0), (secs(3000.0), 500.0)];
     /// A command with its parameters, and the total rate that it leads to.
     type Case = ((&'static str, Value), f64);
@@ -844,7 +844,7 @@ async fn agents_are_watched_while_the_rate_changes_all_the_time() {
 
     // Limits are checked as well: 50 errors are reached after 5 seconds.
     let config = TestConfig {
-        autostop_threshold: Some(50),
+        max_errors: Some(50),
         ..config
     };
     let cluster = Cluster::of(&[agent("a"), distant]);
@@ -1317,9 +1317,9 @@ async fn limits_apply_to_all_agents_together() {
     };
     for (exact, limit) in [
         (true, limited(|c| c.max_requests = Some(1000))),
-        (false, limited(|c| c.target_bytes = Some(1_000_000))),
-        (false, limited(|c| c.autostop_threshold = Some(300))),
-        (false, limited(|c| c.refusestop_threshold = Some(200))),
+        (false, limited(|c| c.max_bytes = Some(1_000_000))),
+        (false, limited(|c| c.max_errors = Some(300))),
+        (false, limited(|c| c.max_refused = Some(200))),
     ] {
         let cluster = Cluster::of(&[failing("a"), failing("b")]);
         let seen = run(&cluster, coordinator(&cluster, limit)).await;
@@ -1333,9 +1333,9 @@ async fn limits_apply_to_all_agents_together() {
         }
         let sent = &cluster.get("a").config.unwrap().config;
         assert_eq!(sent.max_requests, None);
-        assert_eq!(sent.target_bytes, None);
-        assert_eq!(sent.autostop_threshold, None);
-        assert_eq!(sent.refusestop_threshold, None);
+        assert_eq!(sent.max_bytes, None);
+        assert_eq!(sent.max_errors, None);
+        assert_eq!(sent.max_refused, None);
         // As on one node, workers that are behind send the rest.
         assert_eq!(cluster.get("a").cut_off, Some(false));
     }
@@ -1426,14 +1426,14 @@ async fn what_the_leader_does_is_not_left_to_the_agents() {
             field: "load".into(),
         }),
         control_trace: Some("trace.jsonl".into()),
-        refusestop_threshold: Some(1),
+        max_refused: Some(1),
         ..config(3)
     };
     run(&cluster, coordinator(&cluster, config)).await;
     let sent = cluster.get("a").config.unwrap().config;
     assert_eq!(sent.external_metrics, None);
     assert_eq!(sent.control_trace, None);
-    assert_eq!(sent.refusestop_threshold, None);
+    assert_eq!(sent.max_refused, None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2007,7 +2007,7 @@ async fn the_controller_sees_windows_of_the_live_agents() {
 fn one_burst_of_timeouts_is_recovered_from_and_a_stall_is_not_missed() {
     let clock = Arc::new(TestClock::new());
     let interval = Duration::from_secs(3);
-    let rate = serde_json::from_value(serde_json::json!({ "Adaptive": {
+    let rate = serde_json::from_value(serde_json::json!({ "type": "Adaptive",
         "bounds": { "min_rps": 1.0, "max_rps": 1000.0 },
         "initial_rps": 200.0,
         "constraints": [
@@ -2016,7 +2016,7 @@ fn one_burst_of_timeouts_is_recovered_from_and_a_stall_is_not_missed() {
             { "type": "Threshold", "id": "latency", "metric": "LatencyP99",
               "threshold": 100.0 },
         ],
-    } }))
+    }))
     .unwrap();
     let timing = ControlTiming {
         control_interval: interval,
@@ -2405,7 +2405,7 @@ async fn a_stop_is_repeated_until_it_is_confirmed() {
     };
     let cluster = Cluster::of(&[deaf]);
     let config = TestConfig {
-        target_bytes: Some(1_000_000),
+        max_bytes: Some(1_000_000),
         ..config(3600)
     };
     let before = Instant::now();
@@ -2453,7 +2453,7 @@ async fn agents_may_take_as_long_as_their_plugin() {
         plugin_type: PluginType::Lua,
         source: Vec::new(),
         limits: PluginLimits {
-            load_timeout_ms: 30_000,
+            load_timeout: Duration::from_millis(30_000),
             ..Default::default()
         },
     });

@@ -11,15 +11,15 @@ use netanvil_types::{
 };
 
 const LIMITS: PluginLimits = PluginLimits {
-    load_timeout_ms: 300,
-    call_timeout_ms: 100,
+    load_timeout: Duration::from_millis(300),
+    call_timeout: Duration::from_millis(100),
     memory_mb: 16,
 };
 
 /// For tests of something else than time, which may run on a busy machine.
 const PATIENT: PluginLimits = PluginLimits {
-    load_timeout_ms: 60_000,
-    call_timeout_ms: 60_000,
+    load_timeout: Duration::from_millis(60_000),
+    call_timeout: Duration::from_millis(60_000),
     memory_mb: 16,
 };
 
@@ -445,6 +445,64 @@ fn state_is_kept_and_functions_are_called() {
     );
 }
 
+/// `targets` is replaced, but not what was made from it.
+#[test]
+fn new_targets_are_taken_if_the_script_can_see_them() {
+    const FIXED: &str = r#"fn generate(ctx) { #{ url: "http://t/x" } }"#;
+    for (script, taken) in [
+        (FIXED.to_string(), false),
+        (format!("{FIXED} fn update_targets(targets) {{}}"), true),
+        ("fn generate(ctx) { #{ url: targets[0] } }".into(), true),
+        (
+            "fn generate(ctx) { #{ url: `${targets[0]}?a` } }".into(),
+            true,
+        ),
+        // Not a variable.
+        (
+            r#"fn generate(ctx) { #{ url: "targets" } } // targets"#.into(),
+            false,
+        ),
+        // Not in a function that is called while the test runs.
+        (format!("let base = targets[0]; {FIXED}"), false),
+        (
+            format!("let base; {FIXED} fn init(targets) {{ base = targets[0]; }}"),
+            false,
+        ),
+        // A parameter of the same name.
+        (
+            r#"fn first(targets) { targets[0] } fn generate(ctx) { #{ url: first(["a"]) } }"#
+                .into(),
+            false,
+        ),
+        // The first ones are all that it sees.
+        (
+            format!("let base; {FIXED} fn init(first) {{ base = targets[0]; }}"),
+            false,
+        ),
+        // Variables of the same name do not hide it everywhere.
+        (
+            "fn generate(ctx) { let targets = targets; #{ url: targets[0] } }".into(),
+            true,
+        ),
+        (
+            "fn generate(ctx) { if false { let targets = 1; } #{ url: targets[0] } }".into(),
+            true,
+        ),
+        // It is visible in a function that is called like this.
+        (
+            "fn first() { targets[0] } fn generate(ctx) { #{ url: first!() } }".into(),
+            true,
+        ),
+        (
+            format!("let url; {FIXED} fn on_response(r) {{ url = targets[0]; }}"),
+            true,
+        ),
+    ] {
+        let changes = load_with(&script, PATIENT).unwrap().target_changes();
+        assert_eq!(changes.check().is_ok(), taken, "{script}");
+    }
+}
+
 #[test]
 fn a_failed_callback_is_reported_once_by_the_next_generate() {
     let script = "
@@ -568,4 +626,57 @@ fn a_function_with_another_number_of_parameters_is_an_error() {
     // Another function of the same name beside the right one is the script's own.
     let both = format!("{generate} fn init(t) {{}} fn init(a, b) {{}}");
     load_with(&both, LIMITS).unwrap();
+}
+
+#[test]
+fn bodies_are_text_or_bytes() {
+    let source = |form: &str| {
+        format!(
+            r#"let seen = "";
+            fn response_config() {{ #{{ body: {form} }} }}
+            fn on_response(r) {{ seen = type_of(r.body) + r.body.len(); }}
+            fn generate(ctx) {{ #{{ url: "http://t/" + seen }} }}"#
+        )
+    };
+    for (form, expected) in [
+        ("true", Some("string3")),
+        (r#""bytes""#, Some("blob3")),
+        ("false", None),
+    ] {
+        let mut generator = load_with(&source(form), PATIENT).unwrap();
+        assert_eq!(generator.wants_response_bodies(), expected.is_some());
+        if let Some(expected) = expected {
+            generator.on_response(&response(b"a\xff\0".to_vec()));
+            assert_eq!(url(&mut generator).unwrap(), expected);
+            // More than its memory: an error, not a part of the body.
+            generator.on_response(&response(vec![b'x'; 32 << 20]));
+            let error = url(&mut generator).unwrap_err();
+            assert!(error.contains("on_response"), "{error}");
+        }
+    }
+    let error = load_with(&source(r#""text""#), PATIENT)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains(r#"'body' must be a boolean or "bytes""#),
+        "{error}"
+    );
+
+    // A blob has the limit of arrays. It can be used up to there.
+    let used = source(r#""bytes""#).replace("r.body.len()", "r.body.extract(1, 9999).len()");
+    let mut generator = load_with(&used, PATIENT).unwrap();
+    generator.on_response(&response(vec![0; 10_000]));
+    assert_eq!(url(&mut generator).unwrap(), "blob9999");
+    generator.on_response(&response(vec![0; 10_001]));
+    let error = url(&mut generator).unwrap_err();
+    assert!(
+        error.contains("at most 10000 bytes, but the body has 10001"),
+        "{error}"
+    );
+
+    let dns = |form| RhaiGenerator::<netanvil_types::DnsRequestSpec>::new(&source(form), &[]);
+    assert!(dns(r#""bytes""#).is_ok() && dns("false").is_ok());
+    let error = dns("true").err().unwrap().to_string();
+    assert!(error.contains("a DNS response is not text"), "{error}");
 }

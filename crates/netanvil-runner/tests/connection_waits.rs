@@ -104,11 +104,11 @@ fn test(
         targets: vec![format!("{scheme}://{server}")],
         duration: Duration::from_secs(secs),
         rate: RateConfig::Static { rps },
-        num_cores: 1,
+        cores: 1,
+        timeout: Some(Duration::from_secs(10)),
+        max_in_flight: InFlightCap::Unlimited,
         connections: ConnectionConfig {
-            max_connections_per_core: connections.filter(|_| protocol != Protocol::Udp),
-            request_timeout: Some(Duration::from_secs(10)),
-            max_in_flight_per_core: InFlightCap::Unlimited,
+            max_connections: connections.filter(|_| protocol != Protocol::Udp),
             ..Default::default()
         },
         protocol: options,

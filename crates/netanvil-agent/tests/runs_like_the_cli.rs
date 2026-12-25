@@ -103,7 +103,7 @@ fn config(scheme: &str, server: &Recording, protocol: Option<ProtocolConfig>) ->
         duration: Duration::from_secs(1),
         // Slow enough that requests do not overlap on a busy machine.
         rate: RateConfig::Static { rps: 10.0 },
-        num_cores: 1,
+        cores: 1,
         control_interval: Duration::from_secs(1),
         protocol,
         ..Default::default()
@@ -262,11 +262,11 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
         ),
         (
             TestConfig {
-                autostop_threshold: Some(0),
+                max_errors: Some(0),
                 ..good.clone()
             },
             400,
-            "autostop_threshold",
+            "max_errors",
         ),
     ] {
         let (actual, error) = agent.start_test(&bad);
@@ -286,48 +286,64 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
 }
 
 #[test]
+fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
+    let agent = Agent::start();
+    let target = recording::http();
+    let old = json!({
+        "targets": [format!("http://{}/", target.addr)], "num_cores": 1,
+        "duration": {"secs": 1, "nanos": 0}, "rate": {"Static": {"rps": 20.0}},
+    });
+    let (status, error) = agent.send("POST", "/test/start", &old);
+    assert_eq!(status, 400, "{error}");
+    let (_, new) = error.split_once("current format: ").expect(&error);
+    let new: Value = serde_json::from_str(new).unwrap();
+    assert_eq!(agent.send("POST", "/test/start", &new), (200, "".into()));
+    assert_eq!(agent.finish()["total_requests"], 20);
+}
+
+#[test]
 fn the_operator_limits_what_plugins_may_use() {
     let mut server = new_server(2);
     let default = server.max_plugin_limits();
     assert!((128..=2048).contains(&default.memory_mb), "{default:?}");
-    assert_eq!(default.load_timeout_ms, 30_000);
-    assert_eq!(default.call_timeout_ms, 5_000);
+    assert_eq!(default.load_timeout, Duration::from_secs(30));
+    assert_eq!(default.call_timeout, Duration::from_secs(5));
     let max = PluginLimits {
-        load_timeout_ms: 2_000,
-        call_timeout_ms: 200,
+        load_timeout: Duration::from_millis(2_000),
+        call_timeout: Duration::from_millis(200),
         memory_mb: 100,
     };
     server.set_max_plugin_limits(max);
     let agent = Agent::serve(server);
     let target = recording::http();
-    let asks_for = |num_cores, limits| {
+    let asks_for = |cores, limits| {
         let mut plugin = lua("function generate() error('no') end");
         plugin.as_mut().unwrap().limits = limits;
         TestConfig {
-            num_cores,
+            cores,
             plugin,
             ..config("http", &target, None)
         }
     };
     let more_time = PluginLimits {
-        call_timeout_ms: 201,
+        call_timeout: Duration::from_millis(201),
         ..max
     };
     let more_loading = PluginLimits {
-        load_timeout_ms: 2_001,
+        load_timeout: Duration::from_millis(2_001),
         ..max
     };
     let more_memory = PluginLimits {
         memory_mb: 101,
         ..max
     };
-    for (num_cores, limits, expected) in [
-        (1, more_time, "200 ms"),
-        (1, more_loading, "2000 ms"),
+    for (cores, limits, expected) in [
+        (1, more_time, "at most 0.2s, but the test asks for 0.201s"),
+        (1, more_loading, "at most 2s, but the test asks for 2.001s"),
         (1, more_memory, "100 MiB"),
         (3, max, "200 MiB, but the test asks for 300 MiB"),
     ] {
-        let (status, error) = agent.start_test(&asks_for(num_cores, limits));
+        let (status, error) = agent.start_test(&asks_for(cores, limits));
         assert_eq!(status, 400, "{limits:?}: {error}");
         assert!(error.contains(expected), "{error}");
         assert!(agent.is_idle());
@@ -416,12 +432,12 @@ fn a_test_refused_for_its_plugin_leaves_no_files() {
     let max = server.max_plugin_limits();
     let agent = Agent::serve(server);
     let target = recording::http();
-    let adaptive = serde_json::json!({"Adaptive": {
+    let adaptive = serde_json::json!({ "type": "Adaptive",
         "bounds": {"min_rps": 10.0, "max_rps": 100.0},
         "constraints": [{
             "type": "Threshold", "id": "errors", "metric": "ErrorRate", "threshold": 5.0,
         }],
-    }});
+    });
     let test = |limits| {
         let mut plugin = lua("function generate() error('no') end");
         plugin.as_mut().unwrap().limits = limits;
@@ -434,7 +450,7 @@ fn a_test_refused_for_its_plugin_leaves_no_files() {
         }
     };
     let too_much = PluginLimits {
-        call_timeout_ms: max.call_timeout_ms + 1,
+        call_timeout: max.call_timeout + Duration::from_nanos(1),
         ..Default::default()
     };
     let (status, error) = agent.start_test(&test(too_much));
@@ -457,7 +473,7 @@ fn lost_datagrams_time_out_without_a_configured_timeout() {
         targets: vec![format!("udp://{}", silent.local_addr().unwrap())],
         rate: RateConfig::Static { rps: 10.0 },
         duration: Duration::from_millis(500),
-        num_cores: 1,
+        cores: 1,
         protocol: Some(ProtocolConfig::Udp(UdpProtocolConfig {
             payload: b"ping".to_vec(),
             ..Default::default()
@@ -494,7 +510,7 @@ fn slow_to_load(server: &Recording, seconds: u64) -> TestConfig {
     );
     let mut plugin = lua(&script).unwrap();
     // The longest that an agent allows.
-    plugin.limits.load_timeout_ms = 30_000;
+    plugin.limits.load_timeout = Duration::from_millis(30_000);
     TestConfig {
         plugin: Some(plugin),
         ..config("http", server, None)
@@ -704,6 +720,79 @@ fn control_requests_reach_the_running_test() {
     agent.finish();
 }
 
+/// Nobody would notice that the requests still go to the old ones.
+#[test]
+fn new_targets_that_would_have_no_effect_are_refused() {
+    let agent = Agent::start();
+    let http = recording::http();
+    let udp = recording::udp_echo();
+    let of_type = |plugin_type, source: String| {
+        Some(PluginConfig {
+            plugin_type,
+            source: source.into(),
+            limits: Default::default(),
+        })
+    };
+    let url = format!("http://{}/", http.addr);
+    let hybrid = format!(
+        "function configure() return {{ method = 'GET', url_patterns = {{
+            {{ pattern = '{url}', weight = 1 }} }} }} end"
+    );
+    let fixed = format!("function generate(ctx) return {{ url = '{url}' }} end");
+    let rhai = format!("fn generate(ctx) {{ #{{ url: \"{url}\" }} }}");
+    let own = format!(
+        "function generate(ctx) return {{ payload = 'x', target = '{}' }} end",
+        udp.addr
+    );
+    let without = "function generate(ctx) return { payload = 'x' } end";
+    let datagrams = || Some(ProtocolConfig::Udp(Default::default()));
+    let makes_urls = "makes the URLs itself and has no update_targets";
+    for (scheme, server, plugin, expected) in [
+        (
+            "http",
+            &http,
+            of_type(PluginType::Hybrid, hybrid),
+            Some("configure()"),
+        ),
+        ("http", &http, lua(&fixed), Some(makes_urls)),
+        (
+            "http",
+            &http,
+            of_type(PluginType::Rhai, rhai),
+            Some(makes_urls),
+        ),
+        ("http", &http, None, None),
+        (
+            "udp",
+            &udp,
+            lua(&own),
+            Some("without a target of their own"),
+        ),
+        ("udp", &udp, lua(without), None),
+    ] {
+        let protocol = datagrams().filter(|_| scheme == "udp");
+        let test = TestConfig {
+            duration: Duration::from_secs(300),
+            plugin,
+            ..config(scheme, server, protocol)
+        };
+        let before = server.requests().len();
+        assert_eq!(agent.start_test(&test).0, 200);
+        wait_until("a request arrives", || server.requests().len() > before);
+        let targets = json!({ "targets": [format!("{scheme}://{}", server.addr)] });
+        let (status, error) = agent.send("PUT", "/targets", &targets);
+        match expected {
+            Some(reason) => {
+                assert_eq!(status, 409, "{:?}", test.plugin);
+                assert!(error.contains(reason), "{error}");
+            }
+            None => assert_eq!(status, 200, "{:?}: {error}", test.plugin),
+        }
+        assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+        agent.finish();
+    }
+}
+
 /// Without waiting for the end of a control interval.
 #[test]
 fn a_running_test_changes_its_rate_at_once() {
@@ -789,8 +878,8 @@ fn pushed_signals_reach_the_rate_controller() {
         target: 10.0,
         gains: GainsConfig::Manual {
             kp: 0.3,
-            ki: 0.1,
-            kd: 0.1,
+            ki_per_s: 0.1,
+            kd_s: 0.1,
         },
     };
     let test = TestConfig {

@@ -106,6 +106,11 @@ impl RequestGenerator for ApiWorkloadGenerator {
             self.base_url = url;
         }
     }
+
+    // Without this, `PUT /targets` would be refused.
+    fn target_changes(&self) -> netanvil_types::target::TargetChanges {
+        netanvil_types::target::TargetChanges::Taken
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -131,7 +136,7 @@ fn main() {
         method: "POST".into(), // default method (overridden by generator)
         duration: Duration::from_secs(10),
         rate: RateConfig::Static { rps: 500.0 },
-        num_cores: 2,
+        cores: 2,
         ..Default::default()
     };
 

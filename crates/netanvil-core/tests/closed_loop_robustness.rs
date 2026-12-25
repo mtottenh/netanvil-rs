@@ -356,7 +356,7 @@ fn a_sparse_signal_is_integrated_over_its_gaps() {
         let mut c = setpoint(
             json!({ "name": "load", "stale_after_ticks": 10 }),
             100.0,
-            json!({ "kp": 0.0, "ki": 0.01, "kd": 0.0 }),
+            json!({ "kp": 0.0, "ki_per_s": 0.01, "kd_s": 0.0 }),
         );
         c["smoother"] = json!({ "type": "None" });
         let mut sim = Loop::new(
@@ -380,7 +380,7 @@ fn the_derivative_uses_the_time_between_values() {
         let mut c = setpoint(
             json!({ "name": "load", "stale_after_ticks": 10 }),
             100.0,
-            json!({ "kp": 0.0, "ki": 1e-9, "kd": kd }),
+            json!({ "kp": 0.0, "ki_per_s": 1e-9, "kd_s": kd }),
         );
         c["smoother"] = json!({ "type": "None" });
         let mut sim = Loop::new(

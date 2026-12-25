@@ -35,7 +35,7 @@ impl RequestExecutor for Unused {
 #[test]
 fn stuck_threads_are_counted_until_they_end() {
     let config = TestConfig {
-        num_cores: 1,
+        cores: 1,
         duration: Duration::from_secs(3600),
         drain_timeout: Some(Duration::from_secs(3600)),
         ..Default::default()

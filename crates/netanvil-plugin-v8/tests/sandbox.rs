@@ -13,15 +13,15 @@ use netanvil_types::{
 };
 
 const LIMITS: PluginLimits = PluginLimits {
-    load_timeout_ms: 1000,
-    call_timeout_ms: 100,
+    load_timeout: Duration::from_millis(1000),
+    call_timeout: Duration::from_millis(100),
     memory_mb: 32,
 };
 
 /// For tests of something else than time, which may run on a busy machine.
 const PATIENT: PluginLimits = PluginLimits {
-    load_timeout_ms: 60_000,
-    call_timeout_ms: 10_000,
+    load_timeout: Duration::from_millis(60_000),
+    call_timeout: Duration::from_millis(10_000),
     memory_mb: 64,
 };
 
@@ -478,7 +478,114 @@ fn responses_arrive_as_the_script_asked() {
         "function generate() {} function on_response() {}
         function response_config() { return { body: 'yes' }; }"
     )
-    .contains("'body' must be a boolean"));
+    .contains("'body' must be a boolean or \"bytes\""));
+}
+
+#[test]
+fn bodies_can_be_bytes() {
+    let generator = |form: &str| {
+        let script = format!(
+            "let seen = '';
+            function response_config() {{ return {{ body: {form} }}; }}
+            function on_response(r) {{
+                seen = (r.body instanceof Uint8Array) + Array.from(r.body).join();
+            }}
+            const generate = () => ({{ method: 'GET', url: 'http://t/' + seen }});"
+        );
+        let generator = load(&script).unwrap();
+        assert_eq!(generator.wants_response_bodies(), form != "false");
+        generator
+    };
+    let response = ExecutionResult {
+        response_body: Some(b"a\xff\0"[..].into()),
+        ..response()
+    };
+    for (form, expected) in [("'bytes'", "true97,255,0"), ("true", "falsea,\u{fffd},\0")] {
+        let mut generator = generator(form);
+        generator.on_response(&response);
+        assert_eq!(url(&mut generator).unwrap(), expected);
+    }
+    generator("false");
+}
+
+#[test]
+fn bodies_arrive_whatever_the_script_does_to_the_constructors() {
+    let script = "
+        const Original = Uint8Array;
+        let seen = '';
+        function response_config() { return { body: 'bytes' }; }
+        function on_response(r) { seen = (r.body instanceof Original) + r.body.join(); }
+        const generate = () => ({ method: 'GET', url: 'http://t/' + seen });
+        globalThis.Uint8Array = function () { throw new Error('replaced'); };
+        globalThis.ArrayBuffer = undefined;";
+    let mut generator = load(script).unwrap();
+    generator.on_response(&response());
+    assert_eq!(url(&mut generator).unwrap(), "true111,107");
+}
+
+/// They are array buffers, which have a quarter of the memory.
+#[test]
+fn bodies_count_as_memory_of_the_script() {
+    let load = |handle: &str| {
+        let script = format!(
+            "const kept = [];
+            function response_config() {{ return {{ body: 'bytes' }}; }}
+            function on_response(r) {{ {handle} }}
+            const generate = () => ({{ method: 'GET', url: 'http://t/' + kept.length }});"
+        );
+        let limits = PluginLimits {
+            memory_mb: 64,
+            ..PATIENT
+        };
+        load_with(&script, limits).unwrap()
+    };
+    let response = |bytes| ExecutionResult {
+        response_body: Some(vec![b'x'; bytes].into()),
+        ..response()
+    };
+    let mut hoarder = load("kept.push(r.body);");
+    let body = response(3 << 20);
+    for _ in 0..2 {
+        for kept in 1..=5 {
+            hoarder.on_response(&body);
+            assert_eq!(url(&mut hoarder).unwrap(), kept.to_string());
+        }
+        // One that can never fit costs the script nothing.
+        hoarder.on_response(&response((16 << 20) + 1));
+        let error = url(&mut hoarder).unwrap_err();
+        assert!(error.contains("a body of 16777217 bytes"), "{error}");
+        assert_eq!(url(&mut hoarder).unwrap(), "5");
+
+        hoarder.on_response(&body);
+        let error = url(&mut hoarder).unwrap_err();
+        assert!(error.contains("the memory limit of 64 MiB"), "{error}");
+        assert_eq!(url(&mut hoarder).unwrap(), "0", "it starts afresh");
+    }
+
+    // One that keeps none can handle any number.
+    let mut generator = load("if (r.body.at(-1) != 120) throw new Error('wrong');");
+    for _ in 0..200 {
+        generator.on_response(&body);
+        assert_eq!(url(&mut generator).unwrap(), "0");
+    }
+    for _ in 0..3 {
+        generator.on_response(&response(16 << 20));
+        assert_eq!(url(&mut generator).unwrap(), "0");
+    }
+}
+
+#[test]
+fn dns_responses_are_not_text() {
+    let load = |form: &str| {
+        let script = format!(
+            "function generate() {{}} function on_response() {{}}
+            function response_config() {{ return {{ body: {form} }}; }}"
+        );
+        V8Generator::<netanvil_types::DnsRequestSpec>::new(&script, &[])
+    };
+    assert!(load("'bytes'").is_ok() && load("false").is_ok());
+    let error = load("true").err().unwrap().to_string();
+    assert!(error.contains("a DNS response is not text"), "{error}");
 }
 
 /// The scripts in the repository do not need what is missing.

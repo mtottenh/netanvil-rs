@@ -252,7 +252,7 @@ of its own:
 | Type | Concern | Also used by the leader |
 |------|---------|-------------------------|
 | `ControlLoop` | Rate controller, hold and release, controller updates | yes |
-| `Limits` | Whether `max_requests`, an error threshold or `target_bytes` ends the test | yes |
+| `Limits` | Whether `max_requests`, an error threshold or `max_bytes` ends the test | yes |
 | `Signals` | Merging polled, pushed and response header signals | `override_signals` |
 | `summarize` (`netanvil-metrics`) | From counts and histograms to a `MetricsSummary` | yes |
 | `SaturationDetector` | Load since the last tick, stalls, unresponsive workers | |
@@ -626,7 +626,7 @@ which `ExecutionResult::outcome()` derives in one place:
 | Outcome | Meaning | Latency |
 |---------|---------|---------|
 | `Success` | The target answered as it should | Recorded |
-| `Rejected` | The target answered with an error, e.g. a status at or above `error_status_threshold`, or SERVFAIL | None |
+| `Rejected` | The target answered with an error, e.g. a status at or above `error_threshold`, or SERVFAIL | None |
 | `NotConnected` | No usable connection to the target: refused, unknown host, or a failed TLS handshake | None |
 | `TimedOut` | No connection within the connect timeout, or no complete answer within the request timeout | None |
 | `Broken` | The exchange failed: connection reset or protocol error | None |
@@ -635,7 +635,9 @@ which `ExecutionResult::outcome()` derives in one place:
 
 All but `Success` are errors, and the last two are client errors.
 Each has a counter in `Counts`, which is what workers, nodes and results add up.
-`status` in an `ExecutionResult` is only passed on to scripts and the event log.
+`status` in an `ExecutionResult` is only passed on to scripts and the event log. What
+it is for each protocol is in [plugins.md](plugins.md#responses-of-each-protocol);
+TCP and UDP have none.
 
 ### Latency
 
@@ -854,7 +856,8 @@ Readers then return all batches before that and report an error at the end.
 
 ## Control API
 
-There are two axum-based HTTP servers:
+There are three HTTP servers (axum) with an API. They and the ports below are run by
+`netanvil-serve`, and all clients but those of the health port need a certificate:
 
 **Standalone control server** (`netanvil-api`) — started with `--api-port`
 during a local test. Exposes live metrics, mid-test rate changes, target/header updates, and signal
@@ -873,16 +876,29 @@ abandoned: it generates no load and the node is free for the next one. A panic
 ends the test, not the agent. After a failure `GET /test/result` returns 404 with
 the reason.
 
+**Leader daemon** (`netanvil-distributed`) — started with `netanvil-cli leader-server`.
+Queues tests, runs them on agents and stores the results. Its API is about many
+tests, so its paths have the ID of one (`/tests/{id}/hold`), and there are no
+endpoints for targets and headers.
+
+Besides, there can be ports with less on them:
+
+- *metrics* (`--metrics-port` of `agent`, `leader` and `leader-server`): only
+  `GET /metrics/prometheus` and the like, so that whoever scrapes them needs no
+  access to the API. `leader` has no other port.
+- *health* (`--health-listen` of `agent` and `leader-server`): only `GET /health`, over
+  plain HTTP and for everybody, for load balancers and Kubernetes.
+
 The endpoints for a running test are written once, in `netanvil_api::control`. Each
-server only says which test they are about (`trait Controls`), so they behave the
-same in both:
+server of a single test only says which one they are about (`trait Controls`), so they
+behave the same at a local test and at an agent:
 
 | Endpoint | Effect |
 |----------|--------|
 | `GET /metrics`, `GET /metrics/prometheus`, `GET /status` | The latest numbers, also when no test runs. The state of a test is `running` from the start, `draining` while it waits for its last requests, then `completed`. An agent that prepares a test shows `starting`, and one without a test an empty state |
 | `PUT /hold`, `DELETE /hold` | Hold the rate, and return to the controller. 0 pauses the load. `PUT /rate` is an older name of `PUT /hold` |
 | `GET /controller`, `PUT /controller` | Look at the rate controller, or change its parameters |
-| `PUT /targets`, `PUT /headers` | Replace all of them |
+| `PUT /targets`, `PUT /headers` | Replace all of them. 409 if the generators of the test would ignore new targets, which `RequestGenerator::target_changes` says before the test starts; 400 for headers if the protocol has none |
 | `PUT /signal` | Give the controller an external signal |
 | `POST /stop` | End the test |
 
@@ -1003,7 +1019,7 @@ how it has ended. What it sends is `[hidden]`: the values of headers, bodies, pa
 and arguments, the code of a plugin, and what a URL asks for after a `?`. Its path is
 open, because it says what is tested, so no secret belongs there. A new option
 stays hidden until somebody adds it to the list of those that are open, in
-`netanvil_types::spec`. The errors of a test with a plugin are hidden, too, because they
+`OPEN` in `netanvil-types/src/hidden.rs`. The errors of a test with a plugin are hidden, too, because they
 can quote its code. For all others there is `plugin_sha256`, which only says whether two
 tests have the same one.
 
@@ -1193,7 +1209,7 @@ which does not compile if one is added without a decision.
 | `targets`, `method`, `headers`, `body`, `protocol` | Sent to the target, never opened as a file | Passed on |
 | everything else | Numbers, switches and names of headers and signals | Passed on |
 
-Fields that do not exist are errors, in a `TestSpec` as well as in a `TestConfig`.
+Fields that do not exist are errors.
 
 **Secrets on the way to the agents.** Private keys, `Authorization` headers and Redis
 passwords for the target are sent to every agent of a test, always encrypted and only
@@ -1309,7 +1325,10 @@ This is also how long an agent goes on if its leader is gone: 10.5 seconds with 
 default interval, and after that it waits for outstanding requests until the drain
 timeout. A leader therefore does not leave at once when it is interrupted. It
 cancels the test, waits for the agents and prints the result, or stores it if it is
-a daemon. A second signal ends it without waiting, and the agents by their lease. A
+a daemon. A second signal ends the daemon without waiting, and the agents by their
+lease. `leader` first tells the agents not to wait for requests in flight any longer,
+and leaves 2 seconds later. Then it ends itself with the same signal, as `test` does,
+for the shell to see it. Nothing on that way waits for a reader of the log. A
 daemon that was killed also stops them when it is back, before its next test.
 
 **Changes of the rate.** A rate controller with a schedule says in how much time its
@@ -1373,7 +1392,7 @@ window. The last value is the one that was received the latest after the start o
 the test, whichever order the reports arrive in. Signals from outside (`--external-metrics-url`,
 `PUT /tests/{id}/signal`) go to the leader only.
 
-`max_requests`, the error thresholds and `target_bytes` apply to the whole
+`max_requests`, the error thresholds and `max_bytes` apply to the whole
 cluster. The leader enforces them whenever the agents have reported. For
 `max_requests` it divides the permission: every `start` and `rate` says how many
 requests the agent may send in total. The leader never grants more than the
@@ -1399,7 +1418,7 @@ during 4.3 seconds.
 
 The other limits are checked once per control interval, and at least every 3
 seconds. Until then the load goes on: at 1000 failures per second, a test with
-an `autostop_threshold` of 10 can end with several thousand. The leader then stops
+a `max_errors` of 10 can end with several thousand. The leader then stops
 the agents and says that the load has ended (`load_ended`), as opposed to being
 cancelled. So workers that are behind still send what was due before, as in a test
 on one node. The same goes for an agent that goes on after the end of the duration.
@@ -1477,19 +1496,24 @@ A test can be started in four ways: `netanvil-cli test`, `netanvil-cli leader`,
 must not exist in one and be missing or ignored in another, so there is one path:
 
 ```text
-arguments of `test`   ─┐
-arguments of `leader` ─┴─ TestArgs ──► TestSpec ──► TestConfig ──► runner, or
-JSON of POST /tests   ───────────────►    │             ▲          leader and agents
-                                          ▼             │
-                                    stored on disk   JSON of POST /test/start
+arguments of `test`       ─┐
+arguments of `leader`     ─┴─ TestArgs ─┐
+JSON of POST /tests       ──────────────┼─► TestConfig ──► runner, or leader and agents
+JSON of POST /test/start  ──────────────┘       │
+                                                ▼
+                               stored by a leader, without secrets
 ```
 
-- `TestConfig` is what the runner executes. It is complete: every option is a
-  field of it.
-- `TestSpec` describes the same options for people, with durations as text. It is
-  converted by naming every field on both sides, so a new field does not compile
-  until it is dealt with. What `TestSpec` cannot express does not exist for the
-  command line either.
+- `TestConfig` is the only description of a test. It is complete: every option is a
+  field of it, and what it cannot express does not exist for the command line either.
+  The same JSON goes to a leader, to an agent and onto the disk of a leader. In it, a
+  field has the name of its option, and durations are text.
+- `TestConfig::default()` is the only place for defaults. The arguments take theirs
+  from there, and so does JSON for fields that are missing. Only `targets`,
+  `duration` and `rate` have to be given.
+- `netanvil_types::old_format` reads the tests that releases up to 0.1.36 have stored.
+  Nothing else knows the old names. In a stored file, `spec` means the old format, and `config`
+  the current one. Files are only written again when a test ends, or to remove a secret.
 - `TestArgs` in the CLI is the only definition of arguments that describe a test.
   Both commands include it. What else they have is about where to run the test
   and how to report it. Files are read here, because neither the leader daemon
@@ -1511,7 +1535,7 @@ happens anyway.
 
 **Secrets.** The password for Redis comes from a file or the environment, not from
 an argument, which other users of the machine could see. A leader daemon keeps
-passwords and private keys only in memory: the stored spec says `[not stored]` in
+passwords and private keys only in memory: the stored test says `[not stored]` in
 their place. If the leader ends while such a test is queued, the test fails
 instead of running without its credentials.
 

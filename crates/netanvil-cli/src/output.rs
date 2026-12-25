@@ -12,6 +12,8 @@ use netanvil_distributed::result_store::{StoredNodeResult, StoredTestResult};
 use netanvil_types::text::printable;
 use netanvil_types::{ClientSignal, SaturationAssessment, Verdict, WorkerDrops};
 
+use crate::stderr::Stderr;
+
 /// The arguments or the configuration are wrong. The same as clap's.
 pub const USAGE: u8 = 2;
 /// The test was completed, but did not meet all criteria.
@@ -168,9 +170,9 @@ pub fn print(text: &str) -> anyhow::Result<()> {
 }
 
 /// Print to stderr. Unlike `eprint!`, this does not panic if stderr is closed or
-/// full: that must not cost anybody the result.
+/// full: that must not cost anybody the result. After a signal, it does not wait.
 pub fn note(text: std::fmt::Arguments) {
-    let _ = std::io::stderr().write_fmt(text);
+    let _ = Stderr.write_all(text.to_string().as_bytes());
 }
 
 /// Shows on stderr how a test is going: in one line on a terminal, and otherwise

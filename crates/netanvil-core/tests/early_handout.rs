@@ -67,7 +67,7 @@ fn two_workers(rps: f64, duration: Duration) -> TestConfig {
         targets: vec!["http://mock.test/".into()],
         duration,
         rate: RateConfig::Static { rps },
-        num_cores: 2,
+        cores: 2,
         control_interval: Duration::from_secs(1),
         ..Default::default()
     }
@@ -212,7 +212,8 @@ fn a_stop_while_a_worker_is_stuck_loses_nothing() {
             let outcome = run(config, block, vec![(ms(1500), WorkerCommand::Stop)]);
             let of_one = 2_000.0 * outcome.last_of_worker_1.as_secs_f64();
             let result = &outcome.result;
-            let more = all(result) as f64 - 2.0 * of_one;
+            // Differs from a whole number only by a rounding error.
+            let more = (all(result) as f64 - 2.0 * of_one).round();
             // One of each at the start and at the end.
             assert!(more >= -3.0, "{more} more, {result:?}");
             is_certain = result.abandoned_requests <= abandoned;

@@ -13,15 +13,15 @@ use netanvil_types::{
 };
 
 const LIMITS: PluginLimits = PluginLimits {
-    load_timeout_ms: 300,
-    call_timeout_ms: 100,
+    load_timeout: Duration::from_millis(300),
+    call_timeout: Duration::from_millis(100),
     memory_mb: 16,
 };
 
 /// For tests of something else than time, which may run on a busy machine.
 const PATIENT: PluginLimits = PluginLimits {
-    load_timeout_ms: 60_000,
-    call_timeout_ms: 10_000,
+    load_timeout: Duration::from_millis(60_000),
+    call_timeout: Duration::from_millis(10_000),
     memory_mb: 64,
 };
 
@@ -398,6 +398,27 @@ fn a_failed_callback_is_reported_once_by_the_next_generate() {
     assert!(url(&mut generator).is_ok());
 }
 
+/// It may define the function at any time.
+#[test]
+fn new_targets_are_taken_unless_the_script_cannot_see_them() {
+    let generate = "function generate(ctx) return { url = 'http://a/' } end";
+    for (script, taken) in [
+        (generate.to_string(), false),
+        (format!("{generate} function update_targets(t) end"), true),
+        (
+            format!("{generate} function init() update_targets = function(t) end end"),
+            true,
+        ),
+        (
+            "function generate(ctx) update_targets = print return { url = 'http://a/' } end".into(),
+            true,
+        ),
+    ] {
+        let changes = load(&script).unwrap().target_changes();
+        assert_eq!(changes.check().is_ok(), taken, "{script}");
+    }
+}
+
 #[test]
 fn memory_is_limited() {
     let hoards = [
@@ -427,7 +448,7 @@ fn memory_is_limited() {
             end"
         );
         let limits = PluginLimits {
-            call_timeout_ms: if i + 1 == hoards.len() { 500 } else { 10_000 },
+            call_timeout: Duration::from_millis(if i + 1 == hoards.len() { 500 } else { 10_000 }),
             ..LIMITS
         };
         let mut generator = load_with(&script, limits).unwrap();
@@ -800,7 +821,7 @@ fn responses_arrive_as_the_script_asked() {
         "function generate() end function on_response() end
         function response_config() return { body = 'yes' } end"
     )
-    .contains("'body' must be a boolean"));
+    .contains("'body' must be a boolean or \"bytes\""));
 }
 
 /// The functions that the sandbox replaces work like the originals.
@@ -954,8 +975,8 @@ fn no_library_function_takes_long() {
             return { url = "http://t/more" }
         end"#;
     let limits = PluginLimits {
-        load_timeout_ms: 60_000,
-        call_timeout_ms: 10_000,
+        load_timeout: Duration::from_millis(60_000),
+        call_timeout: Duration::from_millis(10_000),
         memory_mb: 64,
     };
     let mut generator = load_with(script, limits).unwrap();
@@ -1021,8 +1042,8 @@ fn scripts_are_compiled() {
 #[test]
 fn interruptions_meet_the_compiler() {
     let limits = PluginLimits {
-        load_timeout_ms: 60_000,
-        call_timeout_ms: 1,
+        load_timeout: Duration::from_millis(60_000),
+        call_timeout: Duration::from_millis(1),
         memory_mb: 64,
     };
     // New code all the time, and none of it runs for long.

@@ -1417,3 +1417,23 @@ async fn slow_replies_to_some_requests_are_told_from_lost_ones() {
         }
     }
 }
+
+#[compio::test]
+async fn bodies_are_the_payloads_of_replies() {
+    let server = echo_server();
+    for matching in BOTH {
+        for keep_response_bodies in [true, false] {
+            let executor = UdpExecutor::with_config(UdpConfig {
+                matching,
+                keep_response_bodies,
+                ..Default::default()
+            });
+            for payload in [&b"ping"[..], b"", b"\xff\0", &[b'x'; 40_000]] {
+                let r = run_ok(&executor, &spec(server.addr, payload)).await;
+                let expected = keep_response_bodies.then_some(payload);
+                assert!(r.response_body.as_deref() == expected, "{matching:?}");
+                assert_eq!(r.status, None);
+            }
+        }
+    }
+}

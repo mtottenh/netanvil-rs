@@ -14,13 +14,13 @@ fn requests_and_connections(connection_policy: ConnectionPolicy) -> (usize, usiz
         targets: vec![format!("http://{}/", server.addr)],
         duration: Duration::from_secs(1),
         rate: RateConfig::Static { rps: 100.0 },
-        num_cores: 1,
+        cores: 1,
+        timeout: Some(Duration::from_secs(10)),
         connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
             connection_policy,
             // A slow machine sends requests at the same time, which would need
             // more connections than the policy.
-            max_connections_per_core: Some(1),
+            max_connections: Some(1),
             ..Default::default()
         },
         control_interval: Duration::from_secs(1),

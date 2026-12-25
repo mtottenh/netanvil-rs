@@ -18,8 +18,8 @@ fn test_tcp_echo_raw() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -59,8 +59,8 @@ fn test_tcp_echo_delimiter() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -100,8 +100,8 @@ fn test_tcp_fire_and_forget() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -136,8 +136,8 @@ fn test_tcp_connection_refused() {
         targets: vec!["127.0.0.1:1".to_string()],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 10.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -175,8 +175,8 @@ fn test_tcp_rr_mode() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -224,8 +224,8 @@ fn test_tcp_sink_mode() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 100.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -268,8 +268,8 @@ fn test_tcp_source_mode() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 100.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -320,8 +320,8 @@ fn test_tcp_pool_connection_reuse() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 200.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 

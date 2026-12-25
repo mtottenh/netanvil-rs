@@ -6,7 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::PluginError;
+use netanvil_types::Protocol;
+
+use crate::error::{PluginError, Result};
+use crate::spec::{wrong_type, OutputFields};
 
 /// Serializable version of RequestContext for passing to plugins.
 /// Instant fields are replaced with elapsed_ns (nanoseconds since test start).
@@ -30,7 +33,7 @@ pub struct PluginHttpRequestSpec {
 impl PluginHttpRequestSpec {
     /// Convert to the real HttpRequestSpec type. Methods are case-insensitive;
     /// custom ones are allowed as long as they are valid HTTP tokens.
-    pub fn into_http_request_spec(self) -> Result<netanvil_types::HttpRequestSpec, PluginError> {
+    pub fn into_http_request_spec(self) -> Result<netanvil_types::HttpRequestSpec> {
         let method = self.method.to_uppercase().parse().map_err(|_| {
             PluginError::InvalidResponse(format!("invalid HTTP method '{}'", self.method))
         })?;
@@ -136,8 +139,19 @@ impl RawContext {
 pub struct ResponseConfig {
     /// Whether to include response headers in the on_response callback.
     pub headers: bool,
-    /// Whether to include response body in the on_response callback.
-    pub body: bool,
+    /// Whether to include response body in the on_response callback, and how.
+    pub body: BodyForm,
+}
+
+/// What a plugin gets as the body of a response.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BodyForm {
+    #[default]
+    None,
+    /// A string, in which U+FFFD replaces whatever is not UTF-8.
+    Text,
+    /// Exactly the bytes that arrived.
+    Bytes,
 }
 
 impl ResponseConfig {
@@ -146,8 +160,40 @@ impl ResponseConfig {
     pub fn on_response_default() -> Self {
         Self {
             headers: true,
-            body: false,
+            body: BodyForm::None,
         }
+    }
+
+    /// Read what the `response_config()` of a script returned.
+    ///
+    /// `body` can be a boolean or `"bytes"`. That makes a difference where
+    /// strings are text, which `strings_are_bytes` tells.
+    pub fn read(
+        fields: &mut impl OutputFields,
+        protocol: Protocol,
+        strings_are_bytes: bool,
+    ) -> Result<Self> {
+        let headers = fields.boolean("headers")?.unwrap_or(false);
+        // First as a string: a boolean is never one.
+        let is_wanted = match fields.string("body") {
+            Ok(Some(form)) if form == "bytes" => None,
+            Ok(Some(_)) => return Err(wrong_type("body", "a boolean or \"bytes\"")),
+            Ok(None) => Some(false),
+            Err(_) => Some(fields.boolean("body")?.unwrap_or(false)),
+        };
+        let body = match is_wanted {
+            Some(false) => BodyForm::None,
+            Some(true) if !strings_are_bytes => BodyForm::Text,
+            _ => BodyForm::Bytes,
+        };
+        if protocol == Protocol::Dns && body == BodyForm::Text {
+            return Err(PluginError::InvalidResponse(
+                "a DNS response is not text: response_config() has to ask for a 'body' of \"bytes\""
+                    .into(),
+            ));
+        }
+        fields.finish()?;
+        Ok(Self { headers, body })
     }
 }
 

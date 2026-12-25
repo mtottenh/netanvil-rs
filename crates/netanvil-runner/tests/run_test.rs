@@ -11,10 +11,10 @@ use netanvil_runner::allow_js_plugins;
 use netanvil_runner::{prepare, prepare_on, run, Hooks, Machine};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
-    ConnectionConfig, ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput,
-    NetAnvilError, Placement, PluginConfig, PluginType, ProtocolConfig, RateConfig,
-    RedisProtocolConfig, Result, SaturationAssessment, TcpFraming, TcpProtocolConfig, TcpTestMode,
-    TestConfig, UdpProtocolConfig, ValueDistribution,
+    ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput, NetAnvilError, Placement,
+    PluginConfig, PluginType, ProtocolConfig, RateConfig, RedisProtocolConfig, Result,
+    SaturationAssessment, TcpFraming, TcpProtocolConfig, TcpTestMode, TestConfig, UdpMatching,
+    UdpProtocolConfig, ValueDistribution,
 };
 
 /// Tests that generate load run one at a time: they expect every request to be
@@ -31,11 +31,8 @@ fn config(targets: &[String], protocol: Option<ProtocolConfig>) -> TestConfig {
         duration: Duration::from_secs(1),
         // Slow enough that requests do not overlap on a busy machine.
         rate: RateConfig::Static { rps: 10.0 },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         protocol,
         ..Default::default()
@@ -293,6 +290,236 @@ fn connection_policy_applies_to_redis() {
     }
 }
 
+/// Every runtime gets the body of a response of every protocol: `on_response`
+/// puts five bytes of it into the next request.
+#[test]
+fn plugins_get_the_bodies_of_responses() {
+    let _alone = alone();
+    #[cfg(feature = "v8")]
+    allow_js_plugins().unwrap();
+    let tcp = ProtocolConfig::Tcp(TcpProtocolConfig {
+        framing: TcpFraming::LengthPrefixed { width: 2 },
+        ..Default::default()
+    });
+    let udp = |matching| {
+        ProtocolConfig::Udp(UdpProtocolConfig {
+            matching,
+            ..Default::default()
+        })
+    };
+    // The servers for TCP and UDP return the request. The one for DNS returns
+    // the question, which follows 12 bytes and the length of the name.
+    type Case = (
+        ProtocolConfig,
+        fn() -> Recording,
+        &'static str,
+        Relay,
+        [&'static str; 2],
+    );
+    let echo = |request| Relay {
+        request,
+        length: 5,
+        at: 0,
+        status: "none",
+    };
+    let cases: [Case; 5] = [
+        (
+            tcp,
+            recording::tcp_echo,
+            "tcp",
+            echo("payload = X"),
+            ["\0\u{5}first", "\0\r<first>none 5"],
+        ),
+        (
+            udp(UdpMatching::Raw),
+            recording::udp_echo,
+            "udp",
+            echo("payload = X"),
+            ["first", "<first>none 5"],
+        ),
+        (
+            udp(UdpMatching::Sequenced),
+            recording::udp_echo,
+            "udp",
+            echo("payload = X"),
+            ["first", "<first>none 5"],
+        ),
+        (
+            ProtocolConfig::Dns(Default::default()),
+            recording::dns,
+            "dns",
+            Relay {
+                request: "query_name = X",
+                length: 23,
+                at: 13,
+                status: "0",
+            },
+            ["first 1 true", "<first>0 23 1 true"],
+        ),
+        (
+            ProtocolConfig::Redis(Default::default()),
+            recording::redis,
+            "redis",
+            Relay {
+                request: "command = X",
+                length: 5,
+                at: 0,
+                status: "0",
+            },
+            ["first", "<+OK\r\n>0 5"],
+        ),
+    ];
+    for (protocol, serve, scheme, relay, expected) in cases {
+        for plugin in relay.plugins() {
+            let server = serve();
+            let runtime = plugin.plugin_type;
+            run_clean(TestConfig {
+                plugin: Some(plugin),
+                ..config(&[url(&server, scheme)], Some(protocol.clone()))
+            });
+            let seen = server.distinct().concat();
+            let [first, second] = expected;
+            assert!(seen.contains(first), "{scheme} {runtime:?}: {seen:?}");
+            // The module for WASM only does the simplest thing.
+            let second = match runtime {
+                PluginType::Wasm => &second[second.find('<').unwrap()..second.find('>').unwrap()],
+                _ => second,
+            };
+            assert!(seen.contains(second), "{scheme} {runtime:?}: {seen:?}");
+        }
+    }
+}
+
+/// A plugin whose first request is `first`. Later ones have `<`, five bytes of the
+/// last response from `at` on, `>`, the status, and the length of the body.
+struct Relay {
+    /// With `X` in place of the text.
+    request: &'static str,
+    length: usize,
+    at: usize,
+    /// As a script sees it.
+    status: &'static str,
+}
+
+impl Relay {
+    fn plugins(&self) -> Vec<PluginConfig> {
+        let (from, to) = (self.at, self.at + 5);
+        let request = |text| self.request.replace("X", text);
+        let colons = |text| request(text).replace(" =", ":");
+        let lua = format!(
+            "local text = 'first'
+            function generate() return {{ {} }} end
+            function response_config() return {{ body = true }} end
+            function on_response(r)
+                text = '<' .. r.body:sub({from} + 1, {to}) .. '>' .. (r.status or 'none') .. ' ' .. #r.body
+            end",
+            request("text")
+        );
+        let rhai = format!(
+            "let text = \"first\";
+            fn generate(ctx) {{ #{{ {} }} }}
+            fn response_config() {{ #{{ body: \"bytes\" }} }}
+            fn on_response(r) {{
+                let status = if r.status == () {{ \"none\" }} else {{ r.status }};
+                text = \"<\" + r.body.extract({from}, 5).as_string() + \">\" + status + \" \" + r.body.len();
+            }}",
+            colons("text")
+        );
+        let mut plugins = vec![
+            plugin(PluginType::Lua, lua),
+            plugin(PluginType::Rhai, rhai),
+            plugin(PluginType::Wasm, self.wasm()),
+        ];
+        if cfg!(feature = "v8") {
+            let js = format!(
+                "let text = 'first';
+                function generate() {{ return {{ {} }}; }}
+                function response_config() {{ return {{ body: 'bytes' }}; }}
+                function on_response(r) {{
+                    const part = String.fromCharCode(...r.body.slice({from}, {to}));
+                    text = `<${{part}}>${{r.status ?? 'none'}} ${{r.body.length}}`;
+                }}",
+                colons("text")
+            );
+            plugins.push(plugin(PluginType::Js, js));
+        }
+        plugins.into_iter().flatten().collect()
+    }
+
+    /// The encoding of a response that is not an error: 40 bytes, no error, no
+    /// headers, a body, its length, and the body itself. That of a request
+    /// begins with the length of the text.
+    fn wasm(&self) -> String {
+        let (length, from) = (self.length, 4096 + 44 + self.at);
+        let status = self.status.parse().unwrap_or(0);
+        let last = from + 4;
+        format!(
+            r#"(module
+                (memory (export "memory") 2)
+                (data (i32.const 1024) "\05first")
+                (func (export "get_input_buf_ptr") (result i32) i32.const 4096)
+                (func (export "get_output_buf_ptr") (result i32) i32.const 1024)
+                (func (export "init") (param i32) (result i32) i32.const 0)
+                (func (export "update_targets") (param i32) (result i32) i32.const 0)
+                (func (export "generate") (param i32) (result i32)
+                    (i32.add (i32.const 1) (i32.load8_u (i32.const 1024))))
+                (func (export "response_config") (result i32) i32.const 2)
+                (func (export "on_response") (param i32) (result i32)
+                    (if (i32.ne (i32.load8_u (i32.const 4138)) (i32.const 1)) (then unreachable))
+                    (if (i32.ne (i32.load8_u (i32.const 4139)) (i32.const {length})) (then unreachable))
+                    (if (i32.ne (i32.load16_u (i32.const 4104)) (i32.const {status})) (then unreachable))
+                    (i32.store8 (i32.const 1024) (i32.const 6))
+                    (i32.store8 (i32.const 1025) (i32.const 60))
+                    (i32.store (i32.const 1026) (i32.load (i32.const {from})))
+                    (i32.store8 (i32.const 1030) (i32.load8_u (i32.const {last})))
+                    i32.const 0))"#
+        )
+    }
+}
+
+/// Otherwise a plugin would wait for them in vain.
+#[test]
+fn bodies_that_never_come_are_refused() {
+    let tcp = |mode, expect_response, size| {
+        ProtocolConfig::Tcp(TcpProtocolConfig {
+            mode,
+            expect_response,
+            response_size: ValueDistribution::Fixed(size),
+            ..Default::default()
+        })
+    };
+    let udp = ProtocolConfig::Udp(UdpProtocolConfig {
+        expect_response: false,
+        ..Default::default()
+    });
+    for (protocol, expected) in [
+        (tcp(TcpTestMode::Echo, false, 0), "nothing waits for them"),
+        (tcp(TcpTestMode::Sink, true, 0), "in sink mode"),
+        (tcp(TcpTestMode::Source, true, 100), "in source mode"),
+        (tcp(TcpTestMode::Bidir, true, 100), "in bidir mode"),
+        (tcp(TcpTestMode::RR, true, 0), "response size of 0"),
+        (udp, "nothing waits for them"),
+    ] {
+        let scheme = match protocol {
+            ProtocolConfig::Udp(_) => "udp",
+            _ => "tcp",
+        };
+        let asking = |what: &str| TestConfig {
+            plugin: plugin(
+                PluginType::Lua,
+                format!(
+                    "function generate() return {{ payload = 'x' }} end
+                    function on_response() end
+                    function response_config() return {{ {what} }} end"
+                ),
+            ),
+            ..config(&[format!("{scheme}://127.0.0.1:9")], Some(protocol.clone()))
+        };
+        rejects(asking("body = true"), expected);
+        prepare(asking("headers = true")).map(drop).unwrap();
+    }
+}
+
 /// A guest that always returns `output`.
 fn wasm_module(output: &[u8]) -> String {
     let data: String = output.iter().map(|b| format!("\\{b:02x}")).collect();
@@ -495,7 +722,7 @@ fn generator_errors_count_towards_the_error_limit() {
     let result = run(
         TestConfig {
             duration: Duration::from_secs(60),
-            autostop_threshold: Some(5),
+            max_errors: Some(5),
             plugin: plugin(PluginType::Lua, script),
             ..config(&[url(&server, "http")], None)
         },
@@ -563,7 +790,7 @@ fn a_plugin_that_exceeds_a_limit_only_loses_that_request() {
     ));
     for mut plugin in plugins {
         let before = server.requests().len() as u64;
-        plugin.as_mut().unwrap().limits.call_timeout_ms = 50;
+        plugin.as_mut().unwrap().limits.call_timeout = Duration::from_millis(50);
         let kind = plugin.as_ref().unwrap().plugin_type;
         let result = run(
             TestConfig {
@@ -606,7 +833,7 @@ fn a_plugin_that_never_finishes_loading_fails_the_start() {
         (PluginType::Js, "while (true) {}".to_string()),
     ] {
         let mut plugin = plugin(plugin_type, source);
-        plugin.as_mut().unwrap().limits.load_timeout_ms = 100;
+        plugin.as_mut().unwrap().limits.load_timeout = Duration::from_millis(100);
         let bad = TestConfig {
             plugin,
             ..config(&["http://127.0.0.1:9".into()], None)
@@ -649,7 +876,7 @@ fn a_test_can_be_stopped_while_its_plugin_hangs() {
         .commands(command_rx)
         .on_progress(move |_| drop(command_tx.send(WorkerCommand::Stop)));
     let mut plugin = plugin(PluginType::Lua, "function generate() while true do end end");
-    plugin.as_mut().unwrap().limits.call_timeout_ms = 300;
+    plugin.as_mut().unwrap().limits.call_timeout = Duration::from_millis(300);
     let started = Instant::now();
     let result = run(
         TestConfig {
@@ -686,7 +913,7 @@ fn a_test_can_be_stopped_while_its_plugin_hangs() {
 fn a_test_waits_for_the_longest_call_of_its_plugin() {
     let _alone = alone();
     let mut plugin = plugin(PluginType::Lua, "function generate() while true do end end");
-    plugin.as_mut().unwrap().limits.call_timeout_ms = 8_000;
+    plugin.as_mut().unwrap().limits.call_timeout = Duration::from_millis(8_000);
     let error = run(
         TestConfig {
             duration: Duration::from_secs(1),
@@ -846,7 +1073,7 @@ fn an_event_log_is_never_written_over() {
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let test = prepare(TestConfig {
-        num_cores: 2,
+        cores: 2,
         event_log: Some(EventLogOutput {
             output_dir: dir.path().to_str().unwrap().into(),
             sample_rate: 1.0,
@@ -875,9 +1102,9 @@ fn a_test_that_does_not_start_leaves_no_files() {
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let test = TestConfig {
-        num_cores: 2,
+        cores: 2,
         rate: serde_json::from_str(
-            r#"{"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}}"#,
+            r#"{"type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}"#,
         )
         .unwrap(),
         control_trace: Some(dir.path().join("trace").to_str().unwrap().into()),
@@ -930,7 +1157,7 @@ fn a_test_that_is_stopped_after_its_start_keeps_its_log() {
         let test = TestConfig {
             duration: Duration::from_secs(60),
             rate: serde_json::from_str(
-                r#"{"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}}"#,
+                r#"{"type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}"#,
             )
             .unwrap(),
             control_trace: Some(trace.to_str().unwrap().into()),
@@ -964,7 +1191,7 @@ fn event_log_marks_the_requests_of_the_warmup() {
     let dir = tempfile::tempdir().unwrap();
     let result = run_clean(TestConfig {
         duration: Duration::from_secs(2),
-        warmup_duration: Some(Duration::from_secs(1)),
+        warmup: Some(Duration::from_secs(1)),
         event_log: Some(EventLogOutput {
             output_dir: dir.path().to_str().unwrap().into(),
             sample_rate: 1.0,
@@ -996,7 +1223,7 @@ fn event_log_uses_the_configured_error_threshold() {
     for (threshold, is_error) in [(200, true), (201, false)] {
         let dir = tempfile::tempdir().unwrap();
         let test = TestConfig {
-            error_status_threshold: threshold,
+            error_threshold: threshold,
             event_log: Some(EventLogOutput {
                 output_dir: dir.path().to_str().unwrap().into(),
                 sample_rate: 1.0,
@@ -1024,7 +1251,7 @@ fn event_log_uses_the_configured_error_threshold() {
 #[test]
 fn http_targets_may_need_normalization() {
     let _alone = alone();
-    for bandwidth_limit_bps in [None, Some(1_000_000_000)] {
+    for bandwidth in [None, Some(1_000_000_000)] {
         let server = recording::http();
         // Full-width digits, which mean 127.
         let target = format!(
@@ -1032,7 +1259,7 @@ fn http_targets_may_need_normalization() {
             server.addr.port()
         );
         run_clean(TestConfig {
-            bandwidth_limit_bps,
+            bandwidth,
             ..config(&[target], None)
         });
         assert!(!server.requests().is_empty());
@@ -1167,19 +1394,16 @@ fn the_http_error_threshold_does_not_apply_to_other_protocols() {
         domains: vec!["a.example".into()],
         ..Default::default()
     };
-    let config = |error_status_threshold| TestConfig {
-        error_status_threshold,
+    let config = |error_threshold| TestConfig {
+        error_threshold,
         ..config(
             std::slice::from_ref(&target),
             Some(ProtocolConfig::Dns(options.clone())),
         )
     };
-    run_clean(config(TestConfig::default().error_status_threshold));
+    run_clean(config(TestConfig::default().error_threshold));
     // It would look as if this made an error of that answer.
-    rejects(
-        config(3),
-        "error_status_threshold is only supported for HTTP",
-    );
+    rejects(config(3), "error_threshold is only supported for HTTP");
 }
 
 /// The rate controller has to tell a target that hangs from an idle one.
@@ -1224,7 +1448,7 @@ fn a_result_tells_which_limits_of_the_machine_mattered() {
     let server = recording::http();
     let mut config = config(&[format!("http://{}/", server.addr)], None);
     config.duration = Duration::from_secs(60);
-    config.connections.max_connections_per_core = Some(20);
+    config.connections.max_connections = Some(20);
     let load = config.planned_load();
     let test = prepare_on(&Machine::at(kernel.path(), None), config, load).unwrap();
     let before = test.warnings().to_vec();

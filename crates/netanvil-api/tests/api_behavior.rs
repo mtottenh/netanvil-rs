@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use netanvil_api::{ControlServer, SharedState, TestSide};
 use netanvil_core::{GenericTestBuilder, HealthCounters, WorkerCommand};
 use netanvil_http::HttpExecutor;
-use netanvil_types::{ConnectionConfig, HoldCommand, RateConfig, RequestExecutor, TestConfig};
+use netanvil_types::{HoldCommand, RateConfig, RequestExecutor, TestConfig};
 
 // ---------------------------------------------------------------------------
 // Test HTTP server (target for load test)
@@ -126,17 +126,15 @@ fn with_api_test(
         targets: vec![format!("http://{}/", target_addr)],
         duration,
         rate: RateConfig::Static { rps },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };
 
     // As the CLI does.
     shared_state.set_test(&config);
+    shared_state.set_target_changes(netanvil_types::target::TargetChanges::Taken);
     let progress_state = shared_state.clone();
     let _ = connected(http_test(config), test)
         .on_progress(move |update| progress_state.update_from_progress(update))
@@ -440,12 +438,12 @@ fn the_coordinator_gets_the_parameters_of_an_action() {
         response_tx.send(Ok(serde_json::json!("done"))).unwrap();
         (action, params)
     });
-    let body = r#"{"kp": 1.5, "action": "set_gains", "ki": [2]}"#;
+    let body = r#"{"kp": 1.5, "action": "set_gains", "ki_per_s": [2]}"#;
     let (status, answer) = request(&addr, "PUT", "/controller", body);
     assert_eq!((status, answer), (200, serde_json::json!("done")));
     let (action, params) = coordinator.join().unwrap();
     assert_eq!(action, "set_gains");
-    assert_eq!(params, serde_json::json!({"kp": 1.5, "ki": [2]}));
+    assert_eq!(params, serde_json::json!({"kp": 1.5, "ki_per_s": [2]}));
     let (status, answer) = request(&addr, "PUT", "/controller", r#"{"kp": 1.5}"#);
     assert_eq!(status, 400);
     assert!(answer["error"].as_str().unwrap().contains("`action`"));
@@ -464,11 +462,8 @@ fn post_stop_terminates_test_early() {
         targets: vec![format!("http://{}/", target)],
         duration: Duration::from_secs(60), // long test
         rate: RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };

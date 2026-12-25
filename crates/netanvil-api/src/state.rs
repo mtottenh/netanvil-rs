@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use netanvil_core::{progress, ProgressUpdate, TestResult};
 use netanvil_proto::{MetricsView, TestStatus};
+use netanvil_types::target::TargetChanges;
 use netanvil_types::{Protocol, TestConfig};
 
 /// Shared state between the coordinator and HTTP server.
@@ -26,6 +27,8 @@ struct SharedStateInner {
     pub protocol: Option<Protocol>,
     /// How long the body of each of its requests is, if that is fixed.
     pub body_length: Option<usize>,
+    /// Whether it takes new targets. Missing until its generators are known.
+    pub target_changes: Option<TargetChanges>,
     /// It sends no more requests, or has been told to stop.
     pub is_ending: bool,
     /// Somebody has asked it to stop, before its end or after.
@@ -55,6 +58,17 @@ impl SharedState {
         let mut inner = self.inner.lock().unwrap();
         inner.protocol = Some(config.protocol_kind());
         inner.body_length = config.body_length();
+        inner.target_changes = None;
+    }
+
+    /// Set whether the test takes new targets, as soon as it is prepared.
+    pub fn set_target_changes(&self, changes: TargetChanges) {
+        self.inner.lock().unwrap().target_changes = Some(changes);
+    }
+
+    /// `None` until it is set.
+    pub fn target_changes(&self) -> Option<TargetChanges> {
+        self.inner.lock().unwrap().target_changes.clone()
     }
 
     /// The length of the body of each request of the running test, or `None` if

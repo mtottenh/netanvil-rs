@@ -14,8 +14,9 @@ use netanvil_metrics::{
 };
 use netanvil_topology::{pin_current_thread, CpuId};
 use netanvil_types::{
-    EventRecorder, MetricsSnapshot, NetAnvilError, NoopEventRecorder, Placement, RateConfig,
-    RequestExecutor, RequestScheduler, Result, SchedulerConfig, TestConfig,
+    ConstraintConfig, EventRecorder, GainsConfig, MetricsSnapshot, NetAnvilError,
+    NoopEventRecorder, Placement, PluginLimits, RateConfig, RequestExecutor, RequestScheduler,
+    Result, SchedulerConfig, TestConfig,
 };
 
 use crate::breaks::{self, Breaks};
@@ -62,6 +63,9 @@ pub struct TestOptions {
     pub on_progress: Option<crate::ProgressCallback>,
     /// Commands for mid-test control (HTTP API, distributed leader).
     pub external_commands: Option<flume::Receiver<WorkerCommand>>,
+    /// These commands do nothing but end the test, so its rate is never above that
+    /// of the configuration.
+    pub only_stops: bool,
     /// Push-based signals, read each coordinator tick. They override polled
     /// signals (from config) with the same key.
     pub pushed_signal_source: Option<crate::SignalSourceFn>,
@@ -169,6 +173,14 @@ where
         self
     }
 
+    /// Like [`external_commands`](Self::external_commands), for commands that only
+    /// end the test. Limits that depend on the rate are then those of a test
+    /// without commands.
+    pub fn stop_commands(mut self, rx: flume::Receiver<WorkerCommand>) -> Self {
+        self.options.only_stops = true;
+        self.external_commands(rx)
+    }
+
     /// Set a push-based signal source. Read each coordinator tick.
     /// Pushed signals override polled signals (from config) with the same key.
     /// Typically wired to `SharedState::pushed_signals()` for `PUT /signal`.
@@ -241,6 +253,7 @@ where
         let TestOptions {
             on_progress,
             external_commands,
+            only_stops,
             pushed_signal_source,
             event_recorder_factory,
             open_event_recorders,
@@ -255,7 +268,7 @@ where
         // Declared early, to be removed last if the test does not start.
         let new_trace;
         let keep_event_records;
-        let plan = Plan::new(&config, external_commands.is_some())?;
+        let plan = Plan::new(&config, external_commands.is_some() && !only_stops)?;
         if let Some(callback) = on_layout {
             callback(plan.layout());
         }
@@ -439,6 +452,8 @@ struct Plan {
     warmup: Duration,
     /// Per worker, `None` = unlimited.
     in_flight_limit: Option<usize>,
+    /// How many bytes of responses can wait for the plugin of each worker.
+    max_response_bytes: usize,
     /// Whether workers that have a CPU of their own may spin.
     spin: bool,
 }
@@ -454,16 +469,15 @@ impl Plan {
         let control_interval = config.control_interval;
         warn_if_too_short_for_adaptive(config);
 
-        let num_workers = placement::worker_count(config.num_cores);
+        let num_workers = placement::worker_count(config.cores);
         let cpus = Arc::new(CpuClaim::new(num_workers)?);
         tracing::info!("{}", cpus.describe());
 
         let rate_ceiling = (!rate_can_be_overridden).then(|| config.rate_ceiling());
-        let in_flight_limit = config.connections.max_in_flight_per_core.resolve(
-            rate_ceiling,
-            config.request_timeout(),
-            num_workers,
-        );
+        let in_flight_limit =
+            config
+                .max_in_flight
+                .resolve(rate_ceiling, config.request_timeout(), num_workers);
 
         Ok(Self {
             cpus,
@@ -473,6 +487,12 @@ impl Plan {
             drain_timeout: config.effective_drain_timeout(),
             warmup: planned_warmup(config)?,
             in_flight_limit,
+            // They take as much again as the plugin itself, at most.
+            max_response_bytes: config
+                .plugin
+                .as_ref()
+                .map_or(PluginLimits::default(), |plugin| plugin.limits)
+                .memory_bytes(),
             // The kernel stops all threads if they use more than the quota.
             spin: config.spin
                 && crate::isolation::cpu_quota().is_none_or(|cpus| cpus > num_workers),
@@ -497,7 +517,7 @@ impl Plan {
 }
 
 fn planned_warmup(config: &TestConfig) -> Result<Duration> {
-    let warmup = config.warmup_duration.unwrap_or_default();
+    let warmup = config.warmup.unwrap_or_default();
     if !warmup.is_zero() && warmup >= config.duration {
         return Err(NetAnvilError::Config(format!(
             "warmup of {warmup:?} leaves nothing to measure in a test of {:?}",
@@ -515,25 +535,41 @@ fn planned_warmup(config: &TestConfig) -> Result<Duration> {
     Ok(warmup)
 }
 
-/// Slow-start consumes about half the test. Autotuning looks at the starting
-/// point and at the response for 12 s each, or for at least 5 ticks.
 fn warn_if_too_short_for_adaptive(config: &TestConfig) {
-    if !matches!(config.rate, RateConfig::Adaptive { .. }) {
-        return;
+    if let Some(steady_state) = too_little_steady_state(config) {
+        tracing::warn!(
+            duration_secs = config.duration.as_secs_f64(),
+            control_interval_secs = config.control_interval.as_secs_f64(),
+            steady_state_secs = steady_state,
+            "the test may be too short: the gains of its setpoints are tuned first, and then \
+             the rate has to settle; consider a longer duration, a shorter control interval \
+             (minimum 1s), or gains of your own"
+        );
+    }
+}
+
+/// How many seconds of the test are left when a setpoint has been reached, if
+/// that is less than a quarter of them.
+///
+/// Slow-start consumes about half the test. Autotuning looks at the starting
+/// point and at the response for 12 s each, or for at least 5 ticks. Limits need
+/// no tuning, and hold from the first tick on.
+fn too_little_steady_state(config: &TestConfig) -> Option<f64> {
+    let RateConfig::Adaptive { constraints, .. } = &config.rate else {
+        return None;
+    };
+    let is_tuned = |constraint: &ConstraintConfig| match constraint {
+        ConstraintConfig::Setpoint(setpoint) => matches!(setpoint.gains, GainsConfig::Auto { .. }),
+        ConstraintConfig::Threshold(_) => false,
+    };
+    if !constraints.iter().any(is_tuned) {
+        return None;
     }
     let duration = config.duration.as_secs_f64();
     let control_interval = config.control_interval.as_secs_f64();
     let exploration = (10.0 * control_interval).max(24.0);
     let steady_state = duration / 2.0 - exploration;
-    if steady_state < duration * 0.25 {
-        tracing::warn!(
-            duration_secs = duration,
-            control_interval_secs = control_interval,
-            steady_state_secs = steady_state.max(0.0),
-            "test may be too short for PID to reach steady state; \
-             consider increasing duration or reducing control_interval (minimum 1s)"
-        );
-    }
+    (steady_state < duration * 0.25).then_some(steady_state.max(0.0))
 }
 
 /// The schedulers of `num_workers` workers with a rate of `rps` altogether.
@@ -665,6 +701,7 @@ where
             drain_timeout: plan.drain_timeout,
             permit: permit.cloned(),
             spin: plan.spin && cpu.is_some(),
+            max_response_bytes: plan.max_response_bytes,
             ready_tx: Some(events_tx.clone()),
         };
         let pipeline = pipeline.clone();
@@ -796,9 +833,9 @@ where
         let new_collector = || {
             let packet_source = executor.packet_counter_source().unwrap_or_default();
             let mut collector = HdrMetricsCollector::with_packet_source(
-                config.error_status_threshold,
+                config.error_threshold,
                 config.tracked_response_headers.clone(),
-                config.md5_check_enabled,
+                config.check_md5,
                 config.response_signal_headers.clone(),
                 packet_source,
             );
@@ -811,7 +848,7 @@ where
         let metrics = WorkerMetrics {
             measured: new_collector(),
             warmup: config
-                .warmup_duration
+                .warmup
                 .filter(|warmup| !warmup.is_zero())
                 .map(|_| new_collector()),
         };
@@ -1025,6 +1062,40 @@ fn configure_coordinator(coordinator: &mut Coordinator, config: &TestConfig) {
 mod tests {
     use super::*;
 
+    /// Nothing is tuned for limits.
+    #[test]
+    fn only_setpoints_with_tuned_gains_need_a_long_test() {
+        let setpoint = |gains: &str| {
+            format!(
+                r#"{{ "type": "Setpoint", "id": "a", "metric": "LatencyP99",
+                     "target": 50.0, "gains": {gains} }}"#
+            )
+        };
+        let limit = r#"{ "type": "Threshold", "id": "b", "metric": "LatencyP99",
+                         "threshold": 50.0 }"#;
+        let tuned = setpoint(r#"{ "autotune_duration": "3s", "smoothing": 0.3 }"#);
+        let manual = setpoint(r#"{ "kp": 0.1, "ki_per_s": 0.01, "kd_s": 0.0 }"#);
+        for (constraints, secs, is_short) in [
+            (limit.to_string(), 30, false),
+            (manual, 30, false),
+            (tuned.clone(), 30, true),
+            (format!("{limit}, {tuned}"), 30, true),
+            (tuned, 600, false),
+        ] {
+            let rate = format!(
+                r#"{{ "type": "Adaptive", "bounds": {{ "min_rps": 1.0, "max_rps": 100.0 }},
+                     "constraints": [{constraints}] }}"#
+            );
+            let config = TestConfig {
+                rate: serde_json::from_str(&rate).unwrap_or_else(|e| panic!("{e}: {rate}")),
+                duration: Duration::from_secs(secs),
+                ..Default::default()
+            };
+            let found = too_little_steady_state(&config);
+            assert_eq!(found.is_some(), is_short, "{secs} s: {rate}");
+        }
+    }
+
     /// Without them, the kernel stops the thread for 50 ms at a time.
     #[test]
     #[cfg(target_os = "linux")]
@@ -1119,6 +1190,23 @@ mod tests {
     };
 
     #[test]
+    fn as_many_bytes_can_wait_for_a_plugin_as_it_can_use() {
+        let mut config = TestConfig {
+            plugin: Some(netanvil_types::PluginConfig {
+                plugin_type: netanvil_types::PluginType::Lua,
+                source: Vec::new(),
+                limits: Default::default(),
+            }),
+            ..Default::default()
+        };
+        for memory_mb in [16, 300] {
+            config.plugin.as_mut().unwrap().limits.memory_mb = memory_mb;
+            let plan = Plan::new(&config, false).unwrap();
+            assert_eq!(plan.max_response_bytes, (memory_mb as usize) << 20);
+        }
+    }
+
+    #[test]
     fn a_rate_that_can_be_overridden_does_not_lower_the_in_flight_limit() {
         let config = TestConfig::default(); // 100 rps
         let limit = |external| Plan::new(&config, external).unwrap().in_flight_limit;
@@ -1205,7 +1293,7 @@ mod tests {
     fn workers_end_if_the_timer_cannot_be_prepared() {
         for hangs in [false, true] {
             let config = TestConfig {
-                num_cores: 2,
+                cores: 2,
                 ..Default::default()
             };
             let plan = Plan::new(&config, false).unwrap();

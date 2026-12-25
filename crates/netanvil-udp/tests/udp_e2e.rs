@@ -14,8 +14,8 @@ fn test_udp_echo() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -54,8 +54,8 @@ fn test_udp_fire_and_forget() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 100.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -90,12 +90,9 @@ fn test_udp_no_server_timeout() {
         targets: vec!["127.0.0.1:1".to_string()],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 10.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
-        connections: netanvil_types::ConnectionConfig {
-            request_timeout: Some(Duration::from_millis(200)),
-            ..Default::default()
-        },
+        cores: 1,
+        error_threshold: 0,
+        timeout: Some(Duration::from_millis(200)),
         ..Default::default()
     };
 

@@ -46,6 +46,9 @@ pub struct RedisConfig {
     /// Larger replies are an error.
     pub max_response_bytes: usize,
     pub connect: ConnectOptions,
+    /// Put replies into the results, as they are on the wire. Costs a copy of
+    /// each.
+    pub keep_response_bodies: bool,
 }
 
 impl Default for RedisConfig {
@@ -60,6 +63,7 @@ impl Default for RedisConfig {
             policy: ConnectionPolicy::KeepAlive,
             max_response_bytes: 64 * 1024 * 1024,
             connect: ConnectOptions::default(),
+            keep_response_bodies: false,
         }
     }
 }
@@ -99,19 +103,20 @@ struct Replies {
 }
 
 impl Replies {
-    /// Read the next one. `arrived` is called with
-    /// its first byte.
+    /// Read the next one. `arrived` is called with its first byte, and `raw`
+    /// gets to see it as it is on the wire.
     async fn next<S: AsyncRead>(
         &mut self,
         stream: &mut S,
         max_bytes: usize,
         arrived: impl FnOnce(),
+        raw: impl FnMut(&[u8]),
     ) -> io::Result<RespValue> {
         if self.reader.buffered().is_empty() {
             self.reader.fill(stream, self.last_len).await?;
         }
         arrived();
-        let (reply, len) = resp::read_outcome(stream, &mut self.reader, max_bytes).await?;
+        let (reply, len) = resp::read_outcome(stream, &mut self.reader, max_bytes, raw).await?;
         self.last_len = len;
         Ok(reply)
     }
@@ -280,8 +285,20 @@ impl RedisExecutor {
                 attempt.first_byte();
             }
         };
-        let reply = conn.replies.next(&mut stream, max, arrived).await;
-        reply.map_err(|e| classify_io("read", e))
+        // Not for commands that nobody asked for.
+        let keeps = attempt.filter(|_| self.config.keep_response_bodies);
+        let mut body = keeps.map(|attempt| (attempt, Vec::new()));
+        let raw = |part: &[u8]| {
+            if let Some((_, body)) = &mut body {
+                body.extend_from_slice(part);
+            }
+        };
+        let reply = conn.replies.next(&mut stream, max, arrived, raw).await;
+        let reply = reply.map_err(|e| classify_io("read", e))?;
+        if let Some((attempt, body)) = body {
+            attempt.body(body);
+        }
+        Ok(reply)
     }
 }
 
@@ -318,7 +335,7 @@ mod tests {
                 reads: 0,
             };
             let mut arrived = 0;
-            let next = replies.next(&mut stream, 1 << 20, || arrived += 1);
+            let next = replies.next(&mut stream, 1 << 20, || arrived += 1, |_| ());
             let value = next.await.unwrap();
             assert_eq!(value, RespValue::BulkString(Some(vec![])));
             assert_eq!((replies.last_len, arrived), (reply.len(), 1));

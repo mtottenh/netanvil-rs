@@ -133,6 +133,8 @@ const THREADS_ARE_NEWS: u32 = 2;
 const FIGURES_ARE_NEWS: Duration = Duration::from_millis(2_500);
 /// Changes of its share that are kept. A report is about a few seconds.
 const CHANGES: usize = 100;
+/// Tests that are over, but still watched. More than one if the next one ends at once.
+const EARLIER: usize = 4;
 /// Whoever has not asked for that long does not watch any more.
 const INTEREST: Duration = Duration::from_secs(10);
 /// Agents that get ready or come to an end are asked much more often than that.
@@ -154,6 +156,8 @@ struct Inner {
     /// Of this process.
     log: Arc<Log>,
     test: Option<Test>,
+    /// Those before, until everybody who watches them knows how they ended.
+    earlier: Vec<Test>,
 }
 
 struct Test {
@@ -173,8 +177,9 @@ struct Test {
     held: Option<f64>,
     /// Response and service time of the whole test, from the latest reports.
     latencies: [Quantiles; 2],
-    /// The last line of the log before this test.
+    /// The last line of the log before this test, and of this test if that is over.
     before: u64,
+    last_line: Option<u64>,
     /// When somebody asked the last time.
     asked: Option<Instant>,
     agents: HashMap<String, Agent>,
@@ -268,7 +273,11 @@ fn is_recent(time: Option<Instant>, limit: Duration) -> bool {
 impl Live {
     /// `log` is what this process says. What agents say is added to it.
     pub fn new(log: Arc<Log>) -> Self {
-        Self(Arc::new(Mutex::new(Inner { log, test: None })))
+        Self(Arc::new(Mutex::new(Inner {
+            log,
+            test: None,
+            earlier: Vec::new(),
+        })))
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -280,10 +289,16 @@ impl Live {
         inner.test.as_mut().map(|test| change(test, &inner.log))
     }
 
-    /// A test is about to run. What is known about the last one is forgotten. `has_name`
-    /// says whether anybody knows it by its ID.
+    /// A test is about to run. What is known about the last one is forgotten, once whoever
+    /// watches it knows its end. `has_name` says whether anybody knows it by its ID.
     pub(crate) fn begin(&self, id: &TestId, has_name: bool, config: &TestConfig) {
         let mut inner = self.lock();
+        let last_line = inner.log.last();
+        if let Some(test) = inner.test.take() {
+            let last_line = Some(last_line);
+            inner.earlier.push(Test { last_line, ..test });
+        }
+        inner.forget_earlier();
         let mut about = About::new(config, has_name.then(|| id.0.clone()), true);
         let heartbeats = heartbeats_per_interval(config.control_interval);
         about.interval = about.interval.map(|secs| secs / f64::from(heartbeats));
@@ -299,7 +314,8 @@ impl Live {
             control: None,
             held: None,
             latencies: Default::default(),
-            before: inner.log.last(),
+            before: last_line,
+            last_line: None,
             asked: None,
             agents: HashMap::new(),
         });
@@ -374,22 +390,34 @@ impl Live {
 
     /// How the agents are. With a heartbeat, there are new figures.
     pub(crate) fn tell(&self, agents: &[Seen<'_>], is_heartbeat: bool) {
-        self.with_test(|test, _| test.tell(agents, is_heartbeat));
+        let mut inner = self.lock();
+        inner.forget_earlier();
+        if let Some(test) = &mut inner.test {
+            test.tell(agents, is_heartbeat);
+        }
     }
 
     /// The test is over, in whatever way, with these results. It can still be looked at
-    /// until the next one begins.
+    /// until the next one begins, and a little longer by whoever does so then.
     pub(crate) fn end(&self, results: &[NodeOutcome]) {
         self.with_test(|test, _| test.end(results));
     }
 
-    /// What is new about this test. Nothing if it is not the latest one.
+    /// What is new about this test. Nothing if it is not known any more.
     pub(crate) fn look(&self, id: &TestId, question: &Question) -> News {
         let inner = &mut *self.lock();
-        match &mut inner.test {
-            Some(test) if test.id == *id => test.look(&inner.log, question),
-            _ => News::default(),
-        }
+        let mut known = inner.test.iter_mut().chain(&mut inner.earlier);
+        let test = known.find(|test| test.id == *id);
+        test.map_or(News::default(), |test| test.look(&inner.log, question))
+    }
+}
+
+impl Inner {
+    /// Tests that are over, and that nobody looks at.
+    fn forget_earlier(&mut self) {
+        self.earlier.retain(Test::is_watched);
+        let too_many = self.earlier.len().saturating_sub(EARLIER);
+        self.earlier.drain(..too_many);
     }
 }
 
@@ -670,8 +698,10 @@ impl Test {
         };
         let lines = question.lines_after;
         let lines = lines.map(|after| log.after(after.max(self.before), LINE_BYTES));
-        let lines = lines.unwrap_or_default();
-        let is_last = lines.last().is_none_or(|line| line.number >= log.last());
+        let mut lines = lines.unwrap_or_default();
+        let last_line = self.last_line.unwrap_or(log.last());
+        let is_last = lines.last().is_none_or(|line| line.number >= last_line);
+        lines.retain(|line| line.number <= last_line);
         let (number, about) = &self.about;
         News {
             about: (*number != question.about).then(|| (*number, about.clone())),
@@ -986,9 +1016,73 @@ mod tests {
 
         // The next test begins with nothing.
         begin(&live, "t-2");
-        assert_eq!(live.look(&id(), &Question::default()), News::default());
         let news = live.look(&TestId("t-2".into()), &Question::default());
         assert!(news.about.is_some() && news.snapshots.is_empty());
+    }
+
+    /// Another test can begin in the same moment, before anybody has asked again.
+    #[tokio::test(start_paused = true)]
+    async fn whoever_watches_a_test_sees_its_end() {
+        let live = Live::new(Arc::new(Log::new(100)));
+        let say = |text: &str| live.lock().log.write(Level::Info, None, text.into());
+        let look = |id: &str, after| {
+            let question = Question {
+                after,
+                lines_after: Some(0),
+                ..Default::default()
+            };
+            let news = live.look(&TestId(id.into()), &question);
+            let texts = news.lines.iter().map(|line| line.text.clone());
+            (texts.collect::<Vec<_>>(), news)
+        };
+        begin(&live, "a");
+        let mut agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        agents.report(0, 100, 10);
+        agents.report(1, 100, 10);
+        agents.heartbeat(&live);
+        say("of a");
+        let (_, news) = look("a", 0);
+        let seen = news.snapshots.last().unwrap().number;
+        // Until it is asked again, a lot happens. Nobody has seen the second test.
+        agents.report(0, 100, 10);
+        agents.report(1, 100, 10);
+        agents.heartbeat(&live);
+        live.load_ends();
+        live.end(&[]);
+        say("the last of a");
+        for id in ["b", "c"] {
+            begin(&live, id);
+            say(&format!("of {id}"));
+        }
+        let (lines, news) = look("a", seen);
+        let phases: Vec<_> = news.snapshots.iter().map(|now| now.phase).collect();
+        assert_eq!(phases, [Phase::Warmup, Phase::Finished]);
+        assert_eq!(
+            (lines, news.more),
+            (vec!["of a".into(), "the last of a".into()], false)
+        );
+        assert_eq!(look("b", 0).1, News::default());
+        assert_eq!(look("c", 0).0, ["of c"]);
+
+        // It is there for whoever looks at it, and not for longer.
+        let mut agents = Agents::new(State::Preparing);
+        for _ in 0..3 {
+            tokio::time::advance(INTEREST * 2 / 3).await;
+            agents.tell(&live);
+            assert_eq!(look("a", 0).1.snapshots.len(), 3);
+        }
+        tokio::time::advance(INTEREST).await;
+        agents.enter(State::Running);
+        agents.tell(&live);
+        assert_eq!(look("a", 0).1, News::default());
+        // Whoever submits many tests must not fill the memory.
+        for id in 0..20 {
+            begin(&live, &id.to_string());
+            look(&id.to_string(), 0);
+        }
+        assert_eq!(live.lock().earlier.len(), EARLIER);
+        assert_eq!(live.lock().earlier[0].id.0, "15");
     }
 
     /// Otherwise all would look fine until it counts as lost.

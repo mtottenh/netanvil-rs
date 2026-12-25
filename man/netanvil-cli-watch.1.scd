@@ -38,8 +38,9 @@ been nothing new, and tries again until you leave.
 	The test to look at. Default: the one that runs, or else the next one.
 
 	This waits for a test that has not begun yet. One that is over can be looked at
-	until the next one begins or the daemon ends. *POST /tests* answers with the ID
-	of the test, and *GET /tests* lists all of them.
+	until the next one begins or the daemon ends. Whoever looks at it already sees
+	its end in any case. *POST /tests* answers with the ID of the test, and *GET
+	/tests* lists all of them.
 
 *--certs* _DIR_
 	Directory with your certificate, such as _viewer.crt_, its key _viewer.key_, and

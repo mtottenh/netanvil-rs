@@ -1538,8 +1538,11 @@ refused. Only the agent that somebody looks at has all of its threads in there, 
 others those in trouble. An answer has at most about half a megabyte, or one snapshot
 if that is larger, and the rest comes with the next one. Whoever may read tests may
 read this, too, except for [what is hidden](#services-and-permissions) from them.
-Lines about the clients of a service, with its audit log, are not in there for
-anybody: whoever runs a daemon or an agent finds them in its own log.
+Lines about who uses a service, with its audit log, and about the other tests of a
+leader daemon are not in there for anybody: whoever runs a daemon or an agent finds
+them in its own log. A test that is over can be looked at until the next one begins.
+Whoever looks at it then sees the rest of it: it goes when they have not asked for 10
+seconds.
 
 `watch` asks once a second over one connection. A stream would make the figures at
 most a second younger, and need more on both sides: what to leave out for a slow

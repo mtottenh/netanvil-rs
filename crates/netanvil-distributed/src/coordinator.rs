@@ -28,16 +28,16 @@ use netanvil_serve::Name;
 use netanvil_types::counts::merge_header_counts;
 use netanvil_types::text::printable;
 use netanvil_types::{
-    ControllerView, HeaderCounts, HoldCommand, MetricsSummary, NetAnvilError, NodeId, NodeState,
-    PacketCounterDeltas, Placement, RateConfig, RateController, Result, SaturationAssessment,
-    SaturationInfo, SignalStore, TestConfig, MIN_RPS,
+    ClientSignal, ControllerView, HeaderCounts, HoldCommand, MetricsSummary, NetAnvilError, NodeId,
+    NodeState, PacketCounterDeltas, Placement, RateConfig, RateController, Result,
+    SaturationAssessment, SaturationInfo, SignalStore, TestConfig, MIN_RPS,
 };
 
 use tokio::time::Instant;
 
 use crate::allocation::{allocate, divide, Capacity};
 use crate::client::{NodeClient, NodeError};
-use crate::node_window::NodeWindows;
+use crate::node_window::{NodeWindow, NodeWindows};
 
 /// Length of the agents' measurement windows.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -1045,14 +1045,14 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             let (Some(report), Some(window)) = (&node.report, self.windows.of(&node.id)) else {
                 continue;
             };
-            node.limit = match report.saturation.assessment {
-                SaturationAssessment::ClientSaturated | SaturationAssessment::BothSaturated => {
+            node.limit = match is_overloaded(&report.saturation, window) {
+                true => {
                     // Never so low that it could not show an improvement.
                     let achieved = window.request_rate.max(node.rps / 10.0).max(MIN_RPS);
                     Some(node.limit.unwrap_or(f64::MAX).min(achieved))
                 }
                 // Until it does not matter any more or the agent falls behind.
-                _ => node.limit.map(|limit| limit * LIMIT_GROWTH),
+                false => node.limit.map(|limit| limit * LIMIT_GROWTH),
             };
         }
     }
@@ -1621,6 +1621,21 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             }
         }
     }
+}
+
+/// Whether an agent shows signs that it cannot send as much as it should, so that
+/// others can do better.
+///
+/// Waits for a connection alone are none: the agent sends everything, and the
+/// result should not depend on how far each agent is from the target.
+fn is_overloaded(saturation: &SaturationInfo, window: &NodeWindow) -> bool {
+    let only_waits =
+        saturation.client_signals == [ClientSignal::TooFewConnections] && !window.many_gave_up;
+    let is_client_saturated = matches!(
+        saturation.assessment,
+        SaturationAssessment::ClientSaturated | SaturationAssessment::BothSaturated
+    );
+    is_client_saturated && !only_waits
 }
 
 fn sending_secs(node: &NodeOutcome) -> f64 {

@@ -28,6 +28,8 @@ pub struct NodeWindow {
     pub request_rate: f64,
     pub send_bps: f64,
     pub recv_bps: f64,
+    /// See [`Counts::many_gave_up`].
+    pub many_gave_up: bool,
     pub histograms: LatencyHistograms,
 }
 
@@ -100,6 +102,7 @@ impl NodeWindows {
                 request_rate: added.requests as f64 / secs,
                 send_bps: added.bytes_sent as f64 / secs,
                 recv_bps: added.bytes_received as f64 / secs,
+                many_gave_up: added.many_gave_up(),
                 histograms: new_samples,
             };
             let last = report.clone();

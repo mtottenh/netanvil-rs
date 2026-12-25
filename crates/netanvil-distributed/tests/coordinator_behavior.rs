@@ -16,9 +16,9 @@ use netanvil_distributed::{
 use netanvil_proto::cluster::*;
 use netanvil_serve::Name;
 use netanvil_types::{
-    ControllerInfo, ControllerType, HoldCommand, MetricsSource, MetricsSummary, NetAnvilError,
-    NodeId, NodeInfo, NodeState, PacketCounterDeltas, Placement, PluginConfig, PluginLimits,
-    PluginType, RateConfig, RateController, RateDecision, ResponseSignalConfig,
+    ClientSignal, ControllerInfo, ControllerType, HoldCommand, MetricsSource, MetricsSummary,
+    NetAnvilError, NodeId, NodeInfo, NodeState, PacketCounterDeltas, Placement, PluginConfig,
+    PluginLimits, PluginType, RateConfig, RateController, RateDecision, ResponseSignalConfig,
     SaturationAssessment, TestConfig,
 };
 use tokio::time::Instant;
@@ -1456,6 +1456,35 @@ async fn a_saturated_agent_gets_what_it_can_do() {
             .all(|(_, rps)| (19.0..=25.0).contains(rps)),
         "{rates:?}"
     );
+}
+
+/// Its requests take longer on their way, so they wait for connections. But it
+/// sends them all, and there is nothing that the others could do better.
+#[tokio::test(start_paused = true)]
+async fn an_agent_whose_requests_wait_for_connections_keeps_its_share() {
+    let waits: fn(&mut WindowReport) = |w| {
+        w.saturation.assessment = SaturationAssessment::BothSaturated;
+        w.saturation.client_signals = vec![ClientSignal::TooFewConnections];
+    };
+    let gives_up: fn(&mut WindowReport) = |w| {
+        w.saturation.assessment = SaturationAssessment::ClientSaturated;
+        w.saturation.client_signals = vec![ClientSignal::TooFewConnections];
+        w.totals.client_errors = w.totals.requests / 2;
+        w.totals.errors = w.totals.client_errors;
+    };
+    for (lies, keeps_its_share) in [(waits, true), (gives_up, false)] {
+        let distant = Fake {
+            lies: Some(lies),
+            ..agent("b")
+        };
+        let cluster = Cluster::of(&[agent("a"), distant]);
+        run(&cluster, coordinator(&cluster, config(20))).await;
+        for id in ["a", "b"] {
+            let rates = cluster.get(id).rates;
+            let is_kept = rates.iter().all(|(_, rps)| *rps == 50.0);
+            assert_eq!(is_kept, keeps_its_share, "{id} {rates:?}");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -55,6 +55,8 @@ pub struct RequestQueue {
     pub slowness: Course,
     /// Part of the requests that are turned down at once.
     pub refused: Course,
+    /// Part of the requests that never get an answer.
+    pub lost: Course,
     pub timeout_s: f64,
     /// Requests that all clients together may have in flight.
     pub limit: usize,
@@ -83,6 +85,7 @@ impl RequestQueue {
             servers: Box::new(move |_| servers),
             slowness: Box::new(|_| 1.0),
             refused: Box::new(|_| 0.0),
+            lost: Box::new(|_| 0.0),
             timeout_s: 30.0,
             limit: 4096,
             service,
@@ -145,6 +148,8 @@ impl RequestQueue {
     fn arrive(&mut self, client: usize) {
         let gap = self.gap(self.clients[client].rate);
         let refused = self.noise.uniform() < Self::at(&self.refused, self.now);
+        let lost = Self::at(&self.lost, self.now);
+        let lost = lost > 0.0 && self.noise.uniform() < lost;
         let limit = self.limit / self.clients.len();
         let c = &mut self.clients[client];
         c.last_arrival = self.now;
@@ -155,8 +160,10 @@ impl RequestQueue {
             c.counts.add_outcome(Outcome::NotConnected);
         } else {
             c.in_flight += 1;
-            self.waiting
-                .push_back(self.first + self.requests.len() as u64);
+            if !lost {
+                let id = self.first + self.requests.len() as u64;
+                self.waiting.push_back(id);
+            }
             self.requests.push_back(Request {
                 arrival: self.now,
                 client,

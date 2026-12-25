@@ -493,6 +493,8 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             true => self.generate_load(started).await,
             false => End::Stop,
         };
+        // Whoever reads this in the log can rely on it.
+        self.note_end(&end);
         if all_started && !self.cancelled {
             tracing::info!("the load has ended, waiting for outstanding requests");
         }
@@ -1144,8 +1146,8 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
 
     // --- After the load ------------------------------------------------------
 
-    /// Wait until no agent is occupied by the test any more.
-    async fn wind_down(&mut self, end: End) {
+    /// From now on, a signal does not change how the test has ended.
+    fn note_end(&mut self, end: &End) {
         self.is_decided = !self.cancelled;
         self.load_ended = self.is_decided && !matches!(end, End::Stop);
         if let Some(callback) = self.on_load_ended.take() {
@@ -1154,6 +1156,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         if let Some(live) = &self.live {
             live.load_ends();
         }
+    }
+
+    /// Wait until no agent is occupied by the test any more.
+    async fn wind_down(&mut self, end: End) {
+        self.note_end(&end);
         let now = Instant::now();
         let mut stop_at = match end {
             End::Stop | End::Limit => now,

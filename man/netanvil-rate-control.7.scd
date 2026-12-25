@@ -164,10 +164,10 @@ rate mode or in combination with others are errors.
 
 A file for *--rate-config* holds the whole configuration of adaptive mode. This
 one keeps the p99 latency below three times what it is during the warmup, and the
-error rate, timeouts and dropped requests below 1% each. Durations are objects with seconds and nanoseconds, and
-metrics have the names _LatencyP50_, _LatencyP90_, _LatencyP99_, _ErrorRate_,
-_ThroughputSend_, _ThroughputRecv_, _TimeoutFraction_ and
-_InFlightDropFraction_.
+error rate, timeouts and dropped requests below 1% each. Durations are objects
+with seconds and nanoseconds, and metrics have the names _LatencyP50_,
+_LatencyP90_, _LatencyP99_, _ErrorRate_, _ThroughputSend_, _ThroughputRecv_,
+_TimeoutFraction_ and _InFlightDropFraction_.
 
 ; json: RateConfig
 	```

@@ -434,8 +434,11 @@ async fn sending_resumes_after_an_outage_that_filled_the_in_flight_limit() {
     }
     executor.in_flight_limit_reached();
     assert!(gave_up(&stuck.next().await.unwrap()));
-    let r = run_with(&executor, &spec).await;
-    assert!(r.error.is_none(), "{r:?}");
+    // The server is back. The second one was sent after that, and overtakes others.
+    for _ in 0..2 {
+        let r = run_with(&executor, &spec).await;
+        assert!(r.error.is_none(), "{r:?}");
+    }
     executor.in_flight_limit_reached();
     assert!(gave_up(&stuck.next().await.unwrap()));
 }
@@ -449,6 +452,10 @@ async fn waiting_for_a_socket_is_not_packet_loss() {
         ..Default::default()
     });
     let spec = spec(server);
+    // It is known then how long replies take. Without that, all would be sent.
+    for _ in 0..2 {
+        assert!(run_with(&executor, &spec).await.error.is_none());
+    }
     let tasks = futures::future::join_all((0..75).map(|i| {
         let (executor, spec) = (&executor, &spec);
         async move {
@@ -654,5 +661,44 @@ async fn slow_replies_to_some_requests_are_told_from_lost_ones() {
         } else {
             assert!(packets.lost < special / 10, "{special}, {packets:?}");
         }
+    }
+}
+
+/// All that are due during a stall of the server wait for a socket. Those that wait
+/// longest have the highest latency, so they may not be missing.
+#[compio::test]
+async fn a_longer_stall_does_not_look_better() {
+    const REQUESTS: u32 = 1200;
+    for stall in [500, 1200, 1500].map(Duration::from_millis) {
+        let stops = Instant::now() + Duration::from_secs(1);
+        let server = delayed_server(usize::MAX, move |_| {
+            let now = Instant::now();
+            if (stops..stops + stall).contains(&now) {
+                std::thread::sleep(stops + stall - now);
+            }
+            Some(5)
+        });
+        let executor = DnsExecutor::with_config(DnsConfig {
+            request_timeout: Duration::from_secs(2),
+            max_sockets: 10,
+            ..Default::default()
+        });
+        let spec = spec(server);
+        let results = futures::future::join_all((0..REQUESTS).map(|i| {
+            let (executor, spec) = (&executor, &spec);
+            async move {
+                compio::time::sleep(Duration::from_secs(4) / REQUESTS * i).await;
+                run_with(executor, spec).await
+            }
+        }))
+        .await;
+        let answered = results.iter().filter(|r| r.error.is_none());
+        let mut latencies: Vec<_> = answered.map(|r| r.timing.total).collect();
+        latencies.sort_unstable();
+        // A few are given up to find out whether the server is back.
+        let missing = results.len() - latencies.len();
+        assert!(missing <= 20, "{stall:?}: {missing}");
+        let p99 = latencies[latencies.len() * 99 / 100];
+        assert!(p99 >= stall * 8 / 10, "{stall:?}: {p99:?}");
     }
 }

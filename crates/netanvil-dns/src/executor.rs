@@ -1,5 +1,6 @@
 //! DNS request executor implementing [`RequestExecutor`].
 
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::rc::Rc;
@@ -10,8 +11,9 @@ use compio::io::AsyncWriteExt;
 use compio::net::TcpStream;
 use futures::future::{select, Either};
 use netanvil_net::{
-    classify_io, close_socket, connect, Attempt, BufferCache, ConnectOptions, ExclusiveSocket,
-    Lease, StreamReader, UdpSockets, Vacancy, DEFAULT_MAX_SOCKETS, MAX_DATAGRAM,
+    classify_connect, classify_io, close_socket, connect, Attempt, BufferCache, ConnectOptions,
+    ExclusiveSocket, Lease, Metered, StreamReader, UdpSockets, Vacancy, DEFAULT_MAX_SOCKETS,
+    MAX_DATAGRAM,
 };
 use netanvil_types::dns_spec::DnsRequestSpec;
 use netanvil_types::request::{ClientError, ExecutionError, ExecutionResult, RequestContext};
@@ -151,6 +153,19 @@ impl RequestExecutor for DnsExecutor {
     }
 }
 
+/// A query cannot be repeated over TCP. Unlike one that found nobody to connect
+/// to at all, it was sent, and the server is at fault: it has to accept TCP if it
+/// truncates responses.
+fn no_connection(e: io::Error) -> ExecutionError {
+    match classify_connect(e) {
+        ExecutionError::Connect(why) => {
+            ExecutionError::Protocol(format!("connect for retry over TCP: {why}"))
+        }
+        // This machine ran out of something, or nothing reacted.
+        other => other,
+    }
+}
+
 /// A TCP connection in the slot of a UDP socket.
 struct TcpRetry {
     stream: TcpStream,
@@ -207,7 +222,8 @@ impl DnsExecutor {
             socket, waiting, ..
         } = lease.conn();
         let BufResult(result, query) = socket.send(query).await;
-        attempt.sent(result.map_err(|e| classify_io("send", e))? as u64);
+        attempt.wrote(result.map_err(|e| classify_io("send", e))? as u64);
+        attempt.sent();
         let sent = self.counter.sent(attempt);
         let mut give_up = self.sockets.reclaimer().sent(waiting);
 
@@ -251,31 +267,53 @@ impl DnsExecutor {
         attempt: &Attempt,
     ) -> Result<Response, ExecutionError> {
         let connecting = Instant::now();
-        let failed = |e| ExecutionError::Protocol(format!("connect for retry over TCP: {e}"));
         let mut retry = TcpRetry {
-            stream: self.connect.tcp_socket(spec.server).map_err(failed)?,
+            stream: self
+                .connect
+                .tcp_socket(spec.server)
+                .map_err(no_connection)?,
             slot: Some(slot),
         };
         let stream = &mut retry.stream;
-        connect(stream, spec.server).await.map_err(failed)?;
+        connect(stream, spec.server).await.map_err(no_connection)?;
         attempt.connected(connecting.elapsed());
 
         // Names are limited to 255 bytes, so queries are far below 64 KiB.
         let mut message = (query.len() as u16).to_be_bytes().to_vec();
         message.extend_from_slice(query);
-        let sent = message.len() as u64;
+        let mut stream = Metered::new(&*stream, Some(attempt));
         let BufResult(result, _) = stream.write_all(message).await;
         result.map_err(|e| classify_io("write", e))?;
-        attempt.sent(sent);
+        attempt.sent();
 
         let mut reader = StreamReader::new();
         let response = async {
-            let prefix = reader.take(stream, 2).await?;
+            let prefix = reader.take(&mut stream, 2).await?;
             let len = u16::from_be_bytes([prefix[0], prefix[1]]);
-            reader.take(stream, len.into()).await
+            reader.take(&mut stream, len.into()).await
         };
         let response = response.await.map_err(|e| classify_io("read", e))?;
-        attempt.received(2 + response.len() as u64);
         wire::check_response(query, &response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_retry_that_this_machine_has_no_port_for_is_not_an_error_of_the_server() {
+        let outcome = |errno| no_connection(io::Error::from_raw_os_error(errno));
+        for errno in [libc::EADDRNOTAVAIL, libc::EMFILE] {
+            let error = outcome(errno);
+            assert!(matches!(error, ExecutionError::Client(_)), "{error:?}");
+        }
+        assert!(outcome(libc::ETIMEDOUT).is_timeout());
+        // It counts as sent.
+        let refused = outcome(libc::ECONNREFUSED);
+        assert!(
+            matches!(refused, ExecutionError::Protocol(_)),
+            "{refused:?}"
+        );
     }
 }

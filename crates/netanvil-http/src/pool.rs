@@ -23,7 +23,7 @@ use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2, TrySendError};
 use hyper::rt::Executor;
 use hyper::{Request, Response};
-use netanvil_net::{ReusePolicy, Uses};
+use netanvil_net::{Next, ReplyTimes, ReusePolicy, Uses};
 use netanvil_types::ExecutionError;
 
 use crate::connect::Endpoint;
@@ -385,6 +385,10 @@ pub(crate) struct Origin {
     idle: RefCell<Vec<Conn>>,
     /// Requests waiting because of the limit.
     queue: Waiters,
+    /// Serve the newest of them next, once.
+    newest_next: Cell<bool>,
+    /// How long replies take on connections that are not shared.
+    replies: Rc<ReplyTimes>,
     /// The target is known to speak HTTP/2.
     is_h2: Cell<bool>,
     /// The HTTP/2 connection for all requests, until it is used up.
@@ -420,6 +424,8 @@ impl Origin {
             open: Cell::default(),
             idle: RefCell::default(),
             queue: Waiters::default(),
+            newest_next: Cell::default(),
+            replies: Rc::default(),
             is_h2: Cell::new(is_h2),
             h2: RefCell::default(),
             h2_opening: RefCell::default(),
@@ -488,7 +494,7 @@ impl Origin {
                     let is_last = self.claim(&allowance, asks_to_close);
                     // Nobody has to wait for a connection that is not shared.
                     let lead = (!is_last).then(|| Lead::new(self, allowance.clone()));
-                    let slot = self.slot(progress).await;
+                    let slot = self.slot(progress).await?;
                     return Ok(Checkout::Open(Permit {
                         slot,
                         lead,
@@ -506,39 +512,75 @@ impl Origin {
                     Grant::Slot(_) | Grant::Retry => continue,
                 }
             }
-            if let Some(conn) = self.take_idle() {
-                return Ok(self.reuse(conn, asks_to_close));
-            }
-            if let Some(slot) = Slot::try_new(self) {
-                return Ok(self.permit(slot, asks_to_close));
-            }
-            progress.queued(self.limit);
-            let grant = self.wait(&self.queue).await;
-            progress.dequeued();
-            match grant {
-                // It may have closed before this request got to run.
-                Grant::Conn(conn) if conn.is_reusable() => {
-                    return Ok(self.reuse(conn, asks_to_close))
+            let checkout = if let Some(conn) = self.take_idle() {
+                self.reuse(conn, asks_to_close)
+            } else if let Some(slot) = Slot::try_new(self) {
+                self.permit(slot, asks_to_close)
+            } else {
+                match self.wait_for_room(progress).await? {
+                    // It may have closed before this request got to run.
+                    Grant::Conn(conn) if conn.is_reusable() => self.reuse(conn, asks_to_close),
+                    Grant::Slot(slot) => self.permit(slot, asks_to_close),
+                    Grant::Conn(_) | Grant::Failed(_) | Grant::Retry => continue,
                 }
-                Grant::Slot(slot) => return Ok(self.permit(slot, asks_to_close)),
-                Grant::Conn(_) | Grant::Failed(_) | Grant::Retry => continue,
+            };
+            // Without a limit, nobody will ever have to wait.
+            if self.limit > 0 {
+                progress.wait.has_connection(&self.replies);
+            }
+            return Ok(checkout);
+        }
+    }
+
+    /// Wait for a connection, or permission to open one.
+    ///
+    /// Fails if the request got it too late for a reply. Sent all the same, it
+    /// would time out and cost the connection, and with more requests than the
+    /// connections can carry, hardly any would be answered.
+    async fn wait_for_room(&self, progress: &Progress) -> Result<Grant, ExecutionError> {
+        self.will_serve(progress.wait.begins(self.limit, &self.replies));
+        let grant = self.wait(&self.queue).await;
+        match progress.wait.ends(&self.replies) {
+            Ok(next) => {
+                self.will_serve(next);
+                Ok(grant)
+            }
+            Err(e) => {
+                // A slot goes to the next in line by being dropped.
+                if let Grant::Conn(conn) = grant {
+                    self.release(conn);
+                }
+                Err(e)
             }
         }
     }
 
+    /// Who gets the next free connection.
+    fn will_serve(&self, next: Next) {
+        if next == Next::Newest {
+            self.newest_next.set(true);
+        }
+    }
+
+    /// The request to serve now.
+    fn next_waiter(&self) -> Option<Rc<Waiter>> {
+        let mut queue = self.queue.0.borrow_mut();
+        match !queue.is_empty() && self.newest_next.replace(false) {
+            true => queue.pop_back(),
+            false => queue.pop_front(),
+        }
+    }
+
     /// Get permission to open a connection, whatever is in the pool.
-    async fn slot(self: &Rc<Self>, progress: &Progress) -> Slot {
+    async fn slot(self: &Rc<Self>, progress: &Progress) -> Result<Slot, ExecutionError> {
         loop {
             if let Some(slot) = Slot::try_new(self) {
-                return slot;
+                return Ok(slot);
             }
             // An idle connection could keep its slot forever. Close it.
             drop(self.idle.borrow_mut().pop());
-            progress.queued(self.limit);
-            let grant = self.wait(&self.queue).await;
-            progress.dequeued();
-            match grant {
-                Grant::Slot(slot) => return slot,
+            match self.wait_for_room(progress).await? {
+                Grant::Slot(slot) => return Ok(slot),
                 // Not wanted here; dropping it makes room.
                 Grant::Conn(_) | Grant::Failed(_) | Grant::Retry => {}
             }
@@ -639,7 +681,7 @@ impl Origin {
         if self.closed.get() || conn.is_h2() {
             return;
         }
-        if let Some(waiter) = self.queue.next() {
+        if let Some(waiter) = self.next_waiter() {
             waiter.give(Grant::Conn(conn));
         } else {
             self.idle.borrow_mut().push(conn);
@@ -711,7 +753,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        match self.0.queue.next() {
+        match self.0.next_waiter() {
             Some(waiter) => waiter.give(Grant::Slot(Slot(self.0.clone()))),
             None => self.0.open.set(self.0.open.get() - 1),
         }
@@ -795,10 +837,6 @@ impl Waiter {
 }
 
 impl Waiters {
-    fn next(&self) -> Option<Rc<Waiter>> {
-        self.0.borrow_mut().pop_front()
-    }
-
     fn wake_all(&self, grant: impl Fn() -> Grant) {
         for waiter in self.0.take() {
             waiter.give(grant());
@@ -925,14 +963,19 @@ mod tests {
         }
 
         async fn open(&self, permit: Permit) -> Conn {
-            let progress = Progress::new();
+            let progress = Progress::new(Duration::from_secs(30));
             let connect = self.connector.connect(&self.origin.endpoint, &progress);
             permit.open(&self.origin, connect).await.unwrap()
         }
 
         /// Whether a new request would get an open connection.
         async fn acquire(&self) -> (Conn, bool) {
-            match self.origin.acquire(&Progress::new(), false).await.unwrap() {
+            match self
+                .origin
+                .acquire(&Progress::new(Duration::from_secs(30)), false)
+                .await
+                .unwrap()
+            {
                 Checkout::Reused(conn) => (conn, true),
                 Checkout::Open(permit) => (self.open(permit).await, false),
             }
@@ -1035,7 +1078,7 @@ mod tests {
         let first = server();
         let pool = Pool::new(first.port, 1);
         let (conn, _) = pool.acquire().await;
-        let progress = Progress::new();
+        let progress = Progress::new(Duration::from_secs(30));
         let mut waiting = std::pin::pin!(pool.origin.acquire(&progress, false));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
         pool.origin.release(conn);
@@ -1052,7 +1095,7 @@ mod tests {
         let pool = Pool::new(server.port, 1);
         let (conn, _) = pool.acquire().await;
         pool.put_back(conn).await;
-        let progress = Progress::new();
+        let progress = Progress::new(Duration::from_secs(30));
         // It is of no use if the server turns out to speak HTTP/2.
         pool.origin.is_h2.set(true);
         let acquire = pool.origin.acquire(&progress, false);
@@ -1148,7 +1191,7 @@ mod tests {
         };
         let pool = Pool::with_policy(server.port, 0, policy);
         pool.origin.is_h2.set(true);
-        let progress = Progress::new();
+        let progress = Progress::new(Duration::from_secs(30));
         let Checkout::Open(permit) = pool.origin.acquire(&progress, false).await.unwrap() else {
             panic!("there is no connection yet");
         };

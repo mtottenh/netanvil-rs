@@ -971,7 +971,11 @@ const INTERVALS: [f64; 3] = [1.0, 3.0, 30.0];
 fn limited(kind: &str) -> Value {
     let c = match kind {
         "threshold" => threshold("latency", json!("LatencyP99"), 100.0, json!({})),
-        _ => setpoint(json!("LatencyP99"), 100.0, json!({ "kp": 0.3, "ki": 0.05 })),
+        _ => setpoint(
+            json!("LatencyP99"),
+            100.0,
+            json!({ "kp": 0.3, "ki_per_s": 0.05 }),
+        ),
     };
     adaptive(10.0, 5000.0, 1000.0, json!([c]), json!({}))
 }
@@ -1163,7 +1167,7 @@ fn a_collapse_is_noticed_if_new_requests_are_dropped_or_rejected() {
                 let case = format!("{metric}, {name}, {part} of {dt} s");
                 let failures = threshold("failures", json!(metric), limit, json!({}));
                 let mut config = limited("threshold");
-                let constraints = config["Adaptive"]["constraints"].as_array_mut();
+                let constraints = config["constraints"].as_array_mut();
                 constraints.unwrap().push(failures);
                 let mut sim = Loop::new(config, dt, 100.0 * dt);
                 set_max(&mut sim, 380.0);
@@ -1287,7 +1291,7 @@ fn few_answers_behind_a_long_latency_are_no_reason_for_a_cut() {
 fn a_hold_from_the_start_lowers_nothing() {
     let held = |from: f64| {
         let mut config = limited("threshold");
-        config["Adaptive"]["initial_rps"] = json!(from);
+        config["initial_rps"] = json!(from);
         let mut sim = Loop::new(config, 3.0, 300.0);
         hold_and_release(&mut sim, 200.0);
         windows_until_lower(&mut sim, 1000.0)
@@ -1309,7 +1313,7 @@ fn a_queue_from_before_a_command_may_get_slower_until_it_is_gone() {
     {
         for (dt, part) in [1.0, 3.0].iter().flat_map(|dt| PARTS.map(|p| (*dt, p))) {
             let mut config = limited("threshold");
-            config["Adaptive"]["initial_rps"] = json!(old);
+            config["initial_rps"] = json!(old);
             let mut sim = Loop::new(config, dt, 100.0 * dt);
             // When how many requests had been sent. 500 per second are served.
             let mut sent = vec![(0.0, 0.0)];

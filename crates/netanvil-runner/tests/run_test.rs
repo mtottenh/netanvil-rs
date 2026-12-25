@@ -842,7 +842,7 @@ fn a_test_that_does_not_start_leaves_no_files() {
     let test = TestConfig {
         cores: 2,
         rate: serde_json::from_str(
-            r#"{"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}}"#,
+            r#"{"type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}"#,
         )
         .unwrap(),
         control_trace: Some(dir.path().join("trace").to_str().unwrap().into()),
@@ -895,7 +895,7 @@ fn a_test_that_is_stopped_after_its_start_keeps_its_log() {
         let test = TestConfig {
             duration: Duration::from_secs(60),
             rate: serde_json::from_str(
-                r#"{"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}}"#,
+                r#"{"type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}"#,
             )
             .unwrap(),
             control_trace: Some(trace.to_str().unwrap().into()),

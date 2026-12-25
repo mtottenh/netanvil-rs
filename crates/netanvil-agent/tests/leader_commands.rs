@@ -452,7 +452,7 @@ fn a_test_that_was_never_started_leaves_no_files() {
         }),
         control_trace: Some("trace".into()),
         rate: serde_json::from_str(
-            r#"{"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}}"#,
+            r#"{"type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}"#,
         )
         .unwrap(),
         ..config(&server, 1)

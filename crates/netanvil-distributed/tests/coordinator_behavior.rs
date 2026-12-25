@@ -710,10 +710,10 @@ async fn commands_change_the_rate_at_once() {
     use serde_json::{json, Value};
     let hold = |rps: f64| ("hold", json!(rps));
     let release = || ("release", json!(null));
-    let adaptive = json!({ "Adaptive": {
+    let adaptive = json!({ "type": "Adaptive",
         "bounds": { "min_rps": 20.0, "max_rps": 1000.0 },
         "constraints": [],
-    }});
+    });
     let steps = vec![(secs(0.0), 20.0), (secs(3000.0), 500.0)];
     /// A command with its parameters, and the total rate that it leads to.
     type Case = ((&'static str, Value), f64);

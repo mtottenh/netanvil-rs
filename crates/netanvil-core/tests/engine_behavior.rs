@@ -707,11 +707,11 @@ fn commands_that_change_the_rate_do_not_wait_for_the_end_of_a_window() {
     let hold = |rps| Some(WorkerCommand::Hold(HoldCommand::Hold(rps)));
     let release = || Some(WorkerCommand::Hold(HoldCommand::Release));
     let adaptive = |initial_rps: f64| {
-        let config = json!({ "Adaptive": {
+        let config = json!({ "type": "Adaptive",
             "bounds": { "min_rps": 2.0, "max_rps": 1000.0 },
             "initial_rps": initial_rps,
             "constraints": [],
-        }});
+        });
         serde_json::from_value(config).unwrap()
     };
     let steps = vec![(Duration::ZERO, 2.0), (Duration::from_secs(3000), 500.0)];

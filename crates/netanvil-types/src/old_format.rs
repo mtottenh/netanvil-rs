@@ -194,7 +194,7 @@ pub fn read_rate(old: &Value) -> Result<RateConfig> {
 pub fn explain_test(old: &Value) -> Option<String> {
     let mut old = old.clone();
     let gains = old.get_mut("rate").map(leave_out_gains).unwrap_or_default();
-    if !gains.are_certainly_old() && is_current::<TestConfig>(&old) {
+    if !gains.are_certainly_old() && !has_unknown_null(&old) && is_current::<TestConfig>(&old) {
         return None;
     }
     let Ok(test) = read_test(&old) else {
@@ -250,6 +250,26 @@ fn is_current<T: DeserializeOwned>(json: &Value) -> bool {
         }
     }
     parse::<T>(without_null(json)).is_ok()
+}
+
+/// Whether a field that is `null` has a name that a test does not have. Releases up to
+/// 0.1.36 took `null` for all that can be left out.
+fn has_unknown_null(test: &Value) -> bool {
+    let is_unknown = |field: Value| {
+        let error = serde_json::from_value::<TestConfig>(field).err();
+        error.is_some_and(|e| e.to_string().contains("unknown field"))
+    };
+    let nulls = |fields: Option<&Value>| {
+        let fields = fields.and_then(Value::as_object).into_iter().flatten();
+        let nulls = fields.filter(|(_, value)| value.is_null());
+        nulls.map(|(name, _)| name.clone()).collect::<Vec<_>>()
+    };
+    let nested = nulls(test.get("connections")).into_iter();
+    let mut nested = nested.map(|name| json!({ "connections": { name: null } }));
+    let mut own = nulls(Some(test))
+        .into_iter()
+        .map(|name| json!({ name: null }));
+    own.any(is_unknown) || nested.any(is_unknown)
 }
 
 /// Gains and their settings that were left out of a rate.

@@ -40,6 +40,10 @@ const TEST: Rule = Rule::Parts({
                 ("stddev", Open),
                 ("mu", Open),
                 ("sigma", Open),
+                ("scale", Open),
+                ("shape", Open),
+                ("n", Open),
+                ("exponent", Open),
                 ("value", Open),
                 ("weight", Open),
             ]),
@@ -307,6 +311,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::{
+        ConnectionPolicy, ConstraintConfig, IncreasePolicyConfig, ProtocolConfig, RateConfig,
+        SchedulerConfig, SmootherConfig, ValueDistribution,
+    };
 
     #[test]
     fn what_a_test_sends_can_be_hidden() {
@@ -383,7 +391,10 @@ mod tests {
             json!({"type": "Fixed", "params": 1}),
             json!({"type": "Uniform", "params": {"min": 1, "max": 2}}),
             json!({"type": "Normal", "params": {"mean": 1.0, "stddev": 1.0}}),
+            json!({"type": "Exponential", "params": {"mean": 1.0}}),
             json!({"type": "LogNormal", "params": {"mu": 1.0, "sigma": 1.0}}),
+            json!({"type": "Pareto", "params": {"scale": 1.0, "shape": 1.0}}),
+            json!({"type": "Zipf", "params": {"n": 1, "exponent": 1.0}}),
             json!({"type": "Weighted", "params": [{"value": 1, "weight": 1.0}]}),
         ];
         let mixed = |size| json!({"persistent_ratio": 0.5, "connection_lifetime": size});
@@ -403,11 +414,13 @@ mod tests {
             "smoother": {"type": "Median", "size": 3}, "target": 1.0,
             "gains": {"kp": 0.1, "ki_per_s": 0.1}});
         let bounds = json!({"min_rps": 1.0, "max_rps": 2.0});
+        let unsmoothed = json!({"type": "Threshold", "id": "c", "metric": "LatencyP50",
+            "threshold": 1.0, "smoother": {"type": "None"}});
         let multiplicative = json!({"type": "Multiplicative", "congestion_avoidance": {}});
         let rates = [
             json!({"type": "Static", "rps": 1.0}),
             json!({"type": "Step", "steps": [["0s", 1.0]]}),
-            json!({"type": "Adaptive", "bounds": bounds, "constraints": [threshold, setpoint],
+            json!({"type": "Adaptive", "bounds": bounds, "constraints": [threshold, setpoint, unsmoothed],
                 "warmup": {"rps": 1.0, "duration": "1s"}, "increase": multiplicative,
                 "cooldown": {}, "floor": {}, "rate_change_limits": {}}),
             json!({"type": "Adaptive", "bounds": bounds, "constraints": [],
@@ -415,6 +428,10 @@ mod tests {
         ];
         let others = [
             ("scheduler", json!({"Poisson": {"seed": 1}})),
+            ("scheduler", json!("ConstantRate")),
+            ("connections", json!({"connection_policy": "KeepAlive"})),
+            ("connections", json!({"connection_policy": "AlwaysNew"})),
+            ("connections", json!({"connection_policy": "NoReuse"})),
             (
                 "external_metrics",
                 json!({"url": "http://a/", "field": "b"}),
@@ -439,6 +456,80 @@ mod tests {
             test
         });
         samples.collect()
+    }
+
+    /// The names of all variants. A new one does not compile until it is here, and then
+    /// it has to be in the samples.
+    macro_rules! variants {
+        ($enum:ty: $($variant:ident)*) => {{
+            type Enum = $enum;
+            let _ = |value: &Enum| match value { $(Enum::$variant { .. } => {})* };
+            [$(stringify!($variant)),*].as_slice()
+        }};
+    }
+
+    #[test]
+    fn every_variant_is_in_the_samples() {
+        fn names(value: &Value, at: &str, found: &mut BTreeSet<String>) {
+            match value {
+                Value::Object(parts) => {
+                    for (name, value) in parts {
+                        let path = format!("{at}/{name}");
+                        names(value, &path, found);
+                        found.insert(path);
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|item| names(item, at, found)),
+                Value::String(name) => {
+                    found.insert(format!("{at}/{name}"));
+                }
+                _ => {}
+            }
+        }
+        let mut found = BTreeSet::new();
+        for sample in samples() {
+            names(&sample, "", &mut found);
+        }
+        let distributions = variants!(ValueDistribution<u32>: Fixed Uniform Normal Weighted
+            Exponential LogNormal Pareto Zipf);
+        for (path, variants) in [
+            (
+                "/scheduler",
+                variants!(SchedulerConfig: ConstantRate Poisson),
+            ),
+            (
+                "/connections/connection_policy",
+                variants!(ConnectionPolicy: KeepAlive AlwaysNew NoReuse Mixed),
+            ),
+            (
+                "/connections/connection_policy/Mixed/connection_lifetime/type",
+                distributions,
+            ),
+            (
+                "/protocol/type",
+                variants!(ProtocolConfig: Tcp Udp Dns Redis),
+            ),
+            ("/protocol/request_size/type", distributions),
+            ("/protocol/response_size/type", distributions),
+            ("/rate/type", variants!(RateConfig: Static Step Adaptive)),
+            (
+                "/rate/constraints/type",
+                variants!(ConstraintConfig: Threshold Setpoint),
+            ),
+            (
+                "/rate/constraints/smoother/type",
+                variants!(SmootherConfig: None Ema Median),
+            ),
+            (
+                "/rate/increase/type",
+                variants!(IncreasePolicyConfig: Multiplicative Additive),
+            ),
+        ] {
+            for variant in variants {
+                let path = format!("{path}/{variant}");
+                assert!(found.contains(&path), "{path} is in no sample");
+            }
+        }
     }
 
     /// The paths of all objects in `value`.
@@ -480,6 +571,8 @@ mod tests {
                 let mut test = sample.clone();
                 let object = test.pointer_mut(&path).unwrap().as_object_mut().unwrap();
                 let present: Vec<_> = object.keys().cloned().collect();
+                // serde ignores what else there is beside such a type.
+                let has_no_parts = object.get("type") == Some(&json!("None"));
                 object.insert("xyz".into(), 0.into());
                 // The error names all that there are.
                 let error = serde_json::from_value::<TestConfig>(test).err();
@@ -493,7 +586,7 @@ mod tests {
                             .contains(&last.unwrap())
                             || path.ends_with("_size")
                             || path.ends_with("connection_lifetime");
-                        assert!(is_choice, "{path}: {error}");
+                        assert!(is_choice || has_no_parts, "{path}: {error}");
                         Vec::new()
                     }
                 };
@@ -507,7 +600,11 @@ mod tests {
         let mut decided = BTreeSet::new();
         ruled(TEST, "", &mut decided);
         let undecided: Vec<_> = known.difference(&decided).collect();
-        assert!(undecided.is_empty(), "hidden for no reason: {undecided:?}");
+        assert!(
+            undecided.is_empty(),
+            "{undecided:?}: these need a rule in this file, and what is secret also has to \
+             be in `TestConfig::secrets`, or it is stored"
+        );
         let absent: Vec<_> = decided.difference(&known).collect();
         assert!(absent.is_empty(), "do not exist: {absent:?}");
     }

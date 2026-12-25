@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 /// Controller type discriminant for introspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum ControllerType {
     Static,
     Step,
@@ -14,6 +15,7 @@ pub enum ControllerType {
 /// Structured description of a rate controller's current state.
 /// Returned by `RateController::controller_info()`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ControllerInfo {
     /// Controller type discriminant.
     pub controller_type: ControllerType,
@@ -28,6 +30,7 @@ pub struct ControllerInfo {
 /// Full controller state returned by GET /tests/{id}/controller.
 /// Wraps `ControllerInfo` with hold state from the coordinator.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ControllerView {
     #[serde(flatten)]
     pub info: ControllerInfo,

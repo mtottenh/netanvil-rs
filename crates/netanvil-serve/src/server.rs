@@ -6,170 +6,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::DefaultBodyLimit;
-use axum::handler::Handler;
-use axum::http::{Method, StatusCode};
-use axum::middleware::{from_fn, from_fn_with_state};
-use axum::response::Html;
-use axum::routing::{get, on, MethodFilter, MethodRouter};
-use axum::{Json, Router};
+use axum::Router;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
-use tower::{Layer, ServiceExt};
+use tower::ServiceExt;
 
 use crate::access::{listen, Rules};
-use crate::answer::{ApiResponse, Refused};
-use crate::guard::{absent, admit, require, sandbox, Guard, Peer};
+use crate::answer::ApiResponse;
+use crate::guard::{Guard, Peer};
 use crate::limits::{Connections, Limits, Slot};
-use crate::{Access, Audit, Permission, Port};
-
-/// What a service answers to, and which permission a client needs for it. `S` is
-/// the state of the handlers.
-///
-/// A route can only be added with a permission:
-///
-/// ```
-/// use axum::http::Method;
-/// use netanvil_serve::{Permission, Routes};
-///
-/// async fn see() -> &'static str {
-///     "a test"
-/// }
-///
-/// Routes::<()>::default().add(Permission::ReadTests, Method::GET, "/see", see);
-/// ```
-///
-/// Without the permission, the same does not compile:
-///
-/// ```compile_fail,E0061
-/// use axum::http::Method;
-/// use netanvil_serve::{Permission, Routes};
-///
-/// async fn see() -> &'static str {
-///     "a test"
-/// }
-///
-/// Routes::<()>::default().add(Method::GET, "/see", see);
-/// ```
-pub struct Routes<S = ()>(Vec<(Route, MethodRouter<S>)>);
-
-/// One entry of [`Routes`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Route {
-    pub method: Method,
-    pub path: &'static str,
-    pub permission: Permission,
-}
-
-impl<S> Default for Routes<S> {
-    fn default() -> Self {
-        Self(Vec::new())
-    }
-}
-
-impl<S: Clone + Send + Sync + 'static> Routes<S> {
-    /// Let clients with this permission use `method` on `path`. `HEAD` comes with
-    /// `GET`.
-    ///
-    /// Panics if there is such a route, if axum does not know the method, and if a
-    /// permission that is only for looking at something would change something.
-    pub fn add<T: 'static>(
-        self,
-        permission: Permission,
-        method: Method,
-        path: &'static str,
-        handler: impl Handler<T, S>,
-    ) -> Self {
-        assert!(
-            method == Method::GET || !permission.only_reads(),
-            "{permission:?} is not enough for {method} {path}"
-        );
-        let filter = MethodFilter::try_from(method.clone()).expect("a usual method");
-        self.push(method, path, permission, on(filter, handler))
-    }
-
-    /// `GET /health`. It says that somebody answers, and no more.
-    pub fn health(self) -> Self {
-        let healthy = || std::future::ready(Json(ApiResponse::success()));
-        self.add(Permission::ReadMetrics, Method::GET, "/health", healthy)
-    }
-
-    /// `GET /docs`, an HTML page about the service. Its scripts come from elsewhere,
-    /// so they cannot use the service.
-    pub fn docs(self, html: String) -> Self {
-        let show = move || std::future::ready(Html(html.clone()));
-        let page = get(show).layer(from_fn(sandbox));
-        self.push(Method::GET, "/docs", Permission::ReadTests, page)
-    }
-
-    fn push(
-        mut self,
-        method: Method,
-        path: &'static str,
-        permission: Permission,
-        handler: MethodRouter<S>,
-    ) -> Self {
-        let is_same = |(r, _): &(Route, _)| r.method == method && r.path == path;
-        assert!(!self.0.iter().any(is_same), "{method} {path} exists");
-        let route = Route {
-            method,
-            path,
-            permission,
-        };
-        self.0.push((route, handler));
-        self
-    }
-
-    /// Everything that was added.
-    pub fn list(&self) -> Vec<Route> {
-        self.0.iter().map(|(route, _)| route.clone()).collect()
-    }
-
-    /// Without everything that needs another permission.
-    fn only(mut self, permission: Permission) -> Self {
-        self.0.retain(|(route, _)| route.permission == permission);
-        self
-    }
-
-    pub fn with_state(self, state: S) -> Routes {
-        let with_state = |(route, handler): (_, MethodRouter<S>)| {
-            let handler = handler.with_state(state.clone());
-            (route, handler)
-        };
-        Routes(self.0.into_iter().map(with_state).collect())
-    }
-}
-
-impl Routes {
-    pub(crate) fn into_router(self, guard: Arc<Guard>) -> Router {
-        let mut router = Router::new();
-        for (route, handler) in self.0 {
-            let needed = (guard.clone(), route.permission);
-            let handler = handler.route_layer(from_fn_with_state(needed, require));
-            router = router.route(route.path, handler);
-        }
-        let absent = |status, error: &'static str| {
-            let guard = guard.clone();
-            move |request| absent(guard.clone(), request, Refused::new(status, error))
-        };
-        let router = router
-            .method_not_allowed_fallback(absent(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "this path does not have this method",
-            ))
-            .fallback(absent(StatusCode::NOT_FOUND, "not found"))
-            // The guard has its own limit.
-            .layer(DefaultBodyLimit::disable());
-        // Around the whole router, which has the last word about some headers. Its own
-        // method `layer` would only be around each route.
-        let admit = from_fn_with_state(guard, admit);
-        Router::new().fallback_service(admit.layer(router))
-    }
-}
+use crate::{Access, Audit, Permission, Port, Routes};
 
 /// A service that listens. It talks to nobody without a certificate.
 pub struct Service {

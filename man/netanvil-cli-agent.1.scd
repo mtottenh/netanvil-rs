@@ -27,8 +27,7 @@ plugin does not return: then it waits for the time limits of the plugin. The fir
 one has no effect if the test is ending already, for whatever reason.
 
 A test that was started by hand, with *POST /test/start*, can be changed while it
-sends requests. The endpoints are those of the control API of *netanvil-cli-test*(1).
-Without such a test, they are refused with status 409.
+sends requests, see *HTTP API*.
 
 Whoever controls an agent can run code and generate load on its machine. So an
 agent does not start without certificates, and only obeys clients with one for a
@@ -141,6 +140,23 @@ Restart the agent for new ones.
 	Comma-separated list of host names. Web pages from these hosts may use the
 	agent from the browser of somebody with a certificate for it. All others
 	are refused.
+
+# HTTP API
+
+An agent has all endpoints of the control API of *netanvil-cli-test*(1). If there is no
+test, those that change one are refused with status 409. For a test of a leader, all of
+them are but *POST /stop*. In addition, there are:
+
+- *GET /info* -- what the agent is and what it is doing. The _state_ is _Idle_, _Running_,
+  _Completed_ or _Failed_.
+- *POST /test/start* -- start a test. The body is described in
+  *netanvil-cli-leader-server*(1). The answer comes when the test runs.
+- *GET /test/result* -- the result of the last test.
+- *GET /docs* -- a page for the browser about all endpoints, with the fields of most
+  bodies and answers.
+- *POST /cluster/prepare*, *POST /cluster/start*, *POST /cluster/rate*,
+  *POST /cluster/report*, *POST /cluster/stop*, *POST /cluster/result* -- the commands
+  of a leader. They can change with every release.
 
 # METRICS OPTIONS
 

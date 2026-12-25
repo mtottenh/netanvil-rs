@@ -496,6 +496,13 @@ impl SaturationInfo {
         WorkerDrops::describe_worst(&self.worst_workers, self.workers_behind.unwrap_or(0))
     }
 
+    /// Whether requests waited for connections, or gave up, and mattered. This is no
+    /// reason to call the client saturated, but may come along with others.
+    pub fn has_too_few_connections(&self) -> bool {
+        self.client_signals
+            .contains(&ClientSignal::TooFewConnections)
+    }
+
     /// Whether the in-flight limit is all that speaks against the server. It may
     /// then just be slow, and the limit too low for the rate.
     pub fn only_in_flight_limit(&self) -> bool {
@@ -540,6 +547,11 @@ impl ClientSignal {
         )
     }
 
+    /// Whether this blames nobody.
+    fn is_wait(self) -> bool {
+        self == Self::TooFewConnections
+    }
+
     pub fn describe(self) -> &'static str {
         match self {
             Self::TooFewRequests => "too few requests were dispatched",
@@ -549,8 +561,9 @@ impl ClientSignal {
             Self::TooFewConnections => {
                 "there were too few connections for so many unanswered requests. This does not \
                  tell whether the server is at fault: more connections (--max-connections, for \
-                 UDP --udp-max-sockets) or a faster server would have ended the waits. Look for \
-                 pauses and slow requests of the server first, as more connections only hide them"
+                 UDP --udp-max-sockets) or a faster server would have ended the waits. If the \
+                 mean service time is much higher than the usual one, look for pauses and slow \
+                 requests of the server first, as more connections only hide them"
             }
             Self::UnresponsiveWorker => {
                 "a worker did not respond for a while, probably because a plugin call took too long"
@@ -561,11 +574,14 @@ impl ClientSignal {
     /// Say why the client is saturated, and what helps if that is known. More CPUs
     /// do not help [if only some workers are
     /// behind](SaturationInfo::only_some_workers_behind).
+    ///
+    /// Too few connections are not among the reasons, as they do not saturate the
+    /// client. Tell them apart from these, with [`describe`](Self::describe).
     pub fn describe_all(signals: &[Self], only_some_workers: bool) -> String {
         // Lateness and drops follow from the other reasons.
         let other: Vec<_> = signals
             .iter()
-            .filter(|signal| !signal.is_lack_of_capacity())
+            .filter(|signal| !signal.is_lack_of_capacity() && !signal.is_wait())
             .map(|signal| signal.describe())
             .collect();
         match other.is_empty() {
@@ -582,8 +598,8 @@ impl ClientSignal {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ServerSignal {
-    /// More than 5% of the requests failed, not counting those that failed
-    /// inside the client.
+    /// More than 5% of the requests failed, leaving out those that failed inside the
+    /// client.
     Errors,
     /// The p99 service time exceeds 5 seconds.
     SlowResponses,
@@ -632,11 +648,10 @@ impl SaturationAssessment {
 
     /// The conclusion from what was noticed.
     pub fn from_signals(client: &[ClientSignal], server: &[ServerSignal]) -> Self {
-        let is_wait = |signal: &ClientSignal| *signal == ClientSignal::TooFewConnections;
         Self::of(
-            !client.iter().all(is_wait),
+            !client.iter().all(|signal| signal.is_wait()),
             !server.is_empty(),
-            client.iter().any(is_wait),
+            client.iter().any(|signal| signal.is_wait()),
         )
     }
 
@@ -675,6 +690,21 @@ mod tests {
         assert_eq!(of(&[TooFewConnections], &server), ServerSaturated);
         assert_eq!(of(&[TooFewConnections, LateStarts], &[]), ClientSaturated);
         assert_eq!(of(&[LateStarts], &server), BothSaturated);
+    }
+
+    /// Otherwise, "saturated" would come with a text that says that this is not known,
+    /// and without what helps.
+    #[test]
+    fn waits_for_connections_are_no_reason_of_a_saturated_client() {
+        use ClientSignal::*;
+        let describe = |signals: &[ClientSignal]| ClientSignal::describe_all(signals, false);
+        let more_cores = "add more cores or nodes";
+        assert_eq!(describe(&[LateStarts]), more_cores);
+        assert_eq!(describe(&[LateStarts, TooFewConnections]), more_cores);
+        let errors = "requests failed inside the client";
+        assert_eq!(describe(&[LateStarts, Errors, TooFewConnections]), errors);
+        let some = ClientSignal::describe_all(&[Backpressure, TooFewConnections], true);
+        assert!(some.starts_with("only some workers"), "{some}");
     }
 
     #[test]

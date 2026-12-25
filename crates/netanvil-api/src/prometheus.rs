@@ -1,7 +1,5 @@
 //! The metrics of a test as Prometheus reads them.
 
-use netanvil_types::ClientSignal;
-
 use crate::state::SharedState;
 
 /// In the text exposition format.
@@ -290,14 +288,13 @@ pub(crate) fn exposition(state: &SharedState) -> String {
         u8::from(s.assessment.is_client_saturated())
     ));
 
-    let too_few = ClientSignal::TooFewConnections;
     out.push_str(
         "# HELP netanvil_too_few_connections Whether requests waited for connections, or gave up, because of too few connections or a slow target (1=yes).\n",
     );
     out.push_str("# TYPE netanvil_too_few_connections gauge\n");
     out.push_str(&format!(
         "netanvil_too_few_connections{label} {}\n",
-        u8::from(s.client_signals.contains(&too_few))
+        u8::from(s.has_too_few_connections())
     ));
 
     if let Some(workers_behind) = s.workers_behind {

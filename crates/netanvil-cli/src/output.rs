@@ -10,7 +10,7 @@ use anyhow::Context;
 use netanvil_core::{Report, TestResult};
 use netanvil_distributed::result_store::{StoredNodeResult, StoredTestResult};
 use netanvil_types::text::printable;
-use netanvil_types::{ClientSignal, SaturationAssessment, Verdict, WorkerDrops};
+use netanvil_types::{ClientSignal, Verdict, WorkerDrops};
 
 use crate::stderr::Stderr;
 
@@ -367,29 +367,29 @@ fn saturation(result: &StoredTestResult) -> String {
     let drops = |n: &&StoredNodeResult| n.client_signals.contains(&ClientSignal::Backpressure);
     let mut too_busy = result.nodes.iter().filter(drops);
     let only_some_workers = too_busy.all(|node| node.only_some_workers_behind == Some(true));
-    let with_reasons = |label| {
-        let reasons = ClientSignal::describe_all(&result.client_signals, only_some_workers);
-        format!("{label} ({reasons})")
+    let Some(assessment) = result.saturation else {
+        return "unknown".into();
     };
-    // Which can be the server's fault.
-    let waits = "waits for connections";
-    match result.saturation {
-        None => "unknown".into(),
-        Some(SaturationAssessment::Healthy) => "none".into(),
-        Some(SaturationAssessment::WaitedForConnections) => with_reasons(waits),
-        Some(SaturationAssessment::ClientSaturated) => with_reasons("client"),
-        Some(SaturationAssessment::ServerSaturated) => match result.client_signals[..] {
-            [] => "server".into(),
-            _ => format!("server, and {}", with_reasons(waits)),
-        },
-        Some(SaturationAssessment::BothSaturated) => {
-            format!("{} and server", with_reasons("client"))
-        }
+    let client = assessment.is_client_saturated().then(|| {
+        let reasons = ClientSignal::describe_all(&result.client_signals, only_some_workers);
+        format!("client ({reasons})")
+    });
+    let server = assessment.is_server_saturated().then(|| "server".into());
+    // Which can be the fault of either.
+    let too_few = ClientSignal::TooFewConnections;
+    let waits = result.client_signals.contains(&too_few);
+    let waits = waits.then(|| format!("waits for connections ({})", too_few.describe()));
+    let parts: Vec<String> = [client, server, waits].into_iter().flatten().collect();
+    match parts.is_empty() {
+        true => "none".into(),
+        false => parts.join(", and "),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use netanvil_types::SaturationAssessment;
+
     use super::*;
 
     #[test]
@@ -403,16 +403,34 @@ mod tests {
             };
             saturation(&result)
         };
-        let waits = ClientSignal::TooFewConnections;
-        let starts_with = |report: String, start| assert!(report.starts_with(start), "{report}");
-        let start = "waits for connections (there were too few connections";
-        starts_with(report(WaitedForConnections, vec![waits]), start);
-        let start = "server, and waits for connections (there were too few connections";
-        starts_with(report(ServerSaturated, vec![waits]), start);
+        let (waits, late) = (ClientSignal::TooFewConnections, ClientSignal::LateStarts);
+        let waited = "waits for connections (there were too few connections";
+        let client = "client (add more cores or nodes)";
+        for (assessment, signals, start) in [
+            (Healthy, vec![], "none".to_string()),
+            (WaitedForConnections, vec![waits], waited.into()),
+            (ClientSaturated, vec![late], client.into()),
+            // One agent waits, another is too busy.
+            (
+                ClientSaturated,
+                vec![waits, late],
+                format!("{client}, and {waited}"),
+            ),
+            (
+                ServerSaturated,
+                vec![waits],
+                format!("server, and {waited}"),
+            ),
+            (
+                BothSaturated,
+                vec![late, waits],
+                format!("{client}, and server, and {waited}"),
+            ),
+        ] {
+            let report = report(assessment, signals);
+            assert!(report.starts_with(&start), "{report}");
+        }
         assert_eq!(report(ServerSaturated, vec![]), "server");
-        // One agent waits, another is too busy.
-        let both = vec![waits, ClientSignal::LateStarts];
-        starts_with(report(ClientSaturated, both), "client (");
     }
 
     #[test]

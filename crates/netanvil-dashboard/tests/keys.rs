@@ -395,6 +395,16 @@ fn going_on_after_a_pause() {
     let paused = [Command::Hold(90.0), Command::Hold(0.0)];
     assert_eq!(tell(&mut app, &mut test, "h 9 0 enter h 0 enter"), paused);
     assert_eq!(app.resume(), Resume::Held(90.0));
+    // Nor is a second pause what was before the first one.
+    for command in [Command::Release, Command::Hold(80.0)] {
+        test.apply(command);
+        (0..3).for_each(|_| test.step(&mut app));
+    }
+    assert_eq!(press(&mut app, "p"), []);
+    test.apply(Command::Hold(0.0));
+    (0..3).for_each(|_| test.step(&mut app));
+    assert_eq!(tell(&mut app, &mut test, "y"), [Command::Hold(0.0)]);
+    assert_eq!(tell(&mut app, &mut test, "p y"), [Command::Hold(80.0)]);
 }
 
 /// It says so only as long as that is true.

@@ -7,12 +7,14 @@ use std::io;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use netanvil_proto::cluster::{
     NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest,
-    StartRequest, StopRequest, TestOutcome, TestReport, TestRequest,
+    StartRequest, StopRequest, TestOutcome, TestRef, TestReport, TestRequest,
 };
 use netanvil_serve::{timestamp, Credentials, Mark, Name, MAX_BODY_BYTES};
 use netanvil_types::text::printable;
+use netanvil_types::PlannedLoad;
 use reqwest::header::CONTENT_TYPE;
 use reqwest::tls::TlsInfo;
 use rustls::pki_types::UnixTime;
@@ -91,6 +93,8 @@ pub struct HttpNodeClient {
     until: SystemTime,
     /// The name in the certificate that each address has shown.
     names: Mutex<HashMap<String, Option<Name>>>,
+    /// See [`Self::prepared`].
+    prepared: Mutex<Vec<((TestRef, PlannedLoad), Bytes)>>,
 }
 
 impl HttpNodeClient {
@@ -110,6 +114,7 @@ impl HttpNodeClient {
             client,
             until: credentials.until,
             names: Mutex::default(),
+            prepared: Mutex::default(),
         })
     }
 
@@ -207,6 +212,20 @@ impl HttpNodeClient {
                 Ok(())
             }
         }
+    }
+
+    /// The body of a `prepare` request. Agents with the same share of the load get the
+    /// same one, which exists once for all of them: it can have many megabytes.
+    fn prepared(&self, request: &PrepareRequest) -> Result<Bytes, NodeError> {
+        let mut prepared = self.prepared.lock().unwrap();
+        let which = (request.test.clone(), request.planned_load);
+        if let Some((_, body)) = prepared.iter().find(|(known, _)| *known == which) {
+            return Ok(body.clone());
+        }
+        let body = serde_json::to_vec(request).map_err(|e| NodeError::NoAnswer(e.to_string()))?;
+        let body = Bytes::from(body);
+        prepared.push((which, body.clone()));
+        Ok(body)
     }
 
     fn no_answer(&self, error: &reqwest::Error) -> NodeError {
@@ -355,7 +374,7 @@ impl NodeClient for HttpNodeClient {
     }
 
     async fn prepare(&self, addr: &str, request: &PrepareRequest) -> Result<(), NodeError> {
-        let body = serde_json::to_vec(request).map_err(|e| NodeError::NoAnswer(e.to_string()))?;
+        let body = self.prepared(request)?;
         if body.len() > MAX_BODY_BYTES {
             // The agent would close the connection before it is sent.
             return Err(NodeError::Refused {
@@ -375,6 +394,7 @@ impl NodeClient for HttpNodeClient {
     }
 
     async fn start(&self, addr: &str, request: &StartRequest) -> Result<(), NodeError> {
+        self.prepared.lock().unwrap().clear();
         self.order(addr, "start", request).await
     }
 
@@ -432,6 +452,30 @@ mod tests {
         };
         assert_eq!(code, RefusalCode::Invalid);
         assert!(message.contains("no more than 67108864"), "{message}");
+    }
+
+    /// Otherwise there would be as many copies of a large test as there are agents.
+    #[test]
+    fn agents_with_the_same_share_get_the_same_bytes() {
+        let client = HttpNodeClient::new(testing::client(Kind::Leader, Kind::Agent)).unwrap();
+        let load = TestConfig::default().planned_load();
+        let request = |fraction| PrepareRequest {
+            protocol_version: PROTOCOL_VERSION,
+            release: "1.2.3".into(),
+            test: TestRef {
+                test_id: "t".into(),
+                leader_id: "l".into(),
+            },
+            lease_ms: 1000,
+            planned_load: load.share(fraction),
+            config: TestConfig::default(),
+        };
+        let [first, same, other] =
+            [0.5, 0.5, 0.25].map(|share| client.prepared(&request(share)).unwrap());
+        assert_eq!(first.as_ptr(), same.as_ptr());
+        for (body, share) in [(&first, 0.5), (&other, 0.25)] {
+            assert_eq!(**body, serde_json::to_vec(&request(share)).unwrap());
+        }
     }
 
     /// A connection that an agent has refused.

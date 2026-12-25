@@ -887,6 +887,28 @@ fn whoever_watches_waits_for_the_next_test_and_stays_until_they_leave() {
     assert!(terminal.is_restored());
 }
 
+/// It is the next one, and whoever waits for it wants to know that it failed.
+#[test]
+fn a_test_that_fails_at_once_is_shown_to_whoever_waits_for_it() {
+    let _alone = alone();
+    let server = recording::http();
+    let (agents, places) = agents(&["lg-one"]);
+    let leader = Daemon::start(&places);
+    drop(agents);
+    let first = leader.submit(&server, "7s");
+    wait_until("its end", || leader.get(&first, "")["status"] == "failed");
+    let mut terminal = Terminal::run(&mut leader.watch(""), (200, 30), None, None);
+    terminal.wait_for_text("waiting for the next one");
+    let second = leader.submit(&server, "7s");
+    terminal.wait_for_text(&second);
+    terminal.wait_for_text("the test failed: ");
+    terminal.wait_for_text(" OVER ");
+    terminal.send("q");
+    assert!(terminal.end().success());
+    let text = terminal.screen.normal();
+    assert_in_order(&text, &["waiting", &second, "the test failed: ", "/result"]);
+}
+
 /// Whoever sends it: the test belongs to somebody else.
 #[test]
 fn a_signal_ends_the_view_and_not_the_test() {

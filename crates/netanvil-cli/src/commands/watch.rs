@@ -75,8 +75,9 @@ impl Finder<'_> {
     /// that fits into one answer.
     async fn find(&self) -> Result<Answer> {
         let (mut said, mut is_there) = (String::new(), false);
+        let mut known = None;
         loop {
-            let waits_for = match self.look().await {
+            let waits_for = match self.look(&mut known).await {
                 Ok(Found::Test(answer)) => return Ok(*answer),
                 Ok(Found::Nothing(waits_for)) => waits_for,
                 // It has answered before, so it may only have been started again.
@@ -92,14 +93,26 @@ impl Finder<'_> {
         }
     }
 
-    async fn look(&self) -> Result<Found> {
+    /// `known` are the tests that were over before, once there was an answer.
+    async fn look(&self, known: &mut Option<Vec<TestId>>) -> Result<Found> {
         let id = match &self.test {
             Some(id) => id.clone(),
             None => {
                 let tests = self.tests().await?;
-                match next(&tests) {
-                    Some(test) => test.id.clone(),
-                    None => return Ok(Found::Nothing(self.no_test(&tests).await)),
+                let now = || over(&tests).map(|test| test.id.clone()).collect();
+                let before = known.get_or_insert_with(now);
+                if let Some(test) = next(&tests) {
+                    test.id.clone()
+                } else {
+                    // The next one can fail before this hears of it.
+                    for test in over(&tests).filter(|test| !before.contains(&test.id)) {
+                        let answer = self.about(&test.id).await;
+                        if let Some(answer) = answer.ok().filter(has_begun) {
+                            return Ok(Found::Test(Box::new(answer)));
+                        }
+                    }
+                    *before = now();
+                    return Ok(Found::Nothing(self.no_test(&tests).await));
                 }
             }
         };
@@ -122,7 +135,7 @@ impl Finder<'_> {
             }
             Err(e) => return Err(self.no_answer(e)),
         };
-        if answer.news.about.is_some() {
+        if has_begun(&answer) {
             return Ok(Found::Test(Box::new(answer)));
         }
         if let Some(end) = remote::how_it_ended(&answer.info) {
@@ -153,9 +166,8 @@ impl Finder<'_> {
     /// What to say if there is no test to show.
     async fn no_test(&self, tests: &[TestInfo]) -> String {
         let mut text = format!("no test runs at {}, waiting for the next one", self.leader);
-        if let Some(last) = tests.iter().rfind(|test| test.status.is_final()) {
-            let answer = self.about(&last.id).await;
-            if answer.is_ok_and(|answer| answer.news.about.is_some()) {
+        if let Some(last) = over(tests).last() {
+            if self.about(&last.id).await.is_ok_and(|it| has_begun(&it)) {
                 text += &format!("; how the last one was: --test {}", last.id);
             }
         }
@@ -167,6 +179,15 @@ enum Found {
     Test(Box<Answer>),
     /// What this waits for.
     Nothing(String),
+}
+
+/// Whether there is something to show.
+fn has_begun(answer: &Answer) -> bool {
+    answer.news.about.is_some()
+}
+
+fn over(tests: &[TestInfo]) -> impl DoubleEndedIterator<Item = &TestInfo> {
+    tests.iter().filter(|test| test.status.is_final())
 }
 
 /// The test that runs, or the next one, of those that a leader has.

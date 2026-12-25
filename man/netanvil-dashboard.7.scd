@@ -82,8 +82,9 @@ says where you are.
 	many requests are in flight, or the target answers less than 90% of the requests. If
 	its answers take 2 seconds, these are the requests of 2 seconds before. It takes at
 	least three intervals to see that, and more at a low rate, to tell it from chance.
-	For the same reason, the word stays longer than the trouble: some seconds, or up to
-	a minute if there are only one or two requests per second.
+	For the same reason, the word stays longer than the trouble: some seconds, up to
+	half a minute with less than ten requests per second, and a minute or more with
+	one or two.
 
 *LATE*
 	More than 10% of the requests start more than 1 ms late (at least ten, or half of

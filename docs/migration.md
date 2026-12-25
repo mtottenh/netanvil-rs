@@ -87,7 +87,7 @@ to get the old number, which was the number of CPUs minus 2.
   widen `net.ipv4.ip_local_port_range`. Agents refuse such tests as well. Other
   limits only lead to warnings, see "Limits of the machine" in netanvil-cli(1).
 - The time limit for UDP and DNS requests is 5 seconds unless `--timeout` or
-  `request_timeout` says something else. It was 30 seconds.
+  `timeout` in JSON says something else. It was 30 seconds.
 - With `--output json`, there is a document even if the test could not run. It
   then only has an `error`. All results have a new field `verdict`, and those of
   tests that failed have an `error`.
@@ -120,7 +120,7 @@ to get the old number, which was the number of CPUs minus 2.
   the rates lower, if the load generator was behind at the end. What it sent late
   used to count, but not the time in which it did.
 - **Requests that run into the connect timeout count as timeouts**, no longer as
-  failed connections, so `refusestop_threshold` does not include them.
+  failed connections, so `--max-refused` does not include them.
 - **DNS replies with a response code such as SERVFAIL or REFUSED are errors**, as
   the query was not answered. Only NOERROR and NXDOMAIN are not. They used to count
   as successful.
@@ -160,7 +160,7 @@ these three, and so are the means, but not the maxima.
 | Before | Now |
 |---|---|
 | `--rate-mode pid` with `--pid-metric M --pid-target V` | `--rate-mode adaptive --setpoint M=V`. The old form has been an error for a while |
-| `--pid-kp`, `--pid-ki`, `--pid-kd` | `--gains KP,KI,KD`. The units have changed, see netanvil-rate-control(7), so the old values must not be used again |
+| `--pid-kp`, `--pid-ki`, `--pid-kd` | `--gains KP,KI,KD`. The units have changed, so the old values must not be used again, see [Gains of a setpoint](#gains-of-a-setpoint) |
 | `--rate-mode ramp` | `--rate-mode adaptive`, which takes the same `--ramp-*` options |
 | `--pid-min-rps`, `--pid-max-rps`, `--pid-autotune-duration` | `--min-rps`, `--max-rps`, `--autotune-duration`. The old names still work |
 | `--pid-constraint` | `--limit`. The old name still works, and now has an effect |
@@ -274,10 +274,50 @@ own still carry it.
 
 ### Configurations and submitted tests
 
-- The errors above also apply to JSON: `TestConfig` and `TestSpec` with options that
-  have no effect are refused. That is `tls_client` without an `https://` target or a
+**A test has one JSON format.** `POST /tests` of a leader daemon, `POST /test/start` of
+an agent and files for `--rate-config` had two, with different names for the same
+thing. Now a field has the name of its option everywhere, and durations are text such as
+`"30s"`.
+
+| `POST /tests` before | `POST /test/start` before | Now, in both |
+|---|---|---|
+| `num_cores` | `num_cores` | `cores` |
+| `error_status_threshold` | `error_status_threshold` | `error_threshold` |
+| `autostop_threshold` | `autostop_threshold` | `max_errors` |
+| | `refusestop_threshold` | `max_refused` |
+| | `target_bytes` | `max_bytes` |
+| | `warmup_duration` | `warmup` |
+| | `bandwidth_limit_bps` | `bandwidth` |
+| | `md5_check_enabled` | `check_md5` |
+| | `"graceful_shutdown": false` | `"drain_timeout": "0s"` |
+| `timeout` | `connections.request_timeout` | `timeout` |
+| | `connections.max_in_flight_per_core` | `max_in_flight` |
+| | `connections.max_connections_per_core` | `connections.max_connections` |
+| `connection_policy` | `connections.connection_policy` | `connections.connection_policy` |
+| `"external_metrics_url": "http://a/load", "external_metrics_field": "cpu"` | the same | `"external_metrics": {"url": "http://a/load", "field": "cpu"}` |
+| `"duration": "30s"` | `"duration": {"secs": 30, "nanos": 0}` | `"duration": "30s"`, and so for all durations |
+| `"gains": {"kp": 1, "ki": 1, "kd": 0}` | the same | `"gains": {"kp": 1, "ki_per_s": 1, "kd_s": 0}`, with values in [other units](#gains-of-a-setpoint) |
+| `"tracking_gain": 0.5` | the same | Leave it out. There is no such setting any more |
+| `"rate": {"type": "Static", "rps": 5}` | `"rate": {"Static": {"rps": 5}}` | `"rate": {"type": "Static", "rps": 5}`, also in a file for `--rate-config` |
+
+- The old format is refused. The error shows the same test in the new one, without what
+  may be secret, and `--rate-config` does so too. Where the default has changed, it has
+  the old one: `"timeout": "30s"`, which is shorter for UDP and DNS now, and
+  `"on_missing": "Ignore"`. A test that still has `[fill in]` or `[hidden]` in the place of
+  a value is refused.
+- For an agent, all fields but `targets`, `duration` and `rate` can now be left out.
+- `config` in the answer to `GET /tests/{id}` has the new names as well, and durations
+  in their usual form: a test with `"5m"` has `"300s"` there.
+- A leader daemon reads the tests that older releases have stored. It writes a file
+  again when its test ends, or to remove a password from it. After that, an older
+  release does not find this test any more. Keep a copy of the directory if you may have
+  to go back.
+
+Apart from the names:
+
+- The errors above also apply to JSON: options that have no effect are refused. That is `tls_client` without an `https://` target or a
   plugin, `control_trace` without an adaptive rate, `method` with a plugin, everything
-  that is only for another protocol, such as `method` and `error_status_threshold` for
+  that is only for another protocol, such as `method` and `error_threshold` for
   a `udp://` target, a `connection_policy` for TCP in mode `crr`, and in the section
   of the protocol:
   - TCP: `framing` other than `raw` and `expect_response: false` except in mode
@@ -289,7 +329,7 @@ own still carry it.
   - UDP: `max_sockets` with `sequenced` matching, and without `expect_response` also a
     `loss_timeout` other than 1 second.
 - A `control_interval` below one second is refused as well, and so is 0 for
-  `max_requests`, `autostop_threshold`, `refusestop_threshold` and `target_bytes`.
+  `max_requests`, `max_errors`, `max_refused` and `max_bytes`.
 - Agents refuse `criteria` in `POST /test/start`, as they do not judge results. A
   leader and `netanvil-cli test` do.
 - The leader daemon removes passwords and private keys from the tests that older
@@ -306,15 +346,32 @@ own still carry it.
     needed, so the header can be left out. With a plugin, which generates the bodies,
     any number is accepted.
 - Leader and agents have to be of the same release.
-- In a test for an agent, `POST /test/start`, the two fields for external metrics are
-  one, so that neither can be missing:
 
-  | Before | Now |
+#### Gains of a setpoint
+
+The gains now belong to the *relative* error, `(target - value) / target`, and to
+seconds instead of control intervals. In JSON, their names say so: `kp`, `ki_per_s` and
+`kd_s`. JSON with `ki` or `kd` is refused, in a submitted test, in a file for
+`--rate-config` and for the action `set_gains` of a running test, and the error says why.
+
+- Gains in the JSON of a test or a file had no effect in 0.1.36: it tuned its own,
+  without a message. For the same behaviour, leave out `gains`.
+- `--pid-kp`, `--pid-ki` and `--pid-kd` of `test`, and `set_gains`, did have an effect.
+  The best replacement is to leave them out as well, or to start with `kp` = 0.05 and
+  `ki_per_s` = 0.005. There is no exact conversion, as the controller itself is another
+  one. For an old `ki` of 0, this comes close:
+
+  | Now | From the old values |
   |---|---|
-  | `"external_metrics_url": "http://a/load", "external_metrics_field": "cpu"` | `"external_metrics": {"url": "http://a/load", "field": "cpu"}` |
+  | `ki_per_s` | old `kp` * target / control interval in seconds |
+  | `kp` | old `kd` * target |
+  | `kd_s` | 0 |
 
-  The old names are unknown fields, also if they are `null`. A configuration that
-  was written by an older release has them, so remove them.
+  The old `ki` has no counterpart. For example, `--pid-kp 0.001` with a target of 50 ms
+  and an interval of 3 s is about `ki_per_s` = 0.017.
+- Stored tests keep their controller. Those of 0.1.36 contain the automatic tuning
+  that was really used.
+- `GET /controller` shows the gains under the new names, too.
 
 ### Control APIs
 
@@ -381,7 +438,9 @@ These no longer compile:
 - A `HttpRequestSpec { .. }` without `shared_headers` needs `..Default::default()`.
 - `HttpRequestSpec` is not `Send` any more. Send what you need of it to another
   thread, not the whole.
-- `TestSpec` and the types for its rate are in `netanvil_types::spec`.
+- `TestSpec` and the types for its rate are gone. `TestConfig` has the same options, and
+  its fields have the names from the table [above](#configurations-and-submitted-tests).
+  `TestQueue::enqueue` takes a `TestConfig`, and `enqueue_config` is `enqueue_own`.
 - How threads are assigned to CPUs has moved from `netanvil_core::isolation` to
   `netanvil_core::placement`, and everything about the CPUs themselves to
   `netanvil-topology`. It has types for the numbers of CPUs and for sets of them.

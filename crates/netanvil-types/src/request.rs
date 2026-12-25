@@ -113,11 +113,35 @@ pub struct ExecutionResult {
 pub struct TimingBreakdown {
     pub dns_lookup: Duration,
     pub tcp_connect: Duration,
+    /// Set for the first answered request of a connection that was opened with
+    /// TCP Fast Open. If data left with the SYN, nothing waited for the TCP
+    /// handshake: `tcp_connect` is next to nothing, and the round trip is part
+    /// of `tls_handshake`, or else of `time_to_first_byte`.
+    pub fast_open: Option<FastOpen>,
     pub tls_handshake: Duration,
     pub time_to_first_byte: Duration,
     pub content_transfer: Duration,
     /// Service time: from the start of execution to completion.
     pub total: Duration,
+}
+
+/// What became of the attempt to send data along with the SYN of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastOpen {
+    /// The server took the data, which saved a round trip.
+    Accepted,
+    /// The SYN had no data, because the kernel has no cookie of this server yet.
+    /// It asks for one, for later connections. A server without Fast Open never
+    /// sends any. If the kernel has stopped using Fast Open for a while
+    /// (`tcp_fastopen_blackhole_timeout_sec`), it looks the same.
+    NoCookie,
+    /// The server ignored the data, so it was sent again after the handshake.
+    /// The server no longer accepts the cookie, or has too many such
+    /// connections waiting.
+    Ignored,
+    /// The SYN had to be sent again, without data. If this happens often,
+    /// something on the way drops SYNs that have some.
+    Lost,
 }
 
 /// Errors that can occur during request execution.
@@ -275,14 +299,12 @@ impl ExecutionResult {
         self.intended_time.saturating_duration_since(self.sent_time)
     }
 
-    /// Classify the result. A `status` of at least `error_status_threshold` is
+    /// Classify the result. A `status` of at least `error_threshold` is
     /// an error, unless the threshold is 0.
-    pub fn outcome(&self, error_status_threshold: u16) -> Outcome {
+    pub fn outcome(&self, error_threshold: u16) -> Outcome {
         match &self.error {
             None => match self.status {
-                Some(s) if error_status_threshold > 0 && s >= error_status_threshold => {
-                    Outcome::Rejected
-                }
+                Some(s) if error_threshold > 0 && s >= error_threshold => Outcome::Rejected,
                 _ => Outcome::Success,
             },
             Some(ExecutionError::Connect(_) | ExecutionError::Tls(_)) => Outcome::NotConnected,

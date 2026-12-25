@@ -46,6 +46,14 @@ pub(crate) fn check(
         destinations,
         pool: connection_limits(config),
     };
+    if config.connections.tcp_fast_open && machine.allows_fast_open() == Some(false) {
+        return Err(NetAnvilError::Config(
+            "this machine does not allow TCP Fast Open, so the test could not open any \
+             connection. Set the lowest bit of net.ipv4.tcp_fastopen (sysctl \
+             net.ipv4.tcp_fastopen=1), or turn off tcp_fast_open"
+                .into(),
+        ));
+    }
     let mut warnings = Vec::new();
     if let Some((open, limit)) = machine.open_files() {
         warnings.extend(files(&needs, open, limit)?);
@@ -90,10 +98,8 @@ impl Needs<'_> {
     /// Requests that can be in progress at the same time, if none is answered.
     fn concurrency(&self) -> f64 {
         let timeout = self.config.request_timeout();
-        let connections = &self.config.connections;
-        let limit = connections
-            .max_in_flight_per_core
-            .resolve(None, timeout, self.workers);
+        let limit = self.config.max_in_flight;
+        let limit = limit.resolve(None, timeout, self.workers);
         let limit = limit.map_or(f64::INFINITY, |n| n as f64 * self.workers as f64);
         limit.min(self.load.peak_rps * timeout.as_secs_f64())
     }
@@ -112,7 +118,7 @@ impl Needs<'_> {
     /// targets, which get this share of the requests. 0 if it has no limit: that
     /// is the default, and says nothing about the test.
     fn allowed_connections(&self, targets: usize, share: f64) -> f64 {
-        let limit = self.config.connections.max_connections_per_core;
+        let limit = self.config.connections.max_connections;
         let workers = self.workers as f64;
         let allowed = limit.unwrap_or(0) as f64 * workers;
         let allowed = match (self.config.protocol_kind(), self.config.http_version) {
@@ -215,7 +221,7 @@ fn files(needs: &Needs, open: u64, limit: u64) -> Result<Option<String>> {
             (per_target > total && needed).then(|| {
                 format!(
                     "up to {per_target} connections per worker and target are allowed \
-                     (max_connections_per_core), but the limit on open files only leaves {total} \
+                     (max_connections), but the limit on open files only leaves {total} \
                      per worker. If all are busy, requests wait. {MORE_FILES}"
                 )
             })
@@ -225,7 +231,7 @@ fn files(needs: &Needs, open: u64, limit: u64) -> Result<Option<String>> {
             let most = needs.allowed_connections(targets, 1.0);
             (most > left).then(|| {
                 format!(
-                    "the test may have {most:.0} connections (max_connections_per_core), but this \
+                    "the test may have {most:.0} connections (max_connections), but this \
                      process can only open {left:.0} more files. If the target is so slow that \
                      more are needed, requests fail. {MORE_FILES}"
                 )
@@ -317,7 +323,7 @@ fn allowed_connections(needs: &Needs, ports: &PortsFor) -> Option<String> {
     let most = needs.allowed_connections(server.targets.len(), server.share);
     (most > ports.total()).then(|| {
         format!(
-            "the test may have {most:.0} connections to {server} (max_connections_per_core), but \
+            "the test may have {most:.0} connections to {server} (max_connections), but \
              this machine only has {ports}. If the target is so slow that more are needed, \
              requests fail. Lower the limit, {MORE_PORTS}"
         )
@@ -464,6 +470,17 @@ mod tests {
     }
 
     #[test]
+    fn without_permission_for_fast_open_nothing_could_be_sent() {
+        let off = Fixture::new(&[("proc/sys/net/ipv4/tcp_fastopen", "2\n")]);
+        let mut config = config(FAR, ConnectionPolicy::KeepAlive, 10.0, 1);
+        check_on(&off.machine(), &config, 1).unwrap();
+        config.connections.tcp_fast_open = true;
+        let error = check_on(&off.machine(), &config, 1).unwrap_err();
+        assert!(error.to_string().contains("sysctl net.ipv4.tcp_fastopen=1"));
+        check_on(&Fixture::new(&[]).machine(), &config, 1).unwrap();
+    }
+
+    #[test]
     fn a_connection_per_request_can_use_up_the_ports() {
         let new = |target, rps, secs| {
             about_ports(&config(target, ConnectionPolicy::AlwaysNew, rps, secs), 2)
@@ -516,7 +533,7 @@ mod tests {
         assert!(warning.contains(expected), "{warning}");
         // Each of them has its own limit on connections.
         config.connections.connection_policy = ConnectionPolicy::KeepAlive;
-        config.connections.max_connections_per_core = Some(200);
+        config.connections.max_connections = Some(200);
         config.rate = RateConfig::Static { rps: 10_000.0 };
         let warning = about_ports(&config, 80).unwrap();
         assert!(warning.contains("may have 32000 connections"), "{warning}");
@@ -530,7 +547,7 @@ mod tests {
         let machine = fixture.machine();
         let looked_up = |policy, limit, rps| {
             let mut config = config(FAR, policy, rps, 60);
-            config.connections.max_connections_per_core = limit;
+            config.connections.max_connections = limit;
             let destinations = Destinations::of(&config);
             let mut needs = needs(&config, 100, (0, 0));
             needs.destinations = destinations.as_ref();
@@ -663,15 +680,15 @@ mod tests {
     #[test]
     fn a_limit_on_connections_is_not_a_need() {
         let mut config = config(FAR, ConnectionPolicy::KeepAlive, 10_000.0, 60);
-        config.connections.max_connections_per_core = Some(500);
+        config.connections.max_connections = Some(500);
         // It would take a server that needs three seconds for a request.
         let warning = about_ports(&config, 64).unwrap();
         assert!(warning.contains("may have 32000 connections"), "{warning}");
         assert!(about_ports(&config, 32).is_none());
         // Not even if no request was answered.
-        config.connections.request_timeout = Some(Duration::from_secs(2));
+        config.timeout = Some(Duration::from_secs(2));
         assert!(about_ports(&config, 64).is_none());
-        config.connections.request_timeout = Some(Duration::from_secs(30));
+        config.timeout = Some(Duration::from_secs(30));
         config.http_version = HttpVersion::Http2c;
         assert!(about_ports(&config, 64).is_none());
     }
@@ -729,7 +746,7 @@ mod tests {
         }
         assert_eq!(about(&config, (1_000, 1_000)), None);
         // Requests that never exist do not have to wait.
-        config.connections.request_timeout = Some(Duration::from_secs(20));
+        config.timeout = Some(Duration::from_secs(20));
         assert_eq!(about(&config, (1_200, 1_000)), None);
     }
 

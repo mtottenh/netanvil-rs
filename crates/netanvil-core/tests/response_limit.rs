@@ -8,9 +8,8 @@ use std::time::{Duration, Instant};
 
 use netanvil_core::GenericTestBuilder;
 use netanvil_types::{
-    ConnectionConfig, ExecutionResult, GenerateError, HttpRequestSpec, NoopPacketSource,
-    PluginConfig, PluginLimits, PluginType, RateConfig, RequestContext, RequestExecutor,
-    RequestGenerator, TestConfig,
+    ExecutionResult, GenerateError, HttpRequestSpec, NoopPacketSource, PluginConfig, PluginLimits,
+    PluginType, RateConfig, RequestContext, RequestExecutor, RequestGenerator, TestConfig,
 };
 
 const BODY: usize = 10 << 20;
@@ -96,11 +95,8 @@ fn a_worker_limits_the_responses_to_the_memory_of_the_plugin() {
         targets: vec!["http://localhost".into()],
         duration: Duration::from_millis(500),
         rate: RateConfig::Static { rps: 40.0 },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(5)),
         plugin: Some(PluginConfig {
             plugin_type: PluginType::Lua,
             source: Vec::new(),

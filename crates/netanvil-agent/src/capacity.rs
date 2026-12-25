@@ -4,6 +4,7 @@
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use netanvil_types::parse::format_duration;
 use netanvil_types::{PluginLimits, TestConfig};
 
 /// The longest load timeout that a test may ask for, unless the operator decides
@@ -22,8 +23,8 @@ pub(crate) fn default_plugin_limits(cores: usize) -> PluginLimits {
     let per_core = half_mb / cores.max(1) as u64;
     let default = PluginLimits::default();
     PluginLimits {
-        load_timeout_ms: MAX_PLUGIN_LOAD_TIMEOUT.as_millis() as u64,
-        call_timeout_ms: MAX_PLUGIN_CALL_TIMEOUT.as_millis() as u64,
+        load_timeout: MAX_PLUGIN_LOAD_TIMEOUT,
+        call_timeout: MAX_PLUGIN_CALL_TIMEOUT,
         // Tests that ask for nothing special should always run.
         memory_mb: (per_core as u32).clamp(default.memory_mb, *PluginLimits::MEMORY_MB.end()),
     }
@@ -39,7 +40,7 @@ fn memory_bytes() -> Option<u64> {
     Some((total * 1024).min(group.unwrap_or(u64::MAX)))
 }
 
-/// Refuse a test whose plugin may use more than `max`. `config.num_cores` must
+/// Refuse a test whose plugin may use more than `max`. `config.cores` must
 /// be known.
 pub(crate) fn check_plugin_limits(
     config: &TestConfig,
@@ -56,19 +57,18 @@ pub(crate) fn check_plugin_limits(
         ))
     };
     let mib = |mb: u64| format!("{mb} MiB");
-    let ms = |ms: u64| format!("{ms} ms");
-    if asked.load_timeout_ms > max.load_timeout_ms {
+    if asked.load_timeout > max.load_timeout {
         return too_high(
             "a load timeout",
-            ms(asked.load_timeout_ms),
-            ms(max.load_timeout_ms),
+            format_duration(asked.load_timeout),
+            format_duration(max.load_timeout),
         );
     }
-    if asked.call_timeout_ms > max.call_timeout_ms {
+    if asked.call_timeout > max.call_timeout {
         return too_high(
             "a call timeout",
-            ms(asked.call_timeout_ms),
-            ms(max.call_timeout_ms),
+            format_duration(asked.call_timeout),
+            format_duration(max.call_timeout),
         );
     }
     if asked.memory_mb > max.memory_mb {
@@ -81,7 +81,7 @@ pub(crate) fn check_plugin_limits(
     // A test may start more workers than there are cores.
     let total = |mb: u32, cores: usize| u64::from(mb) * cores as u64;
     let (asked, max) = (
-        total(asked.memory_mb, config.num_cores),
+        total(asked.memory_mb, config.cores),
         total(max.memory_mb, cores),
     );
     if asked > max {

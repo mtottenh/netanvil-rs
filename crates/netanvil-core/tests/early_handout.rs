@@ -68,7 +68,7 @@ fn two_workers(rps: f64, duration: Duration) -> TestConfig {
         targets: vec!["http://mock.test/".into()],
         duration,
         rate: RateConfig::Static { rps },
-        num_cores: 2,
+        cores: 2,
         control_interval: Duration::from_secs(1),
         ..Default::default()
     }

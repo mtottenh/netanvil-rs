@@ -11,15 +11,15 @@ use netanvil_types::{
 };
 
 const LIMITS: PluginLimits = PluginLimits {
-    load_timeout_ms: 300,
-    call_timeout_ms: 100,
+    load_timeout: Duration::from_millis(300),
+    call_timeout: Duration::from_millis(100),
     memory_mb: 16,
 };
 
 /// For tests of something else than time, which may run on a busy machine.
 const PATIENT: PluginLimits = PluginLimits {
-    load_timeout_ms: 60_000,
-    call_timeout_ms: 10_000,
+    load_timeout: Duration::from_millis(60_000),
+    call_timeout: Duration::from_millis(10_000),
     memory_mb: 16,
 };
 
@@ -173,7 +173,7 @@ fn other_instances_are_not_disturbed() {
     let counting = wasmtime::Module::new(&engine, source(&format!("{count} {NEXT_URL}"))).unwrap();
     let start = |module: &wasmtime::Module, call_timeout_ms| -> Generator {
         let limits = PluginLimits {
-            call_timeout_ms,
+            call_timeout: Duration::from_millis(call_timeout_ms),
             ..LIMITS
         };
         let setup = PluginSetup::new(&[], ()).unwrap().with_limits(limits);

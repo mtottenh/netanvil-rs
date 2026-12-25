@@ -289,7 +289,7 @@ fn an_idle_window_holds_the_rate() {
 #[test]
 fn a_lost_signal_follows_on_missing() {
     let signal = |policy: &str| json!({ "name": "load", "on_missing": policy });
-    let manual = json!({ "kp": 0.1, "ki": 0.02 });
+    let manual = json!({ "kp": 0.1, "ki_per_s": 0.02 });
     for policy in ["Ignore", "Hold", "Backoff"] {
         let constraints = [
             setpoint(signal(policy), 80.0, manual.clone()),
@@ -341,7 +341,7 @@ fn ignoring_a_lost_signal_leaves_the_decision_to_the_others() {
 
 #[test]
 fn throughput_that_is_not_measured_does_not_raise_the_rate() {
-    let gains = json!({ "kp": 0.1, "ki": 0.02 });
+    let gains = json!({ "kp": 0.1, "ki_per_s": 0.02 });
     let constraints = json!([setpoint(json!("ThroughputRecv"), 100.0, gains)]);
     let mut sim = Loop::new(
         adaptive(10.0, 10_000.0, 100.0, constraints, json!({})),
@@ -552,7 +552,7 @@ fn timeouts_during_warmup_cut_the_rate() {
 #[test]
 fn pid_settles_without_overshoot_over_gains_and_delays() {
     // Ideal rate is 1000. Gains for a process gain of 1 at a delay of 2-3 s.
-    let gains = json!({ "kp": 0.2, "ki": 0.1 });
+    let gains = json!({ "kp": 0.2, "ki_per_s": 0.1 });
     for process_gain in [0.5, 1.0, 2.0] {
         for dead_s in [0.0, 1.0, 2.0] {
             for initial in [300.0, 2000.0] {
@@ -583,7 +583,7 @@ fn pid_settles_without_overshoot_over_gains_and_delays() {
 
 #[test]
 fn pid_behaves_the_same_at_any_control_interval() {
-    let gains = json!({ "kp": 0.3, "ki": 0.02 });
+    let gains = json!({ "kp": 0.3, "ki_per_s": 0.02 });
     let runs: Vec<Run> = [1.0, 3.0]
         .into_iter()
         .map(|dt| {
@@ -625,7 +625,7 @@ fn aimd_behaves_the_same_at_any_control_interval() {
 fn direction_of_an_external_signal_is_respected() {
     // Free capacity falls as the rate rises: 100 - rate / 20, ideal rate 1000.
     let metric = json!({ "name": "free", "direction": "LowerIsWorse" });
-    for gains in [json!({ "kp": 0.2, "ki": 0.05 }), json!({})] {
+    for gains in [json!({ "kp": 0.2, "ki_per_s": 0.05 }), json!({})] {
         for initial in [300.0, 1500.0] {
             let c = setpoint(metric.clone(), 50.0, gains.clone());
             let mut sim = Loop::new(
@@ -655,7 +655,7 @@ fn a_signal_pushed_every_third_window_is_enough() {
     let c = setpoint(
         json!({ "name": "load" }),
         80.0,
-        json!({ "kp": 0.2, "ki": 0.03 }),
+        json!({ "kp": 0.2, "ki_per_s": 0.03 }),
     );
     let mut sim = Loop::new(
         adaptive(10.0, 10_000.0, 500.0, json!([c]), json!({})),
@@ -677,7 +677,11 @@ fn a_signal_pushed_every_third_window_is_enough() {
 
 #[test]
 fn pid_increases_obey_cooldown_and_growth_limits() {
-    let mut pid = setpoint(json!("LatencyP99"), 100.0, json!({ "kp": 2.0, "ki": 1.0 }));
+    let mut pid = setpoint(
+        json!("LatencyP99"),
+        100.0,
+        json!({ "kp": 2.0, "ki_per_s": 1.0 }),
+    );
     pid["smoother"] = json!({ "type": "None" });
     let constraints = json!([
         threshold(
@@ -714,7 +718,11 @@ fn pid_increases_obey_cooldown_and_growth_limits() {
 fn an_idle_pid_does_not_wind_up() {
     // Another constraint holds the rate for a long time while p99 is far below
     // the target. After release, p99 is still below target: no reason to drop.
-    let mut pid = setpoint(json!("LatencyP99"), 100.0, json!({ "kp": 0.3, "ki": 0.02 }));
+    let mut pid = setpoint(
+        json!("LatencyP99"),
+        100.0,
+        json!({ "kp": 0.3, "ki_per_s": 0.02 }),
+    );
     pid["smoother"] = json!({ "type": "None" });
     let constraints = json!([
         threshold(
@@ -751,7 +759,7 @@ fn noise_does_not_ratchet_an_overridden_loop() {
     // The growth limit clips every upward move of a noisy loop. A plain
     // velocity form loses those and keeps the downward ones, so the rate sinks
     // well below the setpoint. Compare the mean with the noise-free optimum.
-    let gains = json!({ "kp": 0.8, "ki": 0.03 });
+    let gains = json!({ "kp": 0.8, "ki_per_s": 0.03 });
     let tight = json!({ "increase": { "type": "Multiplicative", "factor": 1.02 }, "floor": null });
     let mut sim = Loop::new(tracking(gains, 1000.0, tight), 1.0, 1.0);
     let mut noise = Noise(7);
@@ -768,7 +776,11 @@ fn noise_does_not_ratchet_an_overridden_loop() {
 #[test]
 fn a_noisy_loop_that_is_not_selected_leaves_the_rate_alone() {
     // The threshold holds the rate; the PID is far below its target.
-    let pid = setpoint(json!("LatencyP99"), 100.0, json!({ "kp": 0.5, "ki": 0.02 }));
+    let pid = setpoint(
+        json!("LatencyP99"),
+        100.0,
+        json!({ "kp": 0.5, "ki_per_s": 0.02 }),
+    );
     let constraints = json!([
         threshold("ext", json!({ "name": "s" }), 1.0, json!({})),
         pid
@@ -887,7 +899,7 @@ fn failed_autotuning_falls_back_to_gains_that_work() {
     let info = sim.controller.controller_info();
     let state = &info.params["constraints"][0]["state"];
     assert_eq!(state["tuning"], 0.0, "{state}");
-    assert!(state["ki"].as_f64().unwrap() > 0.0);
+    assert!(state["ki_per_s"].as_f64().unwrap() > 0.0);
     // The target starts to respond: the loop must still settle.
     let mut target = Lagged::new(1.0, 0.0, 2.0);
     sim.controller
@@ -906,7 +918,7 @@ fn failed_autotuning_falls_back_to_gains_that_work() {
 
 #[test]
 fn release_after_a_hold_continues_from_the_held_rate() {
-    let gains = json!({ "kp": 0.3, "ki": 0.05 });
+    let gains = json!({ "kp": 0.3, "ki_per_s": 0.05 });
     for held in [300.0, 1500.0] {
         let mut sim = Loop::new(tracking(gains.clone(), 1000.0, json!({})), 1.0, 1.0);
         let mut target = Lagged::new(1.0, 0.0, 1.0);
@@ -960,7 +972,11 @@ const INTERVALS: [f64; 3] = [1.0, 3.0, 30.0];
 fn limited(kind: &str) -> Value {
     let c = match kind {
         "threshold" => threshold("latency", json!("LatencyP99"), 100.0, json!({})),
-        _ => setpoint(json!("LatencyP99"), 100.0, json!({ "kp": 0.3, "ki": 0.05 })),
+        _ => setpoint(
+            json!("LatencyP99"),
+            100.0,
+            json!({ "kp": 0.3, "ki_per_s": 0.05 }),
+        ),
     };
     adaptive(10.0, 5000.0, 1000.0, json!([c]), json!({}))
 }
@@ -1152,7 +1168,7 @@ fn a_collapse_is_noticed_if_new_requests_are_dropped_or_rejected() {
                 let case = format!("{metric}, {name}, {part} of {dt} s");
                 let failures = threshold("failures", json!(metric), limit, json!({}));
                 let mut config = limited("threshold");
-                let constraints = config["Adaptive"]["constraints"].as_array_mut();
+                let constraints = config["constraints"].as_array_mut();
                 constraints.unwrap().push(failures);
                 let mut sim = Loop::new(config, dt, 100.0 * dt);
                 set_max(&mut sim, 380.0);
@@ -1277,7 +1293,7 @@ fn few_answers_behind_a_long_latency_are_no_reason_for_a_cut() {
 fn a_hold_from_the_start_lowers_nothing() {
     let held = |from: f64| {
         let mut config = limited("threshold");
-        config["Adaptive"]["initial_rps"] = json!(from);
+        config["initial_rps"] = json!(from);
         let mut sim = Loop::new(config, 3.0, 300.0);
         hold_and_release(&mut sim, 200.0);
         windows_until_lower(&mut sim, 1000.0)
@@ -1299,7 +1315,7 @@ fn a_queue_from_before_a_command_may_get_slower_until_it_is_gone() {
     {
         for (dt, part) in [1.0, 3.0].iter().flat_map(|dt| PARTS.map(|p| (*dt, p))) {
             let mut config = limited("threshold");
-            config["Adaptive"]["initial_rps"] = json!(old);
+            config["initial_rps"] = json!(old);
             let mut sim = Loop::new(config, dt, 100.0 * dt);
             // When how many requests had been sent. 500 per second are served.
             let mut sent = vec![(0.0, 0.0)];
@@ -1433,7 +1449,11 @@ fn control_actions_are_validated_and_take_effect() {
             100.0,
             json!({ "smoother": { "type": "None" } })
         ),
-        setpoint(json!({ "name": "s" }), 1.0, json!({ "kp": 0.1, "ki": 0.1 })),
+        setpoint(
+            json!({ "name": "s" }),
+            1.0,
+            json!({ "kp": 0.1, "ki_per_s": 0.1 })
+        ),
     ]);
     let mut sim = Loop::new(adaptive(10.0, 1000.0, 1000.0, c, json!({})), 3.0, 1.0);
     let rejected = [
@@ -1448,12 +1468,21 @@ fn control_actions_are_validated_and_take_effect() {
         ),
         (
             "constraint.latency.set_gains",
-            json!({ "kp": 1, "ki": 1, "kd": 0 }),
+            json!({ "kp": 1, "ki_per_s": 1, "kd_s": 0 }),
         ),
         ("constraint.pid.set_target", json!({ "target": -5.0 })),
         (
             "constraint.pid.set_gains",
-            json!({ "kp": 1, "ki": 0, "kd": 0 }),
+            json!({ "kp": 1, "ki_per_s": 0, "kd_s": 0 }),
+        ),
+        // The names of the old units.
+        (
+            "constraint.pid.set_gains",
+            json!({ "kp": 1, "ki": 1, "kd": 0 }),
+        ),
+        (
+            "constraint.pid.set_gains",
+            json!({ "kp": 1, "ki_per_s": 1, "kd_s": 1, "ki": 1 }),
         ),
         ("constraint.nope.set_target", json!({ "target": 5.0 })),
         ("set_rate", json!({ "rps": 5.0 })),

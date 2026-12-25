@@ -16,8 +16,8 @@ fn test_dns_query_a_record() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -61,8 +61,8 @@ fn test_dns_multiple_domains() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 100.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -98,8 +98,8 @@ fn test_dns_no_server_timeout() {
         targets: vec![addr.to_string()],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 10.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -150,8 +150,8 @@ fn test_dns_lua_plugin() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 

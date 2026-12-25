@@ -10,6 +10,7 @@ pub mod criteria;
 pub mod distribution;
 pub mod dns_spec;
 pub mod error;
+mod hidden;
 pub mod kinds;
 pub mod load;
 pub mod metrics;
@@ -21,7 +22,6 @@ pub mod rank;
 pub mod redis_spec;
 pub mod request;
 pub mod signal;
-pub mod spec;
 pub mod submission;
 pub mod target;
 pub mod tcp_spec;
@@ -43,11 +43,12 @@ pub use config::{
     UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
-pub use counts::{Counts, HeaderCounts, HeaderValues, SignalValues};
+pub use counts::{Counts, FastOpenCounts, HeaderCounts, HeaderValues, SignalValues};
 pub use criteria::{Criterion, Judgement, Measured, Verdict};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
+pub use hidden::HIDDEN;
 pub use kinds::{PluginType, Protocol};
 pub use load::PlannedLoad;
 pub use metrics::{
@@ -61,11 +62,10 @@ pub use placement::Placement;
 pub use rank::Waited;
 pub use redis_spec::RedisRequestSpec;
 pub use request::{
-    ClientError, Delays, ExecutionError, ExecutionResult, HttpRequestSpec, LatencyEvidence,
-    Outcome, ProtocolSpec, RequestContext, TimingBreakdown,
+    ClientError, Delays, ExecutionError, ExecutionResult, FastOpen, HttpRequestSpec,
+    LatencyEvidence, Outcome, ProtocolSpec, RequestContext, TimingBreakdown,
 };
 pub use signal::{read_answer, MetricsSource, SignalStore, MAX_SIGNAL_BYTES, SIGNAL_LIFETIME};
-pub use spec::{RateSpecConfig, SpecError, TestSpec};
 pub use submission::{Artifacts, SubmissionPolicy};
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
@@ -123,7 +123,7 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         let parsed: TestConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.targets, config.targets);
-        assert_eq!(parsed.num_cores, config.num_cores);
+        assert_eq!(parsed.cores, config.cores);
     }
 
     #[test]

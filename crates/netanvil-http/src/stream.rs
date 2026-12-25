@@ -20,8 +20,10 @@ use compio::buf::{BufResult, IoVectoredBuf};
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use compio::net::TcpStream;
 use futures_rustls::client::TlsStream;
-use netanvil_net::BufferCache;
+use netanvil_net::{fast_open_outcome, was_never_open, write_opening, BufferCache};
+use netanvil_types::{ExecutionError, FastOpen};
 
+use crate::error;
 use crate::observed::Observer;
 use crate::tasks::Sockets;
 use crate::throttle::MaybeThrottled;
@@ -111,11 +113,18 @@ impl Outgoing {
 
     /// Write everything. The buffer comes back for the next write.
     async fn write_to(self, socket: &mut TcpStream) -> BufResult<(), Vec<u8>> {
-        if self.shared.is_none() {
-            return socket.write_all(self.copied).await;
-        }
-        let BufResult(result, this) = socket.write_vectored_all(self).await;
+        let write = async |this: Self| this.write_once(socket).await;
+        let BufResult(result, this) = write_opening(self, write).await;
         BufResult(result, this.copied)
+    }
+
+    async fn write_once(mut self, socket: &mut TcpStream) -> BufResult<(), Self> {
+        if self.shared.is_some() {
+            return socket.write_vectored_all(self).await;
+        }
+        let BufResult(result, copied) = socket.write_all(self.copied).await;
+        self.copied = copied;
+        BufResult(result, self)
     }
 }
 
@@ -160,15 +169,61 @@ impl CurrentBody {
     }
 }
 
+/// What is found out about a connection opened with TCP Fast Open while it is
+/// used.
+#[derive(Default)]
+pub(crate) struct FastOpening {
+    outcome: Cell<Option<FastOpen>>,
+    failure: RefCell<Option<ExecutionError>>,
+}
+
+impl FastOpening {
+    /// What came of the data in the SYN. Known once something has arrived, and
+    /// only told once, so that no connection counts for two requests.
+    pub(crate) fn take_outcome(&self) -> Option<FastOpen> {
+        self.outcome.take()
+    }
+
+    /// Why the connection was never open, if so. This explains whatever errors
+    /// follow from that: it must not look as if the server had broken off.
+    pub(crate) fn failure(&self) -> Option<ExecutionError> {
+        self.failure.borrow().clone()
+    }
+
+    /// Reading has ended or writing has failed.
+    fn check<T>(&self, socket: &TcpStream, result: &io::Result<T>) {
+        if was_never_open(socket) {
+            let e = result.as_ref().err().and_then(io::Error::raw_os_error);
+            let e = e.map_or(
+                io::ErrorKind::NotConnected.into(),
+                io::Error::from_raw_os_error,
+            );
+            self.failure.borrow_mut().get_or_insert(error::connect(e));
+        }
+    }
+}
+
 /// The receiving side of a socket: throttled and sampled as configured.
 pub(crate) struct SocketReader {
     stream: MaybeThrottled<TcpStream>,
     observer: Option<Observer>,
+    /// Until something has arrived.
+    fast_opening: Option<Rc<FastOpening>>,
 }
 
 impl SocketReader {
     pub(crate) fn new(stream: MaybeThrottled<TcpStream>, observer: Option<Observer>) -> Self {
-        Self { stream, observer }
+        Self {
+            stream,
+            observer,
+            fast_opening: None,
+        }
+    }
+
+    /// The socket was opened with TCP Fast Open.
+    pub(crate) fn with_fast_open(mut self) -> Self {
+        self.fast_opening = Some(Rc::default());
+        self
     }
 
     fn is_throttled(&self) -> bool {
@@ -177,8 +232,17 @@ impl SocketReader {
 
     async fn read(&mut self, buf: Vec<u8>) -> BufResult<usize, Vec<u8>> {
         let result = self.stream.read(buf).await;
+        let socket = self.stream.get_ref();
         if let Some(observer) = &mut self.observer {
-            observer.after_read(self.stream.get_ref());
+            observer.after_read(socket);
+        }
+        if let Some(opening) = &self.fast_opening {
+            if matches!(result.0, Ok(1..)) {
+                opening.outcome.set(fast_open_outcome(socket));
+                self.fast_opening = None;
+            } else {
+                opening.check(socket, &result.0);
+            }
         }
         result
     }
@@ -228,6 +292,9 @@ pub(crate) struct SocketIo {
     /// First, so that it is cleared before the socket is closed. The socket
     /// stays open at least until the operations and the field below are dropped.
     peer: PeerOwner,
+    fast_opening: Option<Rc<FastOpening>>,
+    /// See [`await_request`](Self::await_request).
+    awaits_request: bool,
 
     reads: Series<Vec<u8>, BufResult<usize, Vec<u8>>>,
     read_buf: Vec<u8>,
@@ -265,7 +332,18 @@ impl SocketIo {
         spares: Rc<BufferCache>,
     ) -> Self {
         let mut writer = socket.clone();
+        let fast_opening = reader.fast_opening.clone();
+        let opening = fast_opening.clone();
+        let write = async move |out: Outgoing| {
+            let result = out.write_to(&mut writer).await;
+            if let (Some(opening), Err(_)) = (&opening, &result.0) {
+                opening.check(&writer, &result.0);
+            }
+            result
+        };
         Self {
+            fast_opening,
+            awaits_request: false,
             peer: PeerOwner(Peer(Rc::new(Cell::new(Some(socket.as_raw_fd()))))),
             is_throttled: reader.is_throttled(),
             reads: Series::new(async move |buf| reader.read(buf).await),
@@ -276,11 +354,23 @@ impl SocketIo {
             pending: Outgoing::default(),
             spare: Vec::new(),
             spares,
-            writes: Series::new(async move |out: Outgoing| out.write_to(&mut writer).await),
+            writes: Series::new(write),
             shutdown_op: None,
             is_shut_down: false,
             sockets,
         }
+    }
+
+    /// None if the connection was opened as usual.
+    pub(crate) fn fast_opening(&self) -> Option<Rc<FastOpening>> {
+        self.fast_opening.clone()
+    }
+
+    /// Do not send what HTTP/2 begins a connection with before the first request
+    /// had a chance to join it. hyper would have that wait for a write of its
+    /// own, and with it for the end of the handshake.
+    pub(crate) fn await_request(&mut self) {
+        self.awaits_request = true;
     }
 
     /// Received bytes that were not consumed yet; empty at the end of the
@@ -357,6 +447,11 @@ impl SocketIo {
     }
 
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if std::mem::take(&mut self.awaits_request) {
+            // The request is there already, but has another task to go through.
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         loop {
             ready!(self.poll_write_op(cx))?;
             if self.pending.is_empty() {
@@ -511,11 +606,19 @@ impl HttpStream {
     }
 
     pub(crate) fn peer(&self) -> Peer {
-        let io = match &self.transport {
+        self.io().peer.0.clone()
+    }
+
+    /// None if the connection was opened as usual.
+    pub(crate) fn fast_opening(&self) -> Option<Rc<FastOpening>> {
+        self.io().fast_opening()
+    }
+
+    fn io(&self) -> &SocketIo {
+        match &self.transport {
             Transport::Plain(io, _) => io,
             Transport::Tls(stream) => stream.get_ref().0,
-        };
-        io.peer.0.clone()
+        }
     }
 
     fn count_written(&self, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {

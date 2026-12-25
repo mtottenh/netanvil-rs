@@ -18,6 +18,7 @@ pub mod bufpool;
 pub mod cli;
 pub mod dns;
 pub mod metrics;
+pub mod network;
 pub mod protocol;
 pub mod recording;
 pub mod reporter;

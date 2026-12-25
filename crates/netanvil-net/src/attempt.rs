@@ -5,7 +5,7 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use netanvil_types::{ExecutionError, ExecutionResult, RequestContext, TimingBreakdown};
+use netanvil_types::{ExecutionError, ExecutionResult, FastOpen, RequestContext, TimingBreakdown};
 
 use crate::wait::ConnectionWait;
 
@@ -19,6 +19,7 @@ use crate::wait::ConnectionWait;
 pub struct Attempt {
     wait: ConnectionWait,
     tcp_connect: Cell<Duration>,
+    fast_open: Cell<Option<FastOpen>>,
     write_started_at: Cell<Option<Instant>>,
     sent_at: Cell<Option<Instant>>,
     first_byte_at: Cell<Option<Instant>>,
@@ -48,6 +49,7 @@ impl Attempt {
         Self {
             wait: ConnectionWait::new(Duration::MAX),
             tcp_connect: Cell::new(Duration::ZERO),
+            fast_open: Cell::new(None),
             write_started_at: Cell::new(None),
             sent_at: Cell::new(None),
             first_byte_at: Cell::new(None),
@@ -69,6 +71,12 @@ impl Attempt {
     /// A connection was established in `elapsed`.
     pub fn connected(&self, elapsed: Duration) {
         self.tcp_connect.set(self.tcp_connect.get() + elapsed);
+    }
+
+    /// This was the first request of a connection that was opened with TCP Fast
+    /// Open, and this is what came of it.
+    pub fn fast_open(&self, outcome: Option<FastOpen>) {
+        self.fast_open.set(outcome);
     }
 
     /// The request is written while the reply may already be arriving. If it
@@ -195,6 +203,7 @@ impl Attempt {
             dispatch_time: context.dispatch_time,
             timing: TimingBreakdown {
                 tcp_connect: self.tcp_connect.get(),
+                fast_open: self.fast_open.get(),
                 time_to_first_byte: ttfb,
                 content_transfer: first_byte
                     .map_or(Duration::ZERO, |at| end.saturating_duration_since(at)),

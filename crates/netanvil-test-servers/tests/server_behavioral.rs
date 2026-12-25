@@ -18,8 +18,8 @@ use netanvil_tcp::{
 };
 use netanvil_test_servers::ServerConfig;
 use netanvil_types::{
-    ConnectionConfig, ConnectionPolicy, GenerateError, InFlightCap, RateConfig, RequestContext,
-    RequestGenerator, RequestTransformer, TestConfig,
+    ConnectionPolicy, GenerateError, InFlightCap, RateConfig, RequestContext, RequestGenerator,
+    RequestTransformer, TestConfig,
 };
 
 /// Executor for tests where the client must be a single peer of the server per
@@ -115,8 +115,8 @@ fn test_tcp_sustained_load() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(10),
         rate: RateConfig::Static { rps: 5000.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -317,13 +317,13 @@ fn test_tcp_connection_storm() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(5),
         rate: RateConfig::Static { rps: 2000.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         drain_timeout: Some(PATIENT),
+        timeout: Some(PATIENT),
+        max_in_flight: InFlightCap::Limit(max_connections),
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
-            request_timeout: Some(PATIENT),
-            max_in_flight_per_core: InFlightCap::Limit(max_connections),
             ..Default::default()
         },
         ..Default::default()
@@ -367,8 +367,8 @@ fn test_udp_sustained_load() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(10),
         rate: RateConfig::Static { rps: 5000.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -411,8 +411,8 @@ fn test_udp_transient_errors_survive() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(5),
         rate: RateConfig::Static { rps: 1000.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -530,8 +530,8 @@ fn test_tcp_multicore_throughput() {
         targets: vec![format!("{}", tcp_addr)],
         duration: Duration::from_secs(10),
         rate: RateConfig::Static { rps: 10000.0 },
-        num_cores: 2,
-        error_status_threshold: 0,
+        cores: 2,
+        error_threshold: 0,
         drain_timeout: Some(PATIENT),
         ..Default::default()
     };
@@ -604,11 +604,11 @@ fn test_tcp_multicore_connections_distributed() {
         targets: vec![format!("{}", tcp_addr)],
         duration: Duration::from_secs(5),
         rate: RateConfig::Static { rps: 5000.0 },
-        num_cores: 2,
-        error_status_threshold: 0,
+        cores: 2,
+        error_threshold: 0,
+        timeout: Some(TIMEOUT),
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
-            request_timeout: Some(TIMEOUT),
             ..Default::default()
         },
         ..Default::default()
@@ -671,8 +671,8 @@ fn test_udp_multicore_throughput() {
         targets: vec![format!("{}", udp_addr)],
         duration: Duration::from_secs(10),
         rate: RateConfig::Static { rps: 10000.0 },
-        num_cores: 2,
-        error_status_threshold: 0,
+        cores: 2,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -713,8 +713,8 @@ fn test_backward_compat_single_worker() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 1000.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -769,16 +769,13 @@ fn test_tcp_large_payload_sustained() {
         targets: vec![format!("{}", tcp_addr)],
         duration: Duration::from_secs(15),
         rate: RateConfig::Static { rps: 2000.0 },
-        num_cores: 2,
-        error_status_threshold: 0,
+        cores: 2,
+        error_threshold: 0,
         drain_timeout: Some(PATIENT),
         // One exchange at a time per core: a machine that cannot keep up with
         // the rate then skips requests instead of queueing them, and the time
         // of one exchange stays that of one exchange.
-        connections: ConnectionConfig {
-            max_in_flight_per_core: InFlightCap::Limit(NonZeroUsize::MIN),
-            ..Default::default()
-        },
+        max_in_flight: InFlightCap::Limit(NonZeroUsize::MIN),
         ..Default::default()
     };
 
@@ -827,8 +824,8 @@ fn test_tcp_source_sustained() {
         targets: vec![format!("{}", tcp_addr)],
         duration: Duration::from_secs(10),
         rate: RateConfig::Static { rps: 500.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -878,8 +875,8 @@ fn test_udp_small_packet_flood() {
         targets: vec![format!("{}", udp_addr)],
         duration: Duration::from_secs(10),
         rate: RateConfig::Static { rps: 30000.0 },
-        num_cores: 2,
-        error_status_threshold: 0,
+        cores: 2,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -999,14 +996,11 @@ fn test_udp_connected_throughput() {
         targets: vec![format!("{}", udp_addr)],
         duration: Duration::from_secs(10),
         rate: RateConfig::Static { rps: 5000.0 },
-        num_cores: 2,
-        error_status_threshold: 0,
+        cores: 2,
+        error_threshold: 0,
         // Each request in flight has a socket, and a lost one keeps it until
         // the timeout.
-        connections: ConnectionConfig {
-            max_in_flight_per_core: InFlightCap::Limit(NonZeroUsize::new(200).unwrap()),
-            ..Default::default()
-        },
+        max_in_flight: InFlightCap::Limit(NonZeroUsize::new(200).unwrap()),
         ..Default::default()
     };
 
@@ -1059,8 +1053,8 @@ fn test_udp_connected_idle_cleanup() {
             targets: vec![format!("{}", udp_addr)],
             duration: Duration::from_secs(2),
             rate: RateConfig::Static { rps: 1000.0 },
-            num_cores: 1,
-            error_status_threshold: 0,
+            cores: 1,
+            error_threshold: 0,
             ..Default::default()
         };
 
@@ -1103,8 +1097,8 @@ fn test_udp_connected_idle_cleanup() {
             targets: vec![format!("{}", udp_addr)],
             duration: Duration::from_secs(2),
             rate: RateConfig::Static { rps: 1000.0 },
-            num_cores: 1,
-            error_status_threshold: 0,
+            cores: 1,
+            error_threshold: 0,
             ..Default::default()
         };
 
@@ -1158,8 +1152,8 @@ fn test_udp_connected_multi_client() {
             targets: vec![format!("{}", udp_addr)],
             duration: Duration::from_secs(3),
             rate: RateConfig::Static { rps: 5000.0 },
-            num_cores: 1,
-            error_status_threshold: 0,
+            cores: 1,
+            error_threshold: 0,
             ..Default::default()
         };
 
@@ -1207,8 +1201,8 @@ fn test_backward_compat_udp_unconnected() {
         targets: vec![format!("{}", server.addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 1000.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -1260,8 +1254,8 @@ fn test_server_metrics_match_client() {
         targets: vec![format!("{}", tcp_addr)],
         duration: Duration::from_secs(10),
         rate: RateConfig::Static { rps: 5000.0 },
-        num_cores: 2,
-        error_status_threshold: 0,
+        cores: 2,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -1337,11 +1331,11 @@ fn test_server_metrics_connections_tracked() {
         targets: vec![format!("{}", tcp_addr)],
         duration: Duration::from_secs(5),
         rate: RateConfig::Static { rps: 1000.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
+        timeout: Some(Duration::from_secs(2)),
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
-            request_timeout: Some(Duration::from_secs(2)),
             ..Default::default()
         },
         ..Default::default()
@@ -1402,8 +1396,8 @@ fn test_server_metrics_udp_datagrams() {
         targets: vec![format!("{}", udp_addr)],
         duration: Duration::from_secs(5),
         rate: RateConfig::Static { rps: 10000.0 },
-        num_cores: 2,
-        error_status_threshold: 0,
+        cores: 2,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -1481,8 +1475,8 @@ fn test_server_metrics_snapshot_accessible() {
         targets: vec![format!("{}", tcp_addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 500.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -1543,15 +1537,15 @@ fn test_crr_mode() {
         targets: vec![format!("{}", tcp_addr)],
         duration: Duration::from_secs(5),
         rate: RateConfig::Static { rps: 3000.0 },
-        num_cores: 2,
-        error_status_threshold: 0,
+        cores: 2,
+        error_threshold: 0,
         drain_timeout: Some(PATIENT),
+        timeout: Some(PATIENT),
+        max_in_flight: InFlightCap::Limit(NonZeroUsize::new(50).unwrap()),
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
-            request_timeout: Some(PATIENT),
             // A machine that cannot keep up skips requests instead of piling up
             // connections.
-            max_in_flight_per_core: InFlightCap::Limit(NonZeroUsize::new(50).unwrap()),
             ..Default::default()
         },
         ..Default::default()
@@ -1607,8 +1601,8 @@ fn test_v2_backward_compat() {
         targets: vec![format!("{}", tcp_addr)],
         duration: Duration::from_secs(5),
         rate: RateConfig::Static { rps: 5000.0 },
-        num_cores: 2,
-        error_status_threshold: 0,
+        cores: 2,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -1657,8 +1651,8 @@ fn test_latency_injection() {
         targets: vec![format!("{}", tcp_addr)],
         duration: Duration::from_secs(5),
         rate: RateConfig::Static { rps: 1000.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -1719,11 +1713,11 @@ fn test_error_injection() {
         targets: vec![format!("{}", tcp_addr)],
         duration: Duration::from_secs(10),
         rate: RateConfig::Static { rps: 2000.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
+        timeout: Some(Duration::from_secs(5)),
         connections: netanvil_types::ConnectionConfig {
             connection_policy: ConnectionPolicy::AlwaysNew,
-            request_timeout: Some(Duration::from_secs(5)),
             ..Default::default()
         },
         ..Default::default()
@@ -2213,8 +2207,8 @@ fn test_udp_drop_simulation() {
         targets: vec![format!("{}", udp_addr)],
         duration: Duration::from_secs(5),
         rate: RateConfig::Static { rps: 1000.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -2292,8 +2286,8 @@ fn test_udp_latency_injection_udp() {
         targets: vec![format!("{}", udp_addr)],
         duration: Duration::from_secs(8),
         rate: RateConfig::Static { rps: 200.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 
@@ -2353,15 +2347,12 @@ fn test_udp_pacing() {
         targets: vec![format!("{}", udp_addr)],
         duration: Duration::from_secs(10),
         rate: RateConfig::Static { rps: 10000.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         // Cap concurrency so the kernel's io_uring doesn't overflow pending
         // UDP recvs into io-wq workers (they'd park in blocking recvmsg and
         // stall ring teardown at test end).
-        connections: netanvil_types::ConnectionConfig {
-            max_in_flight_per_core: 1024.into(),
-            ..Default::default()
-        },
+        max_in_flight: 1024.into(),
         ..Default::default()
     };
 
@@ -2419,8 +2410,8 @@ fn test_udp_behavior_backward_compat() {
         targets: vec![format!("{}", udp_addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 1000.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
+        cores: 1,
+        error_threshold: 0,
         ..Default::default()
     };
 

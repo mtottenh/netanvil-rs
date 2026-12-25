@@ -21,8 +21,8 @@ use netanvil_metrics::{CpuAffinityCounters, HealthCounters, TcpHealthCounters};
 use netanvil_topology::{affinity, pin_current_thread, Thread};
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ClientError, ConnectionPolicy, DnsMode, ExecutionError, ExecutionResult, HttpRequestSpec,
-    HttpVersion, Protocol, RequestExecutor, RequestTransformer,
+    ClientError, ConnectionPolicy, DnsMode, ExecutionError, ExecutionResult, FastOpenCounts,
+    HttpRequestSpec, HttpVersion, Protocol, RequestExecutor, RequestTransformer,
 };
 
 fn capture_all(config: HttpConfig) -> HttpConfig {
@@ -149,6 +149,16 @@ fn large_bodies_arrive_complete_in_both_directions() {
 /// what TLS adds does not.
 #[test]
 fn the_bytes_of_all_requests_are_those_that_the_server_counted() {
+    compare_bytes(false);
+    // The first request of a connection then takes another way to the server.
+    netanvil_test_servers::network::private(&[("tcp_fastopen", "1027")], || {
+        assert!(compare_bytes(true).accepted >= 3);
+    });
+}
+
+#[track_caller]
+fn compare_bytes(tcp_fast_open: bool) -> FastOpenCounts {
+    let mut opened = FastOpenCounts::default();
     let certs = Certs::new();
     for (is_tls, http_version) in [
         (false, HttpVersion::Http1),
@@ -156,7 +166,7 @@ fn the_bytes_of_all_requests_are_those_that_the_server_counted() {
         (true, HttpVersion::Http1),
         (true, HttpVersion::Http2),
     ] {
-        let case = format!("{is_tls} {http_version:?}");
+        let case = format!("{is_tls} {http_version:?} {tcp_fast_open}");
         let tls = is_tls.then(|| certs.server(&["h2", "http/1.1"]));
         let server = hyper_server(tls, |request| async move {
             let size = request.uri().path().len() * 1000;
@@ -164,6 +174,7 @@ fn the_bytes_of_all_requests_are_those_that_the_server_counted() {
         });
         let config = HttpConfig {
             tls: certs.client(),
+            tcp_fast_open,
             ..version(http_version)
         };
         let results = block_on(async {
@@ -192,7 +203,10 @@ fn the_bytes_of_all_requests_are_those_that_the_server_counted() {
         }
         assert_eq!(counted, seen(), "{case}");
         assert!(sum(|r| r.response_size) < counted.0, "{case}");
+        let outcomes = results.iter().filter_map(|r| r.timing.fast_open);
+        outcomes.for_each(|outcome| opened.add(outcome));
     }
+    opened
 }
 
 #[test]

@@ -24,5 +24,5 @@ pub use leader_api::LeaderApiState;
 pub use leader_server::{LeaderMetricsState, LeaderServer};
 pub use result_store::ResultStore;
 pub use signal::HttpSignalPoller;
-pub use test_info::{TestId, TestInfo, TestSpec, TestStatus};
+pub use test_info::{TestId, TestInfo, TestStatus};
 pub use test_queue::{CancelResult, EnqueueError, NotSent, QueueConfig, TestQueue};

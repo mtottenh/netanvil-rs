@@ -73,16 +73,16 @@ fn reversals(rates: &[f64], least: f64) -> usize {
 
 /// 5 s of warmup, then a limit of 3 times the baseline.
 fn ramp() -> Value {
-    json!({ "Adaptive": {
+    json!({ "type": "Adaptive",
         "bounds": { "min_rps": 10.0, "max_rps": 50_000.0 },
-        "warmup": { "rps": 100.0, "duration": { "secs": 5, "nanos": 0 } },
+        "warmup": { "rps": 100.0, "duration": "5s" },
         "constraints": [
             { "type": "Threshold", "id": "timeout", "metric": "TimeoutFraction", "threshold": 0.01 },
             { "type": "Threshold", "id": "latency", "metric": "LatencyP99", "persistence": 3,
               "threshold_from_baseline": { "multiplier": 3.0 } },
             { "type": "Threshold", "id": "error_rate", "metric": "ErrorRate", "threshold": 5.0 },
         ],
-    }})
+    })
 }
 
 fn pid(target: f64, gains: Value) -> Value {
@@ -91,11 +91,11 @@ fn pid(target: f64, gains: Value) -> Value {
 }
 
 fn setpoints(constraints: Value) -> Value {
-    json!({ "Adaptive": {
+    json!({ "type": "Adaptive",
         "bounds": { "min_rps": 10.0, "max_rps": 50_000.0 },
         "initial_rps": 500.0,
         "constraints": constraints,
-    }})
+    })
 }
 
 #[test]
@@ -139,9 +139,9 @@ fn setpoint_moves_the_rate_in_the_right_direction() {
         (100.0, &[200.0, 50.0, 150.0, 70.0]),
     ];
     let other = json!({ "type": "Setpoint", "id": "errors", "metric": "ErrorRate", "target": 5.0,
-                        "gains": { "kp": 0.3, "ki": 0.02 } });
+                        "gains": { "kp": 0.3, "ki_per_s": 0.02 } });
     for (target, levels) in cases {
-        let p99 = pid(target, json!({ "kp": 0.3, "ki": 0.03, "kd": 0.1 }));
+        let p99 = pid(target, json!({ "kp": 0.3, "ki_per_s": 0.03, "kd_s": 0.1 }));
         for constraints in [json!([p99]), json!([p99, other])] {
             let phases: Vec<_> = levels.iter().map(|&ms| (ms, 40)).collect();
             let rates = replay(&setpoints(constraints), &trace(&phases));
@@ -163,7 +163,7 @@ fn setpoint_moves_the_rate_in_the_right_direction() {
 
 #[test]
 fn small_noise_does_not_cause_large_oscillation() {
-    let gains = json!({ "kp": 0.3, "ki": 0.03, "kd": 0.1 });
+    let gains = json!({ "kp": 0.3, "ki_per_s": 0.03, "kd_s": 0.1 });
     let rates = replay(
         &setpoints(json!([pid(100.0, gains)])),
         &around(100.0, 5.0, 200),

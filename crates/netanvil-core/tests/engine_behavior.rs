@@ -127,7 +127,7 @@ fn engine_runs_constant_rate_test_with_correct_request_count() {
         targets: vec!["http://mock.test/".into()],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 200.0 },
-        num_cores: 2,
+        cores: 2,
         control_interval: Duration::from_secs(1),
         connections: ConnectionConfig::default(),
         ..Default::default()
@@ -158,7 +158,7 @@ fn engine_records_latency_percentiles() {
         targets: vec!["http://mock.test/".into()],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 100.0 },
-        num_cores: 1,
+        cores: 1,
         control_interval: Duration::from_secs(1),
         connections: ConnectionConfig::default(),
         ..Default::default()
@@ -184,7 +184,7 @@ fn engine_tracks_errors() {
         targets: vec!["http://mock.test/".into()],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 100.0 },
-        num_cores: 1,
+        cores: 1,
         control_interval: Duration::from_secs(1),
         connections: ConnectionConfig::default(),
         ..Default::default()
@@ -206,12 +206,12 @@ fn engine_tracks_errors() {
 #[test]
 fn engine_scales_across_cores() {
     // Run at 200 RPS with 1 core, then 4 cores. Both should hit the target.
-    for num_cores in [1, 4] {
+    for cores in [1, 4] {
         let config = TestConfig {
             targets: vec!["http://mock.test/".into()],
             duration: Duration::from_secs(2),
             rate: RateConfig::Static { rps: 200.0 },
-            num_cores,
+            cores,
             control_interval: Duration::from_secs(1),
             connections: ConnectionConfig::default(),
             ..Default::default()
@@ -225,7 +225,7 @@ fn engine_scales_across_cores() {
 
         assert!(
             result.total_requests >= lower && result.total_requests <= upper,
-            "cores={num_cores}: expected ~{expected} requests, got {} (bounds: {lower}..{upper})",
+            "cores={cores}: expected ~{expected} requests, got {} (bounds: {lower}..{upper})",
             result.total_requests
         );
     }
@@ -242,7 +242,7 @@ fn engine_step_rate_changes_throughput() {
                 (Duration::from_secs(2), 400.0),
             ],
         },
-        num_cores: 2,
+        cores: 2,
         control_interval: Duration::from_secs(1),
         connections: ConnectionConfig::default(),
         ..Default::default()
@@ -330,7 +330,7 @@ fn one_second_at(rps: f64) -> TestConfig {
         duration: Duration::from_secs(1),
         control_interval: Duration::from_secs(1),
         rate: RateConfig::Static { rps },
-        num_cores: 2,
+        cores: 2,
         ..Default::default()
     }
 }
@@ -455,7 +455,7 @@ fn only_an_immediate_stop_ends_the_wait_for_unfinished_requests() {
 #[test]
 fn drops_at_the_in_flight_limit_are_part_of_the_result() {
     let mut config = one_second_at(100.0);
-    config.connections.max_in_flight_per_core = 5.into();
+    config.max_in_flight = 5.into();
     let result = run_test(config, |_| {
         MockExecutor::with_latency(Duration::from_millis(1500))
     })
@@ -613,7 +613,7 @@ fn threads_end_if_the_calling_thread_panics() {
 fn the_calling_thread_keeps_its_cpu_affinity() {
     let before = affinity(Thread::Current).unwrap();
     let config = TestConfig {
-        num_cores: 1,
+        cores: 1,
         ..one_second_at(10.0)
     };
     run_test(config, |_| MockExecutor::instant()).unwrap();
@@ -656,9 +656,9 @@ fn proc_self(file: &str, name: &str) -> usize {
 #[cfg(target_os = "linux")]
 fn there_is_room_for_all_sockets_before_the_test_starts() {
     let mut config = one_second_at(10.0);
-    config.num_cores = 2;
+    config.cores = 2;
     // More than all other tests in this process have.
-    config.connections.max_in_flight_per_core = 3_000.into();
+    config.max_in_flight = 3_000.into();
     let allowed = proc_self("limits", "Max open files");
     run_test(config, move |_| {
         let room = proc_self("status", "FDSize:");
@@ -710,11 +710,11 @@ fn commands_that_change_the_rate_do_not_wait_for_the_end_of_a_window() {
     let hold = |rps| Some(WorkerCommand::Hold(HoldCommand::Hold(rps)));
     let release = || Some(WorkerCommand::Hold(HoldCommand::Release));
     let adaptive = |initial_rps: f64| {
-        let config = json!({ "Adaptive": {
+        let config = json!({ "type": "Adaptive",
             "bounds": { "min_rps": 2.0, "max_rps": 1000.0 },
             "initial_rps": initial_rps,
             "constraints": [],
-        }});
+        });
         serde_json::from_value(config).unwrap()
     };
     let steps = vec![(Duration::ZERO, 2.0), (Duration::from_secs(3000), 500.0)];
@@ -904,7 +904,7 @@ fn a_rate_that_was_held_before_the_start_applies_from_the_start() {
 fn warmup_is_neither_in_the_counts_nor_in_the_rate() {
     let config = TestConfig {
         duration: Duration::from_secs(2),
-        warmup_duration: Some(Duration::from_secs(1)),
+        warmup: Some(Duration::from_secs(1)),
         ..one_second_at(100.0)
     };
     // Requests started during the warmup complete after it.
@@ -920,7 +920,7 @@ fn warmup_is_neither_in_the_counts_nor_in_the_rate() {
 #[test]
 fn a_warmup_as_long_as_the_test_is_rejected() {
     let config = TestConfig {
-        warmup_duration: Some(Duration::from_secs(1)),
+        warmup: Some(Duration::from_secs(1)),
         ..one_second_at(100.0)
     };
     let error = run_test(config, |_| MockExecutor::instant()).unwrap_err();
@@ -935,7 +935,7 @@ fn a_warmup_as_long_as_the_test_is_rejected() {
 fn a_limited_number_of_requests_is_exact() {
     let config = |rps| TestConfig {
         max_requests: Some(50),
-        num_cores: 2,
+        cores: 2,
         ..an_hour_at(rps)
     };
     let start = Instant::now();
@@ -950,7 +950,7 @@ fn a_limited_number_of_requests_is_exact() {
 
     // The warmup is not part of the 50.
     let warmup = TestConfig {
-        warmup_duration: Some(Duration::from_millis(300)),
+        warmup: Some(Duration::from_millis(300)),
         ..config(1000.0)
     };
     let result = run_test(warmup, |_| MockExecutor::instant()).unwrap();
@@ -964,7 +964,7 @@ fn limits_do_not_cause_more_snapshots() {
     let seen = merged.clone();
     let config = TestConfig {
         max_requests: Some(1_000_000),
-        num_cores: 1,
+        cores: 1,
         ..one_second_at(100.0)
     };
     http_test(config, |_| MockExecutor::instant())
@@ -1013,10 +1013,7 @@ fn a_late_worker_does_not_make_the_rate_look_higher() {
         ..an_hour_at(1000.0)
     };
     for config in [by_requests, by_time] {
-        let config = TestConfig {
-            num_cores: 1,
-            ..config
-        };
+        let config = TestConfig { cores: 1, ..config };
         let pause = Duration::from_millis(10);
         let result = http_test(config, |_| MockExecutor::instant())
             .generator_factory(Box::new(move |_| {
@@ -1037,7 +1034,7 @@ fn a_late_worker_does_not_make_the_rate_look_higher() {
 fn a_limited_number_of_requests_does_not_include_generator_errors() {
     let config = TestConfig {
         max_requests: Some(50),
-        num_cores: 1,
+        cores: 1,
         // Would end the test without them, too, but with fewer requests.
         duration: Duration::from_secs(5),
         ..an_hour_at(1000.0)
@@ -1088,10 +1085,7 @@ fn assert_near(value: f64, expected: f64, tolerance: f64) {
 fn requests_that_were_not_sent_are_replaced_at_once() {
     let config = TestConfig {
         max_requests: Some(50),
-        connections: ConnectionConfig {
-            max_in_flight_per_core: 2.into(),
-            ..Default::default()
-        },
+        max_in_flight: 2.into(),
         ..an_hour_at(10_000.0)
     };
     // 200 per second are possible.
@@ -1109,11 +1103,8 @@ fn requests_that_were_not_sent_are_replaced_at_once() {
 fn an_overloaded_timer_does_not_make_the_rate_look_higher() {
     let config = TestConfig {
         max_requests: Some(300),
-        num_cores: 1,
-        connections: ConnectionConfig {
-            max_in_flight_per_core: 5.into(),
-            ..Default::default()
-        },
+        cores: 1,
+        max_in_flight: 5.into(),
         ..an_hour_at(5_000_000.0)
     };
     let latency = Duration::from_millis(20);
@@ -1170,7 +1161,7 @@ impl EventRecorder for ForgetfulRecorder {
 fn the_result_says_what_is_missing_in_the_event_log() {
     // The log covers the warmup, too.
     let config = TestConfig {
-        warmup_duration: Some(Duration::from_secs(1)),
+        warmup: Some(Duration::from_secs(1)),
         duration: Duration::from_secs(2),
         ..one_second_at(100.0)
     };
@@ -1253,19 +1244,19 @@ fn idle_connections_are_closed() {
 fn released_controller_continues_from_the_held_rate() {
     use netanvil_types::HoldCommand;
 
-    let rate: RateConfig = serde_json::from_value(serde_json::json!({ "Adaptive": {
+    let rate: RateConfig = serde_json::from_value(serde_json::json!({ "type": "Adaptive",
         "bounds": { "min_rps": 10.0, "max_rps": 2000.0 },
         "initial_rps": 100.0,
         "constraints": [
             { "type": "Threshold", "id": "errors", "metric": "ErrorRate", "threshold": 50.0 },
         ],
-    }}))
+    }))
     .unwrap();
     let config = TestConfig {
         targets: vec!["http://mock.test/".into()],
         duration: Duration::from_secs(8),
         rate,
-        num_cores: 1,
+        cores: 1,
         control_interval: Duration::from_secs(1),
         connections: ConnectionConfig::default(),
         ..Default::default()
@@ -1305,7 +1296,7 @@ fn invalid_rate_config_is_an_error_before_anything_runs() {
         targets: vec!["http://mock.test/".into()],
         duration: Duration::from_secs(60),
         rate: RateConfig::Step { steps: vec![] },
-        num_cores: 1,
+        cores: 1,
         ..Default::default()
     };
     let started = std::time::Instant::now();
@@ -1394,7 +1385,7 @@ fn a_generator_that_hangs_does_not_blame_the_server() {
         ..one_second_at(200.0)
     };
     // They seem to be in flight for as long as the generator hangs.
-    config.connections.max_in_flight_per_core = 2.into();
+    config.max_in_flight = 2.into();
     let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let ticks = seen.clone();
     let latency = Duration::from_millis(5);
@@ -1451,14 +1442,14 @@ fn tests_that_run_at_the_same_time_use_different_cpus() {
 #[test]
 fn request_ids_are_unique_across_the_workers_of_a_test() {
     // More workers than CPUs, so that some of them share one.
-    let num_cores = std::thread::available_parallelism().unwrap().get() + 2;
+    let cores = std::thread::available_parallelism().unwrap().get() + 2;
     let config = TestConfig {
         targets: vec!["http://mock.test/".into()],
         duration: Duration::from_secs(1),
         rate: RateConfig::Static {
-            rps: 20.0 * num_cores as f64,
+            rps: 20.0 * cores as f64,
         },
-        num_cores,
+        cores,
         ..Default::default()
     };
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1468,7 +1459,7 @@ fn request_ids_are_unique_across_the_workers_of_a_test() {
 
     let seen = seen.lock().unwrap();
     let workers: HashSet<usize> = seen.iter().map(|&(core, _)| core).collect();
-    assert_eq!(workers.len(), num_cores, "every worker sends requests");
+    assert_eq!(workers.len(), cores, "every worker sends requests");
     let ids: HashSet<u64> = seen.iter().map(|&(_, id)| id).collect();
     assert_eq!(ids.len(), seen.len(), "request IDs were reused");
 }
@@ -1501,7 +1492,7 @@ fn a_real_time_timer_thread_takes_breaks() {
         targets: vec!["http://localhost/".into()],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 5_000_000.0 },
-        num_cores: 1,
+        cores: 1,
         ..Default::default()
     };
     let test = std::thread::spawn(|| run_test(config, |_| MockExecutor::instant()));

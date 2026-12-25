@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use compio::buf::BufResult;
 use netanvil_net::{
-    classify_connect, classify_io, connect, invalid_request, Attempt, BufferCache, Checkout,
-    ConnectOptions, Lease, Message, Metered, Pool, PoolConfig, ReusePolicy, StreamReader,
-    REPLY_STALLED,
+    classify_connect, classify_fast_open, classify_io, connect, fast_open_outcome, invalid_request,
+    Attempt, BufferCache, Checkout, ConnectOptions, Lease, Message, Metered, Pool, PoolConfig,
+    ReusePolicy, StreamReader, REPLY_STALLED,
 };
 use netanvil_types::target::Targets;
 use netanvil_types::{
@@ -183,7 +183,11 @@ impl TcpExecutor {
         let mut message = Message::new(self.write_buffers.take());
         append_payload(&mut message, spec, agreement.rr_sizes, &self.searched)?;
 
-        let mut lease = self.checkout(&agreement, attempt).await?;
+        // What is written on a connection opened with Fast Open may never arrive.
+        // Without a reply to wait for, that would go unnoticed.
+        let waits = agreement.rr_sizes == RrSizes::PerRequest
+            || (!agreement.drained && reply_len(spec, message.len()) > 0);
+        let mut lease = self.checkout(&agreement, waits, attempt).await?;
         let conn = lease.conn();
         let first = conn.uses.completed == 0;
         let per_request_sizes = agreement.rr_sizes == RrSizes::PerRequest;
@@ -195,6 +199,7 @@ impl TcpExecutor {
 
         let to_write = message.len();
         let concurrent = spec.mode == TcpTestMode::Echo && to_write > SEQUENTIAL_ECHO_LIMIT;
+        let fast_open = first && conn.fast_open;
         let TcpConn {
             stream, inbound, ..
         } = conn;
@@ -214,12 +219,20 @@ impl TcpExecutor {
             let body = self.keep_response_bodies.then(Vec::new);
             receive(stream, inbound, spec, to_write, attempt, body).await
         };
-        let (buf, ()) = if concurrent {
-            attempt.write_started();
-            futures::try_join!(write, read)?
-        } else {
-            (write.await?, read.await?)
+        let exchange = async {
+            if concurrent {
+                attempt.write_started();
+                return futures::try_join!(write, read);
+            }
+            Ok((write.await?, read.await?))
         };
+        let (buf, ()) = match exchange.await {
+            Err(e) if fast_open => return Err(classify_fast_open(stream, e)),
+            result => result?,
+        };
+        if fast_open {
+            attempt.fast_open(fast_open_outcome(stream));
+        }
 
         self.write_buffers.give(buf);
         let may_continue = self.reuse.completed(&mut conn.uses);
@@ -229,10 +242,12 @@ impl TcpExecutor {
         Ok(())
     }
 
-    /// Get a connection on which the server expects this kind of request.
+    /// Get a connection on which the server expects this kind of request. `waits`
+    /// says whether the request has a reply to wait for.
     async fn checkout(
         &self,
         agreement: &Agreement,
+        waits: bool,
         attempt: &Attempt,
     ) -> Result<Lease<Agreement, TcpConn>, ExecutionError> {
         let vacancy = match self.pool.acquire_for(agreement, attempt).await? {
@@ -240,11 +255,13 @@ impl TcpExecutor {
             Checkout::Vacant(vacancy) => vacancy,
         };
         let connecting = Instant::now();
+        let options = ConnectOptions {
+            fast_open: self.connect.fast_open && waits,
+            ..self.connect.clone()
+        };
         let stream = match agreement.mode {
-            TcpTestMode::Sink | TcpTestMode::Bidir => {
-                self.connect.tcp_stream_socket(agreement.target)
-            }
-            _ => self.connect.tcp_socket(agreement.target),
+            TcpTestMode::Sink | TcpTestMode::Bidir => options.tcp_stream_socket(agreement.target),
+            _ => options.tcp_socket(agreement.target),
         };
         let mut lease = vacancy.fill(TcpConn {
             stream: stream.map_err(classify_connect)?,
@@ -253,6 +270,7 @@ impl TcpExecutor {
                 _ => Inbound::Replies(StreamReader::new()),
             },
             uses: self.reuse.start(),
+            fast_open: options.fast_open,
         });
         let conn = lease.conn();
         connect(&conn.stream, agreement.target)
@@ -353,6 +371,15 @@ fn append_payload(
     Ok(())
 }
 
+/// How much `spec` expects back, if an echo is as large as the request. `written`
+/// is the size of the request on the wire.
+fn reply_len(spec: &TcpRequestSpec, written: usize) -> usize {
+    match spec.mode {
+        TcpTestMode::Echo => written,
+        _ => spec.response_size as usize,
+    }
+}
+
 /// Receive what `spec` expects back. `written` is the size of the request on
 /// the wire. If there is a `body`, the content of the reply is collected in it
 /// and becomes part of the result, unless the mode has no replies.
@@ -374,10 +401,7 @@ async fn receive(
         }
         Inbound::Replies(reader) | Inbound::Stream(reader) => reader,
     };
-    let expected = match spec.mode {
-        TcpTestMode::Echo => written,
-        _ => spec.response_size as usize,
-    };
+    let expected = reply_len(spec, written);
     if expected == 0 {
         return Ok(());
     }
@@ -524,7 +548,7 @@ mod tests {
                 error_rate: None,
             });
             let attempt = Attempt::start();
-            let mut lease = executor.checkout(&agreement, &attempt).await.unwrap();
+            let mut lease = executor.checkout(&agreement, true, &attempt).await.unwrap();
             assert_eq!(lease.conn().stream.nodelay().unwrap(), nodelay, "{mode}");
         }
     }

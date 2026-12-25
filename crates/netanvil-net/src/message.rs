@@ -8,6 +8,8 @@ use compio::buf::{BufResult, IoVectoredBuf};
 use compio::io::{AsyncWrite, AsyncWriteExt};
 use compio::net::UdpSocket;
 
+use crate::fast_open::write_opening;
+
 /// Parts of at least this size are shared, not copied. Below it, copying costs
 /// no more than handing the kernel one more buffer.
 const SHARE_FROM: usize = 16 * 1024;
@@ -91,11 +93,18 @@ impl Message {
 
     /// Write everything to `stream`. The buffer comes back for the next message.
     pub async fn write_to(self, stream: &mut impl AsyncWrite) -> BufResult<(), Vec<u8>> {
-        if self.shared.is_empty() {
-            return stream.write_all(self.copied).await;
-        }
-        let BufResult(result, message) = stream.write_vectored_all(self).await;
+        let write = async |message: Self| message.write_once(stream).await;
+        let BufResult(result, message) = write_opening(self, write).await;
         BufResult(result, message.copied)
+    }
+
+    async fn write_once(mut self, stream: &mut impl AsyncWrite) -> BufResult<(), Self> {
+        if !self.shared.is_empty() {
+            return stream.write_vectored_all(self).await;
+        }
+        let BufResult(result, copied) = stream.write_all(self.copied).await;
+        self.copied = copied;
+        BufResult(result, self)
     }
 
     /// Send everything as one datagram. The buffer comes back for the next

@@ -1,5 +1,6 @@
 //! What all services have in common in what they accept and answer.
 
+use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -95,6 +96,31 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
     }
 }
 
+impl<T: DeserializeOwned> JsonBody<T> {
+    /// Read a body for which there may be a better error than what serde says.
+    /// `explain` gets JSON that is not a `T`. What it returns must not repeat
+    /// secrets.
+    pub async fn read(
+        request: Request,
+        explain: impl FnOnce(&serde_json::Value) -> Option<String>,
+    ) -> Result<T, Refused> {
+        let (parts, body) = request.into_parts();
+        let request = Request::from_parts(parts.clone(), body);
+        let body = Bytes::from_request(request, &()).await;
+        let body = body.map_err(|e| Refused::invalid(format!("cannot read the body: {e}")))?;
+        let request = Request::from_parts(parts, Body::from(body.clone()));
+        let refused = match Self::from_request(request, &()).await {
+            Ok(Self(value)) => return Ok(value),
+            Err(refused) => refused,
+        };
+        // Otherwise only the header with the type is wrong.
+        let is_value = serde_json::from_slice::<T>(&body).is_ok();
+        let json = serde_json::from_slice(&body).ok().filter(|_| !is_value);
+        let explained = json.and_then(|json| explain(&json));
+        Err(explained.map_or(refused, Refused::invalid))
+    }
+}
+
 /// An error of serde without the texts and numbers that it repeats. It says what it has found in
 /// place of what it expected, and that may be a password: errors end up in logs.
 /// The name of the field and the position stay.
@@ -132,6 +158,34 @@ pub fn without_values(error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_explanation_takes_the_place_of_an_error_about_the_json() {
+        let read = |kind: &'static str, body: &'static str| async move {
+            let request = Request::post("/").header("content-type", kind);
+            let request = request.body(Body::from(body)).unwrap();
+            let explain = |json: &serde_json::Value| {
+                let old = json.get("old").or(json.get(0))?;
+                Some(format!("it is {old}"))
+            };
+            let read = JsonBody::<Vec<u8>>::read(request, explain).await;
+            read.map_err(|refused| (refused.status.as_u16(), refused.error))
+        };
+        let json = "application/json";
+        assert_eq!(read(json, "[1]").await, Ok(vec![1]));
+        let error = read(json, r#"{"old": 5}"#).await.unwrap_err();
+        assert_eq!(error, (400, "it is 5".into()));
+        for (kind, body, expected) in [
+            (json, "{}", "expected a sequence"),
+            (json, "{", "invalid JSON"),
+            // Nothing is wrong with the JSON.
+            ("text/plain", "[1]", "Content-Type"),
+        ] {
+            let (status, error) = read(kind, body).await.unwrap_err();
+            assert_eq!(status, 400);
+            assert!(error.contains(expected), "{error}");
+        }
+    }
 
     #[test]
     fn errors_do_not_repeat_values() {

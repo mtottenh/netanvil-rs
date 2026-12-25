@@ -37,10 +37,10 @@ fn threads_run_where_the_chosen_layout_says() {
     choose_layout(format!("timer={timer}:workers={worker}").parse().unwrap()).unwrap();
     assert_eq!(worker_count(0), 1);
 
-    let config = |num_cores| TestConfig {
+    let config = |cores| TestConfig {
         targets: vec!["http://mock.test/".into()],
         duration: Duration::from_millis(300),
-        num_cores,
+        cores,
         drain_timeout: Some(Duration::ZERO),
         ..Default::default()
     };

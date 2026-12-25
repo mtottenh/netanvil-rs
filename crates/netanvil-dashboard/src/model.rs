@@ -72,7 +72,7 @@ pub struct Moment {
     pub problems: Vec<Problem>,
     /// How each node is, in their order.
     pub words: Vec<Word>,
-    /// Only threads in trouble are left.
+    /// Only threads in trouble are left, or none.
     pub(crate) is_reduced: bool,
 }
 
@@ -362,14 +362,7 @@ impl Model {
             if std::mem::replace(&mut moment.is_reduced, true) {
                 break;
             }
-            for node in &mut moment.now.nodes {
-                if node.busy.is_empty() {
-                    let busy = |thread: &Thread| Some((thread.time?.works * 100.0) as u8);
-                    node.busy = workers(node).map(busy).collect();
-                }
-                node.threads.retain(|thread| thread.cause.is_some());
-                node.threads.shrink_to_fit();
-            }
+            moment.now.forget_threads();
         }
     }
 

@@ -99,6 +99,8 @@ impl Page<'_> {
         }
         let node = node.filter(|node| is_reduced(node))?;
         let text = match (app.back, node.state) {
+            // The list says so.
+            (Some(_), _) if !node.knows_threads() => return None,
             (Some(_), _) => " Of the older intervals, only threads in trouble are kept.",
             (_, State::Lost | State::Failed) => " Only threads in trouble are known.",
             _ => " More about its threads comes with its next report.",
@@ -134,9 +136,10 @@ impl Page<'_> {
         let columns = node.map_or_else(|| agents(now), threads);
         let columns = sorted(columns, app.order);
         if members.is_empty() {
-            let text = match node.is_some_and(|node| node.figures.done.is_some()) {
-                true => "   none",
-                false => "   no figures yet",
+            let text = match node.filter(|node| node.figures.done.is_some()) {
+                None => "   no figures yet",
+                Some(node) if !node.knows_threads() => "   nothing is known about them",
+                Some(_) => "   none",
             };
             Span::styled(text, look.dim()).render(row(area, 1), buf);
             return;

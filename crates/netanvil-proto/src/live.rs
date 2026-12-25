@@ -117,7 +117,8 @@ pub struct Node {
     /// Its threads. If nobody looks at this node, only those in trouble.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub threads: Vec<Thread>,
-    /// How busy each of its workers is, in percent.
+    /// How busy each of its workers is, in percent. If that is known, those that are not
+    /// among the threads are in no trouble.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub busy: Vec<Option<u8>>,
 }
@@ -772,11 +773,37 @@ impl Node {
     pub fn thread(&self, role: Role) -> Option<&Thread> {
         self.threads.iter().find(|thread| thread.role == role)
     }
+
+    /// Whether anything is known about its threads, also about those that are not here.
+    pub fn knows_threads(&self) -> bool {
+        self.busy.iter().any(Option::is_some)
+    }
 }
+
+/// So many threads in trouble are kept of a moment that is over. If there are more, whole
+/// agents are in trouble, and that can be seen without them.
+const MOST_IN_TROUBLE: usize = 64;
 
 impl Snapshot {
     pub fn node(&self, name: &str) -> Option<&Node> {
         self.nodes.iter().find(|node| node.name == name)
+    }
+
+    /// Threads take most of the room. When a moment is over, only those in trouble are
+    /// worth it, and only if they are few.
+    pub fn forget_threads(&mut self) {
+        let is_in_trouble = |thread: &Thread| thread.cause.is_some();
+        let threads = self.nodes.iter().flat_map(|node| &node.threads);
+        let are_few = threads.filter(|t| is_in_trouble(t)).count() <= MOST_IN_TROUBLE;
+        for node in &mut self.nodes {
+            node.threads.retain(is_in_trouble);
+            if !are_few && !node.threads.is_empty() {
+                node.threads.clear();
+                // Nobody knows any more which ones that were.
+                node.busy.fill(None);
+            }
+            node.threads.shrink_to_fit();
+        }
     }
 
     /// Names, messages and numbers come from other machines. Make them fit for a
@@ -1473,6 +1500,39 @@ mod tests {
         let users = &node.threads[0].others.as_ref().unwrap().users;
         assert_eq!((users.len(), users[0].part), (20, 1.0));
         assert_eq!(users[0].name.chars().count(), 201);
+    }
+
+    #[test]
+    fn a_few_threads_in_trouble_are_kept_of_a_moment_that_is_over() {
+        // Each of these nodes has four workers, of which so many are in trouble.
+        let node = |in_trouble: u16| Node {
+            threads: (0..4)
+                .map(|n| Thread {
+                    role: Role::Worker(n),
+                    cause: (n < in_trouble).then_some(Cause::Unclear),
+                    ..full().nodes[0].threads[0].clone()
+                })
+                .collect(),
+            busy: vec![Some(50); 4],
+            ..Default::default()
+        };
+        let left = |in_trouble: &[u16]| {
+            let mut snapshot = Snapshot {
+                nodes: in_trouble.iter().copied().map(node).collect(),
+                ..Default::default()
+            };
+            snapshot.forget_threads();
+            let nodes = snapshot.nodes.into_iter();
+            let nodes = nodes.map(|node| (node.threads.len(), node.knows_threads()));
+            nodes.collect::<Vec<_>>()
+        };
+        assert_eq!(left(&[2, 0]), [(2, true), (0, true)]);
+        let mut all = [4; 18];
+        all[16..].fill(0);
+        assert_eq!(left(&all)[15..], [(4, true), (0, true), (0, true)]);
+        // One more, and nobody knows any more which ones that were.
+        all[16] = 1;
+        assert_eq!(left(&all)[15..], [(0, false), (0, false), (0, true)]);
     }
 
     #[test]

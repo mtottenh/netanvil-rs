@@ -84,11 +84,12 @@ impl Page<'_> {
         let node = place.node().and_then(|name| app.now()?.node(name));
         let thread = place.thread().and_then(|role| node?.thread(role));
         let (Some(node), Some(thread)) = (node, thread) else {
-            let text = match app.back.is_some() {
-                true => {
+            let text = match (app.back, node.is_some_and(Node::knows_threads)) {
+                (Some(_), true) => {
                     "   It had no trouble. Such details are only kept for the latest intervals."
                 }
-                false => "   Its figures come with the next report.",
+                (Some(_), false) => "   Nothing is known about it from this time.",
+                (None, _) => "   Its figures come with the next report.",
             };
             Span::styled(text, look.dim()).render(row(area, 1), buf);
             return;

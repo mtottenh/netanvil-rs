@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use made_up::{MadeUp, TESTS};
+use netanvil_dashboard::app::Screen;
+use netanvil_dashboard::model::Place;
 use netanvil_dashboard::{view, App, Key, Look};
 use netanvil_proto::live::*;
 use netanvil_proto::log::{Level, Line};
@@ -90,6 +92,18 @@ fn one_worker_in_trouble_from_the_cluster_to_its_log() {
     compare("worker_3_log", &mut app, 80, 24);
     keys(&mut app, "esc esc");
     compare("worker_4_agent", &mut app, 80, 24);
+}
+
+#[test]
+fn the_readme_shows_what_is_drawn() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let read = |file: &str| fs::read_to_string(root.join(file)).unwrap();
+    let drawing = format!("```text\n{}```\n", read("tests/screens/worker_1_test.txt"));
+    let is_there = read("../../README.md").contains(&drawing);
+    assert!(
+        is_there,
+        "copy tests/screens/worker_1_test.txt to README.md"
+    );
 }
 
 #[test]
@@ -201,6 +215,37 @@ fn looking_back() {
     let mut app = app("worker");
     keys(&mut app, "b");
     compare("back_1_to_the_beginning", &mut app, 80, 24);
+}
+
+/// What nobody knows is not called fine.
+#[test]
+fn threads_of_long_ago() {
+    let mut app = app("fine");
+    let number = app.model.history[10].now.number;
+    let (agent, thread) = (
+        Place::Node("lg-03".into()),
+        Place::Thread("lg-03".into(), Role::Worker(2)),
+    );
+    let shows = |app: &mut App, place: &Place, what: &str| {
+        app.go(place.clone(), Screen::Members);
+        app.back = Some(number);
+        let screen = text(&draw(app, 80, 24));
+        assert!(screen.contains(what), "{screen}");
+        screen
+    };
+    shows(&mut app, &thread, "It had no trouble.");
+    shows(&mut app, &agent, "only threads in trouble are kept.");
+    // Nobody looked at them then, or too many were in trouble to keep them.
+    for node in &mut app.model.history.iter_mut().nth(10).unwrap().now.nodes {
+        node.busy.fill(None);
+    }
+    shows(
+        &mut app,
+        &thread,
+        "Nothing is known about it from this time.",
+    );
+    let screen = shows(&mut app, &agent, "nothing is known about them");
+    assert!(!screen.contains("only threads in trouble"), "{screen}");
 }
 
 #[test]

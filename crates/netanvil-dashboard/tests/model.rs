@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use made_up::MadeUp;
 use netanvil_dashboard::model::{Model, Place};
 use netanvil_dashboard::App;
-use netanvil_proto::live::{About, Figures, Node, Phase, Role, Snapshot, State};
+use netanvil_proto::live::{About, Cause, Figures, Node, Phase, Role, Snapshot, State};
 use netanvil_proto::log::{Level, Line};
 
 fn noticed(app: &App) -> Vec<String> {
@@ -280,4 +280,32 @@ fn a_long_test_does_not_fill_the_memory() {
     assert_eq!((node.state, node.busy.len()), (State::Running, 8));
     let stuck = Place::Thread("lg-21".into(), Role::Worker(5));
     assert!(old.thread(&stuck).is_some());
+}
+
+#[test]
+fn trouble_everywhere_does_not_fill_the_memory_either() {
+    let (_, app) = MadeUp::at_its_point("fine");
+    let mut now = app.latest().unwrap().clone();
+    let threads = now.nodes.iter_mut().flat_map(|node| &mut node.threads);
+    threads.for_each(|thread| thread.cause = Some(Cause::NoTimeLeft));
+    let mut model = Model::new(app.model.about.clone(), app.clock);
+    for number in 1..=200 {
+        let at = number as f64;
+        let now = Snapshot {
+            number,
+            at,
+            ..now.clone()
+        };
+        model.push(now, app.clock + Duration::from_secs_f64(at));
+    }
+    let threads = |moment: &netanvil_dashboard::model::Moment| {
+        let nodes = moment.now.nodes.iter();
+        nodes.map(|node| node.threads.len()).sum::<usize>()
+    };
+    let kept: Vec<_> = model.history.iter().map(threads).collect();
+    assert_eq!(kept, [[0; 100], [12 * 9; 100]].concat());
+    // What was wrong then is still known, but not how each thread was.
+    let old = &model.history[10];
+    assert_eq!(old.problems[0].text, model.history[190].problems[0].text);
+    assert!(!old.now.nodes[0].knows_threads());
 }

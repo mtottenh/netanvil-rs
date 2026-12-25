@@ -97,7 +97,8 @@ pub struct News {
     pub more: bool,
 }
 
-/// Snapshots of a test that are kept. With 24 agents, they take 3 to 4 MB.
+/// Snapshots of a test that are kept. With 24 agents, they take 3 MB, and up to 12 MB if
+/// some of the threads are always in trouble.
 const MOMENTS: usize = 300;
 /// The latest ones have all threads, for somebody who misses a few.
 const WITH_THREADS: usize = 4;
@@ -376,10 +377,7 @@ impl Test {
         self.history.push(snapshot, trouble);
         self.taken = Instant::now();
         if let Some(earlier) = self.history.iter_mut().rev().nth(WITH_THREADS) {
-            for node in &mut earlier.nodes {
-                node.threads.retain(|thread| thread.cause.is_some());
-                node.threads.shrink_to_fit();
-            }
+            earlier.forget_threads();
         }
     }
 
@@ -1324,6 +1322,33 @@ mod tests {
         assert_eq!(threads(&last), [2, 0]);
         assert_eq!(last.nodes[0].threads[1].cause, None);
         assert_eq!(last.nodes[0].busy, [None, None]);
+    }
+
+    /// Otherwise it would fill the memory, and whoever begins to watch would wait for it.
+    #[tokio::test(start_paused = true)]
+    async fn threads_are_not_kept_if_too_many_are_in_trouble() {
+        let live = live();
+        let agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        let in_trouble = |n| Thread {
+            cause: Some(Cause::NoTimeLeft),
+            ..worker(n)
+        };
+        for _ in 0..10 {
+            for name in ["one", "two"] {
+                let threads = (0..40).map(in_trouble).collect();
+                let lines = vec![];
+                live.take(&NodeId(name.into()), Details { threads, lines });
+            }
+            agents.heartbeat(&live);
+        }
+        let snapshots = live.look(&id(), &Question::default()).snapshots;
+        let threads = snapshots.iter().map(|now| now.nodes[1].threads.len());
+        assert_eq!(
+            threads.collect::<Vec<_>>(),
+            [[0; 6].as_slice(), &[40; 4]].concat()
+        );
+        assert!(!snapshots[0].nodes[1].knows_threads());
     }
 
     #[tokio::test(start_paused = true)]

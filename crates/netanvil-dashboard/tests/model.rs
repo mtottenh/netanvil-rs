@@ -7,8 +7,11 @@ use std::time::{Duration, Instant};
 use made_up::MadeUp;
 use netanvil_dashboard::model::{Model, Place};
 use netanvil_dashboard::App;
-use netanvil_proto::live::{About, Cause, Figures, Node, Phase, Role, Snapshot, State, Thread};
+use netanvil_proto::live::{
+    About, Cause, Figures, Node, Phase, Role, Signals, Snapshot, State, Thread,
+};
 use netanvil_proto::log::{Level, Line};
+use netanvil_types::ClientSignal;
 
 fn noticed(app: &App) -> Vec<String> {
     let lines = app.model.log.iter().filter(|line| line.noticed.is_some());
@@ -118,6 +121,49 @@ fn a_problem_that_is_known_better_goes_on() {
         "31 b  Warn no news for 0 s",
         "35 b  Error no answer for 0 s",
         "41 b  Info no longer LOST, after 0",
+    ];
+    assert_eq!(noticed(&app), expected);
+}
+
+/// Requests that have waited for a connection for too long are still a part of the same.
+#[test]
+fn a_wait_does_not_end_because_some_give_up() {
+    let start = Instant::now();
+    let mut app = App::new(About::default(), start);
+    for number in 1..=30 {
+        let gives_up = (11..=20).contains(&number);
+        let few = gives_up.then_some(ClientSignal::TooFewConnections);
+        let figures = Figures {
+            sent: Some(100.0),
+            done: Some(100.0),
+            asked: Some(100.0),
+            in_flight: Some(100),
+            waiting: Some(if number <= 20 { 90 } else { 0 }),
+            ..Default::default()
+        };
+        let signals = Signals {
+            client: few.into_iter().collect(),
+            ..Default::default()
+        };
+        app.model.push(
+            Snapshot {
+                figures: figures.clone(),
+                signals: signals.clone(),
+                nodes: vec![Node {
+                    name: "a".into(),
+                    figures,
+                    signals,
+                    ..Default::default()
+                }],
+                ..snapshot(number, number as f64, Phase::Running)
+            },
+            start,
+        );
+    }
+    let expected = [
+        "1 a  Warn at least 90 of 100 requests wait for a connection",
+        "11 a  Error too few connections for the requests that wait",
+        "21 a  Info no longer FAILS, after 0",
     ];
     assert_eq!(noticed(&app), expected);
 }

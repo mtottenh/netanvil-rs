@@ -392,13 +392,16 @@ impl Model {
             let later = self.history.range(first + 1..);
             let later = later.flat_map(|moment| &moment.problems);
             let later: Vec<_> = later.chain(problems).map(|p| &p.topic).collect();
-            // It may only be known better: of a thread and not of the whole agent, or of an
-            // agent that was silent and is lost now.
+            // It may only be known better: of a thread and not of the whole agent, of an agent
+            // that was silent and is lost now, or of requests that have waited for a connection
+            // for too long.
             let goes_on = |p: &&Problem| {
                 problems.iter().any(|now| {
                     let is_same = match now.word() {
                         Word::Lost => p.word() <= Word::Silent,
-                        word => word == p.word() && now.topic.side == p.topic.side,
+                        _ if now.topic.side != p.topic.side => false,
+                        Word::Fails if p.word() == Word::Waits => true,
+                        word => word == p.word(),
                     };
                     let (here, there) = (p.place(), now.place());
                     is_same && (here.contains(there) || there.contains(here))

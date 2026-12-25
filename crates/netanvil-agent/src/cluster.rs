@@ -14,7 +14,6 @@ use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
-use crate::details::Insight;
 use crate::lifecycle::{Agent, Node, StartError, Test};
 
 /// Longest lease that is granted. Far beyond three control intervals.
@@ -31,7 +30,8 @@ pub(crate) fn add_to(routes: Routes<Agent>) -> Routes<Agent> {
         .add(drive, Method::POST, "/cluster/result", result)
 }
 
-struct Refused(RefusalCode, String);
+#[derive(Debug)]
+pub(crate) struct Refused(RefusalCode, String);
 
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
@@ -179,23 +179,32 @@ async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Val
     Ok(done())
 }
 
-async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
+pub(crate) async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
     let request: ReportRequest = parse(&body)?;
-    let details = request.details.clone();
-    let (mut report, insight) = write_report(&agent, request)?;
-    if let Some(details) = details {
-        report.details = Some(insight.answer(&details).await);
-    }
-    Ok(Json(report))
+    let insight = {
+        let mut node = agent.lock();
+        let test = addressed(&mut node, &request.test)?;
+        test.renew_lease(Duration::from_millis(request.heard_ms));
+        test.insight.clone()
+    };
+    let details = match &request.details {
+        Some(details) => Some(insight.answer(details).await),
+        None => None,
+    };
+    write_report(&agent, request.test, details).map(Json)
 }
 
-fn write_report(agent: &Agent, request: ReportRequest) -> Result<(TestReport, Insight), Refused> {
+/// All but the `details` is from now.
+fn write_report(
+    agent: &Agent,
+    test_ref: TestRef,
+    details: Option<Details>,
+) -> Result<TestReport, Refused> {
     let mut node = agent.lock();
-    let test = addressed(&mut node, &request.test)?;
-    test.renew_lease(Duration::from_millis(request.heard_ms));
+    let test = addressed(&mut node, &test_ref)?;
     let accepted = test.owner.as_ref().map(|o| o.accepted);
-    let report = TestReport {
-        test: request.test,
+    Ok(TestReport {
+        test: test_ref,
         at_ms: accepted.map_or(0, |t| t.elapsed().as_millis() as u64),
         phase: match test.lease_has_ended() {
             // The engine has yet to notice.
@@ -207,9 +216,8 @@ fn write_report(agent: &Agent, request: ReportRequest) -> Result<(TestReport, In
         warnings: test.warnings.clone(),
         workers: test.workers,
         window: test.progress.latest(),
-        details: None,
-    };
-    Ok((report, test.insight.clone()))
+        details,
+    })
 }
 
 async fn stop(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {

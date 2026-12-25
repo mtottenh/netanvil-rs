@@ -7,6 +7,7 @@
 //! others, so nobody waits for it for long: what comes too late for an answer is part of
 //! the next. If nobody asks, there is none of this.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use netanvil_api::observe::{keep_off, Interval, Threads};
 use netanvil_core::placement::CoreLayout;
-use netanvil_core::{WorkersObserver, WorkersUpdate};
+use netanvil_core::{ProgressUpdate, WorkersObserver, WorkersUpdate};
 use netanvil_proto::cluster::{Details, DetailsRequest};
 use netanvil_proto::live::Thread;
 use netanvil_proto::log::Log;
@@ -93,10 +94,12 @@ impl Insight {
         Onlooker {
             recorder,
             insight: self.clone(),
-            kept: None,
+            kept: Rc::default(),
         }
     }
 
+    /// The window that a report is about has to be looked up after this: then it is never
+    /// from before what the threads did.
     pub async fn answer(&self, request: &DetailsRequest) -> Details {
         let now = self.0.created.elapsed().as_millis() as u64;
         self.0.asked.store(now.max(1), Relaxed);
@@ -209,11 +212,28 @@ fn step_back() {
 }
 
 /// Is told about the workers in the thread that controls the test, and never waits there.
+#[derive(Clone)]
 pub(crate) struct Onlooker {
     recorder: Rc<Recorder>,
     insight: Insight,
-    /// What could not be handed over yet.
-    kept: Option<Interval>,
+    /// What is not handed over yet.
+    kept: Rc<RefCell<Option<Interval>>>,
+}
+
+impl Onlooker {
+    /// Publish the window, and only then what the threads did in it.
+    pub fn on_progress(&self, update: &ProgressUpdate) {
+        self.recorder.on_progress(update);
+        let Some(all) = self.kept.take() else { return };
+        match self.insight.0.interval.try_lock() {
+            Ok(mut interval) => match &mut *interval {
+                Some(interval) => interval.merge(all),
+                None => *interval = Some(all),
+            },
+            // Whoever has it may have to wait for a CPU. There is a next time.
+            Err(_) => *self.kept.borrow_mut() = Some(all),
+        }
+    }
 }
 
 impl WorkersObserver for Onlooker {
@@ -223,24 +243,11 @@ impl WorkersObserver for Onlooker {
 
     fn update(&mut self, update: &WorkersUpdate) {
         self.recorder.on_workers(update);
-        if update.workers.is_empty() {
-            self.kept = None;
-            return;
-        }
-        let all = match self.kept.take() {
-            Some(mut kept) => {
-                kept.merge(update.into());
-                kept
-            }
-            None => update.into(),
-        };
-        match self.insight.0.interval.try_lock() {
-            Ok(mut interval) => match &mut *interval {
-                Some(interval) => interval.merge(all),
-                None => *interval = Some(all),
-            },
-            // Whoever has it may have to wait for a CPU. There is a next time.
-            Err(_) => self.kept = Some(all),
+        let mut kept = self.kept.borrow_mut();
+        match &mut *kept {
+            _ if update.workers.is_empty() => *kept = None,
+            Some(kept) => kept.merge(update.into()),
+            None => *kept = Some(update.into()),
         }
     }
 }
@@ -248,10 +255,15 @@ impl WorkersObserver for Onlooker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::progress::Progress;
+    use crate::cluster::report;
+    use crate::lifecycle::Agent;
+    use crate::progress::{tests::update, Progress};
+    use axum::extract::State;
     use netanvil_core::WorkerWindow;
+    use netanvil_proto::cluster::{ReportRequest, TestRef};
     use netanvil_proto::live::Role;
     use netanvil_proto::log::Level;
+    use netanvil_types::{NodeId, RateConfig, TestConfig};
 
     /// A test with two workers. There are none of its threads in this process.
     struct Test {
@@ -274,6 +286,12 @@ mod tests {
 
         /// A second in which each worker drops that many requests.
         fn tick(&mut self, dropped: u64) {
+            self.observe(dropped);
+            self.onlooker.on_progress(&update(1));
+        }
+
+        /// The first half of a tick.
+        fn observe(&mut self, dropped: u64) {
             let worker = WorkerWindow {
                 dropped,
                 ..Default::default()
@@ -333,6 +351,71 @@ mod tests {
         assert_eq!(test.dropped(), 6.0);
         // There is nothing new.
         assert_eq!(test.ask(None).threads, []);
+    }
+
+    /// Otherwise, an answer could have the threads, but not the window that they go with.
+    #[test]
+    fn a_window_is_known_before_what_the_threads_did_in_it() {
+        let mut test = Test::new(None);
+        test.ask(None);
+        let is_known = |test: &Test| test.insight.0.interval.lock().unwrap().is_some();
+        test.observe(10);
+        assert!(!is_known(&test));
+        test.onlooker.on_progress(&update(1));
+        assert!(is_known(&test));
+        assert_eq!(test.dropped(), 10.0);
+    }
+
+    /// While an answer waits for what the threads did, a window can end.
+    #[test]
+    fn a_report_has_the_window_that_its_threads_go_with() {
+        let test = Test::new(None);
+        let owner = TestRef {
+            test_id: "t".into(),
+            leader_id: "l".into(),
+        };
+        let config = TestConfig {
+            targets: vec!["http://127.0.0.1:9".into()],
+            rate: RateConfig::Static { rps: 0.0 },
+            ..Default::default()
+        };
+        let id = NodeId("a".into());
+        let agent = Agent::new(id, "127.0.0.1:1".into(), 1, Duration::from_secs(60));
+        let request = ReportRequest {
+            test: owner.clone(),
+            heard_ms: 0,
+            details: Some(DetailsRequest::default()),
+        };
+        let ask = || {
+            let body = serde_json::to_vec(&request).unwrap();
+            Box::pin(report(State(agent.clone()), body.into()))
+        };
+        test.runtime.block_on(async {
+            let (load, lease) = (config.planned_load(), Duration::from_secs(600));
+            let prepared = agent.prepare(config, load, owner, lease);
+            assert!(prepared.is_ok());
+            // From now on, there is a thread that looks.
+            assert!(ask().await.unwrap().0.window.is_none());
+        });
+        let (insight, recorder) = {
+            let node = agent.lock();
+            let test = node.test.as_ref().unwrap();
+            (test.insight.clone(), test.progress.recorder())
+        };
+        let reading = insight.0.interval.lock().unwrap();
+        let mut answer = ask();
+        test.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = &mut answer => panic!("it did not wait"),
+                () = std::future::ready(()) => {}
+            }
+        });
+        recorder.on_progress(&update(1));
+        drop(reading);
+        let answer = test.runtime.block_on(answer).unwrap().0;
+        assert!(answer.window.is_some());
+        agent.lock().test.as_mut().unwrap().stop_now();
     }
 
     /// The thread that controls the test does not wait for the one that looks, and

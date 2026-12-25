@@ -540,15 +540,15 @@ impl Agent {
             netanvil_core::priority::be_ordinary();
             let (recorder, signals) = (std::rc::Rc::new(progress.recorder()), shared_state.clone());
             let onlooker = insight.onlooker(recorder.clone());
-            let (windows, updates) = (recorder.clone(), shared_state.clone());
+            let (reports, updates) = (onlooker.clone(), shared_state.clone());
             let draining = agent.clone();
             let mut hooks = Hooks::new()
                 .on_layout(move |layout| insight.set_layout(layout))
-                .on_window(move |window, measured| windows.on_window(window, measured))
+                .on_window(move |window, measured| recorder.on_window(window, measured))
                 .watch_workers(onlooker)
                 .on_progress(move |update| {
                     updates.update_from_progress(update);
-                    recorder.on_progress(update);
+                    reports.on_progress(update);
                 })
                 .on_drain(move || {
                     if let Some(test) = draining.lock().unfinished(number) {

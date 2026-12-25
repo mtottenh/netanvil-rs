@@ -346,13 +346,16 @@ fn a_leader_learns_about_threads_and_reads_the_log_if_it_asks() {
         closely: true,
     };
     let deadline = Instant::now() + Duration::from_secs(15);
-    let [timer, worker] = loop {
+    let ([timer, worker], window) = loop {
         std::thread::sleep(Duration::from_millis(500));
-        let details = agent.report_with("t", Some(question.clone())).details;
-        let details = details.unwrap();
+        let report = agent.report_with("t", Some(question.clone()));
+        let details = report.details.unwrap();
         assert_eq!(details.lines, []);
         if let Ok(threads) = <[_; 2]>::try_from(details.threads) {
-            break threads;
+            break (
+                threads,
+                report.window.expect("the window that they go with"),
+            );
         }
         assert!(Instant::now() < deadline, "nothing about its threads");
     };
@@ -366,7 +369,6 @@ fn a_leader_learns_about_threads_and_reads_the_log_if_it_asks() {
     assert!(!worker.cpus.unwrap().is_empty());
     assert!(worker.others.is_some());
 
-    let window = agent.report("t").window.unwrap();
     let load = window.load.unwrap();
     assert!((load.due - 200.0 * load.secs).abs() < 1.0, "{load:?}");
     assert!(load.secs <= window.elapsed_secs && load.secs > window.elapsed_secs - 1.0);

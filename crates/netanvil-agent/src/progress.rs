@@ -171,7 +171,7 @@ fn add_load(sum: &mut Load, window: Load) {
 const LATEST: usize = 8;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use netanvil_core::WorkerWindow;
     use netanvil_metrics::HdrMetricsCollector;
@@ -215,7 +215,7 @@ mod tests {
         recorder.on_progress(&update(secs));
     }
 
-    fn update(secs: u64) -> ProgressUpdate {
+    pub fn update(secs: u64) -> ProgressUpdate {
         ProgressUpdate {
             elapsed: Duration::from_secs(secs),
             remaining: Duration::ZERO,

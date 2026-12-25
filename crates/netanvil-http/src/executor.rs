@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -63,7 +63,7 @@ pub struct HttpExecutor {
     connector: Connector,
     reuse: Rc<ReusePolicy>,
     origins: RefCell<HashMap<OriginKey, Rc<Origin>>>,
-    urls: RefCell<HashMap<String, Rc<Target>>>,
+    urls: RefCell<ParsedUrls>,
     deadlines: Rc<Deadlines>,
     tasks: Rc<Tasks>,
     /// Emptied, for the next requests. hyper stores the headers of an HTTP/1
@@ -82,6 +82,38 @@ struct Target {
     request_target: Uri,
     host_header: HeaderValue,
     origin: Rc<Origin>,
+}
+
+/// The last [`MAX_PARSED_URLS`] URLs that were new.
+#[derive(Default)]
+struct ParsedUrls {
+    targets: HashMap<Rc<str>, Rc<Target>>,
+    /// The same strings, the oldest one first. It makes room for the next one:
+    /// dropping many at once would hold up the requests that are due then.
+    by_age: VecDeque<Rc<str>>,
+}
+
+impl ParsedUrls {
+    fn get(&self, url: &str) -> Option<&Rc<Target>> {
+        self.targets.get(url)
+    }
+
+    /// Add a URL that is not there yet.
+    fn insert(&mut self, url: &str, target: Rc<Target>) {
+        if self.by_age.len() >= MAX_PARSED_URLS {
+            if let Some(oldest) = self.by_age.pop_front() {
+                self.targets.remove(&oldest);
+            }
+        }
+        let url: Rc<str> = url.into();
+        self.by_age.push_back(url.clone());
+        self.targets.insert(url, target);
+    }
+
+    fn retain(&mut self, is_wanted: impl Fn(&Target) -> bool) {
+        self.targets.retain(|_, target| is_wanted(target));
+        self.by_age.retain(|url| self.targets.contains_key(url));
+    }
 }
 
 impl Default for HttpExecutor {
@@ -133,11 +165,7 @@ impl HttpExecutor {
             return Ok(target.clone());
         }
         let target = Rc::new(self.parse(url)?);
-        let mut urls = self.urls.borrow_mut();
-        if urls.len() >= MAX_PARSED_URLS {
-            urls.clear();
-        }
-        urls.insert(url.to_owned(), target.clone());
+        self.urls.borrow_mut().insert(url, target.clone());
         Ok(target)
     }
 
@@ -413,7 +441,7 @@ impl RequestExecutor for HttpExecutor {
         let is_current = |origin: &Rc<Origin>| current.contains(&Rc::as_ptr(origin));
         // A generator may still send to another URL, which then opens a
         // connection again.
-        self.urls.borrow_mut().retain(|_, t| is_current(&t.origin));
+        self.urls.borrow_mut().retain(|t| is_current(&t.origin));
         self.origins.borrow_mut().retain(|_, origin| {
             let keep = is_current(origin);
             if !keep {
@@ -541,5 +569,33 @@ mod tests {
             executor.keep_header_map(HeaderMap::with_capacity(MIN_HEADERS));
         }
         assert_eq!(executor.header_maps.borrow().len(), MAX_KEPT_MAPS);
+    }
+
+    /// As with a plugin that puts a number into the URL.
+    #[test]
+    fn a_new_url_drives_out_the_oldest_one_only() {
+        let executor = HttpExecutor::new();
+        let url = |i: usize| format!("http://localhost/{i}");
+        for i in 0..3 * MAX_PARSED_URLS {
+            executor.target(&url(i)).unwrap();
+            let known = executor.urls.borrow().targets.len();
+            assert_eq!(known, MAX_PARSED_URLS.min(i + 1), "after URL {i}");
+        }
+        // Whatever came before, the newest ones are all there.
+        let urls = executor.urls.borrow();
+        let mut newest = 2 * MAX_PARSED_URLS..3 * MAX_PARSED_URLS;
+        assert!(newest.all(|i| urls.get(&url(i)).is_some()));
+    }
+
+    #[test]
+    fn urls_of_former_targets_take_no_room() {
+        let executor = HttpExecutor::new();
+        for url in ["http://former/1", "http://current/1", "http://former/2"] {
+            executor.target(url).unwrap();
+        }
+        executor.update_targets(&vec!["http://current/1".to_string()].into());
+        let urls = executor.urls.borrow();
+        assert!(urls.get("http://current/1").is_some());
+        assert_eq!((urls.targets.len(), urls.by_age.len()), (1, 1));
     }
 }

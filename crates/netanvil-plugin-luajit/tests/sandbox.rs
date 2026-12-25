@@ -872,6 +872,10 @@ fn headers_arrive_by_name_or_as_a_list() {
             "'headers' must be a boolean or \"list\"",
         ),
         (
+            "{ headers = { 'list' } }",
+            "'headers' must be a boolean or \"list\"",
+        ),
+        (
             "{ header = true, headers = true, body = true }",
             "unknown field 'header'; the fields are headers, body",
         ),

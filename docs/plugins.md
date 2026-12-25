@@ -1329,7 +1329,8 @@ for them; without that function, the headers are. What they are depends on the
 - `headers = "list"`: a list of pairs with all headers, such as
   `{ { "set-cookie", "a=1" }, { "set-cookie", "b=2" } }`. In Rhai and JavaScript, that
   is `headers: "list"` and `[["set-cookie", "a=1"], ["set-cookie", "b=2"]]`. The values
-  of one name follow each other, in the order in which they came.
+  of one name follow each other, in the order in which they came. In Lua, making the
+  list takes about twice as much CPU time as making the map.
 
 Without a response, `headers` is nil in Lua, `()` in Rhai and empty in JavaScript.
 

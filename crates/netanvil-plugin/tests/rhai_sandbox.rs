@@ -533,12 +533,16 @@ fn headers_arrive_by_name_or_as_a_list() {
             assert_eq!(url(&mut generator).unwrap(), expected, "{config}");
         }
     }
-    let error = load(r#"fn response_config() { #{ headers: "map" } }"#);
-    let error = error.err().unwrap().to_string();
-    assert!(
-        error.contains(r#"'headers' must be a boolean or "list""#),
-        "{error}"
-    );
+    for value in [r#""map""#, "1"] {
+        let error = load(&format!(
+            "fn response_config() {{ #{{ headers: {value} }} }}"
+        ));
+        let error = error.err().unwrap().to_string();
+        assert!(
+            error.contains(r#"'headers' must be a boolean or "list""#),
+            "{value}: {error}"
+        );
+    }
 }
 
 #[test]

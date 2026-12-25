@@ -626,12 +626,14 @@ fn headers_arrive_by_name_or_as_a_list() {
             assert_eq!(url(&mut generator).unwrap(), expected, "{config}");
         }
     }
-    let error = load("const response_config = () => ({ headers: 'map' });");
-    let error = error.err().unwrap().to_string();
-    assert!(
-        error.contains("'headers' must be a boolean or \"list\""),
-        "{error}"
-    );
+    for value in ["'map'", "1", "['list']"] {
+        let config = format!("const response_config = () => ({{ headers: {value} }});");
+        let error = load(&config).err().unwrap().to_string();
+        assert!(
+            error.contains("'headers' must be a boolean or \"list\""),
+            "{value}: {error}"
+        );
+    }
 }
 
 /// The scripts in the repository do not need what is missing.

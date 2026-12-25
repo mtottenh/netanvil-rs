@@ -214,12 +214,19 @@ fn boolean_or(
     key: &'static str,
     form: &str,
 ) -> Result<Option<bool>> {
+    let neither = || wrong_type(key, &format!("a boolean or \"{form}\""));
     // First as a string: a boolean is never one.
     match fields.string(key) {
-        Ok(Some(value)) if value == form => Ok(None),
-        Ok(Some(_)) => Err(wrong_type(key, &format!("a boolean or \"{form}\""))),
-        Ok(None) => Ok(Some(false)),
-        Err(_) => Ok(Some(fields.boolean(key)?.unwrap_or(false))),
+        Ok(Some(value)) if value == form => return Ok(None),
+        Ok(Some(_)) => return Err(neither()),
+        Ok(None) => return Ok(Some(false)),
+        Err(_) => {}
+    }
+    match fields.boolean(key) {
+        Ok(value) => Ok(Some(value.unwrap_or(false))),
+        // Something else can be wrong as well, such as a lack of memory.
+        Err(e) if e.to_string() == wrong_type(key, "a boolean").to_string() => Err(neither()),
+        Err(e) => Err(e),
     }
 }
 

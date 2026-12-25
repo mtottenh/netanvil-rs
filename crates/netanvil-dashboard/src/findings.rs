@@ -645,8 +645,17 @@ impl Seen<'_> {
         } else if self.target.contains(&ServerSignal::InFlightLimit) {
             (
                 format!("{waiting} requests wait for answers, more are not sent"),
-                "The target answers more slowly than requests are due. If it should cope with \
-                 more of them at the same time, raise --max-in-flight.",
+                match f.waiting {
+                    None | Some(0) => {
+                        "The target answers more slowly than requests are due. If it should cope \
+                         with more of them at the same time, raise --max-in-flight."
+                    }
+                    Some(_) => {
+                        "The target answers more slowly than requests are due. Some of these wait \
+                         for a connection, and with a higher --max-in-flight, only more would. If \
+                         the target should cope with more, raise --max-connections."
+                    }
+                },
             )
         } else if self.target.contains(&ServerSignal::SlowResponses) && !self.have_waited {
             (
@@ -1245,6 +1254,22 @@ mod tests {
              That is enough for the rate now. What still waits is from before, and gets less by \
              150 requests/s."
         );
+
+        // More requests at the same time do not help either if there are no connections for
+        // them, even if there are too few of these to be certain without that limit.
+        let limit = [ServerSignal::InFlightLimit];
+        let (text, with_enough) = told(Some(0), &limit, &[]);
+        assert_eq!(
+            text,
+            "SLOW 2,000 requests wait for answers, more are not sent"
+        );
+        assert!(
+            with_enough.ends_with("raise --max-in-flight."),
+            "{with_enough}"
+        );
+        let (same, advice) = told(Some(100), &limit, &[]);
+        assert_eq!(same, text);
+        assert!(advice.ends_with("raise --max-connections."), "{advice}");
 
         // Here, it is the target.
         let (text, _) = told(Some(1_900), &[ServerSignal::NoResponses], &[]);

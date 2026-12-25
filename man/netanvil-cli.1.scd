@@ -90,12 +90,24 @@ the measurements it has:
 	MACHINE*. With *leader*, each of the _nodes_ has those of its machine.
 	Missing if there are none.
 
-*leader* stops its agents and writes the result when it is interrupted for the
-first time, with Ctrl-C or SIGTERM. The second time, it ends at once with only an
-_error_. A signal while it writes the result ends it without another word. If the load
-has already ended by itself, the first signal cuts nothing off: *leader* says that it
-is waiting for the last requests, and the result and the exit status are those of a test
-that was not interrupted. The second one ends the wait. *test* ends at once and writes nothing.
+Both commands stop the load, wait for the requests in flight and write the result when
+they are interrupted with Ctrl-C or SIGTERM. The second time, they do not wait for these
+requests any longer, but still write the result. The third time, or if they have not
+ended 2 seconds after the second one, they end at once with only an _error_, and so
+they do if the test has not started yet. A signal while they write the result ends
+them without another word. Signals within 0.2 seconds of the first one count as the
+same one.
+
+A signal that is ignored when a command starts stays ignored: with *nohup*, or Ctrl-C
+for a command that a script has started in the background.
+
+If the load has already ended by itself, the first signal cuts nothing off: they say
+that they are waiting for the last requests, and the result is that of a test that was
+not interrupted.
+
+Whoever sends SIGTERM and kills the process some time later, such as a CI runner or
+*docker stop* after 10 seconds, only gets a result if the test ends before that. Give a
+shorter *--drain-timeout* then.
 
 # EXIT STATUS
 
@@ -106,18 +118,35 @@ that was not interrupted. The second one ends the wait. *test* ends at once and 
 *1*
 	The test could not be started or completed, or the result could not be
 	written. If there is a result, it is not that of the test that was asked
-	for, for example because an agent was lost, the test was stopped, or the
-	event log or control trace has gaps.
+	for, for example because an agent was lost, the test was stopped through the
+	control API, or the event log or control trace has gaps.
 
 *2*
 	The arguments or the configuration are wrong, or the machine cannot run
 	the test, see *LIMITS OF THE MACHINE*. Nothing was sent to the target.
+	Missing or unusable certificates are part of the configuration, for all
+	commands.
 	This includes tests that the agents refuse, for example because of an
 	error in a plugin, unless an agent has another problem as well.
 
 *3*
 	The test was completed, but did not meet a criterion of *--require*, or not
 	a single request succeeded.
+
+*130*, *143*
+	*test* or *leader* was interrupted by Ctrl-C (SIGINT) or SIGTERM. That is what
+	a shell makes of a command that was ended by a signal, which these commands
+	do to themselves after they have written the result. So Ctrl-C also ends a
+	script or a loop that runs them.
+
+	These take the place of _0_, _1_ and _3_, so only the result says whether the
+	test has passed: _passed_ of the _verdict_ in JSON. That can be the case if
+	the signal came when the load had ended by itself. The result is then
+	complete and has no _error_.
+
+	Other programs may show something else. *timeout* exits with 124 if it has
+	sent the signal, and *make* deletes the file that the interrupted command was
+	to make, which may be the result.
 
 # LIMITS OF THE MACHINE
 

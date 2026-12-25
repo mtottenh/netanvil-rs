@@ -212,6 +212,11 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for WasmGenerator<S> {
             .and_then(|data| self.call("update_targets()", |guest, _| guest.update_targets(&data)));
         self.callbacks.record(update);
     }
+
+    fn target_changes(&self) -> netanvil_types::target::TargetChanges {
+        // Every module has to export update_targets().
+        self.specs.target_changes(true)
+    }
 }
 
 fn encode_targets(targets: &[String]) -> Result<Vec<u8>> {

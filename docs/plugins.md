@@ -150,7 +150,14 @@ Three mistakes that are easy to make:
 
 To run it on [agents](#distributed-mode), use `leader` with the same options. The
 script only has to exist where the leader runs, but the URL has to be reachable
-from the agents. To try it on one machine, start an agent in another terminal:
+from the agents. To try it on one machine, make certificates for it, unless you have
+done that before. In a cluster, [the machines need others](../README.md):
+
+```sh
+netanvil-cli certs init
+```
+
+Start an agent in another terminal:
 
 ```sh
 netanvil-cli agent --listen 127.0.0.1:9090
@@ -580,6 +587,24 @@ configured, for example `udp://localhost:9000`.
 
 HTTP plugins always return the full `url`.
 
+### New targets while a test runs
+
+`PUT /targets` is answered with 409 and the reason if the plugin cannot notice it. The
+answer 200 is no promise that the requests change, as nobody can tell that from a
+script in advance:
+
+- a plugin that mentions `update_targets` gets the new targets. What it does with them
+  is up to the plugin. If the function fails, that counts as a
+  [generator error](#errors). If there is no global function of that name when they
+  arrive, for example because it is `local` or only in a comment, the log has a warning;
+- a Rhai script also gets them without that function if one of its functions uses the
+  variable `targets`. What was made from it before stays, and a variable of its own with
+  that name hides it;
+- other HTTP plugins make their URLs without the new targets, and hybrid plugins always
+  do. The answer is 409;
+- for the other protocols, new targets are used by the requests without a `target`. The
+  answer is 409 as long as the plugin gives all requests one of its own.
+
 ### Errors
 
 A test does not start if the plugin cannot be loaded, has no `generate`
@@ -659,7 +684,7 @@ differently there:
 | `--plugin-call-timeout` | Up to 10 s | Up to 5 s, or `--max-plugin-call-timeout` |
 | `--plugin-memory`       | Up to 2048 MiB | Up to a share of the memory, or `--max-plugin-memory` |
 | Time to load the plugin [twice](#limits-and-access) | 30 s for the second time | 30 s for both |
-| `update_targets`        | Called after `PUT /targets` | Only called after `PUT /targets` on the agent itself. A leader cannot change the targets of a running test |
+| `update_targets`        | Called after `PUT /targets` | The same if the test was started at the agent itself. The targets of a leader's test cannot be changed while it runs |
 
 If an agent refuses the plugin, the test does not start on the others either, and the
 leader shows which agent it was and why.

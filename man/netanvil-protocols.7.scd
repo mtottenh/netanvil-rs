@@ -35,9 +35,12 @@ give a *--url* for each. For *http* and *https*, see *--dns-mode*.
 	sent as it is.
 
 *--http-version* _VERSION_
-	_1.1_, _2_ (h2 over TLS), _2c_ (h2 cleartext), or _auto_ (ALPN
-	negotiation). Default: _1.1_. With _2_, a server that does not agree to
-	HTTP/2 is an error. All HTTP/2 requests of a core to one target share a
+	_1.1_, _2_, _2c_ or _auto_. Default: _1.1_.
+	With _2_, every request uses HTTP/2. For an _https://_ target, a server that
+	does not agree to that is an error. For an _http://_ target, HTTP/2 is
+	spoken without encryption and without asking (h2c, prior knowledge), as with
+	_2c_. With _auto_, an _https://_ target chooses between HTTP/2 and
+	HTTP/1.1, and an _http://_ target gets HTTP/1.1. All HTTP/2 requests of a core to one target share a
 	connection.
 
 *-H*, *--header* _NAME: VALUE_ (repeatable)
@@ -133,8 +136,7 @@ give a *--url* for each. For *http* and *https*, see *--dns-mode*.
 	Make a full handshake for every connection.
 
 The *--target-* files are read by the command that starts the test and sent to
-the agents with it. A leader refuses to send a private key to agents over
-unencrypted connections; see *netanvil-cli-leader*(1).
+the agents with it. Those connections are always encrypted.
 
 TLS connections to targets use TLS 1.2 or 1.3 with ECDHE key exchange and
 AES-GCM or ChaCha20-Poly1305. Targets that only offer TLS 1.0 or 1.1, CBC cipher
@@ -470,7 +472,7 @@ Redis targets (_redis://HOST:PORT_) are sent one command per request.
 	File with the password (AUTH). Without this option, the environment
 	variable _NETANVIL_REDIS_PASSWORD_ is used if it is set. There is no
 	option for the password itself, because other users of the machine could
-	see it. A leader sends it to its agents, unencrypted unless mTLS is used.
+	see it. A leader sends it to its agents over an encrypted connection.
 	It is neither logged nor stored.
 
 # PAYLOADS

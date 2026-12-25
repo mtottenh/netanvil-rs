@@ -54,7 +54,9 @@
       on_response(result);
     },
     function (targets) {
-      if (typeof update_targets !== "undefined") update_targets(targets);
+      if (typeof update_targets === "undefined") return false;
+      update_targets(targets);
+      return true;
     },
   ];
 })();

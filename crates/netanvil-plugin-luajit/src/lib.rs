@@ -44,6 +44,8 @@ pub struct LuaJitGenerator<S: PluginSpec> {
     sandbox: Sandbox,
     /// What response data the plugin needs. `None` without `on_response`.
     responses: Option<ResponseConfig>,
+    /// The script defines `update_targets`, or may do so later.
+    takes_targets: bool,
     callbacks: Callbacks,
     specs: SpecBuilder<S>,
     keys: Keys,
@@ -69,6 +71,7 @@ impl<S: PluginSpec> LuaJitGenerator<S> {
         Ok(Self {
             sandbox,
             responses,
+            takes_targets: netanvil_plugin::mentions_update_targets(script),
             callbacks: Callbacks::default(),
             specs: SpecBuilder::new(setup),
             keys: Keys::default(),
@@ -175,11 +178,21 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
         self.specs.update_targets(targets.addrs());
         let update = self.sandbox.call("update_targets()", |lua| {
             let Some(update) = function(lua, "update_targets")? else {
-                return Ok(());
+                return Ok(false);
             };
-            call_with_targets(lua, &update, targets.names()).map_err(lua_error("update_targets()"))
+            call_with_targets(lua, &update, targets.names())
+                .map_err(lua_error("update_targets()"))?;
+            Ok(true)
         });
-        self.callbacks.record(update);
+        if self.takes_targets {
+            // One that failed is reported as such.
+            self.specs.note_delivery(*update.as_ref().unwrap_or(&true));
+        }
+        self.callbacks.record(update.map(drop));
+    }
+
+    fn target_changes(&self) -> netanvil_types::target::TargetChanges {
+        self.specs.target_changes(self.takes_targets)
     }
 }
 

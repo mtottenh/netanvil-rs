@@ -445,6 +445,64 @@ fn state_is_kept_and_functions_are_called() {
     );
 }
 
+/// `targets` is replaced, but not what was made from it.
+#[test]
+fn new_targets_are_taken_if_the_script_can_see_them() {
+    const FIXED: &str = r#"fn generate(ctx) { #{ url: "http://t/x" } }"#;
+    for (script, taken) in [
+        (FIXED.to_string(), false),
+        (format!("{FIXED} fn update_targets(targets) {{}}"), true),
+        ("fn generate(ctx) { #{ url: targets[0] } }".into(), true),
+        (
+            "fn generate(ctx) { #{ url: `${targets[0]}?a` } }".into(),
+            true,
+        ),
+        // Not a variable.
+        (
+            r#"fn generate(ctx) { #{ url: "targets" } } // targets"#.into(),
+            false,
+        ),
+        // Not in a function that is called while the test runs.
+        (format!("let base = targets[0]; {FIXED}"), false),
+        (
+            format!("let base; {FIXED} fn init(targets) {{ base = targets[0]; }}"),
+            false,
+        ),
+        // A parameter of the same name.
+        (
+            r#"fn first(targets) { targets[0] } fn generate(ctx) { #{ url: first(["a"]) } }"#
+                .into(),
+            false,
+        ),
+        // The first ones are all that it sees.
+        (
+            format!("let base; {FIXED} fn init(first) {{ base = targets[0]; }}"),
+            false,
+        ),
+        // Variables of the same name do not hide it everywhere.
+        (
+            "fn generate(ctx) { let targets = targets; #{ url: targets[0] } }".into(),
+            true,
+        ),
+        (
+            "fn generate(ctx) { if false { let targets = 1; } #{ url: targets[0] } }".into(),
+            true,
+        ),
+        // It is visible in a function that is called like this.
+        (
+            "fn first() { targets[0] } fn generate(ctx) { #{ url: first!() } }".into(),
+            true,
+        ),
+        (
+            format!("let url; {FIXED} fn on_response(r) {{ url = targets[0]; }}"),
+            true,
+        ),
+    ] {
+        let changes = load_with(&script, PATIENT).unwrap().target_changes();
+        assert_eq!(changes.check().is_ok(), taken, "{script}");
+    }
+}
+
 #[test]
 fn a_failed_callback_is_reported_once_by_the_next_generate() {
     let script = "

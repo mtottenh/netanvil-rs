@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rhai::{
-    CallFnOptions, Dynamic, Engine, EvalAltResult, FuncArgs, ImmutableString, Map,
+    ASTNode, CallFnOptions, Dynamic, Engine, EvalAltResult, Expr, FuncArgs, ImmutableString, Map,
     NativeCallContext, OptimizationLevel, Scope, AST,
 };
 
@@ -77,6 +77,7 @@ pub struct RhaiGenerator<S: PluginSpec> {
     script: Script,
     /// What response data the plugin needs. `None` without `on_response`.
     responses: Option<ResponseConfig>,
+    takes_targets: bool,
     callbacks: Callbacks,
     specs: SpecBuilder<S>,
 }
@@ -150,11 +151,13 @@ impl<S: PluginSpec> RhaiGenerator<S> {
         if !script.defines("generate", 1) {
             return Err(PluginError::Rhai("script must define generate(ctx)".into()));
         }
+        let takes_targets = script.takes_targets();
         script.load()?;
         let responses = script.read_response_config()?;
         Ok(Self {
             script,
             responses,
+            takes_targets,
             callbacks: Callbacks::default(),
             specs: SpecBuilder::new(setup),
         })
@@ -234,6 +237,30 @@ impl Script {
         self.ast
             .iter_functions()
             .any(|f| f.name == name && f.params.len() == parameters)
+    }
+
+    /// Whether new targets may reach the script: through `update_targets`, or because
+    /// a function reads the variable `targets` while the test runs, which is replaced.
+    /// That one of its own with this name hides it is not noticed.
+    fn takes_targets(&self) -> bool {
+        const NAME: &str = "targets";
+        self.ast.iter_functions().any(|f| {
+            // In others, it is a parameter. `init` only sees the first targets.
+            f.name == "update_targets"
+                || f.name != "init"
+                    && !f.params.contains(&NAME)
+                    && self.reads(NAME, f.name, f.params.len())
+        })
+    }
+
+    /// Whether a variable appears in a function.
+    fn reads(&self, variable: &str, function: &str, parameters: usize) -> bool {
+        let mut others_removed = self.ast.clone_functions_only();
+        others_removed.retain_functions(|_, _, name, n| name == function && n == parameters);
+        // The callback ends the walk when it has found one.
+        !others_removed.walk(&mut |path| {
+            !matches!(path.last(), Some(ASTNode::Expr(Expr::Variable(v, ..))) if v.1 == variable)
+        })
     }
 
     /// A function that the plugin is called by, but with another number of
@@ -500,6 +527,10 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for RhaiGenerator<S> {
         };
         let update = self.script.call("update_targets()", call, |_| Ok(()));
         self.callbacks.record(update);
+    }
+
+    fn target_changes(&self) -> netanvil_types::target::TargetChanges {
+        self.specs.target_changes(self.takes_targets)
     }
 }
 

@@ -118,9 +118,14 @@ to get the old number, which was the number of CPUs minus 2.
 - **DNS replies with a response code such as SERVFAIL or REFUSED are errors**, as
   the query was not answered. Only NOERROR and NXDOMAIN are not. They used to count
   as successful.
-- **`leader` stops its agents when it is interrupted** with Ctrl-C or `kill`, prints
-  the result so far, and ends with 1. It used to end at once, and the agents went on
-  without it. Interrupt it twice for that.
+- **`test` and `leader` have a result when they are interrupted** with Ctrl-C or
+  `kill`: they stop the load, wait for the requests in flight, and print it. They used to
+  end at once, and the agents went on without their leader. A second signal ends the
+  wait, and a third one the program. As before, it is ended by the signal in the eyes
+  of a shell, which then ends its loop or script and has the status 130 or 143. A CI
+  runner that kills after some seconds may need a shorter `--drain-timeout`.
+- **`agent` and `leader-server` end with 2 if a certificate is missing** or cannot be
+  used, as the other commands do. It was 1.
 
 ### Names of delays
 
@@ -307,10 +312,11 @@ they accept and refuse, see [Control API](architecture.md#control-api).
 | `GET /status` during that time | `running` | `draining` |
 | `GET /status` before the first control interval is over | An empty state | `running`, or `starting` while an agent prepares the test |
 | The first `POST /stop` to an agent during that time | Ended the test at once, without waiting | No effect, only a second one ends the test at once. That is also so with `test --api-port` |
+| `PUT /targets` if a plugin would ignore new targets, for example a hybrid one | 200, without effect | 409, see [plugins](plugins.md#new-targets-while-a-test-runs) |
 | `PUT /signal` to an agent without a test, or with that of a leader | 200, without effect | 409 |
 | `PUT /tests/{id}/hold`, `rate`, `signal` and `controller`, `DELETE /tests/{id}/hold` and `GET /tests/{id}/controller` with an unknown ID | 409 | 404 |
 | The same requests about a test that is being cancelled, or waits for its last requests | 200, without effect | 409 |
-| `DELETE /tests/{id}` when the load has ended by itself | The test was cancelled, although nothing was missing | No effect, the `action` is `waiting`. A second one cancels the test. The same goes for Ctrl-C and `kill` with `leader` and `leader-server` |
+| `DELETE /tests/{id}` when the load has ended by itself | The test was cancelled, although nothing was missing | No effect, the `action` is `waiting`. A second one cancels the test. The same goes for Ctrl-C and `kill` with `leader` |
 | A second `DELETE /tests/{id}` | No effect | Ends the wait for the last requests. Agents that do not confirm it within 4 seconds count as lost |
 | A method that a path does not have | 405 without a body | 405 with the reason as JSON |
 
@@ -339,6 +345,13 @@ configuration and of `PUT /headers` into the new field `shared_headers`. An exec
 or transformer of your own that only reads `headers` does not see them.
 `HttpRequestSpec::all_headers()` yields those of both fields. Names in
 `shared_headers` are in lower case.
+
+**`RequestGenerator::target_changes` says whether a generator takes new targets.** One of
+your own with `update_targets` also needs this method, which returns
+`TargetChanges::Taken`. Without it, `netanvil-runner` reports that new targets would be
+ignored. Whoever runs a test for `SharedState` has to pass
+`PreparedTest::target_changes()` to `SharedState::set_target_changes`, or `PUT /targets` is
+refused.
 
 These no longer compile:
 

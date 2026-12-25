@@ -309,6 +309,39 @@ fn the_first_steps_lead_to_a_leader_with_two_agents() {
     assert!(!target.requests().is_empty());
 }
 
+/// The last part of the guide to a first plugin, for somebody without certificates.
+#[test]
+fn the_first_plugin_runs_on_an_agent_as_the_guide_says() {
+    let guide = include_str!("../../../docs/plugins.md");
+    let (_, section) = guide.split_once("\nTo run it on [agents]").unwrap();
+    let (section, _) = section.split_once("\n### ").unwrap();
+    let steps = commands_of_blocks(section);
+    let [init, agent, leader] = &steps[..] else {
+        panic!("{steps:?}");
+    };
+    let user = User::new();
+    let shop = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/lua-plugin/shop.lua"
+    );
+    fs::copy(shop, user.path("shop.lua")).unwrap();
+    let (code, _, stderr) = finish(&mut user.shell(init));
+    assert_eq!(code, 0, "{stderr}");
+    let line = with(agent, &[("127.0.0.1:9090", "127.0.0.1:0")]);
+    let agent = Service::start(user.shell(&line));
+    let target = recording::http();
+    let line = with(
+        leader,
+        &[
+            ("127.0.0.1:9090", &format!("127.0.0.1:{}", agent.port)),
+            ("127.0.0.1:8000", &target.addr.to_string()),
+        ],
+    );
+    let (code, _, stderr) = finish(&mut user.shell(&line));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!target.requests().is_empty());
+}
+
 /// From several machines without anything to a test on them.
 #[test]
 fn a_cluster_comes_about_as_the_readme_says() {

@@ -13,14 +13,14 @@ use netanvil_core::{
 use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutorFactory, ObserveConfig};
 use netanvil_plugin::PluginSpec;
 use netanvil_types::kinds::is_encrypted;
-use netanvil_types::target::Targets;
+use netanvil_types::target::{TargetChanges, Targets};
 use netanvil_types::{
     ConnectionPolicy, EventLogOutput, NetAnvilError, PlannedLoad, Protocol, ProtocolConfig,
     RequestExecutor, RequestGenerator, RequestTransformer, Result, TestConfig, TlsClientConfig,
 };
 
 use crate::machine::Machine;
-use crate::plugin;
+use crate::plugin::{self, Generators};
 use crate::preflight;
 use crate::servers::Destinations;
 use crate::watch::Watch;
@@ -28,9 +28,16 @@ use crate::Hooks;
 
 type Start = Box<dyn FnOnce(Hooks, LayoutCallback) -> Result<TestResult> + Send>;
 
+/// The components of a test, whatever its protocol is.
+struct Assembled {
+    start: Start,
+    target_changes: TargetChanges,
+}
+
 /// A test that is ready to run.
 pub struct PreparedTest {
     start: Start,
+    target_changes: TargetChanges,
     /// What the machine may not be able to do.
     warnings: Vec<String>,
     machine: Machine,
@@ -43,6 +50,12 @@ impl PreparedTest {
     /// and will be part of the result.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    /// Whether the command to change the targets has an effect on this test. To be
+    /// checked before it is sent, because nobody answers it.
+    pub fn target_changes(&self) -> TargetChanges {
+        self.target_changes.clone()
     }
 
     /// Run the test, blocking until it completes.
@@ -96,8 +109,13 @@ pub fn prepare_on(
     let workers = workers(&config);
     let warnings = preflight::check(&config, workers, load, destinations.as_ref(), machine)?;
     warnings.iter().for_each(|w| tracing::warn!("{w}"));
+    let Assembled {
+        start,
+        target_changes,
+    } = assemble_for_protocol(machine, config)?;
     Ok(PreparedTest {
-        start: assemble_for_protocol(machine, config)?,
+        start,
+        target_changes,
         warnings,
         machine: machine.clone(),
         destinations,
@@ -110,7 +128,7 @@ fn socket_budget(machine: &Machine, config: &TestConfig) -> usize {
     netanvil_net::socket_budget(workers(config), ports)
 }
 
-fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start> {
+fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assembled> {
     let timeout = config.request_timeout();
     match config.protocol.clone() {
         None => prepare_http(config),
@@ -249,18 +267,20 @@ fn prepare_socket<S, G, T, E>(
     native: impl Fn(Vec<std::net::SocketAddr>) -> G + Send + Sync + 'static,
     transformer: impl Fn() -> T + Send + Sync + 'static,
     executor: impl Fn() -> E + Send + Sync + 'static,
-) -> Result<Start>
+) -> Result<Assembled>
 where
     S: PluginSpec,
     G: RequestGenerator<Spec = S> + 'static,
     T: RequestTransformer<Spec = S> + 'static,
     E: RequestExecutor<Spec = S> + 'static,
 {
-    let generators: GenericGeneratorFactory<S> = match &config.plugin {
-        Some(plugin) => plugin::factory::<S>(plugin, &config.targets, options)?.factory,
+    let generators = match &config.plugin {
+        Some(plugin) => plugin::factory::<S>(plugin, &config.targets, options)?,
         None => {
             let targets = Targets::resolve(config.targets.clone(), S::PROTOCOL)?;
-            Box::new(move |_| Box::new(native(targets.addrs().to_vec())))
+            Generators::native(Box::new(move |_| {
+                Box::new(native(targets.addrs().to_vec()))
+            }))
         }
     };
     assemble(
@@ -282,7 +302,7 @@ fn tls_settings(config: &TestConfig) -> TlsClientConfig {
     tls
 }
 
-fn prepare_http(config: TestConfig) -> Result<Start> {
+fn prepare_http(config: TestConfig) -> Result<Assembled> {
     let mut capture = capture_for_metrics(&config);
     let generators = match &config.plugin {
         Some(plugin) => {
@@ -293,7 +313,7 @@ fn prepare_http(config: TestConfig) -> Result<Start> {
                     body: true,
                 };
             }
-            generators.factory
+            generators
         }
         None => {
             let method = config
@@ -301,7 +321,8 @@ fn prepare_http(config: TestConfig) -> Result<Start> {
                 .parse()
                 .map_err(|_| invalid(format!("invalid HTTP method '{}'", config.method)))?;
             let body = config.body.as_ref().map(|body| body.0.clone().into());
-            netanvil_http::generator_factory(config.targets.clone(), method, body)
+            let targets = config.targets.clone();
+            Generators::native(netanvil_http::generator_factory(targets, method, body))
         }
     };
     let transformers = netanvil_http::transformer_factory(config.headers.clone());
@@ -367,9 +388,9 @@ const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
 fn assemble<E, F>(
     config: TestConfig,
     executor: F,
-    generators: GenericGeneratorFactory<E::Spec>,
+    generators: Generators<GenericGeneratorFactory<E::Spec>>,
     transformers: GenericTransformerFactory<E::Spec>,
-) -> Result<Start>
+) -> Result<Assembled>
 where
     E: RequestExecutor + 'static,
     F: Fn(Option<HealthCounters>) -> E + Send + Sync + 'static,
@@ -379,7 +400,12 @@ where
         prepare_log_dir(&log.output_dir)?;
     }
 
-    Ok(Box::new(move |hooks, on_layout| {
+    let Generators {
+        factory: generators,
+        target_changes,
+        ..
+    } = generators;
+    let start: Start = Box::new(move |hooks, on_layout| {
         let threshold = config.error_status_threshold;
         let log = config.event_log.clone();
         let mut builder = GenericTestBuilder::new(config, executor, generators, transformers)
@@ -388,7 +414,10 @@ where
             builder = builder.on_progress(callback);
         }
         if let Some(commands) = hooks.commands {
-            builder = builder.external_commands(commands);
+            builder = match hooks.only_stops {
+                true => builder.stop_commands(commands),
+                false => builder.external_commands(commands),
+            };
         }
         if let Some(source) = hooks.pushed_signals {
             builder = builder.pushed_signal_source(source);
@@ -416,7 +445,11 @@ where
             builder = builder.on_drain(callback);
         }
         builder.run()
-    }))
+    });
+    Ok(Assembled {
+        start,
+        target_changes,
+    })
 }
 
 /// Create the directory of the event log, which must not have one yet.

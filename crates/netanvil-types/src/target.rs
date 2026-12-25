@@ -1,6 +1,8 @@
 //! Target address syntax and resolution for the socket protocols.
 
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::error::{NetAnvilError, Result};
 use crate::kinds::{Protocol, TargetForm};
@@ -63,6 +65,59 @@ impl From<Vec<String>> for Targets {
         Self {
             names,
             addrs: Vec::new(),
+        }
+    }
+}
+
+/// Whether new targets have an effect on the requests of a running test. Whoever
+/// asks for them is told if not.
+#[derive(Debug, Clone)]
+pub enum TargetChanges {
+    /// The generators take new targets.
+    Taken,
+    /// They would have no effect, for this reason.
+    Refused(&'static str),
+    /// They are for the requests that a plugin does not give a target.
+    ForRequestsWithout(Arc<OwnTargets>),
+}
+
+impl TargetChanges {
+    /// Why new targets would have no effect now, unless that is not certain.
+    pub fn check(&self) -> std::result::Result<(), &'static str> {
+        match self {
+            Self::Taken => Ok(()),
+            Self::Refused(why) => Err(why),
+            Self::ForRequestsWithout(own) => own.check(),
+        }
+    }
+}
+
+/// Whether the requests of a plugin had targets of their own. Shared by the
+/// generators of all cores.
+#[derive(Debug, Default)]
+pub struct OwnTargets {
+    with: AtomicBool,
+    without: AtomicBool,
+}
+
+impl OwnTargets {
+    /// Called for every request.
+    pub fn note(&self, has_own: bool) {
+        let seen = if has_own { &self.with } else { &self.without };
+        // Only the first write is needed, and others would slow all cores down.
+        if !seen.load(Ordering::Relaxed) {
+            seen.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn check(&self) -> std::result::Result<(), &'static str> {
+        let [with, without] = [&self.with, &self.without].map(|seen| seen.load(Ordering::Relaxed));
+        match with && !without {
+            true => Err(
+                "new targets are for requests without a target of their own, and so far, the \
+                 plugin has not made any; it has no update_targets(targets) either",
+            ),
+            false => Ok(()),
         }
     }
 }
@@ -168,12 +223,23 @@ fn has_scheme(protocol: Protocol, given: &str) -> bool {
     schemes.any(|scheme| scheme.name.eq_ignore_ascii_case(given))
 }
 
+/// What to add if the target would be fine in another test.
+fn if_of_another(target: &str) -> &'static str {
+    match Protocol::from_target(target) {
+        Ok(_) => "; all targets of a test need the same protocol",
+        Err(_) => "",
+    }
+}
+
 /// Strip an optional `scheme://` prefix and check that `host:port` remains.
 fn host_port(target: &str, protocol: Protocol) -> Result<&str> {
     let addr = match target.split_once("://") {
         Some((scheme, rest)) if has_scheme(protocol, scheme) => rest,
         Some(_) => {
-            let why = format!("wrong scheme, expected '{protocol}'");
+            let why = format!(
+                "wrong scheme, expected '{protocol}'{}",
+                if_of_another(target)
+            );
             return Err(invalid(target, protocol, why));
         }
         None => target,
@@ -223,7 +289,8 @@ fn check_url(target: &str, protocol: Protocol) -> Result<()> {
         Err(e) => return bad(e.to_string()),
     };
     if !has_scheme(protocol, url.scheme()) {
-        return bad(format!("expected a URL with {}", schemes()));
+        let another = if_of_another(target);
+        return bad(format!("expected a URL with {}{another}", schemes()));
     }
     if rest.starts_with(['/', '\\', '?', '#']) || rest.is_empty() {
         return bad("missing host".into());
@@ -267,6 +334,21 @@ mod tests {
         assert_eq!(targets.addrs().len(), 2);
         assert_eq!(targets.addrs()[1].to_string(), "127.0.0.1:7");
         assert!(Targets::resolve(names, Protocol::Http).is_err());
+    }
+
+    #[test]
+    fn a_target_for_another_protocol_is_said_to_be_one() {
+        for (target, protocol, is_known) in [
+            ("tcp://a:1", Protocol::Http, true),
+            ("http://a:1", Protocol::Tcp, true),
+            ("redis://a:1", Protocol::Udp, true),
+            ("ftp://a:1", Protocol::Http, false),
+            ("ftp://a:1", Protocol::Tcp, false),
+        ] {
+            let error = check_target(target, protocol).unwrap_err().to_string();
+            let says_so = error.contains("all targets of a test need the same protocol");
+            assert_eq!(says_so, is_known, "{error}");
+        }
     }
 
     /// A password that is not sent is no reason to print it.

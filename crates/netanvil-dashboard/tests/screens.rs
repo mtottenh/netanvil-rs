@@ -560,6 +560,26 @@ fn what_the_controller_does_is_what_it_has_done() {
     assert_eq!(row.last(), Some(&"50%"));
 }
 
+/// The kernel took that time, so the worker could not have used it.
+#[test]
+fn the_time_of_interrupts_is_not_free() {
+    let mut app = with("worker", |now| {
+        for thread in now.nodes.iter_mut().flat_map(|node| &mut node.threads) {
+            thread.time = Some(Time {
+                works: 0.9,
+                waits: 0.01,
+            });
+            let others = thread.others.as_mut().unwrap();
+            (others.interrupts, others.stolen) = (0.05, 0.02);
+        }
+    });
+    keys(&mut app, "enter");
+    let screen = text(&draw(&mut app, 80, 24));
+    let free = screen.lines().find(|line| line.starts_with(" free "));
+    let free = free.expect("the free time").split_whitespace().nth(1);
+    assert_eq!(free, Some("2.0%"), "{screen}");
+}
+
 /// The rate before was that of whoever held it, and not that of the controller.
 #[test]
 fn what_somebody_did_is_not_told_of_the_controller() {

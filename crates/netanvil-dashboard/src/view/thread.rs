@@ -185,7 +185,10 @@ impl Page<'_> {
             Span::styled(" –", look.dim()).render(row(body, 0), buf);
             return;
         };
-        let free = (1.0 - time.works - time.waits).max(0.0);
+        // The thread does not know of these, but nobody can use the CPU meanwhile.
+        let others = thread.others.as_ref();
+        let taken = others.map_or(0.0, |others| others.interrupts + others.stolen);
+        let free = (1.0 - time.works - time.waits - taken).max(0.0);
         let bar = usize::from(area.width).saturating_sub(26);
         let cells = |part: f64| ((part * bar as f64).round() as usize).max((part > LEAST).into());
         let lines = [

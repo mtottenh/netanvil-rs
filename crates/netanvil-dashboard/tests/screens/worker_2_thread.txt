@@ -8,7 +8,7 @@
 ─ Last interval ──────────── on CPU 5 ─  ─ Who else is on CPU 5 ── of its time ─
  works              46%  ▆▆▆▆▆▆           postgres (pid 812)        48%  ▆▆▆
  waits for a CPU    50%  ░░░░░░░          node_exporter (pid 64…   3.2%  ▆
- free              3.8%  ·                others                   1.6%  ▆
+ free              2.7%  ·                others                   1.6%  ▆
                                           CPU 15, same core        7.6%  ·
 ─ Compared with the other 7 workers ─── this one  the others ───────────────────
  requests/s                                  818       1,042  79% of that

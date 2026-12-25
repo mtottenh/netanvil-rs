@@ -889,6 +889,16 @@ pub enum CancelResult {
     NotFound,
 }
 
+impl CancelResult {
+    /// Whether the test ends earlier than it would have ended.
+    pub fn cuts_off(&self) -> bool {
+        match self {
+            Self::Cancelled | Self::NotForGood(_) | Self::Stopping => true,
+            Self::OnlyWaiting | Self::AlreadyDone(_) | Self::NotFound => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use netanvil_certs::testing::machine;
@@ -989,6 +999,9 @@ mod tests {
             let info = queue.get_info(&id).unwrap();
             assert_eq!(info.status, status);
             assert_eq!(info.stopped_by.is_some(), cancelled);
+            let again = queue.cancel(&id, &operator("olga")).unwrap();
+            assert_eq!(again, CancelResult::AlreadyDone(status));
+            assert!(!again.cuts_off());
         }
     }
 
@@ -1003,6 +1016,7 @@ mod tests {
             (&bob, CancelResult::Stopping, Some(&bob)),
             (&ann, CancelResult::Stopping, Some(&bob)),
         ] {
+            assert_eq!(result.cuts_off(), stopped_by.is_some());
             assert_eq!(queue.cancel(&id, by), Ok(result));
             let info = queue.get_info(&id).unwrap();
             assert_eq!(info.stopped_by.as_ref(), stopped_by.map(Caller::who));

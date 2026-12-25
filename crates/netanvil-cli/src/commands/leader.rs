@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context};
 
 use netanvil_distributed::{
-    CancelResult, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue, TestStatus,
+    LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue, TestStatus,
 };
 use netanvil_proto::live::About;
 use netanvil_proto::log::Log;
@@ -93,7 +93,7 @@ pub fn run(
     let (stopped_queue, stopped_id) = (queue.clone(), test_id.clone());
     interrupts.test_starts(move |nth| {
         let stopped = stopped_queue.stop_own(&stopped_id, nth == Nth::Second);
-        !matches!(stopped, CancelResult::OnlyWaiting)
+        stopped.cuts_off()
     });
 
     // Clone for use after the async block.

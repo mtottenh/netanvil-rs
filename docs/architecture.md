@@ -1191,7 +1191,8 @@ somewhere else has caused it. So these checks come first, on every service:
 The page at `/docs` loads its script from a CDN. It is sandboxed, so that the
 script is not of the same origin as the API and cannot use it with the certificate of
 whoever looks at the page. The version of the script is fixed, and the browser only runs
-it if it has the hash that the page names (`docs.html` in `netanvil-serve`).
+it if it has the hash that the page names (`docs.html` in `netanvil-serve`). The page can
+neither load nor send anything else, so what it shows stays with its reader.
 
 A proxy in front of a service has to pass on connections as they are. If it ends TLS,
 the service only sees its certificate, and all its users can do the same.

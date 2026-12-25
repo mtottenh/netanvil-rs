@@ -159,7 +159,7 @@ pub fn read_test(old: &Value) -> Result<TestConfig> {
             *place(&mut new, path) = value;
         }
     }
-    if !seen.contains(&&"/timeout") {
+    if !seen.contains(&"/timeout") {
         new["timeout"] = DEFAULT_TIMEOUT.into();
     }
     match old.get("graceful_shutdown") {

@@ -96,6 +96,9 @@ to get the old number, which was the number of CPUs minus 2.
   because a connection was refused. So they can be lower or higher than before for
   the same target. Latency fields and `error_rate` in JSON are `null` if there is
   nothing to calculate them from. They used to be 0.
+- **A latency can be slightly longer than the timeout.** A reply that has arrived by
+  the time a request is given up counts, even if the load generator was held up and
+  only gets to it later. Some of these used to be timeouts.
 - **Requests without an answer raise the latency in `--require`.** If 4% of all
   got none, `latency-p95` is nearly the highest latency of the others, as these are
   slower than all of them. It used to be the 95th percentile of the others, as in the

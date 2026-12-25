@@ -311,14 +311,22 @@ fn flushed_records_are_on_disk_while_the_recorder_lives() {
     recorder.record(&make_simple_result(1, 200), false);
     recorder.flush();
 
-    // Another thread writes them.
+    // Another thread writes them. Until it is done, a part of them can be there.
     let path = format!("{output_dir}/events_core_0.arrow");
+    let complete = || {
+        let reader = StreamReader::try_new(File::open(&path).unwrap(), None).ok()?;
+        let batches = reader.collect::<Result<Vec<_>, _>>().ok()?;
+        Some(total_rows(&batches)).filter(|&rows| rows > 0)
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
-    while std::fs::metadata(&path).unwrap().len() == 0 {
+    let rows = loop {
+        if let Some(rows) = complete() {
+            break rows;
+        }
         assert!(Instant::now() < deadline, "nothing was written");
         std::thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(total_rows(&read_arrow_file(&path)), 1);
+    };
+    assert_eq!(rows, 1);
     drop(recorder);
 }
 

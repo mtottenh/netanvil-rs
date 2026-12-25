@@ -406,6 +406,19 @@ fn a_mistake_in_the_current_format_does_not_make_it_old() {
     let minimal = json!({"targets": ["http://a/"], "duration": "5s", "method": null,
         "rate": {"type": "Static", "rps": 1}});
     assert_eq!(explain_test(&minimal), None);
+
+    // These names are only known to older releases, whatever the value is.
+    for old in [
+        json!({"connection_policy": null}),
+        json!({"connections": {"request_timeout": null}}),
+    ] {
+        let mut test = minimal.clone();
+        test.as_object_mut().unwrap().remove("method");
+        let name = old.as_object().unwrap().keys().next().unwrap().clone();
+        test[&name] = old[&name].clone();
+        assert!(explain_test(&test).is_some(), "{old}");
+    }
+
     let rate = r#"{"type": "Static", "rps": 1, "rps": 2}"#;
     assert!(serde_json::from_str::<RateConfig>(rate).is_err());
     assert_eq!(explain_rate(&serde_json::from_str(rate).unwrap()), None);

@@ -22,13 +22,15 @@ use netanvil_proto::log::{Level, Line, Log};
 use netanvil_types::{ControllerView, Counts, MetricsSummary, NodeId, RateConfig, TestConfig};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
+use utoipa::IntoParams;
 
 use crate::coordinator::NodeOutcome;
 use crate::test_info::{TestId, TestInfo};
 
 /// What somebody who watches a test has already, and what they want.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, IntoParams)]
 #[serde(default)]
+#[into_params(parameter_in = Query)]
 pub struct Question {
     /// The number of the latest snapshot, 0 for none.
     pub after: u64,

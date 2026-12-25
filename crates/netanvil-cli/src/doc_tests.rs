@@ -39,7 +39,9 @@ use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_
 use netanvil_distributed::TestInfo;
 use netanvil_proto::cluster::{lease_for, MAX_HEARTBEAT};
 use netanvil_proto::AGENT_START_TIMEOUT;
-use netanvil_serve::{Audit, HealthPort, Kind, Name, Permission, Port, Service, MAX_BODY_BYTES};
+use netanvil_serve::{
+    Audit, HealthPort, Kind, Name, Permission, Port, Route, Service, MAX_BODY_BYTES,
+};
 use netanvil_types::{
     InFlightCap, PluginLimits, PluginType, Protocol, RateChangeLimitsConfig, RateConfig,
     SubmissionPolicy, TestConfig, CONTROL_INTERVALS, MAX_DURATION, POLICY_TICK, SIGNAL_LIFETIME,
@@ -763,18 +765,20 @@ fn check_cli(words: &[String]) -> Result<(), String> {
 // API requests
 // ---------------------------------------------------------------------------
 
+fn all_routes() -> [(Port, Vec<Route>); 3] {
+    let leader = netanvil_distributed::leader_api::route_list();
+    [
+        (Port::Test, netanvil_api::server::route_list()),
+        (Port::Agent, netanvil_agent::server::route_list()),
+        (Port::LeaderServer, leader),
+    ]
+}
+
 /// The services that have a route, and what it needs. A segment in braces stands
 /// for anything, and so does one that the documentation leaves open with `...` or
 /// `<...>`.
 fn services(method: &str, path: &str) -> Vec<(Port, Permission)> {
-    let routes = [
-        (Port::Test, netanvil_api::server::route_list()),
-        (Port::Agent, netanvil_agent::server::route_list()),
-        (
-            Port::LeaderServer,
-            netanvil_distributed::leader_api::route_list(),
-        ),
-    ];
+    let routes = all_routes();
     let is_open = |s: &str| s.starts_with('{') || s.starts_with('<') || s == "...";
     let same = |route: &str| {
         let (route, path): (Vec<_>, Vec<_>) =
@@ -788,7 +792,7 @@ fn services(method: &str, path: &str) -> Vec<(Port, Permission)> {
     routes
         .iter()
         .flat_map(|(port, routes)| routes.iter().map(move |route| (*port, route)))
-        .filter(|(_, route)| route.method.as_str() == method && same(route.path))
+        .filter(|(_, route)| route.method.as_str() == method && same(&route.path))
         .map(|(port, route)| (port, route.permission))
         .collect()
 }
@@ -1140,6 +1144,29 @@ fn endpoints_in_the_documentation_exist() {
     }
     assert!(found > 0);
     report("endpoints do not exist", failures);
+}
+
+/// The counterpart of the test above.
+#[test]
+fn manual_pages_name_all_endpoints() {
+    let mut failures = Vec::new();
+    for (port, routes) in all_routes() {
+        let (own, also) = match port {
+            Port::Test => ("netanvil-cli-test", None),
+            // It says that the agent has all of these.
+            Port::Agent => ("netanvil-cli-agent", Some("netanvil-cli-test")),
+            Port::LeaderServer => ("netanvil-cli-leader-server", None),
+        };
+        let page = |name: &str| read(&format!("man/{name}.1.scd"));
+        let pages: String = [own].into_iter().chain(also).map(page).collect();
+        for route in routes {
+            let request = format!("*{} {}*", route.method, route.path);
+            if !pages.contains(&request) {
+                failures.push(format!("man/{own}.1.scd: {request} is missing"));
+            }
+        }
+    }
+    report("manual pages lack endpoints", failures);
 }
 
 /// The tables under "Services and permissions", which are written by hand.

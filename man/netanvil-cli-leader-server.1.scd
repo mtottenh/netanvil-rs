@@ -198,7 +198,7 @@ test, and shows the first 100 changes, at most 20 of them signals.
 
 # HTTP API
 
-The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
+The daemon has a REST-style API on *--listen*:
 
 - *POST /tests* -- submit a new test (JSON). Required are
   _targets_, _duration_ and _rate_. Everything that *netanvil-cli-leader*(1) can
@@ -230,13 +230,27 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   their threads do and what is in their logs, see *netanvil-dashboard*(7). The daemon
   has it from the beginning of its latest test until the next one begins, in memory.
   Other programs should not rely on its form, which can change with every release.
+- *GET /tests/{id}/metrics* -- the latest numbers of a running test.
+- *PUT /tests/{id}/hold* -- hold the rate of a running test, for example _{"rps": 500}_.
+  0 pauses the load. *PUT /tests/{id}/rate* is an older name.
+- *DELETE /tests/{id}/hold* -- leave the rate to the controller again.
+- *GET /tests/{id}/controller* -- the rate controller of a running test, with the
+  _editable_actions_ that it knows.
+- *PUT /tests/{id}/controller* -- change it, see *netanvil-rate-control*(7).
+- *PUT /tests/{id}/signal* -- give it an external signal, for example
+  _{"name": "load", "value": 0.7}_.
 - *GET /agents* -- the agents as last seen, with _Idle_, _Running_ or
   _Unreachable_ as _state_, and the name in the _certificate_ of each.
-- *GET /metrics/prometheus* -- Prometheus exposition format (if not routed to
-  *--metrics-port*).
+- *GET /metrics/prometheus* -- the numbers of the latest test for Prometheus, also with
+  *--metrics-port*.
+- *GET /health* -- always _ok_. Probes have no certificate, so *--health-listen* is for
+  them.
+- *GET /docs* -- a page for the browser about all of this, with the fields of most bodies
+  and answers.
 
-See the *netanvil-distributed* crate source for the authoritative endpoint list and
-request/response schemas.
+A request that is refused is answered with _{"ok": false, "error": "..."}_. The status
+is 400 if the path, the query or the body is wrong, 403 if the certificate is not for this, 404 if there is no
+such test, and 409 if it is not running or sends no more requests.
 
 # FIELDS OF A TEST
 

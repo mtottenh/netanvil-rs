@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Request, State};
-use axum::http::{Method, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use netanvil_core::TestResult;
 use netanvil_types::old_format::explain_test;
@@ -28,8 +28,8 @@ use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELE
 use netanvil_proto::log::Log;
 use netanvil_proto::*;
 use netanvil_serve::{
-    Access, ApiResponse, Caller, HealthPort, JsonBody, Permission, Port, Refused, Route, Routes,
-    Service,
+    route, Access, ApiResponse, Caller, HealthPort, JsonBody, Permission, Port, Refused, Route,
+    Routes, Service,
 };
 
 use crate::cluster;
@@ -179,10 +179,10 @@ fn routes() -> Routes<Agent> {
         change: drive,
     };
     let routes = control::routes(needed)
-        .add(drive, Method::POST, "/test/start", post_test_start)
-        .add(drive, Method::GET, "/test/result", get_test_result)
-        .add(drive, Method::GET, "/info", get_info);
-    cluster::add_to(routes)
+        .add(drive, route!(post_test_start))
+        .add(drive, route!(get_test_result))
+        .add(drive, route!(get_info));
+    cluster::add_to(routes).docs(drive, "NetAnvil: agent")
 }
 
 impl Controls for Agent {
@@ -240,6 +240,12 @@ fn no_test() -> Refused {
 
 // --- Handlers ---------------------------------------------------------------
 
+/// What this agent is, and what it is doing.
+#[utoipa::path(get, path = "/info",
+    responses(
+        (status = 200, body = NodeDescription),
+    ),
+    tag = "agent")]
 async fn get_info(State(state): State<Agent>) -> Json<NodeDescription> {
     let node = state.lock();
     Json(NodeDescription {
@@ -258,6 +264,16 @@ async fn get_info(State(state): State<Agent>) -> Json<NodeDescription> {
     })
 }
 
+/// Start a test. The answer comes when it runs.
+#[utoipa::path(post, path = "/test/start",
+    request_body(content = Object, description = "`targets`, `duration` and `rate`, and more as described in netanvil-cli-leader-server(1)"),
+    responses(
+        (status = 200, body = ApiResponse),
+        (status = 400, body = ApiResponse, description = "What is wrong with the request"),
+        (status = 409, body = ApiResponse, description = "Another test is running, or threads of an earlier one do not end"),
+        (status = 500, body = ApiResponse, description = "The test could not be started"),
+    ),
+    tag = "agent")]
 async fn post_test_start(
     State(state): State<Agent>,
     caller: Caller,
@@ -293,6 +309,13 @@ struct OwnResult {
     notes: Vec<String>,
 }
 
+/// The result of the last test, of a leader as well.
+#[utoipa::path(get, path = "/test/result",
+    responses(
+        (status = 200, body = Object),
+        (status = 404, body = ApiResponse, description = "There is none, or the test has failed"),
+    ),
+    tag = "agent")]
 async fn get_test_result(State(state): State<Agent>) -> Result<Json<OwnResult>, Refused> {
     let node = state.lock();
     let outcome = node.test.as_ref().and_then(|t| t.outcome.as_ref());

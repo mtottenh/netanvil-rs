@@ -31,7 +31,7 @@ in the [archive](archive/README.md).
   - [x] Crates and their dependencies, protocols, plugin languages, control handlers, limits and defaults
   - [x] One form of a test for the command line, the leader and agents
   - [ ] HTTP options in a section of their own, like those of the other protocols
-  - [ ] API documentation from the routes
+  - [x] API documentation from the routes
 - [ ] One format of results for `test` and `leader`, in JSON and Prometheus
 - [x] Bodies of requests that are shared, not copied
 

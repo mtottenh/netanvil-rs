@@ -915,6 +915,11 @@ Besides, there can be ports with less on them:
 - *health* (`--health-listen` of `agent` and `leader-server`): only `GET /health`, over
   plain HTTP and for everybody, for load balancers and Kubernetes.
 
+A route is a handler together with its documentation (`route!` in `netanvil-serve`).
+Method and path come from there, so a handler without `#[utoipa::path]` cannot be added.
+`GET /docs` of every service is made from the routes that it has, with the permission that
+each of them needs. A test looks for each route in the manual pages.
+
 The endpoints for a running test are written once, in `netanvil_api::control`. Each
 server of a single test only says which one they are about (`trait Controls`), so they
 behave the same at a local test and at an agent:
@@ -1189,7 +1194,10 @@ somewhere else has caused it. So these checks come first, on every service:
   cannot do without asking first.
 
 The page at `/docs` loads its script from a CDN. It is sandboxed, so that the
-script is not of the same origin as the API.
+script is not of the same origin as the API and cannot use it with the certificate of
+whoever looks at the page. The version of the script is fixed, and the browser only runs
+it if it has the hash that the page names (`docs.html` in `netanvil-serve`). The page can
+neither load nor send anything else, so what it shows stays with its reader.
 
 A proxy in front of a service has to pass on connections as they are. If it ends TLS,
 the service only sees its certificate, and all its users can do the same.
@@ -1927,7 +1935,7 @@ by a single crate: a second one that wants it has to add a row.
 | `time` | `serve`, `certs`, `login` |
 | `tokio-rustls` | `serve` |
 | `ratatui` | `dashboard` |
-| `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `memchr`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa`, `utoipa-scalar` | every crate |
+| `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `memchr`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa` | every crate |
 
 Two crates are at the bottom of everything, so these are all the libraries that they
 use:

@@ -83,7 +83,6 @@ hyper = { version = "1.4", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio = { version = "1.40", features = ["macros", "rt", "rt-multi-thread", "net", "time"] }
 utoipa = { version = "5", features = ["axum_extras"] }
-utoipa-scalar = { version = "0.3", features = ["axum"] }
 
 # HTTP client (for leader→agent communication)
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

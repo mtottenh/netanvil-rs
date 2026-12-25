@@ -21,6 +21,7 @@ flume = { workspace = true }
 tracing = { workspace = true }
 hostname = "0.4"
 libc = { workspace = true }
+utoipa = { workspace = true }
 
 [features]
 # The Lua interpreter: exactly one of them.

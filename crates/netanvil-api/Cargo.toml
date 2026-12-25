@@ -15,7 +15,6 @@ netanvil-topology = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 utoipa = { workspace = true }
-utoipa-scalar = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 flume = { workspace = true }

@@ -21,11 +21,32 @@ pub enum Permission {
 }
 
 impl Permission {
+    /// What it lets somebody do, for people: these words follow "can".
+    pub const fn what_for(self) -> &'static str {
+        match self {
+            Self::ReadMetrics => "read metrics",
+            Self::ReadTests => "see all tests and everything in them",
+            Self::PushSignal => "send signals that change the rate of a test",
+            Self::SubmitTest => "submit tests and plugins",
+            Self::ControlAnyTest => "change and stop all tests",
+            Self::DriveAgent => "control every agent",
+        }
+    }
+
     /// Whether it is only for looking at something.
     pub(crate) const fn only_reads(self) -> bool {
         match self {
             Self::ReadMetrics | Self::ReadTests => true,
             Self::PushSignal | Self::SubmitTest | Self::ControlAnyTest | Self::DriveAgent => false,
+        }
+    }
+
+    /// Whether it is for everything that happens at a service. Whoever has it must
+    /// always be able to stop a test.
+    pub(crate) const fn controls_everything(self) -> bool {
+        match self {
+            Self::ControlAnyTest | Self::DriveAgent => true,
+            Self::ReadMetrics | Self::ReadTests | Self::PushSignal | Self::SubmitTest => false,
         }
     }
 }
@@ -44,7 +65,7 @@ impl Kind {
             Self::Viewer => &[ReadMetrics, ReadTests],
             Self::Signal => &[PushSignal],
             Self::Submitter => &[ReadMetrics, ReadTests, SubmitTest],
-            // Not `DriveAgent`: behind the back of a leader nothing would be recorded.
+            // Not `DriveAgent`: people use agents through a leader.
             Self::Operator => &[
                 ReadMetrics,
                 ReadTests,

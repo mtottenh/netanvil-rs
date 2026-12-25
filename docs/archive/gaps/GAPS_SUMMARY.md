@@ -1,5 +1,8 @@
 # Gap Analysis Summary - NetAnvil-RS Project
 
+> **Outdated.** This describes a code base that has been replaced as a whole. It is not a
+> list of open work; see [the status of the designs](../README.md).
+
 ## Overview
 
 After reviewing all 20 crates against the design documentation, the findings confirm the initial assessment: **the existing codebase requires a complete rewrite**. 

@@ -304,13 +304,13 @@ fn only_what_is_known_about_the_end_is_said_about_a_setpoint() {
     assert_eq!(proportional(&mut sim, 6.0), "", "only the warmup");
     assert!(proportional(&mut sim, 30.0).contains("still being tuned"));
     // Somebody else decides on the rate.
-    sim.controller.pause();
+    sim.controller.pause(1600.0);
     assert_eq!(sim.controller.warnings(), Vec::<String>::new());
 
     let slow = || Loop::new(load_setpoint(0.001), 3.0, 1200.0);
     let mut sim = slow();
     assert!(too_low(&proportional(&mut sim, 300.0)));
-    sim.controller.pause();
+    sim.controller.pause(1600.0);
     assert_eq!(sim.controller.warnings(), Vec::<String>::new());
     sim.controller.resume_from(1600.0);
     assert_eq!(proportional(&mut sim, 60.0), "", "right since then");
@@ -598,7 +598,7 @@ fn the_rate_goes_down_from_the_one_that_was_too_high_when_the_signal_is_lost() {
             m
         });
         if let Some(rate) = hold {
-            sim.controller.pause();
+            sim.controller.pause(rate);
             sim.controller.resume_from(rate);
         }
         let before = sim.rate();

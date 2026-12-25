@@ -49,7 +49,7 @@ type Results = Arc<Mutex<Vec<ExecutionResult>>>;
 struct Keep(Results);
 
 impl EventRecorder for Keep {
-    fn record(&self, result: &ExecutionResult) {
+    fn record(&self, result: &ExecutionResult, _warmup: bool) {
         self.0.lock().unwrap().push(result.clone());
     }
 

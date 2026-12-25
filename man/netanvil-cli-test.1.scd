@@ -111,7 +111,8 @@ The following rate-mode flags are documented in full in
 	Never poll while waiting for the next request. Without this, a worker wakes
 	up shortly before a request is due and polls until then, for some 10 to 100
 	microseconds, because requests would be late by the time it takes to wake
-	up. It does not do so if there is a CPU quota that is not enough for all
+	up: with this option, typically by 10 to 40 microseconds instead of 1 or 2.
+	It does not do so if there is a CPU quota that is not enough for all
 	workers, and pauses when it has to wait for a CPU itself. It does not notice
 	when others have to wait because of it. So use this option if the target or
 	other work runs on the same CPUs or on their hyperthread siblings, if the
@@ -240,27 +241,41 @@ protocol than that of the target, unless it is given with its default value.
 	*netanvil-cli*(1).
 
 *--api-port* _PORT_
-	Enable the HTTP control API on this port. Allows mid-test rate changes,
-	target updates, and live metrics polling via curl. See _/docs_ on that
-	port for the endpoints. Only programs on this machine can use it unless
-	there is a token.
+	Enable the HTTP control API on this port, on all interfaces. Allows
+	mid-test rate changes, target updates, and live metrics polling via curl.
+	See _/docs_ on that port for the endpoints.
+	It needs a certificate, _server.crt_ with the key _server.key_, and so do its
+	clients: an _operator_ can do everything, others can only send a _signal_ or
+	read _metrics_. The command *netanvil-cli certs init* makes all that is
+	needed to use it on this machine, see *netanvil-cli-certs*(1).
 
 	*POST /stop* ends the test, which then waits for its requests in flight
 	until the drain timeout. A second *POST /stop* ends it at once. If the
 	test has already come to its end by itself, the first one has no effect.
 	While the test waits, all changes are refused with status 409.
 
-*--api-token-file* _PATH_
-	File with a token of at least 16 characters. The control API is then
-	available on all interfaces, to clients that send
-	_Authorization: Bearer <token>_. Without this option, the environment
-	variable _NETANVIL_API_TOKEN_ is used if it is set. The token is sent
-	unencrypted. On networks with strangers, use an SSH tunnel to this machine
-	instead.
+*--certs* _DIR_
+	Directory with the certificates for the control API. The default is the one
+	in the variable _NETANVIL_CERTS_, or else the first of these that exists:
+	_~/.config/netanvil_ and _/etc/netanvil_.
 
 *--event-log-dir* _DIR_
 	Directory for per-request Arrow IPC event logs. Each I/O worker writes
-	_events\_core\_N.arrow_ for post-test statistical analysis. If the disk
+	_events\_core\_N.arrow_ for post-test statistical analysis. The directory
+	is created if necessary. A test is refused, before it sends anything, if
+	the directory already has such files: use a new one for each test, or move
+	or remove them.
+
+	The log also has the requests of the warmup (*--warmup*), which the results
+	leave out. They have _true_ in the column _warmup_, so leave out those rows
+	before calculating percentiles to compare with the results. A request that
+	failed is in the log as an error, also if its connection was refused. Not
+	in it are requests that were never started, such as those dropped at the
+	in-flight limit, and those that were abandoned because they were
+	unfinished at the end. The results have the number of the latter as _abandoned\_requests_ ("Abandoned" in text). That
+	does not include requests of the warmup.
+
+	If the disk
 	cannot keep up, events are left out. The results then say how many, and
 	the command ends with status 1. If the disk is full, the file ends with
 	the last batch that fit.
@@ -321,10 +336,14 @@ Plugin-driven request generation with Lua:
 Live control API on port 8080 -- start the test in the background then poll:
 
 	```
+	cd ~/.config/netanvil
 	netanvil-cli test --url http://target:8080/ --api-port 8080 --duration 1h &
-	curl http://localhost:8080/metrics
-	curl -X PUT http://localhost:8080/hold -H 'Content-Type: application/json' -d '{"rps": 5000}'
+	curl --cacert ca.crt --cert operator.crt --key operator.key https://localhost:8080/metrics
+	curl --cacert ca.crt --cert operator.crt --key operator.key -X PUT https://localhost:8080/hold -H 'Content-Type: application/json' -d '{"rps": 5000}'
 	```
+
+The new rate applies at once, but _/metrics_ only shows it after the next control
+interval.
 
 # SEE ALSO
 

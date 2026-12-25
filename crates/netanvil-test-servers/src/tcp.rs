@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -28,84 +29,132 @@ use crate::protocol;
 use crate::{finish_unless, ServerConfig, SHUTDOWN_GRACE};
 
 // ---------------------------------------------------------------------------
-// ObservedStream: transparent TCP_INFO sampling on reads
+// ObservedStream: sampled TCP_INFO after reads, or writes if nothing is read
 // ---------------------------------------------------------------------------
 
-/// TCP stream wrapper that probabilistically piggybacks `getsockopt(TCP_INFO)`
-/// on reads via io_uring linked SQEs.
+/// Set once the system has refused to give `TCP_INFO`. It would refuse every
+/// connection of every worker alike.
+static TCP_INFO_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Chooses the reads of one worker after which `TCP_INFO` is sampled.
 ///
-/// Mirrors the client-side `ObservedTcpStream` pattern: on sampled reads,
-/// submits a linked `Recv → GetSockOpt(TCP_INFO)` pair instead of a plain
-/// `Recv`. The getsockopt rides on the recv that was already happening —
-/// zero extra operations. On non-sampled reads (the common case), delegates
-/// directly with zero overhead.
+/// All connections of the worker share the generator. One per connection, seeded
+/// with something that comes back such as the descriptor, would choose the same
+/// reads again and again.
+struct Sampler {
+    rate: f64,
+    rng: RefCell<SmallRng>,
+}
+
+impl Sampler {
+    fn new(rate: f64, rng: SmallRng) -> Self {
+        Self {
+            rate,
+            rng: RefCell::new(rng),
+        }
+    }
+
+    fn chooses(&self) -> bool {
+        self.rate > 0.0 && self.rng.borrow_mut().gen::<f64>() < self.rate
+    }
+}
+
+/// TCP stream that looks at its `TCP_INFO` after a fraction of its reads.
 ///
 /// Implements `AsyncRead` + `AsyncWrite` so handlers use it as a drop-in
 /// replacement for `&TcpStream` without knowing whether sampling is active.
 struct ObservedStream<'a> {
     inner: &'a compio::net::TcpStream,
     metrics: &'a WorkerMetrics,
-    sample_rate: f64,
-    rng: SmallRng,
+    sampler: &'a Sampler,
+    /// Retransmits of this connection that are counted already.
+    retransmits: u32,
 }
 
 impl<'a> ObservedStream<'a> {
     fn new(
         inner: &'a compio::net::TcpStream,
         metrics: &'a WorkerMetrics,
-        sample_rate: f64,
+        sampler: &'a Sampler,
     ) -> Self {
-        use std::os::unix::io::AsRawFd;
-        let seed = inner.as_raw_fd() as u64 ^ 0xDEAD_BEEF_CAFE_BABE;
         Self {
             inner,
             metrics,
-            sample_rate,
-            rng: SmallRng::seed_from_u64(seed),
+            sampler,
+            retransmits: 0,
         }
     }
 
-    fn should_sample(&mut self) -> bool {
-        self.sample_rate > 0.0 && self.rng.gen::<f64>() < self.sample_rate
+    /// Take a sample, if it is time for one.
+    fn observe(&mut self) {
+        if self.sampler.chooses() {
+            sample_tcp_info(
+                self.inner,
+                self.metrics,
+                &mut self.retransmits,
+                &TCP_INFO_REFUSED,
+            );
+        }
     }
 }
 
 impl AsyncRead for ObservedStream<'_> {
     async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
-        if !self.should_sample() {
-            return self.inner.read(buf).await;
+        let result = self.inner.read(buf).await;
+        if result.0.is_ok() {
+            self.observe();
         }
-
-        // Linked 2-SQE chain: Recv → GetSockOpt(TCP_INFO).
-        // The recv is the operation that was going to happen anyway;
-        // the getsockopt rides along in the same kernel round-trip.
-        // SAFETY: IPPROTO_TCP + TCP_INFO is a valid getsockopt combination.
-        let result = unsafe {
-            self.inner
-                .recv_observe::<B, libc::tcp_info>(buf, 0, libc::IPPROTO_TCP, libc::TCP_INFO)
-                .await
-        };
-        match result {
-            Ok((recv_result, tcp_info)) => {
-                self.metrics.record_tcp_info(&tcp_info);
-                recv_result
-            }
-            Err(_e) => {
-                // recv_observe consumes the buffer on Err — we cannot return
-                // a valid BufResult.  This path should be unreachable because
-                // the accept loop checks kernel support before enabling
-                // sampling.  If we somehow get here, crash with diagnostics.
-                panic!(
-                    "recv_observe failed unexpectedly: {_e}. \
-                     This should not happen — kernel support is verified at startup. \
-                     Kernel >= 6.7 with io_uring URING_CMD is required."
-                );
-            }
-        }
+        result
     }
 
     async fn read_vectored<V: IoVectoredBufMut>(&mut self, buf: V) -> BufResult<usize, V> {
         self.inner.read_vectored(buf).await
+    }
+}
+
+/// Count what `TCP_INFO` says about `socket`, unless the system refused before.
+///
+/// This is a plain system call, which takes well under a microsecond: the
+/// kernel limits the `getsockopt` command of io_uring to the `SOL_SOCKET`
+/// level, which excludes `TCP_INFO`.
+fn sample_tcp_info(
+    socket: &impl AsRawFd,
+    metrics: &WorkerMetrics,
+    retransmits: &mut u32,
+    refused: &AtomicBool,
+) {
+    if refused.load(Ordering::Relaxed) {
+        return;
+    }
+    match tcp_info(socket) {
+        Ok(info) => metrics.record_tcp_info(&info, retransmits),
+        Err(e) => {
+            if !refused.swap(true, Ordering::Relaxed) {
+                tracing::warn!("cannot read TCP_INFO, TCP health sampling is off: {e}");
+            }
+        }
+    }
+}
+
+fn tcp_info(socket: &impl AsRawFd) -> std::io::Result<libc::tcp_info> {
+    // SAFETY: plain C data, for which zeros are valid. A kernel that knows
+    // fewer fields leaves the others at zero.
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+    // SAFETY: the kernel writes at most `len` bytes to `info`.
+    let rc = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&mut info as *mut libc::tcp_info).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(info)
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -120,25 +169,6 @@ impl AsyncWrite for ObservedStream<'_> {
 
     async fn shutdown(&mut self) -> std::io::Result<()> {
         self.inner.shutdown().await
-    }
-}
-
-/// Check whether the running kernel supports io_uring `IORING_OP_URING_CMD`
-/// for `getsockopt` (added in Linux 6.7).  Returns `false` on older kernels
-/// or if the version cannot be parsed.
-fn kernel_supports_uring_getsockopt() -> bool {
-    unsafe {
-        let mut info: libc::utsname = std::mem::zeroed();
-        if libc::uname(&mut info) != 0 {
-            return false;
-        }
-        let release = std::ffi::CStr::from_ptr(info.release.as_ptr());
-        let release_str = release.to_str().unwrap_or("");
-        // Parse "6.8.0-107-generic" → (6, 8)
-        let mut parts = release_str.split('.');
-        let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        (major, minor) >= (6, 7)
     }
 }
 
@@ -185,6 +215,7 @@ pub fn start_tcp_echo_on(addr: &str) -> TcpEchoHandle {
 
 /// Start a TCP echo server with full configuration.
 pub fn start_tcp_echo_with_config(config: ServerConfig) -> TcpEchoHandle {
+    config.check();
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_clone = shutdown.clone();
     let (addr_tx, addr_rx) = std::sync::mpsc::channel::<SocketAddr>();
@@ -249,7 +280,6 @@ const ACCEPT_BACKLOG: libc::c_int = 4096;
 /// scheduling hiccup. The kernel drops the rest, and their clients only try
 /// again after a second.
 fn extend_backlog(listener: &compio::net::TcpListener) {
-    use std::os::fd::AsRawFd;
     // SAFETY: the descriptor is open for as long as the listener is borrowed.
     // Listening again on a listening socket only changes its backlog.
     if unsafe { libc::listen(listener.as_raw_fd(), ACCEPT_BACKLOG) } != 0 {
@@ -341,23 +371,11 @@ pub(crate) async fn tcp_accept_loop(
 
     let connections = Rc::new(Connections::default());
     let max_connections = config.max_connections;
+    let sampler = Rc::new(Sampler::new(
+        config.tcp_health_sample_rate,
+        SmallRng::from_entropy(),
+    ));
     let limit_logged = Cell::new(false);
-
-    // Verify kernel support before enabling TCP_INFO sampling.
-    let sample_rate = if config.tcp_health_sample_rate > 0.0 {
-        if kernel_supports_uring_getsockopt() {
-            config.tcp_health_sample_rate
-        } else {
-            tracing::warn!(
-                "TCP health sampling requested (rate={:.2}) but kernel does not support \
-                 io_uring URING_CMD getsockopt (requires >= 6.7). Sampling disabled.",
-                config.tcp_health_sample_rate,
-            );
-            0.0
-        }
-    } else {
-        0.0
-    };
 
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -386,8 +404,9 @@ pub(crate) async fn tcp_accept_loop(
 
                 let pool = Rc::clone(&pool);
                 let task_metrics = metrics.clone();
+                let sampler = Rc::clone(&sampler);
                 connections.spawn(metrics.clone(), async move {
-                    handle_tcp_connection(stream, &pool, &task_metrics, sample_rate).await;
+                    handle_tcp_connection(stream, &pool, &task_metrics, &sampler).await;
                 });
             }
             Some(Err(e)) => {
@@ -409,9 +428,9 @@ async fn handle_tcp_connection(
     stream: compio::net::TcpStream,
     pool: &BufPool,
     metrics: &WorkerMetrics,
-    sample_rate: f64,
+    sampler: &Sampler,
 ) {
-    let mut observed = ObservedStream::new(&stream, metrics, sample_rate);
+    let mut observed = ObservedStream::new(&stream, metrics, sampler);
     handle_tcp_protocol(&mut observed, pool, metrics).await;
 }
 
@@ -763,6 +782,8 @@ async fn handle_source(
             break;
         }
         metrics.add_bytes_sent(size as u64);
+        // Nothing is read here, but this is where most is sent again.
+        stream.observe();
     }
     pool.give(buf);
 }
@@ -820,6 +841,45 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(clients.len(), 500);
+    }
+
+    #[test]
+    fn a_refused_tcp_info_ends_the_sampling() {
+        let metrics = WorkerMetrics::new();
+        let refused = AtomicBool::new(false);
+        let mut retransmits = 0;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        sample_tcp_info(&listener, &metrics, &mut retransmits, &refused);
+        assert_eq!(metrics.snapshot().tcp_rtt_count, 1);
+
+        // A socket that has no TCP_INFO to give.
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sample_tcp_info(&udp, &metrics, &mut retransmits, &refused);
+        assert!(refused.load(Ordering::Relaxed));
+        sample_tcp_info(&listener, &metrics, &mut retransmits, &refused);
+        assert_eq!(metrics.snapshot().tcp_rtt_count, 1);
+    }
+
+    #[compio::test]
+    async fn one_request_connections_are_sampled_at_the_rate() {
+        use std::io::Write;
+
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pool = BufPool::new(1024, 4);
+        let metrics = WorkerMetrics::new();
+        let sampler = Sampler::new(0.1, SmallRng::seed_from_u64(1));
+        // One after the other, so that the descriptors are reused.
+        for _ in 0..1000 {
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            client.write_all(b"ping").unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_tcp_connection(stream, &pool, &metrics, &sampler).await;
+        }
+        // Two reads each: the request and the end of the connection.
+        let samples = metrics.snapshot().tcp_rtt_count;
+        assert!((150..=250).contains(&samples), "{samples} of 2000 reads");
     }
 
     #[compio::test]

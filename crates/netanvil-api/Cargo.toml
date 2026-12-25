@@ -21,6 +21,7 @@ flume = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+netanvil-certs = { workspace = true, features = ["testing"] }
 netanvil-http = { workspace = true }
 netanvil-metrics = { workspace = true }
 netanvil-test-servers = { workspace = true }

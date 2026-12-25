@@ -158,6 +158,22 @@ Workers never have real-time priority. They give up one that the process was sta
 with (`chrt`) and use nice -10 instead: a worker that is busy all the time would be
 stopped by the kernel as well, and it could not take breaks without delaying requests.
 
+**Threads that control a test** use nice -15 (`priority.rs`): the coordinator, the API
+servers of a local test and of an agent, and the leader. They need little time, but on
+a machine with too much to do, they would get it late. Then a stop or a new rate would
+wait, and a leader could take an agent for lost. Loading a plugin is ordinary work and
+has no such priority. Like all negative nice values, these need `CAP_SYS_NICE` or a
+limit that allows them. `ulimit -e 35` is enough for -15. If less is allowed, the
+threads that control a test take what they can get above the workers. Without any
+right, all threads keep the priority of the process. Nice values only count among the
+threads of a control group (and of a session, if the kernel groups by session).
+Between groups, their CPU weights decide.
+
+If the coordinator shares the only CPU of a worker, it interrupts that a little more
+often, which the slowest 1% of the requests show: with one CPU and a debug build, a
+p99 lateness of 19 instead of 5 us was measured. With a CPU of its own, there was no
+difference.
+
 **Waiting for the due time** is up to the workers (`spin.rs`). A worker starts each
 request by its own clock, never before it is due. To sleep until exactly then would
 make it late by the time that waking up takes, 10 to 50 us. So it wakes up
@@ -180,6 +196,10 @@ its nice value of -10 it gets more CPU time than a target on the same CPU, and m
 take some from it unnoticed. It does not know either that polling slows down the
 other hyperthread of its core, or uses power that other cores need to run faster.
 `--no-spin` is the right choice in these cases.
+
+In a measurement with one worker on a quiet machine, the median lateness was 1 to 2 us
+with polling. Without, it was about 40 us at 2,000 requests/s, 20 us at 10,000 and
+20,000, and 11 us at 40,000, where the worker hardly sleeps.
 
 **One timer thread for all workers** hands requests out through `flume` channels, which
 use a mutex. A lock-free ring per worker could be faster, but the channel is not what
@@ -629,7 +649,8 @@ Each constraint of the adaptive controller watches one metric and returns a
 request: allow growth, slow it down, hold, cut by a factor, or track a rate. The
 arbiter applies the lowest one and owns everything that concerns the rate as a
 whole: growth, cooldown, rate-change limits, the known-good floor, and waiting
-for one feedback delay between cuts. There are two kinds of constraints:
+for one feedback delay between cuts, and after a command that has lowered the rate.
+There are two kinds of constraints:
 
 - **Threshold** — additive or multiplicative increase and multiplicative
   decrease around a limit, which is absolute or a multiple of the latency
@@ -743,11 +764,25 @@ See [plugins.md](plugins.md) for the user-facing plugin guide.
 
 ## Event log
 
-With an event log, each worker collects one row per request and hands full
-batches to a writer thread, which is shared by all workers of the test. File I/O
+With an event log, each worker collects one row per completed request and hands
+full batches to a writer thread, which is shared by all workers of the test. File I/O
 therefore never blocks a worker. The queue is bounded: if the disk cannot keep
 up, whole batches are dropped, and the result says how many rows are missing. At
 the end the worker waits until its file is complete.
+
+The column `warmup` says whether the request belongs to the warmup. The worker
+passes on what it decided for its metrics, so the other rows are those of the
+result.
+
+A directory holds the log of one test, as files of an earlier one could not be
+told apart from its own. The runner refuses a test whose directory already has
+such files. The files of all workers are created before any of them starts, and
+no file is ever opened that exists. So if another test creates one in the
+meantime, or one cannot be created, the test ends before it sends anything and
+leaves no file behind. The same holds for a test that is ready and then does not
+start, for example because its leader is gone: the engine removes the log files
+and a control trace that it has created. From the start of the schedule on, they
+stay, however the test ends. A control trace that existed is emptied only then.
 
 A batch is written as a whole. If that fails, for example because the disk is
 full, the file is cut off after the last complete batch, and nothing more is
@@ -790,6 +825,13 @@ same in both:
 | `PUT /signal` | Give the controller an external signal |
 | `POST /stop` | End the test |
 
+Commands take effect at once, not at the end of the control interval. That includes
+all changes of the rate that need no measurements: a hold and its end, a new rate or
+step, and new bounds of an adaptive rate that the present one is outside of. A new
+limit of a constraint shows in the next decision. `GET /metrics` and `GET /status` are
+only updated with each control interval, so until then they show the target rate as it
+was. `GET /controller` shows the present one.
+
 - 400: the body is wrong. Rates, targets and headers have to be ones that the test
   could have started with.
 - 409: there is no test, or it sends no more requests. That includes the time in which
@@ -816,25 +858,30 @@ handlers read from it. Push signals flow the other direction.
 
 Whoever controls an agent decides what it sends, to whom and how much, and can
 run plugin code on it. A leader passes tests and plugins on to its agents, so
-whoever controls the leader controls them all. The services are therefore closed
-unless the operator opens them.
+whoever controls the leader controls them all. Every service therefore has a
+certificate, and only serves clients whose certificate says that they may do what
+they ask for (mTLS). There is no other way to get in, and no option, variable or
+build without it.
 
 ### Threat model
 
 | Who | What they can do | What stops them |
 |-----|------------------|-----------------|
-| Somebody on the network without credentials | Connect to every open port | Services without credentials listen on loopback only. Otherwise each request needs a client certificate or a token. Limits apply before authentication |
-| A web site that the operator visits | Make the browser send requests to loopback, also with DNS rebinding | `Host`, `Origin` and content type are checked. No CORS headers are sent |
-| Somebody who may read metrics | Hold the metrics token | It is not accepted for anything else, and must differ from the other tokens |
-| Somebody who may submit tests | Generate any load, run plugins | Trusted with that. But a test cannot name files on the leader or an agent |
-| Somebody who listens on the network | Read and repeat what is sent unencrypted, tokens included | Only mTLS. A token over plain HTTP causes a warning |
-| An agent that was taken over | Answer the leader with anything, use the credentials it knows | Size limits, no redirects. Its certificate must not be good for control. **A token does not help here**, see below |
-| Another user of the leader's machine | Read files | Stored tests, which can contain credentials for the target, are only for the user who runs the leader |
+| Somebody on the network without a certificate | Connect to every open port | There is no answer without one, except from a health port, which only says whether a restart would help. Limits apply before that |
+| Somebody with a certificate for something else from the same CA | Get through the TLS handshake | Services look for a mark in the certificate that says what kind of client it is, and refuse all others |
+| A web site that somebody visits with a certificate in the browser | Make the browser send requests, to which it adds the certificate | `Origin` and content type are checked. No CORS headers are sent |
+| Somebody who may read metrics or send signals | Hold a certificate for that | It is not accepted for anything else |
+| Somebody who may submit tests | Generate any load, run plugins | Trusted with that. But a test cannot name files on the leader or an agent, and agents only obey leaders |
+| Somebody who listens on the network | Read and repeat what is sent | Everything is encrypted, and each connection proves anew who is there |
+| An agent that was taken over | Answer the leader with anything, use the credentials for the target in the tests that it gets | Size limits, no redirects. Its certificate is of no use as a client, so it can control nobody |
+| Another user of the leader's machine | Read files | Stored tests, which can contain credentials for the target, are only for the user who runs the leader. A key that others can read is refused |
 
-Not covered: other users of the same machine can use a service on loopback that
-has no token. What a plugin may do within an agent is described in
-[plugins.md](plugins.md). Somebody with valid credentials can exhaust the
-resources of an agent or a leader; that is close to what the program is for.
+Not covered: what other programs of the same user do, as they can read its keys. What
+a plugin may do within an agent is described in [plugins.md](plugins.md). Somebody
+with a valid certificate can exhaust the resources of an agent or a leader; that is
+close to what the program is for. A certificate cannot be taken back before it ends,
+and its end only concerns new connections for now: one that is open then can still be
+used.
 
 ### Services and permissions
 
@@ -844,80 +891,84 @@ permission that a client needs for it:
 
 | Permission | For | Who has it |
 |------------|-----|------------|
-| none | `GET /health` and `/docs` | Everybody |
-| `ReadMetrics` | `GET /metrics` and `/metrics/prometheus` of every service | Whoever knows the metrics token, or controls the service |
-| `ReadTests` | Everything else that can be read in the API of a leader or a test | Whoever controls that API |
-| `PushSignal` | `PUT .../signal` there | The same |
-| `SubmitTest` | `POST /tests` | The same |
-| `ControlAnyTest` | All other changes there, up to ending a test | The same |
-| `DriveAgent` | Everything on an agent except its metrics | Whoever controls that agent |
+| `ReadMetrics` | `GET /metrics`, `/metrics/prometheus` and `/health` of every service | `operator`, `metrics` |
+| `ReadTests` | Everything else that can be read in the API of a leader or a test | `operator` |
+| `PushSignal` | `PUT .../signal` there | `operator`, `signal` |
+| `SubmitTest` | `POST /tests` | `operator` |
+| `ControlAnyTest` | All other changes there, up to ending a test | `operator` |
+| `DriveAgent` | Everything on an agent except its metrics | `leader` |
 
-Control of a service is obtained by a client certificate, a token, or both if both
-are configured. There are no credentials for only a part of an API yet. Control of
-an agent gives no permission in an API, and the other way round.
+The last column has the kinds of certificates. On top of that, each service only
+knows some of them, and refuses the others even if the same CA has signed them:
 
-`Kind::permissions` in `netanvil-serve` has the only list of who may do what, and
-no other code asks who a client is. Each service can list its routes. Tests compare
-all this with tables that are written by hand, and try every route with every
-token. On a path that does not exist, or with a method that it does not have,
-whoever may do nothing is refused like everywhere else, and all others are told so.
+| Service | Its own certificate | Its clients |
+|---------|---------------------|-------------|
+| `agent` | `agent.crt` | `leader`, `metrics` |
+| `leader-server` | `server.crt` | `operator`, `signal`, `metrics` |
+| `test --api-port`, `leader --metrics-port` | `server.crt` | `operator`, `signal`, `metrics` |
 
-| Service | Token for control | Certificates |
-|---------|-------------------|--------------|
-| `agent` | `--agent-token-file` | `--tls-*`, `--trusted-san` |
-| `leader`, `leader-server` towards agents | the same `--agent-token-file` | `--tls-*` |
-| API of `leader-server` | `--api-token-file` | `--api-tls-*`, `--api-trusted-san` |
-| `test --api-port` | `--api-token-file` | |
+So an operator can only use agents through a leader, and the certificate of a leader
+is no use at the API of a leader. `Kind::permissions` in `netanvil-serve` has the only
+list of who may do what, and no other code asks who a client is. The code also has
+`viewer` and `submitter`, which no service knows yet and which nobody can get. Each
+service can list its routes. Tests compare all this with tables that are written by
+hand, and try every route of every port with every kind of certificate. On a path that
+does not exist, or with a method that it does not have, whoever may do nothing is
+refused like everywhere else, and all others are told so.
 
-The two tokens are different because the people who submit tests need not be able
-to talk to the agents directly. Tokens are read from a file, or from the
-environment variables `NETANVIL_AGENT_TOKEN`, `NETANVIL_API_TOKEN` and
-`NETANVIL_METRICS_TOKEN`. They are not accepted as arguments, which every user of
-the machine can see. They have at least 16 characters, are compared in constant
-time, and are never logged, stored or part of `Debug` output. A file is better
-than a variable, which all child processes inherit and which ends up in crash
-reports and in the listings of service managers and containers.
+**What a certificate says.** Kind and name are in a mark, a URI like
+`netanvil:leader:leader1` among the alternative names. `Mark` in `netanvil-serve` is
+the only code that writes and reads it. A client gets status 403 if there is no mark,
+if there are several, if it is not exactly in this form, or if the certificate does
+not state that it is for a client. A name has only small letters, digits, `.`, `_` and
+`-`, so it can be used in logs and paths as it is. Everything else in the certificate
+is only for people.
 
-**One token for all agents.** The leader sends the same token to each of its
-agents, so an agent that was taken over can control all others. Certificates
-solve this: each side proves who it is without giving away anything that would
-let the other side pose as it. Use them, with `--trusted-san`, if the agents do
-not trust each other.
+**Both directions.** A leader only sends a test to an address if the certificate there
+is valid for this address and has the mark of an agent, so nobody can pose as an agent
+with the certificate of another service or person. An agent whose certificate has no
+mark at all is accepted with a warning. That way, the agents of a CA that was taken
+over can keep their files.
 
-**mTLS** authenticates both sides: the agent verifies the leader's certificate,
-and the leader that of the agent, including its name. Without `--trusted-san`
-every certificate of the CA gives control, so an agent that was taken over could
-control the others, unless its certificate is for servers only (extended key
-usage), like those of `netanvil-cli certs` and `scripts/gen-certs.sh`. The agent
-warns about that. The API of the leader is new in this respect and requires
-`--api-trusted-san`.
-
-A trusted name is compared with the host names (without regard to case) and IP
-addresses among the subject alternative names of the certificate. There are no
-wildcards. Names of other kinds, like e-mail addresses and URIs, do not count,
-because a CA may check them less strictly.
+`netanvil-certs` makes the settings of rustls for both sides (`Files`). In addition to
+what webpki checks, it checks the dates of the CA. TLS sessions are not resumed,
+because the server would then take over the certificate of the client from the old
+session without another look. A service or leader does not start with files that are
+of no use, such as a certificate that has ended or is for something else, nor with a key
+that others can read or a CA that they can change. A certificate that none of its own
+CAs has signed is only a warning, as the other side can trust another one.
 
 **Making certificates.** `netanvil-cli certs` (crate `netanvil-certs`) keeps a CA on
 one machine. Every other machine makes its own key and sends a request, so that no
 key has to be copied. Only the public key and the addresses come from the request,
-and whoever signs it is shown both. What the certificate is good for, and for how
-long, follows from its kind, `agent` or `leader`, which has to be given then. This
-life can be shortened but not extended, because a certificate cannot be taken back.
-The CA of a try-out can only vouch for servers on its own machine: its certificate
-has name constraints, and as they are critical, a client that does not know them has
-to refuse it. New files are for their owner only and never replace others. The key
-of a CA is refused if others can read it. Each certificate also has a mark with its
-kind and name, such as `netanvil:leader:NAME`. The services do not look at it: what
-counts for them is described above.
+and whoever signs it is shown both, and what the owner will be able to do. That
+follows from the kind, which has to be given then, and so does the time for which the
+certificate is valid. It can be shortened but not extended, because a certificate
+cannot be taken back. The CA of a try-out can only vouch for servers on its own
+machine: its certificate has name constraints, and as they are critical, a client
+that does not know them has to refuse it. New files are for their owner only. The key
+of a CA is refused if others can read it.
 
-`init --ca` goes on with a CA from elsewhere. What that has signed before stays
-valid, and nothing here knows about it: agents without `--trusted-san` obey
-everybody who has a certificate of this CA that is not for servers only. The command
-says so, and recommends a new CA unless the old one has only signed for leaders and
-for agents, and the certificates of the agents say that they are for servers.
-`openssl x509 -noout -ext extendedKeyUsage -in agent.crt` shows it. `init --ca`
-refuses a CA that `init` has made, because its list of revoked certificates and the
-copies of all signed ones would be missing in the new directory.
+`init --ca` goes on with a CA from elsewhere. What that has signed before is of no use
+to a client, as it has no mark. `init --ca` refuses a CA that `init` has made, because
+its list of revoked certificates and the copies of all signed ones would be missing
+in the new directory.
+
+Whoever is in `ca.crt` decides who controls a machine, so nobody should have to put
+that file in place unseen. `certs install` shows the fingerprint of a CA that is new
+there, and asks. It takes certificate and CA together, and only if they fit the key
+of the machine and each other: a certificate for another key, of another CA, or that
+has ended changes nothing. It names other certificates in the directory that no CA in
+the new `ca.crt` has signed.
+
+The next certificate comes with a new key. `certs renew` and `certs request` put the
+key and its request beside the present files, for example as `leader.new.key`, so a
+service can start at any time. Only `certs install` replaces something, and `certs
+renew` where the CA is. It writes everything first, and then gives one file after the
+other its name. If it is interrupted between two of them, they may not fit together,
+and the same command repairs that: `certs renew` goes on with a key or a request that is
+there already. Others wait for a lock in the meantime. If somebody has changed the key
+or the CAs since this was confirmed, nothing is done.
 
 **Login.** With the crate `netanvil-login`, people and programs prove who they are
 and get a certificate for a short time. No service uses it yet. A `Method` only
@@ -929,58 +980,52 @@ need several messages, but every login ends after 15 minutes. The CA for these
 certificates is not that of the cluster, and agents do not trust it. So its key can be
 on a machine that many people reach.
 
-**A token over plain HTTP** on a network is accepted with a warning at the start
-of both sides. It keeps out everybody who cannot listen in, which is most of what
-is gained on a private network. If it were refused, the way out would be the flag
-that turns authentication off.
+**Metrics.** Prometheus gets a certificate that is good for nothing else.
+`--metrics-port` serves metrics alone, for networks in which it should not reach the
+API at all. What it shows are numbers and the IDs of agents, which contain their host
+names unless `--node-id` is used. It accepts only `GET` and `HEAD`, and reads no bodies.
 
-**Metrics.** Prometheus gets a metrics token, or a separate port:
-`--metrics-port` serves metrics and nothing else over plain HTTP. It needs the
-metrics token if there is one, and is open otherwise, with a warning. The port is
-only there if the operator asks for it. What it shows are numbers and the IDs of
-agents, which contain their host names unless `--node-id` is used. As its clients
-have not proven anything, it accepts only `GET` and `HEAD`, reads no bodies, and an
-open port closes each connection after one answer.
+**Health.** Kubernetes and load balancers have no certificate. For them, `agent` and
+`leader-server` can open a port of its own with `--health-listen`, which is the only
+one without TLS and only exists if somebody asks for it. `HealthPort` in
+`netanvil-serve` gets nothing but a function that says yes or no, so nobody can add
+anything to it: it answers `GET /health` with 200 or 503, and everything else with
+404. It has limits of its own: 16 connections, of which a random one is closed for a
+new one, with 2 seconds and 4 KiB each. The answer is no if only a restart would help.
+That is the case for an agent with threads of earlier tests that do not end, as it
+takes no other test. It is not the case for an agent that is busy, nor for a leader
+as long as that can answer.
 
 ### Where services listen
 
 An address is given as a port or as address and port. A port alone means all
-interfaces if there are credentials, and loopback with a warning if there are
-none; that is also the default. An address that is not loopback without
-credentials is an error that says how to create a token. For an agent or
-`leader-server`, `--allow-unauthenticated-remote-control` overrides both.
+interfaces, which is also the default. The program does not start without
+certificates, nor if only some of the options for files are given.
 
-If only some of the flags for certificates are given, or `--trusted-san` without
-them, the program does not start.
+### Requests from browsers
 
-### Requests from browsers and proxies
+A browser adds the certificate of its user to every request, also if a page from
+somewhere else has caused it. So these checks come first, on every service:
 
-These checks come first, on every service that can change something:
-
-- Without credentials, the `Host` must be an IP address, `localhost` or the name
-  of the machine, or one from `--allowed-host`. An attacker's name that resolves
-  to loopback is none of these. An IP address is harmless, as no name was
-  resolved. With credentials a browser gets nowhere, so the name does not matter.
-- Without credentials, a request that has gone through a proxy (`Forwarded`,
-  `X-Forwarded-*`, `X-Real-IP`, `Via`) is refused. To the service, everybody who
-  can reach the proxy seems to be on this machine. A proxy that adds none of these
-  is not noticed, so a service behind one needs a token.
-- An `Origin` must be the same as the `Host` or an allowed one.
+- An `Origin` must be the same as the `Host` or one from `--allowed-host`.
 - A body must be declared as `application/json`, which a page from elsewhere
   cannot do without asking first.
 
 The page at `/docs` loads its script from a CDN. It is sandboxed, so that the
 script is not of the same origin as the API.
 
+A proxy in front of a service has to pass on connections as they are. If it ends TLS,
+the service only sees its certificate, and all its users can do the same.
+
 ### Limits before authentication
 
 | What | Limit |
 |------|-------|
-| Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, a client that can change something takes the place of one that can only read, and any other gets status 503. A certificate that is accepted counts from the end of the handshake |
+| Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, whoever controls everything there, which is a leader at an agent and an operator at a leader or test, takes the place of somebody who does not. Any other client gets status 503. A certificate that is accepted counts from the end of the handshake |
 | Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, a random one of them has to make room for the new one |
-| Head of a request | 16 KB |
+| Head of a request | 16 KiB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
-| Body | Not read before authentication; then 64 MB within 60 seconds. Never read from clients that can only read something |
+| Body | Not read before authentication; then 64 MiB within 60 seconds. Never read from clients that can only read something |
 
 So connections that somebody opens and leaves open keep nobody out. Opening new ones
 all the time still can, if it is fast enough: with *n* places, *r* new connections per
@@ -996,9 +1041,8 @@ those before it, which can be several seconds, while a leader gives an agent one
 second to answer. If the leader had to connect again, it would lose the agent.
 
 An unproven connection costs about 5 KB. With an unfinished TLS handshake it costs up to
-70 KB, so all of them together add up to about 280 MB. On a service without TLS, an
-unfinished head of a request makes that 25 KB and 110 MB. On one with TLS, nothing
-is kept of a request without it: the client is told at once that it needs TLS.
+70 KB, so all of them together add up to about 280 MB. Nothing is kept of a request
+without TLS: the client is told at once that it needs it.
 Whoever can send that much can also occupy the CPU or the network of the machine, so
 a service that strangers can reach needs a firewall.
 
@@ -1019,12 +1063,9 @@ which does not compile if one is added without a decision.
 
 Fields that do not exist are errors, in a `TestSpec` as well as in a `TestConfig`.
 
-**Secrets on the way to the agents.** A leader does not send a private key for a
-target unless the connection to its agents is encrypted. Other credentials,
-`Authorization` headers and Redis passwords for example, are sent in any case,
-because most tests with such a header would otherwise not run in a private
-network. Without TLS, whoever can listen there can read them. A token does not
-change that.
+**Secrets on the way to the agents.** Private keys, `Authorization` headers and Redis
+passwords for the target are sent to every agent of a test, always encrypted and only
+after it has proven to be one.
 
 **Secrets on the disk of the leader.** Redis passwords, private keys and a URL of
 external metrics with a password are only in the memory of the daemon. The
@@ -1139,8 +1180,8 @@ cancels the test, waits for the agents and prints the result, or stores it if it
 a daemon. A second signal ends it without waiting, and the agents by their lease. A
 daemon that was killed also stops them when it is back, before its next test.
 
-**Changes of the rate.** A rate controller with a schedule says when its output
-changes next (`RateController::next_change`). Both coordinators wake up at that time and
+**Changes of the rate.** A rate controller with a schedule says in how much time its
+output changes next (`RateController::until_next_change`). Both coordinators wake up at that time and
 only apply the rate; the window of the measurements goes on. On one node, the
 timer thread has the new rate within about a millisecond. In a cluster, agents do
 not know the schedule: each changes its rate when the request of the leader
@@ -1395,7 +1436,7 @@ Everything else goes to stderr.
 
 ```text
 netanvil-types          Traits, data types, TestConfig parsing and validation.
-netanvil-proto          Leader/agent messages and mTLS setup.
+netanvil-proto          Leader/agent messages.
 netanvil-sampling       Distribution sampling.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-topology       Cores and their kinds, last-level caches, NUMA domains and
@@ -1412,9 +1453,9 @@ netanvil-udp            UDP executor with loss tracking.
 netanvil-dns            DNS executor with wire-format codec.
 netanvil-redis          Redis executor (RESP protocol).
 netanvil-events         Per-request Arrow IPC event logging.
-netanvil-serve          How network services listen, authenticate and limit clients.
+netanvil-serve          How network services listen, and who may do what there.
 netanvil-certs          Certificates: CAs of a cluster and of a leader's users,
-                        requests, lifetimes, files.
+                        requests, lifetimes, files, and the settings of TLS.
 netanvil-login          Login at a leader: list of users, proofs of identity behind
                         a trait, certificates for a short time. Not used yet.
 netanvil-api            Control API of a running test (axum).
@@ -1451,7 +1492,7 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `api` | `types`, `core`, `proto`, `serve` |
 | `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
-| `cli` | `types`, `core`, `proto`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |
+| `cli` | `types`, `core`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |
 
 Async runtimes, channels and what the network needs are only for some crates. The
 last row has the libraries that need no such rule. One that is not here may be used
@@ -1463,10 +1504,10 @@ by a single crate: a second one that wants it has to add a row.
 | `tokio` | `serve`, `api`, `agent`, `distributed`, `cli` |
 | `flume` | `core`, `http`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
 | `axum` | `serve`, `api`, `agent`, `distributed` |
-| `hyper` | `http`, `serve` |
+| `hyper` | `http`, `serve`, `distributed` |
 | `h2` | `http` |
 | `reqwest` | `distributed` |
-| `rustls` | `http`, `serve`, `certs`, `proto`, `cli` |
+| `rustls` | `http`, `serve`, `certs`, `distributed`, `cli` |
 | `x509-parser` | `serve`, `certs` |
 | `ring`, `time` | `certs`, `login` |
 | `tokio-rustls` | `serve` |
@@ -1526,7 +1567,7 @@ layer:
 | Type erasure boundary | Channel between coordinator and workers | Coordinator does not know worker generic types |
 | Backpressure | Bounded channels + atomic drop counters | Detects saturation without adding overhead to the fire path |
 | Plugin model | Per-core instances via factory closure | Preserves shared-nothing; plugins are just `RequestGenerator` |
-| Distributed communication | HTTP with a token and/or mTLS, leader polls | Behind the `NodeClient` trait; agents need no connection back to the leader |
+| Distributed communication | HTTP with mTLS, leader polls | Behind the `NodeClient` trait; agents need no connection back to the leader |
 
 ## Open questions
 

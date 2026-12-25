@@ -165,7 +165,10 @@ pub struct TestConfig {
 pub struct RequestBody(pub Vec<u8>);
 
 #[derive(Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "expected a string, or an object with only `base64`"
+)]
 enum RawBody {
     Text(String),
     Binary(Base64),
@@ -210,7 +213,8 @@ impl std::fmt::Debug for RequestBody {
 #[serde(deny_unknown_fields)]
 pub struct EventLogOutput {
     /// Directory path for per-core Arrow IPC files.
-    /// Created automatically if it doesn't exist.
+    /// Created automatically if it doesn't exist. A test is refused if it
+    /// already has such files.
     pub output_dir: String,
     /// Fraction of requests to log (0.0-1.0). Default: 1.0 (log all).
     #[serde(default = "default_sample_rate")]
@@ -956,8 +960,8 @@ pub enum ConnectionPolicy {
 /// TLS configuration for HTTP executor connections to the target.
 ///
 /// Controls client certificates, server verification, SNI, and cipher
-/// selection for load traffic connections. Separate from [`TlsConfig`]
-/// (which is for leader↔agent mTLS).
+/// selection for load traffic connections. It has nothing to do with the
+/// certificates of leaders and agents.
 ///
 /// Certificates and keys are given as the path of a PEM file or as the PEM
 /// text itself. The text travels with the test to agents; a path has to exist
@@ -1844,23 +1848,6 @@ fn default_max_increase() -> f64 {
 }
 fn default_max_decrease() -> f64 {
     0.50
-}
-
-/// TLS configuration for mTLS between leader and agent nodes.
-///
-/// When provided, all leader↔agent communication uses mTLS:
-/// - The server presents `cert`/`key` and verifies the client's cert against `ca_cert`
-/// - The client presents `cert`/`key` and verifies the server's cert against `ca_cert`
-///
-/// All paths are to PEM-encoded files.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TlsConfig {
-    /// Path to the CA certificate PEM file (used to verify the peer).
-    pub ca_cert: String,
-    /// Path to this node's certificate PEM file.
-    pub cert: String,
-    /// Path to this node's private key PEM file.
-    pub key: String,
 }
 
 #[cfg(test)]

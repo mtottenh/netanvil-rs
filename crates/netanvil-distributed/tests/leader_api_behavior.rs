@@ -4,14 +4,14 @@
 //! CRUD endpoints via raw HTTP.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing;
 use netanvil_distributed::leader_api::{self, LeaderApiState};
 use netanvil_distributed::{LeaderMetricsState, QueueConfig, ResultStore, TestQueue};
-use netanvil_serve::{Access, Port, Service};
+use netanvil_serve::{Kind, Port, Service};
 use netanvil_test_servers::recording;
 
 /// A leader that accepts tests but does not run them.
@@ -26,7 +26,8 @@ fn start_leader_and_agent() -> String {
 
 /// Same, and the directory with the results.
 fn start_leader_with_results() -> (String, std::path::PathBuf) {
-    let agent = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let access = testing::access(Kind::Agent);
+    let agent = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
     let addr = agent.local_addr().unwrap().to_string();
     std::thread::spawn(move || agent.run());
     let dir = tempfile::tempdir().unwrap();
@@ -54,7 +55,8 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
         leader_metrics: LeaderMetricsState::new(),
     });
 
-    let service = Service::bind(Port::Api, "127.0.0.1:0", Access::default()).unwrap();
+    let access = testing::access(Kind::Server);
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
     let addr = service.local_addr().unwrap().to_string();
     let server_state = state.clone();
     std::thread::spawn(move || {
@@ -64,9 +66,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
             .unwrap();
         let config = QueueConfig {
             workers: agent.iter().cloned().collect(),
-            tls: None,
-            token: None,
-            allow_unencrypted_target_key: false,
+            credentials: testing::client(Kind::Leader, Kind::Agent),
             external_metrics: None,
             agents: server_state.agents.clone(),
             leader_metrics: server_state.leader_metrics.clone(),
@@ -88,13 +88,10 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
 }
 
 fn http_request(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let patience = Duration::from_secs(5);
+    let operator = testing::client(Kind::Operator, Kind::Server);
+    let mut stream = testing::connect(addr, operator, patience);
+    stream.sock.set_write_timeout(Some(patience)).unwrap();
 
     let body_bytes = body.unwrap_or("");
     let request = format!(
@@ -183,6 +180,44 @@ fn create_test_with_invalid_json_returns_400() {
     assert_eq!(body["ok"], false);
 }
 
+/// It may be a password or a key in the wrong place.
+#[test]
+fn an_error_about_a_submitted_test_names_the_field_and_not_its_value() {
+    let (addr, _) = start_server();
+    let url = "http://me:c2VjcmV0@a/";
+    for (field, value) in [
+        (
+            "headers",
+            serde_json::json!(["Authorization: \"c2VjcmV0\""]),
+        ),
+        ("external_metrics_url", serde_json::json!([url])),
+        ("body", serde_json::json!({"base46": "c2VjcmV0"})),
+        (
+            "headers",
+            serde_json::json!([["Authorization: c2VjcmV0", ""]]),
+        ),
+        ("targets", serde_json::json!(["htps://a/?key=c2VjcmV0"])),
+        ("response_signal_headers", url.into()),
+        ("external_metrics", serde_json::json!({"url": url})),
+        ("external_metrics_url", "file:/me:c2VjcmV0@a/".into()),
+        ("external_metrics_url", "me:c2VjcmV0@a/".into()),
+    ] {
+        let mut spec: serde_json::Value = serde_json::from_str(&valid_spec_json()).unwrap();
+        spec["external_metrics_field"] = "load".into();
+        spec["external_metrics_url"] = "http://a/".into();
+        spec[field] = value;
+        let (status, answer) = post(&addr, "/tests", &spec.to_string());
+        assert_eq!(status, 400, "{answer}");
+        let error = answer["error"].as_str().unwrap();
+        let named = field.trim_end_matches("_url").trim_end_matches('s');
+        assert!(error.replace(' ', "_").contains(named), "{error}");
+        assert!(
+            !error.contains("c2VjcmV0") && !error.contains("--"),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn create_test_with_invalid_duration_returns_400() {
     let (addr, _) = start_server();
@@ -205,7 +240,7 @@ fn create_test_with_unusable_settings_returns_400_and_queues_nothing() {
         ),
         (
             r#"{"targets": ["ftp://x"], "duration": "10s", "rate": {"type": "Static", "rps": 1}}"#,
-            "ftp://x",
+            "has to begin with http://",
         ),
         (
             r#"{"targets": ["http://x"], "duration": "10s", "rate": {"type": "Static", "rps": -1}}"#,
@@ -520,6 +555,51 @@ fn a_running_test_can_be_controlled_and_cancelled_twice() {
     assert!(result["result"]["total_requests"].as_u64().unwrap() > 0);
     assert_eq!(get(&addr, "/agents").1["agents"][0]["state"], "Idle");
     assert_eq!(delete(&addr, &path).0, 409);
+}
+
+/// Without waiting for the end of a control interval.
+#[test]
+fn a_running_test_changes_its_rate_at_once() {
+    let addr = start_leader_and_agent();
+    let server = recording::http();
+    let spec = format!(
+        r#"{{"targets": ["http://{}/"], "duration": "300s", "num_cores": 1,
+            "control_interval": "60s", "rate": {{"type": "Static", "rps": 2}}}}"#,
+        server.addr
+    );
+    let (_, created) = post(&addr, "/tests", &spec);
+    let id = created["test"]["id"].as_str().unwrap().to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for("no request", &|| !server.requests().is_empty());
+    for (method, path, body, is_fast) in [
+        ("PUT", "hold", r#"{"rps": 200}"#, true),
+        ("DELETE", "hold", "", false),
+        (
+            "PUT",
+            "controller",
+            r#"{"action": "set_rate", "rps": 200}"#,
+            true,
+        ),
+    ] {
+        let path = format!("/tests/{id}/{path}");
+        let body = Some(body).filter(|body| !body.is_empty());
+        let (status, reply) = http_request(&addr, method, &path, body);
+        assert_eq!(status, 200, "{method} {path}: {reply}");
+        wait_for(&format!("{method} {path} did nothing"), &|| {
+            let before = server.requests().len();
+            std::thread::sleep(Duration::from_millis(500));
+            (server.requests().len() - before > 20) == is_fast
+        });
+    }
+    let path = format!("/tests/{id}");
+    assert_eq!(delete(&addr, &path).0, 200);
+    wait_for_status(&addr, &id, "cancelled");
 }
 
 /// As for a test on one node. The load ends by itself, or because the test is

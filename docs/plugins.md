@@ -484,8 +484,9 @@ started with `--allow-js-plugins`.
 ## Multi-Protocol Plugins
 
 Plugins are not limited to HTTP. All but hybrid plugins can generate requests for
-any supported protocol. The protocol is determined by the `--url` scheme, and the plugin's `generate()` function must
-return a table (or struct) matching that protocol.
+any supported protocol. The protocol is determined by the `--url` scheme, and the
+plugin's `generate()` function must return a table (or struct) matching that
+protocol.
 
 ### Protocol Detection
 
@@ -624,7 +625,6 @@ leader is started. `leader` has the same options for plugins as `test`:
 
 ```bash
 netanvil-cli leader --workers agent1:9090,agent2:9090 \
-  --agent-token-file netanvil.token \
   --url http://api.example.com --plugin generator.lua \
   --rps 20000 --duration 60s
 ```

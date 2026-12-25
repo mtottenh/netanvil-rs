@@ -40,7 +40,7 @@ pub struct WorkerMetrics {
     /// Total UDP/DNS datagrams dropped (send failures).
     pub datagrams_dropped: AtomicU64,
 
-    // -- TCP health (from getsockopt TCP_INFO on connection close) --
+    // -- TCP health (from getsockopt TCP_INFO, sampled) --
     /// Sum of smoothed RTT observations (microseconds).
     pub tcp_rtt_sum_us: AtomicU64,
     /// Number of TCP_INFO RTT observations.
@@ -49,8 +49,6 @@ pub struct WorkerMetrics {
     pub tcp_rtt_max_us: AtomicU64,
     /// Total TCP retransmits across all sampled connections.
     pub tcp_retransmits: AtomicU64,
-    /// Total TCP lost segments across all sampled connections.
-    pub tcp_lost: AtomicU64,
 }
 
 impl Default for WorkerMetrics {
@@ -75,7 +73,6 @@ impl WorkerMetrics {
             tcp_rtt_count: AtomicU64::new(0),
             tcp_rtt_max_us: AtomicU64::new(0),
             tcp_retransmits: AtomicU64::new(0),
-            tcp_lost: AtomicU64::new(0),
         }
     }
 
@@ -95,23 +92,24 @@ impl WorkerMetrics {
             tcp_rtt_count: self.tcp_rtt_count.load(Ordering::Relaxed),
             tcp_rtt_max_us: self.tcp_rtt_max_us.load(Ordering::Relaxed),
             tcp_retransmits: self.tcp_retransmits.load(Ordering::Relaxed),
-            tcp_lost: self.tcp_lost.load(Ordering::Relaxed),
         }
     }
 
-    /// Record a `getsockopt(TCP_INFO)` observation.
+    /// Record a `getsockopt(TCP_INFO)` observation of one connection.
     ///
-    /// Mirrors the field extraction from `netanvil_metrics::TcpHealthCounters::record()`.
+    /// The kernel reports all retransmits of the connection so far, so only
+    /// those beyond `counted_retransmits` are added. Every connection has its
+    /// own, which starts at zero.
     #[inline]
-    pub fn record_tcp_info(&self, info: &libc::tcp_info) {
+    pub fn record_tcp_info(&self, info: &libc::tcp_info, counted_retransmits: &mut u32) {
         let rtt = info.tcpi_rtt as u64;
         self.tcp_rtt_sum_us.fetch_add(rtt, Ordering::Relaxed);
         self.tcp_rtt_count.fetch_add(1, Ordering::Relaxed);
         self.tcp_rtt_max_us.fetch_max(rtt, Ordering::Relaxed);
+        let new = info.tcpi_total_retrans.wrapping_sub(*counted_retransmits);
+        *counted_retransmits = info.tcpi_total_retrans;
         self.tcp_retransmits
-            .fetch_add(info.tcpi_total_retrans as u64, Ordering::Relaxed);
-        self.tcp_lost
-            .fetch_add(info.tcpi_lost as u64, Ordering::Relaxed);
+            .fetch_add(u64::from(new), Ordering::Relaxed);
     }
 
     #[inline]
@@ -176,7 +174,6 @@ pub struct WorkerSnapshot {
     pub tcp_rtt_count: u64,
     pub tcp_rtt_max_us: u64,
     pub tcp_retransmits: u64,
-    pub tcp_lost: u64,
 }
 
 /// Aggregated metrics across all workers at a point in time.
@@ -200,8 +197,6 @@ pub struct ServerMetricsSummary {
     pub tcp_rtt_max_us: u64,
     /// Total TCP retransmits.
     pub tcp_retransmits: u64,
-    /// Total TCP lost segments.
-    pub tcp_lost: u64,
 }
 
 impl ServerMetricsSummary {
@@ -226,7 +221,6 @@ impl ServerMetricsSummary {
                 summary.tcp_rtt_max_us = snap.tcp_rtt_max_us;
             }
             summary.tcp_retransmits += snap.tcp_retransmits;
-            summary.tcp_lost += snap.tcp_lost;
         }
         summary.connections_active = summary
             .connections_accepted
@@ -235,5 +229,31 @@ impl ServerMetricsSummary {
             summary.tcp_rtt_avg_us = rtt_sum as f64 / rtt_count as f64;
         }
         summary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_retransmit_is_counted_once() {
+        let metrics = WorkerMetrics::new();
+        let observe = |counted: &mut u32, total| {
+            // SAFETY: plain C data, for which zeros are valid.
+            let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+            info.tcpi_total_retrans = total;
+            metrics.record_tcp_info(&info, counted);
+        };
+        let (mut a, mut b) = (0, 0);
+        // The same two retransmits are seen by every later observation.
+        for _ in 0..4 {
+            observe(&mut a, 2);
+        }
+        assert_eq!(metrics.snapshot().tcp_retransmits, 2);
+        observe(&mut b, 3);
+        observe(&mut a, 5);
+        observe(&mut b, 3);
+        assert_eq!(metrics.snapshot().tcp_retransmits, 8);
     }
 }

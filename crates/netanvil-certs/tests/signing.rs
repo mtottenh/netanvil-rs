@@ -137,6 +137,47 @@ fn servers_have_addresses_and_clients_do_not() {
     assert_eq!(machine.issued(), []);
 }
 
+/// It may have been copied from `--listen`.
+#[test]
+fn a_certificate_is_for_addresses_that_lead_somewhere() {
+    let machine = Machine::new(Scope::Cluster, &[]);
+    for everywhere in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+        let addresses = ["agent.example", everywhere];
+        let given = addresses.map(|address| address.parse().unwrap());
+        let made = machine.dir.new_request(Kind::Agent, &given);
+        // Or somebody has asked with another program.
+        let params = CertificateParams::new(addresses.map(String::from)).unwrap();
+        let asked = params.serialize_request(&KeyPair::generate().unwrap());
+        let asked = asked.unwrap().pem().unwrap();
+        let signed = machine.sign(&asked, "netanvil:agent:node1", None);
+        for error in [made.unwrap_err(), signed.unwrap_err()] {
+            let error = error.to_string();
+            let expected = format!("{} stands for all", given[1]);
+            assert!(error.starts_with(&expected), "{error}");
+        }
+    }
+    assert_eq!(machine.issued(), []);
+    let left = [Kind::Agent].map(|kind| machine.dir.key(kind));
+    assert!(left.iter().all(|path| !path.exists()));
+}
+
+/// Nobody would sign it.
+#[test]
+fn a_request_has_as_many_addresses_as_can_be_signed() {
+    let machine = Machine::empty();
+    let addresses = |count| -> Vec<Address> {
+        let names = (0..count).map(|i| format!("a{i}.example").parse().unwrap());
+        names.collect()
+    };
+    let refused = machine.dir.new_request(Kind::Agent, &addresses(101));
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains("more than 100 addresses"), "{error}");
+    assert!(!machine.dir.path().exists());
+    let made = machine.dir.new_request(Kind::Agent, &addresses(100));
+    let read = Request::read(&made.unwrap().request).unwrap();
+    assert_eq!(read.addresses.len(), 100);
+}
+
 #[test]
 fn a_ca_for_this_machine_says_how_to_get_another_one() {
     let machine = Machine::new(Scope::ThisMachine, &[]);
@@ -217,13 +258,22 @@ fn nothing_is_valid_for_longer_than_its_ca() {
     assert_eq!(until(ca.until() - Duration::from_secs(1)), ca.until());
     // Too late, or too early because a clock is wrong.
     let never = std::time::UNIX_EPOCH;
-    for wrong in [ca.until(), ca.until() + DAY, start - DAY, never] {
+    let another = "netanvil-cli certs init --cluster --certs DIR";
+    for (wrong, remedy) in [
+        (ca.until(), another),
+        (ca.until() + DAY, another),
+        (start - DAY, "check the clock"),
+        (never, "check the clock"),
+    ] {
         let error = sign(wrong).err().unwrap().to_string();
-        assert!(
-            error.contains(&format!("here it is {}", utc(wrong))),
-            "{error}"
-        );
+        let expected = format!("here it is {}: ", utc(wrong));
+        assert!(error.contains(&expected), "{error}");
+        assert!(error.contains(remedy), "{error}");
     }
+    let here = Ca::new(Scope::ThisMachine, start).unwrap();
+    let error = here.sign(mark(Kind::Leader), &[], &key, None, here.until());
+    let error = error.err().unwrap().to_string();
+    assert!(error.ends_with("certs init --certs DIR"), "{error}");
 }
 
 #[test]

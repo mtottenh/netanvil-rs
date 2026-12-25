@@ -40,7 +40,7 @@ pub use config::{
     RateConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig, SchedulerConfig,
     SetpointConstraintConfig, SignalAggregation, SignalDirection, SmootherConfig, TargetMetric,
     TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsClientConfig,
-    TlsConfig, UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
+    UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
 pub use counts::{Counts, HeaderCounts, HeaderValues, SignalValues};

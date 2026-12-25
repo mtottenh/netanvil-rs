@@ -5,12 +5,39 @@ something are not listed.
 
 ## Unreleased
 
-**Agents, leader daemons and control APIs need a token or certificates to listen on
-a network.** Without either, they only accept connections from the same machine, so
-a cluster that was started without these does not find its agents any more. Give
-agents and leader the same `--agent-token-file`, or use mTLS. The leader daemon
-and control API have `--api-token-file`. To go on without either, start agents with
-`--allow-unauthenticated-remote-control`.
+**Every service needs a certificate, and so does each of its clients.** These are
+agents, leaders, the API of `leader-server`, `test --api-port` and all ports for
+metrics. Without certificates, none of them starts any more. A `test` without
+`--api-port` needs none.
+
+- *Everything on one machine*: `netanvil-cli certs init` makes what is needed there.
+- *A cluster without certificates*: make a CA with `netanvil-cli certs init --cluster`,
+  and a certificate for each agent and leader. The [README](../README.md) has the
+  steps, and netanvil-cli-certs(1) the details.
+- *A `leader-server`* needs two certificates: one of the kind `leader` for its agents,
+  and one of the kind `server` for its API. So do `leader` and `leader-server` with
+  `--metrics-port`. A `test` with `--api-port` only needs the one for a `server`.
+- *A cluster with certificates of `scripts/gen-certs.sh`*: `netanvil-cli certs init --ca
+  DIR` goes on with its CA. Agents keep their files, and leaders warn about them. Each
+  leader needs a new certificate, which says that it is for a leader. The script is
+  gone.
+- *Tokens* of a program that was built from source in between are gone. Their options
+  and variables are errors now, which say what to do.
+- *Programs that use the API of a leader or a test*, such as `curl`, have to use
+  `https` and need a certificate for an `operator`. Those that only send signals need
+  one for `signal`.
+- *Prometheus* needs `scheme: https`, and a certificate for `metrics` in its
+  `tls_config`. This also goes for `--metrics-port`.
+  [examples/prometheus.yml](../examples/prometheus.yml) is complete.
+- *Direct use of an agent*, without a leader, needs the certificate of a leader.
+- *Probes* of Kubernetes and load balancers, which have no certificate, cannot use
+  `/health` of a leader any more. There is a port for them, if you want it:
+  `--health-listen 0.0.0.0:8081`, also for agents.
+  [examples/kubernetes.yaml](../examples/kubernetes.yaml) has the probes, and
+  certificates from secrets.
+
+Files that are in `~/.config/netanvil` or `/etc/netanvil` do not need the options
+`--tls-*` any more. If these are used, it has to be all three.
 
 **Threads run on other CPUs than before**, except on machines with one L3 cache,
 one NUMA domain and one kind of core with one thread each. CPUs used to be taken in
@@ -42,6 +69,13 @@ to get the old number, which was the number of CPUs minus 2.
 - **A test in which no request succeeded ends with 3.** It used to end with 0.
 - **A test that was stopped through its control API ends with 1**, and so does one
   whose event log or control trace could not be written completely.
+- **A directory with an event log cannot be used again.** `--event-log-dir` with
+  a directory that has `events_core_*.arrow` files is refused, with exit code 2.
+  Those files used to be written over, and the ones of cores that the new test did
+  not have stayed. Use a new directory for each test, or move or remove them.
+- **The event log has a new column `warmup`** (boolean, after `protocol`). It is
+  `true` for requests of the warmup, which are logged but not part of the results.
+  Readers that pick columns by position have to be adjusted.
 - **A test that the machine cannot run is refused, with exit code 2.** That is the
   case if there are not enough open files for the workers and one connection, or if
   the kernel has no local ports to give away. Such a test used to end with 1 or to
@@ -68,7 +102,9 @@ to get the old number, which was the number of CPUs minus 2.
   requests fail**, however fast the others are.
 - **The rate in `step` mode changes at the times of the steps**, no longer at the end
   of the next control interval. Commands for a running test, such as holding the
-  rate or stopping, also take effect at once on a single node.
+  rate, releasing it or stopping, also take effect at once. A leader passes a new rate
+  on to its agents right away. `/metrics` and `/status` show the target rate of the
+  last control interval until the next one.
 - **The duration in a result can be longer than the one that was asked for**, and
   the rates lower, if the load generator was behind at the end. What it sent late
   used to count, but not the time in which it did.
@@ -118,6 +154,7 @@ these three, and so are the means, but not the maxima.
 | `--url ' tcp://host:port'`, with a space before the scheme, also in the targets of a test as JSON and in `PUT /targets` | An error. Leave out the space |
 | `--url http://user:password@host` | `--header 'Authorization: Basic ...'`. The name and password were not sent, without a message. Redis takes `--redis-password-file` |
 | `--chunk-size` | `--request-size` for `stream` and `bidir`, `--response-size` for `maerts`. It had no effect |
+| `--trusted-san` | Nothing. Agents only obey clients whose certificate says that they are a leader |
 
 These were ignored and are errors now:
 
@@ -146,8 +183,6 @@ These were ignored and are errors now:
   `--mode crr`. Every request has a connection of its own there. Leave them out, or
   use `--mode rr`.
 - `--target-*` without an `https://` target or a plugin.
-- `--api-token-file` without `--api-port`, and `--metrics-token-file` of `leader`
-  without `--metrics-port`.
 - `--ramp-multiplier`, `--baseline-floor` and `--ramp-max-errors` together with a
   limit of one's own that takes their place.
 - A limit or setpoint for an `external:` signal that nothing provides. If the
@@ -252,6 +287,9 @@ own still carry it.
   |---|---|
   | `"external_metrics_url": "http://a/load", "external_metrics_field": "cpu"` | `"external_metrics": {"url": "http://a/load", "field": "cpu"}` |
 
+  The old names are unknown fields, also if they are `null`. A configuration that
+  was written by an older release has them, so remove them.
+
 ### Control APIs
 
 The API of an agent, of `test --api-port` and of the leader daemon now agree in what
@@ -279,6 +317,15 @@ soon as the state is no longer `draining`. With `test --api-port`, there is no a
 any more when the test is over. Messages about missing fields of a body have other
 words.
 
+### The test server
+
+- **The number of lost segments is gone**: `netanvil_server_tcp_lost_total` of
+  `--report prometheus`, and `tcp_lost` of `--report json`. The kernel says how many
+  segments it takes to be lost at a moment, and adding that up over samples counted
+  the same ones again and again. `netanvil_server_tcp_retransmits_total` and
+  `tcp_retransmits` remain.
+- **A `--tcp-health-sample-rate` below 0.0 or above 1.0, or `NaN`, is an error.**
+
 ### Programs that use the Rust crates
 
 **Configured headers are no longer in `HttpRequestSpec::headers`.** This compiles
@@ -292,8 +339,8 @@ These no longer compile:
 
 - `TestConfig` and `QueueConfig` have `external_metrics: Option<MetricsSource>` instead
   of `external_metrics_url` and `external_metrics_field`. `HttpSignalPoller::new` takes
-  a `MetricsSource`, in both crates that have one, and `MetricsSource::check_url`
-  replaces `check_metrics_url`.
+  a `MetricsSource`, in both crates that have one, `HttpSignalPoller::from_config` is
+  gone, and `MetricsSource::check_url` replaces `check_metrics_url`.
 - `HttpRequestSpec::body` is an `Option<Bytes>` instead of an `Option<Vec<u8>>`. Add
   `.into()` to the vector. `SimpleGenerator::with_body` takes the same, and so does
   `generator_factory`, which has the body as a third argument.

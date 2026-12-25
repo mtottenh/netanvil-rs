@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use netanvil_serve::{ClientTls, Kind, Name, RevocationList, Serial, ServerTls};
 use rustls::client::Resumption;
@@ -181,6 +181,36 @@ impl<C: PartialEq, V> Part<C, V> {
     }
 }
 
+/// When somebody has looked at files, if that has to be done again and again. Without
+/// that, nobody would notice any more what was revoked.
+#[derive(Default)]
+struct Looks(Mutex<Option<Instant>>);
+
+impl Looks {
+    /// From now on, one has to end every few seconds.
+    fn begin(&self) {
+        *self.0.lock().unwrap() = Some(Instant::now());
+    }
+
+    fn note(&self) {
+        let mut latest = self.0.lock().unwrap();
+        *latest = latest.map(|_| Instant::now());
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let latest = *self.0.lock().unwrap();
+        let since = latest.map(|latest| latest.elapsed()).unwrap_or_default();
+        match since > Files::LONGEST_LOOK {
+            false => Ok(()),
+            true => Err(format!(
+                "has not been able to look at its certificates for {} seconds, so nobody knows \
+                 what was revoked since. Does the disk that they are on still answer?",
+                since.as_secs()
+            )),
+        }
+    }
+}
+
 /// Whom to believe, and with what this is checked.
 struct Believed<V> {
     trust: Arc<Trust>,
@@ -209,6 +239,7 @@ struct Live<S: Side> {
     kind: Kind,
     peer: Kind,
     clock: Clock,
+    looks: Looks,
     read: Mutex<Read<S::Verifier>>,
     /// What connections use. It is made from what was read.
     side: RwLock<Arc<S>>,
@@ -244,6 +275,7 @@ impl<S: Side> Live<S> {
             kind,
             peer,
             clock,
+            looks: Looks::default(),
             read: Mutex::new(Read {
                 is_of_another_ca: is_of_another_ca(&trust.value.trust, &own.certificate.cert, kind),
                 trust,
@@ -273,11 +305,11 @@ impl<S: Side> Live<S> {
         self.side.read().unwrap().clone()
     }
 
-    /// Whether somebody still looks at the files. If an error in the program has ended that,
-    /// nobody would notice any more what was revoked.
+    /// Whether somebody still looks at the files. An error in the program can end that, and
+    /// a disk that does not answer.
     fn is_kept_fresh(&self) -> Result<(), String> {
         match self.read.is_poisoned() {
-            false => Ok(()),
+            false => self.looks.check(),
             true => Err(
                 "cannot look at its certificates any more because of an error in the program, \
                  and has to be started again"
@@ -385,6 +417,7 @@ impl<S: Side> Live<S> {
             }
             brought.clear();
         }
+        self.looks.note();
         notices.new
     }
 
@@ -594,6 +627,9 @@ impl Files {
     /// tested with it.
     pub const READ_AGAIN: Duration = Duration::from_secs(10);
 
+    /// After this time without reading them to the end, a service trusts nobody.
+    pub const LONGEST_LOOK: Duration = Duration::from_secs(2 * 60);
+
     /// For a service of this kind. Nobody can talk to it without a certificate of a
     /// CA that it trusts. What such a client may do is not decided here.
     pub fn server(&self, kind: Kind, clock: Clock) -> Result<Arc<ServerFiles>, Error> {
@@ -704,6 +740,7 @@ impl ServerFiles {
 
     /// See [`ClientFiles::keep_fresh`].
     pub fn keep_fresh(self: &Arc<Self>) -> std::io::Result<()> {
+        self.live.looks.begin();
         keep_fresh(self, Self::refresh)
     }
 }
@@ -834,6 +871,7 @@ impl ClientFiles {
     /// Do this again and again for as long as somebody uses the files, and write the result
     /// to the log. See [`Files::READ_AGAIN`].
     pub fn keep_fresh(self: &Arc<Self>) -> std::io::Result<()> {
+        self.0.looks.begin();
         keep_fresh(self, Self::refresh)
     }
 }
@@ -962,6 +1000,8 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use rustls::pki_types::pem::PemObject;
+
     use super::*;
     use crate::{Ca, Scope};
 
@@ -998,6 +1038,55 @@ mod tests {
         assert_eq!(agent.live.store(&in_use).unwrap().unwrap().len(), 1);
         let newest = of_ca(&ours) + &of_ca(&other);
         assert_eq!(fs::read_to_string(ours.revoked()).unwrap(), newest);
+    }
+
+    /// A disk in the network can stop answering.
+    #[test]
+    fn a_look_at_the_files_that_does_not_end_is_noticed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cluster = cluster(&tmp, "cluster");
+        let clock = Clock::new(SystemTime::now);
+        let agent = || {
+            let files = cluster.files(Kind::Agent);
+            let agent = files.server_beside(Kind::Agent, clock.clone(), vec![]);
+            agent.unwrap()
+        };
+        let leader = || {
+            let files = cluster.files(Kind::Leader);
+            let leader = files.client(Kind::Leader, Kind::Agent, clock.clone());
+            leader.unwrap()
+        };
+        let latest = |looks: &Looks| *looks.0.lock().unwrap();
+        let (watched_agent, watched_leader) = (agent(), leader());
+        watched_agent.keep_fresh().unwrap();
+        watched_leader.keep_fresh().unwrap();
+        assert!(latest(&watched_agent.live.looks).is_some());
+        assert!(latest(&watched_leader.0.looks).is_some());
+
+        // Without the threads, so that only this test looks.
+        let (agent, leader) = (agent(), leader());
+        let certificate = fs::read(cluster.certificate(Kind::Leader)).unwrap();
+        let shown = [CertificateDer::from_pem_slice(&certificate).unwrap()];
+        let both = || [agent.check(&shown), leader.lasts(Duration::ZERO).map(drop)];
+        let look = || (agent.refresh(), leader.refresh());
+        look();
+        let looks = [&agent.live.looks, &leader.0.looks];
+        // Nobody has promised to do so again.
+        assert_eq!(looks.map(latest), [None, None]);
+        assert_eq!(both(), [Ok(()), Ok(())]);
+        for looks in looks {
+            looks.begin();
+            assert_eq!(looks.check(), Ok(()));
+            let long_ago = Files::LONGEST_LOOK + Duration::from_secs(1);
+            *looks.0.lock().unwrap() = Instant::now().checked_sub(long_ago);
+        }
+        for (error, who) in both().into_iter().zip(["this agent has", "has"]) {
+            let expected = format!("{who} not been able to look at its certificates for 121 s");
+            let error = error.unwrap_err();
+            assert!(error.starts_with(&expected), "{error}");
+        }
+        look();
+        assert_eq!(both(), [Ok(()), Ok(())]);
     }
 
     /// Its own files can be in several directories.

@@ -1812,6 +1812,14 @@ fn limits_of_certificates() -> Vec<Place> {
             paragraph(architecture, "Agents get the list from their leaders."),
             vec![format!("up to {} MB", files::MAX_BYTES >> 20)],
         ),
+        (
+            architecture,
+            paragraph(architecture, "- A service checks the certificate"),
+            vec![format!(
+                "for {} minutes",
+                Files::LONGEST_LOOK.as_secs() / 60
+            )],
+        ),
         (page, section(page, "# LIFETIMES"), lifetimes),
         (
             page,

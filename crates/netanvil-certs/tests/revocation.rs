@@ -1,4 +1,4 @@
-//! What a CA has revoked.
+//! What a CA has revoked, and the next life of a CA.
 
 mod common;
 
@@ -281,4 +281,156 @@ fn a_new_list_replaces_that_of_the_same_ca_only() {
     // The CA itself has nothing to do with the others.
     let own = fs::read_to_string(cluster.dir.of_ca().join("crl.pem")).unwrap();
     assert_eq!(own.matches("BEGIN X509 CRL").count(), 1);
+}
+
+/// Its certificates and lists count with the old certificate and with the new one.
+#[test]
+fn a_ca_is_renewed_with_the_same_key() {
+    let (cluster, machine) = agent_of_a_cluster();
+    let old = cluster.trusted();
+    let ca = cluster.dir.ca().unwrap();
+    let first_end = ca.until();
+    let ca = ca.renewed(now()).unwrap();
+    cluster.dir.renew_ca(&ca).unwrap();
+    let new = cluster.trusted();
+    assert_ne!(new, old);
+    assert_eq!(ca.until(), first_end + AGE);
+    assert_ne!(Serial::read(&new).unwrap(), Serial::read(&old).unwrap());
+    assert_eq!(cluster.dir.ca().unwrap().until(), ca.until());
+
+    let request = machine.dir.request(Kind::Agent);
+    let [before, after] = [
+        machine.own(Kind::Agent),
+        certificate(&signed(&cluster, &request, "after")),
+    ];
+    for ca in [&old, &new] {
+        for certificate in [&before, &after] {
+            assert_eq!(server(ca, certificate, &[], "agent.example"), Ok(()));
+        }
+    }
+    revoke(&cluster, &Serial::read(&before).unwrap());
+
+    // Nobody has to compare anything, as only the CA itself can do this.
+    let files = [cluster.dir.trusted(), cluster.dir.revoked()];
+    let delivery = machine.dir.delivery(&files, now()).unwrap();
+    assert!(delivery.new_cas().is_empty() && delivery.lost_cas().is_empty());
+    let [renewed] = delivery.renewed_cas()[..] else {
+        panic!("one CA");
+    };
+    assert_eq!(
+        (renewed.fingerprint, renewed.until),
+        (ca.fingerprint(), ca.until())
+    );
+    delivery.install().unwrap();
+    assert_eq!(machine.trusted(), new);
+    assert_eq!(list(&machine).1, [Serial::read(&before).unwrap()]);
+}
+
+/// With one that has fewer limits, the CA could do more than before.
+#[test]
+fn a_ca_with_limits_that_get_lost_is_not_renewed() {
+    let limits = "nameConstraints=critical,excluded;RID:1.2.3.4";
+    let machine = with_ca_of_a_company(&["-addext", limits]);
+    let before = contents(machine.dir.path());
+    let error = machine.dir.ca().unwrap().renewed(now()).err().unwrap();
+    let error = error.to_string();
+    assert!(error.contains("cannot be renewed here"), "{error}");
+    assert_eq!(contents(machine.dir.path()), before);
+}
+
+/// Others that the machine trusts stay.
+#[test]
+fn only_the_ca_itself_can_get_another_life() {
+    let (cluster, machine) = agent_of_a_cluster();
+    let other = Machine::new(Scope::Cluster, &[]);
+    let pem = |ca: &Machine| fs::read_to_string(ca.dir.trusted()).unwrap();
+    fs::write(cluster.dir.trusted(), pem(&other) + &pem(&cluster)).unwrap();
+    let ca = cluster.dir.ca().unwrap().renewed(now()).unwrap();
+    cluster.dir.renew_ca(&ca).unwrap();
+    let trusted = cluster.dir.trusted_cas().unwrap();
+    let trusted: Vec<_> = trusted.iter().map(|ca| ca.fingerprint()).collect();
+    assert_eq!(
+        trusted,
+        [other.dir.ca().unwrap().fingerprint(), ca.fingerprint()]
+    );
+
+    // The same name, key and limits, but somebody else has signed it.
+    let (issuer, key) = cluster.stolen();
+    let mut params = issuer.params().clone();
+    params.not_after = (now() + 9000 * DAY).into();
+    let stranger = rcgen::KeyPair::generate().unwrap();
+    let mut of_stranger = params.clone();
+    of_stranger.key_identifier_method = rcgen::KeyIdMethod::Sha256;
+    let of_stranger = of_stranger.self_signed(&stranger).unwrap();
+    // And the same name and limits with another key.
+    let of_another_key = params.clone().self_signed(&stranger).unwrap();
+    let forged = params.signed_by(&key, &of_stranger, &stranger).unwrap();
+    for ca in [forged, of_another_key] {
+        let path = machine.tmp.path().join("forged.crt");
+        fs::write(&path, ca.pem()).unwrap();
+        let delivery = machine.dir.delivery(&[path], now()).unwrap();
+        assert!(delivery.renewed_cas().is_empty());
+        assert_eq!(delivery.new_cas().len(), 1);
+    }
+
+    // Nor does a CA for one machine become one for a cluster without a question.
+    let small = Machine::new(Scope::ThisMachine, &[Kind::Agent]);
+    let (issuer, key) = small.stolen();
+    let mut params = issuer.params().clone();
+    params.name_constraints = None;
+    let path = small.tmp.path().join("large.crt");
+    fs::write(&path, params.self_signed(&key).unwrap().pem()).unwrap();
+    let delivery = small.dir.delivery(&[path], now()).unwrap();
+    assert_eq!(delivery.new_cas().len(), 1);
+}
+
+/// A machine that goes on with a CA made by another program.
+fn with_ca_of_a_company(more: &[&str]) -> Machine {
+    let machine = Machine::empty();
+    let bare = machine.tmp.path().join("company");
+    fs::create_dir(&bare).unwrap();
+    let path = |name: &str| bare.join(name).to_str().unwrap().to_owned();
+    let (key, crt) = (path("ca.key"), path("ca.crt"));
+    let args = [
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "100",
+        "-subj",
+        "/C=DE/O=Example Company/CN=Internal CA",
+        "-keyout",
+        &key,
+        "-out",
+        &crt,
+    ];
+    let made = openssl(&[&args, more].concat());
+    assert!(made.status.success(), "{made:?}");
+    fs::set_permissions(&key, PermissionsExt::from_mode(0o600)).unwrap();
+    machine
+        .dir
+        .init(&Ca::take_over(&bare).unwrap(), &[], now())
+        .unwrap();
+    machine
+}
+
+#[test]
+fn a_ca_with_a_name_of_its_own_can_be_renewed_too() {
+    let machine = with_ca_of_a_company(&[]);
+    let old = machine.trusted();
+    let ca = machine.dir.ca().unwrap().renewed(now()).unwrap();
+    machine.dir.renew_ca(&ca).unwrap();
+    assert_ne!(machine.trusted(), old);
+    let request = request(&["agent.example"]);
+    let agent = machine.sign(&request, "netanvil:agent:a", None).unwrap();
+    for ca in [&old, &machine.trusted()] {
+        let agent = certificate(&agent);
+        assert_eq!(server(ca, &agent, &[], "agent.example"), Ok(()));
+    }
+    assert_eq!(
+        openssl_verify_loosely(&machine.dir.trusted(), &agent, &[]),
+        Ok(())
+    );
 }

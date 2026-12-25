@@ -988,7 +988,8 @@ of a CA is refused if others can read it.
 
 `certs renew` makes a new key each time, and leaves the present one in use until the
 certificate for the new one is there. The new key can be read by the same group as the old
-one.
+one. `certs renew ca` keeps the key and the name of the CA, so everything that it has signed
+is good with the old and with the new certificate.
 
 `init --ca` goes on with a CA from elsewhere. What that has signed before is of no use
 to a client, as it has no mark. `init --ca` refuses a CA that `init` has made, because

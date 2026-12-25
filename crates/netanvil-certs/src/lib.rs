@@ -45,7 +45,7 @@ pub use address::Address;
 pub use ca::{Ca, Scope};
 pub use certificate::{utc, Details, Draft};
 pub use dir::{Dir, Places};
-pub use install::Delivery;
+pub use install::{Delivery, RenewedCa};
 pub use keys::{Fingerprint, Id, PublicKey};
 pub use lifetime::Lifetime;
 pub use list::{List, Number, Revoked};

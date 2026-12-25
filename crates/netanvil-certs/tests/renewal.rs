@@ -350,7 +350,7 @@ fn where_the_ca_is_everything_happens_at_once() {
         for (lifetime, time, reason) in [
             (too_long, now(), "days"),
             // Only the CA itself knows that.
-            (None, ca.until() + DAY, "make a new one"),
+            (None, ca.until() + DAY, "certs renew ca"),
         ] {
             let error = dir.renew_here(&ca, kind, lifetime, time);
             let error = error.unwrap_err().to_string();

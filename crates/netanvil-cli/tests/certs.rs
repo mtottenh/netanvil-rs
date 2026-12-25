@@ -619,13 +619,17 @@ fn a_try_out_is_renewed_and_revoked_in_one_step() {
         Serial::read(&CertificateDer::from_pem_slice(&pem).unwrap()).unwrap()
     };
     let before = ["agent", "leader"].map(serial);
-    let said = user.succeed("renew leader agent --certs .config/netanvil");
+    let ca = fs::read(dir.join("ca.crt")).unwrap();
+    let said = user.succeed("renew leader agent ca --certs .config/netanvil");
+    assert!(said.contains("Its key is the same"), "{said}");
     assert!(
         said.contains("Certificate for the agent localhost"),
         "{said}"
     );
+    assert!(!said.contains("when the CA ends"), "{said}");
     let after = ["agent", "leader"].map(serial);
     assert!(before[0] != after[0] && before[1] != after[1]);
+    assert_ne!(fs::read(dir.join("ca.crt")).unwrap(), ca);
     let shown = || {
         let client = https(&Files {
             trusted: dir.join("ca.crt"),
@@ -1825,6 +1829,12 @@ fn a_mistake_changes_nothing() {
             "certs request --as viewer",
         ),
         ("renew agent --for 366d --certs try-out", 1, "365 days"),
+        (
+            "renew ca --for 30d --certs try-out",
+            2,
+            "--for is not for the CA",
+        ),
+        ("renew ca --certs agent", 1, "there is no CA in agent"),
         (
             "renew agent --for 30d --certs agent",
             1,

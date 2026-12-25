@@ -299,6 +299,44 @@ fn a_ca_that_ends_takes_its_certificates_along() {
     assert!(error.starts_with("client: "), "{error}");
 }
 
+/// A new `ca.crt` has to get to every machine then.
+#[test]
+fn it_is_time_for_another_life_of_the_ca_in_its_last_days() {
+    let cluster = Cluster::new();
+    let agent = cluster.agent();
+    let about_the_ca = || {
+        let mut notices = agent.refresh();
+        notices.retain(|notice| notice.text.starts_with("the CA "));
+        notices
+    };
+    let ca = cluster.machine.dir.ca().unwrap();
+    let end = ca.until();
+    cluster.wait_until(end - 30 * DAY - MINUTE);
+    assert_eq!(about_the_ca(), []);
+    cluster.wait(MINUTE);
+    let expected = ["is only valid until", "certs renew ca"];
+    assert_one(&about_the_ca(), Level::WARN, &expected);
+    assert_eq!(about_the_ca(), []);
+    cluster.wait(DAY);
+    assert_one(&about_the_ca(), Level::WARN, &expected);
+
+    cluster.wait_until(end);
+    let expected = ["was valid until", "certs renew ca"];
+    assert_one(&about_the_ca(), Level::ERROR, &expected);
+    assert_eq!(about_the_ca(), []);
+    // Nothing starts with it any more.
+    let files = cluster.machine.dir.files(Kind::Agent);
+    let error = files.server(Kind::Agent, cluster.clock()).err().unwrap();
+    let error = error.to_string();
+    for part in ["ca.crt", "the CA", "certs renew ca"] {
+        assert!(error.contains(part), "{error}");
+    }
+
+    let renewed = ca.renewed(cluster.now()).unwrap();
+    cluster.machine.dir.renew_ca(&renewed).unwrap();
+    assert_eq!(about_the_ca(), []);
+}
+
 /// In a company, there often is another CA between the one that everybody trusts and the
 /// certificates. Each of the two can have a list.
 #[test]

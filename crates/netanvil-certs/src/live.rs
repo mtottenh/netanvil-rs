@@ -395,8 +395,7 @@ impl<S: Side> Live<S> {
         for ca in &believed.trust.cas {
             let id = Fingerprint::of(&ca.der);
             let until = ca.validity.until;
-            let renew = "Everybody needs another CA then, and certificates of it: \
-                         netanvil-cli certs init --cluster --certs DIR";
+            let renew = "Where the CA is: netanvil-cli certs renew ca";
             let ended = now >= until;
             notices.daily(Topic::CaEnded(id), Level::ERROR, ended, || {
                 format!(

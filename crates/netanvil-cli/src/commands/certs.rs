@@ -112,9 +112,10 @@ enum Action {
     /// The same as request, for the addresses that the present certificate has. If the
     /// CA is on this machine, it signs at once, and nothing is left to do.
     Renew {
-        /// The certificates of this machine to renew
-        #[arg(value_name = "KIND", required = true, value_parser = kind())]
-        kinds: Vec<Kind>,
+        /// The certificates of this machine to renew. ca is the CA itself, which keeps
+        /// its key: whatever it has signed stays good
+        #[arg(value_name = "KIND", required = true, value_parser = renewable())]
+        what: Vec<Renewable>,
 
         #[arg(long = "for", value_name = "LIFETIME", help = help_on_lifetimes())]
         lifetime: Option<Lifetime>,
@@ -139,6 +140,24 @@ enum Action {
 
     /// List the certificates of this machine, and those that its CA has signed
     List,
+}
+
+/// What can get another life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Renewable {
+    Ca,
+    Own(Kind),
+}
+
+/// The word for the CA, which is not one of the kinds.
+const CA: &str = "ca";
+
+fn renewable() -> impl TypedValueParser<Value = Renewable> {
+    let words = Kind::ALL.iter().map(|kind| kind.as_str()).chain([CA]);
+    PossibleValuesParser::new(words).map(|word| match word == CA {
+        true => Renewable::Ca,
+        false => Renewable::Own(word.parse().expect("one of them")),
+    })
 }
 
 fn kind() -> impl TypedValueParser<Value = Kind> {
@@ -174,6 +193,14 @@ impl Args {
             } if kind.usage() == Usage::Client => bail!(
                 "a certificate of kind {kind} needs a --name, for example that of a machine or a \
                  person"
+            ),
+            Action::Renew {
+                ref what,
+                lifetime: Some(_),
+            } if what.contains(&Renewable::Ca) => bail!(
+                "--for is not for the CA, which always gets {}. Renew it first, and then the \
+                 others",
+                Lifetime::CA
             ),
             _ => Ok(()),
         }
@@ -230,8 +257,12 @@ impl Args {
                 let dir = places.for_new_files()?;
                 install(&dir, &files, yes, now, &directory)
             }
-            Action::Renew { kinds, lifetime } => {
-                renew(&existing(&places)?, &kinds, lifetime, now, &directory)
+            Action::Renew { what, lifetime } => {
+                let dir = match what.contains(&Renewable::Ca) {
+                    true => places.with_ca()?,
+                    false => existing(&places)?,
+                };
+                renew(&dir, &what, lifetime, now, &directory)
             }
             Action::Revoke { what, yes } => revoke(&places.with_ca()?, &what, yes, now),
             Action::List => list(&existing(&places)?, now, &directory),
@@ -429,17 +460,22 @@ fn now_in_use(dir: &Dir, kinds: &[Kind]) -> String {
     said + "\n"
 }
 
-/// The next certificates of this machine.
+/// The next certificates of this machine, or another life for its CA.
 fn renew(
     dir: &Dir,
-    kinds: &[Kind],
+    what: &[Renewable],
     lifetime: Option<Lifetime>,
     now: SystemTime,
     directory: &str,
 ) -> Result<String> {
+    let mut said = Vec::new();
+    // First of all, as what it signs then can last longer.
+    if what.contains(&Renewable::Ca) {
+        said.push(renew_ca(dir, now)?);
+    }
     // What the CA of this machine has signed, and what is left to do for others.
     let (mut signed, mut summaries, mut requests) = (Vec::new(), String::new(), Vec::new());
-    let mut one = |kind| -> Result<()> {
+    let one = |kind| -> Result<()> {
         if let Some(ca) = dir.ca_of(kind)? {
             let details = dir.renew_here(&ca, kind, lifetime, now);
             let details = details.map_err(|e| or_go_on(e, dir, now, directory))?;
@@ -456,13 +492,15 @@ fn renew(
         requests.push(describe_request(&unsigned, now, directory));
         Ok(())
     };
-    let kinds = Kind::ALL.iter().filter(|kind| kinds.contains(kind));
-    let result = kinds.copied().try_for_each(&mut one);
+    let is_wanted = |kind: &Kind| what.contains(&Renewable::Own(*kind));
+    let mut kinds = Kind::ALL.iter().copied().filter(is_wanted);
+    let result = kinds.try_for_each(one);
     if !signed.is_empty() {
         summaries += &now_in_use(dir, &signed);
-        requests.insert(0, summaries);
+        said.push(summaries);
     }
-    let said = requests.join("\n");
+    said.extend(requests);
+    let said = said.join("\n");
     if let Err(error) = result {
         // Others were renewed all the same.
         print(&said)?;
@@ -613,10 +651,28 @@ fn about_another_ca(dir: &Dir, kinds: &[Kind], directory: &str) -> String {
 /// What a machine learns from those whom it trusts already.
 fn news_of_known_cas(delivery: &Delivery) -> String {
     let mut said = String::new();
+    for ca in delivery.renewed_cas() {
+        let until = utc(ca.until);
+        said += &format!("The CA {} is valid until {until}\n", ca.fingerprint);
+    }
     for list in delivery.new_lists() {
         said += &format!("The CA has a new list: {list}\n");
     }
     said
+}
+
+/// Another life for the CA of this machine.
+fn renew_ca(dir: &Dir, now: SystemTime) -> Result<String> {
+    let ca = dir.ca()?.renewed(now)?;
+    dir.renew_ca(&ca)?;
+    Ok(format!(
+        "The CA is valid until {}. Its key is the same, so whatever it has signed stays good. \
+         Copy {} to every machine that trusts the CA, and put it in its place there:\n  \
+         netanvil-cli certs install ca.crt\n\
+         What has the old one goes on until that ends.\n",
+        utc(ca.until()),
+        dir.trusted().display(),
+    ))
 }
 
 /// Take certificates of the CA of this machine away from their owners.

@@ -13,13 +13,14 @@ use rcgen::{
 use rustls::pki_types::CertificateDer;
 use time::OffsetDateTime;
 use x509_parser::der_parser::oid;
+use x509_parser::oid_registry::OID_X509_EXT_NAME_CONSTRAINTS;
 use x509_parser::prelude::{
     AlgorithmIdentifier, FromDer, ParsedExtension, X509Certificate, X509Error,
 };
 
 use crate::certificate::{check_addresses, Details, Draft};
 use crate::keys::{one, random, to_pem, PrivateKey, PublicKey};
-use crate::tls::{believe, Trust, TrustedCa, Validity};
+use crate::tls::{believe, parse, Trust, TrustedCa, Validity};
 use crate::{Address, Error, Fingerprint, Lifetime, List, Login, Number, Revoked, UserCa};
 
 /// By when there should be a new list of revoked certificates.
@@ -111,6 +112,30 @@ impl Ca {
         })
     }
 
+    /// The same CA for another life. What it has signed before is good with the new
+    /// certificate as well, and what it signs from now on with the old one until that
+    /// ends.
+    pub fn renewed(self, now: SystemTime) -> Result<Self, Error> {
+        let mut params = self.issuer.params().clone();
+        params.serial_number = Some(random::<16>()?.to_vec().into());
+        params.not_before = date(now - Lifetime::HEAD_START.as_duration());
+        params.not_after = date(now + Lifetime::CA.as_duration());
+        let issuer = params.self_signed(&self.key.0).map_err(cannot_sign)?;
+        // Another program may have put more into it than can be written here.
+        if !is_same_ca(&self.certificate, issuer.der())? {
+            return Err(Error::Refused(
+                "this CA cannot be renewed here. Use the program that has made it, with the same \
+                 key and the same name"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            certificate: issuer.der().clone(),
+            issuer,
+            key: self.key,
+        })
+    }
+
     pub(crate) fn certificate(&self) -> &CertificateDer<'static> {
         &self.certificate
     }
@@ -186,13 +211,8 @@ impl Ca {
             until,
         } = wanted;
         // `webpki` does not look at the dates of a CA that it trusts.
-        let remedy = match self.is_for_this_machine() {
-            true => "make a new one in another directory: netanvil-cli certs init --certs DIR",
-            false => {
-                "make a new one in another directory, and with it certificates for all machines: \
-                 netanvil-cli certs init --cluster --certs DIR"
-            }
-        };
+        let remedy = "give it another life, and then everybody another certificate: \
+                      netanvil-cli certs renew ca";
         Validity::of(&self.certificate)?.check("the CA", now, remedy)?;
         // It would be of no use afterwards.
         let until = self.until().min(until);
@@ -337,6 +357,21 @@ fn check_ca(certificate: &CertificateDer, key: &PrivateKey) -> Result<(), String
         );
     }
     Ok(())
+}
+
+/// Whether two certificates are of one CA, which has only got another life. This CA
+/// itself says so: nobody else could sign the new one.
+pub(crate) fn is_same_ca(old: &CertificateDer, new: &CertificateDer) -> Result<bool, String> {
+    let (old, new) = (parse(old)?, parse(new)?);
+    let limits = |ca: &X509Certificate| {
+        let mut all = ca.extensions().iter();
+        let limits = all.find(|e| e.oid == OID_X509_EXT_NAME_CONSTRAINTS);
+        limits.map(|limits| limits.value.to_vec())
+    };
+    Ok(old.subject().as_raw() == new.subject().as_raw()
+        && old.public_key().raw == new.public_key().raw
+        && limits(&old) == limits(&new)
+        && new.verify_signature(None).is_ok())
 }
 
 /// Whether a certificate says that it was signed with another key than its own.

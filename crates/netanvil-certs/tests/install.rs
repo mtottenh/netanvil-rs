@@ -221,7 +221,7 @@ fn what_does_not_fit_changes_nothing() {
         (vec![&of_a_client], time, "is not for a server"),
         (vec![&own], time + 366 * DAY, "certs renew agent"),
         (vec![&own], time - DAY, "check the clock of this machine"),
-        (vec![&own], time + 6 * 365 * DAY, "certs init"),
+        (vec![&own], time + 6 * 365 * DAY, "certs renew ca"),
     ] {
         let files: Vec<_> = files.into_iter().cloned().collect();
         let Err(error) = machine.dir.delivery(&files, time) else {

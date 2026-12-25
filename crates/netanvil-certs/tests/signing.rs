@@ -258,10 +258,10 @@ fn nothing_is_valid_for_longer_than_its_ca() {
     assert_eq!(until(ca.until() - Duration::from_secs(1)), ca.until());
     // Too late, or too early because a clock is wrong.
     let never = std::time::UNIX_EPOCH;
-    let another = "netanvil-cli certs init --cluster --certs DIR";
+    let another_life = "netanvil-cli certs renew ca";
     for (wrong, remedy) in [
-        (ca.until(), another),
-        (ca.until() + DAY, another),
+        (ca.until(), another_life),
+        (ca.until() + DAY, another_life),
         (start - DAY, "check the clock"),
         (never, "check the clock"),
     ] {
@@ -270,10 +270,11 @@ fn nothing_is_valid_for_longer_than_its_ca() {
         assert!(error.contains(&expected), "{error}");
         assert!(error.contains(remedy), "{error}");
     }
-    let here = Ca::new(Scope::ThisMachine, start).unwrap();
-    let error = here.sign(mark(Kind::Leader), &[], &key, None, here.until());
-    let error = error.err().unwrap().to_string();
-    assert!(error.ends_with("certs init --certs DIR"), "{error}");
+    // That really helps.
+    let end = ca.until();
+    let ca = ca.renewed(end).unwrap();
+    let signed = ca.sign(mark(Kind::Leader), &[], &key, None, end);
+    assert_eq!(signed.unwrap().details().until, end + 90 * DAY);
 }
 
 #[test]

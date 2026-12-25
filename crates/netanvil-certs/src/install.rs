@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use netanvil_serve::Kind;
 use rustls::pki_types::CertificateDer;
 
+use crate::ca::is_same_ca;
 use crate::certificate::how_to_request;
 use crate::files::{self, Rule, Step};
 use crate::keys::{to_pem, PrivateKey};
@@ -185,6 +186,13 @@ impl Dir {
     }
 }
 
+/// A CA that a machine trusts already, with another life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenewedCa {
+    pub fingerprint: Fingerprint,
+    pub until: SystemTime,
+}
+
 impl Delivery {
     /// The certificate for this machine, if there is one.
     pub fn details(&self) -> Option<&Details> {
@@ -195,16 +203,32 @@ impl Delivery {
     /// them controls it.
     pub fn new_cas(&self) -> Vec<Fingerprint> {
         let before = &self.before.trust.cas;
-        let is_known = |new: &TrustedCa| before.iter().any(|old| old.der == new.der);
+        let is_known = |new: &TrustedCa| before.iter().any(|old| is_or_becomes(old, new));
         let new = self.trust.cas.iter().filter(|ca| !is_known(ca));
         new.map(TrustedCa::fingerprint).collect()
     }
 
     /// The CAs that it would not trust any more.
     pub fn lost_cas(&self) -> Vec<Fingerprint> {
-        let is_kept = |old: &TrustedCa| self.trust.cas.iter().any(|new| old.der == new.der);
+        let is_kept = |old: &TrustedCa| self.trust.cas.iter().any(|new| is_or_becomes(old, new));
         let lost = self.before.trust.cas.iter().filter(|ca| !is_kept(ca));
         lost.map(TrustedCa::fingerprint).collect()
+    }
+
+    /// The CAs that only have got another life. Nobody but the CA itself can do that.
+    pub fn renewed_cas(&self) -> Vec<RenewedCa> {
+        let before = &self.before.trust.cas;
+        let is_renewed = |new: &&TrustedCa| {
+            before.iter().all(|old| old.der != new.der)
+                && before.iter().any(|old| is_or_becomes(old, new))
+        };
+        let renewed = self.trust.cas.iter().filter(is_renewed);
+        renewed
+            .map(|new| RenewedCa {
+                fingerprint: new.fingerprint(),
+                until: new.until(),
+            })
+            .collect()
     }
 
     /// The lists that this machine does not have yet.
@@ -315,6 +339,11 @@ impl Before {
         };
         cas(self) == cas(other) && self.key == other.key
     }
+}
+
+/// Whether these are one CA, or the same CA that has got another life.
+fn is_or_becomes(old: &TrustedCa, new: &TrustedCa) -> bool {
+    old.der == new.der || is_same_ca(&old.der, &new.der).unwrap_or(false)
 }
 
 #[cfg(test)]

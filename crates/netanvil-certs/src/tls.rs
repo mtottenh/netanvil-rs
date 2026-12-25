@@ -28,7 +28,7 @@ use crate::certificate::{
     addresses, check_addresses, how_to_renew, how_to_request, point_in_time, utc,
 };
 use crate::files::{self, Rule};
-use crate::keys::has_passphrase;
+use crate::keys::{has_passphrase, to_pem};
 use crate::{Address, Details, Error, Fingerprint, List};
 
 /// The name of the file with the lists of revoked certificates.
@@ -104,8 +104,8 @@ impl Files {
     pub(crate) fn check_cas(&self, trust: &Trust, now: SystemTime) -> Result<(), Error> {
         // Others may be there for later, or still.
         let checked = trust.cas.iter().map(|ca| {
-            let remedy = "make a new one, and with it certificates for all machines: \
-                          netanvil-cli certs init --cluster --certs DIR";
+            let remedy = "give it another life where it is (netanvil-cli certs renew ca), and \
+                          install its new ca.crt here";
             ca.validity.check("the CA", now, remedy)
         });
         checked
@@ -309,6 +309,10 @@ impl TrustedCa {
     /// revoked anything.
     pub fn list(&self) -> Option<&List> {
         self.list.as_ref()
+    }
+
+    pub(crate) fn pem(&self) -> String {
+        to_pem("CERTIFICATE", &self.der)
     }
 
     /// With the key of anything else, its owner could sign for others.

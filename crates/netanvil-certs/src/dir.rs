@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 use netanvil_serve::{Kind, Mark, Serial, Usage};
 
+use crate::ca::is_same_ca;
 use crate::certificate::{Details, Draft};
 use crate::files::{self, Rule, Step};
 use crate::keys::{one, PrivateKey};
@@ -326,6 +327,26 @@ impl Dir {
             files::create(&self.certificate(*kind), &certificate.pem)?;
         }
         Ok(())
+    }
+
+    /// Replace the CA in this directory by the same one with another life, and tell this
+    /// machine.
+    pub fn renew_ca(&self, ca: &Ca) -> Result<(), Error> {
+        let _lock = self.lock()?;
+        let pem = ca.certificate_pem();
+        let mut trusted = String::new();
+        for old in self.trusted_cas()? {
+            let is_same = is_same_ca(&old.der, ca.certificate());
+            if !is_same.map_err(Error::file(&self.trusted()))? {
+                trusted += &old.pem();
+            }
+        }
+        trusted += &pem;
+        let [certificate, _] = Ca::files(&self.of_ca());
+        files::change(&[
+            Step::Public(certificate, pem.into_bytes()),
+            Step::Public(self.trusted(), trusted.into_bytes()),
+        ])
     }
 
     /// Give a certificate of the CA in this directory to its owner. The list of revoked

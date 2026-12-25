@@ -110,8 +110,8 @@ another service can pose as this service at its address, but cannot use any othe
 	Ask for the next certificate before the present one ends. This is the same as
 	*request* with the addresses of the present certificate. If the CA is on this
 	machine, as in a try-out, it signs at once, and the result is put in its place.
-	A request that waits already is used. If this is interrupted, do it again. See
-	*RENEWAL*.
+	A request that waits already is used. If this is interrupted, do it again. With
+	_ca_ instead of a kind, the CA itself gets another life. See *RENEWAL*.
 
 *revoke* _NAME_|_SERIAL_...
 	Take certificates away from their owners before they end, see *REVOKING*. A
@@ -218,6 +218,14 @@ If an agent or a server gets another address, use *request* with all of its addr
 instead of *renew*. The rest is the same. A machine that was switched off until its
 certificate had ended gets the next one in the same way. Nothing accepts the old one any
 more, not even to renew it.
+
+The CA ends as well. Give it another life where it is:
+
+	netanvil-cli certs renew ca
+
+Then *install* the new _ca.crt_ on every machine. The CA keeps its key, so the order does
+not matter: the machines with the old and those with the new one trust each other until
+the old one ends.
 
 # REVOKING
 

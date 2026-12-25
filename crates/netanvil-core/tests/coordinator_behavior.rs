@@ -856,6 +856,12 @@ fn the_summary_names_a_worker_only_if_it_is_worse_than_the_others() {
     assert!(!summary.contains("add more cores"), "{summary}");
     assert!(line.ends_with(&format!("[{expected}]")), "{line}");
 
+    // It is worse, but the other one does not keep up either.
+    let (summary, _) = summary_with([330, 890]);
+    assert!(summary.contains("Behind others: worker 1"), "{summary}");
+    assert!(summary.contains("add more cores"), "{summary}");
+    assert!(!summary.contains("check what else runs"), "{summary}");
+
     let (summary, line) = summary_with([450, 450]);
     assert!(!summary.contains("Behind others"), "{summary}");
     assert!(summary.contains("add more cores"), "{summary}");

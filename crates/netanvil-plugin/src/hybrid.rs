@@ -10,6 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use netanvil_types::target::TargetChanges;
 use netanvil_types::{HttpRequestSpec, RequestContext, RequestGenerator};
 
 use crate::error::{PluginError, Result};
@@ -146,6 +147,13 @@ impl RequestGenerator for HybridGenerator {
             body,
             ..Default::default()
         })
+    }
+
+    fn target_changes(&self) -> TargetChanges {
+        TargetChanges::Refused(
+            "new targets would have no effect: the URLs of a hybrid plugin are those that its \
+             configure() has returned",
+        )
     }
 }
 

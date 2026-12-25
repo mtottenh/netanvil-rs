@@ -21,6 +21,10 @@ impl Lifetime {
     /// By how much a certificate begins in the past, for machines whose clock is slow.
     pub const HEAD_START: Self = Self(Duration::from_secs(5 * MINUTE));
 
+    /// How long before the end of a certificate it is time for the next one. For a short
+    /// life, it is the last third of that.
+    pub const LAST_DAYS: Self = Self::days(30);
+
     /// Of the certificate of an owner of this kind, if the CA of the cluster
     /// signs it. This is the usual life and the longest one.
     pub const fn longest(kind: Kind) -> Self {

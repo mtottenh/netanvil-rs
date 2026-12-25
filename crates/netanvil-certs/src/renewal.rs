@@ -10,7 +10,7 @@ use rustls::pki_types::CertificateDer;
 use crate::certificate::{addresses, check_addresses, how_to_request};
 use crate::files::{self, Rule, Step};
 use crate::keys::PrivateKey;
-use crate::tls::{certificates, check_kind, is_of_another_ca, parse, TrustedCa};
+use crate::tls::{certificates, check_kind, is_of_another_ca, parse, Trust, TrustedCa};
 use crate::{Address, Ca, Details, Dir, Error, Fingerprint, Lifetime, Request};
 
 /// A key of this machine, and a request for its certificate.
@@ -215,8 +215,9 @@ impl Dir {
         let ca = self.ca()?;
         let chain = certificates(&files::read(&certificate, Rule::Trusted)?);
         let chain = chain.map_err(Error::file(&certificate))?;
-        let is_trusted = self.cas()?.iter().any(|one| one.der == *ca.certificate());
-        let only = [TrustedCa::read(ca.certificate().clone())?];
+        let trusted = self.trusted_cas()?;
+        let is_trusted = trusted.iter().any(|one| one.der == *ca.certificate());
+        let only = Trust::new(vec![TrustedCa::read(ca.certificate().clone())?], Vec::new())?;
         let is_its_own = is_trusted && !is_of_another_ca(&only, &chain, kind);
         Ok(is_its_own.then_some(ca))
     }
@@ -294,7 +295,7 @@ impl Dir {
         let details = certificate.details().clone();
         let place = files::unfinished_dir(self.path())?;
         let to = place.path().join("next.crt");
-        self.issue(certificate, &to)?;
+        self.give_out(ca, certificate, &to, now)?;
         self.delivery(&[to], now)?.put_in_place()?;
         Ok(details)
     }
@@ -325,7 +326,7 @@ fn addresses_of(pem: &[u8], kind: Kind) -> Result<Vec<Address>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Places, Scope};
+    use crate::{Clock, Places, Scope};
 
     /// Where the CA is, nobody else can do the rest. There are as many cases as files that
     /// get their name one after the other.
@@ -351,7 +352,7 @@ mod tests {
                     let owner = next.owner.clone().unwrap();
                     let certificate = ca.sign(owner, &[], &request.key, None, now).unwrap();
                     let signed = tmp.path().join("signed.crt");
-                    dir.issue(certificate, &signed).unwrap();
+                    dir.issue(&ca, certificate, &signed, now).unwrap();
                     let steps = dir.delivery(&[signed], now).unwrap().steps().unwrap();
                     assert_eq!(steps.len(), 5);
                     files::change(&steps[..done]).unwrap();
@@ -359,7 +360,8 @@ mod tests {
             }
 
             let details = dir.renew_here(&ca, kind, None, now).unwrap();
-            dir.files(kind).client(kind, Kind::Agent, now).unwrap();
+            let clock = Clock::new(move || now);
+            dir.files(kind).client(kind, Kind::Agent, clock).unwrap();
             let own = dir.own().unwrap().remove(0).unwrap();
             assert_eq!(own.serial, details.serial, "{done:?}");
             // From the fourth step on, there was only a name to change.

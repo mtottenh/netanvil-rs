@@ -13,12 +13,17 @@
 //!   is to trust. Only this replaces something, and keeps the old one.
 //! - [`Files`] are what one side of a connection needs. Each side only talks to
 //!   the other if a CA that it trusts has signed that one's certificate.
+//! - A service or a client has its [`ServerFiles`] or [`ClientFiles`] read again while
+//!   it runs. So a renewed certificate counts without a restart.
+//! - A [`List`] has the certificates that a CA has revoked. Each new one replaces the
+//!   one before.
 //! - A [`UserCa`] signs for those who log in at a leader. It has nothing to do
 //!   with the CA of the cluster.
 //!
 //! The time is a parameter everywhere, so that tests can choose it.
 
 mod address;
+mod beside;
 mod ca;
 mod certificate;
 mod dir;
@@ -26,6 +31,8 @@ pub mod files;
 mod install;
 mod keys;
 mod lifetime;
+mod list;
+mod live;
 mod renewal;
 mod request;
 #[cfg(feature = "testing")]
@@ -39,12 +46,14 @@ pub use address::Address;
 pub use ca::{Ca, Scope};
 pub use certificate::{utc, Details, Draft};
 pub use dir::{Dir, Places};
-pub use install::Delivery;
+pub use install::{Delivery, RenewedCa};
 pub use keys::{Fingerprint, Id, PublicKey};
 pub use lifetime::Lifetime;
+pub use list::{List, Number, Revoked};
+pub use live::{ClientFiles, Clock, Notice, ServerFiles};
 pub use renewal::Unsigned;
 pub use request::Request;
-pub use tls::Files;
+pub use tls::{Files, TrustedCa};
 pub use user_ca::{Login, UserCa};
 
 #[derive(Debug, thiserror::Error)]

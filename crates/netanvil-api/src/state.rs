@@ -102,7 +102,7 @@ impl SharedState {
             total_requests: counts.requests,
             total_errors: counts.errors,
         };
-        let secs = update.elapsed.as_secs_f64().max(0.001);
+        let (throughput_send_mbps, throughput_recv_mbps) = update.throughput_mbps();
         let ms = |ns: Option<u64>| ns.map(|ns| ns as f64 / 1e6);
         let mut metrics = MetricsView {
             current_rps: update.current_rps,
@@ -115,8 +115,8 @@ impl SharedState {
             service_time_p99_ms: ms(window.service_time_p99_ns),
             elapsed_secs: update.elapsed.as_secs_f64(),
             remaining_secs: update.remaining.as_secs_f64(),
-            throughput_send_mbps: counts.bytes_sent as f64 * 8.0 / secs / 1e6,
-            throughput_recv_mbps: counts.bytes_received as f64 * 8.0 / secs / 1e6,
+            throughput_send_mbps,
+            throughput_recv_mbps,
             saturation: update.saturation.clone(),
             ..Default::default()
         };
@@ -155,6 +155,8 @@ impl SharedState {
             service_time_p50_ms: None,
             service_time_p90_ms: None,
             service_time_p99_ms: None,
+            throughput_send_mbps: result.throughput_send_mbps,
+            throughput_recv_mbps: result.throughput_recv_mbps,
             ..std::mem::take(metrics)
         };
         metrics.set_counts(&result.counts);
@@ -222,6 +224,7 @@ mod tests {
     fn progress() -> ProgressUpdate {
         ProgressUpdate {
             elapsed: Duration::from_secs(10),
+            measured: Duration::from_secs(8),
             remaining: Duration::from_secs(50),
             target_rps: 1000.0,
             current_rps: 950.0,
@@ -242,7 +245,10 @@ mod tests {
             latency_buckets: vec![(5e6, 100), (1e7, 500), (f64::INFINITY, 9488)],
             latency_sum_ns: 9.5e10,
             backpressure_drops: 70,
-            saturation: SaturationInfo::default(),
+            saturation: SaturationInfo {
+                workers_behind: Some(2),
+                ..Default::default()
+            },
             packets: Default::default(),
         }
     }
@@ -260,9 +266,28 @@ mod tests {
             "netanvil_latency_nanoseconds_count 9488",
             "netanvil_latency_nanoseconds_sum 95000000000",
             "netanvil_backpressure_drops_total 70",
+            "netanvil_workers_behind 2",
         ] {
             assert!(body.lines().any(|l| l == line), "{line} is not in {body}");
         }
+    }
+
+    /// Like the bytes, and what the result says.
+    #[test]
+    fn throughput_does_not_depend_on_the_warmup() {
+        let state = SharedState::new();
+        let throughput = || {
+            let metrics = state.get_metrics().unwrap();
+            (metrics.throughput_send_mbps, metrics.throughput_recv_mbps)
+        };
+        state.update_from_progress(&progress());
+        assert_eq!(throughput(), (1.0, 2.0));
+        state.complete(&TestResult {
+            throughput_send_mbps: 3.0,
+            throughput_recv_mbps: 4.0,
+            ..Default::default()
+        });
+        assert_eq!(throughput(), (3.0, 4.0));
     }
 
     /// Drops go on after the last tick.

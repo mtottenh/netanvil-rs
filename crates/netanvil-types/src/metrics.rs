@@ -102,9 +102,16 @@ impl MetricsSnapshot {
     /// Empty all histograms, keeping their buffers, so that the snapshot can be
     /// handed back through `MetricsCollector::recycle`.
     pub fn clear_histograms(&mut self) {
-        self.latency_histogram.reset();
-        self.service_time_histogram.reset();
-        self.response_size_histogram.reset();
+        for histogram in [
+            &mut self.latency_histogram,
+            &mut self.service_time_histogram,
+            &mut self.response_size_histogram,
+        ] {
+            // That writes to all counters.
+            if !histogram.is_empty() {
+                histogram.reset();
+            }
+        }
     }
 }
 
@@ -305,6 +312,19 @@ pub struct SaturationInfo {
     pub backpressure_drops: u64,
     /// Fraction of total attempted dispatches that were dropped (0.0-1.0).
     pub backpressure_ratio: f64,
+    /// Number of workers that did not take more than 1% of the requests that were
+    /// due for them, and more than twice as large a part as the median worker, but
+    /// at least 30. 0 if the drops are spread evenly: then no worker is special.
+    /// `null` if it is not known, as with an agent of an older release.
+    #[serde(default)]
+    pub workers_behind: Option<u64>,
+    /// Whether the other workers keep up: together they did not take at most 1% of
+    /// their requests. Then more CPUs do not help. False if no worker is behind.
+    #[serde(default)]
+    pub only_some_workers_behind: bool,
+    /// Up to three of them, starting with the one that dropped the most.
+    #[serde(default)]
+    pub worst_workers: Vec<WorkerDrops>,
     /// Mean time in nanoseconds that requests were handed to the worker after they
     /// were due. Normally 0, because the timer thread hands them out before. If
     /// not, it does not get its CPU, or has more to do than it can.
@@ -377,7 +397,53 @@ pub struct SaturationInfo {
     pub client_signals: Vec<ClientSignal>,
 }
 
+/// Requests that a worker did not take in time. Counted by the timer thread, so
+/// also while the worker is stuck.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct WorkerDrops {
+    /// Number of the worker, from 0. Its thread is called `netanvil-io-<worker>`.
+    pub worker: usize,
+    /// The CPU that it is pinned to, `null` if it is not.
+    pub cpu: Option<usize>,
+    /// Requests that were due for it, including those that it did not take.
+    pub requests_due: u64,
+    pub backpressure_drops: u64,
+}
+
+impl WorkerDrops {
+    /// The `worst` of so many workers in one line, `None` if there are none.
+    pub fn describe_worst(worst: &[Self], count: u64) -> Option<String> {
+        let more = count.saturating_sub(worst.len() as u64);
+        let worst: Vec<_> = worst.iter().map(|w| w.to_string()).collect();
+        (!worst.is_empty()).then(|| match more {
+            0 => worst.join(", "),
+            _ => format!("{}, and {more} more", worst.join(", ")),
+        })
+    }
+}
+
+impl std::fmt::Display for WorkerDrops {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "worker {}", self.worker)?;
+        if let Some(cpu) = self.cpu {
+            write!(f, " (CPU {cpu})")?;
+        }
+        let (dropped, due) = (self.backpressure_drops, self.requests_due);
+        let percent = dropped as f64 / due.max(1) as f64 * 100.0;
+        write!(
+            f,
+            " dropped {dropped} of its {due} requests ({percent:.1}%)"
+        )
+    }
+}
+
 impl SaturationInfo {
+    /// The workers that are behind in one line, `None` if there are none.
+    pub fn describe_workers_behind(&self) -> Option<String> {
+        WorkerDrops::describe_worst(&self.worst_workers, self.workers_behind.unwrap_or(0))
+    }
+
     /// Whether the in-flight limit is all that speaks against the server. It may
     /// then just be slow, and the limit too low for the rate.
     pub fn only_in_flight_limit(&self) -> bool {
@@ -433,8 +499,10 @@ impl ClientSignal {
         }
     }
 
-    /// Say why the client is saturated, and what helps if that is known.
-    pub fn describe_all(signals: &[Self]) -> String {
+    /// Say why the client is saturated, and what helps if that is known. More CPUs
+    /// do not help [if only some workers are
+    /// behind](SaturationInfo::only_some_workers_behind).
+    pub fn describe_all(signals: &[Self], only_some_workers: bool) -> String {
         // Lateness and drops follow from the other reasons.
         let other: Vec<_> = signals
             .iter()
@@ -442,6 +510,9 @@ impl ClientSignal {
             .map(|signal| signal.describe())
             .collect();
         match other.is_empty() {
+            true if only_some_workers && signals.contains(&Self::Backpressure) => {
+                "only some workers were behind: check what else runs on their CPUs".into()
+            }
             true => "add more cores or nodes".into(),
             false => other.join(", "),
         }

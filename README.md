@@ -143,7 +143,9 @@ and `netanvil-cli certs list` shows when. On the machine that needs the next one
 |---|---|---|
 | `agent`, `server` | An agent, and the API of a leader or a test | Clients know that they talk to the right machine |
 | `leader` | The leader | Everything on every agent |
-| `operator` | People and programs that use the API of a leader or a test | Everything there |
+| `operator` | People who look after a leader | Everything at the API of a leader or a test |
+| `submitter` | People and CI jobs that submit tests | Tests without plugins, and control over their own |
+| `viewer` | People and dashboards that only look | Seeing all tests and results |
 | `signal` | A program that measures something | Sending signals to a running test |
 | `metrics` | Prometheus | Reading metrics |
 
@@ -188,7 +190,9 @@ netanvil-cli leader-server --workers 10.0.0.2:9090,10.0.0.3:9090 --results-dir r
 ```
 
 Its API needs a certificate, too: `netanvil-cli certs request --as server ADDRESS...`.
-Whoever submits tests gets one with `netanvil-cli certs request --as operator`.
+Whoever submits tests gets one with `netanvil-cli certs request --as submitter`, or
+`--as operator` for plugins and for the tests of others. The server writes down who has
+done what in `results/audit.jsonl`.
 
 Submit tests via the HTTP API:
 

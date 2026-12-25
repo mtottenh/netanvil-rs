@@ -629,6 +629,9 @@ netanvil-cli leader --workers agent1:9090,agent2:9090 \
   --rps 20000 --duration 60s
 ```
 
+A plugin is a program that all agents run, so a leader daemon only takes it from somebody
+with the certificate of an `operator`.
+
 In a test for a leader daemon (`POST /tests`), `source` is the file in Base64, and
 `plugin_type` is `Hybrid`, `Lua`, `Rhai`, `Wasm` or `Js`:
 

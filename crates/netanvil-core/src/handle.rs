@@ -1,6 +1,7 @@
 use crate::command::WorkerControl;
 use crate::leftover::leave_behind;
-use netanvil_types::MetricsSnapshot;
+use netanvil_topology::CpuId;
+use netanvil_types::{Counts, MetricsSnapshot};
 
 /// Coordinator's view of an I/O worker in the timer thread architecture.
 ///
@@ -8,19 +9,28 @@ use netanvil_types::MetricsSnapshot;
 /// coordinator collects metrics, and uses `control_tx` only for what cannot
 /// wait for the timer thread, which may be gone after a failure.
 ///
-/// A thread that still runs when its handle is dropped counts as left behind.
+/// A thread that still runs when its handle is dropped is told to end, and counts
+/// as left behind until it does.
 pub struct IoWorkerHandle {
     pub metrics_rx: flume::Receiver<MetricsSnapshot>,
+    /// If the test has limits: what the worker has counted since the end of the
+    /// warmup. Each message replaces the one before.
+    pub counts_rx: flume::Receiver<Counts>,
     /// Returns consumed snapshots, so that the worker can reuse their buffers.
     pub recycle_tx: flume::Sender<MetricsSnapshot>,
     pub control_tx: flume::Sender<WorkerControl>,
     pub thread: Option<std::thread::JoinHandle<()>>,
     pub core_id: usize,
+    /// The CPU that the worker is pinned to.
+    pub cpu: Option<CpuId>,
 }
 
 impl Drop for IoWorkerHandle {
+    /// The channels do not close by themselves if the timer thread hangs, because
+    /// it has the other ends.
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
+            let _ = self.control_tx.send(WorkerControl::Abort);
             leave_behind(thread);
         }
     }

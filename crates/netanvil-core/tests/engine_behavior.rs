@@ -3,6 +3,7 @@ mod common;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -952,6 +953,25 @@ fn a_limited_number_of_requests_is_exact() {
     };
     let result = run_test(warmup, |_| MockExecutor::instant()).unwrap();
     assert_eq!(result.total_requests, 50);
+}
+
+/// Merging one takes long, and a limit does not need it.
+#[test]
+fn limits_do_not_cause_more_snapshots() {
+    let merged = Rc::new(Cell::new(0));
+    let seen = merged.clone();
+    let config = TestConfig {
+        max_requests: Some(1_000_000),
+        num_cores: 1,
+        ..one_second_at(100.0)
+    };
+    http_test(config, |_| MockExecutor::instant())
+        .on_window(move |window, _| seen.set(seen.get() + window.source_count()))
+        .run()
+        .unwrap();
+    // At most three on time, and one at the end of the sending. With one for each
+    // check there would be about ten.
+    assert!((1..=4).contains(&merged.get()), "{}", merged.get());
 }
 
 /// The last request belongs to the time until the next one would be due.

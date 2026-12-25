@@ -144,7 +144,8 @@ fn spawn_full_architecture(
     let timer_join = std::thread::Builder::new()
         .name("test-timer".into())
         .spawn(move || {
-            timer_thread::timer_loop(schedulers, links, cmd_rx, timer_thread::TimerStats::new());
+            let stats = timer_thread::TimerStats::new(links.len());
+            timer_thread::timer_loop(schedulers, links, cmd_rx, stats);
         })
         .unwrap();
 

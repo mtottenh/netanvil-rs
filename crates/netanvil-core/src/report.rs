@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use crate::coordinator::ProgressUpdate;
 use crate::result::TestResult;
-use netanvil_types::{ClientSignal, SaturationAssessment, SaturationInfo, ServerSignal};
+use netanvil_types::{
+    ClientSignal, SaturationAssessment, SaturationInfo, ServerSignal, WorkerDrops,
+};
 
 /// A formatted report of test results.
 ///
@@ -199,6 +201,9 @@ impl fmt::Display for Report<'_> {
                     s.backpressure_ratio * 100.0
                 )?;
             }
+            if let Some(workers) = s.describe_workers_behind() {
+                writeln!(f, "    Behind others: {workers}")?;
+            }
             writeln!(
                 f,
                 "    Timer delay:   {:>10} mean, {} max",
@@ -264,9 +269,7 @@ impl fmt::Display for ProgressLine<'_> {
         let remaining = format_duration_short(u.remaining);
 
         // If significant bytes are flowing, show throughput alongside RPS
-        let secs = u.elapsed.as_secs_f64().max(0.001);
-        let send_mbps = u.counts.bytes_sent as f64 * 8.0 / secs / 1_000_000.0;
-        let recv_mbps = u.counts.bytes_received as f64 * 8.0 / secs / 1_000_000.0;
+        let (send_mbps, recv_mbps) = u.throughput_mbps();
         let has_throughput = send_mbps > 0.1 || recv_mbps > 0.1;
 
         if has_throughput {
@@ -300,6 +303,13 @@ impl fmt::Display for ProgressLine<'_> {
             SaturationAssessment::BothSaturated => write!(f, "  [CLIENT+SERVER SATURATED]")?,
             SaturationAssessment::Healthy => {}
         }
+        // Even if the drops do not matter for the test as a whole.
+        let worst = &u.saturation.worst_workers;
+        let worst = &worst[..worst.len().min(1)];
+        let behind = u.saturation.workers_behind.unwrap_or(0);
+        if let Some(worst) = WorkerDrops::describe_worst(worst, behind) {
+            write!(f, "  [{worst}]")?;
+        }
         Ok(())
     }
 }
@@ -308,7 +318,7 @@ impl fmt::Display for ProgressLine<'_> {
 fn describe_assessment(s: &SaturationInfo) -> Option<String> {
     let client = format!(
         "CLIENT SATURATED — {}",
-        ClientSignal::describe_all(&s.client_signals)
+        ClientSignal::describe_all(&s.client_signals, s.only_some_workers_behind)
     );
     let server = if s.only_in_flight_limit() {
         "IN-FLIGHT LIMIT REACHED — requests were not sent because too many others \

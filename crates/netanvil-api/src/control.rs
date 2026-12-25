@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 use axum::extract::State;
 use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use netanvil_core::WorkerCommand;
 use netanvil_proto::*;
-use netanvil_serve::{ApiResponse, JsonBody, Permission, Refused, Routes};
+use netanvil_serve::{About, ApiResponse, JsonBody, Permission, Refused, Routes};
 use netanvil_types::target::Targets;
 use netanvil_types::{check_headers, ControllerView, HoldCommand, Protocol};
 use serde_json::Value;
@@ -348,11 +348,12 @@ async fn put_headers<C: Controls>(
 async fn put_signal<C: Controls>(
     State(controls): State<C>,
     JsonBody(PushSignalRequest { name, value }): JsonBody<PushSignalRequest>,
-) -> Answer<ApiResponse> {
+) -> Result<(Extension<About>, Json<ApiResponse>), Refused> {
     tracing::debug!(%name, value, "received pushed signal");
     let test = controls.test(Purpose::Change)?;
+    let about = Extension(About::Signal(name.clone()));
     test.shown.push_signal(name, value);
-    success()
+    Ok((about, Json(ApiResponse::success())))
 }
 
 /// Ends the test, which then waits for its last requests. The second time, it

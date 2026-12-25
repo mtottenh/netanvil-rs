@@ -127,7 +127,7 @@ pub fn run(
         // The test then ends like any other, with a result.
         let interrupted = async {
             signals.next().await;
-            match cancelled_queue.cancel(&cancelled_id) {
+            match cancelled_queue.cancel_own(&cancelled_id) {
                 CancelResult::OnlyWaiting => tracing::warn!(
                     "the test is over, waiting for its last requests; to leave at once without a \
                      result, interrupt this again"

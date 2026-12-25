@@ -295,11 +295,11 @@ with the names _agent.key_, _agent.new.key_ and _agent.key.old_.
 
 It looks for others in the directory of its own files, in that of _NETANVIL_CERTS_, in
 _~/.config/netanvil_, in _/etc/netanvil_ and in all directories below these, each time that
-it gets a plugin. It knows keys in PEM format by their content, and files of the type PKCS
-#12 by their names: they end with _.p12_ or _.pfx_. If there are more than 1000 files in all
-these directories, it runs no plugins either, so do not put the files of the agent straight
-into a home directory. *It does not find keys in other places or formats.* Those are up to
-you. Tests without a plugin run all the same.
+it gets a plugin. It knows keys in PEM format by their content, and files of PKCS #12 by
+their names, which end with _.p12_ or _.pfx_. If there are more than 1000 files in all these
+directories, it runs no plugins either, so do not put the files of the agent straight into a
+home directory. *It does not find keys in other places or formats.* Those are up to you.
+Tests without a plugin run all the same.
 
 If both have to be on one machine, let the agent run as another user than the leader, with a
 directory of its own, and keep that of the leader closed for it:

@@ -1082,6 +1082,22 @@ fn example_commands_work() {
     report("examples do not work", failures);
 }
 
+/// `scdoc` makes no page if a line of text begins like a heading, which can happen when a
+/// paragraph gets other line breaks.
+#[test]
+fn only_headings_of_manual_pages_begin_with_a_hash() {
+    let mut failures = Vec::new();
+    for file in manual_pages() {
+        for (i, line) in read(&file).lines().enumerate() {
+            let text = line.trim_start_matches('#');
+            if text != line && !text.starts_with(' ') {
+                failures.push(format!("{file}:{}: {line}", i + 1));
+            }
+        }
+    }
+    report("lines of text begin like a heading", failures);
+}
+
 #[test]
 fn json_examples_are_valid() {
     let examples = json_examples();

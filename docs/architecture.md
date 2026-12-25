@@ -820,6 +820,11 @@ abandoned: it generates no load and the node is free for the next one. A panic
 ends the test, not the agent. After a failure `GET /test/result` returns 404 with
 the reason.
 
+A route is a handler together with its documentation (`route!` in `netanvil-serve`).
+Method and path come from there, so a handler without `#[utoipa::path]` cannot be added.
+`GET /docs` of every service is made from the routes that it has, with the permission that
+each of them needs. A test looks for each route in the manual pages.
+
 The endpoints for a running test are written once, in `netanvil_api::control`. Each
 server only says which test they are about (`trait Controls`), so they behave the
 same in both:

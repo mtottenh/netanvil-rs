@@ -5,10 +5,8 @@ use std::net::SocketAddr;
 use netanvil_core::WorkerCommand;
 use netanvil_proto::TestStatus;
 use netanvil_serve::{Access, Permission, Port, Refused, Route, Routes, Service};
-use utoipa::OpenApi;
-use utoipa_scalar::Scalar;
 
-use crate::control::{self, ControlApiDoc, Controls, Needed, Purpose, RunningTest};
+use crate::control::{self, Controls, Needed, Purpose, RunningTest};
 use crate::state::SharedState;
 
 /// Handle to a running control server. Drop to shut down.
@@ -145,6 +143,5 @@ fn routes() -> Routes<ControlState> {
         // The clients of the API do not have to be those who have started the test.
         change: Permission::ControlAnyTest,
     };
-    let docs = Scalar::new(ControlApiDoc::openapi()).to_html();
-    control::routes(needed).docs(docs)
+    control::routes(needed).docs(Permission::ReadTests, "NetAnvil: a running test")
 }

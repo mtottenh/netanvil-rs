@@ -2395,6 +2395,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "utoipa",
 ]
 
 [[package]]
@@ -2417,7 +2418,6 @@ dependencies = [
  "tokio",
  "tracing",
  "utoipa",
- "utoipa-scalar",
 ]
 
 [[package]]
@@ -2524,7 +2524,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "utoipa",
- "utoipa-scalar",
 ]
 
 [[package]]
@@ -2781,6 +2780,7 @@ dependencies = [
  "tower",
  "tracing",
  "utoipa",
+ "utoipa-scalar",
  "x509-parser",
 ]
 

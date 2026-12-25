@@ -3,24 +3,28 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::http::{Method, Request};
+use axum::extract::State;
+use axum::http::Request;
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use axum::Router;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, StreamOwned};
 use serde_json::json;
+use tokio::sync::Notify;
 use tower::ServiceExt;
 
 use crate::access::Rules;
 use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{
-    About, Access, Audit, Caller, Kind, Permission, Port, Routes, Service, MAX_BODY_BYTES,
+    route, About, Access, Audit, Caller, Kind, Permission, Port, Route, Routes, Service,
+    MAX_BODY_BYTES,
 };
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -140,26 +144,67 @@ fn access() -> Access {
 /// More than the buffers of a connection can hold.
 const LONG: usize = 64 << 20;
 
-fn routes() -> Routes {
-    let ok = || async { "ok" };
-    let long = || async { "x".repeat(LONG) };
-    let length = |body: String| async move { body.len().to_string() };
-    let name = |caller: Caller| async move { caller.who().name.to_string() };
+/// Handlers that say `ok`.
+macro_rules! ok {
+    ($($name:ident $method:ident $path:literal)+) => {$(
+        #[utoipa::path($method, path = $path, responses((status = 200)))]
+        async fn $name() -> &'static str {
+            "ok"
+        }
+    )+};
+}
+
+ok! {
+    get_metrics get "/metrics"
+    put_metrics put "/metrics"
+    see get "/see"
+    signal put "/signal"
+    plugin post "/plugin"
+    drive post "/drive"
+    stop post "/stop"
+    get_test get "/tests/{id}"
+    delete_test delete "/tests/{id}"
+}
+
+#[utoipa::path(get, path = "/metrics/long", responses((status = 200)))]
+async fn long() -> String {
+    "x".repeat(LONG)
+}
+
+/// Says how long the body is.
+#[utoipa::path(post, path = "/do", responses((status = 200, body = Length)))]
+async fn length(body: String) -> String {
+    body.len().to_string()
+}
+
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // Only for the documentation.
+struct Length(usize);
+
+#[utoipa::path(put, path = "/own", responses((status = 200)))]
+async fn name(caller: Caller) -> String {
+    caller.who().name.to_string()
+}
+
+fn undocumented_routes() -> Routes {
     use Permission::*;
     Routes::default()
         .health()
-        .docs("ok".into())
-        .add(ReadMetrics, Method::GET, "/metrics", ok)
-        .add(ReadMetrics, Method::GET, "/metrics/long", long)
-        .add(ReadTests, Method::GET, "/see", ok)
-        .add(PushSignal, Method::PUT, "/signal", ok)
-        .add(SubmitTest, Method::POST, "/do", length)
-        .add(SubmitPlugin, Method::POST, "/plugin", ok)
-        .add(ControlOwnTests, Method::PUT, "/own", name)
+        .add(ReadMetrics, route!(get_metrics))
+        .add(ReadMetrics, route!(long))
+        .add(ReadTests, route!(see))
+        .add(PushSignal, route!(signal))
+        .add(SubmitTest, route!(length))
+        .add(SubmitPlugin, route!(plugin))
+        .add(ControlOwnTests, route!(name))
         // The same path for others.
-        .add(ControlAnyTest, Method::PUT, "/metrics", ok)
+        .add(ControlAnyTest, route!(put_metrics))
         // Only an agent has such a route.
-        .add(DriveAgent, Method::POST, "/drive", ok)
+        .add(DriveAgent, route!(drive))
+}
+
+fn routes() -> Routes {
+    undocumented_routes().docs(Permission::ReadTests, "A service")
 }
 
 fn start(mut service: Service, change: impl FnOnce(&mut Service)) -> SocketAddr {
@@ -294,7 +339,7 @@ fn a_route_needs_the_permission_that_it_names_and_no_other() {
             for route in &list {
                 let request = Request::builder()
                     .method(&route.method)
-                    .uri(route.path)
+                    .uri(&route.path)
                     .header("Host", "x")
                     .extension(peer.clone())
                     .body(Body::empty());
@@ -371,14 +416,15 @@ fn changes_and_refusals_are_recorded() {
     let path = dir.path().join("audit");
     let mut service = bind(Port::LeaderServer);
     service.set_audit(Audit::to(path.clone()).unwrap());
-    let new = || async { (axum::Extension(About::Test("t-9".into())), "ok") };
+    #[utoipa::path(post, path = "/tests", responses((status = 200)))]
+    async fn new() -> (axum::Extension<About>, &'static str) {
+        (axum::Extension(About::Test("t-9".into())), "ok")
+    }
     use Permission::*;
     let routes = Routes::default()
-        .add(ReadTests, Method::GET, "/tests/{id}", || async { "ok" })
-        .add(SubmitTest, Method::POST, "/tests", new)
-        .add(ControlOwnTests, Method::DELETE, "/tests/{id}", || async {
-            "ok"
-        });
+        .add(ReadTests, route!(get_test))
+        .add(SubmitTest, route!(new))
+        .add(ControlOwnTests, route!(delete_test));
     let addr = serve(service, routes);
     for (kind, request, headers, expected) in [
         (SUBMITTER, "GET /tests/t-9", "", 200),
@@ -430,8 +476,11 @@ fn a_mistake_in_a_handler_costs_one_request() {
     let path = dir.path().join("audit");
     let mut service = bind(Port::LeaderServer);
     service.set_audit(Audit::to(path.clone()).unwrap());
-    let mistake = |body: String| async move { assert_eq!(body, "", "a mistake") };
-    let routes = Routes::default().add(Permission::SubmitTest, Method::POST, "/do", mistake);
+    #[utoipa::path(post, path = "/do", responses((status = 200)))]
+    async fn mistake(body: String) {
+        assert_eq!(body, "", "a mistake");
+    }
+    let routes = Routes::default().add(Permission::SubmitTest, route!(mistake));
     let mut client = connect(serve(service, routes), Some(OPERATOR));
     let error = "the service has made a mistake, which its log describes";
     let answers = [(500, json!(error)), (200, json!(null))];
@@ -454,17 +503,16 @@ fn a_change_is_recorded_even_if_the_client_hangs_up() {
     let path = dir.path().join("audit");
     let mut service = bind(Port::LeaderServer);
     service.set_audit(Audit::to(path.clone()).unwrap());
-    let (begin, begun) = std::sync::mpsc::channel();
-    let go_on = Arc::new(tokio::sync::Notify::new());
+    let (begin, begun) = mpsc::channel();
+    let go_on = Arc::new(Notify::new());
     let wait = go_on.clone();
-    let slow = move || {
-        let (begin, wait) = (begin.clone(), wait.clone());
-        async move {
-            begin.send(()).unwrap();
-            wait.notified().await;
-        }
-    };
-    let routes = Routes::default().add(Permission::SubmitTest, Method::POST, "/slow", slow);
+    #[utoipa::path(post, path = "/slow", responses((status = 200)))]
+    async fn slow(State((begin, wait)): State<(Sender<()>, Arc<Notify>)>) {
+        begin.send(()).unwrap();
+        wait.notified().await;
+    }
+    let routes = Routes::default().add(Permission::SubmitTest, route!(slow));
+    let routes = routes.with_state((begin, wait));
     let mut client = connect(serve(service, routes), Some(OPERATOR));
     client
         .write_all(b"POST /slow HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -1079,12 +1127,11 @@ fn a_list_has_every_route() {
     let list = routes().list();
     let list: Vec<_> = list
         .iter()
-        .map(|r| (r.method.as_str(), r.path, r.permission))
+        .map(|r| (r.method.as_str(), r.path.as_str(), r.permission))
         .collect();
     use Permission::*;
     let expected = [
         ("GET", "/health", ReadMetrics),
-        ("GET", "/docs", ReadTests),
         ("GET", "/metrics", ReadMetrics),
         ("GET", "/metrics/long", ReadMetrics),
         ("GET", "/see", ReadTests),
@@ -1094,6 +1141,7 @@ fn a_list_has_every_route() {
         ("PUT", "/own", ControlOwnTests),
         ("PUT", "/metrics", ControlAnyTest),
         ("POST", "/drive", DriveAgent),
+        ("GET", "/docs", ReadTests),
     ];
     assert_eq!(list, expected);
 }
@@ -1101,12 +1149,46 @@ fn a_list_has_every_route() {
 #[test]
 #[should_panic(expected = "GET /see exists")]
 fn a_route_can_only_be_added_once() {
-    routes().add(Permission::DriveAgent, Method::GET, "/see", || async {});
+    undocumented_routes().add(Permission::DriveAgent, route!(see));
 }
 
 /// Whoever may only look must not find a route that does something.
 #[test]
 #[should_panic(expected = "ReadTests is not enough for POST /stop")]
 fn looking_changes_nothing() {
-    routes().add(Permission::ReadTests, Method::POST, "/stop", || async {});
+    undocumented_routes().add(Permission::ReadTests, route!(stop));
+}
+
+/// Otherwise the page would lack routes, and nobody would notice.
+#[test]
+#[should_panic(expected = "POST /stop would not be in /docs")]
+fn nothing_comes_after_the_documentation() {
+    routes().add(Permission::DriveAgent, route!(stop));
+}
+
+#[test]
+fn the_documentation_has_every_route_and_who_may_use_it() {
+    let routes = routes();
+    let document = serde_json::to_value(routes.documentation()).unwrap();
+    let mut count = 0;
+    for (path, methods) in document["paths"].as_object().unwrap() {
+        for (method, operation) in methods.as_object().unwrap() {
+            let is_it = |r: &&Route| r.path == *path && r.method.as_str() == method.to_uppercase();
+            let route = routes.list().iter().find(is_it).unwrap().permission;
+            let needed = format!("Clients need permission to {}.", route.what_for());
+            let text = operation["description"].as_str().unwrap();
+            assert!(text.ends_with(&needed), "{method} {path}: {text}");
+            count += 1;
+        }
+    }
+    // All but the page itself.
+    assert_eq!(count, routes.list().len() - 1);
+    let length = &document["paths"]["/do"]["post"];
+    assert_eq!(length["summary"], "Says how long the body is.");
+    // What a handler refers to is explained as well.
+    assert!(document["components"]["schemas"]["Length"].is_object());
+
+    let request = "GET /docs HTTP/1.0\r\nHost: x\r\n\r\n";
+    let page = exchange(service(), VIEWER, request);
+    assert!(page.contains("Says how long the body is."), "{page}");
 }

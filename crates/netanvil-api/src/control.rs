@@ -3,16 +3,15 @@
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
-use axum::http::{header, Method, StatusCode};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use netanvil_core::WorkerCommand;
 use netanvil_proto::*;
-use netanvil_serve::{About, ApiResponse, JsonBody, Permission, Refused, Routes};
+use netanvil_serve::{route, About, ApiResponse, JsonBody, Permission, Refused, Routes};
 use netanvil_types::target::Targets;
 use netanvil_types::{check_headers, ControllerView, HoldCommand, Protocol};
 use serde_json::Value;
-use utoipa::OpenApi;
 
 use crate::prometheus;
 use crate::state::SharedState;
@@ -73,23 +72,6 @@ pub fn is_ending() -> Refused {
     Refused::conflict("the test is ending and sends no more requests")
 }
 
-#[derive(OpenApi)]
-#[openapi(
-    paths(
-        get_status, get_metrics, get_metrics_prometheus,
-        put_rate, put_hold, delete_hold,
-        get_controller, put_controller,
-        put_targets, put_headers, put_signal, post_stop,
-    ),
-    components(schemas(
-        TestStatus, MetricsView, ApiResponse, HoldResponse, ReleaseResponse,
-        UpdateRateRequest, UpdateControllerRequest, UpdateTargetsRequest,
-        UpdateMetadataRequest, PushSignalRequest,
-    )),
-    tags((name = "control", description = "Mid-test control endpoints"))
-)]
-pub struct ControlApiDoc;
-
 /// What a client needs for the control API of a test. Metrics need
 /// [`Permission::ReadMetrics`] everywhere.
 #[derive(Debug, Clone, Copy)]
@@ -105,25 +87,24 @@ pub struct Needed {
 #[allow(deprecated)] // `PUT /rate` still works.
 pub fn routes<C: Controls>(needed: Needed) -> Routes<C> {
     let metrics = Permission::ReadMetrics;
-    let prometheus = get_metrics_prometheus::<C>;
     let Needed {
         look,
         signal,
         change,
     } = needed;
     Routes::default()
-        .add(metrics, Method::GET, "/metrics", get_metrics::<C>)
-        .add(metrics, Method::GET, "/metrics/prometheus", prometheus)
-        .add(look, Method::GET, "/status", get_status::<C>)
-        .add(look, Method::GET, "/controller", get_controller::<C>)
-        .add(signal, Method::PUT, "/signal", put_signal::<C>)
-        .add(change, Method::PUT, "/rate", put_rate::<C>)
-        .add(change, Method::PUT, "/hold", put_hold::<C>)
-        .add(change, Method::DELETE, "/hold", delete_hold::<C>)
-        .add(change, Method::PUT, "/controller", put_controller::<C>)
-        .add(change, Method::PUT, "/targets", put_targets::<C>)
-        .add(change, Method::PUT, "/headers", put_headers::<C>)
-        .add(change, Method::POST, "/stop", post_stop::<C>)
+        .add(metrics, route!(get_metrics::<C>))
+        .add(metrics, route!(get_metrics_prometheus::<C>))
+        .add(look, route!(get_status::<C>))
+        .add(look, route!(get_controller::<C>))
+        .add(signal, route!(put_signal::<C>))
+        .add(change, route!(put_rate::<C>))
+        .add(change, route!(put_hold::<C>))
+        .add(change, route!(delete_hold::<C>))
+        .add(change, route!(put_controller::<C>))
+        .add(change, route!(put_targets::<C>))
+        .add(change, route!(put_headers::<C>))
+        .add(change, route!(post_stop::<C>))
 }
 
 type Answer<T> = Result<Json<T>, Refused>;
@@ -132,6 +113,7 @@ fn success() -> Answer<ApiResponse> {
     Ok(Json(ApiResponse::success()))
 }
 
+/// The state of the test, and its most important numbers.
 #[utoipa::path(get, path = "/status",
     responses((status = 200, body = TestStatus)),
     tag = "control")]
@@ -139,10 +121,11 @@ async fn get_status<C: Controls>(State(controls): State<C>) -> Json<TestStatus> 
     Json(controls.status())
 }
 
+/// All numbers, as of the latest control interval.
 #[utoipa::path(get, path = "/metrics",
     responses(
-        (status = 200, body = MetricsView),
-        (status = 200, body = ApiResponse, description = "No metrics yet"),
+        (status = 200, body = MetricsView,
+         description = "Or, before there are any: `{\"ok\": false, \"error\": \"no metrics yet\"}`"),
     ),
     tag = "control")]
 async fn get_metrics<C: Controls>(State(controls): State<C>) -> Response {
@@ -152,8 +135,9 @@ async fn get_metrics<C: Controls>(State(controls): State<C>) -> Response {
     }
 }
 
+/// The same for Prometheus.
 #[utoipa::path(get, path = "/metrics/prometheus",
-    responses((status = 200, description = "Prometheus text exposition format")),
+    responses((status = 200, body = String, content_type = "text/plain")),
     tag = "control")]
 async fn get_metrics_prometheus<C: Controls>(State(controls): State<C>) -> impl IntoResponse {
     let format = "text/plain; version=0.0.4; charset=utf-8";
@@ -182,6 +166,7 @@ async fn put_rate<C: Controls>(
     success()
 }
 
+/// Hold the rate, whatever the controller wants. 0 pauses the load.
 #[utoipa::path(put, path = "/hold",
     request_body = UpdateRateRequest,
     responses(
@@ -200,6 +185,7 @@ async fn put_hold<C: Controls>(
     Ok(Json(HoldResponse::held_at(rps)))
 }
 
+/// Leave the rate to the controller again.
 #[utoipa::path(delete, path = "/hold",
     responses((status = 200, body = ReleaseResponse), (status = 409, body = ApiResponse)),
     tag = "control")]
@@ -209,9 +195,10 @@ async fn delete_hold<C: Controls>(State(controls): State<C>) -> Answer<ReleaseRe
     Ok(Json(ReleaseResponse::resumed()))
 }
 
+/// The rate controller, and what can be changed about it.
 #[utoipa::path(get, path = "/controller",
     responses(
-        (status = 200, description = "Controller state"),
+        (status = 200, body = ControllerView),
         (status = 409, body = ApiResponse),
         (status = 500, body = ApiResponse),
     ),
@@ -221,6 +208,7 @@ async fn get_controller<C: Controls>(State(controls): State<C>) -> Answer<Contro
     ask(&controls, Purpose::Look, command).await.map(Json)
 }
 
+/// Change the rate controller. `GET /controller` has the actions and their fields.
 #[utoipa::path(put, path = "/controller",
     request_body = UpdateControllerRequest,
     responses(
@@ -284,6 +272,7 @@ async fn ask<T>(
     ))
 }
 
+/// Replace all targets.
 #[utoipa::path(put, path = "/targets",
     request_body = UpdateTargetsRequest,
     responses(
@@ -318,6 +307,7 @@ async fn resolve(protocol: Protocol, targets: Vec<String>) -> Result<Targets, Re
         .map_err(Refused::invalid)
 }
 
+/// Replace all headers of the requests.
 #[utoipa::path(put, path = "/headers",
     request_body = UpdateMetadataRequest,
     responses(
@@ -337,6 +327,7 @@ async fn put_headers<C: Controls>(
     success()
 }
 
+/// Give the rate controller the value of an external signal.
 #[utoipa::path(put, path = "/signal",
     request_body = PushSignalRequest,
     responses(

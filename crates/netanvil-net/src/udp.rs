@@ -242,6 +242,28 @@ mod tests {
         assert!(avoided < 30, "{avoided}");
     }
 
+    /// It is free when this thread looks at the clock again.
+    #[compio::test]
+    async fn a_socket_in_time_counts_even_if_it_is_noticed_late() {
+        let loss_timeout = Duration::from_millis(2);
+        let sockets = Rc::new(UdpSockets::new(Default::default(), 1, loss_timeout));
+        let target = "127.0.0.1:9".parse().unwrap();
+        // Each time, the choice could be right by accident.
+        for _ in 0..30 {
+            let attempt = Attempt::start();
+            let lease = sockets.acquire(target, &attempt).await.unwrap();
+            let held_up = compio::runtime::spawn(async move {
+                std::thread::sleep(Duration::from_millis(6));
+                lease.release();
+            });
+            let attempt = Attempt::start();
+            attempt.wait().set_timeout(Duration::from_secs(5));
+            let second = sockets.acquire(target, &attempt).await;
+            assert!(second.is_ok(), "{:?}", second.err());
+            held_up.await.unwrap();
+        }
+    }
+
     #[compio::test]
     async fn a_closed_socket_is_noted() {
         let sockets = UdpSockets::new(Default::default(), 0, Duration::from_secs(1));

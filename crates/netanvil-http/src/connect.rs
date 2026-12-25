@@ -256,6 +256,31 @@ mod tests {
         assert_eq!(choose(DnsMode::PreferV6), "::1 ::2 1.1.1.1 2.2.2.2");
     }
 
+    /// The connection is there when this thread looks at the clock again.
+    #[compio::test]
+    async fn a_connection_in_time_counts_even_if_it_is_noticed_late() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = HttpConfig {
+            connect_timeout: Duration::from_millis(5),
+            ..Default::default()
+        };
+        let connector = Connector::new(config.into(), None, None, Rc::default());
+        let endpoint = Endpoint {
+            https: false,
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        // Each time, the choice could be right by accident.
+        for _ in 0..30 {
+            let held_up = compio::runtime::spawn(async {
+                std::thread::sleep(Duration::from_millis(10));
+            });
+            let progress = Progress::new(Duration::from_secs(5));
+            connector.connect(&endpoint, &progress).await.unwrap();
+            held_up.await.unwrap();
+        }
+    }
+
     #[compio::test]
     async fn the_next_address_is_tried_if_one_refuses() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -347,8 +347,8 @@ fn a_pause_is_not_called_silent_while_something_is_sent() {
         for figures in [&mut now.figures, &mut now.nodes[0].figures] {
             (figures.asked, figures.sent, figures.done) = (Some(0.0), Some(sent), Some(sent));
             (figures.in_flight, figures.waiting) = (Some(waiting + 5), Some(waiting));
-            figures.busy_connections = Some(5).filter(|_| waiting > 0);
-            figures.service.p99 = Some(4_000.0).filter(|_| sent > 0.0);
+            figures.busy_connections = (waiting > 0).then_some(5);
+            figures.service.p99 = (sent > 0.0).then_some(4_000.0);
             figures.failed = Some([].into_iter().collect());
         }
         app.clock += Duration::from_secs(3);

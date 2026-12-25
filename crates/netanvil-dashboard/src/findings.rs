@@ -868,8 +868,8 @@ impl Seen<'_> {
                     ),
                 },
             )
-        } else if let Some(part) = self.answers_only {
-            let part = fmt::part(part);
+        } else {
+            let part = fmt::part(self.answers_only?);
             let much =
                 format!("More and more requests wait: the target gets more than it can {answer}");
             (
@@ -879,8 +879,6 @@ impl Seen<'_> {
                     None => format!("{much}, or there are too few {several} for the rate."),
                 },
             )
-        } else {
-            return None;
         };
         Some(self.problem(Side::Target, Word::Slow, text, &advice))
     }

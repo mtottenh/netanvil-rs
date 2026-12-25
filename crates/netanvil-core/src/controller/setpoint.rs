@@ -748,6 +748,19 @@ impl SetpointConstraint {
         RateRequest::Cut((1.0 / raw).clamp(strongest, gentlest))
     }
 
+    /// Too many requests got no answer in earlier windows, and it is not known yet
+    /// whether that goes on. The control law has already reacted to these windows.
+    /// Doing so again would integrate one event for as long as it takes to be sure
+    /// that it is over, which is the longer the lower the rate. But the error is not
+    /// positive either, so the rate must not grow.
+    fn wait_for_news(&mut self, ctx: &EvalContext) -> Evaluation {
+        // The next error does not apply to the time until now.
+        if let Some((at, _)) = &mut self.last_error {
+            *at = ctx.now;
+        }
+        Evaluation::hold_without_data(self.last_severity)
+    }
+
     fn pid(&mut self, ctx: &EvalContext, ratio: f64) -> RateRequest {
         // Set by configuration, or whenever tuning ends.
         let Some(gains) = self.gains else {
@@ -792,7 +805,16 @@ impl Constraint for SetpointConstraint {
     fn evaluate(&mut self, ctx: &EvalContext) -> Evaluation {
         self.proposal = None;
         self.now = ctx.now;
-        let raw = match self.source.read(ctx, None) {
+        let mut reading = self.source.read(ctx, None);
+        // The tuning has a way of its own to handle outages.
+        let news = self.source.old_news();
+        if let Some(news) = news.filter(|_| matches!(self.mode, Mode::Tuned)) {
+            match news.without {
+                Some(value) => reading = Reading::Value(value),
+                None => return self.wait_for_news(ctx),
+            }
+        }
+        let raw = match reading {
             Reading::Value(value) => {
                 self.last_value = value;
                 // Bound the value to where the error saturates anyway.

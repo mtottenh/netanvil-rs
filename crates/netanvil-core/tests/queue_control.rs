@@ -450,6 +450,84 @@ fn drops_in_a_short_pause_do_not_stop_a_setpoint() {
     }
 }
 
+/// Only a setpoint of 100 ms, without the constraint for timeouts.
+fn setpoint_alone(gains: &Value, max: f64) -> Value {
+    let p99 = setpoint(json!("LatencyP99"), 100.0, gains.clone());
+    adaptive(1.0, max, 50.0, json!([p99]), json!({}))
+}
+
+/// 0.5 s without answers are less than 1% of a minute, and 1.7% of 30 s, but only
+/// the first 0.2 s of them cause timeouts.
+#[test]
+fn timeouts_in_short_pauses_do_not_add_up() {
+    let high = json!({ "kp": 0.1, "ki": 0.05 });
+    let low = json!({ "kp": 0.05, "ki": 0.005 });
+    for gains in [high, low, json!({})] {
+        for (dt, every) in [(1.0, 30.0), (1.0, 60.0), (3.0, 30.0), (3.0, 60.0)] {
+            if gains == json!({}) && every == 30.0 {
+                // The tuning takes each pause for an overshoot and waits after it.
+                continue;
+            }
+            for seed in 1..=3 {
+                let mut queue = pausing(seed, 0.0, 0.0);
+                let offset = seed as f64 * 0.37;
+                queue.servers = Box::new(move |t| match (t + offset) % every < 0.5 {
+                    true => 0.0,
+                    false => 1000.0,
+                });
+                queue.timeout_s = 0.3;
+                let mut sim = Loop::new(setpoint_alone(&gains, 50.0), dt, 1200.0);
+                let result = run(&mut sim, &mut queue, 1200.0);
+                let case = format!("{gains}, interval {dt} s, every {every} s, seed {seed}");
+                assert_between(&case, mean(after(&result, 600.0)), 48.0, 50.0);
+            }
+        }
+    }
+}
+
+/// There is not one in every window at a low rate, and the latency of the others is
+/// far below the target.
+#[test]
+fn a_few_percent_of_timeouts_all_the_time_keep_the_rate_low() {
+    for (lost, most) in [(0.03, 10.0), (0.1, 4.0)] {
+        for dt in [1.0, 3.0] {
+            for seed in 1..=3 {
+                let mut queue = pausing(seed, 0.0, 0.0);
+                queue.timeout_s = 0.3;
+                queue.lost = Box::new(move |_| lost);
+                let gains = json!({ "kp": 0.1, "ki": 0.05 });
+                let mut sim = Loop::new(setpoint_alone(&gains, 1000.0), dt, 3600.0);
+                let result = run(&mut sim, &mut queue, 3600.0);
+                let case = format!("{lost}, interval {dt} s, seed {seed}");
+                let late = after(&result, 300.0);
+                assert_between(&case, mean(late), 1.0, most);
+                assert!(peak(late) < 4.0 * most, "{case}: {}", peak(late));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_setpoint_follows_an_outage_down_and_its_end_up() {
+    let gains = json!({ "kp": 0.1, "ki": 0.05 });
+    for (dt, timeout) in [(1.0, 0.3), (3.0, 0.3), (1.0, 10.0), (3.0, 10.0)] {
+        let mut queue = pausing(1, 0.0, 0.0);
+        queue.timeout_s = timeout;
+        queue.lost = during(300.0, 900.0, 1.0, 0.0);
+        let mut sim = Loop::new(setpoint_alone(&gains, 50.0), dt, 1200.0);
+        let result = run(&mut sim, &mut queue, 1200.0);
+        let case = format!("interval {dt} s, timeout {timeout} s");
+        assert_eq!(
+            peak(&result[(400.0 / dt) as usize..(900.0 / dt) as usize]),
+            1.0,
+            "{case}"
+        );
+        let back = after(&result, 900.0).iter().find(|s| s.1 > 25.0);
+        let waited = back.map_or(f64::MAX, |s| s.0 - 900.0);
+        assert!(waited < 180.0, "{case}: {waited} s");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Limits
 // ---------------------------------------------------------------------------

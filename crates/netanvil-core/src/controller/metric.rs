@@ -46,6 +46,27 @@ struct Failures {
     evidence: Evidence,
     /// Requests without service, to tell whether they are the majority.
     majority: Evidence,
+    old_news: Option<OldNews>,
+}
+
+/// The value that was read last is infinite, but only because of what earlier
+/// windows have shown: too many requests got no answer.
+#[derive(Clone, Copy)]
+pub struct OldNews {
+    /// The value without them, if so many requests were answered since that this
+    /// cannot have gone on. `None` as long as that is not known.
+    pub without: Option<f64>,
+}
+
+/// Whether too many requests fail, from the best answer to the worst.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Exceeds {
+    No,
+    /// They did, and as many as now would hardly have succeeded if they still did.
+    Before,
+    /// They did, and it need not be over.
+    Recently,
+    Now,
 }
 
 impl Failures {
@@ -83,6 +104,11 @@ impl MetricSource {
     /// Somebody else decides on the rate from now on.
     pub fn pause(&mut self) {
         self.wrong_way.pause();
+    }
+
+    /// Whether the value that was read last only repeats what was known before.
+    pub fn old_news(&self) -> Option<OldNews> {
+        self.failures.old_news
     }
 
     /// The rate was reduced: failures counted so far belong to the old rate.
@@ -262,7 +288,15 @@ fn latency_ms(
     let answered = s.total_requests.saturating_sub(s.total_errors);
     let involved = |requests: u64| requests.saturating_sub(s.not_issued_count);
     let exceeds = |evidence: &mut Evidence, failed: u64, total: u64, limit: f64| {
-        total > 0 && evidence.judge(ctx.now, failed as f64, total as f64, limit) > limit
+        if total == 0 || evidence.judge(ctx.now, failed as f64, total as f64, limit) <= limit {
+            Exceeds::No
+        } else if failed > 0 {
+            Exceeds::Now
+        } else if evidence.is_over(limit) {
+            Exceeds::Before
+        } else {
+            Exceeds::Recently
+        }
     };
     // Both keep their history up to date.
     let most = exceeds(
@@ -278,10 +312,15 @@ fn latency_ms(
         // Exactly as many as this are allowed, however it is rounded.
         1.0 - quantile + 1e-12,
     );
-    if most || tail {
-        return Some(f64::INFINITY);
+    let of_window = of_all_ns.map(|ns| ns as f64 / 1e6);
+    failures.old_news = None;
+    match most.max(tail) {
+        Exceeds::No => return of_window,
+        Exceeds::Before => failures.old_news = Some(OldNews { without: of_window }),
+        Exceeds::Recently => failures.old_news = Some(OldNews { without: None }),
+        Exceeds::Now => {}
     }
-    of_all_ns.map(|ns| ns as f64 / 1e6)
+    Some(f64::INFINITY)
 }
 
 #[cfg(test)]

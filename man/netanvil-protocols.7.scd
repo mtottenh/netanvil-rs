@@ -512,8 +512,8 @@ TCP targets support pluggable framing:
 
 *--max-response-bytes* _N_
 	For *length-prefix* and *delimiter*: a longer response is an error.
-	Default: _134217728_ (128 MiB). Responses are discarded while they arrive,
-	so long ones take no memory. The limit finds servers that use another
+	Default: _134217728_. That is 128 MiB. Responses are discarded while they
+	arrive, so long ones take no memory. The limit finds servers that use another
 	framing: text taken for a 4-byte length is longer than the default.
 
 # BYTES SENT AND RECEIVED

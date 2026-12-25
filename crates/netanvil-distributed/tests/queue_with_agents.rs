@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
 use netanvil_distributed::{
-    CancelResult, LeaderMetricsState, NotSent, QueueConfig, ResultStore, TestId, TestInfo,
-    TestQueue, TestStatus,
+    CancelResult, DistributedCoordinator, HttpNodeClient, LeaderMetricsState, NodeClient, NotSent,
+    QueueConfig, ResultStore, TestId, TestInfo, TestQueue, TestStatus,
 };
-use netanvil_serve::{Caller, Kind, Port};
+use netanvil_proto::cluster::TestRef;
+use netanvil_serve::{Caller, ClientTls, Kind, Port};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
     MetricsSource, PluginConfig, PluginType, RateConfig, ResponseSignalConfig, SubmissionPolicy,
@@ -60,12 +61,12 @@ fn run_scheduler(queue: &TestQueue, agents: &[&str]) {
 }
 
 fn queue_config(agents: &[&str]) -> QueueConfig {
+    let tls = testing::client(Kind::Leader, Kind::Agent);
     QueueConfig {
         workers: agents.iter().map(|a| a.to_string()).collect(),
-        credentials: testing::client(Kind::Leader, Kind::Agent),
+        tls: tls.clone(),
         external_metrics: None,
-        agents: Arc::new(Mutex::new(Vec::new())),
-        leader_metrics: LeaderMetricsState::new(),
+        leader_metrics: LeaderMetricsState::new(tls),
     }
 }
 
@@ -78,7 +79,16 @@ fn run_until_killed(
     tokio::sync::oneshot::Sender<()>,
     std::thread::JoinHandle<()>,
 ) {
-    let config = queue_config(agents);
+    run_config_until_killed(queue, queue_config(agents))
+}
+
+fn run_config_until_killed(
+    queue: &TestQueue,
+    config: QueueConfig,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
     let (kill, killed) = tokio::sync::oneshot::channel();
     let scheduler = queue.clone();
     let thread = std::thread::spawn(move || {
@@ -131,7 +141,7 @@ fn steps(steps: &[(u64, f64)]) -> RateConfig {
 /// Somebody else with the certificate of a leader.
 fn another_client() -> reqwest::Client {
     let certificate = testing::client(Kind::Leader, Kind::Agent);
-    let client = reqwest::Client::builder().use_preconfigured_tls((*certificate.tls).clone());
+    let client = reqwest::Client::builder().use_preconfigured_tls((*certificate.config()).clone());
     client.no_proxy().build().unwrap()
 }
 
@@ -1068,4 +1078,134 @@ fn a_cancelled_test_takes_no_changes_from_then_on() {
             done = tokio::time::timeout(Duration::from_secs(20), client) => done.unwrap(),
         }
     });
+}
+
+/// Whoever can use an agent also finds out the IDs of the tests there. An agent only takes
+/// the same one twice if there was another one in between.
+#[test]
+fn the_id_of_a_test_does_not_hide_that_somebody_else_uses_an_agent() {
+    let _alone = alone();
+    let server = recording::http();
+    let agent = start_agent(1);
+    let queue = start_leader(&[&agent]);
+    let run = || {
+        let id = queue.enqueue(submitted(&server), &operator()).unwrap();
+        let info = wait_for(&queue, &id);
+        assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+        let mut agents = queue.get_result(&id).unwrap().agents.unwrap();
+        let mut warnings = agents.remove(0).figures.warnings;
+        warnings.retain(|warning| warning.contains("last used"));
+        warnings
+    };
+    assert_eq!(run(), Vec::<String>::new());
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let client = || HttpNodeClient::new(testing::client(Kind::Leader, Kind::Agent)).unwrap();
+    let known = runtime.block_on(client().describe(&agent)).unwrap();
+    let known = known.last_uses[0].test.clone().unwrap();
+    let another = TestRef {
+        test_id: "another".into(),
+        ..known.clone()
+    };
+    for test in [&another, &known] {
+        let config = TestConfig {
+            duration: Duration::from_secs(1),
+            ..config(&server, RateConfig::Static { rps: 20.0 })
+        };
+        let addrs = vec![agent.clone()];
+        let mut thief = DistributedCoordinator::new(client(), addrs, config, test.clone());
+        let result = runtime.block_on(thief.run()).unwrap();
+        assert_eq!(result.error, None);
+    }
+    let [warning] = &run()[..] else {
+        panic!("nobody has noticed the test {}", known.test_id);
+    };
+    let expected = format!("test {} of leader", known.test_id);
+    assert!(warning.contains(&expected), "{warning}");
+    assert_eq!(run(), Vec::<String>::new());
+}
+
+/// Somebody has a copy of the key of this leader. To the agent they are the same, but not
+/// to the leader. Whether it runs at that time or not makes no difference.
+#[test]
+fn a_leader_notices_that_somebody_else_uses_its_certificate() {
+    let _alone = alone();
+    let server = recording::http();
+    let (agent, dir) = (start_agent(1), tempfile::tempdir().unwrap());
+    let thief = open_queue(&dir.path().join("thief"));
+    run_scheduler(&thief, &[&agent]);
+    let run = |queue: &TestQueue| {
+        let id = queue.enqueue(submitted(&server), &operator()).unwrap();
+        let info = wait_for(queue, &id);
+        assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+        let mut agents = queue.get_result(&id).unwrap().agents.unwrap();
+        // Others are about the limits of the machine.
+        let mut warnings = agents.remove(0).figures.warnings;
+        warnings.retain(|warning| warning.contains("last used"));
+        (id, warnings)
+    };
+    let open = || {
+        let config = queue_config(&[&agent]);
+        (
+            open_queue(dir.path()),
+            config.leader_metrics.clone(),
+            config,
+        )
+    };
+    let assert_about = |warnings: &[String], test: &TestId| {
+        let [warning] = warnings else {
+            panic!("{warnings:?}");
+        };
+        for part in [
+            "from 127.0.0.1",
+            &format!("test {test} of leader"),
+            "which did not start that test at that time",
+        ] {
+            assert!(warning.contains(part), "{part}: {warning}");
+        }
+    };
+
+    let (queue, metrics, config) = open();
+    let (kill, daemon) = run_config_until_killed(&queue, config);
+    let uses = |metrics: &LeaderMetricsState| {
+        let agents = metrics.agents().lock().unwrap();
+        agents.iter().map(|agent| agent.unknown_uses).sum::<u64>()
+    };
+    let (_, first) = run(&queue);
+    // Its own tests are no reason for a warning.
+    let (_, second) = run(&queue);
+    assert_eq!([first, second].concat(), Vec::<String>::new());
+    assert_eq!(uses(&metrics), 0);
+    let (stolen, _) = run(&thief);
+    let (_, warnings) = run(&queue);
+    assert_about(&warnings, &stolen);
+    assert_eq!(uses(&metrics), 1);
+    // Once is enough.
+    assert_eq!(run(&queue).1, Vec::<String>::new());
+    assert_eq!(uses(&metrics), 1);
+
+    kill.send(()).unwrap();
+    daemon.join().unwrap();
+    drop(queue);
+    let look = || {
+        let (queue, metrics, config) = open();
+        let (kill, daemon) = run_config_until_killed(&queue, config);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let found = loop {
+            assert!(Instant::now() < deadline, "the agent does not answer");
+            if let [agent] = &metrics.agents().lock().unwrap()[..] {
+                let warnings: Vec<String> = agent.warnings().cloned().collect();
+                break (warnings, agent.unknown_uses);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        kill.send(()).unwrap();
+        daemon.join().unwrap();
+        found
+    };
+    assert_eq!(look(), (vec![], 0));
+    let (stolen, _) = run(&thief);
+    let (warnings, uses) = look();
+    assert_about(&warnings, &stolen);
+    assert_eq!(uses, 1);
 }

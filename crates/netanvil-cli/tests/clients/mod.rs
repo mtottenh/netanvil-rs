@@ -14,6 +14,7 @@ pub fn https(files: &Files) -> Client {
         .no_proxy()
         .add_root_certificate(Certificate::from_pem(&read(&files.trusted)).unwrap())
         .identity(Identity::from_pem(&own).unwrap())
+        .tls_info(true)
         .timeout(Duration::from_secs(60))
         .build()
         .unwrap()

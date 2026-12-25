@@ -8,7 +8,9 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use netanvil_core::WorkerCommand;
 use netanvil_proto::*;
-use netanvil_serve::{route, About, ApiResponse, JsonBody, Permission, Refused, Routes};
+use netanvil_serve::{
+    route, About, ApiResponse, JsonBody, OwnCertificate, Permission, Refused, Routes,
+};
 use netanvil_types::target::Targets;
 use netanvil_types::{check_headers, ControllerView, HoldCommand, Protocol};
 use serde_json::Value;
@@ -138,8 +140,11 @@ async fn get_metrics<C: Controls>(State(controls): State<C>) -> Response {
 #[utoipa::path(get, path = "/metrics/prometheus",
     responses((status = 200, body = String, content_type = "text/plain")),
     tag = "control")]
-async fn get_metrics_prometheus<C: Controls>(State(controls): State<C>) -> impl IntoResponse {
-    let body = controls.shown().prometheus();
+async fn get_metrics_prometheus<C: Controls>(
+    State(controls): State<C>,
+    own: OwnCertificate,
+) -> impl IntoResponse {
+    let body = controls.shown().prometheus() + &own.exposition(&[]);
     ([(header::CONTENT_TYPE, prometheus::CONTENT_TYPE)], body)
 }
 

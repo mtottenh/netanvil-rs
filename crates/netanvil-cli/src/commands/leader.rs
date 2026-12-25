@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
@@ -8,7 +8,7 @@ use anyhow::{anyhow, Context};
 use netanvil_distributed::{
     CancelResult, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue, TestStatus,
 };
-use netanvil_serve::{Access, Credentials, Port};
+use netanvil_serve::{Access, ClientTls, Port};
 use netanvil_types::TestConfig;
 
 use crate::access::{self, Certificates, ClusterFiles};
@@ -26,7 +26,7 @@ pub fn run(
     let summary = config.summary();
     let Checked {
         config,
-        credentials,
+        tls,
         metrics,
     } = check(config, certs, files, metrics_port)?;
 
@@ -43,7 +43,7 @@ pub fn run(
 
     // --- Run through the same TestQueue/scheduler path as daemon mode ---
 
-    let leader_metrics = LeaderMetricsState::new();
+    let leader_metrics = LeaderMetricsState::new(tls.clone());
 
     // Single tokio runtime for scheduler + optional metrics + progress polling.
     // Agents end the test if they do not hear from here for too long.
@@ -70,10 +70,9 @@ pub fn run(
     let scheduler_queue = queue.clone();
     let queue_config = QueueConfig {
         workers,
-        credentials,
+        tls,
         // The test has its own.
         external_metrics: None,
-        agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: leader_metrics.clone(),
     };
 
@@ -173,7 +172,7 @@ pub fn run(
 pub(crate) struct Checked {
     pub config: TestConfig,
     /// Of the leader.
-    pub credentials: Credentials,
+    pub tls: Arc<dyn ClientTls>,
     /// Where to offer metrics, if anybody wants them.
     pub metrics: Option<(u16, Access)>,
 }
@@ -192,7 +191,7 @@ pub(crate) fn check(
     let certificates = || {
         access::refuse_tokens(&[access::AGENT_TOKEN, access::METRICS_TOKEN])?;
         let certificates = Certificates::new(certs)?;
-        let credentials = certificates.leader(files)?;
+        let tls = certificates.leader(files)?;
         let metrics = match metrics_port {
             Some(port) => {
                 let what = "the metrics of the leader (--metrics-port)";
@@ -200,12 +199,12 @@ pub(crate) fn check(
             }
             None => None,
         };
-        anyhow::Ok((credentials, metrics))
+        anyhow::Ok((tls, metrics))
     };
-    let (credentials, metrics) = certificates().map_err(Failure::usage)?;
+    let (tls, metrics) = certificates().map_err(Failure::usage)?;
     Ok(Checked {
         config,
-        credentials,
+        tls,
         metrics,
     })
 }

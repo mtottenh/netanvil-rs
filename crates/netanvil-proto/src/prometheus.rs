@@ -1,7 +1,8 @@
 //! A running test in the text format of Prometheus.
 //!
 //! This is the only place that writes it, so a test, an agent and a leader export the
-//! same names. They have the base units that Prometheus asks for, unlike the JSON.
+//! same names. They have the base units that Prometheus asks for, unlike the JSON. When its
+//! own certificates end is added by the service that shows them.
 
 use std::fmt::{Display, Write};
 
@@ -41,6 +42,23 @@ pub fn write(view: Option<&LiveView>, node_id: Option<&str>) -> String {
             out.family(name, kind, None, [(&[][..], Some(value))]);
         }
     }
+    out.text
+}
+
+/// How often somebody else has used each agent in the name of its leader, by the ID of the
+/// agent. That is known without a test, too.
+pub fn write_uses<'a>(agents: impl Iterator<Item = (&'a str, u64)>) -> String {
+    let mut out = Writer {
+        text: String::new(),
+        labels: Vec::new(),
+    };
+    let agents = agents.map(|(id, uses)| ([("node_id", id)], Some(uses)));
+    out.family(
+        "netanvil_node_unknown_uses_total",
+        "counter",
+        Some("How often somebody else has used the agent in the name of this leader."),
+        flat(&agents.collect::<Vec<_>>()),
+    );
     out.text
 }
 
@@ -392,6 +410,12 @@ impl Writer<'_> {
             Some("Latency of the successful requests of the latest window, by agent."),
             p99.iter().map(|(labels, value)| (&labels[..], *value)),
         );
+        self.family(
+            "netanvil_node_certificate_end_timestamp_seconds",
+            "gauge",
+            Some("When the certificate of the agent ends."),
+            flat(&each(agents, |agent| agent.certificate_until)),
+        );
         self.labels = labels;
     }
 
@@ -539,6 +563,7 @@ mod tests {
             id: id.into(),
             active: window.is_some(),
             total_requests: 50,
+            certificate_until: window.is_some().then_some(2_000_000_000),
             window,
             ..Default::default()
         };
@@ -638,6 +663,7 @@ mod tests {
                 "netanvil_node_active{node_id=\"a\"} 0",
                 "netanvil_node_requests_total{node_id=\"a\"} 50",
                 "netanvil_node_requests_per_second{node_id=\"a\"} 0",
+                "netanvil_node_certificate_end_timestamp_seconds{node_id=\"a\"} 2000000000",
                 "netanvil_latency_seconds_count 90",
             ],
         );

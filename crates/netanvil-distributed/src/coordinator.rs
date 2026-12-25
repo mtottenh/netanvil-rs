@@ -20,14 +20,14 @@ use netanvil_core::TraceFile;
 use netanvil_metrics::histogram::quantile_ns;
 use netanvil_metrics::{LatencyBuckets, LatencyHistograms};
 use netanvil_proto::cluster::{
-    heartbeats_per_interval, lease_for, Counts, NodeResult, PrepareRequest, RateRequest,
-    RefusalCode, ReportRequest, StartRequest, StopRequest, Tally, TestPhase, TestRef, TestReport,
-    TestRequest, WindowReport, PROTOCOL_VERSION, RELEASE,
+    heartbeats_per_interval, lease_for, Counts, LastUse, NodeResult, PrepareAnswer, PrepareRequest,
+    RateRequest, RefusalCode, ReportRequest, StartRequest, StopRequest, Tally, TestPhase, TestRef,
+    TestReport, TestRequest, WindowReport, PROTOCOL_VERSION, RELEASE,
 };
 use netanvil_proto::live::{AgentWindow, LiveAgent, NodePart, Window};
 use netanvil_proto::result::{AgentSection, Figures, SaturationSection, Totals};
 use netanvil_proto::{LiveView, ResultDocument, LEADER_START_TIMEOUT};
-use netanvil_serve::Name;
+use netanvil_serve::{unix_seconds, Name};
 use netanvil_types::text::printable;
 use netanvil_types::{
     ControllerView, Criterion, FailureKind, HoldCommand, Measured, MetricsSummary, NetAnvilError,
@@ -37,8 +37,12 @@ use netanvil_types::{
 
 use tokio::time::Instant;
 
+use crate::agents::{
+    look_at, share_lists, update, within, AgentStatus, Memory, NoMemory, LOOK_AGAIN,
+    REQUEST_TIMEOUT,
+};
 use crate::allocation::{allocate, divide, Capacity};
-use crate::client::{NodeClient, NodeError};
+use crate::client::{AgentCertificate, NodeClient, NodeError};
 use crate::node_window::NodeWindows;
 use crate::result_store::CANCELLED;
 
@@ -48,8 +52,6 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// agents on a slow link, whatever the control interval. The load of an agent
 /// that does not answer is redistributed later by this much at most, per round.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
-/// Limit for requests before and after an agent has a lease.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long agents may take to finish an earlier test of this leader.
 const EARLIER_TEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Time between two looks at an agent that is getting ready or finishing.
@@ -97,21 +99,6 @@ pub enum LeaderCommand {
     DescribeController {
         reply: flume::Sender<std::result::Result<ControllerView, String>>,
     },
-}
-
-/// An agent as the leader last saw it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentStatus {
-    /// The address if the agent has never answered.
-    pub id: NodeId,
-    /// Where the leader reaches the agent.
-    pub addr: String,
-    /// The name in the certificate that it has shown there.
-    pub certificate: Option<Name>,
-    pub cores: usize,
-    /// `None` if it does not answer.
-    pub state: Option<NodeState>,
-    pub last_seen: Option<SystemTime>,
 }
 
 /// Result of a distributed test.
@@ -169,7 +156,8 @@ pub struct NodeOutcome {
     pub certificate: Option<Name>,
     pub status: NodeStatus,
     pub error: Option<String>,
-    /// Limits of its machine that may have influenced the test.
+    /// Limits of its machine that may have influenced the test, and whether somebody else
+    /// has used it in the name of this leader before.
     pub warnings: Vec<String>,
     pub target_rps: f64,
     /// From the agent's last report if it could not deliver its result.
@@ -209,7 +197,7 @@ pub enum NodeStatus {
 struct Node {
     id: NodeId,
     addr: String,
-    certificate: Option<Name>,
+    certificate: Option<AgentCertificate>,
     cores: usize,
     workers: usize,
     /// Its place among the agents, known when all are ready.
@@ -218,13 +206,14 @@ struct Node {
     phase: Option<TestPhase>,
     /// Whether the agent has confirmed that it got the test.
     accepted: bool,
+    used: Used,
     /// Without a report for longer than its lease. By then it has stopped
     /// sending. Or it could not be told to end the test at once.
     lost: bool,
     error: Option<String>,
     /// The error is one of the configuration.
     invalid: bool,
-    /// What it said about its machine. Logged already.
+    /// See [`NodeOutcome::warnings`]. Logged already.
     warnings: Vec<String>,
     /// The kinds of errors that the log has a message of.
     logged_errors: Vec<FailureKind>,
@@ -245,13 +234,23 @@ struct Node {
     allowed: u64,
 }
 
+/// Whether an agent has counted the test as a use by this leader.
+enum Used {
+    No,
+    /// It was asked, and has not answered.
+    Perhaps,
+    /// With this ID.
+    As(String),
+}
+
 /// Who an agent is.
 #[derive(Clone, Copy)]
 struct Identity<'a> {
     /// What it calls itself. That proves nothing.
     id: &'a NodeId,
     addr: &'a str,
-    certificate: Option<&'a Name>,
+    /// That of its certificate.
+    name: Option<&'a Name>,
 }
 
 impl Identity<'_> {
@@ -262,9 +261,13 @@ impl Identity<'_> {
         // By default, this is HOST:PORT.
         let host = id.rsplit_once(':').map_or(id.as_str(), |(host, _)| host);
         let is_it = |name: &Name| [id, host].contains(&name.as_str());
-        let by_name = other.certificate.is_some_and(is_it);
-        id == other.addr || by_name && self.certificate != other.certificate
+        let by_name = other.name.is_some_and(is_it);
+        id == other.addr || by_name && self.name != other.name
     }
+}
+
+fn name_in(certificate: &Option<AgentCertificate>) -> Option<&Name> {
+    certificate.as_ref().and_then(|c| c.name.as_ref())
 }
 
 impl Node {
@@ -272,7 +275,7 @@ impl Node {
         Identity {
             id: &self.id,
             addr: &self.addr,
-            certificate: self.certificate.as_ref(),
+            name: name_in(&self.certificate),
         }
     }
 
@@ -352,7 +355,11 @@ pub struct DistributedCoordinator<C> {
     test: TestRef,
     lease: Duration,
     nodes: Vec<Node>,
+    /// What is known about each of them. In the same order while the test runs.
     agents: Arc<Mutex<Vec<AgentStatus>>>,
+    memory: Rc<dyn Memory>,
+    /// When all of them were asked for more than a test needs.
+    looked: Instant,
     /// Sequence number of the last rate that was sent.
     seq: u64,
     new_controller: Option<ControllerFactory>,
@@ -412,6 +419,8 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             lease: lease_for(config.control_interval),
             nodes: Vec::new(),
             agents: Arc::default(),
+            memory: Rc::new(NoMemory),
+            looked: Instant::now(),
             seq: 0,
             new_controller: Some(Box::new(new_controller)),
             control: ControlLoop::default(),
@@ -468,6 +477,12 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     /// Where to keep the state of the agents up to date.
     pub fn set_agents(&mut self, agents: Arc<Mutex<Vec<AgentStatus>>>) {
         self.agents = agents;
+    }
+
+    /// What this leader knows of its earlier tests. Without that, only another address
+    /// can show that somebody else uses its name.
+    pub fn set_memory(&mut self, memory: Rc<dyn Memory>) {
+        self.memory = memory;
     }
 
     /// Controls the test while [`run`](Self::run) is running.
@@ -530,49 +545,30 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         if self.addrs.is_empty() {
             return Err(NetAnvilError::Other("no agents to run the test on".into()));
         }
+        let longest = longest(&self.config);
+        let lasts = self.client.leader_lasts(longest);
+        if let Some(known) = lasts.map_err(|e| NetAnvilError::Other(format!("this leader: {e}")))? {
+            tracing::warn!("this leader: {known}");
+        }
         let (client, addrs) = (self.client.clone(), self.addrs.clone());
-        let answers = self
-            .while_obeying(join_all(addrs.iter().map(|addr| {
-                let client = client.clone();
-                async move { within(REQUEST_TIMEOUT, client.describe(addr)).await }
-            })))
-            .await;
+        let looks = self.while_obeying(look_at(&*client, &addrs)).await;
+        self.looked = Instant::now();
+        update(&self.agents, &*client, &addrs, &looks, &*self.memory);
 
         let mut problems = Vec::new();
-        let mut agents = Vec::new();
         let mut instances: Vec<(String, String)> = Vec::new();
         let mut left_behind = Vec::new();
-        for (addr, answer) in addrs.iter().zip(answers) {
+        for (addr, look) in addrs.iter().zip(looks) {
             let certificate = self.client.certificate(addr);
-            let description = match answer {
-                Ok(description) => description,
+            let description = match look {
+                Ok(look) => look.description,
                 Err(e) => {
                     problems.push(format!("{addr}: {e}"));
-                    agents.push(AgentStatus {
-                        id: NodeId(addr.clone()),
-                        addr: addr.clone(),
-                        certificate,
-                        cores: 0,
-                        state: None,
-                        last_seen: None,
-                    });
                     continue;
                 }
             };
-            agents.push(AgentStatus {
-                id: description.node.id.clone(),
-                addr: addr.clone(),
-                certificate: certificate.clone(),
-                cores: description.node.cores,
-                state: Some(description.node.state),
-                last_seen: Some(SystemTime::now()),
-            });
             if let Err(problem) = description.check_version() {
                 problems.push(format!("{addr}: {problem}"));
-                continue;
-            }
-            if let Err(problem) = description.node.id.check() {
-                problems.push(format!("{addr}: {problem}; use --node-id to change it"));
                 continue;
             }
             let same_process = instances
@@ -593,7 +589,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             let new = Identity {
                 id: &description.node.id,
                 addr,
-                certificate: certificate.as_ref(),
+                name: name_in(&certificate),
             };
             let confused = self.nodes.iter().map(Node::identity).find_map(|old| {
                 let either_way = [(new, old), (old, new)];
@@ -606,6 +602,14 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     this.addr, this.id, other.addr
                 ));
                 continue;
+            }
+            match self.client.agent_lasts(addr, longest) {
+                Ok(None) => {}
+                Ok(Some(known)) => tracing::warn!(id = %description.node.id, "{addr}: {known}"),
+                Err(problem) => {
+                    problems.push(format!("{addr}: {problem}"));
+                    continue;
+                }
             }
             instances.push((description.instance, addr.clone()));
             if let Some(test) = description.busy_with {
@@ -624,6 +628,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 placement: Placement::alone(node.cores),
                 phase: None,
                 accepted: false,
+                used: Used::No,
                 lost: false,
                 error: None,
                 invalid: false,
@@ -641,7 +646,6 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 allowed: 0,
             });
         }
-        *self.agents.lock().unwrap() = agents;
         if problems.is_empty() {
             self.end_earlier_tests(left_behind).await;
             return Ok(());
@@ -807,7 +811,25 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         workers.iter().map(request).collect()
     }
 
+    /// Give the test to all agents, and wait until each has said whether it takes it.
     async fn prepare(&mut self) -> Result<()> {
+        let addrs: Vec<String> = self.nodes.iter().map(|node| node.addr.clone()).collect();
+        let uses_before = self.memory.forget(&addrs);
+        self.offer_test().await;
+        let uses = self.nodes.iter().zip(uses_before);
+        let uses = uses.filter_map(|(node, before)| {
+            let last = match &node.used {
+                Used::No => before,
+                Used::Perhaps => None,
+                Used::As(id) => Some(id.clone()),
+            };
+            Some((node.addr.clone(), last?))
+        });
+        self.memory.remember(uses.collect());
+        self.check_everyone_takes_part()
+    }
+
+    async fn offer_test(&mut self) {
         let requests = self.prepare_requests();
         // The configuration can contain a large plugin.
         let limit = LEADER_START_TIMEOUT / 2;
@@ -818,7 +840,16 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             // Until it has refused, an agent may have got the request, and has
             // to be stopped if the test does not start.
             node.phase = Some(TestPhase::Preparing);
-            async move { (i, within(limit, client.prepare(&addr, &request)).await) }
+            node.used = Used::Perhaps;
+            async move {
+                let asked = SystemTime::now();
+                let answer = within(limit, client.prepare(&addr, &request)).await;
+                let checked = answer.and_then(|answer| match answer.check() {
+                    Ok(()) => Ok((answer, asked)),
+                    Err(problem) => Err(NodeError::NoAnswer(problem)),
+                });
+                (i, checked)
+            }
         };
         // Leaders that want the same agents ask the same one first. Whoever gets
         // it gets the others as well, instead of each getting some of them.
@@ -848,14 +879,19 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     }
                     let node = &mut self.nodes[i];
                     match answer {
-                        Ok(()) => {
+                        Ok((answer, asked)) => {
                             node.accepted = true;
                             node.reported = Instant::now();
+                            self.note_use(i, answer, asked);
                         }
                         Err(e) => {
                             if let NodeError::Refused { code, .. } = &e {
                                 node.phase = None;
                                 node.invalid |= *code == RefusalCode::Invalid;
+                                // All others are said before anything is begun.
+                                if *code != RefusalCode::Other {
+                                    node.used = Used::No;
+                                }
                             }
                             node.fail(e.to_string());
                         }
@@ -876,7 +912,22 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 deadline = Some(Instant::now() + MORE_FAILURES);
             }
         }
-        self.check_everyone_takes_part()
+    }
+
+    /// Now it is certain who has used an agent before this test. If that seems to have
+    /// been somebody else in the name of this leader, the result says so.
+    fn note_use(&mut self, i: usize, answer: PrepareAnswer, asked: SystemTime) {
+        let (own_name, node) = (self.client.name(), &mut self.nodes[i]);
+        node.used = Used::As(answer.use_id);
+        let agent = &mut self.agents.lock().unwrap()[i];
+        // This leader has not used it since it was asked who it is. So one that was not
+        // known then is not its own, unless it has no idea what its machine does.
+        let is_own = |said: &LastUse, at| {
+            let is_known = self.memory.is_own(&node.addr, said, at).is_some();
+            is_known.then_some(false)
+        };
+        agent.add_uses(answer.last_use.as_slice(), asked, own_name.as_str(), is_own);
+        node.warnings.extend(agent.about_use().cloned());
     }
 
     /// The configuration without what the leader takes care of for all agents
@@ -984,6 +1035,9 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     if self.limits.reached(&self.counts()) {
                         return End::Limit;
                     }
+                    if self.looked.elapsed() >= LOOK_AGAIN {
+                        self.share_lists().await;
+                    }
                 }
                 _ = tokio::time::sleep(change.unwrap_or_default()), if change.is_some() => {
                     let previous = self.control.rate();
@@ -991,6 +1045,26 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     self.send_rates(previous).await;
                 }
             }
+        }
+    }
+
+    /// Somebody can have revoked a certificate since the test has begun, and a test can
+    /// take days.
+    async fn share_lists(&mut self) {
+        self.looked = Instant::now();
+        let client = self.client.clone();
+        let requests = self.which(Node::is_running).into_iter().map(|i| {
+            let agent = &self.agents.lock().unwrap()[i];
+            let (addr, mut lists) = (agent.addr.clone(), agent.revocation_lists.clone());
+            let (client, test) = (client.clone(), Some(self.test.clone()));
+            async move {
+                let about = share_lists(&*client, &addr, &mut lists, test, ANSWER_TIMEOUT).await;
+                (i, lists, about)
+            }
+        });
+        let requests = join_all(requests.collect::<Vec<_>>());
+        for (i, lists, about) in self.while_obeying(requests).await {
+            self.agents.lock().unwrap()[i].set_lists(lists, about);
         }
     }
 
@@ -1171,14 +1245,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             End::Stop | End::Limit => now,
             End::TimeUp => now + self.straggler_grace,
         };
-        // The threads of an agent may be busy with a plugin for that long.
-        let plugin = self.config.plugin.as_ref();
-        let plugin_step = plugin.map_or(Duration::ZERO, |p| p.limits.longest_step());
-        let deadline = stop_at
-            + self.config.effective_drain_timeout()
-            + self.lease
-            + plugin_step
-            + FINISH_MARGIN;
+        let deadline = stop_at + time_to_finish(&self.config);
         let mut confirm_by = None;
         while self.nodes.iter().any(Node::is_open) {
             let now = Instant::now();
@@ -1323,7 +1390,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             .map(|node| NodeOutcome {
                 id: node.id.clone(),
                 addr: node.addr.clone(),
-                certificate: node.certificate.clone(),
+                certificate: name_in(&node.certificate).cloned(),
                 status: match (&node.error, node.lost) {
                     (_, true) => NodeStatus::Lost,
                     (Some(_), false) => NodeStatus::Failed,
@@ -1578,22 +1645,15 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
 
     fn publish_agents(&self) {
         let mut agents = self.agents.lock().unwrap();
-        *agents = self
-            .nodes
-            .iter()
-            .map(|node| AgentStatus {
-                id: node.id.clone(),
-                addr: node.addr.clone(),
-                certificate: node.certificate.clone(),
-                cores: node.cores,
-                state: match (node.lost, node.is_open()) {
-                    (true, _) => None,
-                    (false, true) => Some(NodeState::Running),
-                    (false, false) => Some(NodeState::Idle),
-                },
-                last_seen: Some(node.last_seen),
-            })
-            .collect();
+        for (agent, node) in agents.iter_mut().zip(&self.nodes) {
+            agent.state = match (node.lost, node.is_open()) {
+                (true, _) => None,
+                (false, true) => Some(NodeState::Running),
+                (false, false) => Some(NodeState::Idle),
+            };
+            agent.error = node.error.clone().filter(|_| node.lost);
+            agent.last_seen = Some(node.last_seen);
+        }
     }
 
     fn report_progress(&mut self, elapsed: Duration) {
@@ -1626,6 +1686,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             let latest = self.windows.of(&node.id).filter(|_| is_running);
             agents.push(LiveAgent {
                 id: node.id.0.clone(),
+                certificate_until: node.certificate.as_ref().map(|c| unix_seconds(c.until)),
                 active: is_running,
                 total_requests: known.counts.requests,
                 total_errors: known.counts.errors,
@@ -1703,6 +1764,31 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     }
 }
 
+/// How long all agents together can be busy with a test, and a bit more: until then, nobody
+/// may lose the right to end it.
+pub(crate) fn longest(test: &TestConfig) -> Duration {
+    let parts = [
+        EARLIER_TEST_TIMEOUT,
+        LEADER_START_TIMEOUT,
+        test.duration,
+        STRAGGLER_GRACE,
+        time_to_finish(test),
+        REQUEST_TIMEOUT,
+    ];
+    parts
+        .into_iter()
+        .fold(Duration::ZERO, Duration::saturating_add)
+}
+
+/// How long an agent may be busy after its load has ended.
+fn time_to_finish(test: &TestConfig) -> Duration {
+    // The threads of an agent may be busy with a plugin for that long.
+    let plugin = test.plugin.as_ref();
+    let plugin_step = plugin.map_or(Duration::ZERO, |p| p.limits.longest_step());
+    let lease = lease_for(test.control_interval);
+    test.effective_drain_timeout() + lease + plugin_step + FINISH_MARGIN
+}
+
 fn sending_secs(node: &NodeOutcome) -> f64 {
     node.result.duration_secs
 }
@@ -1757,15 +1843,6 @@ fn reported(report: &WindowReport) -> Tally {
         stuck_threads: None,
         histograms: LatencyHistograms::default(),
     }
-}
-
-async fn within<T>(
-    limit: Duration,
-    answer: impl Future<Output = std::result::Result<T, NodeError>>,
-) -> std::result::Result<T, NodeError> {
-    tokio::time::timeout(limit, answer)
-        .await
-        .unwrap_or_else(|_| Err(NodeError::NoAnswer(format!("no answer within {limit:?}"))))
 }
 
 /// The time that the runtime goes by.

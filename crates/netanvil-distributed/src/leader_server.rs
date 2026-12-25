@@ -4,30 +4,53 @@
 //! giving Prometheus a single scrape target instead of N individual agents.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::header;
 use axum::response::IntoResponse;
 use netanvil_proto::{prometheus, LiveView};
-use netanvil_serve::{route, Permission, Routes, Service};
+use netanvil_serve::{route, ClientTls, Kind, OwnCertificate, Permission, Routes, Service};
+
+use crate::agents::AgentStatus;
 
 /// Shared state updated by the coordinator's progress callback.
 #[derive(Clone)]
 pub struct LeaderMetricsState {
     inner: Arc<Mutex<Option<LiveView>>>,
-}
-
-impl Default for LeaderMetricsState {
-    fn default() -> Self {
-        Self::new()
-    }
+    agents: Arc<Mutex<Vec<AgentStatus>>>,
+    /// With which the leader is a client of the agents.
+    tls: Arc<dyn ClientTls>,
 }
 
 impl LeaderMetricsState {
-    pub fn new() -> Self {
+    /// `tls` has the certificate of the leader.
+    pub fn new(tls: Arc<dyn ClientTls>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(None)),
+            agents: Arc::default(),
+            tls,
         }
+    }
+
+    /// The agents as last seen, during a test or between two of them.
+    pub fn agents(&self) -> &Arc<Mutex<Vec<AgentStatus>>> {
+        &self.agents
+    }
+
+    /// What would keep a test that takes so long from being started now: its certificate
+    /// has to last for each agent, and that of this leader too. Nothing is known about an
+    /// agent that has not answered yet.
+    pub(crate) fn too_short(&self, time: Duration) -> Vec<String> {
+        let own = self.tls.lasts(time).err();
+        let own = own.map(|why| format!("this leader: {why}"));
+        let agents = self.agents.lock().unwrap();
+        let of_agents = agents.iter().filter_map(|agent| {
+            let certificate = agent.certificate.as_ref()?;
+            let why = self.tls.server_lasts(&certificate.der, time).err()?;
+            Some(format!("{}: {why}", agent.addr))
+        });
+        own.into_iter().chain(of_agents).collect()
     }
 
     /// Called from the coordinator's on_progress callback each tick.
@@ -45,6 +68,15 @@ impl LeaderMetricsState {
 
     pub fn snapshot(&self) -> Option<LiveView> {
         self.inner.lock().unwrap().clone()
+    }
+
+    /// In the text format of Prometheus.
+    fn exposition(&self) -> String {
+        let test = prometheus::write(self.inner.lock().unwrap().as_ref(), Some("leader"));
+        let agents = self.agents.lock().unwrap();
+        // It has only a name of its own if it has answered.
+        let known = agents.iter().filter(|agent| agent.last_seen.is_some());
+        test + &prometheus::write_uses(known.map(|agent| (&*agent.id.0, agent.unknown_uses)))
     }
 }
 
@@ -73,30 +105,39 @@ impl LeaderServer {
 #[utoipa::path(get, path = "/metrics",
     responses((status = 200, body = String, content_type = "text/plain")),
     tag = "system")]
-async fn get_metrics(state: State<LeaderMetricsState>) -> impl IntoResponse {
-    get_metrics_prometheus(state).await
+async fn get_metrics(state: State<LeaderMetricsState>, own: OwnCertificate) -> impl IntoResponse {
+    get_metrics_prometheus(state, own).await
 }
 
-/// The numbers of the latest test and of each agent, for Prometheus.
+/// The numbers of the latest test and of each agent, and when the certificates in use end,
+/// for Prometheus.
 #[utoipa::path(get, path = "/metrics/prometheus",
     responses((status = 200, body = String, content_type = "text/plain")),
     tag = "system")]
 pub(crate) async fn get_metrics_prometheus(
     State(state): State<LeaderMetricsState>,
+    own: OwnCertificate,
 ) -> impl IntoResponse {
-    let last = state.inner.lock().unwrap();
-    let body = prometheus::write(last.as_ref(), Some("leader"));
+    let body = state.exposition() + &own.exposition(&[(Kind::Leader, state.tls.until())]);
     ([(header::CONTENT_TYPE, prometheus::CONTENT_TYPE)], body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
+
+    use netanvil_certs::testing;
     use netanvil_proto::live::Window;
+    use netanvil_types::NodeId;
+
+    fn state() -> LeaderMetricsState {
+        LeaderMetricsState::new(testing::client(Kind::Leader, Kind::Agent))
+    }
 
     #[test]
     fn after_a_test_its_counters_remain() {
-        let state = LeaderMetricsState::new();
+        let state = state();
         state.test_ended();
         assert!(state.snapshot().is_none());
         let mut view = LiveView {
@@ -109,5 +150,22 @@ mod tests {
         state.test_ended();
         let last = state.snapshot().unwrap();
         assert_eq!((last.totals.total_requests, last.window), (5000, None));
+    }
+
+    #[test]
+    fn prometheus_learns_who_else_uses_an_agent() {
+        let state = state();
+        let known = AgentStatus {
+            id: NodeId("agent-1".into()),
+            last_seen: Some(UNIX_EPOCH),
+            unknown_uses: 2,
+            ..AgentStatus::unknown("a:1")
+        };
+        *state.agents().lock().unwrap() = vec![known, AgentStatus::unknown("b:1")];
+        let body = state.exposition();
+        let line = "netanvil_node_unknown_uses_total{node_id=\"agent-1\"} 2";
+        assert!(body.lines().any(|l| l == line), "{body}");
+        // It has not said its name yet.
+        assert!(!body.contains("b:1"), "{body}");
     }
 }

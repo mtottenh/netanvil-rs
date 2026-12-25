@@ -13,13 +13,18 @@ impl NodeId {
     pub fn check(&self) -> std::result::Result<(), String> {
         const MAX_CHARS: usize = 128;
         let Self(id) = self;
-        let has_name = !id.trim().is_empty() && id.chars().count() <= MAX_CHARS;
+        // Another node can have made up a very long one.
+        let (shown, is) = match id.char_indices().nth(MAX_CHARS) {
+            Some((end, _)) => (&id[..end], "begins with"),
+            None => (&id[..], "is"),
+        };
+        let has_name = !id.trim().is_empty() && shown == id;
         if has_name && printable(id) == *id && !id.contains(['"', '\\']) {
             return Ok(());
         }
         Err(format!(
             "a node ID needs 1 to {MAX_CHARS} characters without quotes, backslashes and line \
-             breaks, but this one is {id:?}"
+             breaks, but this one {is} {shown:?}"
         ))
     }
 }
@@ -80,5 +85,10 @@ mod tests {
         ] {
             assert!(check(id).is_err(), "{id:?}");
         }
+        let error = check("a b\"").unwrap_err();
+        assert!(error.ends_with(r#"but this one is "a b\"""#), "{error}");
+        let error = check(&"\u{e4}".repeat(1000)).unwrap_err();
+        let begin = format!("begins with \"{}\"", "\u{e4}".repeat(128));
+        assert!(error.ends_with(&begin), "{error}");
     }
 }

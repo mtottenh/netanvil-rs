@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
 
@@ -40,7 +40,7 @@ pub fn run(
         let access = certificates.leader_api(api_files, exposure)?;
         anyhow::Ok((artifact_dir, access, certificates.leader(files)?))
     };
-    let (artifact_dir, access, credentials) = settings().map_err(Failure::usage)?;
+    let (artifact_dir, access, tls) = settings().map_err(Failure::usage)?;
 
     tracing::info!(
         listen = %listen,
@@ -94,20 +94,18 @@ pub fn run(
 
     // Shared metrics state — used by both the dedicated metrics server
     // and the API server's /metrics/prometheus endpoint.
-    let leader_metrics = LeaderMetricsState::new();
+    let leader_metrics = LeaderMetricsState::new(tls.clone());
 
     // Shared API state.
     let state = Arc::new(LeaderApiState {
         queue: queue.clone(),
-        agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: leader_metrics.clone(),
     });
 
     let queue_config = QueueConfig {
         workers: workers.clone(),
-        credentials,
+        tls,
         external_metrics,
-        agents: state.agents.clone(),
         leader_metrics: leader_metrics.clone(),
     };
 

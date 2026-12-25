@@ -1,5 +1,6 @@
 //! The commands of a leader. See `netanvil_proto::cluster`.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -10,12 +11,12 @@ use axum::Json;
 use netanvil_api::node_result;
 use netanvil_core::WorkerCommand;
 use netanvil_proto::cluster::*;
-use netanvil_serve::{route, without_values, Caller, Permission, Routes};
+use netanvil_serve::{route, without_values, Caller, ClientAddress, Permission, Routes};
 use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
-use crate::lifecycle::{Agent, Node, StartError, Test};
+use crate::lifecycle::{Agent, By, Node, StartError, Test};
 
 /// Longest lease that is granted. Far beyond three control intervals.
 const MAX_LEASE: Duration = Duration::from_secs(3600);
@@ -29,6 +30,7 @@ pub(crate) fn add_to(routes: Routes<Agent>) -> Routes<Agent> {
         .add(drive, route!(report))
         .add(drive, route!(stop))
         .add(drive, route!(result))
+        .add(drive, route!(revoked))
 }
 
 struct Refused(RefusalCode, String);
@@ -77,6 +79,15 @@ fn addressed<'a>(node: &'a mut Node, test: &TestRef) -> Result<&'a mut Test, Ref
     }
 }
 
+/// `prepare` was carried out, now or before.
+fn prepared(test: &Test, your_address: IpAddr) -> Json<PrepareAnswer> {
+    let last_use = test.used_before.as_ref();
+    Json(PrepareAnswer {
+        use_id: test.use_id.clone(),
+        last_use: last_use.map(|last| last.describe(your_address)),
+    })
+}
+
 /// Load a test and get ready to start it.
 #[utoipa::path(post, path = "/cluster/prepare",
     request_body(content = Object, description = "For a leader of the same version"),
@@ -89,8 +100,9 @@ fn addressed<'a>(node: &'a mut Node, test: &TestRef) -> Result<&'a mut Test, Ref
 async fn prepare(
     State(agent): State<Agent>,
     caller: Caller,
+    ClientAddress(address): ClientAddress,
     body: Bytes,
-) -> Answer<serde_json::Value> {
+) -> Answer<PrepareAnswer> {
     // Another version may not have the same fields, so this comes first.
     #[derive(Deserialize)]
     struct Version {
@@ -109,6 +121,8 @@ async fn prepare(
         ));
     }
     let request: PrepareRequest = parse(&body)?;
+    let checked = request.test.check();
+    checked.map_err(|e| Refused(RefusalCode::Invalid, e))?;
     agent.wait_until_free().await;
     {
         // The leader may repeat a request to which it got no answer.
@@ -118,7 +132,8 @@ async fn prepare(
                 let message = format!("{} has already finished", request.test);
                 return Err(Refused(RefusalCode::WrongPhase, message));
             }
-            return Ok(done());
+            test.continue_for(&caller);
+            return Ok(prepared(test, address));
         }
     }
     // Who has submitted it is in the records of that leader.
@@ -127,23 +142,80 @@ async fn prepare(
         test = %request.test,
         leader = %leader.name,
         serial = %leader.serial,
+        %address,
         "preparing a test for a leader"
     );
     let lease = Duration::from_millis(request.lease_ms).min(MAX_LEASE);
+    let (load, test) = (request.planned_load, request.test);
+    let by = By {
+        leader: caller,
+        address,
+    };
     agent
-        .prepare(request.config, request.planned_load, request.test, lease)
+        .prepare(request.config, load, test.clone(), lease, &by)
         .map_err(|e| match e {
             StartError::Busy(with) => Refused(RefusalCode::Busy, format!("busy with {with}")),
             StartError::Blocked(e) => Refused(RefusalCode::Busy, e),
             StartError::Rejected(e) => Refused(RefusalCode::Invalid, e),
             StartError::Failed(e) => Refused(RefusalCode::Other, e),
         })?;
-    Ok(done())
+    let mut node = agent.lock();
+    let test = addressed(&mut node, &test)?;
+    Ok(prepared(test, address))
+}
+
+/// What this agent goes by, as far as it is about the CAs of whoever asks.
+pub(crate) fn revocation_lists(agent: &Agent, caller: &Caller) -> RevocationLists {
+    let lists = agent
+        .tls
+        .revocation_lists(caller.certificates())
+        .into_iter();
+    lists
+        .map(|list| RevocationList {
+            ca: list.ca,
+            number: list.number,
+            issued: list.issued,
+        })
+        .collect()
+}
+
+/// Go by these lists of revoked certificates where they are genuine and newer, also while
+/// another leader uses the agent. The answer says which ones it goes by now.
+#[utoipa::path(post, path = "/cluster/revoked",
+    request_body(content = Object, description = "For a leader of the same version"),
+    responses(
+        (status = 200),
+        (status = 400, body = Object, description = "What is wrong with the command or the lists"),
+    ),
+    tag = "cluster")]
+async fn revoked(State(agent): State<Agent>, caller: Caller, body: Bytes) -> Answer<RevokedAnswer> {
+    let RevokedRequest { test, lists } = parse(&body)?;
+    if let Some(test) = test {
+        // It is not there any more if it has just ended.
+        if let Ok(test) = addressed(&mut agent.lock(), &test) {
+            test.continue_for(&caller);
+        }
+    }
+    let (tls, leader) = (agent.tls.clone(), caller.certificates().clone());
+    // It writes files.
+    let taken = tokio::task::spawn_blocking(move || tls.take_lists(&lists, &leader)).await;
+    taken
+        .unwrap_or_else(|e| Err(format!("cannot take the lists: {e}")))
+        .map_err(|e| Refused(RefusalCode::Invalid, e))?;
+    agent.check_certificates();
+    Ok(Json(RevokedAnswer {
+        revocation_lists: revocation_lists(&agent, &caller),
+    }))
 }
 
 /// Check a `start` or `rate` command and pass its rate on.
-fn accept_rate<'a>(node: &'a mut Node, request: &RateRequest) -> Result<&'a mut Test, Refused> {
+fn accept_rate<'a>(
+    node: &'a mut Node,
+    leader: &Caller,
+    request: &RateRequest,
+) -> Result<&'a mut Test, Refused> {
     let test = addressed(node, &request.test)?;
+    test.continue_for(leader);
     test.renew_lease(Duration::from_millis(request.heard_ms));
     check_rps("rps", request.rps).map_err(|e| Refused(RefusalCode::Invalid, e.to_string()))?;
     if request.seq <= test.last_seq {
@@ -171,13 +243,17 @@ fn wrong_phase(command: &str, test: &Test) -> Refused {
         (status = 409, body = Object, description = "It does not fit what the agent is doing, or comes from another version"),
     ),
     tag = "cluster")]
-async fn start(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
+async fn start(
+    State(agent): State<Agent>,
+    caller: Caller,
+    body: Bytes,
+) -> Answer<serde_json::Value> {
     let StartRequest {
         rate: request,
         placement,
     } = parse(&body)?;
     let mut node = agent.lock();
-    let test = accept_rate(&mut node, &request)?;
+    let test = accept_rate(&mut node, &caller, &request)?;
     if test.phase != TestPhase::Ready {
         return Err(wrong_phase("start", test));
     }
@@ -205,10 +281,14 @@ async fn start(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Va
         (status = 409, body = Object, description = "It does not fit what the agent is doing, or comes from another version"),
     ),
     tag = "cluster")]
-async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
+async fn rate(
+    State(agent): State<Agent>,
+    caller: Caller,
+    body: Bytes,
+) -> Answer<serde_json::Value> {
     let request: RateRequest = parse(&body)?;
     let mut node = agent.lock();
-    let test = accept_rate(&mut node, &request)?;
+    let test = accept_rate(&mut node, &caller, &request)?;
     let rate = WorkerCommand::Hold(HoldCommand::Hold(request.rps));
     let running = test.phase == TestPhase::Running && !test.is_abandoned();
     if !running || test.commands.send(rate).is_err() {
@@ -229,10 +309,11 @@ async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Val
         (status = 409, body = Object, description = "It does not fit what the agent is doing, or comes from another version"),
     ),
     tag = "cluster")]
-async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
+async fn report(State(agent): State<Agent>, caller: Caller, body: Bytes) -> Answer<TestReport> {
     let request: ReportRequest = parse(&body)?;
     let mut node = agent.lock();
     let test = addressed(&mut node, &request.test)?;
+    test.continue_for(&caller);
     test.renew_lease(Duration::from_millis(request.heard_ms));
     let accepted = test.owner.as_ref().map(|o| o.accepted);
     Ok(Json(TestReport {

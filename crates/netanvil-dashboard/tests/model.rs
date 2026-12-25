@@ -125,6 +125,85 @@ fn a_problem_that_is_known_better_goes_on() {
     assert_eq!(noticed(&app), expected);
 }
 
+/// Trouble of most agents is told once, for the whole test. If some of them keep it, that
+/// has to be said, or it seems to be over, or never to end.
+#[test]
+fn whoever_keeps_a_common_problem_is_named() {
+    let told = |is_slow: &dyn Fn(u64, &str) -> bool| {
+        let start = Instant::now();
+        let about = About {
+            on_agents: true,
+            ..Default::default()
+        };
+        let mut app = App::new(about, start);
+        for number in 1..=40 {
+            let node = |name: &str| {
+                let slow = is_slow(number, name).then_some(ServerSignal::NoResponses);
+                Node {
+                    name: name.into(),
+                    state: State::Running,
+                    age: Some(0.0),
+                    signals: Signals {
+                        target: slow.into_iter().collect(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            };
+            let nodes: Vec<_> = ["a", "b", "c"].map(node).into();
+            let now = Snapshot {
+                signals: nodes[1].signals.clone(),
+                nodes,
+                ..snapshot(number, number as f64, Phase::Running)
+            };
+            app.model.push(now, start);
+        }
+        let lines = app.model.log.iter().map(|line| {
+            let node = line.node.as_deref().unwrap_or("-");
+            format!("{:.0} {node} {}", line.at, line.text)
+        });
+        lines.collect::<Vec<_>>()
+    };
+    let slow = "nothing is answered any more, – requests wait";
+    // Nothing was said of this one before.
+    let is_slow = |number, name: &str| number <= 10 || number <= 20 && name == "a";
+    let expected = [
+        &format!("1 - {slow}, seen by 3 of 3 agents"),
+        "11 - no longer SLOW, after 0:10, except on a",
+        &format!("11 a {slow}"),
+        "21 a no longer SLOW, after 0:20",
+    ];
+    assert_eq!(told(&is_slow), expected);
+    // The first one was alone with it before, so it is not told of again. The second one has
+    // no trouble any more when most of them have it.
+    let is_slow = |number, name: &str| match name {
+        "a" => (1..=30).contains(&number),
+        "b" => (6..=20).contains(&number),
+        _ => (11..=15).contains(&number),
+    };
+    let expected = [
+        &format!("1 a {slow}"),
+        &format!("6 - {slow}, seen by 2 of 3 agents"),
+        "21 - no longer SLOW, after 0:15, except on a",
+        "31 a no longer SLOW, after 0:30",
+    ];
+    assert_eq!(told(&is_slow), expected);
+    // Two begin when the first one ends, and later the other way round, a little apart.
+    let is_slow = |number, name: &str| match name {
+        "a" => (1..=10).contains(&number) || (22..=30).contains(&number),
+        _ => (11..=20).contains(&number),
+    };
+    let expected = [
+        &format!("1 a {slow}"),
+        &format!("11 - {slow}, seen by 2 of 3 agents"),
+        "11 a no longer SLOW, after 0:10",
+        "21 - no longer SLOW, after 0:10",
+        &format!("22 a {slow}"),
+        "31 a no longer SLOW, after 0:09",
+    ];
+    assert_eq!(told(&is_slow), expected);
+}
+
 /// What is told of 30 seconds, of which 90 of 100 requests wait for a connection in the
 /// first 20. What the engine says about each can change.
 fn told_of_a_wait(signals_at: impl Fn(u64) -> Signals) -> Vec<String> {

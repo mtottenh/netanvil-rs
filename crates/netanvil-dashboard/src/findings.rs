@@ -90,6 +90,8 @@ pub struct Problem {
     pub since: Secs,
     /// It is part of a problem of the whole test, so it is only shown where it is.
     pub is_part: bool,
+    /// The log says that it is there.
+    pub(crate) is_told: bool,
 }
 
 impl Problem {
@@ -112,6 +114,7 @@ impl Problem {
             advice: advice.into(),
             since: 0.0,
             is_part: false,
+            is_told: false,
         }
     }
 

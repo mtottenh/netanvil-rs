@@ -5,7 +5,7 @@
 //! machine, one on many agents, and one that is watched from elsewhere.
 
 use std::cmp::Ordering;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use netanvil_proto::history::History;
@@ -89,7 +89,8 @@ fn is_known_better(earlier: &Problem, now: &Problem) -> bool {
         word => word == earlier.word(),
     };
     let (here, there) = (earlier.place(), now.place());
-    is_same && (here.contains(there) || there.contains(here))
+    // What the whole test has says nothing about one of its agents.
+    is_same && (here.contains(there) || there.contains(here) && *there != Place::Test)
 }
 
 pub(crate) fn figures_of<'a>(now: &'a Snapshot, place: &Place) -> Option<&'a Figures> {
@@ -298,11 +299,12 @@ impl Model {
             let earlier = self.history.iter().rev().take(PATIENCE);
             let mut known = earlier.flat_map(Moment::all_problems);
             let known = known.find(|earlier| earlier.topic == problem.topic);
-            problem.since = known.map_or(at, |earlier| earlier.since);
+            let known = known.map(|earlier| (earlier.since, earlier.is_told));
+            (problem.since, problem.is_told) = known.unwrap_or((at, false));
         }
         let last = self.history.back();
         let hidden = last.map_or(Vec::new(), |last| last.hidden_in(&now, &problems));
-        self.tell(at, &problems, &hidden);
+        self.tell(at, &mut problems, &hidden);
         if is_replaced {
             self.history.pop();
         }
@@ -412,35 +414,62 @@ impl Model {
         }
     }
 
-    /// The log says when a problem began, and when it was over.
-    fn tell(&mut self, at: Secs, problems: &[Problem], hidden: &[Problem]) {
-        let is_told = |p: &&Problem| p.word().is_trouble() && !p.is_part;
-        let begun = problems.iter().filter(is_told);
-        let begun = begun.filter(|p| p.since == at).map(|p| {
+    /// The log says when a problem began, and when it was over. As long as most agents have
+    /// it, that is said once, for the whole test.
+    fn tell(&mut self, at: Secs, problems: &mut [Problem], hidden: &[Problem]) {
+        let with_numbers = || problems.iter().enumerate();
+        let is_for_the_log = |p: &Problem| p.word().is_trouble() && !p.is_part;
+        let begin_now = with_numbers().filter(|(_, p)| is_for_the_log(p) && p.since == at);
+        let mut begun: Vec<_> = begin_now.map(|(number, _)| (at, number)).collect();
+        let mut news = Vec::new();
+        if let Some(first) = self.history.len().checked_sub(PATIENCE) {
+            let then = &self.history[first];
+            let later = self.history.range(first + 1..);
+            let later = later.flat_map(Moment::all_problems);
+            let later: Vec<_> = later.chain(&*problems).chain(hidden).collect();
+            // It was over before it was sure that it does not come back.
+            let over = self.history.get(first + 1).map_or(at, |next| next.now.at);
+            for p in then.all_problems().filter(|p| p.is_told && !p.is_part) {
+                if later.iter().any(|later| later.topic == p.topic) {
+                    continue;
+                }
+                let goes_on = with_numbers().filter(|(_, now)| {
+                    now.word().is_trouble() && now.since <= over && is_known_better(p, now)
+                });
+                let goes_on: Vec<_> = goes_on.collect();
+                let has_it = |place: &Place| {
+                    let mut places = goes_on.iter().map(|(_, now)| now.place());
+                    places.any(|now| place.contains(now))
+                };
+                let parts = then.problems.iter().filter(|part| part.is_part);
+                let mut parts = parts.filter(|part| is_known_better(p, part));
+                let is_still_common = parts.all(|part| has_it(part.place()));
+                if goes_on.is_empty() || !is_still_common {
+                    let nodes = goes_on.iter().filter_map(|(_, now)| now.place().node());
+                    let nodes: Vec<_> = nodes.collect::<BTreeSet<_>>().into_iter().collect();
+                    let except = match nodes[..] {
+                        [] => String::new(),
+                        [_] | [_, _] => format!(", except on {}", nodes.join(" and ")),
+                        _ => format!(", except on {} agents", nodes.len()),
+                    };
+                    let (word, time) = (p.word().text(), fmt::clock(over - p.since));
+                    let text = format!("no longer {word}, after {time}{except}");
+                    news.push((over, p.place().clone(), Word::Ok, Level::Info, text));
+                }
+                let left = goes_on.into_iter().filter(|(_, now)| !now.is_part);
+                begun.extend(left.map(|(number, _)| (over, number)));
+            }
+        }
+        for (at, number) in begun {
+            let p = &mut problems[number];
+            if std::mem::replace(&mut p.is_told, true) {
+                continue;
+            }
             let level = match p.word() {
                 Word::Silent | Word::Late | Word::Waits | Word::Low => Level::Warn,
                 _ => Level::Error,
             };
-            (at, p.place().clone(), p.word(), level, p.text.clone())
-        });
-        let mut news: Vec<_> = begun.collect();
-        if let Some(first) = self.history.len().checked_sub(PATIENCE) {
-            let gone = self.history[first].all_problems().filter(is_told);
-            let later = self.history.range(first + 1..);
-            let later = later.flat_map(Moment::all_problems);
-            let later: Vec<_> = later.chain(problems).chain(hidden).collect();
-            let goes_on = |p: &&Problem| {
-                let is_there = later.iter().any(|later| later.topic == p.topic);
-                is_there || problems.iter().any(|now| is_known_better(p, now))
-            };
-            let gone = gone.filter(|p| !goes_on(p));
-            // It was over before it was sure that it does not come back.
-            let over = self.history.get(first + 1).map_or(at, |next| next.now.at);
-            news.extend(gone.map(|p| {
-                let word = p.word().text();
-                let text = format!("no longer {word}, after {}", fmt::clock(over - p.since));
-                (over, p.place().clone(), Word::Ok, Level::Info, text)
-            }));
+            news.push((at, p.place().clone(), p.word(), level, p.text.clone()));
         }
         for (at, place, word, level, text) in news {
             self.insert(Entry {

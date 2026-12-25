@@ -185,10 +185,8 @@ fn requests_are_answered_at_once_after_an_outage() {
         assert!(result.latency_p99.unwrap() >= timeout * 8 / 10);
         // The queue is not empty in the first moment, but soon the server has
         // answered nothing for longer than the timeout.
-        if protocol != Protocol::Http {
-            let (blamed, client) = (result.timeouts as f64, result.client_errors as f64);
-            assert!(blamed >= 2.0 * client, "{protocol} {blamed} {client}");
-        }
+        let (blamed, client) = (result.timeouts as f64, result.client_errors as f64);
+        assert!(blamed >= 2.0 * client, "{protocol} {blamed} {client}");
     }
 }
 

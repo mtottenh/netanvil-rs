@@ -7,7 +7,7 @@
 //! the runtime's ring alive forever. Here, reading, writing and shutting down
 //! are independent states, and shutting down begins with flushing.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::io::{self, IoSlice};
 use std::os::fd::{AsRawFd, RawFd};
@@ -15,10 +15,12 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{ready, Context, Poll};
 
-use compio::buf::BufResult;
+use bytes::Bytes;
+use compio::buf::{BufResult, IoVectoredBuf};
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use compio::net::TcpStream;
 use futures_rustls::client::TlsStream;
+use netanvil_net::BufferCache;
 
 use crate::observed::Observer;
 use crate::tasks::Sockets;
@@ -29,7 +31,10 @@ const MIN_READ: usize = 8 * 1024;
 /// The read buffer doubles up to this size while reads fill it.
 const MAX_READ: usize = 64 * 1024;
 /// Bytes accepted from hyper before it has to wait for the socket.
-const MAX_PENDING_WRITE: usize = 64 * 1024;
+pub(crate) const MAX_PENDING_WRITE: usize = 64 * 1024;
+/// Request bodies are shared with the kernel from this size on. Below it, a copy
+/// costs no more than handing over a second buffer.
+const SHARE_FROM: usize = 16 * 1024;
 /// rustls returns at most one record per read.
 const TLS_RECORD: usize = 16 * 1024;
 
@@ -83,6 +88,75 @@ impl<I: 'static, O: 'static> Series<I, O> {
         let output = ready!(self.slots.output.take().map_or(Poll::Pending, Poll::Ready));
         self.is_running = false;
         Poll::Ready(output)
+    }
+}
+
+/// Bytes on their way to the kernel: a copy, followed by a part of a body that
+/// is shared with the request.
+#[derive(Default)]
+struct Outgoing {
+    copied: Vec<u8>,
+    shared: Option<Bytes>,
+}
+
+impl Outgoing {
+    fn is_empty(&self) -> bool {
+        self.copied.is_empty() && self.shared.is_none()
+    }
+
+    /// Whether nothing can follow until this has been written.
+    fn is_full(&self) -> bool {
+        self.copied.len() >= MAX_PENDING_WRITE || self.shared.is_some()
+    }
+
+    /// Write everything. The buffer comes back for the next write.
+    async fn write_to(self, socket: &mut TcpStream) -> BufResult<(), Vec<u8>> {
+        if self.shared.is_none() {
+            return socket.write_all(self.copied).await;
+        }
+        let BufResult(result, this) = socket.write_vectored_all(self).await;
+        BufResult(result, this.copied)
+    }
+}
+
+impl IoVectoredBuf for Outgoing {
+    fn iter_slice(&self) -> impl Iterator<Item = &[u8]> {
+        [&self.copied[..], self.shared.as_deref().unwrap_or_default()].into_iter()
+    }
+}
+
+/// The body of the request that a connection is about to send.
+///
+/// hyper lends the bytes it wants to have written, but io_uring has to own
+/// them. For those that belong to this body, no copy is needed.
+#[derive(Clone, Default)]
+pub(crate) struct CurrentBody(Rc<RefCell<Bytes>>);
+
+impl CurrentBody {
+    pub(crate) fn set(&self, body: &Bytes) {
+        if body.len() >= SHARE_FROM {
+            self.0.replace(body.clone());
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+
+    /// The same bytes as `part`, if they lie within the body.
+    fn share(&self, part: &[u8]) -> Option<Bytes> {
+        let mut body = self.0.borrow_mut();
+        let start = (part.as_ptr() as usize).checked_sub(body.as_ptr() as usize)?;
+        let end = start.checked_add(part.len())?;
+        if end > body.len() {
+            return None;
+        }
+        let shared = body.slice(start..end);
+        if end == body.len() {
+            // An idle connection does not keep it.
+            *body = Bytes::new();
+        }
+        Some(shared)
     }
 }
 
@@ -163,8 +237,13 @@ pub(crate) struct SocketIo {
 
     socket: TcpStream,
     /// Accepted, but not yet given to the kernel.
-    pending: Vec<u8>,
-    writes: Series<Vec<u8>, BufResult<(), Vec<u8>>>,
+    pending: Outgoing,
+    /// Takes the place of the buffer in `pending` while that is with the kernel.
+    /// Only allocated for more than fits into one of them.
+    spare: Vec<u8>,
+    /// Where large ones are while the connection has nothing to send.
+    spares: Rc<BufferCache>,
+    writes: Series<Outgoing, BufResult<(), Vec<u8>>>,
 
     shutdown_op: Option<Op<io::Result<()>>>,
     is_shut_down: bool,
@@ -178,7 +257,13 @@ impl Drop for SocketIo {
 }
 
 impl SocketIo {
-    pub(crate) fn new(mut reader: SocketReader, socket: TcpStream, sockets: Rc<Sockets>) -> Self {
+    /// `spares` has buffers of [`MAX_PENDING_WRITE`].
+    pub(crate) fn new(
+        mut reader: SocketReader,
+        socket: TcpStream,
+        sockets: Rc<Sockets>,
+        spares: Rc<BufferCache>,
+    ) -> Self {
         let mut writer = socket.clone();
         Self {
             peer: PeerOwner(Peer(Rc::new(Cell::new(Some(socket.as_raw_fd()))))),
@@ -188,8 +273,10 @@ impl SocketIo {
             read_pos: 0,
             eof: false,
             socket,
-            pending: Vec::new(),
-            writes: Series::new(async move |buf| writer.write_all(buf).await),
+            pending: Outgoing::default(),
+            spare: Vec::new(),
+            spares,
+            writes: Series::new(async move |out: Outgoing| out.write_to(&mut writer).await),
             shutdown_op: None,
             is_shut_down: false,
             sockets,
@@ -228,12 +315,14 @@ impl SocketIo {
     /// Finish the write in progress, if any.
     fn poll_write_op(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.writes.is_running {
-            let BufResult(result, buf) = ready!(self.writes.poll(cx));
+            let BufResult(result, mut buf) = ready!(self.writes.poll(cx));
             result?;
             // Reuse the allocation.
-            if self.pending.is_empty() {
-                self.pending = buf;
-                self.pending.clear();
+            buf.clear();
+            if self.pending.copied.capacity() == 0 {
+                self.pending.copied = buf;
+            } else {
+                self.spare = buf;
             }
         }
         Poll::Ready(Ok(()))
@@ -241,30 +330,67 @@ impl SocketIo {
 
     /// Give everything accepted so far to the kernel.
     fn start_write(&mut self) {
-        self.writes.start(std::mem::take(&mut self.pending));
+        let next = Outgoing {
+            copied: std::mem::take(&mut self.spare),
+            shared: None,
+        };
+        self.writes
+            .start(std::mem::replace(&mut self.pending, next));
     }
 
     /// Wait until more bytes can be accepted; returns how many.
     fn poll_room(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        if self.pending.len() >= MAX_PENDING_WRITE {
+        if self.pending.is_full() {
             ready!(self.poll_write_op(cx))?;
+            // Not needed after a shared part, which the kernel takes from where
+            // it is.
+            if self.pending.shared.is_none() && self.spare.capacity() < MAX_PENDING_WRITE {
+                self.spare = self.spares.take();
+            }
             self.start_write();
             // An operation is only submitted once it is polled.
             if let Poll::Ready(result) = self.poll_write_op(cx) {
                 result?;
             }
         }
-        Poll::Ready(Ok(MAX_PENDING_WRITE - self.pending.len()))
+        Poll::Ready(Ok(MAX_PENDING_WRITE - self.pending.copied.len()))
     }
 
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             ready!(self.poll_write_op(cx))?;
             if self.pending.is_empty() {
+                if self.spare.capacity() >= SHARE_FROM {
+                    self.spares.give(std::mem::take(&mut self.spare));
+                }
                 return Poll::Ready(Ok(()));
             }
             self.start_write();
         }
+    }
+
+    /// Like `poll_write_vectored`, but does not copy large parts of `body`.
+    fn poll_write_sharing(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+        body: &CurrentBody,
+    ) -> Poll<io::Result<usize>> {
+        let room = ready!(self.poll_room(cx))?;
+        let mut left = room;
+        for buf in bufs {
+            let part = &buf[..left.min(buf.len())];
+            if part.is_empty() {
+                continue;
+            }
+            left -= part.len();
+            if let Some(shared) = body.share(part) {
+                self.pending.shared = Some(shared);
+                break;
+            }
+            self.pending.copied.extend_from_slice(part);
+        }
+        Poll::Ready(Ok(room - left))
     }
 }
 
@@ -290,7 +416,7 @@ impl futures_util::AsyncWrite for SocketIo {
     ) -> Poll<io::Result<usize>> {
         let room = ready!(self.poll_room(cx))?;
         let n = room.min(buf.len());
-        self.pending.extend_from_slice(&buf[..n]);
+        self.pending.copied.extend_from_slice(&buf[..n]);
         Poll::Ready(Ok(n))
     }
 
@@ -303,7 +429,7 @@ impl futures_util::AsyncWrite for SocketIo {
         let mut left = room;
         for buf in bufs {
             let n = left.min(buf.len());
-            self.pending.extend_from_slice(&buf[..n]);
+            self.pending.copied.extend_from_slice(&buf[..n]);
             left -= n;
         }
         Poll::Ready(Ok(room - left))
@@ -331,8 +457,12 @@ impl futures_util::AsyncWrite for SocketIo {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "moved only when a connection opens, and a box would cost every read and write"
+)]
 enum Transport {
-    Plain(SocketIo),
+    Plain(SocketIo, CurrentBody),
     Tls(Box<TlsStream<SocketIo>>),
 }
 
@@ -344,7 +474,7 @@ pub(crate) struct HttpStream {
 
 impl HttpStream {
     pub(crate) fn plain(io: SocketIo) -> Self {
-        Self::new(Transport::Plain(io))
+        Self::new(Transport::Plain(io, CurrentBody::default()))
     }
 
     pub(crate) fn tls(stream: TlsStream<SocketIo>) -> Self {
@@ -363,9 +493,18 @@ impl HttpStream {
         self.written.clone()
     }
 
+    /// Where to announce bodies that shall be written without a copy. None for
+    /// TLS, which encrypts them into new memory.
+    pub(crate) fn body(&self) -> Option<CurrentBody> {
+        match &self.transport {
+            Transport::Plain(_, body) => Some(body.clone()),
+            Transport::Tls(_) => None,
+        }
+    }
+
     pub(crate) fn peer(&self) -> Peer {
         let io = match &self.transport {
-            Transport::Plain(io) => io,
+            Transport::Plain(io, _) => io,
             Transport::Tls(stream) => stream.get_ref().0,
         };
         io.peer.0.clone()
@@ -386,7 +525,7 @@ impl hyper::rt::Read for HttpStream {
         mut buf: hyper::rt::ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
         match &mut self.transport {
-            Transport::Plain(io) => {
+            Transport::Plain(io, _) => {
                 let received = ready!(io.poll_received(cx))?;
                 let n = received.len().min(buf.remaining());
                 buf.put_slice(&received[..n]);
@@ -421,7 +560,7 @@ impl hyper::rt::Write for HttpStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let result = match &mut self.transport {
-            Transport::Plain(io) => futures_util::AsyncWrite::poll_write(Pin::new(io), cx, buf),
+            Transport::Plain(io, _) => futures_util::AsyncWrite::poll_write(Pin::new(io), cx, buf),
             Transport::Tls(tls) => futures_util::AsyncWrite::poll_write(Pin::new(tls), cx, buf),
         };
         self.count(result)
@@ -434,7 +573,8 @@ impl hyper::rt::Write for HttpStream {
     ) -> Poll<io::Result<usize>> {
         use futures_util::AsyncWrite;
         let result = match &mut self.transport {
-            Transport::Plain(io) => Pin::new(io).poll_write_vectored(cx, bufs),
+            Transport::Plain(io, body) if !body.is_empty() => io.poll_write_sharing(cx, bufs, body),
+            Transport::Plain(io, _) => Pin::new(io).poll_write_vectored(cx, bufs),
             Transport::Tls(tls) => Pin::new(tls).poll_write_vectored(cx, bufs),
         };
         self.count(result)
@@ -447,14 +587,14 @@ impl hyper::rt::Write for HttpStream {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.transport {
-            Transport::Plain(io) => futures_util::AsyncWrite::poll_flush(Pin::new(io), cx),
+            Transport::Plain(io, _) => futures_util::AsyncWrite::poll_flush(Pin::new(io), cx),
             Transport::Tls(tls) => futures_util::AsyncWrite::poll_flush(Pin::new(tls), cx),
         }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.transport {
-            Transport::Plain(io) => futures_util::AsyncWrite::poll_close(Pin::new(io), cx),
+            Transport::Plain(io, _) => futures_util::AsyncWrite::poll_close(Pin::new(io), cx),
             Transport::Tls(tls) => futures_util::AsyncWrite::poll_close(Pin::new(tls), cx),
         }
     }
@@ -466,9 +606,8 @@ mod tests {
     use futures_util::AsyncWriteExt as _;
     use std::io::Read;
 
-    /// The kernel may take less than it is offered.
-    #[compio::test]
-    async fn short_writes_are_continued() {
+    /// A socket that takes little at a time, and what its server receives.
+    fn narrow_socket() -> (SocketIo, std::thread::JoinHandle<Vec<u8>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
@@ -482,12 +621,65 @@ mod tests {
         });
         let tcp = TcpStream::from_std(client).unwrap();
         let reader = SocketReader::new(MaybeThrottled::Direct(tcp.clone()), None);
-        let mut io = SocketIo::new(reader, tcp, Rc::default());
+        let spares = Rc::new(BufferCache::new(MAX_PENDING_WRITE));
+        let io = SocketIo::new(reader, tcp, Rc::default(), spares);
+        (io, received)
+    }
+
+    /// The kernel may take less than it is offered.
+    #[compio::test]
+    async fn short_writes_are_continued() {
+        let (mut io, received) = narrow_socket();
         let data: Vec<u8> = (0..1_000_000u32).map(|n| n as u8).collect();
         io.write_all(&data).await.unwrap();
         io.close().await.unwrap();
         drop(io);
         assert!(received.join().unwrap() == data);
+    }
+
+    /// There can be thousands of idle connections.
+    #[compio::test]
+    async fn an_idle_connection_keeps_only_one_buffer() {
+        let (mut io, received) = narrow_socket();
+        let data = vec![b'x'; 5 * MAX_PENDING_WRITE / 2];
+        for _ in 0..3 {
+            io.write_all(&data).await.unwrap();
+            io.flush().await.unwrap();
+            assert_eq!(io.spare.capacity(), 0);
+            assert!(io.pending.copied.capacity() <= 2 * MAX_PENDING_WRITE);
+        }
+        drop(io);
+        assert_eq!(received.join().unwrap().len(), 3 * data.len());
+    }
+
+    /// The parts of a body that hyper asks for go out in order, whether they
+    /// are shared or not, and whatever the kernel takes at a time.
+    #[compio::test]
+    async fn bodies_are_shared_without_losing_a_byte() {
+        let data: Bytes = (0..1_000_000u32).map(|n| (n % 251) as u8).collect();
+        for announced in [data.clone(), Bytes::from_static(&[1; SHARE_FROM])] {
+            let (mut io, received) = narrow_socket();
+            let body = CurrentBody::default();
+            body.set(&announced);
+            let mut rest = [b"head".as_slice(), &data];
+            while !rest[1].is_empty() {
+                let bufs = rest.map(IoSlice::new);
+                let mut n = poll_fn(|cx| io.poll_write_sharing(cx, &bufs, &body))
+                    .await
+                    .unwrap();
+                assert!((1..=MAX_PENDING_WRITE).contains(&n));
+                for part in &mut rest {
+                    let some = n.min(part.len());
+                    *part = &part[some..];
+                    n -= some;
+                }
+            }
+            io.close().await.unwrap();
+            drop(io);
+            assert!(received.join().unwrap() == [b"head", &data[..]].concat());
+            // Nothing keeps the memory of a body that was sent.
+            assert_eq!(body.is_empty(), announced == data);
+        }
     }
 
     #[test]

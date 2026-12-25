@@ -79,7 +79,8 @@ impl ConnectionWait {
         }
     }
 
-    pub(crate) fn start(&self) -> Instant {
+    /// When the request started.
+    pub fn start(&self) -> Instant {
         self.start
     }
 

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use netanvil_core::{build_rate_controller, Clock, ControlTiming, TestClock};
 use netanvil_types::parse::format_duration;
-use netanvil_types::{MetricsSummary, RateConfig, RateController};
+use netanvil_types::{LatencyPercentiles, MetricsSummary, RateConfig, RateController};
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
@@ -50,6 +50,11 @@ pub fn with_p99(mut m: MetricsSummary, ms: f64) -> MetricsSummary {
     m.latency_p50_ns = Some((ms * 0.5e6) as u64);
     m.latency_p90_ns = Some((ms * 0.9e6) as u64);
     m.latency_p99_ns = Some((ms * 1e6) as u64);
+    m.latency_of_all = LatencyPercentiles {
+        p50_ns: m.latency_p50_ns,
+        p90_ns: m.latency_p90_ns,
+        p99_ns: m.latency_p99_ns,
+    };
     m
 }
 

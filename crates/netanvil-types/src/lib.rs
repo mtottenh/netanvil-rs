@@ -18,6 +18,7 @@ pub mod node;
 pub mod old_format;
 pub mod parse;
 pub mod placement;
+pub mod rank;
 pub mod redis_spec;
 pub mod request;
 pub mod signal;
@@ -51,12 +52,14 @@ pub use hidden::HIDDEN;
 pub use kinds::{PluginType, Protocol};
 pub use load::PlannedLoad;
 pub use metrics::{
-    ClientSignal, LossRange, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,
-    SaturationAssessment, SaturationInfo, ServerSignal, TcpHealthSnapshot, WorkerDrops,
+    ClientSignal, LatencyPercentiles, LossRange, MetricsSnapshot, MetricsSummary,
+    PacketCounterDeltas, RateDecision, SaturationAssessment, SaturationInfo, ServerSignal,
+    TcpHealthSnapshot, WorkerDrops,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;
 pub use placement::Placement;
+pub use rank::Waited;
 pub use redis_spec::RedisRequestSpec;
 pub use request::{
     ClientError, Delays, ExecutionError, ExecutionResult, HttpRequestSpec, LatencyEvidence,

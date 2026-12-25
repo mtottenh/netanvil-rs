@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
 use crate::config::{RateConfig, TestConfig};
@@ -101,7 +102,14 @@ const MILLISECONDS: &[(&str, &str)] = &[
 const NO_LIMIT_CHOSEN: u64 = 100;
 
 /// What stands for a value that is not repeated.
-const PLACEHOLDER: &str = "[fill in]";
+pub(crate) const PLACEHOLDER: &str = "[fill in]";
+
+/// The limit on a request in `POST /tests` if there was none. The default of UDP and
+/// DNS is shorter today.
+const DEFAULT_TIMEOUT: &str = "30s";
+
+/// What a constraint did by default when its external metric was missing.
+const DEFAULT_ON_MISSING: &str = "Ignore";
 
 /// Why manual gains of the old form are refused in requests.
 pub const OLD_GAINS: &str = "the gains `ki` and `kd` are now `ki_per_s` and `kd_s`, and all \
@@ -151,6 +159,9 @@ pub fn read_test(old: &Value) -> Result<TestConfig> {
             *place(&mut new, path) = value;
         }
     }
+    if !seen.contains(&&"/timeout") {
+        new["timeout"] = DEFAULT_TIMEOUT.into();
+    }
     match old.get("graceful_shutdown") {
         Some(Value::Bool(false)) => new["drain_timeout"] = "0s".into(),
         None | Some(Value::Null | Value::Bool(true)) => {}
@@ -182,9 +193,12 @@ pub fn read_rate(old: &Value) -> Result<RateConfig> {
 /// Also if only the gains are old, which must not be taken for new ones.
 pub fn explain_test(old: &Value) -> Option<String> {
     let mut old = old.clone();
-    let notes = old.get_mut("rate").map(leave_out_gains).unwrap_or_default();
+    let gains = old.get_mut("rate").map(leave_out_gains).unwrap_or_default();
+    if !gains.are_certainly_old() && is_current::<TestConfig>(&old) {
+        return None;
+    }
     let Ok(test) = read_test(&old) else {
-        return only_notes(notes);
+        return gains.without_a_test();
     };
     let mut new = to_json(&test);
     let withheld = withhold(&mut new);
@@ -198,58 +212,118 @@ pub fn explain_test(old: &Value) -> Option<String> {
     Some(format!(
         "this is the format of release 0.1.36 and older{fill_in}{}. The same test in the \
          current format: {new}",
-        appended(notes)
+        gains.appended()
     ))
 }
 
 /// [`explain_test`] for a configuration of the rate.
 pub fn explain_rate(old: &Value) -> Option<String> {
     let mut old = old.clone();
-    let notes = leave_out_gains(&mut old);
+    let gains = leave_out_gains(&mut old);
+    if !gains.are_certainly_old() && is_current::<RateConfig>(&old) {
+        return None;
+    }
     let Ok(rate) = read_rate(&old) else {
-        return only_notes(notes);
+        return gains.without_a_test();
     };
     let new = to_json(&rate);
     Some(format!(
         "this is the format of release 0.1.36 and older{}. The same rate in the current \
          format: {new}",
-        appended(notes)
+        gains.appended()
     ))
 }
 
+/// Whether `json` is in the current form, apart from fields that are there twice, which
+/// a [`Value`] cannot show, and `null` where a value is needed. The error about these is
+/// better than an explanation of the old one.
+fn is_current<T: DeserializeOwned>(json: &Value) -> bool {
+    fn without_null(json: &Value) -> Value {
+        match json {
+            Value::Object(fields) => {
+                let given = fields.iter().filter(|(_, value)| !value.is_null());
+                let given = given.map(|(name, value)| (name.clone(), without_null(value)));
+                Value::Object(given.collect())
+            }
+            Value::Array(items) => items.iter().map(without_null).collect(),
+            other => other.clone(),
+        }
+    }
+    parse::<T>(without_null(json)).is_ok()
+}
+
+/// Gains and their settings that were left out of a rate.
+#[derive(Default)]
+struct OldGains {
+    /// `ki` or `kd`, with or without `kp`.
+    old: bool,
+    /// `kp` without another one, which looks the same in the current form.
+    only_kp: bool,
+    tracking: bool,
+}
+
 /// Release 0.1.36 took `kp`, `ki` and `kd` in JSON without a word, and tuned its own
-/// gains. So the same test is one without them. Returns what has to be said about it.
-fn leave_out_gains(rate: &mut Value) -> Vec<&'static str> {
+/// gains. So the same test is one without them.
+fn leave_out_gains(rate: &mut Value) -> OldGains {
     let fields = match rate.get("type") {
         Some(_) => Some(rate),
         None => rate.get_mut("Adaptive"),
     };
-    let (mut gains, mut tracking) = (false, false);
+    let mut found = OldGains::default();
     for constraint in fields.into_iter().flat_map(|f| list(f, "constraints")) {
-        if let Some(constraint) = constraint.as_object_mut() {
-            if constraint.get("gains").is_some_and(are_old) {
-                constraint.remove("gains");
-                gains = true;
+        if let Some(Value::Object(gains)) = constraint.get_mut("gains") {
+            let old = are_old(gains);
+            let only_kp = !old && !are_new(gains) && gains.contains_key("kp");
+            if old || only_kp {
+                ignore_manual(gains);
             }
-            tracking |= constraint.remove("tracking_gain").is_some();
+            found.old |= old;
+            found.only_kp |= only_kp;
         }
+        let constraint = constraint.as_object_mut();
+        found.tracking |= constraint.is_some_and(|c| c.remove("tracking_gain").is_some());
     }
-    let notes = [(gains, OLD_GAINS), (tracking, OLD_TRACKING_GAIN)];
-    let notes = notes.into_iter().filter(|(is_there, _)| *is_there);
-    notes.map(|(_, note)| note).collect()
+    found
 }
 
-fn are_old(gains: &Value) -> bool {
-    ["ki", "kd"].iter().any(|name| gains.get(name).is_some())
+impl OldGains {
+    fn are_certainly_old(&self) -> bool {
+        self.old || self.tracking
+    }
+
+    /// For JSON that is not in the old form otherwise.
+    fn without_a_test(&self) -> Option<String> {
+        self.are_certainly_old().then(|| self.notes().join("; "))
+    }
+
+    fn appended(&self) -> String {
+        self.notes().iter().map(|n| format!("; {n}")).collect()
+    }
+
+    fn notes(&self) -> Vec<&'static str> {
+        let notes = [
+            (self.old || self.only_kp, OLD_GAINS),
+            (self.tracking, OLD_TRACKING_GAIN),
+        ];
+        let notes = notes.into_iter().filter(|(is_there, _)| *is_there);
+        notes.map(|(_, note)| note).collect()
+    }
 }
 
-/// For JSON that is not in the old form otherwise.
-fn only_notes(notes: Vec<&str>) -> Option<String> {
-    (!notes.is_empty()).then(|| notes.join("; "))
+fn are_old(gains: &Map<String, Value>) -> bool {
+    ["ki", "kd"].iter().any(|name| gains.contains_key(*name))
 }
 
-fn appended(notes: Vec<&str>) -> String {
-    notes.iter().map(|note| format!("; {note}")).collect()
+fn are_new(gains: &Map<String, Value>) -> bool {
+    let names = ["ki_per_s", "kd_s"];
+    names.iter().any(|name| gains.contains_key(*name))
+}
+
+/// What 0.1.36 did with them. It took the settings of its own tuning beside them.
+fn ignore_manual(gains: &mut Map<String, Value>) {
+    for name in ["kp", "ki", "kd"] {
+        gains.remove(name);
+    }
 }
 
 fn translate_rate(old: &Value) -> Result<Value> {
@@ -299,16 +373,19 @@ fn translate_rate(old: &Value) -> Result<Value> {
         // 0.1.36 wrote it with every setpoint, and ignored gains that were given.
         // Development versions wrote gains in the units of today.
         let by_0_1_36 = constraint.remove("tracking_gain").is_some();
-        if constraint.get("gains").is_some_and(are_old) {
+        if let Some(Value::Object(gains)) = constraint.get_mut("gains") {
             if by_0_1_36 {
-                constraint.remove("gains");
-            } else if let Some(Value::Object(gains)) = constraint.get_mut("gains") {
-                for (old, new) in [("ki", "ki_per_s"), ("kd", "kd_s")] {
-                    if let Some(value) = gains.remove(old) {
-                        gains.insert(new.into(), value);
-                    }
+                ignore_manual(gains);
+            }
+            for (old, new) in [("ki", "ki_per_s"), ("kd", "kd_s")] {
+                if let Some(value) = gains.remove(old) {
+                    gains.insert(new.into(), value);
                 }
             }
+        }
+        if let Some(Value::Object(metric)) = constraint.get_mut("metric") {
+            let on_missing = metric.entry("on_missing");
+            on_missing.or_insert_with(|| DEFAULT_ON_MISSING.into());
         }
     }
     let object = fields
@@ -424,7 +501,7 @@ fn to_json(value: &impl serde::Serialize) -> Value {
     serde_json::to_value(value).expect("can always be written as JSON")
 }
 
-fn parse<T: serde::de::DeserializeOwned>(json: Value) -> Result<T> {
+fn parse<T: DeserializeOwned>(json: Value) -> Result<T> {
     serde_json::from_value(json).map_err(|e| invalid(e.to_string()))
 }
 

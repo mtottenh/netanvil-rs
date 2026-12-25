@@ -5,7 +5,7 @@ use netanvil_core::clock::{Clock, TestClock};
 use netanvil_core::{
     build_rate_controller, ControlTiming, StaticRateController, StepRateController,
 };
-use netanvil_types::{MetricsSummary, RateConfig, RateController};
+use netanvil_types::{LatencyPercentiles, MetricsSummary, RateConfig, RateController};
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
@@ -336,7 +336,10 @@ impl Adaptive {
 fn measured(p99_ms: f64, error_rate: f64) -> MetricsSummary {
     MetricsSummary {
         error_rate: Some(error_rate),
-        latency_p99_ns: Some((p99_ms * 1e6) as u64),
+        latency_of_all: LatencyPercentiles {
+            p99_ns: Some((p99_ms * 1e6) as u64),
+            ..Default::default()
+        },
         window_duration: INTERVAL,
         ..Default::default()
     }

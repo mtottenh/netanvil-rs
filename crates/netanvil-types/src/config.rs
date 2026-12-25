@@ -289,12 +289,30 @@ pub struct TcpProtocolConfig {
     pub response_size: ValueDistribution<u32>,
     /// Whether echo mode waits for a response after sending.
     pub expect_response: bool,
+    /// Larger responses are an error, for the framings where the server decides
+    /// the size. Responses are only kept for a plugin that asks for their bodies;
+    /// otherwise this is no limit on memory. It finds replies that do not have this
+    /// framing: any text, taken for a length of 4 bytes, is more than the default.
+    #[serde(
+        default = "default_max_response_bytes",
+        skip_serializing_if = "is_default_max_response_bytes"
+    )]
+    pub max_response_bytes: usize,
     /// Server-side latency injection in microseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency_us: Option<u32>,
     /// Server-side error injection rate per 10,000 requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_rate: Option<u32>,
+}
+
+/// Agents of releases without this limit accept tests that do not change it.
+fn is_default_max_response_bytes(max: &usize) -> bool {
+    *max == default_max_response_bytes()
+}
+
+fn default_max_response_bytes() -> usize {
+    128 * 1024 * 1024
 }
 
 impl Default for TcpProtocolConfig {
@@ -306,6 +324,7 @@ impl Default for TcpProtocolConfig {
             request_size: ValueDistribution::Fixed(0),
             response_size: ValueDistribution::Fixed(0),
             expect_response: true,
+            max_response_bytes: default_max_response_bytes(),
             latency_us: None,
             error_rate: None,
         }
@@ -628,6 +647,7 @@ impl TestConfig {
             external_metrics,
             tls_client,
             protocol,
+            connections,
 
             // Often what makes a test understandable later.
             headers: _,
@@ -641,7 +661,6 @@ impl TestConfig {
             cores: _,
             timeout: _,
             max_in_flight: _,
-            connections: _,
             control_interval: _,
             error_threshold: _,
             bandwidth: _,
@@ -665,12 +684,30 @@ impl TestConfig {
         if let Some(tls) = tls_client {
             secrets.extend(tls.private_keys(NOT_STORED));
         }
-        if let Some(ProtocolConfig::Redis(RedisProtocolConfig { password, .. })) = protocol {
-            secrets.extend(password);
+        match protocol {
+            Some(ProtocolConfig::Redis(redis)) => {
+                let RedisProtocolConfig {
+                    password,
+                    db: _,
+                    command: _,
+                    args: _,
+                } = redis;
+                secrets.extend(password);
+            }
+            None
+            | Some(ProtocolConfig::Tcp(_) | ProtocolConfig::Udp(_) | ProtocolConfig::Dns(_)) => {}
         }
+        let ConnectionConfig {
+            max_connections: _,
+            connect_timeout: _,
+            connection_policy: _,
+            dns_mode: _,
+        } = connections;
+        let metrics_url = external_metrics
+            .iter_mut()
+            .map(|MetricsSource { url, field: _ }| url);
         // Targets with a password are refused, but older releases stored them.
-        let urls = external_metrics.iter_mut().map(|source| &mut source.url);
-        let urls = urls.chain(targets);
+        let urls = metrics_url.chain(targets);
         secrets.extend(urls.filter(|url| **url == NOT_STORED || has_credentials(url)));
         secrets
     }
@@ -1208,10 +1245,19 @@ impl TlsClientConfig {
         &'a mut self,
         placeholder: &'a str,
     ) -> impl Iterator<Item = &'a mut String> {
-        let certs = [&mut self.client_cert, &mut self.ca_cert];
+        let Self {
+            client_cert,
+            client_key,
+            ca_cert,
+            verify_server: _,
+            sni_override: _,
+            cipher_list: _,
+            disable_session_resumption: _,
+        } = self;
+        let certs = [client_cert, ca_cert];
         let with_key = move |pem: &&mut String| holds_key(pem) || **pem == placeholder;
         let certs = certs.into_iter().flatten().filter(with_key);
-        certs.chain(&mut self.client_key)
+        certs.chain(client_key)
     }
 
     /// Whether these settings contain a private key or the path of one. A PEM

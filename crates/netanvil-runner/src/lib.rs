@@ -51,6 +51,7 @@ pub use prepare::{prepare, prepare_on, PreparedTest};
 pub struct Hooks {
     on_progress: Option<netanvil_core::ProgressCallback>,
     commands: Option<flume::Receiver<WorkerCommand>>,
+    only_stops: bool,
     pushed_signals: Option<netanvil_core::SignalSourceFn>,
     ready: Option<flume::Sender<()>>,
     start_gate: Option<flume::Receiver<Placement>>,
@@ -75,6 +76,13 @@ impl Hooks {
     pub fn commands(mut self, rx: flume::Receiver<WorkerCommand>) -> Self {
         self.commands = Some(rx);
         self
+    }
+
+    /// Like [`commands`](Self::commands), for those that only end the test. The
+    /// limit of requests in flight then still follows from the configured rate.
+    pub fn stop_commands(mut self, rx: flume::Receiver<WorkerCommand>) -> Self {
+        self.only_stops = true;
+        self.commands(rx)
     }
 
     /// Polled on every tick for signals pushed by an external system.

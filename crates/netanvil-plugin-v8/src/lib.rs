@@ -27,10 +27,10 @@ use netanvil_plugin::error::{PluginError, Result};
 use netanvil_plugin::spec::{
     wrong_part, wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
 };
-use netanvil_plugin::types::ResponseConfig;
-use netanvil_types::PluginLimits;
+use netanvil_plugin::types::{BodyForm, ResponseConfig};
+use netanvil_types::{PluginLimits, Protocol};
 
-use crate::engine::{call, string, Cache, Engine, Functions, Scope};
+use crate::engine::{call, string, Cache, Engine, Functions, Scope, BUFFERS_IN_MEMORY};
 
 /// A RequestGenerator backed by V8 (rusty_v8).
 pub struct V8Generator<S: PluginSpec> {
@@ -69,12 +69,22 @@ impl<S: PluginSpec> V8Generator<S> {
         Ok(generator)
     }
 
+    /// Returns whether the script has a function for them.
+    fn deliver_targets(&mut self) -> Result<bool> {
+        let targets = self.targets.clone();
+        self.call("update_targets()", |scope, functions, _| {
+            let targets = string_array(scope, &targets)?;
+            let update = &functions.update_targets;
+            Ok(call(scope, update, &[targets], "update_targets()")?.is_true())
+        })
+    }
+
     fn load(&mut self) -> Result<()> {
         let targets = &self.targets;
         let (engine, responses) = Engine::load(&self.script, self.limits, |scope, functions| {
             let targets = string_array(scope, targets)?;
             let config = call(scope, &functions.load, &[targets], "script load")?;
-            read_response_config(scope, config)
+            read_response_config(scope, config, S::PROTOCOL)
         })?;
         self.engine = Some(engine);
         self.responses = responses;
@@ -122,6 +132,7 @@ fn string_array<'s>(
 fn read_response_config<'s>(
     scope: &mut Scope<'s, '_>,
     config: v8::Local<'s, v8::Value>,
+    protocol: Protocol,
 ) -> Result<Option<ResponseConfig>> {
     if config.is_null() {
         return Ok(None);
@@ -130,12 +141,7 @@ fn read_response_config<'s>(
         return Ok(Some(ResponseConfig::on_response_default()));
     }
     let mut fields = V8Fields::new(scope, config, Budget::new(1000), "response_config()")?;
-    let config = ResponseConfig {
-        headers: fields.boolean("headers")?.unwrap_or(false),
-        body: fields.boolean("body")?.unwrap_or(false),
-    };
-    fields.finish()?;
-    Ok(Some(config))
+    ResponseConfig::read(&mut fields, protocol, false).map(Some)
 }
 
 impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
@@ -170,10 +176,11 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
         let Some(wanted) = self.responses else {
             return;
         };
+        let limits = self.limits;
         let mut callbacks = std::mem::take(&mut self.callbacks);
         callbacks.on_response(self.limits.call_timeout, || {
             self.call("on_response()", |scope, functions, _| {
-                let args = response_args(scope, result, wanted)?;
+                let args = response_args(scope, functions, result, wanted, limits)?;
                 call(scope, &functions.on_response, &args, "on_response()")?;
                 Ok(())
             })
@@ -185,30 +192,35 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
         self.responses.is_some()
     }
 
+    fn wants_response_bodies(&self) -> bool {
+        self.responses
+            .is_some_and(|wanted| wanted.body != BodyForm::None)
+    }
+
     fn update_targets(&mut self, targets: netanvil_types::target::Targets) {
         self.specs.update_targets(targets.addrs());
         self.targets = targets.into_names();
-        let targets = self.targets.clone();
-        let update = self.call("update_targets()", |scope, functions, _| {
-            let targets = string_array(scope, &targets)?;
-            call(
-                scope,
-                &functions.update_targets,
-                &[targets],
-                "update_targets()",
-            )?;
-            Ok(())
-        });
-        self.callbacks.record(update);
+        let update = self.deliver_targets();
+        if netanvil_plugin::mentions_update_targets(&self.script) {
+            // One that failed is reported as such.
+            self.specs.note_delivery(*update.as_ref().unwrap_or(&true));
+        }
+        self.callbacks.record(update.map(drop));
+    }
+
+    fn target_changes(&self) -> netanvil_types::target::TargetChanges {
+        let may_define_it = netanvil_plugin::mentions_update_targets(&self.script);
+        self.specs.target_changes(may_define_it)
     }
 }
 
 fn response_args<'s>(
     scope: &mut Scope<'s, '_>,
+    functions: &Functions,
     result: &netanvil_types::ExecutionResult,
     wanted: ResponseConfig,
+    limits: PluginLimits,
 ) -> Result<[v8::Local<'s, v8::Value>; 8]> {
-    let number = |n: f64| -> v8::Local<'s, v8::Value> { v8::Number::new(scope, n).into() };
     let null: v8::Local<v8::Value> = v8::null(scope).into();
     let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
 
@@ -226,14 +238,13 @@ fn response_args<'s>(
     } else {
         undefined
     };
-    let body = match &result.response_body {
-        _ if !wanted.body => undefined,
-        Some(body) => match std::str::from_utf8(body) {
-            Ok(body) => string(scope, body)?.into(),
-            Err(_) => null,
-        },
-        None => null,
+    let body = match (&result.response_body, wanted.body) {
+        (_, BodyForm::None) => undefined,
+        (None, _) => null,
+        (Some(body), BodyForm::Text) => string(scope, &String::from_utf8_lossy(body))?.into(),
+        (Some(body), BodyForm::Bytes) => bytes(scope, functions, body, limits)?,
     };
+    let number = |n: f64| -> v8::Local<'s, v8::Value> { v8::Number::new(scope, n).into() };
     Ok([
         number(result.request_id as f64),
         result.status.map_or(null, |s| number(s.into())),
@@ -244,6 +255,35 @@ fn response_args<'s>(
         headers,
         body,
     ])
+}
+
+/// A `Uint8Array` with a copy of `bytes`, which counts as memory of the script.
+fn bytes<'s>(
+    scope: &mut Scope<'s, '_>,
+    functions: &Functions,
+    bytes: &[u8],
+    limits: PluginLimits,
+) -> Result<v8::Local<'s, v8::Value>> {
+    // Asking V8 for it would cost the script all it has kept.
+    let limit = limits.memory_bytes() / BUFFERS_IN_MEMORY;
+    if bytes.len() > limit {
+        return Err(PluginError::V8(format!(
+            "a body of {} bytes is too large: array buffers can take {limit}, \
+             1/{BUFFERS_IN_MEMORY} of --plugin-memory",
+            bytes.len()
+        )));
+    }
+    let length = v8::Number::new(scope, bytes.len() as f64).into();
+    let value = call(scope, &functions.new_bytes, &[length], "on_response()")?;
+    let array = v8::Local::<v8::Uint8Array>::try_from(value).expect("made by our function");
+    assert_eq!(array.byte_length(), bytes.len());
+    if !bytes.is_empty() {
+        // SAFETY: the array has this length, and nothing else has access to it.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), array.data().cast(), bytes.len());
+        }
+    }
+    Ok(value)
 }
 
 /// Reads the object a script's `generate()` returned.
@@ -635,7 +675,23 @@ mod tests {
         let gen = V8Generator::<netanvil_types::HttpRequestSpec>::new(script, &[]).unwrap();
         assert!(gen.wants_responses());
         let wanted = gen.responses.unwrap();
-        assert!(!wanted.headers && wanted.body);
+        assert!(!wanted.headers && wanted.body == BodyForm::Text);
+        assert!(gen.wants_response_bodies());
+    }
+
+    #[test]
+    fn it_is_known_whether_a_script_has_noticed_new_targets() {
+        let generate = "function generate(ctx) { return { url: '' }; }";
+        for (more, expected) in [
+            ("function update_targets(targets) {}", true),
+            ("// update_targets", false),
+            ("(() => { function update_targets(targets) {} })()", false),
+        ] {
+            let script = format!("{generate}\n{more}");
+            let mut gen =
+                V8Generator::<netanvil_types::HttpRequestSpec>::new(&script, &[]).unwrap();
+            assert_eq!(gen.deliver_targets().unwrap(), expected, "{more}");
+        }
     }
 
     #[test]
@@ -663,8 +719,22 @@ mod tests {
             session_id: None,
         };
         assert_eq!(gen.generate(&ctx).unwrap().url, "http://old.com");
+        assert!(gen.target_changes().check().is_ok());
         gen.update_targets(vec!["http://new.com".to_string()].into());
         assert_eq!(gen.generate(&ctx).unwrap().url, "http://new.com");
+    }
+
+    #[test]
+    fn a_script_without_update_targets_does_not_take_them() {
+        let script = "function generate(ctx) { return { url: 'http://a/' }; }";
+        let gen = V8Generator::<netanvil_types::HttpRequestSpec>::new(script, &[]).unwrap();
+        let reason = gen.target_changes().check().unwrap_err();
+        assert!(reason.contains("has no update_targets"), "{reason}");
+
+        // Not yet.
+        let script = "function generate(ctx) { update_targets = () => {}; return { url: '' }; }";
+        let gen = V8Generator::<netanvil_types::HttpRequestSpec>::new(script, &[]).unwrap();
+        assert!(gen.target_changes().check().is_ok());
     }
 
     #[test]

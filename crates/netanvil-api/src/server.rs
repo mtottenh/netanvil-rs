@@ -103,6 +103,11 @@ impl ControlServer {
         self.service.local_addr()
     }
 
+    /// Where the test gets its commands from, for others that control it as well.
+    pub fn commands(&self) -> flume::Sender<WorkerCommand> {
+        self.command_tx.clone()
+    }
+
     /// Spawn the server on a background thread.
     pub fn spawn(self) -> ControlServerHandle {
         let thread = std::thread::Builder::new()

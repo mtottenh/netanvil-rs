@@ -72,7 +72,8 @@ When it is interrupted with Ctrl-C or SIGTERM, *leader-server* cancels the runni
 test, unless that has sent all its requests, waits for outstanding requests until the test's drain timeout, stores the
 result and exits with status 0. Queued tests run when it is started again. A second
 time, it exits at once with status 1, and the agents stop when they notice that it
-is gone.
+is gone. Signals within 0.2 seconds of the first one count as the same one, and one
+that is ignored when it starts stays ignored.
 
 systemd kills a service that takes longer to stop than _TimeoutStopSec=_, 90 seconds
 by default. The running test then counts as failed, and its result is lost. Make it

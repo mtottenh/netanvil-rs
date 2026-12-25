@@ -1,4 +1,6 @@
+use std::ffi::OsString;
 use std::io::IsTerminal;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -13,6 +15,7 @@ mod doc_tests;
 mod output;
 mod parsing;
 mod rate_args;
+mod stderr;
 mod target_args;
 mod test_args;
 
@@ -88,16 +91,17 @@ enum Commands {
         #[arg(long)]
         allow_js_plugins: bool,
 
-        #[arg(long, value_name = "MIB", help = help_for_max_plugin_memory())]
+        #[arg(long, value_name = "MIB", value_parser = max_plugin_memory)]
+        #[arg(help = help_for_max_plugin_memory())]
         max_plugin_memory: Option<u32>,
 
         /// Longest --plugin-load-timeout that a test may ask for
-        #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+        #[arg(long, value_name = "DURATION", value_parser = max_plugin_load_timeout)]
         #[arg(default_value = format_duration(MAX_PLUGIN_LOAD_TIMEOUT))]
         max_plugin_load_timeout: Duration,
 
         /// Longest --plugin-call-timeout that a test may ask for
-        #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+        #[arg(long, value_name = "DURATION", value_parser = max_plugin_call_timeout)]
         #[arg(default_value = format_duration(MAX_PLUGIN_CALL_TIMEOUT))]
         max_plugin_call_timeout: Duration,
 
@@ -215,6 +219,38 @@ enum Commands {
     Certs(commands::certs::Args),
 }
 
+// A limit outside of what a test may ask for would refuse every plugin, or never
+// apply.
+
+fn max_plugin_memory(given: &str) -> Result<u32, String> {
+    let mib = given.parse().map_err(|_| "it takes a number of MiB")?;
+    let (least, most) = PluginLimits::MEMORY_MB.into_inner();
+    match PluginLimits::MEMORY_MB.contains(&mib) {
+        true => Ok(mib),
+        false => Err(format!("a test may ask for {least} to {most}")),
+    }
+}
+
+fn max_plugin_load_timeout(given: &str) -> Result<Duration, String> {
+    max_plugin_time(given, PluginLimits::LOAD_TIMEOUT)
+}
+
+fn max_plugin_call_timeout(given: &str) -> Result<Duration, String> {
+    max_plugin_time(given, PluginLimits::CALL_TIMEOUT)
+}
+
+fn max_plugin_time(given: &str, allowed: RangeInclusive<Duration>) -> Result<Duration, String> {
+    let time = parse_duration(given).map_err(|e| e.to_string())?;
+    let (least, most) = allowed.into_inner();
+    if !(least..=most).contains(&time) {
+        // The least is less than a second.
+        let least = format!("{}ms", least.as_millis());
+        let most = format_duration(most);
+        return Err(format!("a test may ask for {least} to {most}"));
+    }
+    Ok(time)
+}
+
 fn help_for_max_plugin_memory() -> String {
     let (least, most) = (
         PluginLimits::default().memory_mb,
@@ -272,7 +308,7 @@ fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().collect();
     let output = OutputFormat::of(&arguments);
     let parsed = Cli::command()
-        .try_get_matches_from(arguments)
+        .try_get_matches_from(&arguments)
         .and_then(|matches| Ok((Cli::from_arg_matches(&matches)?, matches)));
     let (cli, matches) = match parsed {
         Ok(parsed) => parsed,
@@ -281,7 +317,7 @@ fn main() -> ExitCode {
                 Some(text) => Cli::command().error(e.kind(), text),
                 None => e,
             };
-            hide_secret(&mut e);
+            hide_secret(&mut e, &arguments);
             // Includes --help and --version, which are no errors.
             let _ = e.print();
             if !e.use_stderr() {
@@ -302,7 +338,8 @@ fn main() -> ExitCode {
         tracing::debug!("cannot raise the limit on open files: {e}");
     }
     let (_, given) = matches.subcommand().expect("required");
-    match run(cli.command, given) {
+    let is_test = matches!(cli.command, Commands::Test { .. } | Commands::Leader { .. });
+    let code = match run(cli.command, given) {
         Ok(code) => code,
         Err(failure) => {
             output::note(format_args!("Error: {:?}\n", failure.error));
@@ -311,7 +348,11 @@ fn main() -> ExitCode {
             }
             failure.code.into()
         }
+    };
+    if is_test {
+        commands::signals::end_if_interrupted();
     }
+    code
 }
 
 /// Options whose value can have a password or a key in it.
@@ -326,26 +367,92 @@ const SECRET_OPTIONS: [&str; 8] = [
     "--redis-arg",
 ];
 
-/// clap repeats a value that is wrong, and errors end up in logs.
-fn hide_secret(error: &mut clap::Error) {
+/// clap repeats what it does not understand, and errors end up in logs.
+fn hide_secret(error: &mut clap::Error, arguments: &[OsString]) {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
+    const HIDDEN: &str = "...";
+    let hide = |error: &mut clap::Error, kind| {
+        error.insert(kind, ContextValue::String(HIDDEN.into()));
+    };
+    if let Some(ContextValue::String(given)) = error.get(ContextKind::InvalidSubcommand) {
+        // A name that is similar to one of ours can only be a typing error.
+        let is_similar = error.get(ContextKind::SuggestedSubcommand).is_some();
+        if !is_similar || !given.chars().all(is_in_names) {
+            hide(error, ContextKind::InvalidSubcommand);
+            error.remove(ContextKind::Suggested);
+        }
+    }
     let Some(ContextValue::String(option)) = error.get(ContextKind::InvalidArg) else {
         return;
     };
-    // The rest of a value without quotes, as in `--header Authorization: Bearer x`.
-    if error.kind() == ErrorKind::UnknownArgument && !option.starts_with('-') {
-        error.insert(ContextKind::InvalidArg, ContextValue::String("...".into()));
-        let tip = "a value that contains a space needs quotes around it";
+    let is_similar = error.get(ContextKind::SuggestedArg).is_some();
+    if error.kind() == ErrorKind::UnknownArgument
+        && (!is_option_name(option, is_similar) || can_be_value(option, arguments))
+    {
+        let tip = if option.starts_with('-') {
+            // As in `--payload '-----BEGIN PRIVATE KEY-----'`.
+            "a value that begins with '-' has to follow a '=', as in --payload=-1"
+        } else {
+            // The rest of a value without quotes, as in `--header Authorization: Bearer x`.
+            "a value that contains a space needs quotes around it"
+        };
+        hide(error, ContextKind::InvalidArg);
         let tips = ContextValue::StyledStrs(vec![tip.into()]);
         error.insert(ContextKind::Suggested, tips);
+        // It would say what the argument looks like.
+        error.remove(ContextKind::SuggestedArg);
         return;
     }
     // For example `--header <HEADER>`.
     let name = option.split([' ', '=']).next().unwrap_or_default();
-    if SECRET_OPTIONS.contains(&name) && error.get(ContextKind::InvalidValue).is_some() {
-        let hidden = ContextValue::String("...".into());
-        error.insert(ContextKind::InvalidValue, hidden);
+    // Another kind of error is not about the value, but about that there is one, as in
+    // `--no-spin=VALUE`. Then it was meant for something else.
+    let is_wrong = matches!(
+        error.kind(),
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation
+    );
+    // clap says that a value is missing if this one is empty.
+    let has_value = match error.get(ContextKind::InvalidValue) {
+        Some(ContextValue::String(value)) => !value.is_empty(),
+        value => value.is_some(),
+    };
+    if has_value && (SECRET_OPTIONS.contains(&name) || !is_wrong) {
+        hide(error, ContextKind::InvalidValue);
     }
+}
+
+/// Whether an argument that is not known was meant as the value of an option that can
+/// have a secret, or follows `--`.
+fn can_be_value(unknown: &str, arguments: &[OsString]) -> bool {
+    let arguments: Vec<_> = arguments.iter().map(|a| a.to_string_lossy()).collect();
+    let end_of_options = arguments.iter().position(|a| a == "--");
+    arguments.iter().enumerate().skip(1).any(|(i, argument)| {
+        // clap leaves out what follows a `=` or the first letter.
+        argument.starts_with(unknown)
+            && (end_of_options.is_some_and(|end| end < i)
+                || arguments[i - 1] == "-H"
+                || SECRET_OPTIONS.contains(&&*arguments[i - 1]))
+    })
+}
+
+/// The letters in the names of options and commands.
+fn is_in_names(c: char) -> bool {
+    c.is_ascii_lowercase() || c == '-'
+}
+
+/// Whether an argument that is not known can only be a mistyped option. That of an
+/// option that `is_similar` to a known one may have other letters as well.
+fn is_option_name(argument: &str, is_similar: bool) -> bool {
+    let Some(name) = argument.strip_prefix("--") else {
+        // clap only gives the first letter.
+        let mut letters = argument.chars();
+        return letters.next() == Some('-')
+            && letters.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && letters.next().is_none();
+    };
+    let is_usual = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && (name.chars().all(is_in_names) || is_similar && name.chars().all(is_usual))
 }
 
 /// To stderr, since stdout is for the result.
@@ -360,7 +467,7 @@ fn start_logging(debug: bool) {
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)
-        .with_writer(std::io::stderr)
+        .with_writer(|| stderr::Stderr)
         // It would panic if stderr cannot be written.
         .log_internal_errors(false)
         .with_ansi(std::io::stderr().is_terminal() && !no_color)
@@ -612,6 +719,81 @@ mod tests {
         }
         assert!(parse("test T --api-port 1 --certs x").is_ok());
         assert!(parse("test T --certs x").is_err(), "it has no effect");
+    }
+
+    /// Errors end up in logs, and clap repeats what it does not understand.
+    #[test]
+    fn an_argument_is_only_repeated_if_it_is_the_name_of_an_option() {
+        let said = |args: &[&str]| {
+            let args = [&["netanvil-cli", "test", "--url", "http://t/"], args].concat();
+            let arguments: Vec<OsString> = args.into_iter().map(Into::into).collect();
+            let mut error = Cli::try_parse_from(&arguments).err().unwrap();
+            hide_secret(&mut error, &arguments);
+            error.to_string()
+        };
+        for args in [
+            &["--payload", "-----BEGIN PRIVATE KEY-----S3CRET"][..],
+            &["--payload", "--S3CRET"],
+            &["--payload", "--s3cret/S3CRET"],
+            &["-H", "--Token: S3CRET"],
+            &["-H", "--token: S3CRET"],
+            &["-H", "--method: S3CRET"],
+            &["-H", "-S3CRET"],
+            // These look like options.
+            &["--payload", "--s-3cret"],
+            &["--payload", "--durationS3CRET"],
+            &["--payload", "--duration-s-3cret=x"],
+            &["-H", "--s-3cret"],
+            &["-H", "--token"],
+            &["--payload", "--token"],
+            &["--", "--token"],
+            &["--", "--s-3cret"],
+            &["--", "--payload"],
+            &["-S3CRET"],
+            // This takes no value.
+            &["--no-spin=S3CRET"],
+        ] {
+            let error = said(args);
+            assert!(!error.to_lowercase().contains("3cret"), "{error}");
+            assert!(!error.to_lowercase().contains("token"), "{error}");
+        }
+        let error = said(&["--payload", "-----BEGIN PRIVATE KEY-----"]);
+        assert!(error.contains("'...'"), "{error}");
+        assert!(error.contains("--payload=-1"), "{error}");
+        for option in ["--payload", "--header"] {
+            let error = said(&[option]);
+            assert!(error.contains("a value is required"), "{error}");
+        }
+        // The `=` helps indeed.
+        let args = ["--url", "tcp://t:1", "--payload=-----BEGIN"];
+        assert!(parse(&format!("test {}", args.join(" "))).is_ok());
+
+        let error = said(&["--duratoin", "1s"]);
+        assert!(error.contains("'--duratoin'"), "{error}");
+        assert!(error.contains("'--duration'"), "{error}");
+        let error = said(&["--Duration", "1s"]);
+        assert!(error.contains("'--Duration'"), "{error}");
+        let error = said(&["--nothing-like-it"]);
+        assert!(error.contains("'--nothing-like-it'"), "{error}");
+    }
+
+    /// Others would refuse every plugin, or never apply.
+    #[test]
+    fn the_limits_of_an_agent_are_among_those_a_test_can_ask_for() {
+        for (option, good, bad) in [
+            ("--max-plugin-memory", ["16", "2048"], ["15", "2049"]),
+            ("--max-plugin-load-timeout", ["1ms", "60s"], ["0s", "61s"]),
+            ("--max-plugin-call-timeout", ["1ms", "10s"], ["0s", "11s"]),
+        ] {
+            for value in good {
+                assert!(parse(&format!("agent {option} {value}")).is_ok(), "{value}");
+            }
+            for value in bad {
+                let error = parse(&format!("agent {option} {value}")).unwrap_err();
+                let error = error.to_string();
+                assert!(error.contains("a test may ask for"), "{error}");
+            }
+        }
     }
 
     /// Whoever upgrades finds out what to do.

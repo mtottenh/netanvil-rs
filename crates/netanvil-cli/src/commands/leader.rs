@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -13,7 +12,7 @@ use netanvil_serve::{Access, Credentials, Port};
 use netanvil_types::TestConfig;
 
 use crate::access::{self, Certificates, ClusterFiles};
-use crate::commands::signals::Signals;
+use crate::commands::signals::{Interrupts, Nth};
 use crate::output::{self, Failure, OutputArgs, Progress};
 
 pub fn run(
@@ -54,10 +53,15 @@ pub fn run(
         .build()
         .context("failed to create tokio runtime")?;
     // From here on, signals cannot leave the directory behind.
-    let mut signals = rt.block_on(async { Signals::new() })?;
+    let interrupts = Interrupts::start(
+        output.format,
+        "interrupted; the agents may still be busy for a while",
+    )?;
 
     // Temporary result store (one-shot mode doesn't persist to disk).
-    let tmp_dir = tempfile::tempdir().context("failed to create temp dir for results")?;
+    let tmp_dir = interrupts
+        .temporary_dir()
+        .context("failed to create temp dir for results")?;
     let store = ResultStore::open(tmp_dir.path(), 1).context("failed to open temp result store")?;
 
     let queue = TestQueue::new(store);
@@ -74,14 +78,19 @@ pub fn run(
     };
 
     let (cancelled_queue, cancelled_id) = (queue.clone(), test_id.clone());
+    interrupts.test_starts(move |_: Nth| {
+        // It counts itself how often it is called.
+        !matches!(
+            cancelled_queue.cancel_own(&cancelled_id),
+            CancelResult::OnlyWaiting
+        )
+    });
 
     // Clone for use after the async block.
     let result_queue = queue.clone();
     let result_test_id = test_id.clone();
 
-    let was_interrupted = Cell::new(false);
-    let interrupted_once = &was_interrupted;
-    let abandoned = rt.block_on(async {
+    rt.block_on(async {
         let scheduler = scheduler_queue.run_scheduler(queue_config);
         tokio::pin!(scheduler);
 
@@ -122,52 +131,26 @@ pub fn run(
             }
         };
 
-        // The test then ends like any other, with a result.
-        let interrupted = async {
-            signals.next().await;
-            match cancelled_queue.cancel_own(&cancelled_id) {
-                CancelResult::OnlyWaiting => tracing::warn!(
-                    "the test is over, waiting for its last requests; to leave at once without a \
-                     result, interrupt this again"
-                ),
-                _ => {
-                    interrupted_once.set(true);
-                    tracing::warn!(
-                        "stopping the agents; to leave at once, interrupt this again: the agents \
-                         then stop when they notice that this leader is gone"
-                    );
-                }
-            }
-            signals.next().await;
-        };
-
         // Run all concurrently; progress_poll completes when test finishes.
-        let abandoned = tokio::select! {
-            _ = &mut scheduler => false,
-            _ = &mut metrics_future => false,
-            _ = progress_poll => false,
-            _ = interrupted => true,
-        };
+        tokio::select! {
+            _ = &mut scheduler => {},
+            _ = &mut metrics_future => {},
+            _ = progress_poll => {},
+        }
         shown.end();
-        abandoned
     });
     let info = result_queue.get_info(&result_test_id);
     let result = result_queue.get_result(&result_test_id);
     if let Err(e) = tmp_dir.close() {
         tracing::warn!("cannot remove temporary files: {e}");
     }
-    signals.stop();
-    if abandoned {
-        return Err(anyhow!("interrupted; the agents may still be busy for a while").into());
-    }
+    let was_stopped = interrupts.end();
 
     let info = info.context("the test is not known any more")?;
     let error = info.error.map(|e| anyhow!("the test failed: {e}"));
     let error = match error {
         // Whoever stopped the test needs to know what else went wrong.
-        Some(error) if was_interrupted.get() => {
-            Some(anyhow!("the test was stopped by a signal; {error}"))
-        }
+        Some(error) if was_stopped => Some(anyhow!("the test was stopped by a signal; {error}")),
         None if info.status == TestStatus::Cancelled => {
             Some(anyhow!("the test was stopped by a signal"))
         }
@@ -206,6 +189,7 @@ pub(crate) fn check(
     metrics_port: Option<u16>,
 ) -> Result<Checked, Failure> {
     config.validate().map_err(Failure::usage)?;
+    super::warn_about_schedule(&config);
     super::check_signals(&config, false).map_err(Failure::usage)?;
 
     let certificates = || {

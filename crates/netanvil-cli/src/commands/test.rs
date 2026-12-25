@@ -7,6 +7,7 @@ use anyhow::Context;
 
 use netanvil_api::{ControlServer, SharedState, TestSide};
 use netanvil_core::report::ProgressLine;
+use netanvil_core::WorkerCommand;
 use netanvil_runner::Hooks;
 use netanvil_serve::Access;
 use netanvil_types::{
@@ -14,6 +15,7 @@ use netanvil_types::{
 };
 
 use crate::access::{self, Certificates};
+use crate::commands::signals::{Interrupts, Nth};
 use crate::cpu_args::CpuArgs;
 use crate::output::{self, note, Failure, OutputArgs, Progress};
 use crate::parsing::format_bandwidth;
@@ -27,6 +29,10 @@ pub fn run(
 ) -> Result<ExitCode, Failure> {
     let (config, api) = check(config, api_port, certs)?;
     cpus.apply(config.cores).map_err(Failure::usage)?;
+    let interrupts = Interrupts::start(
+        output.format,
+        "interrupted; the test ended at once, without a result",
+    )?;
     describe(&config);
 
     let criteria = config.criteria.clone();
@@ -41,11 +47,26 @@ pub fn run(
         NetAnvilError::Config(_) => Failure::usage(e),
         _ => anyhow::Error::from(e).into(),
     })?;
+    state.set_target_changes(test.target_changes());
 
-    let mut hooks = Hooks::new();
-    if let Some((port, access)) = api {
-        hooks = serve(port, access, state.clone(), hooks)?;
-    }
+    let (hooks, commands) = match api {
+        Some((port, access)) => serve(port, access, state.clone(), &interrupts)?,
+        None => {
+            let (commands, received) = flume::unbounded();
+            let hooks = Hooks::new()
+                .stop_commands(received)
+                .on_drain(interrupts.on_drain());
+            (hooks, commands)
+        }
+    };
+    interrupts.test_starts(move |nth| {
+        // Nobody receives it if the test has just ended.
+        let _ = commands.send(match nth {
+            Nth::First => WorkerCommand::Stop,
+            Nth::Second => WorkerCommand::StopNow,
+        });
+        true
+    });
     let progress = Rc::new(RefCell::new(Progress::new()));
     let shown = progress.clone();
     let hooks = hooks.on_progress(move |update| {
@@ -55,14 +76,24 @@ pub fn run(
     });
 
     let result = test.run(hooks);
+    let was_stopped = interrupts.end();
     progress.borrow().end();
+    let by_signal = "the test was stopped by a signal";
     let result = result.map_err(|e| match e {
         // For example an event log that cannot be created.
         NetAnvilError::Config(_) => Failure::usage(e),
+        _ if was_stopped => anyhow::Error::from(e).context(by_signal).into(),
         _ => anyhow::Error::from(e).context("load test failed").into(),
     })?;
     let verdict = result.judge(&criteria);
     let error = result.incomplete.clone().map(anyhow::Error::msg);
+    let error = match was_stopped {
+        true => Some(match error {
+            Some(error) => error.context(by_signal),
+            None => anyhow::anyhow!(by_signal),
+        }),
+        false => error,
+    };
     output::finish(&result, &verdict, error, output.format)
 }
 
@@ -79,6 +110,7 @@ pub(crate) fn check(
             .map_err(|e| Failure::usage(anyhow::anyhow!("--external-metrics-url: {e}")))?;
     }
     config.validate().map_err(Failure::usage)?;
+    super::warn_about_schedule(&config);
     super::check_signals(&config, api_port.is_some()).map_err(Failure::usage)?;
     let api = |port| {
         access::refuse_tokens(&[access::API_TOKEN])?;
@@ -89,11 +121,17 @@ pub(crate) fn check(
     Ok((config, api))
 }
 
-/// Offer the control API while the test runs.
-fn serve(port: u16, access: Access, state: SharedState, hooks: Hooks) -> Result<Hooks, Failure> {
+/// Offer the control API while the test runs. Also returns where to send commands.
+fn serve(
+    port: u16,
+    access: Access,
+    state: SharedState,
+    interrupts: &Interrupts,
+) -> Result<(Hooks, flume::Sender<WorkerCommand>), Failure> {
     let (server, test) = ControlServer::new(&port.to_string(), access, state)
         .context(format!("failed to start API server on port {port}"))?;
     let addr = server.local_addr().context("no address for the API")?;
+    let sender = server.commands();
     let _server_handle = server.spawn();
     tracing::info!(%addr, "control API listening");
     let TestSide {
@@ -101,10 +139,15 @@ fn serve(port: u16, access: Access, state: SharedState, hooks: Hooks) -> Result<
         on_drain,
         pushed_signals,
     } = test;
-    Ok(hooks
+    let drain = interrupts.on_drain();
+    let hooks = Hooks::new()
         .commands(commands)
-        .on_drain(on_drain)
-        .pushed_signals(pushed_signals))
+        .on_drain(move || {
+            on_drain();
+            drain();
+        })
+        .pushed_signals(pushed_signals);
+    Ok((hooks, sender))
 }
 
 /// Say what is about to happen.

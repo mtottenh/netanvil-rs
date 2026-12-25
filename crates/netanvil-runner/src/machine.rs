@@ -601,7 +601,7 @@ mod tests {
         let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let connection = std::net::TcpStream::connect(first.local_addr().unwrap()).unwrap();
         let listeners = [first, std::net::TcpListener::bind("127.0.0.1:0").unwrap()];
-        let lasting = Machine::this().lasting_sockets();
+        let lasting = Machine::this().lasting_sockets().unwrap();
         for listener in &listeners {
             assert!(lasting.contains(&inode(listener)), "{listener:?}");
         }

@@ -61,7 +61,9 @@ fn the_program() {
         Ok(view) => view,
         Err(why) => return note(&format!("no view: {why}")),
     };
-    handle(libc::SIGINT);
+    if plan != "ignore ctrl-c" {
+        handle(libc::SIGINT);
+    }
     if plan == "handle signals" {
         handle(libc::SIGTERM);
     }
@@ -106,6 +108,7 @@ fn the_program() {
         assert!(is_gone());
     }
     note("the report");
+    netanvil_dashboard::interrupt_others(|| ());
 }
 
 struct Program {
@@ -320,10 +323,15 @@ fn whoever_presses_ctrl_c_sees_the_end_and_kill_takes_the_view_away() {
     assert_in_order(&terminal, &["Left", "Interrupted(4)", "the report"]);
 }
 
-/// Without the view, the terminal sends it to all of them.
+/// Without the view, the terminal sends it to all of them at once. But some would not wait
+/// for the end then, and kill the program.
 #[test]
-fn ctrl_c_is_for_a_script_as_well() {
-    let script = r#"trap 'echo "the script, too"' INT; "$0" "$@"; echo "the next one""#;
+fn ctrl_c_is_for_a_script_as_well_but_only_at_the_end() {
+    let script = r#"
+        trap 'echo "the script, too"' INT
+        "$0" "$@" | (trap 'echo "whoever reads its output" >&2' INT; cat)
+        echo "the next one"
+    "#;
     let mut command = command("run", &["sh", "-c", script]);
     let mut terminal = Terminal::run(&mut command, (80, 24), None, None);
     terminal.wait_for_text("checkout-soak");
@@ -331,8 +339,32 @@ fn ctrl_c_is_for_a_script_as_well() {
     terminal.wait_for_text("waiting for the last requests");
     interrupt_again(&mut terminal);
     assert!(terminal.end().success());
-    let expected = ["the report", "the script, too", "the next one"];
+    let expected = [
+        "the report",
+        "whoever reads its output",
+        "the script, too",
+        "the next one",
+    ];
     assert_in_order(&terminal, &expected);
+}
+
+/// Then the end of the program has nothing to do with it.
+#[test]
+fn a_program_that_ignores_ctrl_c_does_not_keep_it_from_others() {
+    let told = tempfile::NamedTempFile::new().unwrap();
+    let script = r#"
+        (trap "" INT; exec "$0" "$@") | (trap 'echo "interrupted" > "$TOLD"' INT; cat)
+    "#;
+    let mut command = command("ignore ctrl-c", &["sh", "-c", script]);
+    command.env("TOLD", told.path());
+    let mut terminal = Terminal::run(&mut command, (80, 24), None, None);
+    terminal.wait_for_text("checkout-soak");
+    terminal.send("\x03");
+    wait_for_text_in(&told, "interrupted");
+    assert!(terminal.screen.is_other());
+    answer(&mut terminal, "S", "at once");
+    terminal.end();
+    assert_in_order(&terminal, &["the report"]);
 }
 
 #[test]

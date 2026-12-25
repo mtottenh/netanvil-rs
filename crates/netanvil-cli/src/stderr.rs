@@ -432,7 +432,7 @@ fn is_own_terminal() -> bool {
     unsafe { libc::tcgetpgrp(libc::STDERR_FILENO) >= 0 }
 }
 
-fn metadata(stream: &impl AsFd) -> Option<std::fs::Metadata> {
+pub fn metadata(stream: &impl AsFd) -> Option<std::fs::Metadata> {
     let copy = stream.as_fd().try_clone_to_owned().ok()?;
     File::from(copy).metadata().ok()
 }

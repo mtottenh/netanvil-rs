@@ -54,8 +54,9 @@ pub trait Source: Send + 'static {
 /// Who cares about Ctrl-C, which is a key and no signal in the view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CtrlC {
-    /// It is SIGINT for this process and the script that runs it, as it would be without
-    /// the view. The process handles it, and says so with [`received`](crate::received).
+    /// It is SIGINT, as it would be without the view. This process gets it at once, handles
+    /// it, and says so with [`received`](crate::received). The others in front of the
+    /// terminal get it when it ends, with [`interrupt_others`](crate::interrupt_others).
     Interrupt,
     /// It leaves the view.
     Leave,
@@ -472,7 +473,7 @@ impl<S: Source> View<S> {
     fn ctrl_c(&mut self) {
         match self.ctrl_c {
             CtrlC::Leave => self.close(),
-            CtrlC::Interrupt => signals::send_to_all(libc::SIGINT),
+            CtrlC::Interrupt => signals::interrupt(),
         }
     }
 

@@ -19,7 +19,7 @@ pub mod view;
 
 pub use app::{Action, App, Command, Key};
 pub use run::{CtrlC, Dashboard, Setup, Source};
-pub use signals::received;
+pub use signals::{interrupt_others, received};
 pub use terminal::{is_gone, is_shown, restore, wait_until_gone, PATIENCE};
 pub use view::Look;
 

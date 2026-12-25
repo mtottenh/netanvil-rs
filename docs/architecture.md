@@ -1636,9 +1636,11 @@ view never waits for the terminal.
   any thread, a signal, Ctrl-Z. `terminal::restore` also works in a signal handler. If
   the terminal takes nothing just then, it gets the rest as soon as it does.
 - **Ctrl-C** is only a key as long as the view reads it, so the view sends the signal
-  itself, like the terminal to this program and the script that runs it. What stops a
-  test is the same with and without the view (`Interrupts` in the CLI), and only tells
-  the view (`netanvil_dashboard::received`).
+  itself. What stops a test is the same with and without the view (`Interrupts` in the
+  CLI), and only tells the view (`netanvil_dashboard::received`). The terminal would
+  send the signal to all programs in front of it, but the others only get it when this
+  one ends. A script needs it to end as well, but some would not wait for the test:
+  Python's `subprocess.run` kills it after 0.25 seconds, with the view on the screen.
 - **A channel for commands** usually makes the engine allow more requests in flight,
   because somebody can raise the rate. For the view it does not, nor for signals, which
   only stop a test (`TestOptions::keep_in_flight_limit`). Otherwise some tests would

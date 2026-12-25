@@ -306,30 +306,42 @@ fn assert_was_stopped_by_a_signal(result: &Value) {
     assert!(error.starts_with(expected), "{result}");
 }
 
+/// A script that runs this test with `"$0" "$@"`.
+fn in_script(script: &str, test: &Command) -> Command {
+    let mut shell = Command::new("sh");
+    shell.args(["-c", script]).arg(test.get_program());
+    shell.args(test.get_args());
+    for (name, value) in test.get_envs() {
+        match value {
+            Some(value) => shell.env(name, value),
+            None => shell.env_remove(name),
+        };
+    }
+    shell
+}
+
+/// A script ends as well. Whoever else is in front of the terminal only learns of Ctrl-C
+/// when the result is there, so one that reads it from a pipe has all of it, even if it
+/// waits for the end.
 #[test]
 fn ctrl_c_in_the_view_ends_a_script_that_runs_one_test_after_the_other() {
     let _alone = alone();
-    let (server, result) = (recording::http(), Output::new());
-    let test = view(&server, "--rps 20 --duration 10m --output json");
-    let mut script = Command::new("sh");
-    script
-        .args(["-c", r#""$0" "$@"; echo "the next one" >&2; "$0" "$@""#])
-        .arg(test.get_program())
-        .args(test.get_args());
-    for (name, value) in test.get_envs() {
-        match value {
-            Some(value) => script.env(name, value),
-            None => script.env_remove(name),
-        };
+    for script in [
+        r#""$0" "$@"; echo "the next one" >&2; "$0" "$@""#,
+        r#""$0" "$@" | (all=$(cat); echo "$all"); echo "the next one" >&2"#,
+    ] {
+        let (server, result) = (recording::http(), Output::new());
+        let test = view(&server, "--rps 20 --duration 10m --output json");
+        let mut script = in_script(script, &test);
+        let mut terminal = Terminal::run(&mut script, SIZE, Some(result.file()), None);
+        terminal.wait_for_text("of 20 requests/s");
+        terminal.send(CTRL_C);
+        assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
+        assert!(terminal.is_restored());
+        assert_was_stopped_by_a_signal(&result.json());
+        let normal = terminal.screen.normal();
+        assert!(!normal.contains("the next one"), "{normal}");
     }
-    let mut terminal = Terminal::run(&mut script, SIZE, Some(result.file()), None);
-    terminal.wait_for_text("of 20 requests/s");
-    terminal.send(CTRL_C);
-    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
-    assert!(terminal.is_restored());
-    assert_was_stopped_by_a_signal(&result.json());
-    let normal = terminal.screen.normal();
-    assert!(!normal.contains("the next one"), "{normal}");
 }
 
 /// In an emergency, nobody looks at what the screen says after the first press.

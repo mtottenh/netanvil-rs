@@ -6,7 +6,7 @@
 
 use std::ffi::c_int;
 use std::io;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst};
 use std::time::Duration;
 
 use crate::terminal::{self, poll};
@@ -32,6 +32,8 @@ pub enum Wake {
 static PIPE: AtomicI32 = AtomicI32::new(-1);
 /// How often one came that ends the process.
 static ENDS: AtomicU32 = AtomicU32::new(0);
+/// Ctrl-C was pressed in the view, and only this process knows it.
+static IS_CTRL_C_OURS: AtomicBool = AtomicBool::new(false);
 
 // These are no numbers of signals.
 const LOOK: u8 = 0;
@@ -229,10 +231,33 @@ pub fn block() {
 }
 
 /// Send the signal of a key that sends none in the view. As without the view, it is for
-/// all processes in front of the terminal: a script that runs this one ends with it.
+/// all processes in front of the terminal.
 pub fn send_to_all(signal: c_int) {
     // SAFETY: this only sends a signal.
     unsafe { libc::kill(0, signal) };
+}
+
+/// Ctrl-C, which only this process gets for now: it needs some time to end its test, and
+/// whoever runs it may not wait for that. Python's `subprocess.run` kills it 0.25 seconds
+/// after this signal, and then nobody could restore the terminal.
+pub fn interrupt() {
+    if is_ignored(libc::SIGINT) {
+        // Then the end of this process has nothing to do with it.
+        return send_to_all(libc::SIGINT);
+    }
+    IS_CTRL_C_OURS.store(true, SeqCst);
+    // SAFETY: this only sends a signal.
+    unsafe { libc::kill(libc::getpid(), libc::SIGINT) };
+}
+
+/// To be called when a signal ends this process. If that is Ctrl-C from the view, the others
+/// in front of the terminal get it now, after `work`, and this process gets it once more: a
+/// script that runs it ends as well.
+pub fn interrupt_others(work: impl FnOnce()) {
+    if IS_CTRL_C_OURS.swap(false, SeqCst) {
+        work();
+        send_to_all(libc::SIGINT);
+    }
 }
 
 /// Stop, as Ctrl-Z does it, and return when it goes on. `everybody` stops the other

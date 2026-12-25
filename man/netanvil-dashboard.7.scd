@@ -214,6 +214,10 @@ but once more after every 2 seconds. A result of a test that was stopped is inco
 says so. Afterwards, the program ends itself with the signal, and a script that has
 started it ends as well, see *netanvil-cli*(1).
 
+Without the view, the terminal sends the signal to everything in front of it at once. In
+the view, the others only get it when the program ends: the script, and whoever reads the
+result from a pipe, such as *jq*, which has half a second to work with it before that.
+
 *watch* only shows a test: there, Ctrl-C leaves the view as *q* does, and the test goes on.
 
 SIGTERM does the same as Ctrl-C, but it closes the view at once. Whoever sends it may

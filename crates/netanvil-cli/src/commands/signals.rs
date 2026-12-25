@@ -1,3 +1,6 @@
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
@@ -16,7 +19,7 @@ const PATIENCE: Duration = Duration::from_secs(2);
 /// `timeout`, send theirs to a process and then to its group.
 const SAME: Duration = Duration::from_millis(200);
 
-/// How long the last words may take. Nobody may be reading them.
+/// How long the last words may take, and whoever reads them. Nobody may do that.
 const LAST_WORDS: Duration = Duration::from_millis(500);
 
 /// The first signal that arrived since this program handles them, or 0.
@@ -113,6 +116,7 @@ pub fn end_if_interrupted() {
 
 fn die_of(signal: libc::c_int) -> ! {
     default_actions();
+    netanvil_dashboard::interrupt_others(let_readers_finish);
     // SAFETY: both are always safe to call. An ordinary exit would take apart what
     // other threads are still using.
     unsafe {
@@ -121,6 +125,20 @@ fn die_of(signal: libc::c_int) -> ! {
         // of the signal.
         libc::_exit(128 + signal)
     }
+}
+
+/// Whoever reads the result from a pipe is about to be interrupted as well. Let them finish
+/// before that. Some only begin when they know that this is all.
+fn let_readers_finish() {
+    let stdout = stderr::metadata(&std::io::stdout()).map(|file| file.file_type());
+    if !stdout.is_some_and(|kind| kind.is_fifo() || kind.is_socket()) {
+        return;
+    }
+    if let Ok(nowhere) = File::options().write(true).open("/dev/null") {
+        // SAFETY: this closes the pipe here, and what is still printed goes nowhere.
+        unsafe { libc::dup2(nowhere.as_raw_fd(), libc::STDOUT_FILENO) };
+    }
+    std::thread::sleep(LAST_WORDS);
 }
 
 /// How signals end the commands that run one test. The first one stops the load, so

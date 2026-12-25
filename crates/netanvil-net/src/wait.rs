@@ -126,7 +126,9 @@ impl ConnectionWait {
         let waited = now - self.start;
         let needed = replies.probes.time_to_reply(timeout, now);
         self.had_enough_time.set(!needed.is_zero());
-        if timeout.saturating_sub(waited) < needed {
+        // Nothing may be known about the target, but its time can be over all the same:
+        // what is there already is looked at before a request ends.
+        if waited >= timeout || timeout - waited < needed {
             self.is_for(replies);
             return Err(self.timed_out().unwrap_or(ExecutionError::Timeout));
         }

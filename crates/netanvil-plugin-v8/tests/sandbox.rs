@@ -492,7 +492,7 @@ fn bodies_can_be_bytes() {
             }}
             const generate = () => ({{ method: 'GET', url: 'http://t/' + seen }});"
         );
-        let mut generator = load(&script).unwrap();
+        let generator = load(&script).unwrap();
         assert_eq!(generator.wants_response_bodies(), form != "false");
         generator
     };

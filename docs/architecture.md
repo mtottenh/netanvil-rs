@@ -849,9 +849,11 @@ build without it.
 | Somebody with a certificate for something else from the same CA | Get through the TLS handshake | Services look for a mark in the certificate that says what kind of client it is, and refuse all others |
 | A web site that somebody visits with a certificate in the browser | Make the browser send requests, to which it adds the certificate | `Origin` and content type are checked. No CORS headers are sent |
 | Somebody who may read metrics or send signals | Hold a certificate for that | It is not accepted for anything else |
-| Somebody who may submit tests | Generate any load, run plugins | Trusted with that. But a test cannot name files on the leader or an agent, and agents only obey leaders |
+| Somebody who may only look at tests (`viewer`) | See who tests what, and the results | What a test sends is hidden from them, and they can change nothing |
+| Somebody who may submit tests (`submitter`) | Generate any load | Trusted with that. But they can neither submit a plugin nor control the tests of others. A test cannot name files on the leader or an agent, and agents only obey leaders |
+| Somebody who may do everything at a leader (`operator`) | Run plugins on all agents, control every test | Trusted with that. The leader records what they do |
 | Somebody who listens on the network | Read and repeat what is sent | Everything is encrypted, and each connection proves anew who is there |
-| An agent that was taken over | Answer the leader with anything, use the credentials for the target in the tests that it gets | Size limits, no redirects. Its certificate is of no use as a client, so it can control nobody |
+| An agent that was taken over | Answer the leader with anything, use the credentials for the target in the tests that it gets | Size limits, no redirects. Its certificate is of no use as a client, so it can control nobody, and it cannot report in the name of another agent |
 | Another user of the leader's machine | Read files | Stored tests, which can contain credentials for the target, are only for the user who runs the leader. A key that others can read is refused |
 
 Not covered: what other programs of the same user do, as they can read its keys. What
@@ -869,11 +871,13 @@ permission that a client needs for it:
 
 | Permission | For | Who has it |
 |------------|-----|------------|
-| `ReadMetrics` | `GET /metrics`, `/metrics/prometheus` and `/health` of every service | `operator`, `metrics` |
-| `ReadTests` | Everything else that can be read in the API of a leader or a test | `operator` |
+| `ReadMetrics` | `GET /metrics`, `/metrics/prometheus` and `/health` of every service | `operator`, `submitter`, `viewer`, `metrics` |
+| `ReadTests` | Everything else that can be read in the API of a leader or a test | `operator`, `submitter`, `viewer` |
 | `PushSignal` | `PUT .../signal` there | `operator`, `signal` |
-| `SubmitTest` | `POST /tests` | `operator` |
-| `ControlAnyTest` | All other changes there, up to ending a test | `operator` |
+| `SubmitTest` | `POST /tests` | `operator`, `submitter` |
+| `SubmitPlugin` | The same, if the test has a plugin | `operator` |
+| `ControlOwnTests` | All other changes of a test in the list of a leader, up to cancelling it, if the same name has submitted it | `operator`, `submitter` |
+| `ControlAnyTest` | The same for all other tests, and all changes of `test --api-port` | `operator` |
 | `DriveAgent` | Everything on an agent except its metrics | `leader` |
 
 The last column has the kinds of certificates. On top of that, each service only
@@ -882,17 +886,16 @@ knows some of them, and refuses the others even if the same CA has signed them:
 | Service | Its own certificate | Its clients |
 |---------|---------------------|-------------|
 | `agent` | `agent.crt` | `leader`, `metrics` |
-| `leader-server` | `server.crt` | `operator`, `signal`, `metrics` |
-| `test --api-port`, `leader --metrics-port` | `server.crt` | `operator`, `signal`, `metrics` |
+| `leader-server` | `server.crt` | `operator`, `submitter`, `viewer`, `signal`, `metrics` |
+| `test --api-port`, `leader --metrics-port` | `server.crt` | `operator`, `viewer`, `signal`, `metrics` |
 
-So an operator can only use agents through a leader, and the certificate of a leader
-is no use at the API of a leader. `Kind::permissions` in `netanvil-serve` has the only
-list of who may do what, and no other code asks who a client is. The code also has
-`viewer` and `submitter`, which no service knows yet and which nobody can get. Each
-service can list its routes. Tests compare all this with tables that are written by
-hand, and try every route of every port with every kind of certificate. On a path that
-does not exist, or with a method that it does not have, whoever may do nothing is
-refused like everywhere else, and all others are told so.
+So an operator cannot use agents directly, where nothing would record it, and the
+certificate of a leader is no use at the API of a leader. `Kind::permissions` in
+`netanvil-serve` has the only list of who may do what, and no other code asks who a
+client is. Each service can list its routes. Tests compare all this with
+tables that are written by hand, and try every route of every port with every kind of
+certificate. On a path that does not exist, or with a method that it does not have,
+whoever may do nothing is refused like everywhere else, and all others are told so.
 
 **What a certificate says.** Kind and name are in a mark, a URI like
 `netanvil:leader:leader1` among the alternative names. `Mark` in `netanvil-serve` is
@@ -902,11 +905,79 @@ not state that it is for a client. A name has only small letters, digits, `.`, `
 `-`, so it can be used in logs and paths as it is. Everything else in the certificate
 is only for people.
 
+**Whose test it is.** A leader daemon keeps with each test who has submitted it: the
+name in the certificate and its serial number. The test belongs to the name, so a new
+certificate for the same person makes no difference. What somebody can do with their
+own tests still depends on the kind of their certificate. A route only knows what is
+needed at least. So `TestQueue` takes the `Caller` for everything that changes a test,
+and asks for what this test needs. The same goes for a plugin. No handler can forget
+that. Tests that older releases have stored belong to nobody, which means that they
+need `ControlAnyTest`. Signals are for every test, because the program that watches a
+target does not know whose test that is.
+
+**What is hidden.** Whoever cannot control a test sees that it is there, how it goes and
+how it has ended. What it sends is `[hidden]`: the values of headers, bodies, payloads
+and arguments, the code of a plugin, and what a URL asks for after a `?`. Its path is
+open, because it says what is tested, so no secret belongs there. A new option
+stays hidden until somebody adds it to the list of those that are open, in
+`netanvil_types::spec`. The errors of a test with a plugin are hidden, too, because they
+can quote its code. For all others there is `plugin_sha256`, which only says whether two
+tests have the same one.
+
+**Audit log.** `Audit` in `netanvil-serve` writes one line of JSON for each change, with
+the certificate of the client, and for clients that are refused. That happens in the
+layer that also checks permissions, so a new route needs nothing for it, and where
+connections are accepted. All services write these lines to their log after `audit:`. A
+leader daemon also has a file for them (`--audit-log`), which only its own user can read,
+and does not start without it.
+
+| Field | Content |
+|-------|---------|
+| `time` | When the answer was ready, in UTC |
+| `address` | Where the connection comes from |
+| `name`, `kind` | What the certificate says about the client, or `null` if it has no clear mark |
+| `serial` | The serial number of the certificate, as in `certs list` |
+| `permission` | What was needed, such as `submit_plugin`. For a path that does not exist, `null` |
+| `method`, `path` | The request. What a client has written is cut after 200 characters |
+| `test`, `signal` | The ID of the test and the name of the signal that it is about, or `null` |
+| `status`, `error` | The answer, and what was wrong if it is not a success |
+| `left_out` | How many of the same there were between the last line about them and this one |
+
+A successful change always has a line, also if the client hangs up before it gets the
+answer. Only refusals and signals can come in any number. If one is the same as an
+earlier one, except for `time` and `address`, there is at most one line per minute: the
+first one is written at once, and of those that follow the last one, at the end of the
+minute or when a leader daemon ends. Within that time, 100 different ones of one
+certificate are told apart. Beyond that, each signal has a line of its own, and all
+refusals, which change nothing, share one. Reads, and requests that are not possible,
+are only in the log, at the level `debug`. So are those of a leader to an agent, which
+writes down instead whose test it prepares.
+
+A client whose certificate has ended, comes from another CA or is not there at all gets
+no connection. Such a line only has `time`, `address`, `error` and `left_out`, because
+the request is not read, and what such a certificate says proves nothing. All that are
+refused for the same reason share one line per minute. Other connections that fail are
+only in the log, at the level `debug`.
+
+A test also keeps who has cancelled it, and its first 100 changes, at most 20 of them
+signals, for as long as it is stored. A leader daemon keeps `--max-results` finished
+tests. The next one to go is the oldest one of whoever has the most, so many tests of
+one person or program do not push out the results of those who have fewer. All this is a
+record and not proof: it says whose key was used, and whoever can write to the files of
+the daemon can change it.
+
 **Both directions.** A leader only sends a test to an address if the certificate there
 is valid for this address and has the mark of an agent, so nobody can pose as an agent
 with the certificate of another service or person. An agent whose certificate has no
 mark at all is accepted with a warning. That way, the agents of a CA that was taken
 over can keep their files.
+
+What an agent calls itself (`--node-id`) proves nothing. A report belongs to the address
+that the leader has asked, and to the certificate there. During a test, answers from an
+address only count if the certificate has the same name as at the beginning. An agent
+that calls itself like another one, by the address or the name in the certificate of
+that, is refused before the test begins, because its results would look like those of the
+other.
 
 `netanvil-certs` makes the settings of rustls for both sides (`Files`). In addition to
 what webpki checks, it checks the dates of the CA. TLS sessions are not resumed,
@@ -1485,7 +1556,8 @@ by a single crate: a second one that wants it has to add a row.
 | `reqwest` | `distributed` |
 | `rustls` | `http`, `serve`, `certs`, `distributed`, `cli` |
 | `x509-parser` | `serve`, `certs` |
-| `ring`, `time` | `certs`, `login` |
+| `ring` | `certs`, `login`, `distributed` |
+| `time` | `serve`, `certs`, `login` |
 | `tokio-rustls` | `serve` |
 | `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `memchr`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa`, `utoipa-scalar` | every crate |
 

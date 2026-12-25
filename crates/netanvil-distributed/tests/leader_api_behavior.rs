@@ -544,8 +544,12 @@ fn a_running_test_can_be_controlled_and_cancelled_twice() {
     assert!(agents["agents"][0]["last_seen"].is_string());
 
     let path = format!("/tests/{id}");
-    for _ in 0..3 {
+    for attempt in 0..3 {
         let (status, reply) = delete(&addr, &path);
+        if attempt > 0 && status == 409 {
+            // It has ended in the meantime.
+            break;
+        }
         assert_eq!((status, &reply["action"]), (200, &"stopping".into()));
     }
     assert_eq!(get(&addr, "/health").0, 200);
@@ -607,7 +611,6 @@ fn a_running_test_changes_its_rate_at_once() {
 #[test]
 fn a_test_that_is_ending_takes_no_more_commands() {
     let addr = start_leader_and_agent();
-    let server = recording::http_after(Duration::from_secs(3));
     // How often it is cancelled after the end of the load, and what comes of it.
     for (duration, is_cancelled, attempts, expected) in [
         ("1s", false, 0, "completed"),
@@ -615,16 +618,18 @@ fn a_test_that_is_ending_takes_no_more_commands() {
         ("1s", false, 2, "cancelled"),
         ("300s", true, 0, "cancelled"),
     ] {
+        // It waits for as long as somebody asks here, on a slow machine too.
+        let (server, held_back) = recording::http_held_back();
         let spec = format!(
             r#"{{"targets": ["http://{}/"], "duration": "{duration}", "num_cores": 1,
+                "timeout": "100s", "drain_timeout": "100s",
                 "rate": {{"type": "Static", "rps": 20}}}}"#,
             server.addr
         );
-        let before = server.requests().len();
         let (_, created) = post(&addr, "/tests", &spec);
         let id = created["test"]["id"].as_str().unwrap().to_string();
         let deadline = std::time::Instant::now() + Duration::from_secs(40);
-        while server.requests().len() == before {
+        while server.requests().is_empty() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -658,6 +663,9 @@ fn a_test_that_is_ending_takes_no_more_commands() {
         for action in &["waiting", "stopping"][..attempts] {
             let (status, reply) = delete(&addr, &format!("/tests/{id}"));
             assert_eq!((status, &reply["action"]), (200, &(*action).into()));
+        }
+        if attempts < 2 {
+            drop(held_back);
         }
         wait_for_status(&addr, &id, expected);
         let (_, result) = get(&addr, &format!("/tests/{id}/result"));

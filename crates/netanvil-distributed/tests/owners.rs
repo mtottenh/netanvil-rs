@@ -1,0 +1,701 @@
+//! Whose test it is: who may submit it, change it and see what it sends, and what a
+//! leader keeps about that.
+
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use netanvil_agent::AgentServer;
+use netanvil_certs::testing::machine;
+use netanvil_distributed::leader_api::{self, LeaderApiState};
+use netanvil_distributed::{
+    CancelResult, EnqueueError, LeaderMetricsState, NotSent, QueueConfig, ResultStore, TestId,
+    TestQueue, TestSpec, TestStatus,
+};
+use netanvil_serve::{Audit, Caller, Kind, Permission, Port, Service, Who};
+use netanvil_test_servers::recording;
+use netanvil_types::spec::HIDDEN;
+use netanvil_types::{PluginConfig, PluginType};
+use serde_json::{json, Value};
+use tokio::task::{spawn_local, LocalSet};
+use tokio::time::{sleep, timeout};
+
+/// Runs until somebody stops it.
+fn spec() -> TestSpec {
+    let spec = json!({
+        "targets": ["http://127.0.0.1:1/"],
+        "duration": "300s",
+        "num_cores": 1,
+        "rate": { "type": "Static", "rps": 1 },
+    });
+    serde_json::from_value(spec).unwrap()
+}
+
+fn lua(source: &str) -> Option<PluginConfig> {
+    Some(PluginConfig {
+        plugin_type: PluginType::Lua,
+        source: source.into(),
+        limits: Default::default(),
+    })
+}
+
+fn open(dir: &Path) -> TestQueue {
+    TestQueue::new(ResultStore::open(dir, 100).unwrap())
+}
+
+fn caller(kind: Kind, name: &str) -> Caller {
+    machine().caller(Port::LeaderServer, kind, name)
+}
+
+/// Let the queue run its tests on this agent until the test ends.
+fn run(queue: &TestQueue, agent: &str) {
+    let config = QueueConfig {
+        workers: vec![agent.into()],
+        credentials: machine().client(Kind::Leader, Kind::Agent),
+        external_metrics: None,
+        agents: Arc::default(),
+        leader_metrics: LeaderMetricsState::new(),
+    };
+    let queue = queue.clone();
+    spawn_local(async move { queue.run_scheduler(config).await });
+}
+
+/// An agent of this machine.
+fn agent() -> String {
+    let access = machine().access(Kind::Agent);
+    let agent = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
+    let addr = agent.local_addr().unwrap().to_string();
+    std::thread::spawn(move || agent.run());
+    addr
+}
+
+/// An agent that never answers. A test runs while the leader waits for it.
+fn silent_agent() -> (String, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    (listener.local_addr().unwrap().to_string(), listener)
+}
+
+async fn until(queue: &TestQueue, id: &TestId, is_there: impl Fn(TestStatus) -> bool) {
+    let waits = async {
+        while !is_there(queue.get_info(id).unwrap().status) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let status = || queue.get_info(id).unwrap().status;
+    let arrived = timeout(Duration::from_secs(60), waits).await;
+    arrived.unwrap_or_else(|_| panic!("the test is still {}", status()));
+}
+
+/// A route could forget it.
+#[test]
+fn the_queue_itself_knows_who_may_submit_what() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue = open(dir.path());
+    let with_plugin = || TestSpec {
+        plugin: lua("function generate(ctx) return { url = 'http://127.0.0.1:1/' } end"),
+        ..spec()
+    };
+    for (kind, plain, plugin) in [
+        (Kind::Metrics, false, false),
+        (Kind::Viewer, false, false),
+        (Kind::Signal, false, false),
+        (Kind::Submitter, true, false),
+        (Kind::Operator, true, true),
+    ] {
+        let somebody = caller(kind, "x");
+        for (spec, may) in [(spec(), plain), (with_plugin(), plugin)] {
+            let what = format!("{kind}, plugin: {}", spec.plugin.is_some());
+            let before = (
+                queue.list().len(),
+                std::fs::read_dir(dir.path()).unwrap().count(),
+            );
+            match queue.enqueue(spec, &somebody) {
+                Ok(id) => {
+                    assert!(may, "{what}");
+                    let owner = queue.get_info(&id).unwrap().submitted_by;
+                    assert_eq!(owner.as_ref(), Some(somebody.who()));
+                }
+                Err(EnqueueError::NotAllowed(refused)) => {
+                    assert!(!may, "{what}");
+                    assert_eq!(refused.status, 403);
+                    assert!(
+                        refused.error.contains("operator, and yours is"),
+                        "{refused:?}"
+                    );
+                    let after = std::fs::read_dir(dir.path()).unwrap().count();
+                    assert_eq!((queue.list().len(), after), before, "{what}");
+                }
+                Err(e) => panic!("{what}: {e}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_change_needs_the_owner_or_an_operator() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(dir.path());
+        let ann = caller(Kind::Submitter, "ann");
+        let [running, waiting] = [(); 2].map(|()| queue.enqueue(spec(), &ann).unwrap());
+        let (agent, _listener) = silent_agent();
+        run(&queue, &agent);
+        until(&queue, &running, |s| s == TestStatus::Running).await;
+
+        let refused = |answer: Result<(), NotSent>| match answer {
+            Err(NotSent::NotAllowed(refused)) => refused.error,
+            other => panic!("{other:?}"),
+        };
+        async fn update(queue: &TestQueue, id: &TestId, by: &Caller) -> Result<(), NotSent> {
+            let answer = queue.send_controller_update(id, "x".into(), json!({}), by);
+            answer.await.map(|_| ())
+        }
+        for id in [&running, &waiting] {
+            let before = json!(queue.get_info(id));
+            let (any, own) = ("change and stop all tests", "change and stop own tests");
+            for (kind, name, needed) in [
+                (Kind::Submitter, "bob", any),
+                // The name alone is not enough.
+                (Kind::Viewer, "ann", own),
+                (Kind::Signal, "ann", own),
+                (Kind::Metrics, "ann", own),
+            ] {
+                let other = caller(kind, name);
+                let answers = [
+                    refused(queue.send_hold(id, 5.0, &other)),
+                    refused(queue.send_release(id, &other)),
+                    refused(update(&queue, id, &other).await),
+                    queue.cancel(id, &other).unwrap_err().error,
+                ];
+                for error in answers {
+                    let start = format!("ann has submitted this test: to {needed}");
+                    assert!(error.starts_with(&start), "{error}");
+                    assert!(error.contains(&format!("yours is of kind {kind} ({name})")));
+                }
+            }
+            // This is only for tests without an owner, and asks nobody.
+            assert_eq!(queue.cancel_own(id), CancelResult::NotFound);
+            assert_eq!(json!(queue.get_info(id)), before);
+        }
+
+        // Ann has got a new certificate since then.
+        let owner = caller(Kind::Submitter, "ann");
+        assert_ne!(owner.who(), ann.who());
+        for by in [&owner, &caller(Kind::Operator, "olga")] {
+            assert_eq!(queue.send_hold(&running, 5.0, by), Ok(()));
+            assert_eq!(queue.send_release(&running, by), Ok(()));
+            assert_eq!(update(&queue, &running, by).await, Ok(()));
+            assert_eq!(queue.send_hold(&waiting, 5.0, by), Err(NotSent::NotRunning));
+        }
+        assert_eq!(queue.cancel(&waiting, &owner), Ok(CancelResult::Cancelled));
+        let stopped_by = queue.get_info(&waiting).unwrap().stopped_by;
+        assert_eq!(stopped_by.as_ref(), Some(owner.who()));
+        assert_eq!(queue.cancel(&running, &owner), Ok(CancelResult::Stopping));
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+/// Whoever watches the target does not know whose test that is.
+#[tokio::test]
+async fn a_signal_is_for_any_test_but_not_from_anybody() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(dir.path());
+        let ann = caller(Kind::Submitter, "ann");
+        let id = queue.enqueue(spec(), &ann).unwrap();
+        let (agent, _listener) = silent_agent();
+        run(&queue, &agent);
+        until(&queue, &id, |s| s == TestStatus::Running).await;
+        let push = |by: &Caller| queue.send_signal(&id, "load".into(), 1.0, by);
+        for kind in [Kind::Signal, Kind::Operator] {
+            assert_eq!(push(&caller(kind, "monitoring")), Ok(()));
+        }
+        for by in [ann, caller(Kind::Viewer, "v"), caller(Kind::Metrics, "m")] {
+            assert!(matches!(push(&by), Err(NotSent::NotAllowed(_))));
+        }
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+/// What the leader still knows after a restart.
+#[tokio::test]
+async fn a_test_remembers_who_has_done_what() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(dir.path());
+        let ann = caller(Kind::Submitter, "ann");
+        let olga = caller(Kind::Operator, "olga");
+        let program = caller(Kind::Signal, "monitoring");
+        let id = queue.enqueue(spec(), &ann).unwrap();
+        run(&queue, &agent());
+        until(&queue, &id, |s| s == TestStatus::Running).await;
+
+        queue.send_hold(&id, 5.0, &ann).unwrap();
+        for value in 0..500 {
+            // It never stops.
+            queue
+                .send_signal(&id, "load".into(), value.into(), &program)
+                .unwrap();
+        }
+        queue
+            .send_signal(&id, "memory".into(), 1.0, &program)
+            .unwrap();
+        queue.send_release(&id, &olga).unwrap();
+        for by in [&olga, &ann] {
+            assert_eq!(queue.cancel(&id, by), Ok(CancelResult::Stopping));
+        }
+        until(&queue, &id, TestStatus::is_final).await;
+
+        let info = queue.get_info(&id).unwrap();
+        assert_eq!(info.status, TestStatus::Cancelled, "{:?}", info.error);
+        assert_eq!(info.submitted_by.as_ref(), Some(ann.who()));
+        assert_eq!(info.stopped_by.as_ref(), Some(olga.who()));
+        let changes = info.changes.iter().map(|c| (&c.by, c.what.as_str()));
+        let changes: Vec<_> = changes.collect();
+        let expected = [
+            (ann.who(), "hold at 5 requests/s"),
+            (program.who(), "signal load"),
+            (program.who(), "signal memory"),
+            (olga.who(), "release"),
+        ];
+        assert_eq!(changes, expected);
+        assert_eq!(json!(open(dir.path()).get_info(&id)), json!(info));
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+/// A leader keeps only so many tests.
+#[test]
+fn nobody_loses_a_result_to_the_many_tests_of_somebody_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || TestQueue::new(ResultStore::open(dir.path(), 5).unwrap());
+    let queue = open();
+    let cancelled = |by: &Caller| {
+        let id = queue.enqueue(spec(), by).unwrap();
+        assert_eq!(queue.cancel(&id, by), Ok(CancelResult::Cancelled));
+        id
+    };
+    let of_olga = cancelled(&caller(Kind::Operator, "olga"));
+    let ci = caller(Kind::Submitter, "ci");
+    let of_ci: Vec<_> = (0..20).map(|_| cancelled(&ci)).collect();
+    let expected = [&[of_olga], &of_ci[16..]].concat();
+    for queue in [&queue, &open()] {
+        let left: Vec<_> = queue.list().into_iter().map(|info| info.id).collect();
+        assert_eq!(left, expected);
+    }
+}
+
+/// Neither its file nor the answers grow for as long as it runs.
+#[tokio::test]
+async fn a_test_remembers_only_so_many_changes() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(dir.path());
+        let ann = caller(Kind::Submitter, "ann");
+        let id = queue.enqueue(spec(), &ann).unwrap();
+        let (agent, _listener) = silent_agent();
+        run(&queue, &agent);
+        until(&queue, &id, |s| s == TestStatus::Running).await;
+        let program = caller(Kind::Signal, "s");
+        let push = |name: &str| queue.send_signal(&id, name.into(), 1.0, &program);
+        let changes = || {
+            let info = queue.get_info(&id).unwrap();
+            let last = info.changes.last().unwrap();
+            let last = format!("{}: {}", last.by.name, last.what);
+            (info.changes.len(), info.changes_left_out, last)
+        };
+        for rps in 1..=5 {
+            queue.send_hold(&id, rps.into(), &ann).unwrap();
+        }
+        // Of a program with that many, only some are kept, so that people are seen.
+        for i in 0..120 {
+            push(&format!("load{i}")).unwrap();
+        }
+        assert_eq!(changes(), (25, 100, "s: signal load19".into()));
+        push("load0").unwrap();
+        let olga = caller(Kind::Operator, "olga");
+        queue.send_hold(&id, 1.0, &olga).unwrap();
+        assert_eq!(changes(), (26, 100, "olga: hold at 1 requests/s".into()));
+        for rps in 6..=130 {
+            queue.send_hold(&id, rps.into(), &ann).unwrap();
+        }
+        assert_eq!(changes(), (100, 151, "ann: hold at 79 requests/s".into()));
+        for name in ["load0", "unknown"] {
+            push(name).unwrap();
+        }
+        assert_eq!(changes().1, 152);
+        let another = queue.enqueue(spec(), &ann).unwrap();
+        queue.cancel(&id, &ann).unwrap();
+        until(&queue, &another, |s| s == TestStatus::Running).await;
+        let long = "x".repeat(100_000);
+        queue.send_signal(&another, long, 1.0, &program).unwrap();
+        let what = queue.get_info(&another).unwrap().changes.remove(0).what;
+        assert_eq!(what.len(), 200);
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+/// They come from releases that did not know who their clients were.
+#[test]
+fn a_test_without_an_owner_is_for_operators() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = |n: u32| TestId(format!("t-20250102-030405-000{n}"));
+    let source = "error('correct-horse')";
+    for (n, status, plugin) in [
+        (1, "completed", json!(null)),
+        (
+            2,
+            "failed",
+            json!({ "plugin_type": "Lua", "source": source.as_bytes() }),
+        ),
+        (3, "queued", json!(null)),
+    ] {
+        let entry = json!({
+            "info": {
+                "id": id(n),
+                "status": status,
+                "created_at": "2025-01-02T03:04:05Z",
+                "started_at": null,
+                "completed_at": null,
+                "config_summary": "Static 1 RPS, 300s, 1 target(s)",
+            },
+            "spec": {
+                "targets": ["http://127.0.0.1:1/"],
+                "duration": "300s",
+                "rate": { "type": "Static", "rps": 1.0 },
+                "plugin": plugin,
+            },
+            "result": null,
+        });
+        let file = dir.path().join(format!("{}.json", id(n)));
+        std::fs::write(file, entry.to_string()).unwrap();
+    }
+    let queue = open(dir.path());
+    assert_eq!(queue.list().len(), 3);
+    // What `sha256sum` says about the source.
+    let hash = "087f9bd1d4c716dd0ed37fe820739406c1acbef307c78b09e699b182b4a79abd";
+    for (n, plugin) in [(1, None), (2, Some(hash)), (3, None)] {
+        let info = queue.get_info(&id(n)).unwrap();
+        assert_eq!((info.submitted_by.as_ref(), info.changes.len()), (None, 0));
+        assert_eq!(info.plugin_sha256.as_deref(), plugin);
+        for (kind, may) in [(Kind::Submitter, false), (Kind::Operator, true)] {
+            let somebody = caller(kind, "x");
+            let needed = info.needs(somebody.who());
+            assert_eq!(needed, Permission::ControlAnyTest);
+            assert_eq!(somebody.may(needed), may);
+        }
+    }
+    let error = queue.cancel(&id(3), &caller(Kind::Submitter, "x"));
+    let error = error.unwrap_err().error;
+    assert!(
+        error.starts_with("this test belongs to nobody: to change and stop all tests"),
+        "{error}"
+    );
+    let cancelled = queue.cancel(&id(3), &caller(Kind::Operator, "x"));
+    assert_eq!(cancelled, Ok(CancelResult::Cancelled));
+}
+
+#[test]
+fn a_restarted_leader_knows_whose_tests_are_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = open(dir.path())
+        .enqueue(spec(), &caller(Kind::Submitter, "ann"))
+        .unwrap();
+    let queue = open(dir.path());
+    assert!(queue.cancel(&id, &caller(Kind::Submitter, "bob")).is_err());
+    let cancelled = queue.cancel(&id, &caller(Kind::Submitter, "ann"));
+    assert_eq!(cancelled, Ok(CancelResult::Cancelled));
+}
+
+/// Somebody who uses the API.
+struct Client {
+    http: reqwest::Client,
+    who: Who,
+}
+
+impl Client {
+    fn new(kind: Kind, name: &str) -> Self {
+        let (credentials, caller) = machine().somebody(Port::LeaderServer, kind, name);
+        let http = reqwest::Client::builder()
+            .use_preconfigured_tls((*credentials.tls).clone())
+            .no_proxy();
+        Self {
+            http: http.build().unwrap(),
+            who: caller.who().clone(),
+        }
+    }
+
+    async fn ask(&self, addr: &str, method: &str, path: &str, body: Value) -> (u16, String) {
+        let url = format!("https://{addr}{path}");
+        let request = self.http.request(method.parse().unwrap(), url);
+        let request = match body.is_null() {
+            true => request,
+            false => request.json(&body),
+        };
+        let answer = request.send().await.unwrap();
+        (answer.status().as_u16(), answer.text().await.unwrap())
+    }
+
+    async fn submit(&self, addr: &str, spec: Value) -> TestId {
+        let (status, answer) = self.ask(addr, "POST", "/tests", spec).await;
+        assert_eq!(status, 200, "{answer}");
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        serde_json::from_value(answer["test"]["id"].clone()).unwrap()
+    }
+}
+
+/// The API of a leader until the test ends.
+fn serve(queue: &TestQueue, audit: Audit) -> String {
+    let access = machine().access(Kind::Server);
+    let mut service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    service.set_audit(audit);
+    let addr = service.local_addr().unwrap().to_string();
+    let state = Arc::new(LeaderApiState {
+        queue: queue.clone(),
+        agents: Arc::new(Mutex::new(Vec::new())),
+        leader_metrics: LeaderMetricsState::new(),
+    });
+    spawn_local(async move { leader_api::serve(service, state).await });
+    addr
+}
+
+/// Whatever is asked for: the routes are those that there are.
+#[tokio::test]
+async fn only_the_owner_and_operators_see_what_a_test_sends() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(dir.path());
+        run(&queue, &agent());
+        let addr = serve(&queue, Audit::default());
+
+        let [ann, bob] = ["ann", "bob"].map(|name| Client::new(Kind::Submitter, name));
+        let viewer = Client::new(Kind::Viewer, "ann");
+        let operator = Client::new(Kind::Operator, "olga");
+        let target = recording::http_with_headers();
+        let plain = json!({
+            "targets": [format!("http://{}/page?key=word-in-url", target.addr)],
+            "method": "POST",
+            "headers": [["x-key", "word-in-header"]],
+            "body": "word-in-body",
+            "duration": "300s",
+            "num_cores": 1,
+            "rate": { "type": "Static", "rps": 20 },
+        });
+        let running = ann.submit(&addr, plain).await;
+        let scripted = TestSpec {
+            // Lua quotes what it does not understand.
+            plugin: lua("x = 'word-in-plugin' y word_in_error"),
+            ..spec()
+        };
+        let failing = operator.submit(&addr, json!(&scripted)).await;
+        let waits = async {
+            while target.requests().is_empty() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(60), waits).await.unwrap();
+        let sent = String::from_utf8(target.requests().remove(0)).unwrap();
+
+        let of_ann = ["word-in-url", "word-in-header", "word-in-body"];
+        for word in of_ann {
+            assert!(sent.contains(word), "{sent}");
+        }
+        // As it is stored, and as Lua quotes it.
+        let source = json!(scripted.plugin)["source"].to_string();
+        let of_operator = [source.trim_matches('"'), "word_in_error"];
+        let routes = leader_api::route_list().into_iter();
+        let reads: Vec<_> = routes.filter(|r| r.method == "GET").collect();
+        assert!(reads.len() > 5);
+        // While a test runs, and when all have ended.
+        for is_running in [true, false] {
+            if !is_running {
+                queue
+                    .cancel(&running, &caller(Kind::Operator, "olga"))
+                    .unwrap();
+                until(&queue, &running, TestStatus::is_final).await;
+                until(&queue, &failing, TestStatus::is_final).await;
+                let error = queue.get_info(&failing).unwrap().error.unwrap();
+                assert!(error.contains("word_in_error"), "{error}");
+            }
+            for (client, who, sees_running, sees_failing) in [
+                (&viewer, "a viewer", false, false),
+                (&bob, "another submitter", false, false),
+                (&ann, "the owner", true, false),
+                (&operator, "an operator", true, true),
+            ] {
+                let mut answers = String::new();
+                for route in &reads {
+                    for id in [&running, &failing] {
+                        let path = route.path.replace("{id}", &id.0);
+                        let (status, answer) = client.ask(&addr, "GET", &path, json!(null)).await;
+                        assert!(matches!(status, 200 | 404 | 409), "{path}: {status}");
+                        answers += &answer;
+                    }
+                }
+                for word in of_ann {
+                    assert_eq!(answers.contains(word), sees_running, "{who}: {word}");
+                }
+                let [plugin, error] = of_operator.map(|word| answers.contains(word));
+                assert_eq!(plugin, sees_failing, "{who}");
+                // It is only known when the test has failed.
+                assert_eq!(error, sees_failing && !is_running, "{who}");
+                // What there is can be known, and who has done it.
+                for word in ["x-key", "/page?", "ann", "olga"] {
+                    assert!(answers.contains(word), "{who}: {word}");
+                }
+            }
+        }
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+/// An agent can quote the plugin in what it says about its part of the test.
+#[tokio::test]
+async fn an_error_in_a_result_is_only_for_whoever_sees_the_plugin() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(dir.path());
+        run(&queue, &agent());
+        let spec = TestSpec {
+            plugin: lua("function generate(ctx) return { url = 'http://127.0.0.1:1/' } end"),
+            duration: "1s".into(),
+            ..spec()
+        };
+        let olga = caller(Kind::Operator, "olga");
+        let id = queue.enqueue(spec, &olga).unwrap();
+        until(&queue, &id, TestStatus::is_final).await;
+        let file = dir.path().join(format!("{id}.json"));
+        let mut entry: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let error = &mut entry["result"]["nodes"][0]["error"];
+        assert_eq!(*error, json!(null));
+        *error = json!("word-in-plugin");
+        std::fs::write(&file, entry.to_string()).unwrap();
+
+        let addr = serve(&open(dir.path()), Audit::default());
+        let path = format!("/tests/{id}/result");
+        for (kind, sees_it) in [
+            (Kind::Viewer, false),
+            (Kind::Submitter, false),
+            (Kind::Operator, true),
+        ] {
+            let client = Client::new(kind, "x");
+            let (status, answer) = client.ask(&addr, "GET", &path, json!(null)).await;
+            assert_eq!(status, 200, "{answer}");
+            assert_eq!(answer.contains("word-in-plugin"), sees_it, "{kind}");
+            // That there was one can be known.
+            assert_eq!(answer.contains(HIDDEN), !sees_it, "{kind}: {answer}");
+        }
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+/// With the name of whoever makes it and the number of their certificate.
+#[tokio::test]
+async fn each_change_is_in_the_audit_log_once() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(&dir.path().join("results"));
+        let log = dir.path().join("audit");
+        let addr = serve(&queue, Audit::to(log.clone()).unwrap());
+        let (agent, _listener) = silent_agent();
+        run(&queue, &agent);
+
+        let ann = Client::new(Kind::Submitter, "ann");
+        let bob = Client::new(Kind::Submitter, "bob");
+        let olga = Client::new(Kind::Operator, "olga");
+        let program = Client::new(Kind::Signal, "monitoring");
+        let viewer = Client::new(Kind::Viewer, "v");
+        let id = ann.submit(&addr, json!(spec())).await;
+        until(&queue, &id, |s| s == TestStatus::Running).await;
+        let of_test = |what: &str| format!("/tests/{id}{what}");
+        let own = "control_own_tests";
+        let any = "control_any_test";
+        let mut expected = vec![(&ann, "submit_test", "POST", "/tests".to_string(), 200)];
+        let rate = json!({ "rps": 5 });
+        let update = json!({ "action": "x" });
+        let signal = json!({ "name": "load", "value": 1 });
+        for (client, method, path, body, status, permission) in [
+            (&ann, "PUT", of_test("/hold"), rate.clone(), 200, Some(own)),
+            (&olga, "PUT", of_test("/hold"), rate.clone(), 200, Some(any)),
+            (
+                &olga,
+                "DELETE",
+                of_test("/hold"),
+                json!(null),
+                200,
+                Some(any),
+            ),
+            (&ann, "PUT", of_test("/rate"), rate.clone(), 200, Some(own)),
+            (
+                &program,
+                "PUT",
+                of_test("/signal"),
+                signal.clone(),
+                200,
+                Some("push_signal"),
+            ),
+            // Another line about the same comes only after a while.
+            (&program, "PUT", of_test("/signal"), signal, 200, None),
+            (
+                &program,
+                "PUT",
+                of_test("/signal"),
+                json!({ "name": "memory", "value": 1 }),
+                200,
+                Some("push_signal"),
+            ),
+            // Nothing changes.
+            (&ann, "PUT", of_test("/controller"), update, 400, None),
+            (&ann, "PUT", of_test("/hold"), json!({}), 400, None),
+            (&ann, "GET", of_test(""), json!(null), 200, None),
+            (&viewer, "GET", "/tests".into(), json!(null), 200, None),
+            // Refused: by the queue, and by the route.
+            (&bob, "DELETE", of_test(""), json!(null), 403, Some(any)),
+            (&bob, "DELETE", of_test(""), json!(null), 403, None),
+            (&viewer, "DELETE", of_test(""), json!(null), 403, Some(own)),
+            (&ann, "DELETE", of_test(""), json!(null), 200, Some(own)),
+        ] {
+            let (answer, text) = client.ask(&addr, method, &path, body).await;
+            assert_eq!(answer, status, "{method} {path}: {text}");
+            expected.extend(permission.map(|p| (client, p, method, path, status)));
+        }
+        let text = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let seen = lines.iter().map(|line| {
+            json!([
+                line["name"],
+                line["serial"],
+                line["permission"],
+                line["method"],
+                line["path"],
+                line["status"],
+                line["test"],
+            ])
+        });
+        let expected = expected
+            .iter()
+            .map(|(client, permission, method, path, status)| {
+                json!([
+                    client.who.name,
+                    client.who.serial,
+                    permission,
+                    method,
+                    path,
+                    status,
+                    id
+                ])
+            });
+        assert_eq!(seen.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+        for line in &lines {
+            assert_eq!(line["error"].is_null(), line["status"] == 200, "{line}");
+        }
+        let signals = lines.iter().map(|line| &line["signal"]);
+        let signals: Vec<_> = signals.filter(|name| !name.is_null()).collect();
+        assert_eq!(signals, ["load", "memory"]);
+    };
+    LocalSet::new().run_until(test).await;
+}

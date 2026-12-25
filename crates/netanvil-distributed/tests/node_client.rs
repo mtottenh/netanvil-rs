@@ -9,11 +9,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing::{self, Machine};
 use netanvil_certs::Files;
-use netanvil_distributed::{DistributedCoordinator, DistributedTestResult, HttpNodeClient};
-use netanvil_proto::cluster::TestRef;
-use netanvil_serve::{Access, Credentials, Kind};
+use netanvil_distributed::{
+    DistributedCoordinator, DistributedTestResult, HttpNodeClient, NodeClient, NodeError,
+};
+use netanvil_proto::cluster::{NodeDescription, TestRef, PROTOCOL_VERSION};
+use netanvil_serve::{Access, Credentials, Kind, Usage};
 use netanvil_test_servers::recording;
-use netanvil_types::{RateConfig, TestConfig};
+use netanvil_types::{NodeId, NodeInfo, NodeState, RateConfig, TestConfig};
 use rustls::pki_types::UnixTime;
 use rustls::time_provider::TimeProvider;
 use rustls::{ServerConnection, StreamOwned};
@@ -114,6 +116,97 @@ fn whoever_is_not_an_agent_gets_to_know_nothing() {
         let received = heard.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(received, b"", "{reason}");
     }
+}
+
+/// The certificates of all of them are valid for the address, so only the name in
+/// it says who that is.
+#[tokio::test]
+async fn another_agent_cannot_answer_in_the_middle_of_a_test() {
+    let machine = testing::machine();
+    let server = |file, marks: &[&str]| {
+        let files = machine.odd(file, marks, Some(Usage::Server));
+        files.server(Kind::Agent, SystemTime::now()).unwrap()
+    };
+    let a = &server("a", &["netanvil:agent:a"]);
+    let b = &server("b", &["netanvil:agent:b"]);
+    let old = &server("old", &[]);
+    let instead = |other| {
+        let what = "this answer comes from an agent with the certificate of";
+        format!("{what} {other}, but the test has begun with the one of a")
+    };
+    for (turns, expected) in [
+        (vec![a, a], vec![Ok(Some("a")), Ok(Some("a"))]),
+        (
+            vec![a, b, a],
+            vec![Ok(Some("a")), Err(instead("b")), Ok(Some("a"))],
+        ),
+        (vec![a, old], vec![Ok(Some("a")), Err(instead("nobody"))]),
+        // It gets a name with its next certificate.
+        (
+            vec![old, old, a, b],
+            vec![Ok(None), Ok(None), Ok(Some("a")), Err(instead("b"))],
+        ),
+    ] {
+        let mut answers = turns.into_iter().cloned().collect::<Vec<_>>().into_iter();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let description = serde_json::to_string(&NodeDescription {
+                node: NodeInfo {
+                    id: NodeId("x".into()),
+                    addr: "0.0.0.0:1".into(),
+                    cores: 1,
+                    state: NodeState::Idle,
+                },
+                protocol_version: PROTOCOL_VERSION,
+                release: "1.2.3".into(),
+                instance: "x".into(),
+                busy_with: None,
+            });
+            let body = description.unwrap();
+            // Each gets one connection.
+            for stream in listener.incoming().flatten() {
+                let connection = ServerConnection::new(answers.next().unwrap()).unwrap();
+                let mut stream = StreamOwned::new(connection, stream);
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let leader = machine.client(Kind::Leader, Kind::Agent);
+        let client = HttpNodeClient::new(leader).unwrap();
+        for (turn, expected) in expected.into_iter().enumerate() {
+            let answer = client.describe(&addr).await;
+            let known = client.certificate(&addr);
+            let seen = match answer {
+                Ok(_) => Ok(known.as_ref().map(|name| name.as_str())),
+                Err(NodeError::NoAnswer(why)) => Err(why),
+                Err(e) => panic!("{e}"),
+            };
+            assert_eq!(seen, expected, "{turn}");
+        }
+    }
+}
+
+/// As those are that release 0.1.36 has made.
+#[test]
+fn an_agent_whose_certificate_has_no_name_can_take_part() {
+    let machine = testing::machine();
+    let files = machine.odd("old", &[], None);
+    let tls = files.server(Kind::Agent, SystemTime::now()).unwrap();
+    let agent = start_agent(Access {
+        tls,
+        allowed_hosts: Vec::new(),
+    });
+    let server = recording::http();
+    let leader = machine.client(Kind::Leader, Kind::Agent);
+    let result = run_as(leader, &agent, &format!("http://{}/", server.addr)).unwrap();
+    assert_eq!(result.error, None);
+    assert_eq!(result.nodes[0].certificate, None);
+    assert!(result.counts.requests > 50);
 }
 
 /// It trusts the agent, but not the other way round.

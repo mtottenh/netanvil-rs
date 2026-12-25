@@ -982,13 +982,16 @@ fn keep_fresh<T: Send + Sync + 'static>(
     files: &Arc<T>,
     refresh: fn(&T) -> Vec<Notice>,
 ) -> std::io::Result<()> {
+    // What is wrong with them can be the reason for whatever goes wrong next, so it is in the
+    // log before that.
+    log(refresh(files));
     let files = Arc::downgrade(files);
-    let look = move || {
-        while let Some(files) = files.upgrade() {
-            log(refresh(&files));
-            drop(files);
-            std::thread::sleep(Files::READ_AGAIN);
-        }
+    let look = move || loop {
+        std::thread::sleep(Files::READ_AGAIN);
+        let Some(files) = files.upgrade() else {
+            return;
+        };
+        log(refresh(&files));
     };
     let thread = std::thread::Builder::new().name("certificates".into());
     thread.spawn(look).map(drop)
@@ -1037,6 +1040,34 @@ mod tests {
         assert_eq!(agent.live.store(&in_use).unwrap().unwrap().len(), 1);
         let newest = of_ca(&ours) + &of_ca(&other);
         assert_eq!(fs::read_to_string(ours.revoked()).unwrap(), newest);
+    }
+
+    /// Otherwise a program that ends at once could keep the reason for itself.
+    #[test]
+    fn whoever_uses_files_first_hears_what_is_wrong_with_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cluster = cluster(&tmp, "cluster");
+        let looks: Arc<Mutex<Vec<_>>> = Arc::default();
+        let clock = {
+            let looks = looks.clone();
+            Clock::new(move || {
+                looks.lock().unwrap().push(std::thread::current().id());
+                SystemTime::now()
+            })
+        };
+        let agent = cluster.files(Kind::Agent);
+        let agent = agent.server_beside(Kind::Agent, clock.clone(), vec![]);
+        let leader = cluster.files(Kind::Leader);
+        let leader = leader.client(Kind::Leader, Kind::Agent, clock);
+        let (agent, leader) = (agent.unwrap(), leader.unwrap());
+        let watch: [&dyn Fn() -> std::io::Result<()>; 2] =
+            [&|| agent.keep_fresh(), &|| leader.keep_fresh()];
+        for watch in watch {
+            looks.lock().unwrap().clear();
+            watch().unwrap();
+            let looks = looks.lock().unwrap();
+            assert!(looks.contains(&std::thread::current().id()));
+        }
     }
 
     /// A disk in the network can stop answering.

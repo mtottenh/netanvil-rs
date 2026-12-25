@@ -4,18 +4,20 @@
 //! there at the same time. The timer can even be noticed first: the event loop does not
 //! collect completed operations if its wait ends because of a timer. And a reply may need
 //! several operations, or go through another task. So before a request ends, everything
-//! that is there already is processed, in some turns. In each, completed operations are
-//! collected, and the tasks that waited for them run.
+//! that is there already is processed, in some turns of the event loop.
 
-use std::cell::Cell;
+#[cfg(target_os = "linux")]
+use std::cell::OnceCell;
 use std::future::{poll_fn, Future};
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixDatagram;
 use std::pin::{pin, Pin};
+#[cfg(target_os = "linux")]
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
-
-use compio::runtime::Runtime;
 
 /// So many turns in a row have to bring nothing for a request before it ends. One is
 /// not enough if the reply goes through another task, which may first need more of it.
@@ -42,32 +44,33 @@ pub(crate) async fn within_and_receive<F: Future>(
 ) -> Option<F::Output> {
     match until(limit, future.as_mut()).await {
         Ok(output) => Some(output),
-        Err(end) => finish(end, future, receive).await,
+        Err(Elapsed) => finish(future, receive).await,
     }
 }
 
-/// Run `future` until it is done, or this thread notices that the limit was reached, and
-/// return when that was. Only for those that go on with it then, as a result that is
-/// there already may not be noticed.
+pub(crate) struct Elapsed;
+
+/// Run `future` until it is done, or this thread notices that the limit was reached.
+/// Only for those that go on with it then, as a result that is there already may not be
+/// noticed.
 pub(crate) async fn until<F: Future>(
     limit: Duration,
     mut future: Pin<&mut F>,
-) -> Result<F::Output, Instant> {
+) -> Result<F::Output, Elapsed> {
     let Some(end) = Instant::now().checked_add(limit) else {
         return Ok(future.await);
     };
     let mut timer = pin!(compio::time::sleep_until(end));
     poll_fn(|cx| match future.as_mut().poll(cx) {
         Poll::Ready(output) => Poll::Ready(Ok(output)),
-        Poll::Pending => timer.as_mut().poll(cx).map(|()| Err(end)),
+        Poll::Pending => timer.as_mut().poll(cx).map(|()| Err(Elapsed)),
     })
     .await
 }
 
-/// Go on with `future`, whose time was over at `end`, for as long as there is something
-/// for it already. `None` if that was not enough.
+/// Go on with `future`, whose time is over, for as long as there is something for it
+/// already. `None` if that was not enough.
 pub(crate) async fn finish<F: Future>(
-    end: Instant,
     mut future: Pin<&mut F>,
     mut receive: impl FnMut(),
 ) -> Option<F::Output> {
@@ -80,16 +83,14 @@ pub(crate) async fn finish<F: Future>(
     if let Poll::Ready(output) = poll() {
         return Some(output);
     }
-    let mut since = end;
     let mut quiet = 0;
     for _ in 0..MAX_TURNS {
-        take_turn(since).await;
+        take_turn().await;
         receive();
         quiet = match progress.is_woken.swap(false, Relaxed) {
             true => 0,
             false => quiet + 1,
         };
-        since = Instant::now();
         if let Poll::Ready(output) = poll() {
             return Some(output);
         }
@@ -117,39 +118,36 @@ impl Wake for Progress {
     }
 }
 
-/// Hand out the operations that were completed until `since`, and let the tasks that
-/// waited for them run.
-pub async fn take_turn(since: Instant) {
-    collect_completions(since);
-    // Those tasks were woken before this one, and run in this order.
-    let mut is_woken = false;
-    poll_fn(|cx| {
-        if is_woken {
-            return Poll::Ready(());
+/// Let the event loop hand out all operations that have been completed. Tasks that
+/// waited for them may only run after this one.
+///
+/// All requests that wait for this at the same time do so together.
+pub async fn take_turn() {
+    #[cfg(target_os = "linux")]
+    if let Some(socket) = always_writable() {
+        use compio::driver::op::{Interest, PollOnce};
+        // It is completed as soon as it is submitted. The event loop handles all other
+        // completed operations with it. A timer or a task that wakes itself does not
+        // have to wait for that.
+        let operation = PollOnce::new(socket, Interest::Writable);
+        if compio::runtime::submit(operation).await.0.is_ok() {
+            return;
         }
-        is_woken = true;
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    })
-    .await
+    }
+    compio::time::sleep(Duration::from_micros(10)).await;
 }
 
-/// Do nothing if this was done after `since`. So many requests that end at the same
-/// time share the system calls.
-///
-/// This only wakes tasks, and does not run any. The event loop does the same between
-/// tasks.
-fn collect_completions(since: Instant) {
-    thread_local!(static COLLECTED: Cell<Option<Instant>> = const { Cell::new(None) });
-    if COLLECTED.get().is_some_and(|at| at > since) {
-        return;
-    }
-    COLLECTED.set(Some(Instant::now()));
-    Runtime::with_current(|runtime| {
-        // It does not start new operations if there were completed ones, so do it again.
-        runtime.poll_with(Some(Duration::ZERO));
-        runtime.poll_with(Some(Duration::ZERO));
-    });
+/// A socket for operations that are completed at once. `None` if there is no file
+/// descriptor for it.
+#[cfg(target_os = "linux")]
+fn always_writable() -> Option<Rc<UnixDatagram>> {
+    thread_local!(static SOCKET: OnceCell<Rc<UnixDatagram>> = const { OnceCell::new() });
+    SOCKET.with(|socket| {
+        if socket.get().is_none() {
+            let _ = socket.set(UnixDatagram::unbound().ok()?.into());
+        }
+        socket.get().cloned()
+    })
 }
 
 #[cfg(test)]
@@ -203,15 +201,21 @@ mod tests {
         }
     }
 
-    /// Without it, that would take until the event loop runs.
+    /// Whether other tasks wake themselves all the time, or the thread was held up.
     #[compio::test]
-    async fn completed_operations_are_collected_at_once() {
-        let socket = socket_with(1);
-        let mut request = pin!(receive(&socket, 1));
-        assert!(futures::poll!(request.as_mut()).is_pending());
-        // It waits for its turn, and the event loop has not run yet.
-        assert!(futures::poll!(pin!(take_turn(Instant::now()))).is_pending());
-        assert!(futures::poll!(request.as_mut()).is_ready());
+    async fn completed_operations_are_handed_out_in_one_turn() {
+        let busy = compio::runtime::spawn(poll_fn(|cx| {
+            cx.waker().wake_by_ref();
+            Poll::<()>::Pending
+        }));
+        for _ in 0..100 {
+            let socket = socket_with(1);
+            let mut request = pin!(receive(&socket, 1));
+            assert!(futures::poll!(request.as_mut()).is_pending());
+            take_turn().await;
+            assert!(futures::poll!(request.as_mut()).is_ready());
+        }
+        drop(busy);
     }
 
     #[compio::test]
@@ -253,8 +257,7 @@ mod tests {
             cx.waker().wake_by_ref();
             Poll::<()>::Pending
         });
-        let end = Instant::now();
-        assert!(finish(end, pin!(endless), || {}).await.is_none());
+        assert!(finish(pin!(endless), || {}).await.is_none());
         assert_eq!(polls, MAX_TURNS + 1);
     }
 }

@@ -17,10 +17,11 @@ use crate::machine::{LocalPorts, Machine, TIME_WAIT};
 use crate::prepare::connection_limits;
 use crate::servers::{Destinations, Server};
 
-/// An I/O worker has its io_uring, an eventfd to be woken up with, a socket that
-/// is always ready to keep io_uring from sleeping, and, if it may spin, the
-/// kernel's count of how long it waited for a CPU.
-const FILES_PER_WORKER: u64 = 4;
+/// An I/O worker has its io_uring, an eventfd to be woken up with, two sockets that
+/// are always ready, to keep io_uring from sleeping and to look for replies once more
+/// before a timeout, and, if it may spin, the kernel's count of how long it waited for
+/// a CPU.
+const FILES_PER_WORKER: u64 = 5;
 
 const MORE_FILES: &str = "Raise the hard limit on open files (LimitNOFILE= of a systemd service, \
                           --ulimit nofile= of a container, or /etc/security/limits.conf)";

@@ -78,13 +78,11 @@ impl Deadlines {
             // By now, that request is usually done and another one the oldest.
             let now = Instant::now();
             // The task of a connection may not have got to a reply that is there.
-            let mut since = now;
             for _ in 0..MAX_TURNS {
                 if !self.queue.borrow_mut().has_overdue(now) {
                     break;
                 }
-                take_turn(since).await;
-                since = Instant::now();
+                take_turn().await;
                 self.queue.borrow_mut().expire_quiet(now);
             }
             self.queue.borrow_mut().expire(now);

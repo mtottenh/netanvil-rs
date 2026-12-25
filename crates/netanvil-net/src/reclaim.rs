@@ -563,7 +563,7 @@ impl GiveUp<'_> {
         .await;
         match after {
             Ok(reply) => Ok(reply),
-            Err(after) => finish(Instant::now(), reply, receive).await.ok_or(after),
+            Err(after) => finish(reply, receive).await.ok_or(after),
         }
     }
 

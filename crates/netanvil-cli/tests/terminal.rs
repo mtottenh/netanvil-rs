@@ -1259,7 +1259,8 @@ fn certificates_can_change_while_somebody_watches() {
     terminal.wait_for_text("No answer from the leader: your certificate has been revoked");
     machine().renew(Kind::Viewer, None);
     get_one();
-    terminal.wait_for_text("RUNNING");
+    // The rest of the screen is the same without an answer.
+    terminal.wait_for("an answer", |screen| !screen.text().contains("No answer"));
     terminal.send("q");
     assert!(terminal.end().success());
 }

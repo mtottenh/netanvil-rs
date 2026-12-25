@@ -1474,6 +1474,8 @@ async fn an_agent_whose_requests_wait_for_connections_keeps_its_share() {
     };
     for (lies, keeps_its_share) in [(waits, true), (gives_up, false)] {
         let distant = Fake {
+            // Fewer answers than requests at first, as the queue grows.
+            latency: 2.0,
             lies: Some(lies),
             ..agent("b")
         };

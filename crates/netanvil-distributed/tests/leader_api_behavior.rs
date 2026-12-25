@@ -571,6 +571,42 @@ fn whoever_watches_a_test_gets_what_is_new() {
     assert_eq!(http_request(&addr, "GET", &nonsense, None).0, 400);
 }
 
+/// A schedule can be much larger than everything else about a test together.
+#[test]
+fn whoever_watches_a_long_schedule_gets_what_is_near() {
+    let addr = start_leader_and_agent();
+    let server = recording::http();
+    let steps = (0..20_000).map(|n| format!(r#"["{}ms", {}]"#, 10 * n, 20 + n % 2));
+    let spec = format!(
+        r#"{{"targets": ["http://{}/"], "duration": "3s", "num_cores": 1,
+            "control_interval": "1s", "rate": {{"type": "Step", "steps": [{}]}}}}"#,
+        server.addr,
+        steps.collect::<Vec<_>>().join(",")
+    );
+    let (status, created) = post(&addr, "/tests", &spec);
+    assert_eq!(status, 200, "{created}");
+    let id = created["test"]["id"].as_str().unwrap();
+    wait_for_status(&addr, id, "completed");
+    let (_, body) = http_request(&addr, "GET", &format!("/tests/{id}/live"), None);
+    let answer: Answer = serde_json::from_str(&body).unwrap();
+    let plans = answer.news.snapshots.iter().filter_map(|now| {
+        let control = now.control.as_ref()?;
+        control.plan.as_ref()
+    });
+    let mut last = 0;
+    for plan in plans {
+        assert_eq!(
+            (plan.count, plan.near.len(), plan.most),
+            (20_000, 100, 21.0)
+        );
+        let (at, _) = plan.near[plan.current - plan.first];
+        assert!((at - plan.current as f64 / 100.0).abs() < 1e-6, "{plan:?}");
+        last = last.max(plan.current);
+    }
+    // After 3 seconds, or a little less.
+    assert!((150..=310).contains(&last), "{last}");
+}
+
 /// Without `now`, nobody knows whether they are the first to ask for it.
 #[test]
 fn whoever_stops_a_test_can_say_how() {

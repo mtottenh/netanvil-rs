@@ -705,9 +705,10 @@ impl MadeUp {
                 most: None,
                 is_exploring: false,
                 limits: Vec::new(),
+                other_limits: 0,
                 held_back_by: None,
                 no_increase_for: None,
-                steps: Vec::new(),
+                plan: None,
             };
         }
         let limit = |name: &str, unit: &str, now, allowed| Limit {
@@ -755,7 +756,8 @@ impl MadeUp {
             held_back_by: holds.then(|| limits[worst].name.clone()),
             no_increase_for: (self.cooldown > 0).then_some(self.cooldown.into()),
             limits,
-            steps: Vec::new(),
+            other_limits: 0,
+            plan: None,
         }
     }
 

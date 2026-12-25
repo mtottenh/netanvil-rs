@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use netanvil_types::{ControllerView, HoldCommand, HoldState, MetricsSummary, RateController};
+use netanvil_types::{
+    ControllerInfo, ControllerView, HoldCommand, HoldState, MetricsSummary, RateController,
+};
 
 /// The rate controller of a test and the hold that can override it.
 pub struct ControlLoop {
@@ -136,15 +138,26 @@ impl ControlLoop {
 
     /// `None` before the start.
     pub fn view(&self) -> Option<ControllerView> {
+        let controller = self.controller.as_ref()?;
+        Some(self.view_of(controller.controller_info()))
+    }
+
+    /// The same without all steps of a long schedule.
+    pub fn view_in_brief(&self) -> Option<ControllerView> {
+        let controller = self.controller.as_ref()?;
+        Some(self.view_of(controller.controller_info_in_brief()))
+    }
+
+    fn view_of(&self, info: ControllerInfo) -> ControllerView {
         let held_rps = match self.hold {
             HoldState::Held { rps } => Some(rps),
             HoldState::Released => None,
         };
-        Some(ControllerView {
-            info: self.controller.as_ref()?.controller_info(),
+        ControllerView {
+            info,
             held: held_rps.is_some(),
             held_rps,
-        })
+        }
     }
 
     /// Controller-specific values for Prometheus.

@@ -1600,7 +1600,8 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     }
 
     fn tell_control(&self) {
-        if let (Some(live), Some(view)) = (&self.live, self.control.view()) {
+        let Some(live) = &self.live else { return };
+        if let Some(view) = self.control.view_in_brief() {
             live.set_control(&view);
         }
     }

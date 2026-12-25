@@ -193,6 +193,27 @@ fn keys_change_the_test() {
     assert_eq!(result.json()["error"], missing);
 }
 
+/// The view asks for the plan with each new figure, so it only gets the steps of now.
+#[test]
+fn a_long_plan_shows_the_step_of_now() {
+    let _alone = alone();
+    let server = recording::http();
+    let steps = (0..5_000).map(|n| format!("{}ms:{}", 10 * n, 20 + n % 2));
+    let steps = steps.collect::<Vec<_>>().join(",");
+    let more = format!("--duration 10m --rate-mode step --steps {steps}");
+    let mut terminal = Terminal::run(&mut view(&server, &more), SIZE, None, None);
+    terminal.wait_for_text(" of 20");
+    terminal.send("5");
+    terminal.wait_for_text("5,000 steps");
+    terminal.wait_for("the step of now", |screen| {
+        let text = screen.text();
+        let now = text.lines().find(|line| line.contains(" ► "));
+        now.is_some_and(|line| line.contains(" 0:03 ") && line.contains("▆"))
+    });
+    terminal.send(CTRL_C);
+    assert_eq!(terminal.end().code(), Some(1));
+}
+
 #[test]
 fn leaving_the_view_does_not_end_the_test() {
     let _alone = alone();

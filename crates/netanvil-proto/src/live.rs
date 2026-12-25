@@ -373,15 +373,34 @@ pub struct Control {
     pub is_exploring: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limits: Vec<Limit>,
+    /// How many more there are. None of them holds the rate back.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub other_limits: u64,
     /// What holds the rate back: the name of a limit, or another reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_back_by: Option<String>,
     /// It does not raise the rate for so long.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_increase_for: Option<Secs>,
-    /// The planned steps: when, and to which rate.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub steps: Vec<(Secs, f64)>,
+    /// The planned steps, if there are any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Plan>,
+}
+
+/// A schedule with steps. There can be many thousands of them, and this is a part of
+/// each snapshot, so it only has those near the current one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    /// How many steps there are.
+    pub count: usize,
+    /// The current one. The first one is 0.
+    pub current: usize,
+    /// The highest rate of all steps.
+    pub most: f64,
+    /// Which step the first one of `near` is.
+    pub first: usize,
+    /// When each step begins, and its rate.
+    pub near: Vec<(Secs, f64)>,
 }
 
 /// A rule of an adaptive controller.
@@ -833,6 +852,10 @@ const MOST: f64 = 1e15;
 const LONGEST: f64 = 4e9;
 /// Longer names do not help anybody.
 const MAX_NAME: usize = 200;
+/// What is in every snapshot has to be small: a test can have any number of rules and of
+/// steps. Nobody writes more rules than that, and no screen has more lines.
+const MAX_LIMITS: usize = 100;
+const MAX_STEPS: usize = 100;
 
 fn bound(value: &mut f64, most: f64) {
     // JSON has no others, so nothing real is lost.
@@ -978,7 +1001,7 @@ impl Control {
             bound_if_known(value, MOST);
         }
         self.held_back_by.iter_mut().for_each(clean);
-        self.limits.truncate(100);
+        self.limits.truncate(MAX_LIMITS);
         for limit in &mut self.limits {
             clean(&mut limit.name);
             clean(&mut limit.metric);
@@ -987,11 +1010,7 @@ impl Control {
                 bound_if_known(value, MOST);
             }
         }
-        self.steps.truncate(10_000);
-        for (at, rate) in &mut self.steps {
-            bound(at, LONGEST);
-            bound(rate, MOST);
-        }
+        self.plan.iter_mut().for_each(Plan::make_harmless);
     }
 
     /// What the controller says about itself, and the rate that somebody holds. `rate`
@@ -1000,30 +1019,85 @@ impl Control {
     pub fn of(view: &ControllerView, rate: &RateConfig) -> (Self, Option<f64>) {
         let held = view.held.then_some(view.held_rps);
         let held = held.map(|rate| rounded(rate.unwrap_or(view.info.current_rps)));
-        (Self::new(view, rate), held)
+        let mut this = Self::new(view, rate);
+        // Names can be as long as the description of a test.
+        this.make_harmless();
+        (this, held)
     }
 
     fn new(view: &ControllerView, rate: &RateConfig) -> Self {
         let params = &view.info.params;
         let number = |name: &str| params[name].as_f64().and_then(known);
-        let limits = params["constraints"].as_array().into_iter().flatten();
-        let steps = params["steps"].as_array().into_iter().flatten();
+        let binding = params["binding"].as_str();
+        let mut limits: Vec<_> = params["constraints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut other_limits = 0;
+        if limits.len() > MAX_LIMITS {
+            other_limits = (limits.len() - MAX_LIMITS) as u64;
+            // The one that matters is among those that are left.
+            let holds =
+                |limit: &&serde_json::Value| binding.is_some() && limit["id"].as_str() == binding;
+            if let Some(i) = limits.iter().position(holds) {
+                limits.swap(i, i.min(MAX_LIMITS - 1));
+            }
+            limits.truncate(MAX_LIMITS);
+        }
         Self {
             kind: view.info.controller_type,
             wants: rounded(view.info.current_rps),
             least: number("min_rps"),
             most: number("max_rps"),
             is_exploring: params["phase"] == "warmup",
-            limits: limits.map(|limit| Limit::new(limit, rate)).collect(),
-            held_back_by: params["binding"].as_str().map(|name| match name {
+            limits: limits
+                .into_iter()
+                .map(|limit| Limit::new(limit, rate))
+                .collect(),
+            other_limits,
+            held_back_by: binding.map(|name| match name {
                 "no-completions" => "no request is answered".into(),
                 name => name.into(),
             }),
             no_increase_for: number("cooldown_remaining_secs").filter(|secs| *secs > 0.0),
-            steps: steps
-                .filter_map(|step| Some((step["offset_secs"].as_f64()?, step["rps"].as_f64()?)))
-                .collect(),
+            plan: Plan::new(params),
         }
+    }
+}
+
+impl Plan {
+    /// From what a controller with steps says about itself in brief.
+    fn new(params: &serde_json::Value) -> Option<Self> {
+        let steps = params["steps"].as_array()?;
+        let number = |name: &str| usize::try_from(params[name].as_u64()?).ok();
+        let near = steps.iter().take(MAX_STEPS);
+        let near: Vec<_> = near
+            .filter_map(|step| Some((step["offset_secs"].as_f64()?, step["rps"].as_f64()?)))
+            .collect();
+        let most = near.iter().map(|step| step.1).fold(0.0, f64::max);
+        Some(Self {
+            count: number("step_count").unwrap_or(steps.len()),
+            current: number("current_step_index")?,
+            most: params["highest_rps"].as_f64().unwrap_or(most),
+            first: number("first_step_index").unwrap_or(0),
+            near,
+        })
+    }
+
+    fn make_harmless(&mut self) {
+        self.near.truncate(MAX_STEPS);
+        for (at, rate) in &mut self.near {
+            bound(at, LONGEST);
+            bound(rate, MOST);
+        }
+        bound(&mut self.most, MOST);
+        self.first = self.first.min(MOST as usize);
+        // Whatever it says, these are there.
+        self.count = self
+            .count
+            .clamp(self.first + self.near.len(), 2 * MOST as usize);
+        self.current = self.current.min(self.count);
     }
 }
 
@@ -1383,6 +1457,82 @@ mod tests {
         assert_eq!(idle.used(), Some(1000.0));
     }
 
+    /// They are in every snapshot, and a leader keeps hundreds of these.
+    #[test]
+    fn many_rules_and_long_names_do_not_make_it_large() {
+        let rate = RateConfig::Static { rps: 1.0 };
+        let name = |n: usize| format!("{n} {}", "x".repeat(1_000));
+        let limit = |n| json!({"id": name(n), "class": "x", "state": {"limit": 1.0}});
+        let control = |count, binding: Option<usize>| {
+            let limits: Vec<_> = (0..count).map(limit).collect();
+            let params = json!({"constraints": limits, "binding": binding.map(name)});
+            Control::of(&view(ControllerType::Arbiter, params), &rate).0
+        };
+        let many = control(5_000, Some(4_321));
+        assert!(serde_json::to_string(&many).unwrap().len() < 40_000);
+        assert_eq!((many.limits.len(), many.other_limits), (100, 4_900));
+        // The one that somebody looks for is there.
+        let held_back_by = many.held_back_by.unwrap();
+        assert!(held_back_by.starts_with("4321 "));
+        assert_eq!(many.limits[99].name, held_back_by);
+        assert!(many.limits[98].name.starts_with("98 "));
+        for binding in [None, Some(3)] {
+            let few = control(100, binding);
+            assert_eq!((few.limits.len(), few.other_limits), (100, 0));
+            assert!(few.limits[99].name.starts_with("99 "));
+        }
+    }
+
+    #[test]
+    fn a_plan_says_which_part_of_it_this_is() {
+        let rate = RateConfig::Static { rps: 1.0 };
+        let steps = |numbers: std::ops::Range<u64>| {
+            let step = |n| json!({"offset_secs": n as f64, "rps": n as f64 / 2.0});
+            numbers.map(step).collect::<Vec<_>>()
+        };
+        let plan = |params| {
+            Control::of(&view(ControllerType::Step, params), &rate)
+                .0
+                .plan
+        };
+        let part = plan(json!({
+            "current_step_index": 7_050, "first_step_index": 7_000, "step_count": 86_400,
+            "highest_rps": 9_000.0, "steps": steps(7_000..7_100),
+        }));
+        let part = part.unwrap();
+        assert_eq!(
+            (part.count, part.current, part.first),
+            (86_400, 7_050, 7_000)
+        );
+        assert_eq!((part.most, part.near.len()), (9_000.0, 100));
+        assert_eq!(part.near[50], (7_050.0, 3_525.0));
+        // All of a short one.
+        let all = plan(json!({"current_step_index": 1, "steps": steps(0..3)}));
+        let expected = Plan {
+            count: 3,
+            current: 1,
+            most: 1.0,
+            first: 0,
+            near: vec![(0.0, 0.0), (1.0, 0.5), (2.0, 1.0)],
+        };
+        assert_eq!(all, Some(expected));
+        assert_eq!(plan(json!({"rps": 3.0})), None);
+        // Whatever somebody else says, there is nothing to stumble over.
+        let mut odd = Plan {
+            count: 0,
+            current: usize::MAX,
+            most: f64::NAN,
+            first: usize::MAX,
+            near: vec![(f64::MAX, -1.0); 1_000],
+        };
+        odd.make_harmless();
+        assert_eq!(
+            (odd.most, odd.near.len(), odd.near[0]),
+            (0.0, 100, (LONGEST, 0.0))
+        );
+        assert_eq!((odd.count, odd.current), (odd.first + 100, odd.first + 100));
+    }
+
     #[test]
     fn a_held_rate_is_not_that_of_the_controller() {
         let fixed = RateConfig::Static { rps: 1000.0 };
@@ -1434,9 +1584,16 @@ mod tests {
                     is_goal: true,
                     is_lowest: true,
                 }],
+                other_limits: 1,
                 held_back_by: Some(bad()),
                 no_increase_for: None,
-                steps: vec![(1.0, 2.0)],
+                plan: Some(Plan {
+                    count: 9,
+                    current: 4,
+                    most: 3.0,
+                    first: 4,
+                    near: vec![(1.0, 2.0)],
+                }),
             }),
             nodes: vec![Node {
                 name: bad(),

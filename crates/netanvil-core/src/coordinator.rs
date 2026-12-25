@@ -627,6 +627,12 @@ impl Coordinator {
                 }
                 return;
             }
+            WorkerCommand::ControllerInBrief { response_tx } => {
+                if let Some(view) = self.control.view_in_brief() {
+                    let _ = response_tx.send(view);
+                }
+                return;
+            }
             WorkerCommand::UpdateTargets(targets) => TimerCommand::UpdateTargets(targets),
             WorkerCommand::UpdateMetadata(headers) => TimerCommand::UpdateMetadata(headers),
             WorkerCommand::Stop => {

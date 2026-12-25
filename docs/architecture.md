@@ -1556,6 +1556,11 @@ older ones it keeps fewer, those with the most trouble, and of their threads onl
 those in trouble, if they are at most 64. With more, it is not about single threads
 any more.
 
+So whatever is in a snapshot has a largest size, also what somebody writes into a
+test. A schedule with a step for each second of a day has 86,400 of them: only the 100
+around the current one are in there (`controller_info_in_brief`), and at most 100
+limits of an adaptive test and 2,000 characters of the error of an agent.
+
 ### What it costs
 
 Measured with an optimized build on a virtual machine with 4 CPUs: 20,000 requests per

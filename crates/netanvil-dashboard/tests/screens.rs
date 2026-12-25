@@ -525,6 +525,49 @@ fn with(which: &str, change: impl Fn(&mut Snapshot)) -> App {
     app
 }
 
+/// Of many thousands of steps, a snapshot only has those near the current one, and which
+/// one that is does not follow from the time: somebody can have jumped to it.
+#[test]
+fn a_long_plan_shows_where_it_is() {
+    let of = |plan: Plan| {
+        let mut app = with("fine", |now| {
+            now.control = Some(Control {
+                kind: ControllerType::Step,
+                wants: 1_500.0,
+                least: None,
+                most: None,
+                is_exploring: false,
+                limits: Vec::new(),
+                other_limits: 0,
+                held_back_by: None,
+                no_increase_for: None,
+                plan: Some(plan.clone()),
+            });
+        });
+        keys(&mut app, "5");
+        app
+    };
+    let near = (43_150..43_250).map(|n| (n as f64, 1_000.0 + (n % 10) as f64 * 100.0));
+    let mut app = of(Plan {
+        count: 86_400,
+        current: 43_205,
+        most: 2_000.0,
+        first: 43_150,
+        near: near.collect(),
+    });
+    compare("plan_1_near", &mut app, 80, 24);
+    // All of a short one, in a window that has room for more.
+    let steps = vec![(0.0, 500.0), (60.0, 1_500.0), (120.0, 0.0)];
+    let mut app = of(Plan {
+        count: 3,
+        current: 1,
+        most: 1_500.0,
+        first: 0,
+        near: steps,
+    });
+    compare("plan_2_all", &mut app, 80, 24);
+}
+
 /// Nobody has to guess what was understood.
 #[test]
 fn the_question_for_a_rate_says_what_it_takes() {
@@ -711,9 +754,10 @@ fn what_the_controller_does_is_what_it_has_done() {
                 most: Some(1000.0),
                 is_exploring: false,
                 limits: vec![limit.clone()],
+                other_limits: 0,
                 held_back_by: Some("latency".into()),
                 no_increase_for: None,
-                steps: Vec::new(),
+                plan: None,
             });
         });
         let mut now = app.now().unwrap().clone();

@@ -384,6 +384,13 @@ pub trait RateController {
         }
     }
 
+    /// The same for somebody who asks again and again. A schedule can have many
+    /// thousands of steps, so this only has those near the current one. Default:
+    /// everything, for controllers that have little to say.
+    fn controller_info_in_brief(&self) -> ControllerInfo {
+        self.controller_info()
+    }
+
     /// Called when the test ends. A controller that records its decisions has to
     /// complete that record, and to say if some of it is lost.
     fn finish(&mut self) -> Result<(), String> {

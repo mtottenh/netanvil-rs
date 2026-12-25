@@ -229,8 +229,9 @@ impl Model {
     pub fn planned_rate(&self) -> Option<f64> {
         let last = self.history.back()?;
         let control = last.now.control.as_ref()?;
-        let steps = control.steps.iter().map(|(_, rate)| *rate);
-        let rates = steps.chain(control.most).chain([control.wants]);
+        let planned = control.plan.as_ref().map(|plan| plan.most);
+        let rates = planned.into_iter().chain(control.most);
+        let rates = rates.chain([control.wants]);
         Some(rates.fold(0.0, f64::max))
     }
 

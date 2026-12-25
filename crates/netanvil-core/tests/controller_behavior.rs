@@ -127,6 +127,55 @@ fn step_controller_knows_when_its_rate_changes() {
     assert_eq!((ctrl.until_next_change(), ctrl.take_change()), (None, None));
 }
 
+/// With a step per second, a day has 86,400 of them.
+#[test]
+fn step_controller_tells_the_near_part_of_a_long_schedule() {
+    let clock = Arc::new(TestClock::new());
+    let steps = |count: u64| (0..count).map(|n| (Duration::from_secs(n), n as f64));
+    let new = |count| {
+        StepRateController::new(steps(count).collect(), clock.now(), clock.clone()).unwrap()
+    };
+    let near = |ctrl: &StepRateController| {
+        let params = ctrl.controller_info_in_brief().params;
+        let steps = params["steps"].as_array().unwrap();
+        let first = params["first_step_index"].as_u64().unwrap();
+        for (n, step) in (first..).zip(steps) {
+            assert_eq!(step["offset_secs"], json!(n as f64));
+        }
+        let current = params["current_step_index"].as_u64().unwrap();
+        (first, current, steps.len(), params["step_count"].clone())
+    };
+    let mut ctrl = new(86_400);
+    assert_eq!(near(&ctrl), (0, 0, 100, json!(86_400)));
+    clock.advance(Duration::from_secs(49));
+    assert_eq!(near(&ctrl), (0, 49, 100, json!(86_400)));
+    clock.advance(Duration::from_secs(951));
+    assert_eq!(near(&ctrl), (950, 1_000, 100, json!(86_400)));
+    ctrl.apply_update("jump_to_step", &json!({ "step_index": 86_390 }))
+        .unwrap();
+    assert_eq!(near(&ctrl), (86_300, 86_390, 100, json!(86_400)));
+    let highest = |ctrl: &StepRateController| {
+        let params = ctrl.controller_info_in_brief().params;
+        params["highest_rps"].as_f64().unwrap()
+    };
+    assert_eq!(highest(&ctrl), 86_399.0);
+    ctrl.apply_update("set_step_rps", &json!({ "rps": 90_000.0, "step_index": 0 }))
+        .unwrap();
+    assert_eq!(highest(&ctrl), 90_000.0);
+    // Everything else is the same, and all of a short one is near.
+    let (brief, all) = (ctrl.controller_info_in_brief(), ctrl.controller_info());
+    assert_eq!(all.params["steps"].as_array().unwrap().len(), 86_400);
+    assert_eq!(
+        (brief.current_rps, brief.editable_actions),
+        (all.current_rps, all.editable_actions)
+    );
+    let short = new(3);
+    assert_eq!(
+        short.controller_info_in_brief().params["steps"],
+        short.controller_info().params["steps"]
+    );
+}
+
 #[test]
 fn step_controller_actions_last() {
     let clock = Arc::new(TestClock::new());

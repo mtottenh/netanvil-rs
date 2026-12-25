@@ -145,6 +145,8 @@ const SNAPSHOT_BYTES: usize = 384 * 1024;
 const LINE_BYTES: usize = 128 * 1024;
 /// More threads than any agent has, unless somebody wants to fill the memory.
 const MOST_THREADS: usize = 2_048;
+/// Characters of an error of an agent. They are in every snapshot.
+const LONGEST_ERROR: usize = 2_000;
 
 /// Everything about the running test, or the last one, for whoever watches.
 ///
@@ -581,7 +583,7 @@ impl Test {
             name: seen.id.0.clone(),
             state,
             age: last_word.map(|time| rounded(time.elapsed().as_secs_f64())),
-            error: seen.error.map(String::from),
+            error: seen.error.map(in_brief),
             busy: busy.collect(),
             threads,
             ..Default::default()
@@ -673,9 +675,13 @@ impl Test {
         let snapshots = new.take_while(|snapshot| {
             let threads = |node: &Node| node.threads.len();
             let parts: usize = snapshot.nodes.iter().map(|node| 1 + threads(node)).sum();
+            let control = snapshot.control.as_ref();
+            let limits = control.map_or(0, |control| control.limits.len());
+            let plan = control.and_then(|control| control.plan.as_ref());
+            let steps = plan.map_or(0, |plan| plan.near.len());
             let fits = room > 0;
             // About that many each, as JSON.
-            room = room.saturating_sub(500 * (1 + parts));
+            room = room.saturating_sub(500 * (1 + parts + limits) + 25 * steps);
             fits
         });
         let snapshots = snapshots.map(|snapshot| {
@@ -712,6 +718,14 @@ impl Test {
             held: self.held,
             lines,
         }
+    }
+}
+
+/// An error can quote what a plugin or a server has said. All of it is in the result.
+fn in_brief(error: &str) -> String {
+    match error.char_indices().nth(LONGEST_ERROR) {
+        Some((end, _)) => format!("{}…", &error[..end]),
+        None => error.into(),
     }
 }
 
@@ -1813,6 +1827,27 @@ mod tests {
         let mut agents = Agents::new(State::Running);
         let more = (2..50).map(|n| (NodeId(format!("agent-{n}")), State::Running, None, None));
         agents.0.extend(more);
+        // Whoever submits a test decides how long these are.
+        let long = |n: usize| format!("{n} {}", "x".repeat(2_000));
+        let limits =
+            (0..1_000).map(|n| serde_json::json!({"id": long(n), "state": {"limit": 1.0}}));
+        let steps = (0..50_000).map(|n| serde_json::json!({"offset_secs": n, "rps": n}));
+        let params = serde_json::json!({
+            "constraints": limits.collect::<Vec<_>>(), "binding": long(500),
+            "steps": steps.collect::<Vec<_>>(), "current_step_index": 7,
+        });
+        let info = netanvil_types::ControllerInfo {
+            controller_type: netanvil_types::ControllerType::Step,
+            current_rps: 1.0,
+            editable_actions: Vec::new(),
+            params,
+        };
+        live.set_control(&ControllerView {
+            info,
+            held: false,
+            held_rps: None,
+        });
+        (agents.0[7].1, agents.0[7].2) = (State::Failed, Some("ä".repeat(100_000)));
         let count = 200;
         for _ in 0..count {
             for agent in 0..agents.0.len() {
@@ -1839,6 +1874,8 @@ mod tests {
             let news = live.look(&id(), &question);
             let size = serde_json::to_vec(&news).unwrap().len();
             assert!(size < 600_000, "{size} bytes");
+            let error = news.snapshots[0].nodes[7].error.as_ref();
+            assert_eq!(error.unwrap().chars().count(), LONGEST_ERROR + 1);
             answers += 1;
             question.after = news.snapshots.last().map_or(question.after, |s| s.number);
             let last = news.lines.last().map(|line| line.number);

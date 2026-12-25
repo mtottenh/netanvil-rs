@@ -1,6 +1,6 @@
 //! Who decides about the rate, and what holds it back.
 
-use netanvil_proto::live::{Control, Limit, Phase, Snapshot};
+use netanvil_proto::live::{Control, Limit, Phase, Plan, Snapshot};
 use netanvil_types::ControllerType;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -44,7 +44,10 @@ impl Page<'_> {
         };
         match control.kind {
             ControllerType::Static => self.fixed(rest, buf, control, now),
-            ControllerType::Step => self.steps(rest, buf, control, now),
+            ControllerType::Step => {
+                let plan = control.plan.clone().unwrap_or_default();
+                self.steps(rest, buf, &plan, now);
+            }
             ControllerType::Arbiter => self.adaptive(rest, buf, control, now),
         }
     }
@@ -97,28 +100,26 @@ impl Page<'_> {
         self.lines(split(area, 1).1, buf, lines);
     }
 
-    fn steps(&self, area: Rect, buf: &mut Buffer, control: &Control, now: &Snapshot) {
+    fn steps(&self, area: Rect, buf: &mut Buffer, plan: &Plan, now: &Snapshot) {
         let look = self.look;
-        let steps = &control.steps;
-        let title = format!("{} steps", steps.len());
+        let title = format!("{} steps", fmt::count(plan.count as f64));
         heading(look, row(area, 0), buf, "Control", Vec::new(), &title);
         let (first, body) = split(split(area, 1).1, now.held.iter().count() as u16);
         self.lines(first, buf, self.held(now));
-        let current = steps.iter().rposition(|(at, _)| *at <= now.at);
-        let most = steps.iter().map(|step| step.1).fold(1.0, f64::max);
+        let current = plan.current.saturating_sub(plan.first);
         let bar = f64::from(area.width.saturating_sub(36).min(60));
         // The current one in the middle, if there are too many.
         let height = usize::from(body.height);
-        let offset = current.unwrap_or(0).saturating_sub(height / 2);
-        let offset = offset.min(steps.len().saturating_sub(height));
-        let shown = steps.iter().enumerate().skip(offset).take(height);
+        let offset = current.saturating_sub(height / 2);
+        let offset = offset.min(plan.near.len().saturating_sub(height));
+        let shown = plan.near.iter().enumerate().skip(offset).take(height);
         let lines = shown.map(|(i, (at, rate))| {
-            let is_current = Some(i) == current;
-            let (mark, style) = match is_current {
+            let (mark, style) = match i == current {
                 true => (" ► ", look.bold()),
                 false => ("   ", Style::new()),
             };
-            let cells = (rate / most * bar).round() as usize;
+            let part = (rate / plan.most.max(1.0)).min(1.0);
+            let cells = (part * bar).round() as usize;
             Line::from(vec![
                 Span::styled(mark, look.key()),
                 Span::styled(format!("{:>8}  ", fmt::clock(*at)), look.dim()),
@@ -127,7 +128,7 @@ impl Page<'_> {
             ])
         });
         self.lines(body, buf, lines);
-        self.scrollbar(body, buf, steps.len(), offset);
+        self.scrollbar(body, buf, plan.count, plan.first + offset);
     }
 
     fn adaptive(&self, area: Rect, buf: &mut Buffer, control: &Control, now: &Snapshot) {

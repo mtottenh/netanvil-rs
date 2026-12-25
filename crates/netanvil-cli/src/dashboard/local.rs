@@ -202,7 +202,7 @@ struct Local {
 impl Local {
     fn ask_controller(&mut self) {
         let (response_tx, answer) = flume::bounded(1);
-        let question = WorkerCommand::ControllerInfo { response_tx };
+        let question = WorkerCommand::ControllerInBrief { response_tx };
         self.controller = self.commands.send(question).is_ok().then_some(answer);
     }
 
@@ -461,7 +461,7 @@ mod tests {
         view.update(&mut app);
         assert_eq!(app.latest().unwrap().held, None);
         let answer = |held: Option<f64>| {
-            let Ok(WorkerCommand::ControllerInfo { response_tx }) = received.recv() else {
+            let Ok(WorkerCommand::ControllerInBrief { response_tx }) = received.recv() else {
                 panic!("nobody has asked");
             };
             let info = netanvil_types::ControllerInfo {

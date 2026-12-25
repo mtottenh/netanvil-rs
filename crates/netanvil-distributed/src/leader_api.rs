@@ -222,7 +222,6 @@ async fn list_tests(
 ///
 /// What it sends is only shown to those who may control it.
 #[utoipa::path(get, path = "/tests/{id}",
-    params(("id" = String, Path, description = "ID of the test")),
     responses(
         (status = 200, body = TestInfo, description = "With `config` and `progress` as well"),
         (status = 404, body = ApiResponse, description = "There is no such test"),
@@ -258,7 +257,6 @@ async fn get_test(
 
 /// The result of a test that has ended, also if it was cancelled or has failed.
 #[utoipa::path(get, path = "/tests/{id}/result",
-    params(("id" = String, Path, description = "ID of the test")),
     responses(
         (status = 200, body = Object),
         (status = 404, body = ApiResponse, description = "There is no such test, or it has not ended"),
@@ -321,7 +319,6 @@ fn live_metrics(p: &DistributedProgressUpdate) -> Value {
 
 /// The latest numbers of a running test.
 #[utoipa::path(get, path = "/tests/{id}/metrics",
-    params(("id" = String, Path, description = "ID of the test")),
     responses(
         (status = 200, body = Object),
         (status = 404, body = ApiResponse, description = "The test is not running, or there are no numbers yet"),
@@ -341,7 +338,6 @@ async fn get_metrics(
 
 /// The older name of `PUT /tests/{id}/hold`.
 #[utoipa::path(put, path = "/tests/{id}/rate",
-    params(("id" = String, Path, description = "ID of the test")),
     request_body = UpdateRateRequest,
     responses(
         (status = 200, body = ApiResponse),
@@ -366,7 +362,6 @@ async fn put_rate(
 
 /// Hold the rate, whatever the controller wants. 0 pauses the load.
 #[utoipa::path(put, path = "/tests/{id}/hold",
-    params(("id" = String, Path, description = "ID of the test")),
     request_body = UpdateRateRequest,
     responses(
         (status = 200, body = HoldResponse),
@@ -390,7 +385,6 @@ async fn put_hold(
 
 /// Leave the rate to the controller again.
 #[utoipa::path(delete, path = "/tests/{id}/hold",
-    params(("id" = String, Path, description = "ID of the test")),
     responses(
         (status = 200, body = ReleaseResponse),
         (status = 404, body = ApiResponse, description = "There is no such test"),
@@ -410,7 +404,6 @@ async fn delete_hold(
 
 /// The rate controller of a running test, and what can be changed about it.
 #[utoipa::path(get, path = "/tests/{id}/controller",
-    params(("id" = String, Path, description = "ID of the test")),
     responses(
         (status = 200, body = ControllerView),
         (status = 404, body = ApiResponse, description = "There is no such test"),
@@ -430,7 +423,6 @@ async fn get_controller(
 /// Change the rate controller of a running test. `GET` on the same path has the actions
 /// and their fields.
 #[utoipa::path(put, path = "/tests/{id}/controller",
-    params(("id" = String, Path, description = "ID of the test")),
     request_body = UpdateControllerRequest,
     responses(
         (status = 200, body = Object),
@@ -455,7 +447,6 @@ async fn put_controller(
 
 /// Give the rate controller of a running test the value of an external signal.
 #[utoipa::path(put, path = "/tests/{id}/signal",
-    params(("id" = String, Path, description = "ID of the test")),
     request_body = PushSignalRequest,
     responses(
         (status = 200, body = ApiResponse),
@@ -480,7 +471,6 @@ async fn put_signal(
 ///
 /// That one waits for its requests in flight. A second request ends the wait.
 #[utoipa::path(delete, path = "/tests/{id}",
-    params(("id" = String, Path, description = "ID of the test")),
     responses(
         (status = 200, body = Object, description = "`action` is `cancelled`, `stopping`, or `waiting` if the load had ended already"),
         (status = 404, body = ApiResponse, description = "There is no such test"),

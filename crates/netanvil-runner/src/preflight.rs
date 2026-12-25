@@ -46,6 +46,14 @@ pub(crate) fn check(
         destinations,
         pool: connection_limits(config),
     };
+    if config.connections.tcp_fast_open && machine.allows_fast_open() == Some(false) {
+        return Err(NetAnvilError::Config(
+            "this machine does not allow TCP Fast Open, so the test could not open any \
+             connection. Set the lowest bit of net.ipv4.tcp_fastopen (sysctl \
+             net.ipv4.tcp_fastopen=1), or turn off tcp_fast_open"
+                .into(),
+        ));
+    }
     let mut warnings = Vec::new();
     if let Some((open, limit)) = machine.open_files() {
         warnings.extend(files(&needs, open, limit)?);
@@ -459,6 +467,17 @@ mod tests {
             check_on(&nothing, &config, 500).unwrap(),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn without_permission_for_fast_open_nothing_could_be_sent() {
+        let off = Fixture::new(&[("proc/sys/net/ipv4/tcp_fastopen", "2\n")]);
+        let mut config = config(FAR, ConnectionPolicy::KeepAlive, 10.0, 1);
+        check_on(&off.machine(), &config, 1).unwrap();
+        config.connections.tcp_fast_open = true;
+        let error = check_on(&off.machine(), &config, 1).unwrap_err();
+        assert!(error.to_string().contains("sysctl net.ipv4.tcp_fastopen=1"));
+        check_on(&Fixture::new(&[]).machine(), &config, 1).unwrap();
     }
 
     #[test]

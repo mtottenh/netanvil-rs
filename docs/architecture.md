@@ -455,7 +455,8 @@ said about it.
 
 A test is **refused** only if it could not send anything, whatever the target
 does: if the open files are not enough for the runtime of each worker and one
-connection, or if there is no local port. All else is a **warning**:
+connection, if there is no local port, or if the test wants TCP Fast Open and the
+kernel does not allow it. All else is a **warning**:
 
 - *UDP sockets, with a configured limit.* The default limit leaves some local ports
   free: all workers together use nine tenths of them at most.
@@ -760,6 +761,36 @@ command and the agent both call it, so a configuration runs the same way in
 either. Before the test counts as started it validates the configuration,
 resolves host names, and loads the plugin and TLS files; any failure is
 returned to the caller.
+
+### TCP Fast Open
+
+`connections.tcp_fast_open` is an option of the connection, not of the request.
+`ConnectOptions` in `netanvil-net` sets `TCP_FASTOPEN_CONNECT` on the sockets of
+HTTP, TCP and Redis. If the kernel has a cookie of the server, connecting then
+returns at once, and the first write sends the SYN with the data. hyper, rustls and
+the other protocols write as always and do not know. What does change is when
+things are found out:
+
+- *A refusal shows up on the first write or read.* An error of a connection on which
+  the server has not even acknowledged the SYN (`tcpi_bytes_acked` is 0) counts as
+  `NotConnected`, as it would without Fast Open, and not as `Broken`.
+- *Requests that do not wait for a reply* would count as a success although the server
+  refused. The configuration rejects such modes. Within the others, a request
+  that expects 0 bytes opens its connection as usual.
+- *The cookie can be gone at the first write.* That fails once with `EINPROGRESS`, and
+  is repeated.
+- *HTTP/2 without TLS* begins with a preface, which hyper would send on its own. The
+  request would then wait for the handshake after all, so the preface waits
+  until the request has joined it.
+
+`TimingBreakdown::fast_open` tells for the first request of a connection what came of
+the data, as `TCP_INFO` has it once there is a reply. `Counts` adds that up.
+
+Plugins do not see any of this. Whether a request opens a connection is decided by
+the pool, after `generate()` has returned, so a field in its context could
+only repeat the configuration. What a script might have a use for is an opt-out in the
+table that it returns, for requests that must not arrive twice. There is none so
+far.
 
 ## Plugin system
 

@@ -331,6 +331,17 @@ impl Default for TcpProtocolConfig {
     }
 }
 
+impl TcpProtocolConfig {
+    /// Whether requests end with a reply, rather than when they are sent.
+    pub fn awaits_replies(&self) -> bool {
+        match self.mode {
+            TcpTestMode::Echo => self.expect_response,
+            TcpTestMode::RR | TcpTestMode::CRR | TcpTestMode::Source => true,
+            TcpTestMode::Sink | TcpTestMode::Bidir => false,
+        }
+    }
+}
+
 /// UDP test options.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -702,6 +713,7 @@ impl TestConfig {
             connect_timeout: _,
             connection_policy: _,
             dns_mode: _,
+            tcp_fast_open: _,
         } = connections;
         let metrics_url = external_metrics
             .iter_mut()
@@ -916,6 +928,10 @@ pub struct ConnectionConfig {
     /// When unset, all of them, in the order of the resolver.
     #[serde(deserialize_with = "without_values::dns_mode")]
     pub dns_mode: Option<DnsMode>,
+    /// Open TCP connections with TCP Fast Open (RFC 7413): the first request
+    /// leaves together with the SYN, if the server has handed out a cookie
+    /// before. Says nothing about connections that are used again.
+    pub tcp_fast_open: bool,
 }
 
 /// Limit on concurrent in-flight requests per I/O core.
@@ -1013,6 +1029,7 @@ impl Default for ConnectionConfig {
             connect_timeout: Duration::from_secs(5),
             connection_policy: ConnectionPolicy::KeepAlive,
             dns_mode: None,
+            tcp_fast_open: false,
         }
     }
 }

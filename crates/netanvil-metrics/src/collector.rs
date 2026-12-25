@@ -326,6 +326,9 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             // response that arrived before a timeout.
             counts.bytes_sent += result.bytes_sent;
             counts.bytes_received += result.response_size;
+            if let Some(outcome) = result.timing.fast_open {
+                counts.fast_open.add(outcome);
+            }
         });
 
         // How long a failure takes says nothing about how fast the target

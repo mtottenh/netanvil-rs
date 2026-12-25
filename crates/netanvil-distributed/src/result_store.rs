@@ -20,8 +20,8 @@ use netanvil_metrics::histogram::quantile_ns;
 use netanvil_proto::cluster::random_id;
 use netanvil_serve::{timestamp, Name, Who};
 use netanvil_types::{
-    old_format, ClientSignal, Criterion, HeaderCounts, LossRange, Measured, PacketCounterDeltas,
-    SaturationAssessment, TestConfig, Verdict, Waited, WorkerDrops,
+    old_format, ClientSignal, Criterion, FastOpenCounts, HeaderCounts, LossRange, Measured,
+    PacketCounterDeltas, SaturationAssessment, TestConfig, Verdict, Waited, WorkerDrops,
 };
 use serde::{Deserialize, Serialize};
 
@@ -85,6 +85,9 @@ pub struct StoredTestResult {
     /// The fraction of datagrams without a reply. `None` for other protocols.
     #[serde(default)]
     pub packet_loss: Option<LossRange>,
+    /// What came of opening connections with TCP Fast Open, if the test did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_fast_open: Option<FastOpenCounts>,
     pub duration_secs: f64,
     pub request_rate: f64,
     pub error_rate: Option<f64>,
@@ -208,6 +211,7 @@ impl StoredTestResult {
             unanswered: Some(Waited::new(&r.counts, r.abandoned_requests).unanswered),
             packets: Some(r.packets),
             packet_loss: r.packets.loss(),
+            tcp_fast_open: r.counts.fast_open.any(),
             duration_secs: secs,
             request_rate: per_second(r.counts.requests, secs),
             error_rate: r.counts.error_rate(),
@@ -865,6 +869,11 @@ pub(crate) mod tests {
                 unanswered: 5,
                 in_flight_drops: 11,
                 generator_errors: 2,
+                fast_open: FastOpenCounts {
+                    accepted: 3,
+                    lost: 1,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             abandoned_requests: 1,
@@ -948,6 +957,8 @@ pub(crate) mod tests {
             (stored.in_flight_drops, stored.abandoned_requests),
             (Some(11), Some(1))
         );
+        let fast_open = stored.tcp_fast_open.unwrap();
+        assert_eq!((fast_open.accepted, fast_open.lost), (3, 1));
         assert_eq!(stored.unanswered, Some(5 + 11 + 1));
         let verdict = stored.verdict.unwrap();
         let actual: Vec<_> = verdict.criteria[1..]

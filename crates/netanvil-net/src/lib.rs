@@ -19,12 +19,15 @@
 //! - [`Attempt`] -- turns one request's progress into an `ExecutionResult`.
 //! - [`classify_connect`] / [`classify_io`] -- one mapping from OS errors to
 //!   `ExecutionError`.
+//! - [`fast_open_outcome`] / [`classify_fast_open`] -- what became of a
+//!   connection opened with TCP Fast Open.
 
 mod attempt;
 mod buffer;
 mod connect;
 mod descriptors;
 mod error;
+mod fast_open;
 mod health;
 mod message;
 mod metered;
@@ -46,6 +49,7 @@ pub use descriptors::{
     connection_budget, descriptor_limit, raise_descriptor_limit, socket_budget, MAX_SOCKETS,
 };
 pub use error::{classify_connect, classify_io, invalid_request};
+pub use fast_open::{classify_fast_open, fast_open_outcome, was_never_open, write_opening};
 pub use health::{probe, SocketState};
 pub use message::Message;
 pub use metered::Metered;

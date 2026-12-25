@@ -354,6 +354,8 @@ fn ctrl_c_in_the_view_ends_a_script_that_runs_one_test_after_the_other() {
     for script in [
         r#""$0" "$@"; echo "the next one" >&2; "$0" "$@""#,
         r#""$0" "$@" | (all=$(cat); echo "$all"); echo "the next one" >&2"#,
+        r#""$0" "$@" 2>&1 | (all=$(cat); printf "%s\n" "$all" | sed -n "/^{/,/^}/p")
+            echo "the next one" >&2"#,
     ] {
         let (server, result) = (recording::http(), Output::new());
         let test = view(&server, "--rps 20 --duration 10m --output json");

@@ -136,7 +136,13 @@ fn let_readers_finish() {
     }
     if let Ok(nowhere) = File::options().write(true).open("/dev/null") {
         // SAFETY: this closes the pipe here, and what is still printed goes nowhere.
-        unsafe { libc::dup2(nowhere.as_raw_fd(), libc::STDOUT_FILENO) };
+        let close = |stream| unsafe { libc::dup2(nowhere.as_raw_fd(), stream) };
+        // As with 2>&1.
+        if stderr::is_stdout() {
+            stderr::get().close_again();
+            close(libc::STDERR_FILENO);
+        }
+        close(libc::STDOUT_FILENO);
     }
     std::thread::sleep(LAST_WORDS);
 }

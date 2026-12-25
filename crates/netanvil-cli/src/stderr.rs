@@ -164,6 +164,12 @@ impl Stderr {
         netanvil_dashboard::wait_until_gone(self.hurry.patience());
     }
 
+    /// Give up the second one for good, so that whoever reads it knows when the first one is
+    /// closed, too, that this was all.
+    pub fn close_again(&self) {
+        self.lock().file = None;
+    }
+
     /// Give it what it takes now. Returns whom to wait for if that was not all.
     fn send(&self) -> Option<RawFd> {
         let mut waiting = self.lock();

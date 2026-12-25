@@ -217,7 +217,9 @@ started it ends as well, see *netanvil-cli*(1).
 
 Without the view, the terminal sends the signal to everything in front of it at once. In
 the view, the others only get it when the program ends: the script, and whoever reads the
-result from a pipe, such as *jq*, which has half a second to work with it before that.
+result from a pipe, such as *jq*, which has half a second to work with it before that. If
+the pipe belongs to a script, too, as in *./tests.sh | jq*, a reader that waits for its
+end gets the signal first, and has no output. A file does not have this problem.
 
 *watch* only shows a test: there, Ctrl-C leaves the view as *q* does, and the test goes on.
 

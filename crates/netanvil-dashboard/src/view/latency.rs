@@ -1,6 +1,8 @@
 //! How long requests take, and who is to blame: the target (`█`) or a client that
 //! starts them late (`░`).
 
+use std::cell::Cell;
+
 use netanvil_proto::live::Quantiles;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -11,7 +13,7 @@ use super::chart::Chart;
 use super::parts::*;
 use super::Page;
 use crate::app::Item;
-use crate::findings::{at_least, capital, waits_for_connections};
+use crate::findings::{at_least, capital, have_waited, waits_for_connections};
 use crate::fmt;
 use crate::model::Place;
 
@@ -58,34 +60,26 @@ impl Page<'_> {
     }
 
     fn quantile(&self, area: Rect, buf: &mut Buffer, title: &str, pick: Pick) {
-        let place = &self.app.place;
-        let series = self.series(area.width, |moment| {
-            let f = moment.figures(place)?;
-            Some((pick(&f.service)?, pick(&f.response)?))
-        });
-        let chart = Chart::new(series, self.look.solid());
+        let (chart, solid) = self.latencies(area.width, pick);
         let title = format!("{title}, ms");
-        self.chart(
-            area,
-            buf,
-            &title,
-            Some((self.from_start().0, "late")),
-            chart,
-        );
+        self.chart(area, buf, &title, Some((solid, "late")), chart);
     }
 
-    /// What the solid part of a bar is: a word, and that with the other part. It is not all
-    /// the target's if requests wait for a connection.
-    pub fn from_start(&self) -> (&'static str, &'static str) {
-        let shown = self.app.index().map_or(0, |last| last + 1);
-        let moments = self.app.model.history.range(0..shown).rev();
-        let figures = moments.filter_map(|moment| moment.figures(&self.app.place));
-        // At the end of a test, there are none.
-        let mut latest = figures.filter(|figures| figures.done.is_some());
-        match latest.next().is_some_and(waits_for_connections) {
-            true => ("from start", "█ from start ░ late"),
-            false => ("target", "█ target ░ late"),
-        }
+    /// A chart of how long requests took, and what the solid part of its bars is. That is not
+    /// all the target's if requests waited for a connection.
+    pub fn latencies(&self, width: u16, pick: Pick) -> (Chart, &'static str) {
+        let place = &self.app.place;
+        let have_waited = Cell::new(false);
+        let series = self.series(width, |moment| {
+            let f = moment.figures(place)?;
+            have_waited.set(have_waited.get() || waits_for_connections(f));
+            Some((pick(&f.service)?, pick(&f.response)?))
+        });
+        let solid = match have_waited.get() {
+            true => "from start",
+            false => "target",
+        };
+        (Chart::new(series, self.look.solid()), solid)
     }
 
     /// What the numbers do not say by themselves.
@@ -199,11 +193,12 @@ impl Page<'_> {
         let most = most.fold(1.0, f64::max);
         let names = items.iter().filter_map(|item| Some(width_of(&of(item)?.0)));
         let names = names.max().unwrap_or(0).clamp(12, 24) as u16;
-        let columns = [
-            left("", names, 0),
-            right("ms", 8, 0),
-            left(self.from_start().1, 0, 0),
-        ];
+        let have_waited = have_waited(self.app.back_from_here(), &self.app.place);
+        let parts = match have_waited {
+            true => "█ from start ░ late",
+            false => "█ target ░ late",
+        };
+        let columns = [left("", names, 0), right("ms", 8, 0), left(parts, 0, 0)];
         self.table(area, buf, &columns, &items, |item, widths| {
             let Some((name, service, response)) = of(item) else {
                 return Vec::new();

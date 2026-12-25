@@ -481,6 +481,19 @@ pub fn waits_for_connections(figures: &Figures) -> bool {
     waiting > 3.0 * used.sqrt() + 1.0 && waiting > LATE * in_flight as f64
 }
 
+/// Whether requests that were answered in the first of these may have waited for a connection,
+/// judging by how long they took. `latest` goes back in time.
+pub fn have_waited<'a>(latest: impl Iterator<Item = &'a Snapshot>, place: &Place) -> bool {
+    let mut latest = latest.peekable();
+    let Some(now) = latest.peek() else {
+        return false;
+    };
+    let p99 = figures_of(now, place).and_then(|figures| figures.service.p99);
+    let began = now.at - now.interval - p99.unwrap_or_default() / 1e3;
+    let mut latest = latest.take_while(|now| now.at >= began);
+    latest.any(|now| figures_of(now, place).is_some_and(waits_for_connections))
+}
+
 /// Whether nobody knows how many requests were sent: some wait for a connection, and others
 /// have timed out, perhaps while they did the same.
 pub fn may_be_unsent(figures: &Figures) -> bool {
@@ -514,6 +527,7 @@ struct Seen<'a> {
     /// Whether the target answers too little, and has done so for long enough.
     is_behind: bool,
     is_low: bool,
+    have_waited: bool,
 }
 
 impl Seen<'_> {
@@ -634,7 +648,7 @@ impl Seen<'_> {
                 "The target answers more slowly than requests are due. If it should cope with \
                  more of them at the same time, raise --max-in-flight.",
             )
-        } else if self.target.contains(&ServerSignal::SlowResponses) {
+        } else if self.target.contains(&ServerSignal::SlowResponses) && !self.have_waited {
             (
                 format!("p99 is {} ms from the start", fmt::ms(f.service.p99)),
                 match f.waiting {
@@ -764,6 +778,7 @@ fn of_node(node: &Node, now: &Snapshot, history: &History<Moment>, about: &About
         client: &node.signals.client,
         is_behind: stays_behind(now, history, &here),
         is_low: is_low(back_from(now, history), &here),
+        have_waited: have_waited(back_from(now, history), &here),
     };
     let has = |problems: &[Problem], word| problems.iter().any(|p: &Problem| p.word() == word);
     let is_stuck = seen.client.contains(&ClientSignal::UnresponsiveWorker);
@@ -855,6 +870,7 @@ fn join(now: &Snapshot, history: &History<Moment>, problems: &mut Vec<Problem>) 
         client: &now.signals.client,
         is_behind: stays_behind(now, history, &Place::Test),
         is_low: is_low(back_from(now, history), &Place::Test),
+        have_waited: have_waited(back_from(now, history), &Place::Test),
     };
     let of_test = [
         (Side::Target, Word::Fails, test.fails()),
@@ -1250,11 +1266,51 @@ mod tests {
                 client: &[],
                 is_behind: true,
                 is_low: false,
+                have_waited: false,
             };
             seen.slow().unwrap().advice
         };
         assert!(falls_behind(Some(0)).ends_with("gets more than it can answer."));
         assert!(falls_behind(None).contains("too few connections, sockets or streams"));
+    }
+
+    /// The last requests that waited are answered when none waits any more.
+    #[test]
+    fn a_wait_of_before_is_not_the_targets_either() {
+        // How many wait after each second, and how long the latest answers took.
+        let have_waited = |waiting: &[u64], p99: f64| {
+            let seconds = waiting.iter().zip(1..).map(|(waiting, at)| {
+                let mut now = second(10.0, 10.0);
+                now.at = f64::from(at);
+                (now.figures.waiting, now.figures.in_flight) = (Some(*waiting), Some(waiting + 5));
+                now.figures.service.p99 = Some(p99);
+                now
+            });
+            let seconds: Vec<_> = seconds.collect();
+            have_waited(seconds.iter().rev(), &Place::Test)
+        };
+        assert!(have_waited(&[0, 0, 50], 100.0) && !have_waited(&[0, 0, 0], 100.0));
+        // They waited when the last second began.
+        assert!(have_waited(&[50, 50, 0], 100.0) && !have_waited(&[50, 0, 0], 100.0));
+        // They began to wait so long ago.
+        assert!(have_waited(&[50, 0, 0, 0], 3_000.0));
+        assert!(!have_waited(&[50, 0, 0, 0, 0, 0], 3_000.0));
+
+        let slow = |have_waited| {
+            let mut figures = figures(100.0, 0.0);
+            figures.service.p99 = Some(23_000.0);
+            let seen = Seen {
+                place: &Place::Test,
+                figures: &figures,
+                target: &[ServerSignal::SlowResponses],
+                client: &[],
+                is_behind: false,
+                is_low: false,
+                have_waited,
+            };
+            seen.slow().is_some()
+        };
+        assert!(slow(false) && !slow(true));
     }
 
     /// Whether they had a connection is not known, unless nobody waits for one.

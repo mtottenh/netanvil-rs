@@ -13,8 +13,7 @@ use super::parts::*;
 use super::Page;
 use crate::app::{App, Item};
 use crate::findings::{
-    catches_up, is_low, may_be_unsent, seconds, waits_for_connections, word_of_thread, Problem,
-    Side, Word,
+    catches_up, have_waited, is_low, may_be_unsent, seconds, word_of_thread, Problem, Side, Word,
 };
 use crate::fmt;
 use crate::model::{median, Place};
@@ -303,7 +302,17 @@ impl Page<'_> {
             return (Word::Unknown, text);
         };
         if now.held == Some(0.0) && asked <= 0.0 {
-            return (Word::Ok, "paused by hand: nothing is sent".into());
+            if sent <= 0.0 {
+                return (Word::Ok, "paused by hand: nothing is sent".into());
+            }
+            if !catches_up(app.back_from_here(), &app.place) {
+                // They can be from just before the pause.
+                return (Word::Ok, "paused by hand".into());
+            }
+            // Those that wait for a connection still get one.
+            let text = "that had to wait are still sent";
+            let text = format!("paused by hand, but {}/s {text}", width(sent));
+            return (Word::Late, text);
         }
         let is_unclear = may_be_unsent(f);
         let at_most = if is_unclear { "at most " } else { "" };
@@ -377,7 +386,7 @@ impl Page<'_> {
             true => format!("{} fail", fmt::part(failed)),
             false => "none fail".into(),
         };
-        if waits_for_connections(f) {
+        if have_waited(app.back_from_here(), &app.place) {
             let got = fmt::known(f.sent, |sent| fmt::rate(sent, 11));
             let Some(time) = f.on_connection.map(|time| fmt::ms(Some(time))) else {
                 let text = format!("gets {got}/s, {fails}. How long it needs is not known");
@@ -452,14 +461,8 @@ impl Page<'_> {
     }
 
     fn latency_chart(&self, area: Rect, buf: &mut Buffer) {
-        let place = &self.app.place;
-        let series = self.series(area.width, |moment| {
-            let f = moment.figures(place)?;
-            Some((f.service.p99?, f.response.p99?))
-        });
-        let chart = Chart::new(series, self.look.solid());
-        let parts = (self.from_start().0, "late here");
-        self.chart(area, buf, "p99, ms", Some(parts), chart);
+        let (chart, solid) = self.latencies(area.width, |quantiles| quantiles.p99);
+        self.chart(area, buf, "p99, ms", Some((solid, "late here")), chart);
     }
 
     fn failure_chart(&self, area: Rect, buf: &mut Buffer) {

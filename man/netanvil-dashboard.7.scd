@@ -155,8 +155,8 @@ wait for a connection from a slow target.
 	Charts of the whole test instead of the last figures.
 
 *p*
-	Pause: send nothing. Again: go on as before the pause. Asks first, and says what
-	the rate will be then.
+	Pause: send nothing, apart from requests that already wait for a connection. Again:
+	go on as before the pause. Asks first, and says what the rate will be then.
 
 *h*
 	Hold at a rate, which you type in: _1500_, _1,500_ and _1.5k_ are the same.

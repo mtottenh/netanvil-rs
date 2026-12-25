@@ -85,7 +85,8 @@ says where you are.
 	More than 10% of the requests start more than 1 ms late, or they start more than
 	5 ms late on average, or a busy worker drops more than 1% of them. The timer thread
 	is late if it hands them out more than 1 ms late on average. This side is the
-	reason, not the target.
+	reason, not the target. The load is late if far more is sent than asked for, to
+	make up for the time before.
 
 *WAITS*
 	More than 10% of the requests in flight wait for a free connection, and more than

@@ -125,8 +125,8 @@ impl Problem {
 const LATE: f64 = 0.10;
 const FAILING: f64 = 0.05;
 const TOO_LOW: f64 = 0.99;
-/// It takes at most so many intervals to find out that too little is sent.
-const LOW_FOR: usize = 30;
+/// How many intervals it takes at most to tell something from chance.
+const TO_BE_CERTAIN: usize = 30;
 /// Less than this part of the time is not called waiting for a CPU.
 const WAITS: f64 = 0.05;
 /// A target that answers fewer requests than are sent falls behind. A single
@@ -410,34 +410,54 @@ fn due_and_sent(
     Some((due.map(|due| due * interval), figures.sent? * interval))
 }
 
-/// Whether less is sent than asked for, beyond what chance explains. A few requests say
-/// little, so the intervals before count, too, as long as each of them had less.
-/// `latest` begins with the one in question and goes back in time.
-pub fn is_low<'a>(latest: impl Iterator<Item = &'a Snapshot>, place: &Place) -> bool {
-    let mut latest = latest.take(LOW_FOR).peekable();
-    let (mut due, mut sent) = (0.0, 0.0);
+/// Whether something is so beyond what chance explains. A few requests say little, so the
+/// intervals before count, too, as long as it was so in each of them. `latest` begins with
+/// the one in question and goes back in time. `is_so` gets how many requests were due and
+/// sent, and how many of these can be chance.
+fn is_certain<'a>(
+    latest: impl Iterator<Item = &'a Snapshot>,
+    place: &Place,
+    which_due: fn([f64; 2]) -> f64,
+    is_so: fn(f64, f64, f64) -> bool,
+) -> bool {
+    let mut latest = latest.take(TO_BE_CERTAIN).peekable();
+    let (mut all_due, mut all_sent) = (0.0, 0.0);
     while let Some(now) = latest.next() {
         let before = latest.peek().and_then(|before| figures_of(before, place));
         let figures = figures_of(now, place);
         let known = figures.and_then(|figures| due_and_sent(figures, before, now.interval));
-        let Some(([least, _], mut here)) = known else {
+        let Some((due, mut sent)) = known else {
             return false;
         };
         if *place == Place::Test {
             // These may have sent all that they should, but not more.
             let silent = now.nodes.iter().filter(|node| node.state == State::Silent);
             let theirs: f64 = silent.filter_map(|node| node.figures.asked).sum();
-            here += theirs * now.interval;
+            sent += theirs * now.interval;
         }
-        if here >= TOO_LOW * least {
+        let due = which_due(due);
+        if !is_so(due, sent, 0.0) {
             return false;
         }
-        (due, sent) = (due + least, sent + here);
-        if sent + 3.5 * due.sqrt() + 1.0 < TOO_LOW * due {
+        (all_due, all_sent) = (all_due + due, all_sent + sent);
+        if is_so(all_due, all_sent, 3.5 * all_due.sqrt() + 1.0) {
             return true;
         }
     }
     false
+}
+
+/// Whether less is sent than asked for.
+pub fn is_low<'a>(latest: impl Iterator<Item = &'a Snapshot>, place: &Place) -> bool {
+    let is_so = |due, sent, chance| sent + chance < TOO_LOW * due;
+    is_certain(latest, place, |[least, _]| least, is_so)
+}
+
+/// Whether far more is sent than asked for. After a time without the client, or with too few
+/// connections, it sends all that was due meanwhile.
+pub fn catches_up<'a>(latest: impl Iterator<Item = &'a Snapshot>, place: &Place) -> bool {
+    let is_so = |due, sent, chance| sent - chance > 1.1 * due;
+    is_certain(latest, place, |[_, most]| most, is_so)
 }
 
 /// All of them, the latest first.
@@ -447,15 +467,6 @@ fn back_from<'a>(
 ) -> impl Iterator<Item = &'a Snapshot> {
     let earlier = history.iter().rev().map(|moment| &moment.now);
     std::iter::once(now).chain(earlier)
-}
-
-/// Whether far more was sent than asked for, beyond what chance explains. After a
-/// time without the client, it sends all that was due meanwhile.
-pub fn catches_up(figures: &Figures, before: Option<&Figures>, interval: Secs) -> bool {
-    let Some(([_, due], sent)) = due_and_sent(figures, before, interval) else {
-        return false;
-    };
-    sent > 1.1 * due + 3.0 * due.sqrt() + 1.0
 }
 
 /// Whether more requests wait for a connection than chance explains, and more than a small
@@ -1235,10 +1246,23 @@ mod tests {
         let stays = |sent| is_low([&second(1_000.0, sent), &fast].into_iter(), &Place::Test);
         assert!(!stays(900.0) && stays(850.0));
         let after = |before: &Snapshot, sent| {
-            catches_up(&second(100.0, sent).figures, Some(&before.figures), 1.0)
+            catches_up([&second(100.0, sent), before].into_iter(), &Place::Test)
         };
-        assert!(!after(&fast, 540.0) && after(&fast, 700.0));
+        assert!(!after(&fast, 640.0) && after(&fast, 700.0));
         assert!(after(&slow, 200.0));
+    }
+
+    #[test]
+    fn a_backlog_is_noticed_also_at_a_low_rate() {
+        let catches_up = |latest: &[&Snapshot]| catches_up(latest.iter().copied(), &Place::Test);
+        let (more, enough) = (second(4.0, 10.0), second(4.0, 4.0));
+        assert!(!catches_up(&[&more, &enough]));
+        assert!(catches_up(&[&more, &more, &more, &enough]));
+        assert!(!catches_up(&[&enough, &more, &more, &more]));
+        // Nothing at all is asked for while the test is paused.
+        let paused = second(0.0, 10.0);
+        assert!(catches_up(&[&paused]));
+        assert!(!catches_up(&[&second(0.0, 0.0); 5]));
     }
 
     /// One interval with fewer answers can be chance; three in a row are not.

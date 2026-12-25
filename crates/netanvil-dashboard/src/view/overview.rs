@@ -310,11 +310,10 @@ impl Page<'_> {
         }
         let is_silent = |node: &&Node| node.state == State::Silent && !is_part;
         let silent: Vec<_> = now.nodes.iter().filter(is_silent).collect();
-        let before = app.figures_before(&app.place);
         let mut word = if is_low(app.back_from_here(), &app.place) {
             text += &format!(", {}", fmt::known(f.achieved(), fmt::part));
             Word::Low
-        } else if catches_up(f, before, now.interval) {
+        } else if catches_up(app.back_from_here(), &app.place) {
             text += ", to make up for lost time";
             Word::Late
         } else {

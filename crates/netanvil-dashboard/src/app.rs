@@ -373,10 +373,6 @@ impl App {
         self.model.history.get(self.index()?.checked_sub(1)?)
     }
 
-    pub fn figures_before(&self, place: &Place) -> Option<&Figures> {
-        self.moment_before()?.figures(place)
-    }
-
     /// The rate that the controller has chosen before the one that is shown, unless
     /// somebody has held it then.
     pub fn wanted_before(&self) -> Option<f64> {

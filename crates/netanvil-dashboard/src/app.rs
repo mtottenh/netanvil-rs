@@ -358,10 +358,19 @@ impl App {
         self.moment()?.figures(&self.place)
     }
 
+    /// What was before the moment that is shown.
+    fn moment_before(&self) -> Option<&Moment> {
+        self.model.history.get(self.index()?.checked_sub(1)?)
+    }
+
+    pub fn figures_before(&self, place: &Place) -> Option<&Figures> {
+        self.moment_before()?.figures(place)
+    }
+
     /// The rate that the controller has chosen before the one that is shown, unless
     /// somebody has held it then.
     pub fn wanted_before(&self) -> Option<f64> {
-        let before = &self.model.history.get(self.index()?.checked_sub(1)?)?.now;
+        let before = &self.moment_before()?.now;
         let control = before.control.as_ref().filter(|_| before.held.is_none())?;
         Some(control.wants)
     }

@@ -297,10 +297,11 @@ impl Page<'_> {
             sent: Some(sent + of_silent.sum::<f64>()),
             ..f.clone()
         };
-        let mut word = if is_low(&at_most, now.interval) {
+        let before = app.figures_before(&app.place);
+        let mut word = if is_low(&at_most, before, now.interval) {
             text += &format!(", {}", fmt::known(f.achieved(), fmt::part));
             Word::Low
-        } else if catches_up(f, now.interval) {
+        } else if catches_up(f, before, now.interval) {
             text += ", to make up for lost time";
             Word::Late
         } else {

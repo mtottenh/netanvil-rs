@@ -17,7 +17,7 @@ use netanvil_proto::live::{
 use netanvil_types::{ClientSignal, ServerSignal};
 
 use crate::fmt;
-use crate::model::{workers, Moment, Place};
+use crate::model::{figures_of, workers, Moment, Place};
 
 /// How something is, worst first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -128,6 +128,8 @@ const WAITS: f64 = 0.05;
 /// interval with fewer answers says little.
 const ANSWERED: f64 = 0.90;
 const BEHIND_FOR: usize = 3;
+/// The engine calls answers slow by themselves if they take longer, in milliseconds.
+const SLOW_ANSWERS: f64 = 5_000.0;
 
 // --- Threads ------------------------------------------------------------------------
 
@@ -389,22 +391,34 @@ pub fn meaning_of(kind: Kind) -> &'static str {
     }
 }
 
+/// How many requests were due, at least and at most, and how many were sent. Workers report
+/// twice in an interval, so when the rate changes, up to half of that can still be missing.
+fn due_and_sent(
+    figures: &Figures,
+    before: Option<&Figures>,
+    interval: Secs,
+) -> Option<([f64; 2], f64)> {
+    let asked = figures.asked?;
+    let before = before.and_then(|before| before.asked).unwrap_or(asked);
+    let half_changed = (asked + before) / 2.0;
+    let due = [asked.min(half_changed), asked.max(half_changed)];
+    Some((due.map(|due| due * interval), figures.sent? * interval))
+}
+
 /// Whether less was sent than asked for, beyond what chance explains.
-pub fn is_low(figures: &Figures, interval: Secs) -> bool {
-    let (Some(asked), Some(sent)) = (figures.asked, figures.sent) else {
+pub fn is_low(figures: &Figures, before: Option<&Figures>, interval: Secs) -> bool {
+    let Some(([due, _], sent)) = due_and_sent(figures, before, interval) else {
         return false;
     };
-    let (due, sent) = (asked * interval, sent * interval);
     sent + 3.0 * due.sqrt() + 1.0 < TOO_LOW * due
 }
 
 /// Whether far more was sent than asked for, beyond what chance explains. After a
 /// time without the client, it sends all that was due meanwhile.
-pub fn catches_up(figures: &Figures, interval: Secs) -> bool {
-    let (Some(asked), Some(sent)) = (figures.asked, figures.sent) else {
+pub fn catches_up(figures: &Figures, before: Option<&Figures>, interval: Secs) -> bool {
+    let Some(([_, due], sent)) = due_and_sent(figures, before, interval) else {
         return false;
     };
-    let (due, sent) = (asked * interval, sent * interval);
     sent > 1.1 * due + 3.0 * due.sqrt() + 1.0
 }
 
@@ -420,10 +434,12 @@ pub fn is_behind(figures: &Figures) -> bool {
 struct Seen<'a> {
     place: &'a Place,
     figures: &'a Figures,
+    before: Option<&'a Figures>,
     interval: Secs,
     target: &'a [ServerSignal],
     client: &'a [ClientSignal],
-    was_behind: bool,
+    /// Whether the target answers too little, and has done so for long enough.
+    is_behind: bool,
 }
 
 impl Seen<'_> {
@@ -492,7 +508,7 @@ impl Seen<'_> {
                 "The target takes long to answer. This is without the time that requests waited \
                  in the client.",
             )
-        } else if self.was_behind && is_behind(f) {
+        } else if self.is_behind {
             let part = f.done.zip(f.sent).map(|(done, sent)| done / sent);
             (
                 format!(
@@ -511,28 +527,28 @@ impl Seen<'_> {
     /// For when no thread explains it.
     fn late(&self) -> Option<Problem> {
         let late = self.figures.late.unwrap_or_default();
-        let (text, advice) =
-            if self.client.contains(&ClientSignal::Backpressure) {
-                let dropped = self.figures.failed(Kind::Dropped).unwrap_or_default();
-                (
-                format!("too busy, drops {} requests/s", fmt::per_sec(dropped.per_sec)),
+        let (text, advice) = if self.client.contains(&ClientSignal::Backpressure) {
+            let dropped = self.figures.failed(Kind::Dropped).unwrap_or_default();
+            let dropped = fmt::per_sec(dropped.per_sec);
+            (
+                format!("too busy, drops {dropped} requests/s"),
                 "Its workers were too far behind to take all requests. Use more cores or agents, \
                  or a lower rate.",
             )
-            } else if self.client.contains(&ClientSignal::LateStarts) || late > LATE {
-                (
-                    format!("{} of the requests start late", fmt::part(late)),
-                    "They wait in the client before they are sent. Screen 3 shows where.",
-                )
-            } else {
-                return None;
-            };
+        } else if self.client.contains(&ClientSignal::LateStarts) || late > LATE {
+            (
+                format!("{} of the requests start late", fmt::part(late)),
+                "They wait in the client before they are sent. Screen 3 shows where.",
+            )
+        } else {
+            return None;
+        };
         Some(self.problem(Side::Client, Word::Late, text, advice))
     }
 
     fn low(&self) -> Option<Problem> {
         let is_low = self.client.contains(&ClientSignal::TooFewRequests)
-            || is_low(self.figures, self.interval);
+            || is_low(self.figures, self.before, self.interval);
         let achieved = self.figures.achieved().filter(|_| is_low)?;
         Some(self.problem(
             Side::Load,
@@ -579,13 +595,13 @@ fn gone(node: &Node, here: &Place) -> Problem {
     Problem::new(here, Side::Client, word, text, advice)
 }
 
-fn of_node(node: &Node, interval: Secs, was_behind: bool, on_agents: bool) -> Vec<Problem> {
+fn of_node(node: &Node, now: &Snapshot, history: &History<Moment>, about: &About) -> Vec<Problem> {
     let here = Place::Node(node.name.clone());
     if matches!(node.state, State::Silent | State::Lost | State::Failed) {
         return vec![gone(node, &here)];
     }
     let mut problems = Vec::new();
-    let common = common(node, &here, on_agents);
+    let common = common(node, &here, about.on_agents);
     // The timer thread is no worker, and one that is stuck is worse than late.
     let is_told = |thread: &&Thread| {
         let common = common.as_ref().map(Problem::word);
@@ -597,10 +613,11 @@ fn of_node(node: &Node, interval: Secs, was_behind: bool, on_agents: bool) -> Ve
     let seen = Seen {
         place: &here,
         figures: &node.figures,
-        interval,
+        before: history.back().and_then(|before| before.figures(&here)),
+        interval: now.interval,
         target: &node.signals.target,
         client: &node.signals.client,
-        was_behind,
+        is_behind: stays_behind(now, history, &here),
     };
     let has = |problems: &[Problem], word| problems.iter().any(|p: &Problem| p.word() == word);
     let is_stuck = seen.client.contains(&ClientSignal::UnresponsiveWorker);
@@ -623,20 +640,29 @@ fn of_node(node: &Node, interval: Secs, was_behind: bool, on_agents: bool) -> Ve
     problems
 }
 
-/// Whether the target has fallen behind in the latest intervals, too.
-fn was_behind(history: &History<Moment>, of: impl Fn(&Moment) -> Option<&Figures>) -> bool {
-    let earlier = history.iter().rev().take(BEHIND_FOR - 1);
-    earlier.filter(|m| of(m).is_some_and(is_behind)).count() == BEHIND_FOR - 1
+/// Whether the target has answered too little for some intervals, and for longer than its
+/// answers take. When the rate rises, they rise that much later.
+fn stays_behind(now: &Snapshot, history: &History<Moment>, place: &Place) -> bool {
+    let intervals = |ms: f64| (ms / 1e3 / now.interval.max(1e-3)) as usize;
+    let most = BEHIND_FOR + intervals(SLOW_ANSWERS);
+    let (mut behind_for, mut usual) = (0, 0.0);
+    let earlier = history.iter().rev().map(|moment| &moment.now);
+    for now in std::iter::once(now).chain(earlier).take(most) {
+        let figures = figures_of(now, place);
+        // At last that of the time before, if anything was answered then.
+        usual = figures.and_then(|f| f.service.p90).unwrap_or(usual);
+        if !figures.is_some_and(is_behind) {
+            break;
+        }
+        behind_for += 1;
+    }
+    behind_for >= BEHIND_FOR + intervals(usual.min(SLOW_ANSWERS))
 }
 
 /// What is wrong now, worst first, and how each node is. Without the times.
 pub fn find(about: &About, now: &Snapshot, history: &History<Moment>) -> (Vec<Problem>, Vec<Word>) {
-    let of_nodes = now.nodes.iter().map(|node| {
-        let was_behind = was_behind(history, |moment| {
-            moment.now.node(&node.name).map(|node| &node.figures)
-        });
-        of_node(node, now.interval, was_behind, about.on_agents)
-    });
+    let nodes = now.nodes.iter();
+    let of_nodes = nodes.map(|node| of_node(node, now, history, about));
     let of_nodes: Vec<_> = of_nodes.collect();
     let words = now.nodes.iter().zip(&of_nodes).map(|(node, problems)| {
         let is_known = node.figures.done.is_some() && node.state != State::Preparing;
@@ -671,10 +697,11 @@ fn join(now: &Snapshot, history: &History<Moment>, problems: &mut Vec<Problem>) 
     let test = Seen {
         place: &Place::Test,
         figures: &now.figures,
+        before: history.back().map(|before| &before.now.figures),
         interval: now.interval,
         target: &now.signals.target,
         client: &now.signals.client,
-        was_behind: was_behind(history, |moment| Some(&moment.now.figures)),
+        is_behind: stays_behind(now, history, &Place::Test),
     };
     let of_test = [
         (Side::Target, Word::Fails, test.fails()),
@@ -953,37 +980,79 @@ mod tests {
                 sent: Some(sent),
                 ..Default::default()
             };
-            is_low(&figures, 1.0)
+            is_low(&figures, None, 1.0)
         };
         assert!(!sent(10.0, 7.0));
         assert!(!sent(1_000.0, 950.0));
         assert!(sent(1_000.0, 850.0));
         assert!(!sent(100_000.0, 99_500.0));
         assert!(sent(100_000.0, 97_000.0));
-        assert!(!is_low(&Figures::default(), 1.0));
+        assert!(!is_low(&Figures::default(), None, 1.0));
+    }
+
+    /// The workers do not report at the very moment in which the rate changes.
+    #[test]
+    fn a_change_of_the_rate_is_no_trouble() {
+        let figures = |asked: f64, sent: f64| Figures {
+            asked: Some(asked),
+            sent: Some(sent),
+            ..Default::default()
+        };
+        let (slow, fast) = (figures(100.0, 100.0), figures(1_000.0, 1_000.0));
+        let rises = |sent| is_low(&figures(1_000.0, sent), Some(&slow), 1.0);
+        assert!(!rises(560.0) && rises(400.0));
+        assert!(is_low(&figures(1_000.0, 850.0), Some(&fast), 1.0));
+        let falls = |sent| catches_up(&figures(100.0, sent), Some(&fast), 1.0);
+        assert!(!falls(540.0) && falls(700.0));
+        assert!(catches_up(&figures(100.0, 200.0), Some(&slow), 1.0));
     }
 
     /// One interval with fewer answers can be chance; three in a row are not.
     #[test]
     fn a_target_that_falls_behind_is_slow() {
-        let mut now = snapshot(vec![node("a", &[None])]);
-        now.nodes[0].figures.done = Some(700.0);
-        let about = About::default();
-        let mut history = History::new(10);
-        let mut found = Vec::new();
-        for _ in 0..4 {
-            let (problems, words) = find(&about, &now, &history);
-            found.push(problems.first().map(|p| p.text.clone()));
-            let moment = Moment {
-                now: now.clone(),
-                problems,
-                words,
-                is_reduced: false,
-            };
-            history.push(moment, |_| 0);
-        }
-        let behind = Some("answers only 70% of the requests".to_string());
-        assert_eq!(found, [None, None, behind.clone(), behind]);
+        // How it is in each interval: how much it answers, and how long that takes.
+        let found = |intervals: &[(f64, f64)]| -> Vec<bool> {
+            let mut history = History::new(10);
+            let found = intervals.iter().map(|(done, p90)| {
+                let mut now = snapshot(vec![node("a", &[None])]);
+                now.nodes[0].figures.done = Some(*done);
+                now.nodes[0].figures.service.p90 = Some(*p90);
+                let (problems, words) = find(&About::default(), &now, &history);
+                let first = problems.first().map(|p| p.text.clone());
+                let moment = Moment {
+                    now,
+                    problems,
+                    words,
+                    is_reduced: false,
+                };
+                history.push(moment, |_| 0);
+                let behind = "answers only 70% of the requests";
+                assert!(first.is_none() || first.as_deref() == Some(behind));
+                first.is_some()
+            });
+            found.collect()
+        };
+        let behind = |ms| (700.0, ms);
+        assert_eq!(found(&[behind(9.0); 4]), [false, false, true, true]);
+        // It gets slower meanwhile.
+        let slower = [
+            (1_000.0, 9.0),
+            behind(900.0),
+            behind(1_900.0),
+            behind(2_900.0),
+        ];
+        assert_eq!(found(&slower), [false, false, false, true]);
+        // Its answers take 2 s, so when the rate rises, they rise 2 s later.
+        let rises = [
+            (1_000.0, 2_000.0),
+            behind(2_000.0),
+            behind(2_000.0),
+            behind(2_000.0),
+        ];
+        assert_eq!(found(&rises), [false; 4]);
+        let mut goes_on = rises.to_vec();
+        goes_on.extend([behind(2_000.0); 2]);
+        assert_eq!(found(&goes_on), [false, false, false, false, false, true]);
     }
 
     #[test]

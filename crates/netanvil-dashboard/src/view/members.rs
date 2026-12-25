@@ -207,7 +207,7 @@ impl Page<'_> {
                 look,
                 f.fulfilled(),
                 fmt::part,
-                is_low(f, interval) || is_behind(f),
+                is_low(f, app.figures_before(place), interval) || is_behind(f),
             ),
             number(
                 look,
@@ -235,6 +235,7 @@ impl Page<'_> {
             false => Line::default(),
         };
         let interval = self.app.now().map_or(0.0, |now| now.interval);
+        let is_low = is_low(f, self.app.figures_before(place), interval);
         let others = thread.others.as_ref();
         let taken = others.map(|o| (o.programs + o.interrupts + o.stolen).min(1.0));
         let who = others.and_then(|others| others.users.first());
@@ -269,7 +270,7 @@ impl Page<'_> {
                 fmt::count,
                 false,
             )),
-            number(look, f.achieved(), fmt::part, is_low(f, interval)),
+            number(look, f.achieved(), fmt::part, is_low),
             self.why(place, widths[11]),
         ]
     }

@@ -76,17 +76,25 @@ pub struct Moment {
     pub(crate) is_reduced: bool,
 }
 
+pub(crate) fn figures_of<'a>(now: &'a Snapshot, place: &Place) -> Option<&'a Figures> {
+    match place {
+        Place::Test => Some(&now.figures),
+        Place::Node(name) => now.node(name).map(|node| &node.figures),
+        Place::Thread(..) => thread_of(now, place).map(|thread| &thread.figures),
+    }
+}
+
+fn thread_of<'a>(now: &'a Snapshot, place: &Place) -> Option<&'a Thread> {
+    now.node(place.node()?)?.thread(place.thread()?)
+}
+
 impl Moment {
     pub fn figures(&self, place: &Place) -> Option<&Figures> {
-        match place {
-            Place::Test => Some(&self.now.figures),
-            Place::Node(name) => self.now.node(name).map(|node| &node.figures),
-            Place::Thread(..) => self.thread(place).map(|thread| &thread.figures),
-        }
+        figures_of(&self.now, place)
     }
 
     pub fn thread(&self, place: &Place) -> Option<&Thread> {
-        self.now.node(place.node()?)?.thread(place.thread()?)
+        thread_of(&self.now, place)
     }
 
     pub fn word(&self, place: &Place) -> Word {

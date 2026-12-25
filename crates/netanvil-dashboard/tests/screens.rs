@@ -671,20 +671,31 @@ fn a_low_rate_is_not_none() {
 /// is not the load that somebody asked for.
 #[test]
 fn more_than_was_asked_for_is_not_ok() {
-    let load = |asked, sent| {
+    let falls = |before: f64, asked, sent| {
         let mut app = with("fine", |now| {
-            (now.figures.asked, now.figures.sent) = (Some(asked), Some(sent));
+            (now.figures.asked, now.figures.sent) = (Some(before), Some(before));
         });
+        let mut now = app.now().unwrap().clone();
+        now.number += 1;
+        now.at += 1.0;
+        (now.figures.asked, now.figures.sent) = (Some(asked), Some(sent));
+        app.clock += Duration::from_secs(1);
+        app.model.push(now, app.clock);
         let screen = text(&draw(&mut app, 100, 30));
         let line = screen.lines().find(|line| line.starts_with(" Load"));
         line.expect("the load").trim_end().to_string()
     };
+    let load = |asked, sent| falls(asked, asked, sent);
     let late = " Load     LATE   804 of 200 requests/s, to make up for lost time";
     assert_eq!(load(200.0, 804.0), late);
     // That can be chance, or a few milliseconds.
     assert_eq!(load(5.0, 9.0), " Load     ok     9 of 5 requests/s");
     let few = " Load     ok     20,400 of 20,000 requests/s";
     assert_eq!(load(20_000.0, 20_400.0), few);
+    // Somebody has paused the test, and some are from right before that.
+    let paused = " Load     ok     8 of 2.8 requests/s";
+    assert_eq!(falls(100.0, 2.8, 8.0), paused);
+    assert!(falls(100.0, 2.8, 90.0).contains(" LATE "));
 }
 
 /// The part of an agent that is not known is not left out as if it was not there, and

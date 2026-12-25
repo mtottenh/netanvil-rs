@@ -1506,6 +1506,17 @@ Otherwise the view says that the reason is not known. To name the programs on a 
 the files of all processes have to be read. That is only done if programs take more
 than 2% of the CPU of a thread that is late, or while somebody looks at a thread.
 
+### Too few connections
+
+A request that waits for a free connection is in flight, and its wait is a part of the
+service time. So it looks as if the target were slow, although it may not even know of
+the request. The engine has no figure for this, and `live.rs` derives one: whatever is
+in flight beyond the connections that a worker may have waits for one (`Connections`).
+That is at least so many, because a connection can be free for a moment. It is not known
+for HTTP/2, UDP and DNS, nor with a plugin, which may send its requests to anywhere, and
+it is wrong if somebody gives a running test more or fewer targets. When the engine
+counts these requests, `Connections` can go.
+
 ### Out of the way of the test
 
 The coordinator, the workers and the timer thread never wait for the view, and the

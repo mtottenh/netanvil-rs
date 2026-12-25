@@ -101,7 +101,8 @@ A question mark or a dash is something that is not known, which is not the same 
 
 What is lightly shaded should not be there: in a chart of the rate, requests that were
 asked for and not done, and in one of the latency, time that requests have waited in the
-client before they started.
+client before they started. A dashed line instead of it means less than half a line of
+the chart.
 
 The view applies these limits to each interval, agent and thread. If most threads have
 the same trouble, it is one of their agent, and if most agents have it, one of the test.

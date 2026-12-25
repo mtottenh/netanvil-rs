@@ -1510,6 +1510,38 @@ older ones it keeps fewer, those with the most trouble, and of their threads onl
 those in trouble, if they are at most 64. With more, it is not about single threads
 any more.
 
+### What it costs
+
+Measured with an optimized build on a virtual machine with 4 CPUs: 20,000 requests per
+second for 11 s, with the timer thread, one worker and the target each alone on a CPU,
+and the view on that of the coordinator. There were 23 runs of each kind, in turns.
+Numbers are medians, and in brackets the lowest and the highest run.
+
+| | Without | `--dashboard` | The same, and nobody reads the terminal |
+|-|---------|---------------|-----------------------------------------|
+| Requests per second | 20,000.0 in all runs | 20,000.0 in all runs | 20,000.0 in all runs |
+| Requests not sent | 0 in all runs | 0 in all runs | 0 in all runs |
+| Started more than 1 ms late | 0.15% (0.003 to 0.92) | 0.19% (0.03 to 1.0) | 0.17% (0.006 to 2.2) |
+| p50 of the response time | 34.8 µs (32.1 to 38.1) | 35.2 µs (32.0 to 97.4) | 34.8 µs (32.0 to 37.6) |
+| p99 of the response time | 0.25 ms (0.07 to 1.9) | 0.24 ms (0.08 to 2.5) | 0.24 ms (0.07 to 12.5) |
+| p99 of the service time | 0.18 ms (0.06 to 0.9) | 0.18 ms (0.08 to 1.7) | 0.19 ms (0.06 to 4.8) |
+| CPU time of the view | | 0.43% of one CPU | 0.41% of one CPU |
+
+None of these differences is larger than what chance explains (sign test over the 23
+rounds, p > 0.2). The high values of single runs come from the machine: in most of
+them, the hypervisor took the CPUs away for a while. The coordinator uses 0.13% of a
+CPU instead of 0.11%, because it also adds up what each worker does.
+
+It is the same with an agent whose leader shows one of its threads, compared with a
+leader without the view (16 runs each): 20,000.0 requests per second in all runs, a
+p99 of 0.13 ms (0.07 to 3.5) instead of 0.10 ms (0.06 to 0.6), which was higher in 8
+rounds and lower in 8. The helper thread of the agent takes 0.16% of a CPU, and the
+leader 0.05% more than without.
+
+A leader daemon keeps its snapshots also if nobody watches. That takes about 0.3 ms
+per agent and heartbeat, and 3 MB with 24 agents, or at most 12 MB if some of their
+threads are always in trouble. `leader` without the view does none of this.
+
 ## Test options
 
 A test can be started in four ways: `netanvil-cli test`, `netanvil-cli leader`,

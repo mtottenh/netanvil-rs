@@ -603,8 +603,8 @@ fn timeouts_that_are_over_do_not_change_how_the_tuning_ends() {
         let mut queue = RequestQueue::pool(seed);
         queue.slowness = Box::new(|_| 100.0);
         let mut config = p99_setpoint(10_000.0, json!({}));
-        config["Adaptive"]["bounds"]["min_rps"] = json!(1.0);
-        config["Adaptive"]["warmup"]["rps"] = json!(5.0);
+        config["bounds"]["min_rps"] = json!(1.0);
+        config["warmup"]["rps"] = json!(5.0);
         let mut sim = Loop::new(config, 1.0, 1500.0);
         let result = run(&mut sim, &mut queue, 1500.0);
         rates.push(mean(after(&result, 1200.0)));

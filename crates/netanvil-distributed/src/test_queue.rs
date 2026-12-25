@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use netanvil_proto::cluster::TestRef;
+use netanvil_proto::cluster::{LastUse, TestRef};
 use netanvil_serve::{timestamp, Caller, ClientTls, Permission, Refused, Who};
 use netanvil_types::{
     ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
@@ -107,7 +107,8 @@ impl From<Refused> for NotSent {
     }
 }
 
-/// How much later an agent can seem to have been used than it was, by two clocks.
+/// How much earlier or later an agent can seem to have been used than it was, by two
+/// clocks.
 const CLOCK_ERROR: Duration = Duration::from_secs(60);
 
 /// Configuration for the test queue scheduler.
@@ -496,16 +497,10 @@ impl TestQueue {
             *next = tokio::time::Instant::now() + LOOK_AGAIN;
             // Another one each time, as an agent can have been replaced meanwhile.
             match HttpNodeClient::new(config.tls.clone()) {
-                Ok(client) => look_after(agents, &client, &config.workers, &self.memory()).await,
+                Ok(client) => look_after(agents, &client, &config.workers, self).await,
                 Err(e) => tracing::warn!("cannot look at the agents: {e}"),
             }
         }
-    }
-
-    /// Which tests this leader knows to be its own.
-    fn memory(&self) -> Memory {
-        let queue = self.clone();
-        Rc::new(move |test, at| queue.lock().has_run(test, at))
     }
 
     /// The first test in the queue cannot be run.
@@ -535,7 +530,7 @@ impl TestQueue {
             coordinator.set_signal_source(HttpSignalPoller::new(source).into_source());
         }
         coordinator.set_agents(config.leader_metrics.agents().clone());
-        coordinator.set_memory(self.memory());
+        coordinator.set_memory(Rc::new(self.clone()));
         coordinator.set_unwanted(self.lock().store.unwanted().to_vec());
         let progress = Arc::new(Mutex::new(None));
         let (latest, leader_metrics) = (progress.clone(), config.leader_metrics.clone());
@@ -628,6 +623,36 @@ impl TestQueue {
     }
 }
 
+impl Memory for TestQueue {
+    fn is_own(&self, addr: &str, said: &LastUse, at: SystemTime) -> Option<bool> {
+        let inner = self.lock();
+        let uses = inner.store.uses();
+        // The addresses of agents can change.
+        if uses.values().any(|id| *id == said.id) {
+            return Some(true);
+        }
+        match uses.contains_key(addr) {
+            true => Some(false),
+            false => inner.has_run(said.test.as_ref(), at),
+        }
+    }
+
+    fn forget(&self, addrs: &[String]) -> Vec<Option<String>> {
+        let mut inner = self.lock();
+        let mut uses = inner.store.uses().clone();
+        let before = addrs.iter().map(|addr| uses.remove(addr)).collect();
+        inner.store.set_uses(uses);
+        before
+    }
+
+    fn remember(&self, new: Vec<(String, String)>) {
+        let mut inner = self.lock();
+        let mut uses = inner.store.uses().clone();
+        uses.extend(new);
+        inner.store.set_uses(uses);
+    }
+}
+
 /// The unwanted tests with which an agent can still be busy after this one.
 fn still_unwanted(
     unwanted: &[String],
@@ -655,15 +680,21 @@ impl QueueInner {
     }
 
     /// Whether this leader can have brought a test to an agent at that time. `None` if it
-    /// does not know, as the oldest tests are removed.
+    /// does not know, as the oldest tests are removed. A test that somebody has started by
+    /// hand has no name.
     fn has_run(&self, test: Option<&TestRef>, at: SystemTime) -> Option<bool> {
         let own = test.filter(|test| test.leader_id == self.store.leader_id());
         let own = own.and_then(|test| self.info(&TestId(test.test_id.clone())));
         if let Some(own) = own {
-            // Whoever can use an agent can also find out the IDs of the tests there, but
-            // not use them earlier.
-            let at = timestamp(at.checked_sub(CLOCK_ERROR).unwrap_or(at));
-            return Some(own.completed_at.as_ref().is_none_or(|end| at <= *end));
+            // Whoever can use an agent can also find out the IDs of the tests there.
+            let [earliest, latest] = [at.checked_sub(CLOCK_ERROR), at.checked_add(CLOCK_ERROR)]
+                .map(|time| timestamp(time.unwrap_or(at)));
+            let has_begun = own
+                .started_at
+                .as_ref()
+                .is_some_and(|start| *start <= latest);
+            let has_ended = own.completed_at.as_ref().is_some_and(|end| *end < earliest);
+            return Some(has_begun && !has_ended);
         }
         let is_complete = timestamp(at).as_str() > self.store.complete_since();
         is_complete.then_some(false)
@@ -918,6 +949,7 @@ mod tests {
         let mut running = entry(2, TestStatus::Running);
         running.info.started_at = Some(timestamp(at(20_000)));
         store.save(&running).unwrap();
+        store.save(&entry(3, TestStatus::Queued)).unwrap();
 
         // Which counts as failed after a restart.
         let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
@@ -932,12 +964,14 @@ mod tests {
         };
         let now = SystemTime::now();
         for (id, at, expected) in [
-            ("t-1", at(9_999), Some(true)),
+            ("t-1", at(9_939), Some(false)),
+            ("t-1", at(9_940), Some(true)),
             ("t-1", at(20_000), Some(true)),
             ("t-1", at(20_060), Some(true)),
             ("t-1", at(20_061), Some(false)),
             ("t-2", now, Some(true)),
             ("t-2", now + 10 * CLOCK_ERROR, Some(false)),
+            ("t-3", now, Some(false)),
             // Older ones may have been removed.
             ("t-0", at(10_000), None),
             ("t-0", at(10_001), Some(false)),
@@ -947,6 +981,68 @@ mod tests {
         assert_eq!(has_run("t-1", "other", at(15_000)), Some(false));
         assert_eq!(inner.has_run(None, at(15_000)), Some(false));
         assert_eq!(inner.has_run(None, at(5_000)), None);
+    }
+
+    /// The ID of a use comes from the agent. With that of a test, somebody else would look
+    /// like this leader for a minute after its end.
+    #[test]
+    fn a_leader_knows_its_own_use_of_an_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        let now = SystemTime::now();
+        let mut latest = entry(1, TestStatus::Completed);
+        latest.info.started_at = Some(timestamp(now - Duration::from_secs(3600)));
+        latest.info.completed_at = Some(timestamp(now));
+        store.save(&latest).unwrap();
+        drop(store);
+        // A leader that is started again knows the same.
+        let open = || TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let is_own = |addr: &str, id: &str, test_id: &str| {
+            let queue = open();
+            let leader_id = queue.lock().store.leader_id().to_string();
+            let test = TestRef {
+                test_id: test_id.into(),
+                leader_id,
+            };
+            let said = LastUse {
+                id: id.into(),
+                leader: "leader1".into(),
+                serial: "1".into(),
+                address: "10.0.0.1".parse().unwrap(),
+                test: Some(test),
+                ago_ms: 0,
+                your_address: "10.0.0.1".parse().unwrap(),
+            };
+            queue.is_own(addr, &said, now)
+        };
+        let addrs = ["a:1", "b:1"].map(String::from);
+        let ids = |ids: [&str; 2]| {
+            addrs
+                .clone()
+                .into_iter()
+                .zip(ids.map(String::from))
+                .collect()
+        };
+
+        // Before the first use, only the time of the tests can tell.
+        assert_eq!(is_own("a:1", "x", "t-1"), Some(true));
+        assert_eq!(is_own("a:1", "x", "t-9"), Some(false));
+        assert_eq!(open().forget(&addrs), [None, None]);
+        open().remember(ids(["x", "y"]));
+        for test in ["t-1", "t-9"] {
+            assert_eq!(is_own("a:1", "x", test), Some(true));
+            assert_eq!(is_own("a:1", "z", test), Some(false));
+            // The two have got other addresses.
+            assert_eq!(is_own("a:1", "y", test), Some(true));
+        }
+        // Nothing is known of this one.
+        assert_eq!(is_own("c:1", "z", "t-1"), Some(true));
+
+        // There can be a new one from now on.
+        let before = open().forget(&addrs[..1]);
+        assert_eq!(before, [Some("x".to_string())]);
+        assert_eq!(is_own("a:1", "z", "t-1"), Some(true));
+        assert_eq!(is_own("b:1", "z", "t-1"), Some(false));
     }
 
     /// A queue with a test that is running. Its load may be over already.

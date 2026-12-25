@@ -9,7 +9,7 @@
 //! files are only for the user who runs the leader.
 
 use std::cmp::Reverse;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -314,6 +314,9 @@ const UNWANTED: &str = "unwanted";
 /// The file with [`ResultStore::complete_since`]. It is there once a test has been removed.
 const COMPLETE_SINCE: &str = "complete-since";
 
+/// The file with [`ResultStore::uses`].
+const USES: &str = "last-uses";
+
 /// Filesystem-backed store for test entries.
 pub struct ResultStore {
     dir: PathBuf,
@@ -325,6 +328,7 @@ pub struct ResultStore {
     complete_since: String,
     leader_id: String,
     unwanted: Vec<String>,
+    uses: BTreeMap<String, String>,
 }
 
 /// What is known of a stored test without reading its file, see [`StoredTestEntry`].
@@ -366,6 +370,22 @@ fn unwanted(path: &Path) -> Vec<String> {
     }
 }
 
+/// Without them, this leader goes by the time of its tests until the next one.
+fn uses(path: &Path) -> BTreeMap<String, String> {
+    let read = match fs::read(path) {
+        Ok(json) => serde_json::from_slice(&json).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.to_string()),
+    };
+    read.unwrap_or_else(|e| {
+        tracing::warn!(
+            "cannot read {}, by which IDs agents know their use: {e}",
+            path.display()
+        );
+        BTreeMap::new()
+    })
+}
+
 impl ResultStore {
     /// Open or create a result store at the given directory. A file in it that
     /// cannot be read is reported and left alone.
@@ -405,6 +425,7 @@ impl ResultStore {
         index.sort_by(|a, b| a.place().cmp(&b.place()));
         let leader_id = leader_id(&dir)?;
         let unwanted = unwanted(&dir.join(UNWANTED));
+        let uses = uses(&dir.join(USES));
         let complete_since = match fs::read_to_string(dir.join(COMPLETE_SINCE)) {
             Ok(time) => time,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -423,6 +444,7 @@ impl ResultStore {
             index,
             leader_id,
             unwanted,
+            uses,
         })
     }
 
@@ -447,6 +469,26 @@ impl ResultStore {
             tracing::warn!("cannot store which tests were cancelled twice: {e}");
         }
         self.unwanted = ids;
+    }
+
+    /// The ID of the last use by this leader for the address of each agent, if it is known.
+    pub fn uses(&self) -> &BTreeMap<String, String> {
+        &self.uses
+    }
+
+    /// If they cannot be stored, none is known when the leader is started again.
+    pub fn set_uses(&mut self, uses: BTreeMap<String, String>) {
+        if uses == self.uses {
+            return;
+        }
+        let path = self.dir.join(USES);
+        let json = serde_json::to_vec(&uses).expect("only text");
+        if let Err(e) = atomic_write(&path, &json) {
+            tracing::warn!("cannot store by which IDs agents know their use: {e}");
+            // With an old one, this leader would not recognize its own use.
+            let _ = fs::remove_file(&path);
+        }
+        self.uses = uses;
     }
 
     /// By which agents recognize the leader that uses this directory, also after
@@ -1211,6 +1253,28 @@ pub(crate) mod tests {
         std::fs::remove_file(dir.path().join(UNWANTED)).unwrap();
         std::fs::create_dir(dir.path().join(UNWANTED)).unwrap();
         assert!(open().unwanted().is_empty());
+    }
+
+    /// Not knowing an ID is better than going by an old one.
+    #[test]
+    fn the_ids_of_uses_are_known_or_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ResultStore::open(dir.path(), 10).unwrap();
+        let uses = |id: &str| BTreeMap::from([("a:1".to_string(), id.to_string())]);
+        assert!(open().uses().is_empty());
+        open().set_uses(uses("1"));
+        assert_eq!(open().uses(), &uses("1"));
+        let mut store = open();
+        // Nothing can be written, for example because the disk is full.
+        fs::create_dir(dir.path().join("last-uses.tmp")).unwrap();
+        store.set_uses(uses("2"));
+        assert_eq!(store.uses(), &uses("2"));
+        assert!(open().uses().is_empty());
+        fs::remove_dir(dir.path().join("last-uses.tmp")).unwrap();
+        store.set_uses(uses("3"));
+        assert_eq!(open().uses(), &uses("3"));
+        fs::write(dir.path().join(USES), "[").unwrap();
+        assert!(open().uses().is_empty());
     }
 
     #[test]

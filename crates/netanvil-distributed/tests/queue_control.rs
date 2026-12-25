@@ -145,7 +145,7 @@ impl NodeClient for Cluster {
             release: "simulated".into(),
             instance: addr.into(),
             busy_with: None,
-            last_use: None,
+            last_uses: Vec::new(),
             revocation_lists: Vec::new(),
         })
     }

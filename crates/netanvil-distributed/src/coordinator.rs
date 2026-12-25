@@ -19,9 +19,9 @@ use netanvil_core::Limits;
 use netanvil_core::TraceFile;
 use netanvil_metrics::LatencyHistograms;
 use netanvil_proto::cluster::{
-    heartbeats_per_interval, lease_for, Counts, LastUse, NodeResult, PrepareRequest, RateRequest,
-    RefusalCode, ReportRequest, StartRequest, StopRequest, TestPhase, TestRef, TestReport,
-    TestRequest, WindowReport, PROTOCOL_VERSION, RELEASE,
+    heartbeats_per_interval, lease_for, Counts, LastUse, NodeResult, PrepareAnswer, PrepareRequest,
+    RateRequest, RefusalCode, ReportRequest, StartRequest, StopRequest, TestPhase, TestRef,
+    TestReport, TestRequest, WindowReport, PROTOCOL_VERSION, RELEASE,
 };
 use netanvil_proto::LEADER_START_TIMEOUT;
 use netanvil_serve::Name;
@@ -36,7 +36,8 @@ use netanvil_types::{
 use tokio::time::Instant;
 
 use crate::agents::{
-    look_at, share_lists, update, within, AgentStatus, Memory, LOOK_AGAIN, REQUEST_TIMEOUT,
+    look_at, share_lists, update, within, AgentStatus, Memory, NoMemory, LOOK_AGAIN,
+    REQUEST_TIMEOUT,
 };
 use crate::allocation::{allocate, divide, Capacity};
 use crate::client::{AgentCertificate, NodeClient, NodeError};
@@ -189,6 +190,7 @@ struct Node {
     phase: Option<TestPhase>,
     /// Whether the agent has confirmed that it got the test.
     accepted: bool,
+    used: Used,
     /// Without a report for longer than its lease. By then it has stopped
     /// sending. Or it could not be told to end the test at once.
     lost: bool,
@@ -212,6 +214,15 @@ struct Node {
     limit: Option<f64>,
     /// Requests that it may send in total, if they are limited.
     allowed: u64,
+}
+
+/// Whether an agent has counted the test as a use by this leader.
+enum Used {
+    No,
+    /// It was asked, and has not answered.
+    Perhaps,
+    /// With this ID.
+    As(String),
 }
 
 /// Who an agent is.
@@ -316,7 +327,7 @@ pub struct DistributedCoordinator<C> {
     nodes: Vec<Node>,
     /// What is known about each of them. In the same order while the test runs.
     agents: Arc<Mutex<Vec<AgentStatus>>>,
-    memory: Memory,
+    memory: Rc<dyn Memory>,
     /// When all of them were asked for more than a test needs.
     looked: Instant,
     /// Sequence number of the last rate that was sent.
@@ -378,7 +389,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             lease: lease_for(config.control_interval),
             nodes: Vec::new(),
             agents: Arc::default(),
-            memory: Rc::new(|_, _| None),
+            memory: Rc::new(NoMemory),
             looked: Instant::now(),
             seq: 0,
             new_controller: Some(Box::new(new_controller)),
@@ -440,7 +451,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
 
     /// What this leader knows of its earlier tests. Without that, only another address
     /// can show that somebody else uses its name.
-    pub fn set_memory(&mut self, memory: Memory) {
+    pub fn set_memory(&mut self, memory: Rc<dyn Memory>) {
         self.memory = memory;
     }
 
@@ -510,7 +521,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         let (client, addrs) = (self.client.clone(), self.addrs.clone());
         let looks = self.while_obeying(look_at(&*client, &addrs)).await;
         self.looked = Instant::now();
-        update(&self.agents, &*client, &addrs, &looks, &self.memory);
+        update(&self.agents, &*client, &addrs, &looks, &*self.memory);
 
         let mut problems = Vec::new();
         let mut instances: Vec<(String, String)> = Vec::new();
@@ -585,6 +596,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 placement: Placement::alone(node.cores),
                 phase: None,
                 accepted: false,
+                used: Used::No,
                 lost: false,
                 error: None,
                 invalid: false,
@@ -766,7 +778,25 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         workers.iter().map(request).collect()
     }
 
+    /// Give the test to all agents, and wait until each has said whether it takes it.
     async fn prepare(&mut self) -> Result<()> {
+        let addrs: Vec<String> = self.nodes.iter().map(|node| node.addr.clone()).collect();
+        let uses_before = self.memory.forget(&addrs);
+        self.offer_test().await;
+        let uses = self.nodes.iter().zip(uses_before);
+        let uses = uses.filter_map(|(node, before)| {
+            let last = match &node.used {
+                Used::No => before,
+                Used::Perhaps => None,
+                Used::As(id) => Some(id.clone()),
+            };
+            Some((node.addr.clone(), last?))
+        });
+        self.memory.remember(uses.collect());
+        self.check_everyone_takes_part()
+    }
+
+    async fn offer_test(&mut self) {
         let requests = self.prepare_requests();
         // The configuration can contain a large plugin.
         let limit = LEADER_START_TIMEOUT / 2;
@@ -777,11 +807,12 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             // Until it has refused, an agent may have got the request, and has
             // to be stopped if the test does not start.
             node.phase = Some(TestPhase::Preparing);
+            node.used = Used::Perhaps;
             async move {
                 let asked = SystemTime::now();
                 let answer = within(limit, client.prepare(&addr, &request)).await;
                 let checked = answer.and_then(|answer| match answer.check() {
-                    Ok(()) => Ok((answer.last_use, asked)),
+                    Ok(()) => Ok((answer, asked)),
                     Err(problem) => Err(NodeError::NoAnswer(problem)),
                 });
                 (i, checked)
@@ -815,15 +846,19 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     }
                     let node = &mut self.nodes[i];
                     match answer {
-                        Ok((last_use, asked)) => {
+                        Ok((answer, asked)) => {
                             node.accepted = true;
                             node.reported = Instant::now();
-                            self.note_last_use(i, last_use, asked);
+                            self.note_use(i, answer, asked);
                         }
                         Err(e) => {
                             if let NodeError::Refused { code, .. } = &e {
                                 node.phase = None;
                                 node.invalid |= *code == RefusalCode::Invalid;
+                                // All others are said before anything is begun.
+                                if *code != RefusalCode::Other {
+                                    node.used = Used::No;
+                                }
                             }
                             node.fail(e.to_string());
                         }
@@ -844,18 +879,22 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 deadline = Some(Instant::now() + MORE_FAILURES);
             }
         }
-        self.check_everyone_takes_part()
     }
 
     /// Now it is certain who has used an agent before this test. If that seems to have
     /// been somebody else in the name of this leader, the result says so.
-    fn note_last_use(&mut self, i: usize, last_use: Option<LastUse>, asked: SystemTime) {
+    fn note_use(&mut self, i: usize, answer: PrepareAnswer, asked: SystemTime) {
         let (own_name, node) = (self.client.name(), &mut self.nodes[i]);
+        node.used = Used::As(answer.use_id);
         let agent = &mut self.agents.lock().unwrap()[i];
-        agent.set_last_use(last_use, asked, own_name.as_str(), &self.memory);
-        let last_use = agent.last_use.as_ref();
-        let warning = last_use.and_then(|last_use| last_use.warning.clone());
-        node.warnings.extend(warning);
+        // This leader has not used it since it was asked who it is. So one that was not
+        // known then is not its own, unless it has no idea what its machine does.
+        let is_own = |said: &LastUse, at| {
+            let is_known = self.memory.is_own(&node.addr, said, at).is_some();
+            is_known.then_some(false)
+        };
+        agent.add_uses(answer.last_use.as_slice(), asked, own_name.as_str(), is_own);
+        node.warnings.extend(agent.about_use().cloned());
     }
 
     /// The configuration without what the leader takes care of for all agents

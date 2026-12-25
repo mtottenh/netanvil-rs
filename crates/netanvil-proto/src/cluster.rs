@@ -84,8 +84,8 @@ fn check_length(name: &str, text: &str, max: usize) -> Result<(), String> {
 }
 
 impl TestRef {
-    /// Whether these are short words. An agent tells all of its leaders which test it was
-    /// used for last, and must not become useless for them by the one before.
+    /// Whether these are short words. An agent tells all of its leaders which tests it was
+    /// used for last, and must not become useless for them by one of these.
     pub fn check(&self) -> Result<(), String> {
         let is_id = |id: &String| {
             (1..=MAX_WORD_BYTES).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
@@ -123,13 +123,18 @@ pub struct NodeDescription {
     /// The leader's test that occupies the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy_with: Option<TestRef>,
-    /// Who has brought the latest test, if there was one since the start of the agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_use: Option<LastUse>,
+    /// The last test of each leader since the start of the agent, the latest one first. No
+    /// more than [`MAX_LEADERS`].
+    #[serde(default)]
+    pub last_uses: Vec<LastUse>,
     /// What it knows about certificates that have been revoked.
     #[serde(default)]
     pub revocation_lists: RevocationLists,
 }
+
+/// How many leaders an agent remembers. Nobody can make up a name, as it is in the
+/// certificate.
+pub const MAX_LEADERS: usize = 16;
 
 /// A leader has brought a test to an agent.
 ///
@@ -268,7 +273,11 @@ impl NodeDescription {
         check_length("a release", &self.release, MAX_WORD_BYTES)?;
         check_length("the ID of a process", &self.instance, MAX_WORD_BYTES)?;
         self.busy_with.as_ref().map_or(Ok(()), TestRef::check)?;
-        self.last_use.as_ref().map_or(Ok(()), LastUse::check)?;
+        if self.last_uses.len() > MAX_LEADERS {
+            let uses = self.last_uses.len();
+            return Err(format!("no agent remembers {uses} leaders"));
+        }
+        self.last_uses.iter().try_for_each(LastUse::check)?;
         self.revocation_lists
             .iter()
             .try_for_each(RevocationList::check)
@@ -301,7 +310,11 @@ pub struct PrepareRequest {
 /// Answer to `prepare`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrepareAnswer {
-    /// The last use before this one, if there was one since the start of the agent.
+    /// The [ID](LastUse::id) of this use. Nobody but the agent can choose it, so its leader
+    /// can tell it from one of somebody else with the same name.
+    pub use_id: String,
+    /// The last use in the name of this leader before this one, if there was one since the
+    /// start of the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_use: Option<LastUse>,
 }
@@ -309,6 +322,7 @@ pub struct PrepareAnswer {
 impl PrepareAnswer {
     /// Whether everybody can be shown this.
     pub fn check(&self) -> Result<(), String> {
+        check_length("the ID of a use", &self.use_id, MAX_WORD_BYTES)?;
         self.last_use.as_ref().map_or(Ok(()), LastUse::check)
     }
 }
@@ -634,11 +648,14 @@ mod tests {
             release: short(),
             instance: short(),
             busy_with: Some(test()),
-            last_use: Some(used()),
+            last_uses: vec![used(); MAX_LEADERS],
             revocation_lists: vec![list(); 3],
         };
         assert_eq!(description().check(), Ok(()));
-        let answer = |last_use| PrepareAnswer { last_use };
+        let answer = |last_use| PrepareAnswer {
+            use_id: short(),
+            last_use,
+        };
         assert_eq!(answer(Some(used())).check(), Ok(()));
         assert_eq!(answer(None).check(), Ok(()));
 
@@ -653,6 +670,7 @@ mod tests {
         refuses(|said, long| said.release = long);
         refuses(|said, long| said.instance = long);
         refuses(|said, long| said.busy_with.as_mut().unwrap().test_id = long);
+        refuses(|said, _| said.last_uses.push(said.last_uses[0].clone()));
 
         let about_uses: [fn(&mut LastUse, String); 4] = [
             |used, long| used.id = long,
@@ -664,9 +682,12 @@ mod tests {
             let (mut said, mut used) = (description(), used());
             change(&mut used, long());
             assert!(answer(Some(used.clone())).check().is_err());
-            said.last_use = Some(used);
+            said.last_uses[MAX_LEADERS - 1] = used;
             assert!(said.check().is_err());
         }
+        let mut other = answer(None);
+        other.use_id = long();
+        assert!(other.check().is_err());
 
         let about_lists: [fn(&mut RevocationList, String); 3] = [
             |list, _| list.ca.push('x'),

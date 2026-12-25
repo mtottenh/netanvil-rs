@@ -183,7 +183,7 @@ async fn another_agent_cannot_answer_in_the_middle_of_a_test() {
                 release: "1.2.3".into(),
                 instance: "x".into(),
                 busy_with: None,
-                last_use: None,
+                last_uses: Vec::new(),
                 revocation_lists: Vec::new(),
             });
             let body = description.unwrap();
@@ -667,7 +667,7 @@ fn an_agent_cannot_tell_a_leader_long_stories() {
     let info = json!({
         "id": "a", "addr": "a:1", "cores": 1, "state": "Idle",
         "protocol_version": PROTOCOL_VERSION, "release": "1.2.3", "instance": "i",
-        "revocation_lists": [],
+        "last_uses": [], "revocation_lists": [],
     });
     let with = |name: &str, value: Value| {
         let mut info = info.clone();
@@ -675,10 +675,10 @@ fn an_agent_cannot_tell_a_leader_long_stories() {
         info.to_string()
     };
     let used = |leader: &str| {
-        json!({
+        json!([{
             "id": "1", "leader": leader, "serial": "1", "address": "10.0.0.1", "ago_ms": 1,
             "your_address": "10.0.0.1",
-        })
+        }])
     };
     let too_long = "the answer is longer than 65536 bytes";
     for (status, answer, expected) in [
@@ -689,7 +689,7 @@ fn an_agent_cannot_tell_a_leader_long_stories() {
         ),
         (
             "200 OK",
-            with("last_use", used(&story)),
+            with("last_uses", used(&story)),
             "the name of a leader has 60000 bytes",
         ),
         (
@@ -701,7 +701,7 @@ fn an_agent_cannot_tell_a_leader_long_stories() {
         (
             "200 OK",
             {
-                let mut old: Value = with("last_use", used(&story)).parse().unwrap();
+                let mut old: Value = with("last_uses", used(&story)).parse().unwrap();
                 old["protocol_version"] = json!(9);
                 old.to_string()
             },

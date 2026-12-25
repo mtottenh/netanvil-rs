@@ -11,7 +11,7 @@ use netanvil_distributed::node_window::NodeWindows;
 use netanvil_distributed::result_store::StoredTestResult;
 use netanvil_distributed::{
     AgentCertificate, AgentStatus, DistributedCoordinator, DistributedProgressUpdate,
-    DistributedTestResult, LeaderCommand, NodeClient, NodeError, NodeStatus,
+    DistributedTestResult, LeaderCommand, Memory, NodeClient, NodeError, NodeStatus,
 };
 use netanvil_proto::cluster::*;
 use netanvil_serve::Name;
@@ -67,7 +67,7 @@ struct Fake {
     refused: f64,
     /// Another test, and how many stops it takes to end it.
     busy_with: Option<(TestRef, u32)>,
-    refuses: Option<&'static str>,
+    refuses: Option<(RefusalCode, &'static str)>,
     /// Finds the configuration invalid, at once or while it loads.
     objects: Option<Objects>,
     fails_at: Option<f64>,
@@ -90,7 +90,7 @@ struct Fake {
     /// What it says about its machine at a time of the test.
     warns: fn(f64) -> Vec<String>,
     /// Who has used it before.
-    last_use: Option<LastUse>,
+    last_uses: Vec<LastUse>,
     /// The same if somebody comes between the first look and the test.
     used_meanwhile: Option<LastUse>,
     lists: RevocationLists,
@@ -154,7 +154,7 @@ fn agent(id: &str) -> Fake {
         latency: 0.0,
         confused_at: None,
         warns: |_| Vec::new(),
-        last_use: None,
+        last_uses: Vec::new(),
         used_meanwhile: None,
         lists: Vec::new(),
         refuses_lists: false,
@@ -489,7 +489,7 @@ impl NodeClient for Cluster {
                 release: "1.2.3".into(),
                 instance: a.instance.clone(),
                 busy_with: a.busy_with.as_ref().map(|(test, _)| test.clone()),
-                last_use: a.last_use.clone(),
+                last_uses: a.last_uses.clone(),
                 revocation_lists: a.lists.clone(),
             })
         })
@@ -507,8 +507,8 @@ impl NodeClient for Cluster {
         }
         tokio::time::sleep(secs(upload)).await;
         let answer = self.deliver(addr, |a| {
-            if let Some(why) = a.refuses {
-                return Err(refused(RefusalCode::Busy, why));
+            if let Some((code, why)) = a.refuses {
+                return Err(refused(code, why));
             }
             let other = a.config.as_ref().is_some_and(|c| c.test != request.test);
             if a.busy_with.is_some() || (other && a.phase() != TestPhase::Finished) {
@@ -519,8 +519,11 @@ impl NodeClient for Cluster {
             }
             a.config = Some(request.clone());
             a.prepared = Some(Instant::now());
+            let by_this_leader = |used: &&LastUse| used.leader == "leader1";
+            let before = a.last_uses.iter().find(by_this_leader).cloned();
             Ok(PrepareAnswer {
-                last_use: a.used_meanwhile.clone().or(a.last_use.clone()),
+                use_id: format!("{} at {}", request.test.test_id, a.id),
+                last_use: a.used_meanwhile.clone().or(before),
             })
         });
         let answer = answer.await;
@@ -976,7 +979,7 @@ async fn without_every_agent_nothing_starts() {
     assert!(error.contains("no agents"), "{error}");
 
     let busy = Fake {
-        refuses: Some("busy with somebody else's test"),
+        refuses: Some((RefusalCode::Busy, "busy with somebody else's test")),
         ..agent("busy")
     };
     let cluster = Cluster::of(&[agent("a"), busy, agent("c")]);
@@ -1031,7 +1034,7 @@ async fn a_configuration_is_invalid_if_that_is_all_that_agents_object_to() {
         ..agent(id)
     };
     let busy = || Fake {
-        refuses: Some("busy"),
+        refuses: Some((RefusalCode::Busy, "busy")),
         ..agent("busy")
     };
     use Objects::*;
@@ -1278,7 +1281,7 @@ async fn the_words_of_an_agent_are_only_text() {
         ["slow\\u{1b}[1m\\nmachine\\u{202e}"]
     );
     let refusing = Fake {
-        refuses: Some("go\naway"),
+        refuses: Some((RefusalCode::Busy, "go\naway")),
         ..agent("a")
     };
     let cluster = Cluster::of(&[refusing]);
@@ -1746,7 +1749,7 @@ async fn a_failed_start_is_not_cancelled_by_the_first_attempt() {
         .run_until(async {
             // Not the first by its ID, or the others would not get the test.
             let refuses = Fake {
-                refuses: Some("busy with somebody else's test"),
+                refuses: Some((RefusalCode::Busy, "busy with somebody else's test")),
                 ..agent("z")
             };
             // The leader has to wait until it is told to stop.
@@ -2562,7 +2565,7 @@ async fn an_agent_cannot_tell_long_stories_in_its_answers() {
 
     // Whoever does not say properly who has used it takes no part.
     let cluster = Cluster::of(&[Fake {
-        used_meanwhile: used_by(&long, "unknown", "10.0.0.9"),
+        used_meanwhile: Some(used_by(&long, "1", "unknown", "10.0.0.9")),
         ..agent("a")
     }]);
     let error = run(&cluster, coordinator(&cluster, config(5)))
@@ -2662,61 +2665,97 @@ async fn agents_get_the_lists_of_their_leader() {
     assert_eq!(seen.result().error, None);
 }
 
-fn used_by(leader: &str, id: &str, address: &str) -> Option<LastUse> {
-    Some(LastUse {
+fn used_by(leader: &str, id: &str, test_id: &str, address: &str) -> LastUse {
+    LastUse {
         id: id.into(),
         leader: leader.into(),
         serial: "4f2a".into(),
         address: address.parse().unwrap(),
         test: Some(TestRef {
-            test_id: id.into(),
+            test_id: test_id.into(),
             leader_id: "l".into(),
         }),
         ago_ms: 60_000,
         your_address: "10.0.0.1".parse().unwrap(),
-    })
+    }
+}
+
+/// What a leader knows of its own use of agents, by their addresses. If it does not know
+/// that of one, the test with the ID `known` can be its own.
+#[derive(Default)]
+struct Notes {
+    uses: RefCell<BTreeMap<String, String>>,
+    cluster: Cluster,
+}
+
+impl Memory for Notes {
+    fn is_own(&self, addr: &str, said: &LastUse, _: SystemTime) -> Option<bool> {
+        let uses = self.uses.borrow();
+        let by_test = said.test.as_ref().unwrap().test_id == "known";
+        let is_other = uses.contains_key(addr);
+        Some(uses.values().any(|id| *id == said.id) || !is_other && by_test)
+    }
+
+    fn forget(&self, addrs: &[String]) -> Vec<Option<String>> {
+        // The leader could be killed when only some of them have answered.
+        let agents = self.cluster.0.borrow();
+        assert!(agents.values().all(|agent| agent.config.is_none()));
+        let mut uses = self.uses.borrow_mut();
+        addrs.iter().map(|addr| uses.remove(addr)).collect()
+    }
+
+    fn remember(&self, new: Vec<(String, String)>) {
+        self.uses.borrow_mut().extend(new);
+    }
 }
 
 /// The result of a test says that somebody else has used an agent before, and the same is
 /// not counted again with each test.
 #[tokio::test(start_paused = true)]
 async fn a_result_says_who_else_uses_the_name_of_the_leader() {
-    let thief = used_by("leader1", "unknown", "10.0.0.9");
+    let used = |id: &str, test_id: &str| used_by("leader1", id, test_id, "10.0.0.9");
+    // Whoever comes after the leader has asked can know the ID of its latest test.
+    let thief = |test_id: &str| used("stolen", test_id);
     let agents: Arc<Mutex<Vec<AgentStatus>>> = Arc::default();
-    // In the first test, the thief comes to one of them after the leader has asked who it
-    // is.
-    for asked_before in [used_by("leader1", "known", "10.0.0.1"), thief.clone()] {
+    for is_first in [true, false] {
+        let of_other = used_by("leader2", "1", "unknown", "10.0.0.9");
         let cluster = Cluster::of(&[
             Fake {
-                last_use: thief.clone(),
+                last_uses: vec![of_other.clone(), thief("unknown")],
                 ..agent("a")
             },
             Fake {
-                last_use: asked_before,
-                used_meanwhile: thief.clone(),
+                last_uses: vec![match is_first {
+                    true => used("own", "known"),
+                    false => thief("known"),
+                }],
+                used_meanwhile: Some(thief("known")),
                 ..agent("b")
             },
             Fake {
-                last_use: used_by("leader1", "known", "10.0.0.9"),
+                last_uses: vec![used("own", "unknown")],
                 ..agent("c")
             },
             Fake {
-                last_use: used_by("leader2", "unknown", "10.0.0.9"),
+                last_uses: vec![of_other],
                 ..agent("d")
             },
             agent("e"),
         ]);
+        let notes = Notes::default();
+        notes.remember(vec![("c:1".into(), "own".into())]);
         let mut leader = coordinator(&cluster, config(5));
         leader.set_agents(agents.clone());
-        leader.set_memory(Rc::new(|test, _| Some(test.unwrap().test_id == "known")));
+        leader.set_memory(Rc::new(notes));
         let seen = run(&cluster, leader).await;
         let warnings = |i: usize| &seen.result().nodes[i].warnings;
-        for i in [0, 1] {
+        for (i, test) in [(0, "test unknown"), (1, "test known")] {
             let [warning] = &warnings(i)[..] else {
                 panic!("{:?}", warnings(i));
             };
             for part in [
-                "by leader \"leader1\" (serial 4f2a) from 10.0.0.9, test unknown",
+                "by leader \"leader1\" (serial 4f2a) from 10.0.0.9, ",
+                test,
                 "which did not start that test at that time",
                 "this leader has the address 10.0.0.1",
                 "see REVOKING in netanvil-cli-certs(1)",
@@ -2730,12 +2769,67 @@ async fn a_result_says_who_else_uses_the_name_of_the_leader() {
         let agents = agents.lock().unwrap();
         let uses: Vec<_> = agents.iter().map(|agent| agent.unknown_uses).collect();
         assert_eq!(uses, [1, 1, 0, 0, 0]);
-        let tests = agents.iter().map(|agent| {
-            let test = agent.last_use.as_ref()?.said.test.as_ref()?;
-            Some(test.test_id.as_str())
+        let ids = agents.iter().map(|agent| {
+            let ids = agent.last_uses.iter().map(|used| used.said.id.as_str());
+            ids.collect::<Vec<_>>().join(" ")
         });
-        let tests: Vec<_> = tests.collect();
-        let [known, unknown] = [Some("known"), Some("unknown")];
-        assert_eq!(tests, [unknown, unknown, known, unknown, None]);
+        let ids: Vec<_> = ids.collect();
+        assert_eq!(ids, ["1 stolen", "stolen", "own", "1", ""]);
+    }
+}
+
+/// `netanvil-cli leader` cannot say that another one on its machine did nothing.
+#[tokio::test(start_paused = true)]
+async fn a_leader_that_stores_nothing_only_knows_its_address() {
+    for (address, is_noticed) in [("10.0.0.1", false), ("10.0.0.9", true)] {
+        let used = used_by("leader1", "1", "t", address);
+        for meanwhile in [false, true] {
+            let cluster = Cluster::of(&[Fake {
+                last_uses: [used.clone()].into_iter().filter(|_| !meanwhile).collect(),
+                used_meanwhile: Some(used.clone()).filter(|_| meanwhile),
+                ..agent("a")
+            }]);
+            let seen = run(&cluster, coordinator(&cluster, config(5))).await;
+            let warnings = seen.result().nodes[0].warnings.len();
+            assert_eq!(warnings, usize::from(is_noticed), "{address} {meanwhile}");
+        }
+    }
+}
+
+/// So it recognizes that later, and nothing else.
+#[tokio::test(start_paused = true)]
+async fn a_leader_remembers_how_agents_call_its_use() {
+    let refusing = |code| Fake {
+        refuses: Some((code, "no")),
+        ..agent("a")
+    };
+    let mute = Fake {
+        lost_prepare_answers: 1,
+        ..agent("a")
+    };
+    // The leader asks the first one before the others.
+    for (first, expected) in [
+        (agent("a"), "t at a, t at b"),
+        // Nobody else was asked, and it was not used.
+        (refusing(RefusalCode::Busy), "before a, before b"),
+        (refusing(RefusalCode::Invalid), "before a, t at b"),
+        // It can have begun by then.
+        (refusing(RefusalCode::Other), "-, t at b"),
+        // Nobody can say what has become of the request.
+        (mute, "-, t at b"),
+    ] {
+        let cluster = Cluster::of(&[first, agent("b")]);
+        let notes = Rc::new(Notes {
+            cluster: cluster.clone(),
+            ..Default::default()
+        });
+        let addrs = ["a", "b"].map(|id| (format!("{id}:1"), format!("before {id}")));
+        notes.remember(addrs.into());
+        let mut leader = coordinator(&cluster, config(5));
+        leader.set_memory(notes.clone());
+        run(&cluster, leader).await;
+        let uses = notes.uses.borrow();
+        let known = |addr: &str| uses.get(addr).map_or("-", String::as_str).to_string();
+        assert_eq!([known("a:1"), known("b:1")].join(", "), expected);
     }
 }

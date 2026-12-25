@@ -82,6 +82,7 @@ fn addressed<'a>(node: &'a mut Node, test: &TestRef) -> Result<&'a mut Test, Ref
 fn prepared(test: &Test, your_address: IpAddr) -> Json<PrepareAnswer> {
     let last_use = test.used_before.as_ref();
     Json(PrepareAnswer {
+        use_id: test.use_id.clone(),
         last_use: last_use.map(|last| last.describe(your_address)),
     })
 }

@@ -890,7 +890,7 @@ build without it.
 | Somebody on the network without a certificate | Connect to every open port | There is no answer without one, except from a health port, which only says whether a restart would help. Limits apply before that |
 | Somebody with a certificate for something else from the same CA | Get through the TLS handshake | Services look for a mark in the certificate that says what kind of client it is, and refuse all others |
 | Somebody whose certificate has ended or was revoked | Keep a connection open from before | Each request is checked again. A machine only knows what was revoked if it has the new list, which leaders give to their agents |
-| Somebody with a copy of a leader's key | Everything on every agent, until that certificate is revoked | Agents tell each leader who has used them last. A leader knows its own tests, and warns about others in its name |
+| Somebody with a copy of a leader's key | Everything on every agent, until that certificate is revoked | Agents tell each leader who has used them last with its name. A leader daemon knows what it has done itself, and warns about the rest |
 | A web site that somebody visits with a certificate in the browser | Make the browser send requests, to which it adds the certificate | `Origin` and content type are checked. No CORS headers are sent |
 | Somebody who may read metrics or send signals | Hold a certificate for that | It is not accepted for anything else |
 | Somebody who may only look at tests (`viewer`) | See who tests what, and the results | What a test sends is hidden from them, and they can change nothing |
@@ -1098,17 +1098,22 @@ when it sends lists, because the agent may not have seen yet that it has another
 now. If the agent's list is newer than the leader's, the leader says that its own file is old.
 
 **Who has used an agent.** With a copy of a leader's key, somebody is this leader for every
-agent. Only the leader itself can notice that, so agents help it: `GET /info` and the answer
-to `prepare` have the last use of the agent before, with the name and serial number in the
-certificate, the address, the test and how long ago that was. The answer to `prepare`
-covers the time between the two. Each use has an ID, so nobody is warned twice.
+agent. Only the leader itself can notice that, so agents help it. `GET /info` has the last
+use by each leader, for up to 16 names: the serial number of the certificate, the address,
+the test and how long ago that was. The answer to `prepare` has the last one with the name of
+this leader, which covers the time between the two requests, and the ID of the new one. The
+agent makes this ID up, so nobody can choose that of somebody else.
 
-A daemon compares that with the tests that it has stored: if the name is its own, it has to
-know the test, and that must not have ended before. It knows all tests that have ended after
-the last one whose results it has removed (`complete-since` in its directory). For the time
-before, like `netanvil-cli leader`, which stores nothing, it can only say that the address is
-another one than its own now. This finds somebody who does not hide, and proves nothing: an
-agent only knows its last use, and only since it was started.
+A daemon stores the ID of its last use of each agent (`last-uses` in its directory). If the
+last use with its name has another one, that was somebody else. It may not know the ID, for
+example because an answer was lost. Then it goes by the tests that it has stored: it has to
+know the test, which must have been running at that time. It knows all tests that have ended
+after the last one whose results it has removed (`complete-since`). For the time before, like
+`netanvil-cli leader`, which stores nothing, it can only say that the address is another one
+than its own now.
+
+This finds whoever brings tests to an agent. Other commands do not count, such as one that
+ends a test of the leader itself, and an agent forgets all this when it is started again.
 
 What an agent says about itself comes into logs, and to everybody who asks the leader about
 its agents. So names, numbers and IDs in it have at most 128 bytes, the name of a CA has

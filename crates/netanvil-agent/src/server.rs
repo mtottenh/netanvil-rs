@@ -244,6 +244,7 @@ async fn get_info(
 ) -> Json<NodeDescription> {
     let revocation_lists = cluster::revocation_lists(&state, &caller);
     let node = state.lock();
+    let last_uses = node.last_uses.iter().map(|last| last.describe(address));
     Json(NodeDescription {
         node: NodeInfo {
             id: node.id.clone(),
@@ -257,7 +258,7 @@ async fn get_info(
         busy_with: node
             .active_test()
             .and_then(|t| Some(t.owner.as_ref()?.test.clone())),
-        last_use: node.last_use.as_ref().map(|last| last.describe(address)),
+        last_uses: last_uses.collect(),
         revocation_lists,
     })
 }

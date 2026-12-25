@@ -37,7 +37,9 @@ use netanvil_core::engine::SETUP_TIMEOUT;
 use netanvil_distributed::client::MAX_ANSWER_BYTES;
 use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_TIMEOUT};
 use netanvil_distributed::{TestInfo, LOOK_AGAIN};
-use netanvil_proto::cluster::{lease_for, MAX_CA_NAME_BYTES, MAX_HEARTBEAT, MAX_WORD_BYTES};
+use netanvil_proto::cluster::{
+    lease_for, MAX_CA_NAME_BYTES, MAX_HEARTBEAT, MAX_LEADERS, MAX_WORD_BYTES,
+};
 use netanvil_proto::AGENT_START_TIMEOUT;
 use netanvil_serve::{Audit, HealthPort, Kind, Name, Permission, Port, Service, MAX_BODY_BYTES};
 use netanvil_types::{
@@ -1820,6 +1822,11 @@ fn limits_of_certificates() -> Vec<Place> {
                 "for {} minutes",
                 Files::LONGEST_LOOK.as_secs() / 60
             )],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "**Who has used an agent.**"),
+            vec![format!("for up to {MAX_LEADERS} names")],
         ),
         (
             architecture,

@@ -35,12 +35,12 @@ workload) where an external scheduler or UI drives test execution.
 	Directory where tests and their results are stored, each as one JSON
 	file, which only the user who runs the daemon can read, as tests can
 	contain credentials. After a restart, the daemon runs the tests that were still queued
-	and marks one that was running as failed. The files _leader-id_, _unwanted_ and
-	_complete-since_ let it recognize and end earlier tests on the agents, so two
-	daemons must not share a directory. If a test cannot be stored, for example because the disk is
-	full, it is not accepted or not started. The result of one that was
-	already running is only kept until the daemon ends, and _not_stored_ in
-	the answers of the API says why. Default: _/opt/netanvil-rs/results_.
+	and marks one that was running as failed. The files _leader-id_, _unwanted_,
+	_last-uses_ and _complete-since_ let it recognize and end its earlier tests on the
+	agents, so two daemons must not share a directory. If a test cannot be stored, for
+	example because the disk is full, it is not accepted or not started. The result of
+	one that was already running is only kept until the daemon ends, and _not_stored_
+	in the answers of the API says why. Default: _/opt/netanvil-rs/results_.
 
 *--max-results* _N_
 	How many tests are kept after their end, with their results. That includes
@@ -120,12 +120,12 @@ no certificate could last that long. The answer to *POST /tests* already has thi
 _warnings_.
 
 Every 60 seconds, also between tests, the daemon looks at all of its agents. One with an
-older list of revoked certificates gets that of the daemon. Each agent also tells who has
-brought the last test to it. If somebody has done that with the name of this leader, but
-the daemon has not started such a test then, there may be a copy of its key, see
-*REVOKING* in *netanvil-cli-certs*(1). A warning about it is in the log, in *GET /agents* and
-in the result of the next test, and _netanvil_node_unknown_uses_total_ counts it. The tests
-of *netanvil-cli leader* with the same certificate look like that, too.
+older list of revoked certificates gets that of the daemon. Each agent also tells about the
+last test that somebody has brought with the name of this leader. If that was not the daemon
+itself, there may be a copy of its key, see *REVOKING* in *netanvil-cli-certs*(1). A warning
+about it is in the log, in *GET /agents* and in the result of the next test, and
+_netanvil_node_unknown_uses_total_ counts it. The tests of *netanvil-cli leader* with the
+same certificate look like that, too.
 
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable
@@ -243,8 +243,8 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
 - *GET /agents* -- the agents as last seen, with _Idle_, _Running_ or
   _Unreachable_ as _state_, the name in the _certificate_ of each, and
   _certificate_until_, when that ends. _error_ says why an agent cannot be used,
-  _last_use_ who has brought the last test to it, _revocation_lists_ which certificates
-  it refuses, and _warnings_ what should be looked at.
+  _last_uses_ which test each leader has brought last, _revocation_lists_ which
+  certificates it refuses, and _warnings_ what should be looked at.
 - *GET /metrics/prometheus* -- Prometheus exposition format (if not routed to
   *--metrics-port*).
 

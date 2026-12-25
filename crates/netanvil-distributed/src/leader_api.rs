@@ -382,7 +382,7 @@ async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<Value> {
 
 fn describe_agent(agent: &AgentStatus) -> Value {
     let certificate = agent.certificate.as_ref();
-    let last_use = |PastUse { said, at, .. }: &PastUse| {
+    let last_uses = agent.last_uses.iter().map(|PastUse { said, at, .. }| {
         json!({
             "leader": said.leader,
             "serial": said.serial,
@@ -390,7 +390,7 @@ fn describe_agent(agent: &AgentStatus) -> Value {
             "test": said.test,
             "at": timestamp(*at),
         })
-    };
+    });
     json!({
         "id": agent.id.0,
         "addr": agent.addr,
@@ -403,7 +403,7 @@ fn describe_agent(agent: &AgentStatus) -> Value {
         },
         "last_seen": agent.last_seen.map(timestamp),
         "error": agent.error,
-        "last_use": agent.last_use.as_ref().map(last_use),
+        "last_uses": last_uses.collect::<Vec<_>>(),
         "revocation_lists": agent.revocation_lists,
         "warnings": agent.warnings().collect::<Vec<_>>(),
     })
@@ -447,11 +447,11 @@ mod tests {
             state: Some(NodeState::Idle),
             last_seen: Some(at(2)),
             error: Some("another version".into()),
-            last_use: Some(PastUse {
+            last_uses: vec![PastUse {
                 said,
                 at: at(1),
                 warning: Some("used by somebody else".into()),
-            }),
+            }],
             unknown_uses: 1,
             revocation_lists: vec![RevocationList {
                 ca: "CA 1".into(),
@@ -469,13 +469,13 @@ mod tests {
             "state": "Idle",
             "last_seen": "2027-01-15T08:00:02Z",
             "error": "another version",
-            "last_use": {
+            "last_uses": [{
                 "leader": "leader1",
                 "serial": "4f2a",
                 "address": "10.0.0.9",
                 "test": { "test_id": "t", "leader_id": "l" },
                 "at": "2027-01-15T08:00:01Z",
-            },
+            }],
             "revocation_lists": [{ "ca": "CA 1", "number": "7", "issued": null }],
             "warnings": ["used by somebody else", "has another list"],
         });
@@ -490,7 +490,7 @@ mod tests {
             "state": "Unreachable",
             "last_seen": null,
             "error": null,
-            "last_use": null,
+            "last_uses": [],
             "revocation_lists": [],
             "warnings": [],
         });

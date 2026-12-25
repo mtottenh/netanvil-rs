@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
 use netanvil_distributed::{
-    CancelResult, LeaderMetricsState, NotSent, QueueConfig, ResultStore, TestId, TestInfo,
-    TestQueue, TestSpec, TestStatus,
+    CancelResult, DistributedCoordinator, HttpNodeClient, LeaderMetricsState, NodeClient, NotSent,
+    QueueConfig, ResultStore, TestId, TestInfo, TestQueue, TestSpec, TestStatus,
 };
+use netanvil_proto::cluster::TestRef;
 use netanvil_serve::{Caller, ClientTls, Kind, Port};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
@@ -1023,6 +1024,50 @@ fn a_cancelled_test_takes_no_changes_from_then_on() {
             done = tokio::time::timeout(Duration::from_secs(20), client) => done.unwrap(),
         }
     });
+}
+
+/// Whoever can use an agent also finds out the IDs of the tests there. An agent only takes
+/// the same one twice if there was another one in between.
+#[test]
+fn the_id_of_a_test_does_not_hide_that_somebody_else_uses_an_agent() {
+    let _alone = alone();
+    let server = recording::http();
+    let agent = start_agent(1);
+    let queue = start_leader(&[&agent]);
+    let run = || {
+        let id = queue.enqueue(spec(&server), &operator()).unwrap();
+        let info = wait_for(&queue, &id);
+        assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+        let mut warnings = queue.get_result(&id).unwrap().nodes.remove(0).warnings;
+        warnings.retain(|warning| warning.contains("last used"));
+        warnings
+    };
+    assert_eq!(run(), Vec::<String>::new());
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let client = || HttpNodeClient::new(testing::client(Kind::Leader, Kind::Agent)).unwrap();
+    let known = runtime.block_on(client().describe(&agent)).unwrap();
+    let known = known.last_uses[0].test.clone().unwrap();
+    let another = TestRef {
+        test_id: "another".into(),
+        ..known.clone()
+    };
+    for test in [&another, &known] {
+        let config = TestConfig {
+            duration: Duration::from_secs(1),
+            ..config(&server, RateConfig::Static { rps: 20.0 })
+        };
+        let addrs = vec![agent.clone()];
+        let mut thief = DistributedCoordinator::new(client(), addrs, config, test.clone());
+        let result = runtime.block_on(thief.run()).unwrap();
+        assert_eq!(result.error, None);
+    }
+    let [warning] = &run()[..] else {
+        panic!("nobody has noticed the test {}", known.test_id);
+    };
+    let expected = format!("test {} of leader", known.test_id);
+    assert!(warning.contains(&expected), "{warning}");
+    assert_eq!(run(), Vec::<String>::new());
 }
 
 /// Somebody has a copy of the key of this leader. To the agent they are the same, but not

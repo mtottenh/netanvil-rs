@@ -262,14 +262,14 @@ An agent writes a new list into its own _crl.pem_, so that it also counts after 
 it cannot, for example because the directory is read-only, its log says so.
 
 Somebody with a copy of a leader's key looks like this leader to every agent. So an agent
-tells each leader who has brought the last test: the name and the serial number of the
-certificate, from where, when, and which test that was. *netanvil-cli leader* shows this
-before its test. A leader daemon knows its own tests, so it warns if somebody else has used
-its name, see *CERTIFICATES* in *netanvil-cli-leader-server*(1). Then revoke that
-certificate, and get another one for the leader with *renew*. This also ends a test that
-this leader is running. To keep it, *renew* first, wait until the log of the leader says that
-it uses the new certificate, and then revoke the old one by its serial number: the name
-would stand for both.
+tells its leaders about the last test that somebody has brought with the name of each of
+them: the serial number of the certificate, from where, when, and which test that was.
+*netanvil-cli leader* shows this before its test. A leader daemon knows its own tests, so it
+warns if somebody else has used its name, see *CERTIFICATES* in
+*netanvil-cli-leader-server*(1). Then revoke that certificate, and get another one for the
+leader with *renew*. This also ends a test that this leader is running. To keep it, *renew*
+first, wait until the log of the leader says that it uses the new certificate, and then
+revoke the old one by its serial number: the name would stand for both.
 
 A list with a new date also comes along with each certificate that the CA signs. If a
 list has not been replaced by the day that it names, there is a warning in the log, and it

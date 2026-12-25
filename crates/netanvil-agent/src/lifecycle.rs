@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
-use netanvil_proto::cluster::{random_id, LastUse, TestPhase, TestRef};
+use netanvil_proto::cluster::{random_id, LastUse, TestPhase, TestRef, MAX_LEADERS};
 use netanvil_runner::{Hooks, Machine};
 use netanvil_serve::{Caller, ServerTls, Who};
 use netanvil_types::{
@@ -51,8 +51,8 @@ pub(crate) struct Node {
     pub instance: String,
     pub shared_state: SharedState,
     pub test: Option<Test>,
-    /// Who has brought the latest one.
-    pub last_use: Option<Use>,
+    /// The last one by each leader, the latest first.
+    pub last_uses: Vec<Use>,
     /// How many tests were started, which numbers them.
     tests_started: u64,
     /// The most that a test may ask for.
@@ -113,7 +113,9 @@ pub(crate) struct Test {
     number: u64,
     /// `None` for a test that was started by hand.
     pub owner: Option<Owner>,
-    /// The last use of this node before this test.
+    /// What this node calls this use of it.
+    pub use_id: String,
+    /// The last use before, by the same leader.
     pub used_before: Option<Use>,
     /// Who has controlled this test so far. A leader can get another certificate while it
     /// runs. Each one is there once, whatever comes with it: there are only as many as the
@@ -197,6 +199,16 @@ impl Node {
     /// Whether the node cannot take a test although it has none.
     pub fn is_blocked(&self) -> bool {
         self.active_test().is_none() && self.stuck_threads(THREAD_EXIT_TIMEOUT) > 0
+    }
+
+    /// Remember that somebody uses this node now. Returns the last use by the same leader.
+    fn note_use(&mut self, new: Use) -> Option<Use> {
+        let mut all = self.last_uses.iter();
+        let last = all.position(|last| last.leader.is(&new.leader));
+        let last = last.map(|i| self.last_uses.remove(i));
+        self.last_uses.insert(0, new);
+        self.last_uses.truncate(MAX_LEADERS);
+        last
     }
 
     /// The test that occupies this node.
@@ -428,7 +440,7 @@ impl Agent {
                 instance: random_id(),
                 shared_state,
                 test: None,
-                last_use: None,
+                last_uses: Vec::new(),
                 tests_started: 0,
                 max_plugin_limits: capacity::default_plugin_limits(cores),
                 abandoned: Vec::new(),
@@ -647,10 +659,12 @@ impl Agent {
             node.shared_state.set_node_id(node.id.0.clone());
             node.shared_state.set_test(&config);
             let this_use = Use::new(by, owner.as_ref().map(|owner| owner.test.clone()));
-            let used_before = node.last_use.replace(this_use);
+            let use_id = this_use.id.clone();
+            let used_before = node.note_use(this_use);
             node.test = Some(Test {
                 number: node.tests_started,
                 owner,
+                use_id,
                 used_before,
                 leaders: vec![by.leader.clone()],
                 phase: TestPhase::Preparing,

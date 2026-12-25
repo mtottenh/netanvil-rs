@@ -235,7 +235,7 @@ impl Local {
                     self.config.targets = targets;
                     let connections = Connections::new(&self.config);
                     let connections = connections.up_to(self.allowed_connections);
-                    self.snapshots.connections = connections;
+                    self.snapshots.set_connections(connections);
                     self.threads.set_connections(connections);
                     app.model.describe(about(&self.config));
                 }
@@ -319,6 +319,8 @@ struct Snapshots {
     began: Option<Instant>,
     is_draining: bool,
     in_flight: Option<u64>,
+    /// How many requests still have to end before all are for the present targets.
+    for_others: u64,
     /// What the controller has said last. It answers a little later than there are new
     /// figures, and until then, this is the best that is known.
     control: Option<Control>,
@@ -335,9 +337,16 @@ impl Snapshots {
             is_draining: false,
             // Nothing was sent before the beginning.
             in_flight: Some(0),
+            for_others: 0,
             control: None,
             held: None,
         }
+    }
+
+    /// The test has other targets now.
+    fn set_connections(&mut self, of_each_worker: Connections) {
+        self.connections = of_each_worker;
+        self.for_others = self.in_flight.unwrap_or_default();
     }
 
     fn phase(&self, elapsed: Duration) -> Phase {
@@ -375,7 +384,7 @@ impl Snapshots {
         let mut counts = Counts::default();
         interval.workers.iter().for_each(|w| counts += w.counts);
         let covered = interval.covered();
-        let figures = Figures::new(&Measured {
+        let mut figures = Figures::new(&Measured {
             length: covered,
             due: Some(interval.reported.rate() * covered.as_secs_f64()),
             connections: self.connections.of(interval.workers.len()),
@@ -386,6 +395,11 @@ impl Snapshots {
             window: &tick.window,
             saturation: &tick.saturation,
         });
+        if self.for_others > 0 {
+            // Some of these requests had connections to other targets.
+            figures.busy_connections = None;
+            self.for_others = self.for_others.saturating_sub(counts.requests);
+        }
         if self.is_draining {
             // What the workers did until a limit was reached, and had not told before.
             // Nothing is sent any more, so only the totals are news.
@@ -611,6 +625,15 @@ mod tests {
         assert_eq!(app.model.about.name, "http://two and 1 more");
         // There could be 60, if this machine allowed them.
         assert_eq!(app.latest().unwrap().figures.waiting, Some(5));
+
+        // The requests in flight are still for both.
+        onlooker.new_targets(&Targets::from(vec!["http://two/".to_string()]));
+        let busy = [0; 4].map(|_| {
+            news.send(tick(20, 50));
+            view.update(&mut app);
+            app.latest().unwrap().figures.busy_connections
+        });
+        assert_eq!(busy, [None, None, None, Some(30)]);
     }
 
     #[test]

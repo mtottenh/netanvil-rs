@@ -98,7 +98,7 @@ they do if the test has not started yet. A signal while they write the result en
 them without another word. Signals within 0.2 seconds of the first one count as the
 same one.
 
-A signal that is ignored when a command starts stays ignored: with *nohup*, or Ctrl-C
+A signal that is ignored when a command starts stays ignored: SIGHUP with *nohup*, or Ctrl-C
 for a command that a script has started in the background.
 
 If the load has already ended by itself, the first signal cuts nothing off: they say

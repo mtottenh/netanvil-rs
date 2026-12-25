@@ -1634,7 +1634,8 @@ view never waits for the terminal.
   is a file, it goes there at once.
 - **Whatever ends the view** restores the terminal: the end of the test, a panic in
   any thread, a signal, Ctrl-Z. `terminal::restore` also works in a signal handler. If
-  the terminal takes nothing just then, it gets the rest as soon as it does.
+  the terminal takes nothing just then, it gets the rest as soon as it does, but a
+  program that a signal ends waits only 0.1 seconds for that.
 - **Ctrl-C** is only a key as long as the view reads it, so the view sends the signal
   itself. What stops a test is the same with and without the view (`Interrupts` in the
   CLI), and only tells the view (`netanvil_dashboard::received`). The terminal would

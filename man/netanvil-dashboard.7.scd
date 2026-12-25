@@ -119,8 +119,9 @@ The view applies these limits to each interval, agent and thread. If most thread
 the same trouble, it is one of their agent, and if most agents have it, one of the test.
 The result says whether the client or the server was saturated during the whole test. It
 has nearly the same limits, but for the rate it is 90%. So trouble that was
-short, or that only some of the threads had, can be missing there. And it cannot tell a
-wait for a connection from a slow target.
+short, or that only some of the threads had, can be missing there. And a wait for a
+connection looks like a slow target there, unless more than 5% of the requests give up
+while they wait.
 
 # KEYS
 
@@ -237,9 +238,6 @@ what a test sends is only for those who may change it. For all others, each text
 could say so is _[hidden]_. If the test has a plugin, that is every error and every line
 of the log. If not, it is only the lines of the log below the level _info_.
 
-An agent of a release that cannot tell this yet has a row with its figures like the
-others, but no threads and no log.
-
 # THE TERMINAL
 
 The view needs 80 columns and 24 lines to show everything. With less it leaves out the
@@ -255,9 +253,10 @@ the last two can go to files:
 If there is no terminal, if it cannot show the view (*TERM=dumb*), or if the program
 runs in the background, a warning says so, and the output is the usual one.
 
-After an error, a panic or a signal, the terminal is as it was before. Only if the
-process is killed with SIGKILL, or crashes in compiled code of a plugin, it is not. Then
-type *reset*, also if you do not see it.
+After an error, a panic or a signal, the terminal is as it was before. It is not if the
+process is killed with SIGKILL or crashes in compiled code of a plugin, or if a signal
+ends it while the terminal takes nothing, as behind a connection that hangs. Then type
+*reset; tput rmcup*, even if you do not see it.
 
 # EXAMPLES
 

@@ -656,6 +656,7 @@ mod tests {
                 unanswered: 5,
                 in_flight_drops: 11,
                 generator_errors: 2,
+                connection_wait_ns: 97 * 1_500_000,
                 ..Default::default()
             },
             abandoned_requests: 1,
@@ -709,6 +710,7 @@ mod tests {
             (stored.in_flight_drops, stored.abandoned_requests),
             (Some(11), Some(1))
         );
+        assert_eq!(stored.connection_wait_mean_ms, Some(1.5));
         let verdict = stored.verdict.unwrap();
         let actual: Vec<_> = verdict.criteria[1..]
             .iter()

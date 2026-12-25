@@ -607,16 +607,20 @@ fn server_signals(load: &Load, metrics: &AggregateMetrics) -> Vec<ServerSignal> 
         ratio(withheld, requests + withheld) > 0.01 || (requests == 0 && load.at_in_flight_limit());
 
     let errors = metrics.total_errors() - metrics.counts().client_errors;
+    // If the queue for connections just grows, most requests that have no answer
+    // are in it, and the server has never seen them.
+    let paused = waits_for_paused_server(metrics);
+    let only_queued = waits_dominate(metrics) && !paused;
 
     present([
         (ServerSignal::Errors, ratio(errors, requests) > 0.05),
         (ServerSignal::SlowResponses, service_p99_ns > 5_000_000_000),
-        (ServerSignal::Pauses, waits_for_paused_server(metrics)),
-        (ServerSignal::InFlightLimit, limit_reached),
+        (ServerSignal::Pauses, paused),
+        (ServerSignal::InFlightLimit, limit_reached && !only_queued),
         (ServerSignal::NoResponses, load.stalled),
         (
             ServerSignal::Unfinished,
-            ratio(unanswered, requests + unanswered) > 0.05,
+            ratio(unanswered, requests + unanswered) > 0.05 && !only_queued,
         ),
     ])
 }
@@ -793,6 +797,34 @@ mod tests {
         let few = (0..1000).map(|i| (if i < 90 { 900_000 } else { 0 }, 5_000));
         assert_eq!(signals_of_waits(few), healthy);
         assert_eq!(signals_of_waits([(9000, 10), (9000, 10)]), healthy);
+    }
+
+    /// They are not sent, or not finished, because of the connections.
+    #[test]
+    fn requests_that_are_still_queued_are_not_blamed_on_the_server() {
+        let server_signals = |wait_ns: u64, drops, abandoned| {
+            let mut snapshot = snapshot(0, MS, MS, drops);
+            snapshot.abandoned_requests = abandoned;
+            for i in 0..100u64 {
+                snapshot.counts.requests += 1;
+                snapshot.counts.connection_wait_ns += i * wait_ns;
+                snapshot.connection_waits.add(i * wait_ns, 5_000_000);
+            }
+            let mut aggregate = AggregateMetrics::new();
+            aggregate.merge(&snapshot);
+            let load = Load {
+                in_flight: abandoned,
+                ..on_schedule(200)
+            };
+            assess(&load, &aggregate).server_signals
+        };
+        for (drops, abandoned, signal) in [
+            (100, 0, ServerSignal::InFlightLimit),
+            (0, 100, ServerSignal::Unfinished),
+        ] {
+            assert_eq!(server_signals(0, drops, abandoned), [signal]);
+            assert_eq!(server_signals(5_000_000, drops, abandoned), []);
+        }
     }
 
     #[test]

@@ -419,7 +419,9 @@ wait is then about as long as the longest service time, of the requests that did
 a connection. If there are just too few connections for the rate, the queue grows, and
 requests soon wait for much longer than any reply takes. The limit between the two is
 1.5 times the longest service time. In both cases, `client_signals` has
-`TooFewConnections`, because more connections would have helped.
+`TooFewConnections`, because more connections would have helped. In the second case,
+requests that are dropped at the in-flight limit or unfinished at the end do not speak
+against the server: most of them were in that queue.
 
 Two of these signals can have a harmless cause. A slow but healthy server
 reaches the in-flight limit if rate × latency exceeds it, so if that is the only

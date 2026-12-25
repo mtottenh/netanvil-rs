@@ -242,7 +242,10 @@ mod tests {
             latency_buckets: vec![(5e6, 100), (1e7, 500), (f64::INFINITY, 9488)],
             latency_sum_ns: 9.5e10,
             backpressure_drops: 70,
-            saturation: SaturationInfo::default(),
+            saturation: SaturationInfo {
+                connection_wait_mean_ns: 1_500_000,
+                ..Default::default()
+            },
             packets: Default::default(),
         }
     }
@@ -340,6 +343,7 @@ mod tests {
         assert_eq!(m.service_time_p99_ms, Some(15.0));
         let prometheus = crate::prometheus::exposition(&state);
         assert!(prometheus.contains("\nnetanvil_service_time_p99_seconds 0.015"));
+        assert!(prometheus.contains("\nnetanvil_connection_wait_mean_nanoseconds 1500000\n"));
 
         // Reset (simulates test completion).
         state.reset_metrics();

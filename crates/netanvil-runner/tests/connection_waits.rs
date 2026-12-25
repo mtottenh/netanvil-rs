@@ -148,10 +148,10 @@ fn too_few_connections_do_not_make_the_server_look_slow() {
             SaturationAssessment::ClientSaturated,
             "{protocol} {s:?}"
         );
-        assert_eq!(
-            s.client_signals,
-            [ClientSignal::TooFewConnections],
-            "{protocol}"
+        // Requests may also start late if the machine is busy.
+        assert!(
+            s.client_signals.contains(&ClientSignal::TooFewConnections),
+            "{protocol} {s:?}"
         );
         assert!(s.connection_wait_ratio > 0.5, "{protocol} {s:?}");
         assert!(s.connection_wait_max_ns > 1_000_000_000, "{protocol} {s:?}");

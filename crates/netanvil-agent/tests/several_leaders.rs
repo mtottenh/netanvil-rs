@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
-use netanvil_certs::testing::Machine;
+use netanvil_certs::testing::{self, Machine};
 use netanvil_certs::{Ca, ClientFiles, Dir, Places, Scope, ServerFiles};
 use netanvil_proto::cluster::*;
 use netanvil_serve::{Access, ClientTls, Kind, Port, Serial, ServerTls};
@@ -222,6 +222,49 @@ fn a_revoked_leader_loses_the_agent() {
     assert_eq!(numbers(second.revoked(&before).unwrap()), new);
     let error = first.report("u", 0).unwrap_err();
     assert!(error.contains("CertificateRevoked"), "{error}");
+}
+
+/// A leader can have begun with a command before that.
+#[test]
+fn a_revoked_leader_cannot_even_end_a_command() {
+    let machine = Machine::new();
+    let agent = start_agent(machine.server(Kind::Agent));
+    let other = Leader::new(&machine, "other", &agent);
+    let (files, caller) = machine.somebody(Port::Agent, Kind::Leader, "revoked");
+    let config = config("127.0.0.1:1");
+    let prepare = PrepareRequest {
+        protocol_version: PROTOCOL_VERSION,
+        release: RELEASE.into(),
+        test: test("t"),
+        lease_ms: 3000,
+        config: config.clone(),
+        planned_load: config.planned_load(),
+    };
+    let commands = [
+        ("/test/start", serde_json::to_string(&config).unwrap()),
+        ("/cluster/prepare", serde_json::to_string(&prepare).unwrap()),
+    ];
+    let addr = agent.strip_prefix("https://").unwrap();
+    let begun = commands.map(|(path, body)| {
+        let mut stream = testing::connect(addr, &*files, 20 * SECOND);
+        testing::begin(&mut stream, &format!("POST {path}"), body.len());
+        (stream, body)
+    });
+
+    let ca = machine.dir().ca().unwrap();
+    let revoked = [caller.who().serial.clone()];
+    machine.dir().revoke(&ca, &revoked, machine.now()).unwrap();
+    let list = fs::read_to_string(machine.dir().revoked()).unwrap();
+    other.revoked(&list).unwrap();
+    for (mut stream, body) in begun {
+        let answer = testing::ask(&mut stream, &body);
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert!(
+            answer.contains("your certificate has been revoked"),
+            "{answer}"
+        );
+    }
+    assert_eq!(other.info().last_use, None);
 }
 
 /// Otherwise somebody with the certificate of a leader could make the answers of the agent

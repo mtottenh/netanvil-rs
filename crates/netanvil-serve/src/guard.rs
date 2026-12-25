@@ -60,6 +60,13 @@ pub(crate) struct Guard {
 }
 
 impl Guard {
+    /// Whether the certificate of the client counts now. Its connection can be older than
+    /// the last change of what the service trusts, and so can the beginning of a request.
+    fn check(&self, client: &Client) -> Result<(), Refused> {
+        let is_good = self.tls.check(&client.certificates);
+        is_good.map_err(|why| Refused::new(StatusCode::FORBIDDEN, why))
+    }
+
     /// Refuse what a page from another web site can make a browser send. It would
     /// add the certificate by itself.
     fn check_browser(&self, request: &Request) -> Result<(), Refused> {
@@ -155,9 +162,7 @@ pub(crate) async fn admit(
         Ok(client) => client,
         Err(e) => return refuse(e),
     };
-    // The connection can be older than the last change of what the service trusts.
-    let is_good = guard.tls.check(&client.certificates);
-    let is_good = is_good.map_err(|why| Refused::new(StatusCode::FORBIDDEN, why));
+    let is_good = guard.check(&client);
     if let Err(e) = is_good.and_then(|()| guard.check_browser(&request)) {
         return guard.refuse(&Asked::new(client, None, &mut request).await, e);
     }
@@ -201,6 +206,10 @@ pub(crate) async fn require(
             Ok(request) => request,
             Err(e) => return refuse(e),
         };
+        // The client can take its time for that.
+        if let Err(e) = guard.check(&asked.client) {
+            return guard.refuse(&asked, e);
+        }
     }
     if !is_recorded(needed) {
         // Ends with its client. An agent counts on that: a test whose leader has gone away

@@ -1037,7 +1037,8 @@ client, and a program can outlive its own. So `ServerFiles` and `ClientFiles` in
 traits (`ServerTls`, `ClientTls`) that always give what counts now:
 
 - A service checks the certificate of the client for each request, with the present CAs,
-  lists and time, and not only when it connects.
+  lists and time, and not only when it connects. If the request can change something, it
+  does so again when the whole body is there, for which a client can take a minute.
 - A leader makes a new HTTP client whenever something has changed, or when the
   certificate of an agent has ended that it has accepted. With the old one, all
   connections are gone, so every agent has to show its certificate again.

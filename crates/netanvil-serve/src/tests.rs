@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -957,6 +958,64 @@ fn a_client_is_checked_again_for_each_request() {
     // Nothing was wrong with whoever comes now.
     *tls.wrong.lock().unwrap() = None;
     assert_eq!(status(addr, LEADER, "POST /drive", "", ""), 200);
+}
+
+/// It can begin with a request, and send the rest when its certificate does not count any
+/// more.
+#[test]
+fn a_client_is_checked_again_when_its_request_is_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let tls = Tls::new();
+    let access = access_with(tls.clone());
+    let mut service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    service.set_audit(Audit::to(path.clone()).unwrap());
+    let changes = Arc::new(AtomicUsize::new(0));
+    let counter = changes.clone();
+    let change = move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+        async { "ok" }
+    };
+    use Permission::*;
+    let routes = Routes::default()
+        .add(SubmitTest, Method::POST, "/do", change.clone())
+        .add(PushSignal, Method::PUT, "/signal", change);
+    let addr = serve(service, routes);
+    let begin = |request| {
+        let mut client = connect(addr, Some(OPERATOR));
+        let expect = "Expect: 100-continue\r\nContent-Length: 2\r\n";
+        let head = format!("{request} HTTP/1.1\r\nHost: x\r\n{JSON}{expect}\r\n");
+        // Now the service only waits for the body.
+        let answer = ask(&mut client, &head).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 100 "), "{answer}");
+        client
+    };
+    let requests = ["POST /do", "PUT /signal"];
+    let clients = requests.map(|request| (begin(request), begin(request)));
+    let (good, revoked): (Vec<_>, Vec<_>) = clients.into_iter().unzip();
+    for mut client in good {
+        let answer = ask(&mut client, "{}").unwrap();
+        assert!(answer.contains(" 200 "), "{answer}");
+    }
+    *tls.wrong.lock().unwrap() = Some("it has been revoked");
+    for mut client in revoked {
+        let answer = ask(&mut client, "{}").unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert!(
+            answer.contains(r#""error":"it has been revoked""#),
+            "{answer}"
+        );
+        assert_eq!(ask(&mut client, "GET /metrics HTTP/1.1\r\n"), None);
+    }
+    assert_eq!(changes.load(Ordering::Relaxed), 2);
+    let refused = &lines(&path, 4)[2..];
+    let what = refused.iter().map(|line| {
+        let error = line["error"].as_str().unwrap();
+        let permission = line["permission"].as_str().unwrap();
+        (line["status"].as_u64().unwrap(), error, permission)
+    });
+    let expected = ["submit_test", "push_signal"].map(|p| (403, "it has been revoked", p));
+    assert_eq!(what.collect::<Vec<_>>(), expected);
 }
 
 #[test]

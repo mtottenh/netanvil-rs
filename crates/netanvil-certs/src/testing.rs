@@ -2,6 +2,7 @@
 //! that makes those of a real cluster.
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -213,4 +214,23 @@ pub fn connect(
     let name = "localhost".try_into().unwrap();
     let connection = ClientConnection::new(client.config(), name).unwrap();
     StreamOwned::new(connection, stream)
+}
+
+/// Begin with a request whose body has this length and does not come yet. The service has
+/// let the client in when this returns, and waits.
+pub fn begin(stream: &mut (impl Read + Write), request: &str, length: usize) {
+    let head = format!(
+        "{request} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Expect: 100-continue\r\nContent-Length: {length}\r\n\r\n"
+    );
+    let answer = ask(stream, &head);
+    assert!(answer.starts_with("HTTP/1.1 100 "), "{answer}");
+}
+
+/// Send this, and return what comes back at once.
+pub fn ask(stream: &mut (impl Read + Write), text: &str) -> String {
+    stream.write_all(text.as_bytes()).unwrap();
+    let mut answer = [0; 4096];
+    let length = stream.read(&mut answer).unwrap();
+    String::from_utf8_lossy(&answer[..length]).into()
 }

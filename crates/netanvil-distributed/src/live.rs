@@ -129,7 +129,7 @@ const WITH_THREADS: usize = 4;
 /// whole seconds, so one answer can come just before there is something new. If nobody
 /// watches any more, there are no such answers, and nobody knows how the threads are.
 const THREADS_ARE_NEWS: u32 = 2;
-/// For the same reason, its figures are news for so long, if it answers.
+/// For the same reason, its figures are news if it is asked again within so long.
 const FIGURES_ARE_NEWS: Duration = Duration::from_millis(2_500);
 /// Changes of its share that are kept. A report is about a few seconds.
 const CHANGES: usize = 100;
@@ -193,7 +193,9 @@ struct Test {
 #[derive(Default)]
 struct Agent {
     report: Option<Arc<WindowReport>>,
-    /// When it told something new the last time.
+    /// When the leader asked for its latest report.
+    asked: Option<Instant>,
+    /// When it asked for the latest one that had something new.
     told: Option<Instant>,
     share: Share,
     figures: Figures,
@@ -204,7 +206,7 @@ struct Agent {
     /// The latest line of its log that is in that of the leader.
     line: Option<u64>,
     /// When it was asked for details the last time.
-    asked: Option<Instant>,
+    detailed: Option<Instant>,
     /// When somebody looked at one of its threads the last time.
     closely: Option<Instant>,
 }
@@ -342,15 +344,16 @@ impl Live {
         });
     }
 
-    /// What to ask an agent for, together with its next report.
+    /// What to ask an agent for, together with the report that it is asked for now.
     pub(crate) fn wants(&self, id: &NodeId) -> Option<DetailsRequest> {
         self.with_test(|test, _| {
             let is_watched = test.is_watched();
             let agent = test.agents.entry(id.0.clone()).or_default();
-            if !is_watched || is_recent(agent.asked, DETAILS_INTERVAL) {
+            agent.asked = Some(Instant::now());
+            if !is_watched || is_recent(agent.detailed, DETAILS_INTERVAL) {
                 return None;
             }
-            agent.asked = Some(Instant::now());
+            agent.detailed = agent.asked;
             Some(DetailsRequest {
                 lines_after: agent.line,
                 closely: is_recent(agent.closely, INTEREST),
@@ -558,8 +561,13 @@ impl Test {
         }
         let known = self.agents.get(&seen.id.0);
         let is_nonsense = known.is_some_and(|a| a.report.is_some() && a.figures.done.is_none());
+        // From question to question, because the leader may have waited for another agent.
+        let asked = known.and_then(|agent| agent.asked);
         let told = known.and_then(|agent| agent.told).max(self.began);
-        let is_news = told.is_none_or(|told| told.elapsed() < FIGURES_ARE_NEWS);
+        let since = asked
+            .zip(told)
+            .map(|(asked, told)| asked.saturating_duration_since(told));
+        let is_news = since.is_none_or(|since| since < FIGURES_ARE_NEWS);
         seen.answered < self.taken || is_nonsense || !is_news
     }
 
@@ -774,7 +782,7 @@ impl Agent {
             self.figures.asked = self.share.mean(last.elapsed_secs, report.elapsed_secs);
         }
         if window.is_some() {
-            self.told = Some(Instant::now());
+            self.told = self.asked;
         }
         self.report = Some(report.clone());
         self.signals = Signals::from(&report.saturation);
@@ -943,7 +951,14 @@ mod tests {
             live.tell(&self.seen(), false);
         }
 
+        fn ask(&self, live: &Live) {
+            for (id, ..) in &self.0 {
+                live.wants(id);
+            }
+        }
+
         fn heartbeat(&self, live: &Live) {
+            self.ask(live);
             live.tell(&self.seen(), true);
         }
     }
@@ -1222,6 +1237,45 @@ mod tests {
             silent(3.0),
             silent(4.0),
             known(0.0, 200.0),
+        ];
+        assert_eq!(states, expected);
+    }
+
+    /// The leader waits a second for its answer, and another one when it sends the rates.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_agent_does_not_make_the_others_silent() {
+        let live = live();
+        let mut agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        let mut states = Vec::new();
+        for has_news in [true, false, true, false, false] {
+            let is_first = states.is_empty();
+            if states.len() < 2 {
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            agents.ask(&live);
+            if has_news {
+                agents.report(0, 100, 10);
+            }
+            if is_first {
+                agents.report(1, 100, 10);
+            } else {
+                tokio::time::advance(Duration::from_secs(2)).await;
+            }
+            live.tell(&agents.seen(), true);
+            if is_first {
+                agents.silence(1);
+            }
+            let now = new(&live, 0).pop().unwrap();
+            states.push([0, 1].map(|n| (now.nodes[n].state, now.nodes[n].age.unwrap())));
+        }
+        let expected = [
+            [(State::Running, 0.0), (State::Running, 0.0)],
+            [(State::Running, 0.0), (State::Silent, 3.0)],
+            [(State::Running, 0.0), (State::Silent, 5.0)],
+            [(State::Running, 0.0), (State::Silent, 7.0)],
+            // Now it should have something new.
+            [(State::Silent, 6.0), (State::Silent, 9.0)],
         ];
         assert_eq!(states, expected);
     }

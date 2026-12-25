@@ -305,6 +305,21 @@ fn figures_that_are_too_old() {
     }
 }
 
+/// With agents, one that does not answer takes the leader up to two seconds, and the
+/// figures of the others are older then.
+#[test]
+fn a_leader_that_waits_for_an_agent_has_news() {
+    for (which, longest) in [("fine", 6.0), ("machine", 4.0)] {
+        let mut app = with(which, |now| (now.interval, now.lag) = (1.0, 0.0));
+        let begin = app.clock;
+        for (age, is_known) in [(longest - 0.5, true), (longest + 0.5, false)] {
+            app.clock = begin + Duration::from_secs_f64(age);
+            let screen = text(&draw(&mut app, 80, 24));
+            assert_eq!(screen.contains(" NO NEWS "), !is_known, "{which}: {screen}");
+        }
+    }
+}
+
 /// While it gets ready, and at its end, there is not always something new.
 #[test]
 fn silence_is_only_strange_if_there_should_be_news() {

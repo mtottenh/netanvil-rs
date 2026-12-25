@@ -309,9 +309,12 @@ impl App {
                     planned if about.on_agents => planned.min(3.0),
                     planned => planned,
                 };
-                // Three intervals without news are no accident.
+                // Three intervals without news are no accident. A leader waits a second for
+                // the report of an agent that does not answer, and another one when it
+                // tells it the rate.
+                let longest = 3.0 * interval + if about.on_agents { 3.0 } else { 1.0 };
                 let age = self.model.age(self.clock);
-                age.is_some_and(|age| age > 3.0 * interval + 1.0)
+                age.is_some_and(|age| age > longest)
             }
             // There is not always something new to say.
             Phase::Preparing | Phase::Draining => self.silence.is_some(),

@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{ensure, Context, Result};
 
 use netanvil_core::controller::autotune::{MIN_INTERVALS, MIN_LIMIT};
+use netanvil_types::old_format::explain_rate;
 use netanvil_types::parse::format_duration;
 use netanvil_types::{
     check_rps, BaselineMultiplier, BoundsConfig, ConstraintClassConfig, ConstraintConfig,
@@ -395,7 +396,11 @@ impl RateArgs {
                 smoother: None,
                 target: value,
                 gains: match self.gains {
-                    Some(Gains { kp, ki, kd }) => GainsConfig::Manual { kp, ki, kd },
+                    Some(Gains { kp, ki, kd }) => GainsConfig::Manual {
+                        kp,
+                        ki_per_s: ki,
+                        kd_s: kd,
+                    },
                     None => GainsConfig::Auto {
                         autotune_duration: self
                             .autotune_duration
@@ -432,8 +437,14 @@ impl RateArgs {
 fn read(path: &Path) -> Result<RateConfig> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read --rate-config {}", path.display()))?;
-    let rate = serde_json::from_str(&text)
-        .with_context(|| format!("invalid --rate-config {}", path.display()))?;
+    let rate = serde_json::from_str(&text).map_err(|e| {
+        let old = serde_json::from_str(&text).ok();
+        match old.and_then(|old| explain_rate(&old)) {
+            Some(explanation) => anyhow::Error::msg(explanation),
+            None => e.into(),
+        }
+    });
+    let rate = rate.with_context(|| format!("invalid --rate-config {}", path.display()))?;
     ensure!(
         matches!(rate, RateConfig::Adaptive { .. }),
         "--rate-config {}: this is no configuration for adaptive mode",
@@ -484,7 +495,7 @@ mod tests {
 
     fn adaptive(args: &str) -> serde_json::Value {
         let config = build(&format!("--rate-mode adaptive {args}")).unwrap();
-        serde_json::to_value(config).unwrap()["Adaptive"].take()
+        serde_json::to_value(config).unwrap()
     }
 
     /// Without those that are always there.
@@ -597,10 +608,13 @@ mod tests {
     fn gains_are_tuned_or_given() {
         let gains = |args: &str| constraints(args)[1]["gains"].clone();
         let tuned = gains("--setpoint p90=5 --autotune-duration 60s");
-        assert_eq!(tuned["autotune_duration"]["secs"], 60);
+        assert_eq!(tuned["autotune_duration"], "60s");
         let given = gains("--setpoint p90=5 --gains 0.3,0.02,0");
         assert_eq!(given["kp"], 0.3);
-        assert_eq!((&given["ki"], &given["kd"]), (&0.02.into(), &0.0.into()));
+        assert_eq!(
+            (&given["ki_per_s"], &given["kd_s"]),
+            (&0.02.into(), &0.0.into())
+        );
         for bad in [
             "--gains 1,2,3",
             "--autotune-duration 60s",

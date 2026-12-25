@@ -122,7 +122,7 @@ impl<S: PluginSpec> WasmGenerator<S> {
     }
 
     fn load(&mut self) -> Result<()> {
-        let limit = self.limits.load_timeout();
+        let limit = self.limits.load_timeout;
         let load = || {
             Guest::load(
                 &self.module,
@@ -161,7 +161,7 @@ impl<S: PluginSpec> WasmGenerator<S> {
             }
         }
         let guest = self.guest.as_mut().expect("loaded above");
-        let limit = self.limits.call_timeout();
+        let limit = self.limits.call_timeout;
         let result = self
             .watch
             .run(limit, || f(guest, &self.specs), || ())
@@ -195,7 +195,7 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for WasmGenerator<S> {
         }
         let mut callbacks = std::mem::take(&mut self.callbacks);
         let mut data = std::mem::take(&mut self.response_buf);
-        callbacks.on_response(self.limits.call_timeout(), || {
+        callbacks.on_response(self.limits.call_timeout, || {
             self.call("on_response()", |guest, _| {
                 encode_response(result, guest.response_cfg, &mut data)?;
                 guest.on_response(&data)

@@ -3,19 +3,19 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use netanvil_core::{Report, TestResult, WorkerCommand};
 use netanvil_runner::{run, Hooks};
+use netanvil_test_servers::network;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ConnectionConfig, DnsProtocolConfig, InFlightCap, Protocol, ProtocolConfig, RateConfig,
-    RedisProtocolConfig, SaturationAssessment, TcpProtocolConfig, TestConfig, UdpMatching,
-    UdpProtocolConfig,
+    DnsProtocolConfig, InFlightCap, Protocol, ProtocolConfig, RateConfig, RedisProtocolConfig,
+    SaturationAssessment, TcpProtocolConfig, TestConfig, UdpMatching, UdpProtocolConfig,
 };
 
 fn tcp() -> ProtocolConfig {
@@ -52,11 +52,8 @@ fn config(targets: &[SocketAddr], protocol: ProtocolConfig) -> TestConfig {
         targets: targets.iter().map(SocketAddr::to_string).collect(),
         duration: Duration::from_millis(500),
         rate: RateConfig::Static { rps: 200.0 },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(30)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(30)),
         drain_timeout: Some(Duration::from_millis(500)),
         control_interval: Duration::from_secs(1),
         protocol: Some(protocol),
@@ -67,10 +64,7 @@ fn config(targets: &[SocketAddr], protocol: ProtocolConfig) -> TestConfig {
 /// The same requests, but every one gets an outcome.
 fn with_timeout(config: TestConfig) -> TestConfig {
     TestConfig {
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_millis(300)),
-            ..Default::default()
-        },
+        timeout: Some(Duration::from_millis(300)),
         drain_timeout: Some(Duration::from_secs(10)),
         ..config
     }
@@ -307,7 +301,7 @@ fn connections_to_removed_targets_are_closed_during_the_test() {
     let kept = recording::tcp_echo();
     let mut config = config(&[removed], tcp());
     config.duration = Duration::from_secs(3);
-    config.connections.max_connections_per_core = Some(1);
+    config.connections.max_connections = Some(1);
     let (tx, rx) = flume::unbounded();
     let updates = std::thread::spawn({
         let kept = kept.addr.to_string();
@@ -332,7 +326,7 @@ fn the_connection_limit_applies() {
     for protocol in [tcp(), redis()] {
         let (addr, accepted) = silent_tcp();
         let mut config = config(&[addr], protocol);
-        config.connections.max_connections_per_core = Some(3);
+        config.connections.max_connections = Some(3);
         assert_eq!(result_of(config).abandoned_requests, 100);
         assert_eq!(accepted.load(SeqCst), 3);
     }
@@ -344,7 +338,7 @@ fn datagrams_of_the_warmup_do_not_count_as_lost() {
         let server = silent_udp();
         let result = result_of(TestConfig {
             duration: Duration::from_secs(1),
-            warmup_duration: Some(Duration::from_millis(500)),
+            warmup: Some(Duration::from_millis(500)),
             ..config(&[server.local_addr().unwrap()], protocol)
         });
         // Where exactly the warmup ends depends on when the worker notices.
@@ -359,7 +353,7 @@ fn datagrams_are_not_declared_lost_without_waiting_for_a_reply() {
     for protocol in [udp(), dns()] {
         let server = silent_udp();
         let result = result_of(TestConfig {
-            graceful_shutdown: false,
+            drain_timeout: Some(Duration::ZERO),
             ..config(&[server.local_addr().unwrap()], protocol)
         });
         assert_eq!(result.packets_lost, 0);
@@ -406,40 +400,14 @@ fn refused_connections_have_no_latency() {
     }
 }
 
-/// Give this thread, and those that it starts, a network of their own. It has
-/// nothing but a loopback interface and the local ports from 40000 to 40015.
-fn enter_private_network() -> std::io::Result<()> {
-    let check = |result: libc::c_int| match result {
-        0 => Ok(()),
-        _ => Err(std::io::Error::last_os_error()),
-    };
-    let current = || std::fs::read_link("/proc/thread-self/ns/net");
-    let before = current()?;
-    // SAFETY: only concerns the calling thread.
-    check(unsafe { libc::unshare(libc::CLONE_NEWNET) })?;
-    // The next lines must not change the network of this machine.
-    assert_ne!(current()?, before);
-    std::fs::write("/proc/sys/net/ipv4/ip_local_port_range", "40000 40015")?;
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
-    // SAFETY: a zeroed request is valid, and the pointer is to it.
-    check(unsafe {
-        let mut up: libc::ifreq = std::mem::zeroed();
-        up.ifr_name[0] = b'l' as _;
-        up.ifr_name[1] = b'o' as _;
-        up.ifr_ifru.ifru_flags = libc::IFF_UP as _;
-        libc::ioctl(socket.as_raw_fd(), libc::SIOCSIFFLAGS, &up)
-    })
-}
+/// The setting of a network with only 16 local ports.
+const FEW_PORTS: (&str, &str) = ("ip_local_port_range", "40000 40015");
 
 /// Far more requests wait for a reply than there are local ports. The target has
 /// nothing to do with that.
 #[test]
 fn a_lack_of_local_ports_is_an_error_of_the_client() {
-    let test = || {
-        if let Err(e) = enter_private_network() {
-            eprintln!("needs to be root, nothing is tested: {e}");
-            return;
-        }
+    network::private(&[FEW_PORTS], || {
         // With another port for each, as closed TCP connections keep theirs.
         for (port, protocol) in (9000..).zip([udp(), dns(), tcp(), redis()]) {
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -449,7 +417,7 @@ fn a_lack_of_local_ports_is_an_error_of_the_client() {
             let mut config = with_timeout(config(&[addr], protocol));
             // All that end after one and a half times this are the fault of the
             // target, as it never answered. Before, there have to be enough others.
-            config.connections.request_timeout = Some(Duration::from_millis(400));
+            config.timeout = Some(Duration::from_millis(400));
             let result = result_of(config);
             assert_eq!(result.total_errors, 100, "{name}");
             assert_eq!(result.not_connected, 0, "{name}");
@@ -460,19 +428,13 @@ fn a_lack_of_local_ports_is_an_error_of_the_client() {
             );
             assert_eq!(timeouts + limited, 100, "{name}");
         }
-    };
-    // Not on a thread that is used for other tests.
-    std::thread::spawn(test).join().unwrap();
+    });
 }
 
 /// The same for the connections over which a truncated answer is requested again.
 #[test]
 fn a_lack_of_local_ports_for_dns_over_tcp_is_an_error_of_the_client() {
-    let test = || {
-        if let Err(e) = enter_private_network() {
-            eprintln!("needs to be root, nothing is tested: {e}");
-            return;
-        }
+    network::private(&[FEW_PORTS], || {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9000));
         let udp = UdpSocket::bind(addr).unwrap();
         let listener = TcpListener::bind(addr).unwrap();
@@ -500,8 +462,7 @@ fn a_lack_of_local_ports_for_dns_over_tcp_is_an_error_of_the_client() {
         assert_eq!(result.total_requests, 100);
         assert!((16..100).contains(&failed), "{failed} {limited}");
         assert_eq!(limited, failed);
-    };
-    std::thread::spawn(test).join().unwrap();
+    });
 }
 
 #[test]
@@ -632,11 +593,8 @@ fn sending_resumes_soon_after_an_outage() {
         let result = result_of(TestConfig {
             duration: Duration::from_secs(4),
             rate: RateConfig::Static { rps: 500.0 },
-            connections: ConnectionConfig {
-                max_in_flight_per_core: InFlightCap::Limit(50.try_into().unwrap()),
-                request_timeout: Some(Duration::from_secs(30)),
-                ..Default::default()
-            },
+            timeout: Some(Duration::from_secs(30)),
+            max_in_flight: InFlightCap::Limit(50.try_into().unwrap()),
             drain_timeout: Some(Duration::ZERO),
             ..config(&[addr], protocol.clone())
         });
@@ -666,7 +624,7 @@ fn the_loss_timeout_applies_to_both_kinds_of_matching() {
                 ..Default::default()
             });
             let mut config = config(&[silent], protocol);
-            config.connections.max_in_flight_per_core = InFlightCap::Limit(20.try_into().unwrap());
+            config.max_in_flight = InFlightCap::Limit(20.try_into().unwrap());
             let given_up = result_of(config).packets_given_up;
             let case = format!("{matching:?}, {loss_timeout_ms} ms: {given_up}");
             assert_eq!(given_up > 0, has_effect, "{case}");
@@ -726,10 +684,7 @@ fn a_lack_of_sockets_is_not_blamed_on_the_server() {
     let result = result_of(TestConfig {
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 200.0 },
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_millis(250)),
-            ..Default::default()
-        },
+        timeout: Some(Duration::from_millis(250)),
         ..config(
             &[addr],
             ProtocolConfig::Udp(UdpProtocolConfig {

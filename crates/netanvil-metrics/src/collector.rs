@@ -59,7 +59,7 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
     window_start: Cell<Instant>,
     /// HTTP status codes >= this threshold count as errors.
     /// 0 means only transport errors count (error field set).
-    error_status_threshold: u16,
+    error_threshold: u16,
     // Decomposed scheduling delay tracking (per-window, reset on snapshot).
     handout_lead_sum_ns: Cell<u64>,
     timer_delay_sum_ns: Cell<u64>,
@@ -79,7 +79,7 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
     /// large either.
     known_header_values: RefCell<Vec<HashSet<String>>>,
     /// Whether MD5 body checking is enabled.
-    md5_check_enabled: bool,
+    check_md5: bool,
     /// Response signal extraction configs.
     response_signal_configs: Vec<ResponseSignalConfig>,
     response_signals: RefCell<HashMap<String, SignalValues<Instant>>>,
@@ -97,30 +97,21 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
 
 impl HdrMetricsCollector {
     /// Create a new collector with no packet counter source.
-    pub fn new(
-        error_status_threshold: u16,
-        tracked_headers: Vec<String>,
-        md5_check_enabled: bool,
-    ) -> Self {
-        Self::with_signal_configs(
-            error_status_threshold,
-            tracked_headers,
-            md5_check_enabled,
-            vec![],
-        )
+    pub fn new(error_threshold: u16, tracked_headers: Vec<String>, check_md5: bool) -> Self {
+        Self::with_signal_configs(error_threshold, tracked_headers, check_md5, vec![])
     }
 
     /// Create a collector with response signal extraction (no packet source).
     pub fn with_signal_configs(
-        error_status_threshold: u16,
+        error_threshold: u16,
         tracked_headers: Vec<String>,
-        md5_check_enabled: bool,
+        check_md5: bool,
         response_signal_configs: Vec<ResponseSignalConfig>,
     ) -> Self {
         Self::with_packet_source(
-            error_status_threshold,
+            error_threshold,
             tracked_headers,
-            md5_check_enabled,
+            check_md5,
             response_signal_configs,
             NoopPacketSource,
         )
@@ -130,9 +121,9 @@ impl HdrMetricsCollector {
 impl<P: PacketCounterSource> HdrMetricsCollector<P> {
     /// Create a collector with a protocol-specific packet counter source.
     pub fn with_packet_source(
-        error_status_threshold: u16,
+        error_threshold: u16,
         tracked_headers: Vec<String>,
-        md5_check_enabled: bool,
+        check_md5: bool,
         response_signal_configs: Vec<ResponseSignalConfig>,
         packet_source: P,
     ) -> Self {
@@ -142,7 +133,7 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
             latency_overflow_count: Cell::new(0),
             counts: Cell::default(),
             window_start: Cell::new(Instant::now()),
-            error_status_threshold,
+            error_threshold,
             handout_lead_sum_ns: Cell::new(0),
             timer_delay_sum_ns: Cell::new(0),
             timer_delay_max_ns: Cell::new(0),
@@ -156,7 +147,7 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
             known_header_values: RefCell::new(vec![HashSet::new(); tracked_headers.len()]),
             tracked_headers,
             header_counts: RefCell::default(),
-            md5_check_enabled,
+            check_md5,
             response_signal_configs,
             response_signals: RefCell::default(),
             affinity_counters: None,
@@ -328,13 +319,16 @@ fn md5_matches(headers: &[(String, String)], body: &[u8]) -> bool {
 impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
     fn record(&self, result: &ExecutionResult) {
         let total_delay_ns = self.record_scheduling_delay(result);
-        let outcome = result.outcome(self.error_status_threshold);
+        let outcome = result.outcome(self.error_threshold);
         self.update_counts(|counts| {
             counts.add_outcome(outcome);
             // Traffic counts whatever came of the request, e.g. the part of a
             // response that arrived before a timeout.
             counts.bytes_sent += result.bytes_sent;
             counts.bytes_received += result.response_size;
+            if let Some(outcome) = result.timing.fast_open {
+                counts.fast_open.add(outcome);
+            }
         });
 
         // How long a failure takes says nothing about how fast the target
@@ -354,7 +348,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
         };
         self.count_header_values(headers);
         self.extract_signals(headers, result.dispatch_time + result.timing.total);
-        if self.md5_check_enabled && answered {
+        if self.check_md5 && answered {
             if let Some(body) = &result.response_body {
                 if !md5_matches(headers, body) {
                     self.update_counts(|counts| counts.md5_mismatches += 1);

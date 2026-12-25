@@ -137,12 +137,12 @@ fn test_server(
         targets: vec![format!("{scheme}://{}", server(reply))],
         duration: Duration::from_secs(secs),
         rate: RateConfig::Static { rps: RPS },
-        num_cores: 1,
+        cores: 1,
+        timeout: Some(timeout),
+        max_in_flight: InFlightCap::Unlimited,
         connections: ConnectionConfig {
             // Those of UDP are its sockets.
-            max_connections_per_core: (protocol != Protocol::Udp).then_some(10),
-            request_timeout: Some(timeout),
-            max_in_flight_per_core: InFlightCap::Unlimited,
+            max_connections: (protocol != Protocol::Udp).then_some(10),
             ..Default::default()
         },
         protocol: options,

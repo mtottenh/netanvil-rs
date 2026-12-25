@@ -24,13 +24,13 @@ use hyper::client::conn::{http1, http2, TrySendError};
 use hyper::rt::Executor;
 use hyper::{Request, Response};
 use netanvil_net::{Next, ReplyTimes, ReusePolicy, Uses};
-use netanvil_types::ExecutionError;
+use netanvil_types::{ExecutionError, FastOpen};
 
 use crate::connect::Endpoint;
 use crate::error::{self, Declined};
 use crate::lifetime::{Lifetime, CLOSE_TIMEOUT};
 use crate::progress::Progress;
-use crate::stream::{CurrentBody, HttpStream, Peer};
+use crate::stream::{CurrentBody, FastOpening, HttpStream, Peer};
 use crate::tasks::Tasks;
 
 pub(crate) type HttpRequest = Request<Full<Bytes>>;
@@ -88,6 +88,7 @@ struct Shared {
     /// Told about the body of each HTTP/1 request.
     body: Option<CurrentBody>,
     peer: Peer,
+    fast_opening: Option<Rc<FastOpening>>,
     /// Why the connection ended, if no request was told.
     failure: RefCell<Option<ExecutionError>>,
     lifetime: Rc<Lifetime>,
@@ -167,6 +168,7 @@ impl Conn {
             written: stream.written(),
             body: stream.body(),
             peer: stream.peer(),
+            fast_opening: stream.fast_opening(),
             failure: RefCell::default(),
             lifetime: Rc::default(),
             is_leaving: Cell::default(),
@@ -316,10 +318,25 @@ impl Conn {
         // A connection that ended before it saw the request knows better why
         // than the request does.
         let failure = shared.failure.take();
-        Err(SendFailure {
-            error: failure.unwrap_or_else(|| error::exchange(&e)),
-            retry,
+        // With Fast Open, it can turn out this late that the server is not there.
+        // Another connection would not get further.
+        let never_open = shared.fast_opening.as_ref().and_then(|o| o.failure());
+        Err(match never_open {
+            Some(error) => SendFailure {
+                error,
+                retry: Retry::No,
+            },
+            None => SendFailure {
+                error: failure.unwrap_or_else(|| error::exchange(&e)),
+                retry,
+            },
         })
+    }
+
+    /// What came of opening this connection with Fast Open. Told to one request
+    /// that got a response.
+    pub(crate) fn take_fast_open(&self) -> Option<FastOpen> {
+        self.users.0.fast_opening.as_ref()?.take_outcome()
     }
 
     /// The response has arrived completely.

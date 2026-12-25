@@ -47,7 +47,7 @@ fn may_have_real_time_priority() -> bool {
 fn a_test_is_not_ready_without_its_timer_thread() {
     let config = TestConfig {
         targets: vec!["http://mock.test/".into()],
-        num_cores: 1,
+        cores: 1,
         ..Default::default()
     };
     let (ready_tx, ready_rx) = flume::bounded(1);

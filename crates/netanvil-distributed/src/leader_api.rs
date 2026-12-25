@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -20,14 +20,15 @@ use netanvil_serve::{
     timestamp, About, ApiResponse, Caller, JsonBody, Permission, Refused, Route, Routes, Service,
     Who,
 };
-use netanvil_types::ControllerView;
+use netanvil_types::old_format::explain_test;
+use netanvil_types::{ControllerView, TestConfig, HIDDEN};
 use utoipa::OpenApi;
 use utoipa_scalar::Scalar;
 
 use crate::coordinator::{AgentStatus, DistributedProgressUpdate};
 use crate::leader_server;
 use crate::result_store::StoredTestResult;
-use crate::test_info::{Change, TestId, TestInfo, TestSpec, TestStatus, HIDDEN};
+use crate::test_info::{Change, TestId, TestInfo, TestStatus};
 use crate::test_queue::{CancelResult, EnqueueError, NotSent, TestQueue};
 
 /// Shared state for the leader API server.
@@ -136,11 +137,12 @@ async fn prometheus_metrics(State(state): State<Arc<LeaderApiState>>) -> impl In
 async fn create_test(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
-    JsonBody(spec): JsonBody<TestSpec>,
+    request: Request,
 ) -> Result<(Extension<About>, Json<Value>), Refused> {
-    let id = state.queue.enqueue(spec, &caller).map_err(|e| match e {
+    let config: TestConfig = JsonBody::read(request, explain_test).await?;
+    let id = state.queue.enqueue(config, &caller).map_err(|e| match e {
         EnqueueError::NotAllowed(refused) => refused,
-        EnqueueError::Invalid(e) => Refused::invalid(format!("invalid spec: {e}")),
+        EnqueueError::Invalid(e) => Refused::invalid(format!("invalid test: {e}")),
         EnqueueError::Storage(_) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     })?;
     let info = state.queue.get_info(&id);
@@ -192,8 +194,8 @@ async fn get_test(
 
     if let Some(entry) = state.queue.get_entry(&id) {
         resp["config"] = match sees_all {
-            true => serde_json::to_value(&entry.spec).unwrap_or_default(),
-            false => entry.spec.without_content(),
+            true => serde_json::to_value(&entry.config).unwrap_or_default(),
+            false => entry.config.without_content(),
         };
     }
 

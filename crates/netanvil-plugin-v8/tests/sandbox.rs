@@ -13,15 +13,15 @@ use netanvil_types::{
 };
 
 const LIMITS: PluginLimits = PluginLimits {
-    load_timeout_ms: 1000,
-    call_timeout_ms: 100,
+    load_timeout: Duration::from_millis(1000),
+    call_timeout: Duration::from_millis(100),
     memory_mb: 32,
 };
 
 /// For tests of something else than time, which may run on a busy machine.
 const PATIENT: PluginLimits = PluginLimits {
-    load_timeout_ms: 60_000,
-    call_timeout_ms: 10_000,
+    load_timeout: Duration::from_millis(60_000),
+    call_timeout: Duration::from_millis(10_000),
     memory_mb: 64,
 };
 

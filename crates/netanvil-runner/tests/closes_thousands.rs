@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use netanvil_runner::{run, Hooks};
 use netanvil_types::{
-    ConnectionConfig, ProtocolConfig, RateConfig, RedisProtocolConfig, TcpProtocolConfig,
-    TestConfig, UdpMatching, UdpProtocolConfig,
+    ProtocolConfig, RateConfig, RedisProtocolConfig, TcpProtocolConfig, TestConfig, UdpMatching,
+    UdpProtocolConfig,
 };
 
 /// One to each target, and one request each.
@@ -36,11 +36,8 @@ fn config(port: u16, protocol: ProtocolConfig) -> TestConfig {
         rate: RateConfig::Static {
             rps: CONNECTIONS.into(),
         },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(30)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(30)),
         drain_timeout: Some(DRAIN),
         control_interval: Duration::from_secs(1),
         protocol: Some(protocol),

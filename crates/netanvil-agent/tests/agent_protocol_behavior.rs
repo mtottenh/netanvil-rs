@@ -11,7 +11,7 @@ use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
 use netanvil_serve::Kind;
 use netanvil_types::{
-    ConnectionConfig, ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpProtocolConfig,
+    ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpProtocolConfig,
 };
 
 // ---------------------------------------------------------------------------
@@ -112,12 +112,9 @@ fn make_tcp_config(
         targets: vec![format!("tcp://{}", tcp_server_addr)],
         duration: Duration::from_secs(duration_secs),
         rate: RateConfig::Static { rps },
-        num_cores: 1,
-        error_status_threshold: 0,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        error_threshold: 0,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         protocol: Some(ProtocolConfig::Tcp(TcpProtocolConfig {
             mode: mode.parse().unwrap(),
@@ -193,12 +190,9 @@ fn agent_runs_tcp_sink_test() {
         targets: vec![format!("tcp://{}", tcp_server.addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 100.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        error_threshold: 0,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         protocol: Some(ProtocolConfig::Tcp(TcpProtocolConfig {
             mode: "sink".parse().unwrap(),
@@ -235,12 +229,9 @@ fn agent_runs_tcp_source_test() {
         targets: vec![format!("tcp://{}", tcp_server.addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 100.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        error_threshold: 0,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         protocol: Some(ProtocolConfig::Tcp(TcpProtocolConfig {
             mode: "source".parse().unwrap(),
@@ -276,12 +267,9 @@ fn agent_runs_udp_test() {
         targets: vec![format!("udp://{}", udp_server.addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
-        error_status_threshold: 0,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        error_threshold: 0,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         protocol: Some(ProtocolConfig::Udp(UdpProtocolConfig {
             payload: b"HELLO".to_vec(),

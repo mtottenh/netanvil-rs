@@ -3,7 +3,7 @@
 use std::time::SystemTime;
 
 use netanvil_serve::{timestamp, Permission, Who};
-pub use netanvil_types::spec::*;
+use netanvil_types::TestConfig;
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 
@@ -124,8 +124,8 @@ fn is_zero(n: &u64) -> bool {
 }
 
 /// Which plugin a test has. The same as `sha256sum` says about its file.
-pub(crate) fn plugin_sha256(spec: &TestSpec) -> Option<String> {
-    let hash = digest(&SHA256, &spec.plugin.as_ref()?.source);
+pub(crate) fn plugin_sha256(config: &TestConfig) -> Option<String> {
+    let hash = digest(&SHA256, &config.plugin.as_ref()?.source);
     Some(hash.as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 

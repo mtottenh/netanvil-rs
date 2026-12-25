@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use netanvil_core::{build_rate_controller, Clock, ControlTiming, TestClock};
+use netanvil_types::parse::format_duration;
 use netanvil_types::{LatencyPercentiles, MetricsSummary, RateConfig, RateController};
 use serde_json::{json, Value};
 
@@ -279,12 +280,13 @@ pub fn assert_between(what: &str, value: f64, low: f64, high: f64) {
 // ---------------------------------------------------------------------------
 
 pub fn secs(s: f64) -> Value {
-    serde_json::to_value(Duration::from_secs_f64(s)).unwrap()
+    format_duration(Duration::from_secs_f64(s)).into()
 }
 
 /// `Adaptive` configuration with `extra` fields merged in.
 pub fn adaptive(min: f64, max: f64, initial: f64, constraints: Value, extra: Value) -> Value {
     let mut body = json!({
+        "type": "Adaptive",
         "bounds": { "min_rps": min, "max_rps": max },
         "initial_rps": initial,
         "constraints": constraints,
@@ -292,7 +294,7 @@ pub fn adaptive(min: f64, max: f64, initial: f64, constraints: Value, extra: Val
     for (key, value) in extra.as_object().unwrap() {
         body[key] = value.clone();
     }
-    json!({ "Adaptive": body })
+    body
 }
 
 pub fn threshold(id: &str, metric: Value, limit: f64, extra: Value) -> Value {
@@ -327,10 +329,7 @@ pub fn latency_limit(limit_ms: f64, max: f64, extra: Value) -> Value {
         all[key] = value.clone();
     }
     let mut config = adaptive(10.0, max, 100.0, constraints, all);
-    config["Adaptive"]
-        .as_object_mut()
-        .unwrap()
-        .remove("initial_rps");
+    config.as_object_mut().unwrap().remove("initial_rps");
     config
 }
 
@@ -345,10 +344,7 @@ pub fn by_default(constraint: Value) -> Value {
     ]);
     let warmup = json!({ "warmup": { "rps": 100.0, "duration": secs(10.0) } });
     let mut config = adaptive(10.0, 10_000.0, 100.0, constraints, warmup);
-    config["Adaptive"]
-        .as_object_mut()
-        .unwrap()
-        .remove("initial_rps");
+    config.as_object_mut().unwrap().remove("initial_rps");
     config
 }
 

@@ -164,33 +164,31 @@ rate mode or in combination with others are errors.
 
 A file for *--rate-config* holds the whole configuration of adaptive mode. This
 one keeps the p99 latency below three times what it is during the warmup, and the
-error rate below 1%. Durations are objects with seconds and nanoseconds, and
-metrics have the names _LatencyP50_, _LatencyP90_, _LatencyP99_, _ErrorRate_,
+error rate below 1%. Durations are text such as _"10s"_, and metrics have the names _LatencyP50_, _LatencyP90_, _LatencyP99_, _ErrorRate_,
 _ThroughputSend_, _ThroughputRecv_, _TimeoutFraction_ and
 _InFlightDropFraction_.
 
 ; json: RateConfig
 	```
 	{
-	  "Adaptive": {
-	    "bounds": { "min_rps": 10, "max_rps": 20000 },
-	    "warmup": { "rps": 100, "duration": { "secs": 10, "nanos": 0 } },
-	    "constraints": [
-	      {
-	        "type": "Threshold",
-	        "id": "latency",
-	        "metric": "LatencyP99",
-	        "threshold_from_baseline": { "multiplier": 3.0 },
-	        "persistence": 2
-	      },
-	      {
-	        "type": "Threshold",
-	        "id": "errors",
-	        "metric": "ErrorRate",
-	        "threshold": 1.0
-	      }
-	    ]
-	  }
+	  "type": "Adaptive",
+	  "bounds": { "min_rps": 10, "max_rps": 20000 },
+	  "warmup": { "rps": 100, "duration": "10s" },
+	  "constraints": [
+	    {
+	      "type": "Threshold",
+	      "id": "latency",
+	      "metric": "LatencyP99",
+	      "threshold_from_baseline": { "multiplier": 3.0 },
+	      "persistence": 2
+	    },
+	    {
+	      "type": "Threshold",
+	      "id": "errors",
+	      "metric": "ErrorRate",
+	      "threshold": 1.0
+	    }
+	  ]
 	}
 	```
 
@@ -276,6 +274,9 @@ Gains therefore depend neither on the unit of the metric nor on the rate:
 - _ki_ is per second. With 0.005, a metric 10% below the target raises the rate by
   0.05% every second. It must not be zero.
 - _kd_ is in seconds. 0 is a good choice for most metrics, which are noisy.
+
+In JSON, for *--rate-config* or a submitted test, their names have the units:
+_"gains": {"kp": 0.05, "ki_per_s": 0.005, "kd_s": 0}_.
 
 Without better knowledge, use _kp_ = 0.05 and _ki_ = 0.005. They are steady for
 the latency of an overloaded queue, which is hard to control: at its capacity, a

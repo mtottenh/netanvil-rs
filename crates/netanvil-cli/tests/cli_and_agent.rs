@@ -273,7 +273,7 @@ fn udp_options_reach_the_executor_directly_and_on_agents() {
                 rate: RateConfig::Static { rps: 100.0 },
                 duration: Duration::from_secs(1),
                 drain_timeout: Some(Duration::ZERO),
-                num_cores: 1,
+                cores: 1,
                 protocol: Some(ProtocolConfig::Udp(options)),
                 ..Default::default()
             },
@@ -439,7 +439,7 @@ fn arguments_mean_the_same_as_the_configuration_of_an_agent() {
             targets: vec![format!("http://{}/p", by_agent.addr)],
             rate: RateConfig::Static { rps: 20.0 },
             duration: Duration::from_secs(2),
-            num_cores: 1,
+            cores: 1,
             ..config
         };
         run_on_agent(&agent, &config);
@@ -616,8 +616,8 @@ fn the_agent_command_sets_the_largest_limits_for_plugins() {
     ];
     for (changed, value, expected) in [
         (0, "51", "50 MiB"),
-        (1, "4s", "3000 ms"),
-        (2, "301ms", "300 ms"),
+        (1, "4s", "at most 3s"),
+        (2, "301ms", "at most 0.3s"),
     ] {
         let mut limits = within;
         limits[changed][1] = value;

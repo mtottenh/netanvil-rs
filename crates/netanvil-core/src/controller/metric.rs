@@ -46,6 +46,33 @@ struct Failures {
     evidence: Evidence,
     /// Requests without service, to tell whether they are the majority.
     majority: Evidence,
+    /// Why the value that was read last is infinite, if it is.
+    unknown: Option<Unknown>,
+}
+
+/// The value of a percentile is not known, only that it is beyond any limit,
+/// because too many requests got no answer.
+#[derive(Clone, Copy)]
+pub enum Unknown {
+    /// This window has such requests.
+    Now,
+    /// Only earlier windows have, and too few requests have ended since to know
+    /// whether that goes on.
+    Recently,
+    /// Only earlier windows have, and so many requests were answered since that it
+    /// cannot have gone on. This is the value without the earlier windows.
+    Before(Option<f64>),
+}
+
+/// Whether too many requests fail, from the best answer to the worst.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Exceeds {
+    No,
+    /// They did, and as many as now would hardly have succeeded if they still did.
+    Before,
+    /// They did, and it need not be over.
+    Recently,
+    Now,
 }
 
 impl Failures {
@@ -83,6 +110,11 @@ impl MetricSource {
     /// Somebody else decides on the rate from now on.
     pub fn pause(&mut self) {
         self.wrong_way.pause();
+    }
+
+    /// Why the value that was read last is infinite, if it is.
+    pub fn unknown(&self) -> Option<Unknown> {
+        self.failures.unknown
     }
 
     /// The rate was reduced: failures counted so far belong to the old rate.
@@ -262,7 +294,15 @@ fn latency_ms(
     let answered = s.total_requests.saturating_sub(s.total_errors);
     let involved = |requests: u64| requests.saturating_sub(s.not_issued_count);
     let exceeds = |evidence: &mut Evidence, failed: u64, total: u64, limit: f64| {
-        total > 0 && evidence.judge(ctx.now, failed as f64, total as f64, limit) > limit
+        if total == 0 || evidence.judge(ctx.now, failed as f64, total as f64, limit) <= limit {
+            Exceeds::No
+        } else if failed > 0 {
+            Exceeds::Now
+        } else if evidence.is_over(limit) {
+            Exceeds::Before
+        } else {
+            Exceeds::Recently
+        }
     };
     // Both keep their history up to date.
     let most = exceeds(
@@ -278,10 +318,17 @@ fn latency_ms(
         // Exactly as many as this are allowed, however it is rounded.
         1.0 - quantile + 1e-12,
     );
-    if most || tail {
-        return Some(f64::INFINITY);
+    let of_window = of_all_ns.map(|ns| ns as f64 / 1e6);
+    failures.unknown = match most.max(tail) {
+        Exceeds::No => None,
+        Exceeds::Before => Some(Unknown::Before(of_window)),
+        Exceeds::Recently => Some(Unknown::Recently),
+        Exceeds::Now => Some(Unknown::Now),
+    };
+    match failures.unknown {
+        None => of_window,
+        Some(_) => Some(f64::INFINITY),
     }
-    of_all_ns.map(|ns| ns as f64 / 1e6)
 }
 
 #[cfg(test)]

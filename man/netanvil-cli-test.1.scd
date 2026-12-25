@@ -246,7 +246,7 @@ protocol than that of the target, unless it is given with its default value.
 *--api-port* _PORT_
 	Enable the HTTP control API on this port, on all interfaces. Allows
 	mid-test rate changes, target updates, and live metrics polling via curl.
-	See _/docs_ on that port for the endpoints.
+	See *CONTROL API* for the endpoints.
 	It needs a certificate, _server.crt_ with the key _server.key_, and so do its
 	clients: an _operator_ can do everything, others can only send a _signal_ or
 	read _metrics_. The command *netanvil-cli certs init* makes all that is
@@ -299,6 +299,31 @@ protocol than that of the target, unless it is given with its default value.
 	Record per-tick controller decisions to a JSONL file (adaptive mode
 	only). See *netanvil-rate-control*(7). If it cannot be written
 	completely, the command ends with status 1.
+
+# CONTROL API
+
+With *--api-port*, the test answers to:
+
+- *GET /status* -- the state of the test and its most important numbers. The state is
+  _running_, or _draining_ while the test waits for its last requests.
+- *GET /metrics* -- all numbers as JSON, as of the latest control interval.
+- *GET /metrics/prometheus* -- the same for Prometheus.
+- *PUT /hold* -- hold the rate, for example _{"rps": 500}_. 0 pauses the load.
+  *PUT /rate* is an older name.
+- *DELETE /hold* -- leave the rate to the controller again.
+- *GET /controller* -- the rate controller, with the _editable_actions_ that it knows.
+- *PUT /controller* -- change it, see *netanvil-rate-control*(7).
+- *PUT /signal* -- give it an external signal, for example
+  _{"name": "load", "value": 0.7}_.
+- *PUT /targets* -- replace all targets, for example _{"targets": ["http://b:8080/"]}_.
+- *PUT /headers* -- replace all headers, for example _{"headers": [["X-Load", "1"]]}_.
+- *POST /stop* -- end the test, see *--api-port*.
+- *GET /docs* -- a page for the browser about all of this, with the fields of most
+  bodies and answers.
+
+A request that is refused is answered with _{"ok": false, "error": "..."}_. The status
+is 400 if the body is wrong, 403 if the certificate is not for this, and 409 if the test
+has not started yet or sends no more requests.
 
 # SIGNALS
 

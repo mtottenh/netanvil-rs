@@ -1,6 +1,6 @@
 # Simulated clients with sessions
 
-**Status:** design for decision, based on `main` at `8c771d2`. Nothing of it is built. *Measured*
+**Status:** design for decision, based on `main` at `13934eb`. Nothing of it is built. *Measured*
 figures come from a prototype outside the repository, *simulated* ones from small models. A second
 design, made without sight of this one, came to the same clock, queue and first language. It
 differs mainly in decisions 2 and 6.

@@ -396,6 +396,37 @@ fn a_test_without_an_owner_is_for_operators() {
     assert_eq!(cancelled, Ok(CancelResult::Cancelled));
 }
 
+/// Once there is a list of users, a name can be free again and belong to somebody else.
+#[test]
+fn the_id_of_a_user_says_whose_test_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let ann = |user: Option<&str>| {
+        let ann = caller(Kind::Submitter, "ann");
+        match user {
+            Some(id) => ann.of_user(id),
+            None => ann,
+        }
+    };
+    for owner in [None, Some("1"), Some("2")] {
+        let id = open(dir.path()).enqueue(endless(), &ann(owner)).unwrap();
+        // The same after a restart.
+        let queue = open(dir.path());
+        for other in [None, Some("1"), Some("2")] {
+            let other = ann(other);
+            let is_owner = other.who().user.as_deref() == owner;
+            let needed = queue.get_info(&id).unwrap().needs(other.who());
+            assert_eq!(needed == Permission::ControlOwnTests, is_owner);
+            if !is_owner {
+                let error = queue.cancel(&id, &other).unwrap_err().error;
+                let start = "an earlier user called ann has submitted this test: to change and \
+                             stop all tests";
+                assert!(error.starts_with(start), "{error}");
+            }
+        }
+        assert_eq!(queue.cancel(&id, &ann(owner)), Ok(CancelResult::Cancelled));
+    }
+}
+
 #[test]
 fn a_restarted_leader_knows_whose_tests_are_waiting() {
     let dir = tempfile::tempdir().unwrap();

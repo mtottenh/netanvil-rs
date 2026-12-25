@@ -708,7 +708,15 @@ impl QueueInner {
             return Ok(());
         };
         by.require(info.needs(by.who())).map_err(|refused| {
+            let by = by.who();
             let whose = match &info.submitted_by {
+                // Maybe before there was a list of users.
+                Some(who) if who.name == by.name && !who.is(by) => {
+                    format!(
+                        "an earlier user called {} has submitted this test",
+                        who.name
+                    )
+                }
                 Some(who) => format!("{} has submitted this test", who.name),
                 None => "this test belongs to nobody".into(),
             };

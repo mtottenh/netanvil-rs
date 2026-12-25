@@ -12,8 +12,8 @@ duration without the pauses: a stall of the server hits a far larger share of th
 the requests. A prototype held 100,000 active sessions in Lua, and later steps started as
 punctually as the first ones. With the visit of section 4 in Lua, one worker is on time up to
 about 8,000 requests per second, or 6,000 if each visit opens its own connection, and 2,000 with
-TLS. With own connections, an agent also runs out of ports at about 25,000 visits at once for each
-address of the target.
+TLS. With own connections, ports also limit an agent to about 25,000 visits at once for each
+address of the target, or fewer with some servers.
 
 ## Decisions for you
 
@@ -51,8 +51,8 @@ one stop of 2 s.
 | Late sessions; p99 of the wait, usually 1 s | 4.8 %; 24.5 s | **4.8 %; 2.97 s** | 1.7 %; 2.97 s |
 
 - With every step on schedule, a client asks for page 2 before page 1 is there, and one stall is
-  counted up to 20 times. In the closed loop (a fixed number of users) nobody new arrives while
-  the server stands still.
+  counted up to 20 times. In the closed loop (a fixed number of users) nobody new arrives in the
+  stall.
 - In the recommended model, a stall hits each client only once, unless it uses `every`. So few
   requests show it, but the share of the sessions is 20 times as high. In a long test no
   percentile shows a short stall. So the report also says how many sessions waited at the same
@@ -72,13 +72,13 @@ than the p90 of the durations: the load had not settled then.
 
 **Sessions without an end** are no failures, but they do not vanish from the percentiles either. A
 session counts as longer than all others if it was cut off, if it gave up because an answer never
-came, or if it was refused because too many were active. The tool cannot know whether the server
-was too slow then or the limit too low, so it assumes the worse, as criteria do with requests
-today. A percentile that falls among them is shown as `> 41 s`, the least that it can be, and a
-limit on it is not met. One exception: who was cut off in a pause was not waiting, and counts with
-the *wait* so far. Sessions that gave up after an error response are left out, as failed requests
-are, and have their own line. So are starts dropped because the worker was behind. If more than
-half gave up, no limit is met.
+came, or if there was no place for it (section 2). The tool cannot know whether the server was too
+slow then or the limit too low, so it assumes the worse, as criteria do with requests today.
+Unlike today, the percentiles below rise, too. A percentile that falls among them is shown as `>
+41 s`, the least that it can be, and a limit on it is not met. One exception: who was cut off in a
+pause was not waiting, and counts with the *wait* so far. Sessions that gave up after an error
+response are left out, as failed requests are, and have their own line. So are starts dropped
+because the worker was behind. If more than half gave up, no limit is met.
 
 **A step that fails** ends the session, as nobody buys without a login. It counts as "gave up at"
 this step. A request can say `on_failure = "continue"` or `retry = 2`; each attempt is a request
@@ -91,16 +91,16 @@ of its step. The report shows how many sessions got to each step, and so a chang
 | `--session-rate` | New. Sessions that start per second, by all agents together. Also the unit of `--steps` and hold; at 0, active sessions go on. The control API gets a field of its own and refuses `rps` |
 | `--rps`, `--max-requests` | Refused, as the script decides how many requests a session sends. The message names the option to use |
 | `--max-sessions` | New. As exact in a cluster as `--max-requests` today: a start asks the `SendPermit`, step 4 does not |
-| `--max-active-sessions` | New, for each agent. By default the least of what memory, open files, ports and a file of users allow, at most 100,000. Printed at the start; more is refused |
+| `--max-active-sessions` | New, for each agent. By default the least of what memory, open files, ports and a file of users allow, at most 100,000. Printed at the start. A larger value is refused before the test |
 | Criteria | `rps` stays completed requests per second. New are `session-rate`, `session-wait-pN`, `session-duration-pN`, counts such as `finished-sessions`, and for a step `step.buy.latency-p99` or `step.buy.error-rate` |
 | Prometheus | `netanvil_target_session_rate` replaces `netanvil_target_rps`; `netanvil_request_rate` stays; a label for steps |
 
 **A session is refused at the door, not inside.** Only a start is dropped for reasons of the tool:
-because too many sessions are active, or the worker is behind. The report calls them "not started"
-and names the cause. While the limit on active sessions holds, the test is a closed loop, and the
-report says so. A step is never dropped, not even the first. At the in-flight limit (4,096 for
-each worker by default) it waits for a place, up to the request timeout, and this time counts. As
-today, a full limit is a sign that the server does not answer.
+because there is no place (too many active sessions, or no free user or port on this worker), or
+because the worker is behind. The report calls them "not started" and names the cause. While there
+is no place, the test is a closed loop, and the report says so. A step is never dropped, not even
+the first. At the in-flight limit (4,096 for each worker by default) it waits for its turn, up to
+the request timeout, and this time counts.
 
 **Controllers.** I ran today's controllers in their simulator, with sessions of 35 s between the
 rate and the server (a limit of 50 ms on the p99, 10 minutes, the worst of 5 runs). The rate rose
@@ -230,7 +230,7 @@ else here needs a new one.
 | Identity | Sequence × all workers + index of the worker: unique in a cluster, and the value of `session_id` |
 | Randomness | A stream per session, from the seed and its number. Without `--seed` the tool picks one and prints it, so every test can be repeated, and agents differ |
 | Users from a file | Worker *i* of *n* has the rows *i*, *i + n*, … A session takes one at its start and gives it back at its end, so no user is active twice (an option allows it). Without a free one, the session is not started. So the file needs more rows than active sessions: *simulated*, 1,200 for 800 on 64 workers |
-| A lost agent | Without a lease it starts no steps, so it has stopped before the leader gives it up. If it cannot be reached again by the end, only its last report is known. The sessions that were active then are counted as lost, and left out of the percentiles. One request timeout later, the other agents get its users |
+| A lost agent | Without a lease it starts no steps, so it has stopped before the leader gives it up. If it cannot be reached again by the end, only its last report is known. Either way, the sessions that were active are counted as lost, and left out of the percentiles. One request timeout later, the other agents get its users |
 | Secrets | A value of that file is an object that prints as `[hidden]`, and that a request can use. Only `reveal()` gives its text. Results and the event log name the session and the row. The users, the file with steps and the script are hidden from everybody who may only look at a test, the names of steps are not. An agent gets only its own rows. A leader-server does not store them, like private keys today: after a restart, the test has to be submitted again |
 | Cookies | A small jar of our own per session, on by default: domain, path, `Secure`, expiry (RFC 6265). `cookie_store` needs three maps for each. Of two `Set-Cookie` headers, Lua and Rhai get only the last today; sessions get both |
 | Targets | Sessions take several `--url` in turns and stay with theirs. Paths such as `/login` belong to it |
@@ -247,13 +247,14 @@ works inside the session, and `--max-connections` is refused.
 - *TLS:* clients share no tickets, so each makes a full handshake: 0.9 ms of the tool's CPU time
   today, and 0.4 ms if it offers X25519 first, as from stage 2 on (*measured*; section 8).
 - *Ports:* 28,232 for each pair of a source address and an address of the target. If the kernel
-  picks them, a port rests for 60 s after the tool has closed the connection, so only 297 visits
-  of 35 s can start per second. And once half of them are in use, each search stops the worker for
-  about 1 ms. **So the tool picks them itself** (`bind` with `SO_REUSEADDR`). It then gets resting
-  ports, too, if the server uses TCP timestamps, as Linux does. *Measured* on one worker: 540
-  visits of 35 s per second, 18,900 at once, no errors, 1 % late. As other programs cannot use
-  such a port, a tenth stays free. More takes targets, agents, source addresses (stage 4), or the
-  shared pool.
+  picks them, each rests for 60 s after use, so only 297 visits of 35 s can start per second. And
+  once half of them are in use, each search stops the worker for about 1 ms. **So the tool picks
+  them itself** (`bind` with `SO_REUSEADDR`). It can then use its resting ports again if the
+  server has TCP timestamps, as Linux does; the first connection shows that. Otherwise about 270
+  such visits can start per second. As other programs cannot use these ports, a tenth stays free,
+  which leaves about 25,000 visits at once (calculated). *Measured* on one worker: 540 visits per
+  second, 18,900 at once, no errors, 1 % of the requests over 1 ms late. More takes targets,
+  agents, source addresses (stage 4), or the shared pool.
 
 ## 6. Fast, slow and distant clients
 
@@ -327,8 +328,7 @@ active.
 | A visit in Rust, 20,000 (6 runs) | 9 µs; 0.31 ms | 7 µs; 0.29 ms | 120 MiB |
 | Plain requests, 20,000 (2 runs) | 3 µs; 0.19 ms | | 45 MiB |
 
-- **Later steps are as punctual as the first ones** of the same test. Plain requests are even more
-  punctual.
+- **Later steps are as punctual as the first ones** of the same test.
 - In 5 of the 17 runs with the simpler script, the p99 of a worker was over 3 ms, once 203 ms. Of
   8 stops of more than 40 ms that I looked into, one of them in Rust, the host explains 4. The
   others are open.
@@ -343,7 +343,7 @@ per second). TLS is with X25519 first. Plain requests at 20,000: < 1 % (0/5).
 | Requests per second | 2,000 | 4,000 | 6,000 | 8,000 | 12,000 | 16,000 | 20,000 |
 |---|---|---|---|---|---|---|---|
 | **Lua, visit of section 4** | | | < 1 % (0/5) | < 1 % (1/15) | 2 % (4/10) | 76 % (5/5) | |
-| – own connections | | 1 % (2/5) | 3 % (1/5) | 35 % (5/5) | | | |
+| – own connections | | < 1 % (2/10) | 1 % (1/8) | 35 % (5/5) | | | |
 | – and with TLS | 2 % (1/10) | 90 % (10/10) | | | | | |
 | **A visit in Rust** | | | | | < 1 % (0/5) | < 1 % (0/5) | 1 % (2/15) |
 | – own connections | | | | 1 % (1/5) | 1 % (0/5) | 69 % (5/5) | |
@@ -358,7 +358,7 @@ per second). TLS is with X25519 first. Plain requests at 20,000: < 1 % (0/5).
 - **The allocator of the C library** (glibc) stopped a worker for 240 ms to tidy up its "fast
   bins", in 3 of 3 runs of a small benchmark, and for 3 ms at most without them. So sessions
   switch them off, as all other tests here did.
-- None of 113 million requests, from 22 million sessions, had a wrong token.
+- None of 113 million requests, from 23 million sessions, had a wrong token.
 - **Without sessions the speed is the same:** 62,700 requests per second against 62,400 before the
   change, ten pairs in turns. A difference of less than 10 % would not show.
 - With a stall of 2 s, all sessions started: 1,693 active at most, 1,271 at the end (calculated:
@@ -384,6 +384,6 @@ Stage 2 brings proofs 1 to 7 of the brief: 2 also as a closed loop, 3 within 5 %
 errors and both kinds of stop, 5 against the first steps of the same test. Stage 3 adds a lost
 agent, and the link against delayed packets.
 
-**Not tested so far:** a real network, HTTP/2, cookies, users from a file, agents, JavaScript,
-more than 19,000 own connections or 100,000 sessions, more cores, and inside the engine the model
-of the link (and its cost), a closed loop and Lua 5.4.
+**Not tested so far:** a real network (with firewalls or NAT), IPv6, HTTP/2, cookies, users from a
+file, agents, JavaScript, more than 19,000 own connections or 100,000 sessions, more cores, and
+inside the engine the model of the link (and its cost), a closed loop and Lua 5.4.

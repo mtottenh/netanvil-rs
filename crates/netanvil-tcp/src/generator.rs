@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use bytes::Bytes;
 use netanvil_sampling::{SampleOutput, Sampler};
 use netanvil_types::distribution::ValueDistribution;
-use netanvil_types::target::Targets;
+use netanvil_types::target::{TargetChanges, Targets};
 use netanvil_types::{GenerateError, RequestContext, RequestGenerator, TcpProtocolConfig};
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
@@ -142,5 +142,9 @@ impl RequestGenerator for SimpleTcpGenerator {
             self.targets = targets.addrs().to_vec();
             self.index = 0;
         }
+    }
+
+    fn target_changes(&self) -> TargetChanges {
+        TargetChanges::Taken
     }
 }

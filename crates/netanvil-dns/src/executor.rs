@@ -44,6 +44,8 @@ pub struct DnsConfig {
     pub loss_timeout: Duration,
     /// Local address to send from.
     pub source_addr: Option<IpAddr>,
+    /// Put the content of responses into the results. Costs a copy of each.
+    pub keep_response_bodies: bool,
 }
 
 impl Default for DnsConfig {
@@ -55,6 +57,7 @@ impl Default for DnsConfig {
             max_sockets: DEFAULT_MAX_SOCKETS,
             loss_timeout: UdpProtocolConfig::default().loss_timeout,
             source_addr: None,
+            keep_response_bodies: false,
         }
     }
 }
@@ -251,6 +254,10 @@ impl DnsExecutor {
                     give_up.answered();
                     attempt.first_byte();
                     attempt.received(len as u64);
+                    // A truncated one is not the response.
+                    if self.config.keep_response_bodies && !response.truncated {
+                        attempt.body(buf[..len].to_vec());
+                    }
                     self.receive_buffers.give(buf);
                     return Ok((response, query, lease));
                 }
@@ -293,7 +300,11 @@ impl DnsExecutor {
             reader.take(&mut stream, len.into()).await
         };
         let response = response.await.map_err(|e| classify_io("read", e))?;
-        wire::check_response(query, &response)
+        let checked = wire::check_response(query, &response)?;
+        if self.config.keep_response_bodies {
+            attempt.body(response);
+        }
+        Ok(checked)
     }
 }
 

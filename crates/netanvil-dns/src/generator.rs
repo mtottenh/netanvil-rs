@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 
 use netanvil_types::dns_spec::{DnsQueryType, DnsRequestSpec};
-use netanvil_types::target::Targets;
+use netanvil_types::target::{TargetChanges, Targets};
 use netanvil_types::{GenerateError, RequestContext, RequestGenerator};
 
 /// Generates DNS queries cycling through servers and domains.
@@ -64,6 +64,10 @@ impl RequestGenerator for SimpleDnsGenerator {
             self.index = 0;
         }
     }
+
+    fn target_changes(&self) -> TargetChanges {
+        TargetChanges::Taken
+    }
 }
 
 fn lcm(a: usize, b: usize) -> usize {
@@ -77,6 +81,7 @@ fn lcm(a: usize, b: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_types::Protocol;
     use std::collections::HashSet;
     use std::time::Instant;
 
@@ -113,5 +118,17 @@ mod tests {
             }
             assert_eq!(pairs.len(), usize::from(servers * domains));
         }
+    }
+
+    #[test]
+    fn new_servers_are_taken() {
+        let server = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let domains = vec!["d.test".into()];
+        let mut generator =
+            SimpleDnsGenerator::new(vec![server(1)], domains, DnsQueryType::A, true);
+        assert!(generator.target_changes().check().is_ok());
+        let new = vec!["127.0.0.1:2".into()];
+        generator.update_targets(Targets::resolve(new, Protocol::Dns).unwrap());
+        assert_eq!(generator.generate(&context()).unwrap().server, server(2));
     }
 }

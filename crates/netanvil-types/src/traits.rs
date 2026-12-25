@@ -5,7 +5,7 @@ use crate::controller::{ControllerInfo, ControllerType};
 use crate::counts::Counts;
 use crate::metrics::{MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision};
 use crate::request::{ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext};
-use crate::target::Targets;
+use crate::target::{TargetChanges, Targets};
 
 // ---------------------------------------------------------------------------
 // Hot-path traits: per-core, !Send, called at high frequency.
@@ -83,15 +83,32 @@ pub trait RequestGenerator {
 
     /// Whether this generator wants response callbacks via `on_response`.
     ///
-    /// When false (default), zero overhead — no channel created, no results cloned.
-    /// When true, the I/O worker channels completed `ExecutionResult`s back to
-    /// the main loop and delivers them before each `generate()` call.
+    /// When false (default), zero overhead — no queue created, no results cloned.
+    /// When true, the I/O worker queues completed `ExecutionResult`s and delivers
+    /// them before each `generate()` call. The queue is limited in number and in
+    /// bytes; what does not fit is dropped.
     fn wants_responses(&self) -> bool {
         false
     }
 
+    /// Whether `on_response` looks at the `response_body` of the results.
+    ///
+    /// When false (default), executors need not keep the bodies.
+    fn wants_response_bodies(&self) -> bool {
+        false
+    }
+
     /// Replace the targets mid-test. Default: no-op.
+    ///
+    /// A generator that implements this has to say so in
+    /// [`target_changes`](Self::target_changes), or it is never called.
     fn update_targets(&mut self, _targets: Targets) {}
+
+    /// Whether [`update_targets`](Self::update_targets) has an effect. One
+    /// generator is asked before the test starts, for all of them.
+    fn target_changes(&self) -> TargetChanges {
+        TargetChanges::Refused("the generator of this test does not take new targets")
+    }
 }
 
 /// Modifies requests before execution.
@@ -247,8 +264,14 @@ impl<G: RequestGenerator + ?Sized> RequestGenerator for Box<G> {
     fn wants_responses(&self) -> bool {
         (**self).wants_responses()
     }
+    fn wants_response_bodies(&self) -> bool {
+        (**self).wants_response_bodies()
+    }
     fn update_targets(&mut self, targets: Targets) {
         (**self).update_targets(targets)
+    }
+    fn target_changes(&self) -> TargetChanges {
+        (**self).target_changes()
     }
 }
 
@@ -421,5 +444,38 @@ pub trait RateController {
             action,
             self.controller_info().controller_type
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HttpRequestSpec;
+
+    struct Asks(bool);
+
+    impl RequestGenerator for Asks {
+        type Spec = HttpRequestSpec;
+        fn generate(&mut self, _context: &RequestContext) -> Result<Self::Spec, GenerateError> {
+            unreachable!()
+        }
+        fn wants_responses(&self) -> bool {
+            true
+        }
+        fn wants_response_bodies(&self) -> bool {
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_boxed_generator_asks_for_the_same() {
+        fn asks(generator: impl RequestGenerator) -> [bool; 2] {
+            let bodies = generator.wants_response_bodies();
+            [generator.wants_responses(), bodies]
+        }
+        for bodies in [false, true] {
+            let boxed: Box<dyn RequestGenerator<Spec = HttpRequestSpec>> = Box::new(Asks(bodies));
+            assert_eq!(asks(boxed), [true, bodies]);
+        }
     }
 }

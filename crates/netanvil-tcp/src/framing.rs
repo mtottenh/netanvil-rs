@@ -3,7 +3,8 @@
 //! The write side is synchronous and refuses payloads the framing cannot
 //! represent: a truncated length or an embedded delimiter would make the peer
 //! see different messages from the ones being measured. The read side only
-//! determines how long a response is; its content is discarded.
+//! determines how long a response is; its content is discarded unless the caller
+//! collects it.
 
 use std::cell::RefCell;
 use std::io;
@@ -117,17 +118,22 @@ fn unsupported_width(width: u8) -> ExecutionError {
 /// `sent` is the number of bytes written, which is what a raw echo returns.
 /// `max_bytes` limits responses whose size the server decides. Bytes beyond
 /// the response stay in `reader`.
+///
+/// `body` gets to see the response in parts, without what the framing adds:
+/// neither length prefix nor delimiter. Padding to a fixed size cannot be told
+/// from the content.
 pub async fn read_framed<S: AsyncRead>(
     stream: &mut S,
     reader: &mut StreamReader,
     framing: &TcpFraming,
     sent: usize,
     max_bytes: usize,
+    body: impl FnMut(&[u8]),
 ) -> io::Result<()> {
     match framing {
-        TcpFraming::Raw => reader.skip(stream, sent, |_| ()).await,
+        TcpFraming::Raw => reader.skip(stream, sent, body).await,
         TcpFraming::Delimiter(delimiter) => {
-            let skip = reader.skip_until(stream, delimiter, max_bytes);
+            let skip = reader.skip_until(stream, delimiter, max_bytes, body);
             skip.await.map_err(|e| match e.kind() {
                 io::ErrorKind::InvalidData => io::Error::new(
                     e.kind(),
@@ -150,9 +156,9 @@ pub async fn read_framed<S: AsyncRead>(
                     ),
                 ));
             }
-            reader.skip(stream, len, |_| ()).await
+            reader.skip(stream, len, body).await
         }
-        TcpFraming::FixedSize(size) => reader.skip(stream, *size, |_| ()).await,
+        TcpFraming::FixedSize(size) => reader.skip(stream, *size, body).await,
     }
 }
 
@@ -294,8 +300,12 @@ mod tests {
         let mut stream = &b"\0\x05helloNEXT"[..];
         let mut reader = StreamReader::new();
         let framing = TcpFraming::LengthPrefixed { width: 2 };
-        let read = read_framed(&mut stream, &mut reader, &framing, 0, 100);
+        let mut body = Vec::new();
+        let read = read_framed(&mut stream, &mut reader, &framing, 0, 100, |part| {
+            body.extend_from_slice(part)
+        });
         read.await.unwrap();
+        assert_eq!(body, b"hello");
         assert_eq!(reader.buffered(), b"NEXT");
     }
 
@@ -304,7 +314,7 @@ mod tests {
         let mut stream = &b"\xff\xff\xff\xff"[..];
         let framing = TcpFraming::LengthPrefixed { width: 4 };
         let mut reader = StreamReader::new();
-        let e = read_framed(&mut stream, &mut reader, &framing, 0, 100).await;
+        let e = read_framed(&mut stream, &mut reader, &framing, 0, 100, |_| ()).await;
         assert_eq!(e.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }

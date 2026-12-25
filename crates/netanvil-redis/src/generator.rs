@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 
 use bytes::Bytes;
 use netanvil_types::redis_spec::RedisRequestSpec;
-use netanvil_types::target::Targets;
+use netanvil_types::target::{TargetChanges, Targets};
 use netanvil_types::{GenerateError, RequestContext, RequestGenerator};
 
 /// Generates identical Redis commands, cycling through targets round-robin.
@@ -47,5 +47,9 @@ impl RequestGenerator for SimpleRedisGenerator {
             self.targets = targets.addrs().to_vec();
             self.index = 0;
         }
+    }
+
+    fn target_changes(&self) -> TargetChanges {
+        TargetChanges::Taken
     }
 }

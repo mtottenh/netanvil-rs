@@ -269,6 +269,22 @@ mod tests {
     }
 
     #[compio::test]
+    async fn only_a_lack_of_ports_is_a_reason_to_try_others() {
+        // This one does not listen, but nobody else can get its port.
+        let server = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        server.bind(&addr("127.0.0.1:0").into()).unwrap();
+        let server = std::net::TcpListener::from(server);
+        let Some((socket, target)) = socket_to(&server) else {
+            return;
+        };
+        let choices = [1, 2, 3, 4].map(|first| first..=u16::MAX);
+        let result = connect_from(Some(choices), &socket, target).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+        // Those of the first attempt.
+        assert_eq!(local_ports::allowed(&socket).unwrap(), Some(1..=u16::MAX));
+    }
+
+    #[compio::test]
     async fn the_choice_of_somebody_else_stays() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let Some((socket, target)) = socket_to(&listener) else {

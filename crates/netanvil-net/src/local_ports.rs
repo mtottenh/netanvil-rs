@@ -22,13 +22,17 @@ pub(crate) type Ports = RangeInclusive<u16>;
 const IP_LOCAL_PORT_RANGE: libc::c_int = 51;
 
 /// From one pair of ports to the next. This is a prime above the number of
-/// pairs, so each has its turn once in a round. It also spreads those in use over
-/// the whole range. So there are free ones everywhere until nearly all are in
-/// use, also right after a test that has used many.
+/// pairs, so each has its turn once in a round. With the default range and the one
+/// that netanvil-cli(1) recommends, it also spreads the ports in use. So there are
+/// free ones everywhere until nearly all are in use, also right after a test that
+/// has used many. With others, such as 20000 to 65335, pairs side by side can follow
+/// each other. After such a test, the kernel may then have to choose from all ports,
+/// as it would on its own.
 const STEP: u64 = 45_337;
 
 /// How many connections were opened to each target, as each has all ports to
-/// itself. If there are very many targets, some share a counter.
+/// itself. Some targets may share a counter. That does no harm: each then skips
+/// the turns of the others.
 ///
 /// The cores share the ports, so they share this as well. They only use it to
 /// open a connection, which locks tables in the kernel anyway.
@@ -75,7 +79,10 @@ fn choices_of(n: u64, range: &Ports) -> [Ports; 4] {
 }
 
 fn system_range() -> Option<Ports> {
-    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok()?;
+    parse_range(&std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok()?)
+}
+
+fn parse_range(range: &str) -> Option<Ports> {
     let mut ends = range.split_whitespace().map(|port| port.parse().ok());
     let (first, last) = (ends.next()??, ends.next()??);
     // With a single port, there is nothing to choose from.
@@ -126,6 +133,8 @@ pub(crate) fn allowed(socket: &impl AsRawFd) -> io::Result<Option<Ports>> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     /// The default, the one that netanvil-cli(1) recommends, and unusual ones.
@@ -143,6 +152,15 @@ mod tests {
     fn nothing_changes_if_the_kernel_cannot_be_told() {
         let (socket, _other) = std::os::unix::net::UnixStream::pair().unwrap();
         assert_eq!(choices(&socket, "127.0.0.1:9".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn a_single_port_is_left_to_the_kernel() {
+        assert_eq!(parse_range("32768\t60999\n"), Some(32768..=60999));
+        assert_eq!(parse_range("5000\t5001\n"), Some(5000..=5001));
+        for range in ["5000\t5000\n", "5000\n", "a\tb\n", ""] {
+            assert_eq!(parse_range(range), None, "{range:?}");
+        }
     }
 
     #[test]
@@ -171,6 +189,28 @@ mod tests {
         let target = "127.0.0.1:9".parse().unwrap();
         let turn = count(target);
         assert!(count(target) > turn);
+    }
+
+    /// So many that chance plays no role.
+    fn many_targets() -> impl Iterator<Item = SocketAddr> {
+        (1..=1000).map(|port| SocketAddr::from(([192, 0, 2, 1], port)))
+    }
+
+    #[test]
+    fn targets_do_not_use_up_the_turns_of_others() {
+        let turns: Vec<_> = many_targets().map(count).collect();
+        for (target, turn) in many_targets().zip(turns) {
+            // Some may share a counter, but not hundreds.
+            let used = count(target) - turn;
+            assert!(used < 100, "{used} turns for a connection to {target}");
+        }
+    }
+
+    #[test]
+    fn targets_start_at_different_ports() {
+        let first = |target| choices_of(count(target), &RANGES[0])[0].clone();
+        let ports: HashSet<_> = many_targets().map(first).collect();
+        assert!(ports.len() > 900, "{} for 1000 targets", ports.len());
     }
 
     /// With few ports, it does not matter if the kernel searches them all.

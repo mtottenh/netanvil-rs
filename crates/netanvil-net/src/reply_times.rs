@@ -337,6 +337,26 @@ mod tests {
         }
     }
 
+    /// It answers what has piled up one after the other, so later requests need
+    /// longer and longer. Some were sent when the first ones were answered already.
+    #[test]
+    fn a_pause_is_one_accident_until_its_last_slow_reply() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let replies = ReplyTimes::default();
+        let answered = |sent, now| replies.reply_took(at(now) - at(sent), at(now));
+        for sent in [0, 10, 20] {
+            answered(sent, sent + 5);
+        }
+        for (sent, now) in [(100, 400), (110, 450), (420, 780), (770, 1200)] {
+            answered(sent, now);
+            assert_eq!(replies.longest_wait(), Some(Duration::from_millis(5)));
+        }
+        // This was sent when the pause was over. So it is the usual time.
+        answered(1210, 1510);
+        assert!(replies.longest_wait().unwrap() >= Duration::from_millis(300));
+    }
+
     /// A target that has replied to a request sent at the start, after 100 ms, and to
     /// one before.
     /// Another was sent 10 ms after the reply.

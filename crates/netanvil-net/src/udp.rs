@@ -268,25 +268,29 @@ mod tests {
         release.await.unwrap();
     }
 
-    /// It is free when this thread looks at the clock again.
+    /// It is free when this thread looks at the clock again, for the last time.
     #[compio::test]
     async fn a_socket_in_time_counts_even_if_it_is_noticed_late() {
-        let loss_timeout = Duration::from_millis(2);
+        let loss_timeout = Duration::from_millis(50);
         let sockets = Rc::new(UdpSockets::new(Default::default(), 1, loss_timeout));
         let target = "127.0.0.1:9".parse().unwrap();
         // Each time, the choice could be right by accident.
-        for _ in 0..30 {
+        for _ in 0..10 {
             let attempt = Attempt::start();
             let lease = sockets.acquire(target, &attempt).await.unwrap();
-            let held_up = compio::runtime::spawn(async move {
-                std::thread::sleep(Duration::from_millis(6));
-                lease.release();
-            });
             let attempt = Attempt::start();
-            attempt.wait().set_timeout(Duration::from_secs(5));
-            let second = sockets.acquire(target, &attempt).await;
+            attempt.wait().set_timeout(Duration::from_secs(60));
+            let mut second = pin!(sockets.acquire(target, &attempt));
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            compio::time::sleep(loss_timeout + Duration::from_millis(5)).await;
+            // The first look is over.
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            lease.release();
+            std::thread::sleep(loss_timeout);
+            // The event loop hands out that the time is over.
+            compio::time::sleep(Duration::from_millis(1)).await;
+            let second = second.await;
             assert!(second.is_ok(), "{:?}", second.err());
-            held_up.await.unwrap();
         }
     }
 

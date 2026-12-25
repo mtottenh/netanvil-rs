@@ -199,6 +199,17 @@ mod tests {
         }
     }
 
+    /// Without it, that would take until the event loop runs.
+    #[compio::test]
+    async fn completed_operations_are_collected_at_once() {
+        let socket = socket_with(1);
+        let mut request = pin!(receive(&socket, 1));
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        // It waits for its turn, and the event loop has not run yet.
+        assert!(futures::poll!(pin!(take_turn(Instant::now()))).is_pending());
+        assert!(futures::poll!(request.as_mut()).is_ready());
+    }
+
     /// Each of them takes an operation of its own.
     #[compio::test]
     async fn a_reply_in_many_parts_counts() {

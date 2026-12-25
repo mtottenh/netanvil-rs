@@ -299,6 +299,23 @@ mod tests {
         assert!(matches!(reply, Some(Reply::Failed(_))));
     }
 
+    #[compio::test]
+    async fn all_replies_in_the_socket_are_handed_over() {
+        const REPLIES: u64 = 3 * BURST as u64;
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = socket.local_addr().unwrap();
+        let tracker = Rc::new(RefCell::new(LossTracker::new()));
+        let channel = Channel::open(socket, tracker.clone(), false);
+        for _ in 0..REPLIES {
+            let seq = tracker.borrow_mut().reserve();
+            server.send_to(&seq.to_be_bytes(), client).unwrap();
+        }
+        // The reader does not run before the next `await`.
+        channel.receive_queued();
+        assert_eq!(tracker.borrow_mut().take_deltas().received, REPLIES);
+    }
+
     /// Left to the event loop one by one, queued replies would come in more
     /// slowly than a busy server sends them.
     #[compio::test]

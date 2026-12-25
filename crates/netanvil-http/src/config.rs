@@ -31,6 +31,9 @@ pub struct HttpConfig {
     pub connection_policy: ConnectionPolicy,
     /// Which addresses of a host name to use, and in which order.
     pub dns_mode: Option<DnsMode>,
+    /// Send the first request, or with TLS the start of the handshake, along
+    /// with the SYN to servers that support it.
+    pub tcp_fast_open: bool,
     pub http_version: HttpVersion,
     /// Read rate per connection in bits per second. The receive window is
     /// reduced to match, so that the server notices.
@@ -47,6 +50,7 @@ impl Default for HttpConfig {
             max_connections: 0,
             connection_policy: ConnectionPolicy::KeepAlive,
             dns_mode: None,
+            tcp_fast_open: false,
             http_version: HttpVersion::default(),
             bandwidth_bps: None,
             tls: TlsClientConfig::default(),

@@ -72,6 +72,7 @@ const TEST: Rule = Rule::Parts({
                     )]),
                 ),
                 ("dns_mode", Open),
+                ("tcp_fast_open", Open),
             ]),
         ),
         ("control_interval", Open),

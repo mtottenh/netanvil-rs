@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use netanvil_net::ConnectionWait;
-use netanvil_types::{ExecutionError, ExecutionResult, RequestContext, TimingBreakdown};
+use netanvil_types::{ExecutionError, ExecutionResult, FastOpen, RequestContext, TimingBreakdown};
 
 /// Filled in while the request runs, so that one which times out or fails
 /// halfway still reports how far it got.
@@ -15,6 +15,7 @@ pub(crate) struct Progress {
     pub(crate) wait: ConnectionWait,
     pub(crate) dns: Cell<Duration>,
     pub(crate) tcp: Cell<Duration>,
+    pub(crate) fast_open: Cell<Option<FastOpen>>,
     pub(crate) tls: Cell<Duration>,
     sent_at: Cell<Option<Instant>>,
     head: Cell<Option<Head>>,
@@ -40,6 +41,7 @@ impl Progress {
             wait: ConnectionWait::new(timeout),
             dns: Cell::default(),
             tcp: Cell::default(),
+            fast_open: Cell::default(),
             tls: Cell::default(),
             sent_at: Cell::default(),
             head: Cell::default(),
@@ -113,6 +115,7 @@ impl Progress {
             timing: TimingBreakdown {
                 dns_lookup: self.dns.get(),
                 tcp_connect: self.tcp.get(),
+                fast_open: self.fast_open.get(),
                 tls_handshake: self.tls.get(),
                 time_to_first_byte: head.map_or(Duration::ZERO, first_byte),
                 content_transfer: head.map_or(Duration::ZERO, |head| end - head.at),

@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 
 use netanvil_core::{Report, TestResult};
 use netanvil_runner::{run, Hooks};
+use netanvil_test_servers::network;
 use netanvil_types::{
-    ClientSignal, ConnectionConfig, InFlightCap, Protocol, ProtocolConfig, RateConfig,
-    RedisProtocolConfig, SaturationAssessment, ServerSignal, TcpProtocolConfig, TestConfig,
-    UdpProtocolConfig,
+    ClientSignal, ConnectionConfig, ConnectionPolicy, InFlightCap, Protocol, ProtocolConfig,
+    RateConfig, RedisProtocolConfig, SaturationAssessment, ServerSignal, TcpProtocolConfig,
+    TestConfig, UdpProtocolConfig,
 };
 
 const MS: Duration = Duration::from_millis(1);
@@ -72,6 +73,20 @@ fn test(
     connections: Option<usize>,
     secs: u64,
 ) -> TestResult {
+    let connections = ConnectionConfig {
+        max_connections: connections,
+        ..Default::default()
+    };
+    test_with(protocol, server, rps, connections, secs)
+}
+
+fn test_with(
+    protocol: Protocol,
+    server: SocketAddr,
+    rps: f64,
+    connections: ConnectionConfig,
+    secs: u64,
+) -> TestResult {
     // One at a time, as they need the CPU at certain times.
     static RUNNING: Mutex<()> = Mutex::new(());
     let _alone = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
@@ -93,7 +108,7 @@ fn test(
         Protocol::Udp => {
             let options = UdpProtocolConfig {
                 payload: b"ping".to_vec(),
-                max_sockets: connections,
+                max_sockets: connections.max_connections,
                 ..Default::default()
             };
             ("udp", Some(ProtocolConfig::Udp(options)))
@@ -107,9 +122,9 @@ fn test(
         cores: 1,
         timeout: Some(Duration::from_secs(10)),
         max_in_flight: InFlightCap::Unlimited,
-        connections: ConnectionConfig {
-            max_connections: connections.filter(|_| protocol != Protocol::Udp),
-            ..Default::default()
+        connections: match protocol {
+            Protocol::Udp => ConnectionConfig::default(),
+            _ => connections,
         },
         protocol: options,
         ..Default::default()
@@ -221,13 +236,32 @@ fn a_server_that_is_slower_at_times_is_blamed_for_the_waits() {
 /// The server knows when it got each request, and the test when it was due.
 #[test]
 fn the_wait_for_a_connection_is_the_one_that_the_server_sees() {
+    let one = ConnectionConfig {
+        max_connections: Some(1),
+        ..Default::default()
+    };
+    check_waits(one.clone());
+
+    // The connection is then opened by the request itself.
+    network::private(&[("tcp_fastopen", "1027")], || {
+        let result = check_waits(ConnectionConfig {
+            connection_policy: ConnectionPolicy::AlwaysNew,
+            tcp_fast_open: true,
+            ..one
+        });
+        assert!(result.tcp_fast_open.unwrap().accepted >= 59);
+    });
+}
+
+#[track_caller]
+fn check_waits(connections: ConnectionConfig) -> TestResult {
     let arrivals = Arc::new(Mutex::new(Vec::new()));
     let log = arrivals.clone();
     let server = server(TCP_REPLY, move |now| {
         log.lock().unwrap().push(now);
         100 * MS
     });
-    let result = test(Protocol::Tcp, server, 20.0, Some(1), 3);
+    let result = test_with(Protocol::Tcp, server, 20.0, connections, 3);
     let arrivals = arrivals.lock().unwrap();
     assert_eq!(arrivals.len(), 60);
     let waits = (0..)
@@ -243,4 +277,5 @@ fn the_wait_for_a_connection_is_the_one_that_the_server_sees() {
         let measured = measured_ns as f64 / 1e9;
         assert!((measured - seen).abs() < 0.1 * seen, "{measured} {seen}");
     }
+    result
 }

@@ -3,13 +3,14 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use netanvil_core::{Report, TestResult, WorkerCommand};
 use netanvil_runner::{run, Hooks};
+use netanvil_test_servers::network;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::target::Targets;
 use netanvil_types::{
@@ -400,40 +401,14 @@ fn refused_connections_have_no_latency() {
     }
 }
 
-/// Give this thread, and those that it starts, a network of their own. It has
-/// nothing but a loopback interface and the local ports from 40000 to 40015.
-fn enter_private_network() -> std::io::Result<()> {
-    let check = |result: libc::c_int| match result {
-        0 => Ok(()),
-        _ => Err(std::io::Error::last_os_error()),
-    };
-    let current = || std::fs::read_link("/proc/thread-self/ns/net");
-    let before = current()?;
-    // SAFETY: only concerns the calling thread.
-    check(unsafe { libc::unshare(libc::CLONE_NEWNET) })?;
-    // The next lines must not change the network of this machine.
-    assert_ne!(current()?, before);
-    std::fs::write("/proc/sys/net/ipv4/ip_local_port_range", "40000 40015")?;
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
-    // SAFETY: a zeroed request is valid, and the pointer is to it.
-    check(unsafe {
-        let mut up: libc::ifreq = std::mem::zeroed();
-        up.ifr_name[0] = b'l' as _;
-        up.ifr_name[1] = b'o' as _;
-        up.ifr_ifru.ifru_flags = libc::IFF_UP as _;
-        libc::ioctl(socket.as_raw_fd(), libc::SIOCSIFFLAGS, &up)
-    })
-}
+/// The setting of a network with only 16 local ports.
+const FEW_PORTS: (&str, &str) = ("ip_local_port_range", "40000 40015");
 
 /// Far more requests wait for a reply than there are local ports. The target has
 /// nothing to do with that.
 #[test]
 fn a_lack_of_local_ports_is_an_error_of_the_client() {
-    let test = || {
-        if let Err(e) = enter_private_network() {
-            eprintln!("needs to be root, nothing is tested: {e}");
-            return;
-        }
+    network::private(&[FEW_PORTS], || {
         // With another port for each, as closed TCP connections keep theirs.
         for (port, protocol) in (9000..).zip([udp(), dns(), tcp(), redis()]) {
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -454,19 +429,13 @@ fn a_lack_of_local_ports_is_an_error_of_the_client() {
             );
             assert_eq!(timeouts + limited, 100, "{name}");
         }
-    };
-    // Not on a thread that is used for other tests.
-    std::thread::spawn(test).join().unwrap();
+    });
 }
 
 /// The same for the connections over which a truncated answer is requested again.
 #[test]
 fn a_lack_of_local_ports_for_dns_over_tcp_is_an_error_of_the_client() {
-    let test = || {
-        if let Err(e) = enter_private_network() {
-            eprintln!("needs to be root, nothing is tested: {e}");
-            return;
-        }
+    network::private(&[FEW_PORTS], || {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9000));
         let udp = UdpSocket::bind(addr).unwrap();
         let listener = TcpListener::bind(addr).unwrap();
@@ -494,8 +463,7 @@ fn a_lack_of_local_ports_for_dns_over_tcp_is_an_error_of_the_client() {
         assert_eq!(result.total_requests, 100);
         assert!((16..100).contains(&failed), "{failed} {limited}");
         assert_eq!(limited, failed);
-    };
-    std::thread::spawn(test).join().unwrap();
+    });
 }
 
 #[test]

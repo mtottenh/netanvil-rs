@@ -134,6 +134,7 @@ fn every_field_of_0_1_36_keeps_its_value() {
             connect_timeout: Duration::from_secs(2),
             connection_policy: ConnectionPolicy::KeepAlive,
             dns_mode: Some(DnsMode::PreferV6),
+            tcp_fast_open: false,
         },
         control_interval: Duration::from_secs(5),
         bandwidth: Some(56_000),

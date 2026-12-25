@@ -70,10 +70,26 @@ pub struct Moment {
     pub now: Snapshot,
     /// Worst first.
     pub problems: Vec<Problem>,
+    /// Those that go on behind a worse one, which is all that is said about them now.
+    pub(crate) hidden: Vec<Problem>,
     /// How each node is, in their order.
     pub words: Vec<Word>,
     /// Only threads in trouble are left, or none.
     pub(crate) is_reduced: bool,
+}
+
+/// Whether an earlier problem is this one now, of which more is known: of a thread and not of
+/// the whole agent, of an agent that was silent and is lost now, or of requests that have
+/// waited for a connection for too long.
+fn is_known_better(earlier: &Problem, now: &Problem) -> bool {
+    let is_same = match now.word() {
+        Word::Lost => earlier.word() <= Word::Silent,
+        _ if now.topic.side != earlier.topic.side => false,
+        Word::Fails if earlier.word() == Word::Waits => true,
+        word => word == earlier.word(),
+    };
+    let (here, there) = (earlier.place(), now.place());
+    is_same && (here.contains(there) || there.contains(here))
 }
 
 pub(crate) fn figures_of<'a>(now: &'a Snapshot, place: &Place) -> Option<&'a Figures> {
@@ -89,6 +105,24 @@ fn thread_of<'a>(now: &'a Snapshot, place: &Place) -> Option<&'a Thread> {
 }
 
 impl Moment {
+    fn all_problems(&self) -> impl Iterator<Item = &Problem> {
+        self.problems.iter().chain(&self.hidden)
+    }
+
+    /// Of the problems in this moment, those that go on in the next one behind others.
+    fn hidden_in(&self, now: &Snapshot, problems: &[Problem]) -> Vec<Problem> {
+        let is_known = |p: &Problem| {
+            let is_same = |now: &Problem| now.topic == p.topic || is_known_better(p, now);
+            problems.iter().any(is_same)
+        };
+        // If nothing is answered any more, requests wait for a connection all the same.
+        let goes_on = |p: &&Problem| {
+            let figures = figures_of(now, p.place());
+            p.word() == Word::Waits && figures.is_some_and(waits_for_connections) && !is_known(p)
+        };
+        self.all_problems().filter(goes_on).cloned().collect()
+    }
+
     pub fn figures(&self, place: &Place) -> Option<&Figures> {
         figures_of(&self.now, place)
     }
@@ -262,17 +296,20 @@ impl Model {
         let (mut problems, words) = findings::find(&self.about, &now, &self.history);
         for problem in &mut problems {
             let earlier = self.history.iter().rev().take(PATIENCE);
-            let mut known = earlier.flat_map(|moment| &moment.problems);
+            let mut known = earlier.flat_map(Moment::all_problems);
             let known = known.find(|earlier| earlier.topic == problem.topic);
             problem.since = known.map_or(at, |earlier| earlier.since);
         }
-        self.tell(at, &now, &problems);
+        let last = self.history.back();
+        let hidden = last.map_or(Vec::new(), |last| last.hidden_in(&now, &problems));
+        self.tell(at, &problems, &hidden);
         if is_replaced {
             self.history.pop();
         }
         let moment = Moment {
             now,
             problems,
+            hidden,
             words,
             is_reduced: false,
         };
@@ -376,7 +413,7 @@ impl Model {
     }
 
     /// The log says when a problem began, and when it was over.
-    fn tell(&mut self, at: Secs, now: &Snapshot, problems: &[Problem]) {
+    fn tell(&mut self, at: Secs, problems: &[Problem], hidden: &[Problem]) {
         let is_told = |p: &&Problem| p.word().is_trouble() && !p.is_part;
         let begun = problems.iter().filter(is_told);
         let begun = begun.filter(|p| p.since == at).map(|p| {
@@ -388,30 +425,15 @@ impl Model {
         });
         let mut news: Vec<_> = begun.collect();
         if let Some(first) = self.history.len().checked_sub(PATIENCE) {
-            let gone = self.history[first].problems.iter().filter(is_told);
+            let gone = self.history[first].all_problems().filter(is_told);
             let later = self.history.range(first + 1..);
-            let later = later.flat_map(|moment| &moment.problems);
-            let later: Vec<_> = later.chain(problems).map(|p| &p.topic).collect();
-            // It may only be known better: of a thread and not of the whole agent, of an agent
-            // that was silent and is lost now, or of requests that have waited for a connection
-            // for too long. They still wait, too, if nothing is answered any more.
+            let later = later.flat_map(Moment::all_problems);
+            let later: Vec<_> = later.chain(problems).chain(hidden).collect();
             let goes_on = |p: &&Problem| {
-                let figures = figures_of(now, p.place());
-                if p.word() == Word::Waits && figures.is_some_and(waits_for_connections) {
-                    return true;
-                }
-                problems.iter().any(|now| {
-                    let is_same = match now.word() {
-                        Word::Lost => p.word() <= Word::Silent,
-                        _ if now.topic.side != p.topic.side => false,
-                        Word::Fails if p.word() == Word::Waits => true,
-                        word => word == p.word(),
-                    };
-                    let (here, there) = (p.place(), now.place());
-                    is_same && (here.contains(there) || there.contains(here))
-                })
+                let is_there = later.iter().any(|later| later.topic == p.topic);
+                is_there || problems.iter().any(|now| is_known_better(p, now))
             };
-            let gone = gone.filter(|p| !later.contains(&&p.topic) && !goes_on(p));
+            let gone = gone.filter(|p| !goes_on(p));
             // It was over before it was sure that it does not come back.
             let over = self.history.get(first + 1).map_or(at, |next| next.now.at);
             news.extend(gone.map(|p| {

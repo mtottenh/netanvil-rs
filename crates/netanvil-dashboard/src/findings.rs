@@ -1232,6 +1232,7 @@ mod tests {
             let moment = Moment {
                 now,
                 problems,
+                hidden: Vec::new(),
                 words,
                 is_reduced: false,
             };
@@ -1718,6 +1719,7 @@ mod tests {
             let moment = Moment {
                 now,
                 problems,
+                hidden: Vec::new(),
                 words,
                 is_reduced: false,
             };

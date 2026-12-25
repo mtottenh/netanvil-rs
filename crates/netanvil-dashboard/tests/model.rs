@@ -127,7 +127,7 @@ fn a_problem_that_is_known_better_goes_on() {
 
 /// What is told of 30 seconds, of which 90 of 100 requests wait for a connection in the
 /// first 20. What the engine says about each can change.
-fn told_of_a_wait(signals_at: fn(u64) -> Signals) -> Vec<String> {
+fn told_of_a_wait(signals_at: impl Fn(u64) -> Signals) -> Vec<String> {
     let start = Instant::now();
     let about = About {
         needs: Needs::Connection,
@@ -184,22 +184,35 @@ fn a_wait_does_not_end_because_some_give_up() {
 /// If the target stops to answer, that is another problem, and they wait all the same.
 #[test]
 fn a_wait_does_not_end_because_nothing_is_answered() {
-    let told = told_of_a_wait(|number| {
-        let nothing = (8..=14).contains(&number);
-        let nothing = nothing.then_some(ServerSignal::NoResponses);
-        Signals {
-            target: nothing.into_iter().collect(),
-            ..Default::default()
-        }
-    });
-    let expected = [
+    let begin = [
         "1 a  Warn at least 90 of 100 requests wait for a connection",
         "8 a  Error nothing is answered any more, 100 requests wait",
-        "15 a  Warn at least 90 of 100 requests wait for a connection",
-        "15 a  Info no longer SLOW, after 0",
-        "21 a  Info no longer WAITS, after 0",
     ];
-    assert_eq!(told, expected);
+    // The target can answer again before that is over, or later.
+    for (last, end) in [
+        (
+            14,
+            ["15 a  Info no longer SLOW", "21 a  Info no longer WAITS"],
+        ),
+        (
+            24,
+            ["21 a  Info no longer WAITS", "25 a  Info no longer SLOW"],
+        ),
+    ] {
+        let told = told_of_a_wait(|number| {
+            let nothing = (8..=last).contains(&number);
+            let nothing = nothing.then_some(ServerSignal::NoResponses);
+            Signals {
+                target: nothing.into_iter().collect(),
+                ..Default::default()
+            }
+        });
+        let end = end.map(|end| format!("{end}, after 0"));
+        assert_eq!(
+            (&told[..2], &told[2..]),
+            (&begin.map(String::from)[..], &end[..])
+        );
+    }
 }
 
 fn snapshot(number: u64, at: f64, phase: Phase) -> Snapshot {

@@ -5,6 +5,7 @@ mod control_sim;
 
 use control_sim::queue::{during, RequestQueue};
 use control_sim::*;
+use netanvil_types::MetricsSummary;
 use serde_json::{json, Value};
 
 type Make = fn(u64) -> RequestQueue;
@@ -447,6 +448,190 @@ fn drops_in_a_short_pause_do_not_stop_a_setpoint() {
             assert!(lowest(&result) > 20.0, "{case}");
             assert!(mean(after(&result, 100.0)) > 60.0, "{case}");
         }
+    }
+}
+
+/// Only a setpoint of 100 ms, without the constraint for timeouts.
+fn setpoint_alone(gains: &Value, max: f64) -> Value {
+    let p99 = setpoint(json!("LatencyP99"), 100.0, gains.clone());
+    adaptive(1.0, max, 50.0, json!([p99]), json!({}))
+}
+
+/// 0.5 s without answers are less than 1% of a minute, and 1.7% of 30 s, but only
+/// the first 0.2 s of them cause timeouts.
+#[test]
+fn timeouts_in_short_pauses_do_not_add_up() {
+    let high = json!({ "kp": 0.1, "ki": 0.05 });
+    let low = json!({ "kp": 0.05, "ki": 0.005 });
+    for gains in [high, low, json!({})] {
+        for (dt, every) in [(1.0, 30.0), (1.0, 60.0), (3.0, 30.0), (3.0, 60.0)] {
+            if gains == json!({}) && every == 30.0 {
+                // The tuning takes each pause for an overshoot and waits after it.
+                continue;
+            }
+            for seed in 1..=3 {
+                let mut queue = pausing(seed, 0.0, 0.0);
+                let offset = seed as f64 * 0.37;
+                queue.servers = Box::new(move |t| match (t + offset) % every < 0.5 {
+                    true => 0.0,
+                    false => 1000.0,
+                });
+                queue.timeout_s = 0.3;
+                let mut sim = Loop::new(setpoint_alone(&gains, 50.0), dt, 1200.0);
+                let result = run(&mut sim, &mut queue, 1200.0);
+                let case = format!("{gains}, interval {dt} s, every {every} s, seed {seed}");
+                assert_between(&case, mean(after(&result, 600.0)), 40.0, 50.0);
+            }
+        }
+    }
+}
+
+/// There is not one in every window at a low rate, and the latency of the others is
+/// far below the target.
+#[test]
+fn a_few_percent_of_timeouts_all_the_time_keep_the_rate_low() {
+    for (lost, most) in [(0.03, 10.0), (0.1, 4.0)] {
+        for dt in [1.0, 3.0] {
+            for seed in 1..=3 {
+                let mut queue = pausing(seed, 0.0, 0.0);
+                queue.timeout_s = 0.3;
+                queue.lost = Box::new(move |_| lost);
+                let gains = json!({ "kp": 0.1, "ki": 0.05 });
+                let mut sim = Loop::new(setpoint_alone(&gains, 1000.0), dt, 3600.0);
+                let result = run(&mut sim, &mut queue, 3600.0);
+                let case = format!("{lost}, interval {dt} s, seed {seed}");
+                let late = after(&result, 300.0);
+                assert_between(&case, mean(late), 1.0, most);
+                assert!(peak(late) < 4.0 * most, "{case}: {}", peak(late));
+            }
+        }
+    }
+}
+
+/// Requests that take `ms`, or get no answer.
+fn some_unanswered(requests: u64, unanswered: u64, ms: f64, dt: f64) -> MetricsSummary {
+    if requests == 0 {
+        return MetricsSummary {
+            in_flight: Some(0),
+            ..MetricsSummary::default()
+        };
+    }
+    let window = MetricsSummary {
+        total_requests: requests,
+        total_errors: unanswered,
+        timeout_count: unanswered,
+        unanswered_count: unanswered,
+        ..window(requests as f64 / dt, dt)
+    };
+    with_p99(window, ms)
+}
+
+/// The error of a window counts once, for as long as the window. While it is not
+/// known whether the failures go on, nothing changes.
+#[test]
+fn the_rate_is_held_after_requests_without_an_answer() {
+    // So low that nothing else limits the changes.
+    let (kp, ki, kd) = (0.001, 0.000_5, 0.002);
+    for dt in [1.0, 3.0] {
+        let gains = json!({ "kp": kp, "ki": ki, "kd": kd });
+        let mut p99 = setpoint(json!("LatencyP99"), 100.0, gains);
+        p99["smoother"] = json!({ "type": "None" });
+        let config = adaptive(1.0, 1000.0, 10.0 / dt, json!([p99]), json!({}));
+        let mut sim = Loop::new(config, dt, 600.0);
+        let mut change = |requests, unanswered| {
+            let before = sim.rate();
+            sim.run(dt, |_, _, dt| {
+                some_unanswered(requests, unanswered, 40.0, dt)
+            });
+            (sim.rate() / before).ln()
+        };
+        let near = |what: &str, change: f64, expected: f64| {
+            let case = format!("{what}, interval {dt} s: {change} {expected}");
+            assert!((change - expected).abs() < 1e-9, "{case}");
+        };
+        (0..3).for_each(|_| near("fast", change(150, 0), 0.6 * ki * dt));
+        // From 60% below the target to three times the target.
+        let slope = -2.6 / dt;
+        near(
+            "failures",
+            change(150, 10),
+            -2.6 * kp - 2.0 * ki * dt + slope * kd,
+        );
+        // 10 of 150 failed, so 44 successes prove that this is over.
+        for n in 1..=4 {
+            near(&format!("{n} after them"), change(10, 0), 0.0);
+        }
+        let slope_back = 2.6 / (5.0 * dt);
+        let expected = 2.6 * kp + 0.6 * ki * dt + (slope_back - slope) * kd;
+        near("over", change(10, 0), expected);
+        near("next", change(10, 0), 0.6 * ki * dt - slope_back * kd);
+        // Without any request, the next error stands for that time, too.
+        near("none", change(0, 0), 0.0);
+        near("after none", change(10, 0), 0.6 * ki * 2.0 * dt);
+    }
+}
+
+/// Although two of three windows are fine, which is what a median would show.
+#[test]
+fn a_target_that_loses_every_third_window_gets_less_load() {
+    for seed in 1..=3 {
+        let mut queue = pausing(seed, 0.0, 0.0);
+        queue.timeout_s = 10.0;
+        queue.lost = Box::new(|t| {
+            if (t as u64).is_multiple_of(3) {
+                1.0
+            } else {
+                0.0
+            }
+        });
+        let gains = json!({ "kp": 0.05, "ki": 0.005 });
+        let mut sim = Loop::new(setpoint_alone(&gains, 1000.0), 1.0, 1800.0);
+        let result = run(&mut sim, &mut queue, 1800.0);
+        let late = mean(after(&result, 900.0));
+        assert!(late < 10.0, "seed {seed}: {late}");
+    }
+}
+
+/// The tuning looks for the rate at which a backlog has become too long. What is
+/// left of the backlog afterwards belongs to the higher rate, however sure it is
+/// that there are no more timeouts.
+#[test]
+fn timeouts_that_are_over_do_not_change_how_the_tuning_ends() {
+    let mut rates = Vec::new();
+    for seed in 1..=8 {
+        // 10 rps. A request takes 2 s.
+        let mut queue = RequestQueue::pool(seed);
+        queue.slowness = Box::new(|_| 100.0);
+        let mut config = p99_setpoint(10_000.0, json!({}));
+        config["Adaptive"]["bounds"]["min_rps"] = json!(1.0);
+        config["Adaptive"]["warmup"]["rps"] = json!(5.0);
+        let mut sim = Loop::new(config, 1.0, 1500.0);
+        let result = run(&mut sim, &mut queue, 1500.0);
+        rates.push(mean(after(&result, 1200.0)));
+    }
+    // The backlog of the approach hides the rate from some of them.
+    let found = rates.iter().filter(|rate| **rate > 8.0).count();
+    assert!(found >= 4, "{rates:.1?}");
+}
+
+#[test]
+fn a_setpoint_follows_an_outage_down_and_its_end_up() {
+    let gains = json!({ "kp": 0.1, "ki": 0.05 });
+    for (dt, timeout) in [(1.0, 0.3), (3.0, 0.3), (1.0, 10.0), (3.0, 10.0)] {
+        let mut queue = pausing(1, 0.0, 0.0);
+        queue.timeout_s = timeout;
+        queue.lost = during(300.0, 900.0, 1.0, 0.0);
+        let mut sim = Loop::new(setpoint_alone(&gains, 50.0), dt, 1200.0);
+        let result = run(&mut sim, &mut queue, 1200.0);
+        let case = format!("interval {dt} s, timeout {timeout} s");
+        assert_eq!(
+            peak(&result[(400.0 / dt) as usize..(900.0 / dt) as usize]),
+            1.0,
+            "{case}"
+        );
+        let back = after(&result, 900.0).iter().find(|s| s.1 > 25.0);
+        let waited = back.map_or(f64::MAX, |s| s.0 - 900.0);
+        assert!(waited < 180.0, "{case}: {waited} s");
     }
 }
 

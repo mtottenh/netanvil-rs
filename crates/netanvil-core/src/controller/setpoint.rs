@@ -28,7 +28,7 @@ use super::attainment::{Attainment, Miss};
 use super::autotune::{fallback_gains, simc_gains, Gains, LoopTiming, Progress, StepTest};
 use super::constraint::{Constraint, ConstraintClass, EvalContext, Evaluation, RateRequest};
 use super::growth::growth_ticks;
-use super::metric::{MetricSource, Reading};
+use super::metric::{MetricSource, Reading, Unknown};
 use super::smoothing::Smoother;
 use super::wrong_way::Bound;
 
@@ -205,6 +205,8 @@ pub struct SetpointConstraint {
     attempts: u32,
     /// Time and value of the last measured error.
     last_error: Option<(Instant, f64)>,
+    /// Seconds since then in which the rate was held because the error is unknown.
+    waited: f64,
     q_applied: Option<f64>,
     proposal: Option<Proposal>,
     last_severity: f64,
@@ -247,6 +249,7 @@ impl SetpointConstraint {
             test_limit,
             attempts: 0,
             last_error: None,
+            waited: 0.0,
             q_applied: None,
             proposal: None,
             last_severity: 0.0,
@@ -274,6 +277,7 @@ impl SetpointConstraint {
     /// proportional move is then relative to the next measurement.
     fn reset_history(&mut self) {
         self.last_error = None;
+        self.waited = 0.0;
         self.q_applied = None;
         self.proposal = None;
     }
@@ -748,6 +752,17 @@ impl SetpointConstraint {
         RateRequest::Cut((1.0 / raw).clamp(strongest, gentlest))
     }
 
+    /// Too many requests got no answer in earlier windows, and it is not known yet
+    /// whether that goes on. The control law has already reacted to these windows.
+    /// Doing so again would integrate one event for as long as it takes to be sure
+    /// that it is over, which is the longer the lower the rate. But the error is not
+    /// positive either, so the rate must not grow.
+    fn wait_for_news(&mut self, ctx: &EvalContext) -> Evaluation {
+        // The next error does not apply to this time.
+        self.waited += ctx.dt;
+        Evaluation::hold_without_data(self.last_severity)
+    }
+
     fn pid(&mut self, ctx: &EvalContext, ratio: f64) -> RateRequest {
         // Set by configuration, or whenever tuning ends.
         let Some(gains) = self.gains else {
@@ -759,14 +774,16 @@ impl SetpointConstraint {
         let (slope, dt) = match self.last_error {
             Some((at, last)) if at < ctx.now => {
                 let gap = ctx.now.duration_since(at);
+                let measured = gap.as_secs_f64() - self.waited;
                 (
                     (error - last) / gap.as_secs_f64(),
-                    gap.min(longest_gap).as_secs_f64().max(ctx.dt),
+                    measured.min(longest_gap.as_secs_f64()).max(ctx.dt),
                 )
             }
             _ => (0.0, ctx.dt),
         };
         self.last_error = Some((ctx.now, error));
+        self.waited = 0.0;
 
         let q = gains.kp * error + gains.kd * slope;
         let q_applied = self.q_applied.unwrap_or(q);
@@ -792,7 +809,16 @@ impl Constraint for SetpointConstraint {
     fn evaluate(&mut self, ctx: &EvalContext) -> Evaluation {
         self.proposal = None;
         self.now = ctx.now;
-        let raw = match self.source.read(ctx, None) {
+        let mut reading = self.source.read(ctx, None);
+        // The tuning has a way of its own to handle outages.
+        let is_tuned = matches!(self.mode, Mode::Tuned);
+        let unknown = self.source.unknown().filter(|_| is_tuned);
+        match unknown {
+            Some(Unknown::Before(Some(value))) => reading = Reading::Value(value),
+            Some(Unknown::Before(None) | Unknown::Recently) => return self.wait_for_news(ctx),
+            Some(Unknown::Now) | None => {}
+        }
+        let raw = match reading {
             Reading::Value(value) => {
                 self.last_value = value;
                 // Bound the value to where the error saturates anyway.
@@ -819,7 +845,11 @@ impl Constraint for SetpointConstraint {
         };
         self.smoother
             .set_interval(self.source.spacing(self.interval));
-        let smoothed = self.smoother.smooth(raw);
+        let smoothed = match unknown {
+            // So many requests without an answer are not noise.
+            Some(Unknown::Now) => self.smoother.smooth_certain(raw),
+            _ => self.smoother.smooth(raw),
+        };
         self.attainment.observe(self.error(smoothed), ctx.dt);
         self.last_severity = match self.source.direction() {
             SignalDirection::HigherIsWorse => smoothed,

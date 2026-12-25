@@ -164,10 +164,10 @@ rate mode or in combination with others are errors.
 
 A file for *--rate-config* holds the whole configuration of adaptive mode. This
 one keeps the p99 latency below three times what it is during the warmup, and the
-error rate below 1%. Durations are objects with seconds and nanoseconds, and
-metrics have the names _LatencyP50_, _LatencyP90_, _LatencyP99_, _ErrorRate_,
-_ThroughputSend_, _ThroughputRecv_, _TimeoutFraction_ and
-_InFlightDropFraction_.
+error rate, timeouts and dropped requests below 1% each. Durations are objects
+with seconds and nanoseconds, and metrics have the names _LatencyP50_,
+_LatencyP90_, _LatencyP99_, _ErrorRate_, _ThroughputSend_, _ThroughputRecv_,
+_TimeoutFraction_ and _InFlightDropFraction_.
 
 ; json: RateConfig
 	```
@@ -188,14 +188,30 @@ _InFlightDropFraction_.
 	        "id": "errors",
 	        "metric": "ErrorRate",
 	        "threshold": 1.0
+	      },
+	      {
+	        "type": "Threshold",
+	        "id": "timeouts",
+	        "metric": "TimeoutFraction",
+	        "threshold": 0.01
+	      },
+	      {
+	        "type": "Threshold",
+	        "id": "drops",
+	        "metric": "InFlightDropFraction",
+	        "threshold": 0.01
 	      }
 	    ]
 	  }
 	}
 	```
 
+_ErrorRate_ is in percent, the other two are fractions: 0.01 is 1%.
+
 The limits on timeouts and dropped requests that the command line adds are not
-added to a file.
+added to a file. Keep the last one if *--max-in-flight* can be reached. A latency
+limit or setpoint alone does not stop the rate there: the requests that are sent
+can be fast enough while the others are dropped, however many these are.
 
 # CONSTRAINT ARBITRATION
 
@@ -252,9 +268,17 @@ waited in vain (timeouts, broken connections, no connection to spare) count as
 slower than those: if they are more than 1%, the p99 limit is exceeded, and if
 they are fewer, the p99 is higher than that of the successful requests, which the
 progress shows. Requests not sent at the limit of *--max-in-flight* also raise the
-p99, but not above the slowest successful request, because they have a limit of
-their own, 1%. *--require* follows the same rule, except that these count like all
-others that waited in vain.
+p99, but not above the slowest successful request. How many of them are acceptable
+is up to a constraint for _InFlightDropFraction_, which the command line adds with
+a limit of 1%, but a file has to contain.
+
+*--require* follows the same rule, except that dropped requests count like all
+others that waited in vain. So a rate that is within all limits can still fail
+_latency-p99_: if 0.7% time out and 0.7% are dropped, 1.4% have waited in vain. The
+same can happen with fewer drops if the target turns down many requests, as the
+fraction of drops is that of all requests, and the p99 is not about those that were
+turned down. Use lower limits in a file if a test has to meet both.
+
 Requests that the target turned down, with an error or by refusing the
 connection, are not counted as long as they are at most half of all requests. How
 many of them are acceptable is up to an error rate constraint, so add one if the
@@ -276,6 +300,19 @@ Gains therefore depend neither on the unit of the metric nor on the rate:
 - _ki_ is per second. With 0.005, a metric 10% below the target raises the rate by
   0.05% every second. It must not be zero.
 - _kd_ is in seconds. 0 is a good choice for most metrics, which are noisy.
+
+If more than 1% of the requests got no answer, there is no p99, only a time that it
+is longer than. _e_ is then -2, its limit, but only for intervals in which such
+requests ended. After these, the rate is held until so many others were answered
+that this cannot have gone on: 3 requests divided by the fraction that got none, or
+a single one if none was answered before. So a short pause of the target lowers the
+rate once, and a target that is really down gets less load with every interval.
+
+If pauses come again and again, the rate grows between them. A setpoint only
+balances the two, so many more than 1% of the requests can be without an answer. It
+is the limit on timeouts that prevents this. The command line adds it, but a
+configuration file with a setpoint has to contain it: a threshold of 0.01 for
+_TimeoutFraction_, as in the example above.
 
 Without better knowledge, use _kp_ = 0.05 and _ki_ = 0.005. They are steady for
 the latency of an overloaded queue, which is hard to control: at its capacity, a

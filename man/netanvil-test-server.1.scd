@@ -31,6 +31,10 @@ The DNS server responds to any query with 127.0.0.1.
 The server uses SO_REUSEPORT for multi-worker scaling, allowing multiple worker
 threads to share the same listen port with kernel-level load balancing.
 
+The TCP server accepts connections with TCP Fast Open if the kernel allows that
+for servers (_2_ in _net.ipv4.tcp_fastopen_, or _3_ if the client is on the same
+machine).
+
 The binary supports three invocation patterns:
 
 - Subcommands: *netanvil-test-server tcp --port 9000*

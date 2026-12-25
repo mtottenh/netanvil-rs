@@ -264,8 +264,8 @@ the defaults of the options.
 |  _http_version_, _timeout_, _max_in_flight_, _bandwidth_
 :  the same
 |  _connections_
-:  an object with _connection_policy_, _connect_timeout_, _max_connections_ and
-   _dns_mode_
+:  an object with _connection_policy_, _connect_timeout_, _max_connections_,
+   _dns_mode_ and _tcp_fast_open_
 |  _tls_client_
 :  *--target-\**. Certificates and keys are PEM text, not paths
 |  _criteria_, _warmup_

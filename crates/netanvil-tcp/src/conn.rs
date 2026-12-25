@@ -50,6 +50,8 @@ pub(crate) struct TcpConn {
     pub stream: TcpStream,
     pub inbound: Inbound,
     pub uses: Uses,
+    /// Opened with TCP Fast Open.
+    pub fast_open: bool,
 }
 
 /// What happens with data sent by the server.

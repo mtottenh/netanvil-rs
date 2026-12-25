@@ -968,7 +968,7 @@ fn of_node(node: &Node, now: &Snapshot, history: &History<Moment>, about: &About
         interval: now.interval,
         target: &node.signals.target,
         client: &node.signals.client,
-        is_behind: stays_behind(now, history, &here),
+        is_behind: stays_behind(about, now, history, &here),
         is_low: is_low(about, back_from(now, history), &here),
         have_waited: have_waited(back_from(now, history), &here),
         some_waited: some_waited(back_from(now, history), &here),
@@ -995,31 +995,38 @@ fn of_node(node: &Node, now: &Snapshot, history: &History<Moment>, about: &About
     problems
 }
 
-/// Whether the target has answered too little for some intervals: less than it got then,
-/// and less than it got as long before as its answers take. While the rate rises, they are
-/// always behind it.
-fn stays_behind(now: &Snapshot, history: &History<Moment>, place: &Place) -> bool {
+/// Whether the target has answered too little for some intervals, and more requests wait for
+/// that than chance explains: if not all answers take the same time, some late ones say
+/// little.
+fn stays_behind(about: &About, now: &Snapshot, history: &History<Moment>, place: &Place) -> bool {
     let intervals = |ms: f64| (ms / 1e3 / now.interval.max(1e-3)).ceil() as usize;
-    let latest = back_from(now, history).map(|now| figures_of(now, place));
-    let latest = latest.take(BEHIND_FOR + intervals(SLOW_ANSWERS));
-    let latest: Vec<Option<&Figures>> = latest.collect();
-    (0..BEHIND_FOR).all(|i| {
+    let latest = back_from(now, history).take(TO_BE_CERTAIN + intervals(SLOW_ANSWERS));
+    let latest: Vec<&Snapshot> = latest.collect();
+    let figures = |i: usize| figures_of(latest.get(i)?, place);
+    // What it got in one of these intervals and answered in it. It answers what it got as long
+    // before as answers take, so while the rate rises, it is always behind.
+    let got_and_done = |i: usize| {
         // If nothing was answered, what is known from before.
-        let mut times = latest
-            .iter()
-            .skip(i)
-            .filter_map(|f| f.as_ref()?.service.p90);
+        let mut times = (i..latest.len()).filter_map(|i| figures(i)?.service.p90);
         let time = times.next().unwrap_or(SLOW_ANSWERS).min(SLOW_ANSWERS);
-        let Some(since) = latest.get(i..=i + intervals(time)) else {
-            // Nothing was sent then.
-            return false;
-        };
-        let got = since.iter().map(|f| f.as_ref()?.sent);
-        let got = got.reduce(|least, got| Some(least?.min(got?))).flatten();
-        let done = since[0].and_then(|f| f.done);
-        done.zip(got)
-            .is_some_and(|(done, got)| done < ANSWERED * got)
-    })
+        // Before the first of them, nothing was sent.
+        let got = (i..=i + intervals(time)).map(|i| figures(i)?.sent);
+        let got = got.reduce(|least, got| Some(least?.min(got?))).flatten()?;
+        Some((got, figures(i)?.done?))
+    };
+    let is_behind = |(got, done): (f64, f64)| done < ANSWERED * got;
+    if !(0..BEHIND_FOR).all(|i| got_and_done(i).is_some_and(is_behind)) {
+        return false;
+    }
+    let in_flight = |i: usize| figures(i).and_then(|f| f.in_flight).unwrap_or(0) as f64;
+    let mut more = 0.0;
+    (0..TO_BE_CERTAIN)
+        .map_while(|i| Some((i, got_and_done(i)?)))
+        .any(|(i, (got, done))| {
+            more += (got - done) * latest[i].interval;
+            // Both numbers of requests in flight can be off by chance.
+            more > by_chance(about, in_flight(0) + in_flight(i + 1))
+        })
 }
 
 /// What is wrong now, worst first, and how each node is. Without the times.
@@ -1064,7 +1071,7 @@ fn join(about: &About, now: &Snapshot, history: &History<Moment>, problems: &mut
         interval: now.interval,
         target: &now.signals.target,
         client: &now.signals.client,
-        is_behind: stays_behind(now, history, &Place::Test),
+        is_behind: stays_behind(about, now, history, &Place::Test),
         is_low: is_low(about, back_from(now, history), &Place::Test),
         have_waited: have_waited(back_from(now, history), &Place::Test),
         some_waited: some_waited(back_from(now, history), &Place::Test),
@@ -1191,15 +1198,21 @@ mod tests {
         }
     }
 
+    /// How much was sent and answered in a second, and how long most answers took.
+    type Second = (f64, f64, Option<f64>);
+
     /// After how many of these seconds the target is called slow, because it answers too
-    /// little. Each has how much was sent and answered, and how long most answers took.
-    fn slow_after(seconds: impl IntoIterator<Item = (f64, f64, Option<f64>)>) -> Option<usize> {
-        let mut history = History::new(50);
+    /// little.
+    fn slow_after(seconds: impl IntoIterator<Item = Second>) -> Option<usize> {
+        let mut history = History::new(200);
+        let mut in_flight = 0.0;
         let mut seconds = seconds.into_iter().map(|(sent, done, p90)| {
+            in_flight += sent - done;
             let mut now = snapshot(vec![node("a", &[None])]);
             let figures = &mut now.nodes[0].figures;
             (figures.asked, figures.sent) = (Some(sent), Some(sent));
             (figures.done, figures.service.p90) = (Some(done), p90);
+            figures.in_flight = Some(in_flight as u64);
             let (problems, words) = find(&About::default(), &now, &history);
             let first = problems.first().map(|p| (p.word(), p.text.clone()));
             let moment = Moment {
@@ -1958,7 +1971,7 @@ mod tests {
         assert!(!catches_up(&[&second(0.0, 0.0); 5]));
     }
 
-    /// One interval with fewer answers can be chance; three in a row are not.
+    /// One interval with fewer answers says little, three in a row do not.
     #[test]
     fn a_target_that_falls_behind_is_slow() {
         let fine = (1_000.0, 1_000.0, Some(9.0));
@@ -1977,6 +1990,48 @@ mod tests {
         assert_eq!(slow_after([fine, nothing, nothing, nothing]), Some(4));
         assert_eq!(slow_after([nothing; 7]), None);
         assert_eq!(slow_after([nothing; 8]), Some(8));
+    }
+
+    /// What a target gets and answers if it can work on only so many requests at a time, each
+    /// for so many seconds on average, but on some far longer than on others.
+    fn answers_of(at_a_time: usize, secs: f64, rate: f64, length: usize) -> Vec<Second> {
+        let mut random = 1_u64;
+        let mut free_at = vec![0.0_f64; at_a_time];
+        let mut seconds = vec![(0.0, Vec::new()); length];
+        for n in 0..(rate * length as f64) as usize {
+            random = random.wrapping_mul(6_364_136_223_846_793_005);
+            random = random.wrapping_add(1_442_695_040_888_963_407);
+            let part = (random >> 11) as f64 / (1_u64 << 53) as f64;
+            let begin = n as f64 / rate;
+            let first = free_at.iter_mut().min_by(|a, b| a.total_cmp(b)).unwrap();
+            let end = begin.max(*first) - secs * (1.0 - part).ln();
+            *first = end;
+            seconds[begin as usize].0 += 1.0;
+            if let Some(second) = seconds.get_mut(end as usize) {
+                second.1.push((end - begin) * 1e3);
+            }
+        }
+        let seconds = seconds.into_iter().map(|(sent, mut times)| {
+            times.sort_by(f64::total_cmp);
+            let p90 = times.get((times.len() * 9).div_ceil(10).saturating_sub(1));
+            (sent, times.len() as f64, p90.copied())
+        });
+        seconds.collect()
+    }
+
+    /// If answers take different times, there are fewer now and then. That says little if
+    /// there are only a few.
+    #[test]
+    fn a_target_is_not_slow_by_chance() {
+        for (secs, rate) in [(0.5, 5.0), (1.0, 5.0), (1.0, 10.0), (2.0, 20.0)] {
+            let copes = answers_of(200, secs, rate, 3_000);
+            assert_eq!(slow_after(copes), None, "{secs} s, {rate}/s");
+        }
+        // Each of these can do four fifths of the rate.
+        for (secs, rate) in [(1.0, 5.0), (0.5, 10.0), (0.1, 50.0)] {
+            let after = slow_after(answers_of(4, secs, rate, 60)).unwrap_or(60);
+            assert!(after < 30, "{secs} s, {rate}/s: after {after} s");
+        }
     }
 
     /// If its answers take 2 s, it answers what was sent 2 s before.

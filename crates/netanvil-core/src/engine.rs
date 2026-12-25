@@ -24,7 +24,7 @@ use crate::command::{ScheduledRequest, WorkerCommand, WorkerControl};
 use crate::coordinator::{Coordinator, ProgressUpdate, LIMIT_CHECK_INTERVAL};
 use crate::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use crate::in_flight::InFlightLimit;
-use crate::io_worker::{io_worker_loop, panic_message, IoWorkerConfig, WorkerMetrics};
+use crate::io_worker::{io_worker_loop, panic_message, Counting, IoWorkerConfig, WorkerMetrics};
 use crate::isolation::AffinityGuard;
 use crate::limits::Limits;
 use crate::placement::{self, CoreLayout, CpuClaim};
@@ -326,25 +326,20 @@ where
         let (io_workers, links) = spawn_workers(&pipeline, &plan, &events_tx, permit.as_ref())?;
         // With the workers, so that a timer that comes late delays the start
         // instead of the first requests.
-        let (timer_handle, start_timer) = {
-            let cpus = plan.cpus.clone();
-            let prepare = move || prepare_timer_thread(cpus.layout().timer);
-            spawn_timer(links, prepare, events_tx, permit.clone())
-        }
-        .inspect_err(|_| abort_workers(&io_workers))?;
-        let setup = await_threads(
-            io_workers.len() + 1,
-            &events_rx,
+        let timer = plan.cpus.layout().timer;
+        let setup = complete_setup(
+            links,
+            move || prepare_timer_thread(timer),
+            (events_tx, &events_rx),
             external_commands.as_ref(),
-            Instant::now() + SETUP_TIMEOUT,
+            permit.clone(),
         )
-        .and_then(|early_commands| match ready_tx.map(|tx| tx.send(())) {
-            Some(Err(_)) => Err(NetAnvilError::Engine(
-                "nobody waits for the test any more, not starting it".into(),
-            )),
-            _ => Ok(early_commands),
-        })
-        .and_then(|mut early_commands| {
+        .and_then(|(timer_handle, start_timer, mut early_commands)| {
+            if let Some(Err(_)) = ready_tx.map(|tx| tx.send(())) {
+                return Err(NetAnvilError::Engine(
+                    "nobody waits for the test any more, not starting it".into(),
+                ));
+            }
             let placement = match start_gate {
                 Some(gate) => await_start(
                     &gate,
@@ -354,13 +349,12 @@ where
                 )?,
                 None => Placement::alone(plan.num_workers()),
             };
-            Ok((early_commands, placement))
+            Ok((timer_handle, start_timer, early_commands, placement))
         });
-        let (early_commands, placement) = setup.inspect_err(|_| abort_workers(&io_workers))?;
+        let (timer_handle, start_timer, early_commands, placement) = setup?;
 
         let signals = signals.map(|poller| make_signal_source(poller, plan.control_interval));
         let signals = signals.transpose().map_err(|e| {
-            abort_workers(&io_workers);
             NetAnvilError::Engine(format!("cannot start a thread for external signals: {e}"))
         })?;
 
@@ -438,6 +432,8 @@ struct Plan {
     /// At most half the control interval, so that every coordinator tick sees
     /// fresh data from every worker.
     metrics_interval: Duration,
+    /// Whether the workers have to say more often what they have counted.
+    has_limits: bool,
     drain_timeout: Duration,
     /// Requests due during this time are not part of the results.
     warmup: Duration,
@@ -472,10 +468,8 @@ impl Plan {
         Ok(Self {
             cpus,
             control_interval,
-            metrics_interval: match Limits::from_config(config).is_empty() {
-                true => control_interval / 2,
-                false => LIMIT_CHECK_INTERVAL.min(control_interval / 2),
-            },
+            metrics_interval: control_interval / 2,
+            has_limits: !Limits::from_config(config).is_empty(),
             drain_timeout: config.effective_drain_timeout(),
             warmup: planned_warmup(config)?,
             in_flight_limit,
@@ -654,10 +648,16 @@ where
         let (control_tx, control_rx) = flume::unbounded();
         let (metrics_tx, metrics_rx) = flume::unbounded();
         let (recycle_tx, recycle_rx) = flume::unbounded::<MetricsSnapshot>();
+        let (counts_tx, counts_rx) = flume::unbounded();
+        let counting = plan.has_limits.then_some(Counting {
+            tx: counts_tx,
+            interval: LIMIT_CHECK_INTERVAL.min(plan.metrics_interval),
+        });
         let worker = IoWorkerConfig {
             fire_rx,
             control_rx,
             metrics_tx,
+            counting,
             recycle_rx,
             core_id,
             num_workers: plan.num_workers(),
@@ -678,16 +678,15 @@ where
                 prepare_worker_thread(core_id, cpu);
                 run_worker(&pipeline, worker, in_flight_limit)
             },
-        )
-        // Workers started earlier exit by themselves: dropping `links` closes
-        // their fire channels.
-        ?;
+        )?;
         handles.push(IoWorkerHandle {
             metrics_rx,
+            counts_rx,
             recycle_tx,
             control_tx: control_tx.clone(),
             thread: Some(thread),
             core_id,
+            cpu,
         });
         links.push(WorkerLink {
             fire_tx,
@@ -846,7 +845,10 @@ fn take_early_commands(
     commands: &mut Vec<WorkerCommand>,
 ) -> Result<()> {
     for command in commands_rx.into_iter().flat_map(|rx| rx.try_iter()) {
-        if matches!(command, WorkerCommand::Stop | WorkerCommand::StopNow) {
+        if matches!(
+            command,
+            WorkerCommand::Stop | WorkerCommand::EndLoad | WorkerCommand::StopNow
+        ) {
             return Err(NetAnvilError::StoppedEarly);
         }
         commands.push(command);
@@ -918,10 +920,24 @@ fn await_threads(
     }
 }
 
-fn abort_workers(workers: &[IoWorkerHandle]) {
-    for worker in workers {
-        let _ = worker.control_tx.send(WorkerControl::Abort);
-    }
+/// Start the timer thread for these workers, and wait until it and the workers
+/// are ready. Returns the commands that have arrived meanwhile.
+fn complete_setup(
+    links: Vec<WorkerLink>,
+    prepare_timer: impl FnOnce() -> Breaks + Send + 'static,
+    (events_tx, events_rx): (flume::Sender<ThreadEvent>, &flume::Receiver<ThreadEvent>),
+    commands_rx: Option<&flume::Receiver<WorkerCommand>>,
+    permit: Option<SendPermit>,
+) -> Result<(
+    TimerThreadHandle,
+    flume::Sender<Schedulers>,
+    Vec<WorkerCommand>,
+)> {
+    let num_threads = links.len() + 1;
+    let (timer, start_timer) = spawn_timer(links, prepare_timer, events_tx, permit)?;
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let early_commands = await_threads(num_threads, events_rx, commands_rx, deadline)?;
+    Ok((timer, start_timer, early_commands))
 }
 
 type Schedulers = Vec<Box<dyn RequestScheduler>>;
@@ -936,7 +952,7 @@ fn spawn_timer(
     permit: Option<SendPermit>,
 ) -> Result<(TimerThreadHandle, flume::Sender<Schedulers>)> {
     let (command_tx, command_rx) = flume::unbounded();
-    let stats = TimerStats::new();
+    let stats = TimerStats::new(links.len());
     let thread_stats = stats.clone();
     let (start_tx, start_rx) = flume::bounded::<Schedulers>(1);
     let ready_tx = events_tx.clone();
@@ -1097,7 +1113,10 @@ mod tests {
             assert!(message.contains("thread pool is needed"), "{message}");
         }
     }
-    use netanvil_types::NextRequest;
+    use netanvil_types::{
+        ExecutionResult, GenerateError, HttpRequestSpec, NextRequest, NoopPacketSource,
+        RequestContext, RequestGenerator, RequestTransformer,
+    };
 
     #[test]
     fn a_rate_that_can_be_overridden_does_not_lower_the_in_flight_limit() {
@@ -1151,6 +1170,85 @@ mod tests {
         );
     }
 
+    struct Unused;
+
+    impl RequestGenerator for Unused {
+        type Spec = HttpRequestSpec;
+
+        fn generate(
+            &mut self,
+            _: &RequestContext,
+        ) -> std::result::Result<HttpRequestSpec, GenerateError> {
+            unreachable!()
+        }
+    }
+
+    impl RequestTransformer for Unused {
+        type Spec = HttpRequestSpec;
+
+        fn transform(&self, _: HttpRequestSpec, _: &RequestContext) -> HttpRequestSpec {
+            unreachable!()
+        }
+    }
+
+    impl RequestExecutor for Unused {
+        type Spec = HttpRequestSpec;
+        type PacketSource = NoopPacketSource;
+
+        async fn execute(&self, _: &HttpRequestSpec, _: &RequestContext) -> ExecutionResult {
+            unreachable!()
+        }
+    }
+
+    /// Also if it never gets ready and keeps its ends of their channels.
+    #[test]
+    fn workers_end_if_the_timer_cannot_be_prepared() {
+        for hangs in [false, true] {
+            let config = TestConfig {
+                num_cores: 2,
+                ..Default::default()
+            };
+            let plan = Plan::new(&config, false).unwrap();
+            let pipeline = Arc::new(Pipeline {
+                config,
+                executor_factory: |_: Option<HealthCounters>| Unused,
+                generator_factory: Box::new(|_| Box::new(Unused)),
+                transformer_factory: Box::new(|_| Box::new(Unused)),
+                event_recorder_factory: None,
+            });
+            let (events_tx, events_rx) = flume::unbounded();
+            let (workers, links) = spawn_workers(&pipeline, &plan, &events_tx, None).unwrap();
+            assert_eq!(workers.len(), 2);
+
+            // It hangs until the end of this test.
+            let (_finish, finished) = flume::bounded::<()>(0);
+            let prepare = move || {
+                if hangs {
+                    let _ = finished.recv();
+                }
+                panic!("deliberate panic")
+            };
+            // Nobody waits for the deadline: a stop command has the same effect.
+            let (commands, commands_rx) = flume::unbounded();
+            if hangs {
+                commands.send(WorkerCommand::Stop).unwrap();
+            }
+            let events = (events_tx, &events_rx);
+            let setup = complete_setup(links, prepare, events, Some(&commands_rx), None);
+            assert!(setup.is_err());
+            drop((setup, workers));
+
+            let mut running = 2;
+            while running > 0 {
+                let event = events_rx.recv_timeout(SETUP_TIMEOUT);
+                let event = event.unwrap_or_else(|_| panic!("{running} still run, {hangs}"));
+                if let ThreadEvent::Exited(exit) = event {
+                    running -= usize::from(exit.thread.starts_with("netanvil-io"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn constant_rate_workers_are_evenly_staggered() {
         let start = Instant::now();
@@ -1197,6 +1295,27 @@ mod tests {
         for (i, a) in times.iter().enumerate() {
             assert!(!times[i + 1..].contains(a), "{times:?}");
         }
+    }
+
+    /// Or a late one would send the first requests late.
+    #[test]
+    fn the_start_waits_for_the_timer_thread() {
+        let is_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = is_ready.clone();
+        let prepare = move || {
+            std::thread::sleep(Duration::from_millis(300));
+            ready.store(true, std::sync::atomic::Ordering::SeqCst);
+            Breaks::none()
+        };
+        let (events_tx, events_rx) = flume::unbounded();
+        // As if one worker was ready already.
+        let link = WorkerLink {
+            fire_tx: flume::bounded(1).0,
+            control_tx: flume::unbounded().0,
+        };
+        events_tx.send(ThreadEvent::Ready).unwrap();
+        complete_setup(vec![link], prepare, (events_tx, &events_rx), None, None).unwrap();
+        assert!(is_ready.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

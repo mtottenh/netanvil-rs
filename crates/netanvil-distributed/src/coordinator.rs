@@ -301,6 +301,9 @@ impl Node {
 enum End {
     /// The agents end by themselves, too.
     TimeUp,
+    /// A limit of the test was reached. The agents have to be stopped, but as if
+    /// they had noticed that themselves.
+    Limit,
     /// The agents have to be stopped.
     Stop,
 }
@@ -344,6 +347,8 @@ pub struct DistributedCoordinator<C> {
     /// There was nothing left to cancel when the load ended: all of it has been
     /// generated, or as much as a limit allows, or the test has failed.
     is_decided: bool,
+    /// The load came to its end, and nobody cut it off.
+    load_ended: bool,
     on_progress: Option<ProgressCallback>,
     on_load_ended: Option<Box<dyn FnOnce()>>,
 }
@@ -391,6 +396,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             stop_now: false,
             unwanted: Vec::new(),
             is_decided: false,
+            load_ended: false,
             on_progress: None,
             on_load_ended: None,
             config,
@@ -628,6 +634,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 let request = StopRequest {
                     test: test.clone(),
                     now: self.unwanted.contains(&test.test_id),
+                    load_ended: false,
                 };
                 async move {
                     // Whether that helped shows in the description.
@@ -940,7 +947,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                         return End::Stop;
                     }
                     if self.limits.reached(&self.counts()) {
-                        return End::Stop;
+                        return End::Limit;
                     }
                 }
                 _ = tokio::time::sleep(change.unwrap_or_default()), if change.is_some() => {
@@ -1114,12 +1121,13 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     /// Wait until no agent is occupied by the test any more.
     async fn wind_down(&mut self, end: End) {
         self.is_decided = !self.cancelled;
+        self.load_ended = self.is_decided && !matches!(end, End::Stop);
         if let Some(callback) = self.on_load_ended.take() {
             callback();
         }
         let now = Instant::now();
         let mut stop_at = match end {
-            End::Stop => now,
+            End::Stop | End::Limit => now,
             End::TimeUp => now + self.straggler_grace,
         };
         // The threads of an agent may be busy with a plugin for that long.
@@ -1188,11 +1196,15 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     /// Returns the agents that did not answer, and why.
     async fn stop(&mut self, which: &[usize], now: bool, limit: Duration) -> Vec<(usize, String)> {
         let mut unreachable = Vec::new();
-        let test = self.test.clone();
+        let request = StopRequest {
+            test: self.test.clone(),
+            now,
+            load_ended: self.load_ended,
+        };
         let answers = self
             .ask(limit, which, |client, node| {
-                let (addr, test) = (node.addr.clone(), test.clone());
-                Box::pin(async move { client.stop(&addr, &StopRequest { test, now }).await })
+                let (addr, request) = (node.addr.clone(), request.clone());
+                Box::pin(async move { client.stop(&addr, &request).await })
             })
             .await;
         for (i, answer) in answers {

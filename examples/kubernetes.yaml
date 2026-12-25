@@ -149,6 +149,7 @@ spec:
           secret:
             secretName: netanvil-leader
             defaultMode: 0400
-        # Use a persistent volume to keep results and waiting tests.
+        # Use a persistent volume to keep results, waiting tests, and audit.jsonl, which has
+        # who changed what.
         - name: results
           emptyDir: {}

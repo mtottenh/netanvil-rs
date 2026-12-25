@@ -24,6 +24,7 @@ use netanvil_proto::cluster::{
     TestRequest, WindowReport, PROTOCOL_VERSION, RELEASE,
 };
 use netanvil_proto::LEADER_START_TIMEOUT;
+use netanvil_serve::Name;
 use netanvil_types::counts::merge_header_counts;
 use netanvil_types::text::printable;
 use netanvil_types::{
@@ -102,6 +103,8 @@ pub struct AgentStatus {
     pub id: NodeId,
     /// Where the leader reaches the agent.
     pub addr: String,
+    /// The name in the certificate that it has shown there.
+    pub certificate: Option<Name>,
     pub cores: usize,
     /// `None` if it does not answer.
     pub state: Option<NodeState>,
@@ -161,8 +164,11 @@ pub struct DistributedTestResult {
 /// What became of a test on one agent.
 #[derive(Debug, Clone)]
 pub struct NodeOutcome {
+    /// What the agent calls itself.
     pub id: NodeId,
     pub addr: String,
+    /// The name in the certificate that it has shown there.
+    pub certificate: Option<Name>,
     pub status: NodeStatus,
     pub error: Option<String>,
     /// Limits of its machine that may have influenced the test.
@@ -185,6 +191,7 @@ pub enum NodeStatus {
 struct Node {
     id: NodeId,
     addr: String,
+    certificate: Option<Name>,
     cores: usize,
     workers: usize,
     /// Its place among the agents, known when all are ready.
@@ -218,7 +225,37 @@ struct Node {
     allowed: u64,
 }
 
+/// Who an agent is.
+#[derive(Clone, Copy)]
+struct Identity<'a> {
+    /// What it calls itself. That proves nothing.
+    id: &'a NodeId,
+    addr: &'a str,
+    certificate: Option<&'a Name>,
+}
+
+impl Identity<'_> {
+    /// Whether it calls itself like another agent, by the address of that one or by
+    /// the name in its certificate. Its results would look like those of the other.
+    fn poses_as(self, other: Identity) -> bool {
+        let NodeId(id) = self.id;
+        // By default, this is HOST:PORT.
+        let host = id.rsplit_once(':').map_or(id.as_str(), |(host, _)| host);
+        let is_it = |name: &Name| [id, host].contains(&name.as_str());
+        let by_name = other.certificate.is_some_and(is_it);
+        id == other.addr || by_name && self.certificate != other.certificate
+    }
+}
+
 impl Node {
+    fn identity(&self) -> Identity<'_> {
+        Identity {
+            id: &self.id,
+            addr: &self.addr,
+            certificate: self.certificate.as_ref(),
+        }
+    }
+
     /// Whether the test may still occupy the agent.
     fn is_open(&self) -> bool {
         !self.lost && self.phase.is_some_and(|p| p != TestPhase::Finished)
@@ -409,7 +446,15 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     ///
     /// Returns when the agents are free again or cannot be reached.
     pub async fn run(&mut self) -> Result<DistributedTestResult> {
-        self.connect().await?;
+        if let Err(e) = self.connect().await {
+            if !self.cancelled {
+                return Err(e);
+            }
+            // Whoever has cancelled the test may not know that it could not run.
+            let mut result = self.result(Duration::ZERO);
+            result.error = Some(e.to_string());
+            return Ok(result);
+        }
         let started = match self.bring_up().await {
             Ok(started) => started,
             Err(e) => {
@@ -458,6 +503,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         let mut instances: Vec<(String, String)> = Vec::new();
         let mut left_behind = Vec::new();
         for (addr, answer) in addrs.iter().zip(answers) {
+            let certificate = self.client.certificate(addr);
             let description = match answer {
                 Ok(description) => description,
                 Err(e) => {
@@ -465,6 +511,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     agents.push(AgentStatus {
                         id: NodeId(addr.clone()),
                         addr: addr.clone(),
+                        certificate,
                         cores: 0,
                         state: None,
                         last_seen: None,
@@ -475,6 +522,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             agents.push(AgentStatus {
                 id: description.node.id.clone(),
                 addr: addr.clone(),
+                certificate: certificate.clone(),
                 cores: description.node.cores,
                 state: Some(description.node.state),
                 last_seen: Some(SystemTime::now()),
@@ -502,6 +550,23 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 ));
                 continue;
             }
+            let new = Identity {
+                id: &description.node.id,
+                addr,
+                certificate: certificate.as_ref(),
+            };
+            let confused = self.nodes.iter().map(Node::identity).find_map(|old| {
+                let either_way = [(new, old), (old, new)];
+                either_way.into_iter().find(|(a, b)| a.poses_as(*b))
+            });
+            if let Some((this, other)) = confused {
+                problems.push(format!(
+                    "{}: calls itself '{}', but that is the name of the agent at {}; use \
+                     --node-id to change it",
+                    this.addr, this.id, other.addr
+                ));
+                continue;
+            }
             instances.push((description.instance, addr.clone()));
             if let Some(test) = description.busy_with {
                 if test.leader_id == self.test.leader_id {
@@ -513,6 +578,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             self.nodes.push(Node {
                 id: node.id,
                 addr: addr.clone(),
+                certificate,
                 cores: node.cores,
                 workers: node.cores,
                 placement: Placement::alone(node.cores),
@@ -1204,6 +1270,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             .map(|node| NodeOutcome {
                 id: node.id.clone(),
                 addr: node.addr.clone(),
+                certificate: node.certificate.clone(),
                 status: match (&node.error, node.lost) {
                     (_, true) => NodeStatus::Lost,
                     (Some(_), false) => NodeStatus::Failed,
@@ -1448,6 +1515,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             .map(|node| AgentStatus {
                 id: node.id.clone(),
                 addr: node.addr.clone(),
+                certificate: node.certificate.clone(),
                 cores: node.cores,
                 state: match (node.lost, node.is_open()) {
                     (true, _) => None,
@@ -1663,6 +1731,7 @@ mod tests {
                 .map(|&(duration_secs, last_sent_secs)| NodeOutcome {
                     id: NodeId("a".into()),
                     addr: "a:1".into(),
+                    certificate: None,
                     status: NodeStatus::Completed,
                     error: None,
                     warnings: Vec::new(),

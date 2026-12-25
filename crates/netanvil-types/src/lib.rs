@@ -10,6 +10,7 @@ pub mod criteria;
 pub mod distribution;
 pub mod dns_spec;
 pub mod error;
+mod hidden;
 pub mod kinds;
 pub mod load;
 pub mod metrics;
@@ -46,6 +47,7 @@ pub use criteria::{Criterion, Judgement, Measured, Verdict};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result};
+pub use hidden::HIDDEN;
 pub use kinds::{PluginType, Protocol};
 pub use load::PlannedLoad;
 pub use metrics::{

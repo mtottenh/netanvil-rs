@@ -11,7 +11,7 @@ use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
 use netanvil_distributed::{LeaderMetricsState, QueueConfig, ResultStore, TestQueue, TestStatus};
 use netanvil_runner::Hooks;
-use netanvil_serve::Kind;
+use netanvil_serve::{Kind, Port};
 use netanvil_test_servers::recording;
 use netanvil_types::parse::format_duration;
 use netanvil_types::{MetricsSource, TestConfig};
@@ -143,6 +143,7 @@ fn on_a_cluster(config: TestConfig, load: Load, push: bool) -> Seen {
     });
 
     let id = queue.enqueue_own(config).unwrap();
+    let program = testing::machine().caller(Port::LeaderServer, Kind::Signal, "monitoring");
     let mut rates = Vec::new();
     let info = loop {
         let info = queue.get_info(&id).unwrap();
@@ -152,7 +153,7 @@ fn on_a_cluster(config: TestConfig, load: Load, push: bool) -> Seen {
         if let Some(progress) = queue.get_progress(&id) {
             load.saw_rate(progress.target_rps);
             if push {
-                let _ = queue.send_signal(&id, "load".into(), load.now());
+                let _ = queue.send_signal(&id, "load".into(), load.now(), &program);
             }
             rates.push((progress.elapsed, progress.target_rps));
         }

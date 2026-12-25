@@ -43,8 +43,17 @@ workload) where an external scheduler or UI drives test execution.
 	the answers of the API says why. Default: _/opt/netanvil-rs/results_.
 
 *--max-results* _N_
-	Maximum number of completed results to retain. Older results are
-	pruned when the cap is exceeded. Default: _100_.
+	How many tests are kept after their end, with their results. That includes
+	those that were cancelled before they began. If there are more, whoever has
+	the most loses the oldest one. So many tests of one person or program do not
+	push out the results of those who have fewer. Tests that belong to nobody,
+	because older releases have stored them, count as those of one more person.
+	Default: _100_.
+
+*--audit-log* _FILE_
+	File to which the daemon adds a line for each change that a client makes, and
+	for clients that it refuses, see *AUDIT LOG*. Default: _audit.jsonl_ in
+	*--results-dir*.
 
 *--artifact-dir* _DIR_
 	Directory in which submitted tests may create files, which is created if
@@ -53,7 +62,7 @@ workload) where an external scheduler or UI drives test execution.
 	are written by the agents, each to its own *--artifact-dir*.
 
 *--no-submitted-metrics-url*
-	Refuse tests that have an _external_metrics_url_. The leader would poll
+	Refuse tests that have an _external_metrics_. The leader would poll
 	it, so a submitter could reach what only the leader can, although all that
 	is made of the answer is one number.
 
@@ -83,11 +92,21 @@ without them:
 A client of the API needs a certificate of the CA in _ca.crt_ as well. What it can do
 depends on what this says:
 
-- An _operator_ can do everything. That includes plugins and any load on all agents.
+- An _operator_ can do everything. That includes plugins, any load on all agents, and
+  the tests of others.
+- A _submitter_ can submit tests without a plugin, and change and stop those that
+  were submitted with the same name. That also means any load on all agents.
+- A _viewer_ can see all tests and results, but change nothing.
 - With one for a _signal_, a program can use *PUT /tests/{id}/signal*, and nothing
   else.
 - With one for _metrics_, a program can read _/metrics/prometheus_ and _/health_, and
   nothing else.
+
+What a test sends is only shown to operators and to the one who has submitted it. In
+place of values of headers, bodies, payloads, the code of a plugin and what a URL asks
+for after a _?_, all others see _[hidden]_. The same goes for the errors of a test with a
+plugin, which can quote its code. Everybody who can see tests sees the path of a URL, so
+no secret belongs there.
 
 Everybody else is refused, also with a certificate of the same CA. The files are read
 at the start. Restart the daemon for new ones.
@@ -113,13 +132,44 @@ A proxy in front of the API has to pass on the connections as they are. If it en
 TLS itself, the API only sees the certificate of the proxy, so all its users can do
 the same.
 
+# AUDIT LOG
+
+The daemon writes down who changes something. For each change, one line of JSON is
+added to the file of *--audit-log*, which only the user of the daemon can read. The
+same line is in the log of the daemon after _audit:_. This cannot be turned off, and
+without the file the daemon does not start. If it cannot be written to later, the log
+says so.
+
+A line has the _time_ in UTC, _name_, _kind_ and _serial_ number of the certificate
+that the client has shown, its _address_, the _permission_ that it needed, _method_
+and _path_ of the request, the ID of the _test_, the name of the _signal_ if it is one,
+and the _status_ of the answer with its _error_. *netanvil-cli certs list* shows the
+same serial numbers.
+
+There are also lines for clients that are refused, with the status 403. Somebody who
+does not even get a connection, because a certificate has ended or comes from another
+CA, is there with _address_ and _error_ only. Requests that only read something, or
+that were not possible, are not in the file. They are in the log with
+*RUST_LOG*=_debug_.
+
+Refusals and signals can come in any number. If the same one comes again and again, there
+is at most one line per minute: for the first one at once, and for the last one at the
+end of the minute, so it can come after others with a later _time_. _left\_out_ says how
+many there were in between. A signal with another name or for another test is not the
+same. If one certificate has more than 100 different ones within a minute, each further
+signal has a line, and all further refusals share one.
+
+The file grows with each change. It can be moved away at any time: the daemon then
+begins a new one. In addition, *GET /tests/{id}* says who has submitted and stopped a
+test, and shows the first 100 changes, at most 20 of them signals.
+
 # METRICS OPTIONS
 
 *--metrics-port* _PORT_
 	Another port for Prometheus, on all interfaces. Exposes the same aggregated
 	metrics as one-shot mode, so Prometheus scrape configuration is
 	identical regardless of which leader variant is running. Clients need a
-	certificate for _metrics_ or an _operator_ here as well. Omit to disable.
+	certificate here as well, for example one for _metrics_. Omit to disable.
 
 # HEALTH OPTIONS
 
@@ -156,6 +206,9 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   the test to its end.
 - *GET /tests/{id}* -- fetch the status and metrics of a specific test. For a
   test that failed, _error_ says why, for example which agent rejected it.
+  _submitted_by_ says whose test it is, _stopped_by_ who has cancelled it, and
+  _changes_ what was done to it while it ran, each with the name and the serial number
+  of a certificate. _plugin_sha256_ says which plugin it has.
 - *DELETE /tests/{id}* -- cancel a queued test or abort a running one, which then
   waits for its requests in flight. A second one ends that wait. Agents that do
   not confirm it within 4 seconds count as lost. If the load has already ended by
@@ -168,7 +221,7 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   _verdict_ whether the test has passed its _criteria_. A test that did not is
   _completed_ nevertheless.
 - *GET /agents* -- the agents as last seen, with _Idle_, _Running_ or
-  _Unreachable_ as _state_.
+  _Unreachable_ as _state_, and the name in the _certificate_ of each.
 - *GET /metrics/prometheus* -- Prometheus exposition format (if not routed to
   *--metrics-port*).
 
@@ -245,9 +298,9 @@ With a port of its own for Prometheus:
 
 	netanvil-cli leader-server --workers agent1:9090,agent2:9090 --certs /etc/netanvil --results-dir /var/lib/netanvil/results --max-results 500 --metrics-port 9500
 
-Submit a test via curl, with the certificate of an operator:
+Submit a test via curl, with the certificate of a submitter:
 
-	curl --cacert ca.crt --cert operator.crt --key operator.key -X POST https://leader:8080/tests -H 'Content-Type: application/json' -d '{"targets": ["http://target:8080/"], "duration": "5m", "rate": {"type": "Static", "rps": 1000}, "criteria": ["latency-p99 < 200"]}'
+	curl --cacert ca.crt --cert submitter.crt --key submitter.key -X POST https://leader:8080/tests -H 'Content-Type: application/json' -d '{"targets": ["http://target:8080/"], "duration": "5m", "rate": {"type": "Static", "rps": 1000}, "criteria": ["latency-p99 < 200"]}'
 
 # SEE ALSO
 

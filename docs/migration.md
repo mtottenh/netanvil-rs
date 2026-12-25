@@ -24,8 +24,12 @@ metrics. Without certificates, none of them starts any more. A `test` without
 - *Tokens* of a program that was built from source in between are gone. Their options
   and variables are errors now, which say what to do.
 - *Programs that use the API of a leader or a test*, such as `curl`, have to use
-  `https` and need a certificate for an `operator`. Those that only send signals need
-  one for `signal`.
+  `https` and need a certificate. The one for an `operator` lets them do everything. At
+  `leader-server`, one for a `submitter` is enough for a program that submits tests
+  without a plugin, and one for a `viewer` if it only looks at them. Those that only
+  send signals need one for `signal`.
+- *Tests that a daemon has stored before* belong to nobody, so only an `operator` can
+  see everything in them and cancel those that are still waiting.
 - *Prometheus* needs `scheme: https`, and a certificate for `metrics` in its
   `tls_config`. This also goes for `--metrics-port`.
   [examples/prometheus.yml](../examples/prometheus.yml) is complete.

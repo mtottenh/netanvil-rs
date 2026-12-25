@@ -6,6 +6,7 @@ mod common;
 #[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -72,6 +73,16 @@ impl Running {
 
     fn log(&self) -> String {
         self.log.lock().unwrap().clone()
+    }
+
+    /// Wait until the log contains this.
+    fn says(&self, expected: &str) {
+        let started = Instant::now();
+        while !self.log().contains(expected) {
+            let log = self.log();
+            assert!(started.elapsed() < Duration::from_secs(30), "{log}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Where a service listens, once the log says so.
@@ -621,11 +632,12 @@ const LEADER_ROUTES: &Table = &[
     ("GET", "/agents", "ReadTests"),
     ("PUT", "/tests/x/signal", "PushSignal"),
     ("POST", "/tests", "SubmitTest"),
-    ("DELETE", "/tests/x", "ControlAnyTest"),
-    ("PUT", "/tests/x/rate", "ControlAnyTest"),
-    ("PUT", "/tests/x/hold", "ControlAnyTest"),
-    ("DELETE", "/tests/x/hold", "ControlAnyTest"),
-    ("PUT", "/tests/x/controller", "ControlAnyTest"),
+    // For a test of somebody else, `ControlAnyTest`.
+    ("DELETE", "/tests/x", "ControlOwnTests"),
+    ("PUT", "/tests/x/rate", "ControlOwnTests"),
+    ("PUT", "/tests/x/hold", "ControlOwnTests"),
+    ("DELETE", "/tests/x/hold", "ControlOwnTests"),
+    ("PUT", "/tests/x/controller", "ControlOwnTests"),
 ];
 
 /// Of a single test.
@@ -663,7 +675,7 @@ const PERMISSIONS: &[(&str, &[&str], &str)] = &[
     (
         "ReadTests",
         &["viewer", "submitter", "operator"],
-        "to see all tests and everything in them you need",
+        "to see all tests and their results you need",
     ),
     (
         "PushSignal",
@@ -673,12 +685,22 @@ const PERMISSIONS: &[(&str, &[&str], &str)] = &[
     (
         "SubmitTest",
         &["submitter", "operator"],
-        "to submit tests and plugins you need",
+        "to submit tests you need",
+    ),
+    (
+        "SubmitPlugin",
+        &["operator"],
+        "to submit plugins that all agents then run you need",
+    ),
+    (
+        "ControlOwnTests",
+        &["submitter", "operator"],
+        "to change and stop own tests you need",
     ),
     (
         "ControlAnyTest",
         &["operator"],
-        "to change and stop all tests you need",
+        "to change and stop all tests and see everything in them you need",
     ),
     ("DriveAgent", &["leader"], "to control every agent you need"),
 ];
@@ -686,8 +708,8 @@ const PERMISSIONS: &[(&str, &[&str], &str)] = &[
 /// Whose certificates count at an agent, at a test, and at a leader with an API.
 /// All others may do nothing there, whatever the table above says.
 const AT_AN_AGENT: &[&str] = &["leader", "metrics"];
-const AT_A_TEST: &[&str] = &["metrics", "signal", "operator"];
-const AT_A_LEADER: &[&str] = &["metrics", "signal", "operator"];
+const AT_A_TEST: &[&str] = &["metrics", "viewer", "signal", "operator"];
+const AT_A_LEADER: &[&str] = &["metrics", "viewer", "signal", "submitter", "operator"];
 
 fn has(kind: &str, permission: &str) -> bool {
     let entry = PERMISSIONS.iter().find(|(p, _, _)| *p == permission);
@@ -956,6 +978,79 @@ fn nobody_else_can_talk_to_any_port() {
     }
 }
 
+/// Nobody can switch that off.
+#[test]
+fn a_daemon_writes_down_who_wants_to_change_something() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("results");
+    let in_results = results.join("audit.jsonl");
+    let elsewhere = dir.path().join("elsewhere");
+    let results = results.to_str().unwrap();
+    let metrics = ["--metrics-port", "0"];
+    let option = [&metrics[..], &["--audit-log", elsewhere.to_str().unwrap()]].concat();
+    for (more, path) in [(&metrics[..], &in_results), (&option, &elsewhere)] {
+        let daemon = Running::start(&mut command(&daemon(results, "127.0.0.1:0", more)));
+        let api = daemon.addr("leader API");
+        for (kind, status) in [
+            (Kind::Submitter, 200),
+            (Kind::Viewer, 403),
+            (Kind::Signal, 403),
+        ] {
+            // The other port has the same record.
+            let answer = match kind {
+                Kind::Signal => {
+                    let metrics = daemon.addr("metrics");
+                    get(&client(kind), &metrics, "/metrics/prometheus")
+                }
+                _ => post(&client(kind), &api, "/tests", &submission()).0,
+            };
+            assert_eq!(answer, status);
+            // The answer comes after the line.
+            let lines = std::fs::read_to_string(path).unwrap();
+            let last = lines.lines().last().unwrap();
+            let line: Value = serde_json::from_str(last).unwrap();
+            assert_eq!(line["kind"], kind.as_str());
+            assert_eq!(line["status"], status);
+            daemon.says(&format!("audit: {last}"));
+        }
+        let file = std::fs::metadata(path).unwrap();
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        let lines = std::fs::read_to_string(path).unwrap();
+        assert_eq!(lines.lines().count(), 3, "{lines}");
+    }
+
+    // A directory is not a file.
+    let args = daemon(results, "127.0.0.1:0", &["--audit-log", results]);
+    let error = failure(&mut command(&args));
+    let expected = format!("cannot write the audit log {results}");
+    assert!(error.contains(&expected), "{error}");
+}
+
+/// With or without the certificate of somebody who is known elsewhere.
+#[test]
+fn the_log_of_an_agent_says_whom_it_has_refused() {
+    let agent = Running::start(&mut command(&AGENT));
+    let info = url(&agent.addr("agent"), "/info");
+    let answer = client(Kind::Operator).get(&info).send().unwrap();
+    assert_eq!(answer.status().as_u16(), 403);
+    let ca = std::fs::read(machine().dir().trusted()).unwrap();
+    let ca = reqwest::Certificate::from_pem(&ca).unwrap();
+    let nobody = Client::builder().no_proxy().add_root_certificate(ca);
+    nobody.build().unwrap().get(&info).send().unwrap_err();
+    agent.says("there was no certificate");
+    let log = agent.log();
+    let lines = log.lines().filter_map(|line| line.split_once(" audit: "));
+    let lines: Vec<Value> = lines
+        .map(|(_, line)| serde_json::from_str(line).unwrap())
+        .collect();
+    let seen = lines.iter().map(|line| (&line["kind"], &line["status"]));
+    let expected = [(json!("operator"), json!(403)), (json!(null), json!(null))];
+    assert!(
+        seen.eq(expected.iter().map(|(kind, status)| (kind, status))),
+        "{log}"
+    );
+}
+
 /// Everybody can ask it, so there must not be anything else.
 #[test]
 fn a_health_port_only_says_whether_a_service_works() {
@@ -976,15 +1071,7 @@ fn a_health_port_only_says_whether_a_service_works() {
         assert_eq!(post(&operator, &api, "/tests", &test).0, 200);
     }
     let leader = client(Kind::Leader);
-    let started = Instant::now();
-    while !agent.log().contains("test started") {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "{}",
-            agent.log()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    agent.says("test started");
 
     let anybody = Client::builder().no_proxy().build().unwrap();
     for service in [&agent, &daemon] {

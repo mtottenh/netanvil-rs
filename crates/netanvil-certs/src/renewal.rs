@@ -118,7 +118,7 @@ impl Dir {
                 let wanted = Some(unsigned.fingerprint);
                 if self.key_of_certificate(kind) == wanted {
                     Progress::None
-                } else if fingerprint_of(&unsigned.key) == wanted {
+                } else if fingerprint_of(&unsigned.key).ok() == wanted {
                     Progress::KeyInPlace(unsigned)
                 } else {
                     let why = format!("this is of no use without {}. Remove it", next.0.display());
@@ -271,9 +271,7 @@ impl Dir {
     /// elsewhere by now, and that certificate is for the same key.
     fn request_again(&self, kind: Kind) -> Result<Unsigned, Error> {
         let (key, request) = (self.next_key(kind), self.next_request(kind));
-        let private = PrivateKey::from_pem(&files::read(&key, Rule::Secret)?);
-        let private = private.map_err(Error::file(&key))?;
-        let text = Request::create(&private, &self.present_addresses(kind)?)?;
+        let text = Request::create(&private_key(&key)?, &self.present_addresses(kind)?)?;
         files::create(&request, text)?;
         self.unsigned(kind, (key, request), true)
     }
@@ -287,6 +285,11 @@ impl Dir {
         now: SystemTime,
     ) -> Result<Details, Error> {
         let request = Request::read(&unsigned.request)?;
+        // Or else another machine would get a certificate with the name of this one.
+        if fingerprint_of(&unsigned.key)? != request.key.fingerprint() {
+            let key = unsigned.key.display();
+            return Err(Error::Refused(format!("this is not for the key {key}")));
+        }
         let certificate = ca.sign(owner, &request.addresses, &request.key, lifetime, now)?;
         let details = certificate.details().clone();
         let place = files::unfinished_dir(self.path())?;
@@ -297,10 +300,13 @@ impl Dir {
     }
 }
 
-/// Of the public key that belongs to the private key in a file, if that can be used.
-fn fingerprint_of(key: &Path) -> Option<Fingerprint> {
-    let key = PrivateKey::from_pem(&files::read(key, Rule::Secret).ok()?).ok()?;
-    Some(key.public().ok()?.fingerprint())
+fn private_key(path: &Path) -> Result<PrivateKey, Error> {
+    PrivateKey::from_pem(&files::read(path, Rule::Secret)?).map_err(Error::file(path))
+}
+
+/// Of the public key that belongs to the private key in a file.
+fn fingerprint_of(key: &Path) -> Result<Fingerprint, Error> {
+    Ok(private_key(key)?.public()?.fingerprint())
 }
 
 /// Where the owner of a certificate is. It can be one from before there were marks.

@@ -73,6 +73,10 @@ pub struct ControlServer {
 }
 
 impl ControlServer {
+    /// How many files a server has open without any client: the socket that it
+    /// listens on, and those of its runtime.
+    pub const FILES: u64 = 5;
+
     /// Listen on a port, or an address and a port, for clients that `access`
     /// lets in. See [`Service::bind`].
     ///

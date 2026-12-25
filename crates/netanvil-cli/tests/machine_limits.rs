@@ -5,9 +5,10 @@
 mod clients;
 
 use std::io::{BufRead, BufReader};
+use std::net::TcpStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use clients::https;
@@ -136,25 +137,117 @@ fn with_any_number_of_files_a_test_works_or_says_that_it_needs_more() {
     let _alone = alone();
     let server = recording::http();
     let url = format!("http://{}/", server.addr);
+    let dir = tempfile::tempdir().unwrap();
     let mut args = vec!["test", "--url", &url, "--cores", "1"];
     args.extend(["--rps", "50", "--duration", "200ms"]);
-    let works: Vec<_> = (4..=18)
-        .map(|files| {
-            let before = server.connections();
-            // The shell would need another file to redirect the output.
-            let output = limited(files, "", "off", &args).output().unwrap();
-            let code = output.status.code().unwrap();
-            let said = format!("{output:?}");
-            assert!(!said.contains("panicked"), "{files}: {said}");
-            if code != 0 {
-                assert!(said.contains("LimitNOFILE"), "{files}: {said}");
-                assert_eq!(server.connections(), before, "{files}: {said}");
-            }
-            code == 0
-        })
+    let api = ["--api-port", "0"];
+    for (extra, logged) in [(&[][..], false), (&api, false), (&[], true), (&api, true)] {
+        let works: Vec<_> = (4..=24)
+            .map(|files| {
+                let case = format!("{extra:?}, event log: {logged}, {files} files");
+                let log = dir.path().join(format!("{}-{files}", extra.len()));
+                let mut args = [&args[..], extra].concat();
+                if logged {
+                    args.extend(["--event-log-dir", log.to_str().unwrap()]);
+                }
+                let before = server.connections();
+                // The shell would need another file to redirect the output.
+                let output = limited(files, "", "off", &args).output().unwrap();
+                let code = output.status.code().unwrap();
+                let said = format!("{output:?}");
+                assert!(!said.contains("panicked"), "{case}: {said}");
+                if code != 0 {
+                    assert!(said.contains("LimitNOFILE"), "{case}: {said}");
+                    assert_eq!(server.connections(), before, "{case}: {said}");
+                }
+                code == 0
+            })
+            .collect();
+        assert!(works.is_sorted(), "{works:?}");
+        assert!(!works[0] && works[20], "{works:?}");
+    }
+}
+
+#[test]
+fn a_test_says_if_some_workers_cannot_have_a_connection() {
+    let _alone = alone();
+    let server = recording::http();
+    let url = format!("http://{}/", server.addr);
+    let mut args = vec!["test", "--url", &url, "--cores", "3"];
+    args.extend(["--rps", "30", "--duration", "200ms"]);
+    let warned: Vec<_> = (18..=30)
+        .map(|files| run(files, "off", &args))
+        .filter(|(code, _)| *code != 2)
+        .map(|(_, said)| said.contains("not all of the 3 workers can have a connection"))
         .collect();
-    assert!(works.is_sorted(), "{works:?}");
-    assert!(!works[0] && works[14], "{works:?}");
+    // With one file for connections and with two, but not with three.
+    assert_eq!(warned[..3], [true, true, false], "{warned:?}");
+    assert!(!warned[3..].contains(&true), "{warned:?}");
+}
+
+/// It either ends at once and says why, or it answers.
+#[test]
+fn an_agent_that_could_not_answer_does_not_start() {
+    let _alone = alone();
+    let client = https(&machine().dir().files(Kind::Leader));
+    let args = ["agent", "--listen", "127.0.0.1:0", "--cores", "1"];
+    let mut files = 4;
+    let (_agent, addr, log) = loop {
+        assert!(files < 30, "no agent starts");
+        // The shell would need another file to redirect the output.
+        let mut command = limited(files, "", "info", &args);
+        let command = command.stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut process = command.spawn().unwrap();
+        let log = BufReader::new(process.stderr.take().unwrap());
+        let mut agent = Agent {
+            process,
+            addr: String::new(),
+        };
+        let mut lines = log.lines().map_while(Result::ok);
+        let mut said = String::new();
+        let mut listening = lines.by_ref().inspect(|line| said += line);
+        let line = listening.find(|line| line.contains("agent listening"));
+        let addr = line.map(|line| {
+            let addr = line.split("addr=").nth(1).unwrap();
+            addr.split_whitespace().next().unwrap().to_owned()
+        });
+        let answers = addr.as_ref().is_some_and(|addr| {
+            let answer = client.get(format!("https://{addr}/info")).send();
+            answer.is_ok_and(|answer| answer.status().is_success())
+        });
+        if answers {
+            break (agent, addr.unwrap(), lines);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = agent.process.try_wait().unwrap() {
+                break status;
+            }
+            let hangs = "it neither answers nor ends";
+            assert!(Instant::now() < deadline, "{files}: {hangs}: {said}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        lines.for_each(|line| said += &line);
+        assert!(!status.success(), "{files}: {said}");
+        assert!(said.contains("LimitNOFILE"), "{files}: {said}");
+        assert!(!said.contains("panicked"), "{files}: {said}");
+        files += 1;
+    };
+    drop(client);
+
+    // It has a file for one of these. That there is none for the other is only
+    // said once, however often it tries. The first may have to wait as well, for
+    // the end of the connection from above.
+    let clients = [(); 2].map(|()| TcpStream::connect(&addr).unwrap());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || log.for_each(|line| drop(tx.send(line))));
+    let about = |line: &String| line.contains("cannot accept connections");
+    let patience = Duration::from_secs(5);
+    while !about(&rx.recv_timeout(patience).expect("it says nothing")) {}
+    std::thread::sleep(Duration::from_secs(1));
+    let again: Vec<_> = rx.try_iter().filter(about).collect();
+    assert!(again.len() <= 1, "{again:?}");
+    drop(clients);
 }
 
 #[test]

@@ -21,9 +21,12 @@ use rustls::{AlertDescription, CertificateError, ClientConfig};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Largest accepted answer. The longest are reports, usually with less than
-/// 100 KB.
-const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
+/// Largest accepted report or result. They usually have less than 100 KB.
+const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
+
+/// The same for all other answers. Some of what they say comes into the log each time, and
+/// to everybody who asks this leader about its agents.
+pub const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 /// How many connections are tried for a request, if they end before it is sent.
 const MAX_CONNECTIONS: usize = 5;
@@ -167,10 +170,11 @@ impl HttpNodeClient {
         addr: &str,
         command: &str,
         request: &impl Serialize,
+        max_bytes: usize,
     ) -> Result<T, NodeError> {
         let url = format!("https://{addr}/cluster/{command}");
         let request = self.client()?.post(url).json(request);
-        self.answer(addr, request).await
+        self.answer(addr, request, max_bytes).await
     }
 
     async fn order(
@@ -179,7 +183,8 @@ impl HttpNodeClient {
         command: &str,
         request: &impl Serialize,
     ) -> Result<(), NodeError> {
-        let _: serde_json::Value = self.command(addr, command, request).await?;
+        let answer = self.command(addr, command, request, MAX_ANSWER_BYTES);
+        let _: serde_json::Value = answer.await?;
         Ok(())
     }
 
@@ -187,8 +192,9 @@ impl HttpNodeClient {
         &self,
         addr: &str,
         request: reqwest::RequestBuilder,
+        max_bytes: usize,
     ) -> Result<T, NodeError> {
-        serde_json::from_slice(&self.body(addr, request).await?)
+        serde_json::from_slice(&self.body(addr, request, max_bytes).await?)
             .map_err(|e| NodeError::NoAnswer(format!("cannot understand the answer: {e}")))
     }
 
@@ -197,6 +203,7 @@ impl HttpNodeClient {
         &self,
         addr: &str,
         request: reqwest::RequestBuilder,
+        max_bytes: usize,
     ) -> Result<Vec<u8>, NodeError> {
         let send = async || {
             let request = request.try_clone().expect("its body is not a stream");
@@ -205,10 +212,14 @@ impl HttpNodeClient {
         let mut response = until_sent(send).await.map_err(|e| self.no_answer(&e))?;
         self.check_name(addr, &response)?;
         let status = response.status();
+        let max_bytes = match status.is_success() {
+            true => max_bytes,
+            false => MAX_ANSWER_BYTES,
+        };
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| self.no_answer(&e))? {
-            if body.len() + chunk.len() > MAX_ANSWER_BYTES {
-                let message = format!("the answer is longer than {MAX_ANSWER_BYTES} bytes");
+            if body.len() + chunk.len() > max_bytes {
+                let message = format!("the answer is longer than {max_bytes} bytes");
                 return Err(NodeError::NoAnswer(message));
             }
             body.extend_from_slice(&chunk);
@@ -443,7 +454,8 @@ impl NodeClient for HttpNodeClient {
 
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
         let url = format!("https://{addr}/info");
-        let body = self.body(addr, self.client()?.get(url)).await?;
+        let request = self.client()?.get(url);
+        let body = self.body(addr, request, MAX_ANSWER_BYTES).await?;
         NodeDescription::read(&body).map_err(NodeError::NoAnswer)
     }
 
@@ -467,7 +479,8 @@ impl NodeClient for HttpNodeClient {
         let url = format!("https://{addr}/cluster/prepare");
         let request = self.client()?.post(url);
         let request = request.header(CONTENT_TYPE, "application/json");
-        self.answer(addr, request.body(body)).await
+        self.answer(addr, request.body(body), MAX_ANSWER_BYTES)
+            .await
     }
 
     async fn start(&self, addr: &str, request: &StartRequest) -> Result<(), NodeError> {
@@ -479,7 +492,8 @@ impl NodeClient for HttpNodeClient {
     }
 
     async fn report(&self, addr: &str, request: &ReportRequest) -> Result<TestReport, NodeError> {
-        self.command(addr, "report", request).await
+        self.command(addr, "report", request, MAX_REPORT_BYTES)
+            .await
     }
 
     async fn stop(&self, addr: &str, request: &StopRequest) -> Result<(), NodeError> {
@@ -487,7 +501,8 @@ impl NodeClient for HttpNodeClient {
     }
 
     async fn result(&self, addr: &str, request: &TestRequest) -> Result<TestOutcome, NodeError> {
-        self.command(addr, "result", request).await
+        self.command(addr, "result", request, MAX_REPORT_BYTES)
+            .await
     }
 
     async fn revoke(
@@ -495,7 +510,8 @@ impl NodeClient for HttpNodeClient {
         addr: &str,
         request: &RevokedRequest,
     ) -> Result<RevokedAnswer, NodeError> {
-        self.command(addr, "revoked", request).await
+        self.command(addr, "revoked", request, MAX_ANSWER_BYTES)
+            .await
     }
 }
 

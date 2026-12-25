@@ -207,6 +207,9 @@ pub(crate) struct Trust {
 /// such a CA could make one that leaves no room for the list that revokes it.
 const ROOM_FOR_OTHERS: usize = files::MAX_BYTES as usize / 2;
 
+/// So many characters of the name of a CA are told to others.
+const MAX_NAME: usize = 256;
+
 impl Trust {
     pub fn new(mut cas: Vec<TrustedCa>, lists: Vec<List>) -> Result<Self, String> {
         let mut others = Vec::new();
@@ -317,7 +320,8 @@ impl Trust {
         let mut newest = Vec::new();
         for (ca, list) in of_cas.chain(of_others) {
             let one = RevocationList {
-                ca,
+                // Nobody has to read or keep more than that.
+                ca: ca.chars().take(MAX_NAME).collect(),
                 number: list.map(|list| list.number().to_string()),
                 issued: list.map(|list| timestamp(list.issued())),
             };

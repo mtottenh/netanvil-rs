@@ -1110,6 +1110,11 @@ before, like `netanvil-cli leader`, which stores nothing, it can only say that t
 another one than its own now. This finds somebody who does not hide, and proves nothing: an
 agent only knows its last use, and only since it was started.
 
+What an agent says about itself comes into logs, and to everybody who asks the leader about
+its agents. So names, numbers and IDs in it have at most 128 bytes, the name of a CA has
+1024, and an answer that is no report or result has 64 KiB. A leader has no use for an agent
+that says more.
+
 **Keys beside plugins.** The sandbox of plugins limits what they can do, but it is one line of
 defence. A key that is good for every machine should not be behind it alone. So before a
 test with a plugin, the agent tries to open the keys of leaders, operators and CAs in all

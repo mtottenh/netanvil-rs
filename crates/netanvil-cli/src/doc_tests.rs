@@ -34,9 +34,10 @@ use netanvil_certs::{files, Files, Lifetime, Request};
 use netanvil_core::controller::autotune::{MAX_EXTENSION, MIN_DELAYS, MIN_INTERVALS, MIN_LIMIT};
 use netanvil_core::controller::{STALL_PATIENCE, WRONG_WAY_PATIENCE};
 use netanvil_core::engine::SETUP_TIMEOUT;
+use netanvil_distributed::client::MAX_ANSWER_BYTES;
 use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_TIMEOUT};
 use netanvil_distributed::{TestInfo, LOOK_AGAIN};
-use netanvil_proto::cluster::{lease_for, MAX_HEARTBEAT};
+use netanvil_proto::cluster::{lease_for, MAX_CA_NAME_BYTES, MAX_HEARTBEAT, MAX_WORD_BYTES};
 use netanvil_proto::AGENT_START_TIMEOUT;
 use netanvil_serve::{Audit, HealthPort, Kind, Name, Permission, Port, Service, MAX_BODY_BYTES};
 use netanvil_types::{
@@ -1819,6 +1820,15 @@ fn limits_of_certificates() -> Vec<Place> {
                 "for {} minutes",
                 Files::LONGEST_LOOK.as_secs() / 60
             )],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "What an agent says about itself"),
+            vec![
+                format!("at most {MAX_WORD_BYTES} bytes"),
+                format!("has {MAX_CA_NAME_BYTES},"),
+                format!("has {} KiB", MAX_ANSWER_BYTES / 1024),
+            ],
         ),
         (page, section(page, "# LIFETIMES"), lifetimes),
         (

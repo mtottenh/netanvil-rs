@@ -2534,6 +2534,47 @@ fn list(ca: &str, number: Option<u32>) -> RevocationList {
     }
 }
 
+/// All that an agent answers can come into the log of the leader, and be shown to others.
+#[tokio::test(start_paused = true)]
+async fn an_agent_cannot_tell_long_stories_in_its_answers() {
+    let long = "9".repeat(1000);
+    let agents: Arc<Mutex<Vec<AgentStatus>>> = Arc::default();
+    // This agent says that it has what it has got. A test goes on without that.
+    let cluster = Cluster::of(&[Fake {
+        lists: vec![list("X", Some(1))],
+        ..agent("a")
+    }]);
+    *cluster.1.borrow_mut() = vec![RevocationList {
+        number: Some(long.clone()),
+        ..list("X", Some(2))
+    }];
+    let mut leader = coordinator(&cluster, config(5));
+    leader.set_agents(agents.clone());
+    assert_eq!(run(&cluster, leader).await.result().error, None);
+    assert_eq!(cluster.get("a").given_lists.len(), 1);
+    {
+        let agents = agents.lock().unwrap();
+        assert_eq!(agents[0].revocation_lists, [list("X", Some(1))]);
+        let warnings: Vec<_> = agents[0].warnings().collect();
+        let expected = "the number or time of a list has 1000 bytes";
+        assert!(warnings[0].contains(expected), "{warnings:?}");
+    }
+
+    // Whoever does not say properly who has used it takes no part.
+    let cluster = Cluster::of(&[Fake {
+        used_meanwhile: used_by(&long, "unknown", "10.0.0.9"),
+        ..agent("a")
+    }]);
+    let error = run(&cluster, coordinator(&cluster, config(5)))
+        .await
+        .error();
+    assert!(
+        error.contains("the name of a leader has 1000 bytes"),
+        "{error}"
+    );
+    assert!(cluster.get("a").stops > 0);
+}
+
 /// Before the test, and while it runs if there is a new one.
 #[tokio::test(start_paused = true)]
 async fn agents_get_the_lists_of_their_leader() {

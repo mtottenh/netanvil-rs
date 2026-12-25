@@ -12,11 +12,15 @@ use netanvil_certs::{ClientFiles, Clock, Dir, Files, Notice, ServerFiles};
 use netanvil_distributed::{
     DistributedCoordinator, DistributedTestResult, HttpNodeClient, NodeClient, NodeError,
 };
-use netanvil_proto::cluster::{NodeDescription, TestRef, PROTOCOL_VERSION};
+use netanvil_proto::cluster::{
+    NodeDescription, PrepareRequest, RateRequest, ReportRequest, RevokedRequest, StartRequest,
+    StopRequest, TestRef, TestRequest, PROTOCOL_VERSION,
+};
 use netanvil_serve::{Access, ClientTls, Kind, Port, ServerTls, Usage};
 use netanvil_test_servers::recording;
-use netanvil_types::{NodeId, NodeInfo, NodeState, RateConfig, TestConfig};
+use netanvil_types::{NodeId, NodeInfo, NodeState, Placement, RateConfig, TestConfig};
 use rustls::{ServerConnection, StreamOwned};
+use serde_json::{json, Value};
 use tracing::Level;
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -652,6 +656,180 @@ fn a_peer_that_is_not_an_agent_is_named() {
     for reason in ["cannot understand the answer", "HTTP status 404"] {
         let error = error_about(&addr);
         assert!(error.contains(reason) && error.contains(&addr), "{error}");
+    }
+}
+
+/// What an agent says about itself comes into the log of the leader, and to everybody who
+/// asks that.
+#[test]
+fn an_agent_cannot_tell_a_leader_long_stories() {
+    let story = "x".repeat(60_000);
+    let info = json!({
+        "id": "a", "addr": "a:1", "cores": 1, "state": "Idle",
+        "protocol_version": PROTOCOL_VERSION, "release": "1.2.3", "instance": "i",
+        "revocation_lists": [],
+    });
+    let with = |name: &str, value: Value| {
+        let mut info = info.clone();
+        info[name] = value;
+        info.to_string()
+    };
+    let used = |leader: &str| {
+        json!({
+            "id": "1", "leader": leader, "serial": "1", "address": "10.0.0.1", "ago_ms": 1,
+            "your_address": "10.0.0.1",
+        })
+    };
+    let too_long = "the answer is longer than 65536 bytes";
+    for (status, answer, expected) in [
+        (
+            "200 OK",
+            with("id", json!(story)),
+            "a node ID needs 1 to 128",
+        ),
+        (
+            "200 OK",
+            with("last_use", used(&story)),
+            "the name of a leader has 60000 bytes",
+        ),
+        (
+            "200 OK",
+            with("release", json!("x".repeat(70_000))),
+            too_long,
+        ),
+        // Nobody knows what another version may say.
+        (
+            "200 OK",
+            {
+                let mut old: Value = with("last_use", used(&story)).parse().unwrap();
+                old["protocol_version"] = json!(9);
+                old.to_string()
+            },
+            "it runs 1.2.3 with version 9",
+        ),
+        (
+            "403 Forbidden",
+            json!({ "error": "x".repeat(70_000) }).to_string(),
+            too_long,
+        ),
+    ] {
+        let addr = agent_like(move |mut stream| {
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+        });
+        let error = error_about(&addr);
+        assert!(error.contains(expected), "{expected}: {error:.500}");
+        assert!(error.len() < 1000, "{} bytes", error.len());
+    }
+}
+
+/// Of a refusal, a leader never reads more than what can be shown to somebody. Reports and
+/// results have more room than all others.
+#[tokio::test]
+async fn a_leader_reads_no_more_of_an_answer_than_it_needs() {
+    let agent_that_says = |status: &'static str| {
+        agent_like(move |mut stream| {
+            let mut request = Vec::new();
+            let mut part = [0; 4096];
+            let is_complete = |request: &[u8]| {
+                let request = String::from_utf8_lossy(request).to_lowercase();
+                let (head, body) = request.split_once("\r\n\r\n")?;
+                let length = head.lines().find_map(|l| l.strip_prefix("content-length:"));
+                let length = length.map_or(0, |length| length.trim().parse().unwrap());
+                Some(body.len() == length)
+            };
+            while is_complete(&request) != Some(true) {
+                let count = stream.read(&mut part).unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&part[..count]);
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n{}",
+                " ".repeat(70_000)
+            );
+        })
+    };
+    let test = TestRef {
+        test_id: "t".into(),
+        leader_id: "l".into(),
+    };
+    let config = TestConfig::default();
+    let prepare = PrepareRequest {
+        protocol_version: PROTOCOL_VERSION,
+        release: "1.2.3".into(),
+        test: test.clone(),
+        lease_ms: 1000,
+        planned_load: config.planned_load(),
+        config,
+    };
+    let rate = RateRequest {
+        test: test.clone(),
+        seq: 1,
+        rps: 1.0,
+        max_requests: None,
+        heard_ms: 0,
+    };
+    let start = StartRequest {
+        rate: rate.clone(),
+        placement: Placement::alone(1),
+    };
+    let stop = StopRequest {
+        test: test.clone(),
+        now: true,
+        load_ended: false,
+    };
+    let revoked = RevokedRequest {
+        test: None,
+        lists: String::new(),
+    };
+    let report = ReportRequest {
+        test: test.clone(),
+        heard_ms: 0,
+    };
+    let result = TestRequest { test };
+
+    let too_long = "the answer is longer than 65536 bytes";
+    for (status, about_the_test) in [
+        ("200 OK", "cannot understand the answer: EOF"),
+        ("403 Forbidden", too_long),
+    ] {
+        let addr = &agent_that_says(status);
+        let leader = testing::client(Kind::Leader, Kind::Agent);
+        let client = HttpNodeClient::new(leader).unwrap();
+        for (command, answer, expected) in [
+            ("info", client.describe(addr).await.map(drop), too_long),
+            (
+                "prepare",
+                client.prepare(addr, &prepare).await.map(drop),
+                too_long,
+            ),
+            ("start", client.start(addr, &start).await, too_long),
+            ("rate", client.set_rate(addr, &rate).await, too_long),
+            ("stop", client.stop(addr, &stop).await, too_long),
+            (
+                "revoked",
+                client.revoke(addr, &revoked).await.map(drop),
+                too_long,
+            ),
+            (
+                "report",
+                client.report(addr, &report).await.map(drop),
+                about_the_test,
+            ),
+            (
+                "result",
+                client.result(addr, &result).await.map(drop),
+                about_the_test,
+            ),
+        ] {
+            let error = answer.unwrap_err().to_string();
+            assert!(error.contains(expected), "{command}, {status}: {error}");
+        }
     }
 }
 

@@ -528,10 +528,6 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 problems.push(format!("{addr}: {problem}"));
                 continue;
             }
-            if let Err(problem) = description.node.id.check() {
-                problems.push(format!("{addr}: {problem}; use --node-id to change it"));
-                continue;
-            }
             let same_process = instances
                 .iter()
                 .find(|(i, _)| !i.is_empty() && *i == description.instance);
@@ -784,7 +780,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             async move {
                 let asked = SystemTime::now();
                 let answer = within(limit, client.prepare(&addr, &request)).await;
-                (i, answer.map(|answer| (answer.last_use, asked)))
+                let checked = answer.and_then(|answer| match answer.check() {
+                    Ok(()) => Ok((answer.last_use, asked)),
+                    Err(problem) => Err(NodeError::NoAnswer(problem)),
+                });
+                (i, checked)
             }
         };
         // Leaders that want the same agents ask the same one first. Whoever gets

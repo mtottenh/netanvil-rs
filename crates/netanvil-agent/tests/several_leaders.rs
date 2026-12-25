@@ -83,7 +83,10 @@ impl Leader {
 
     fn info(&self) -> NodeDescription {
         let answer = self.client.get(format!("{}/info", self.agent)).send();
-        answer.unwrap().json().unwrap()
+        let info = NodeDescription::read(&answer.unwrap().bytes().unwrap()).unwrap();
+        // Leaders have no use for an agent that says more.
+        assert_eq!(info.check(), Ok(()));
+        info
     }
 
     fn prepare(&self, id: &str, config: &TestConfig) -> Result<Option<LastUse>, String> {
@@ -503,6 +506,13 @@ fn an_agent_only_passes_on_what_is_short() {
     let longest = "x".repeat(128);
     assert_eq!(leader.prepare(&longest, &config), Ok(None));
     leader.stop(&longest);
+
+    // There is no limit for the name of a CA.
+    let name = "\u{1f980}".repeat(2000);
+    let ca = machine.ca_between(&name);
+    let leader = Leader::of(&ca, &machine, "leader2", &agent);
+    let of_ca = leader.info().revocation_lists.pop().unwrap();
+    assert!(of_ca.ca.ends_with(&"\u{1f980}".repeat(200)), "{of_ca:?}");
 }
 
 /// Whoever has a copy of a leader's key looks like that leader, except that this one

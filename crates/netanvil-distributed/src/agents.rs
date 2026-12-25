@@ -81,7 +81,11 @@ pub(crate) struct Look {
 pub(crate) async fn look(client: &impl NodeClient, addr: &str) -> Result<Look, NodeError> {
     let asked = SystemTime::now();
     let mut description = within(REQUEST_TIMEOUT, client.describe(addr)).await?;
-    let about_lists = match description.check_version() {
+    let version = description.check_version();
+    if let Err(problem) = description.check() {
+        return Err(NodeError::NoAnswer(version.err().unwrap_or(problem)));
+    }
+    let about_lists = match version {
         Ok(()) => {
             let theirs = &mut description.revocation_lists;
             share_lists(client, addr, theirs, None, REQUEST_TIMEOUT).await
@@ -117,7 +121,12 @@ pub(crate) async fn share_lists(
     let (own, lists) = client.revocation_lists();
     differing(&own, theirs).next()?;
     let request = RevokedRequest { test, lists };
-    match within(limit, client.revoke(addr, &request)).await {
+    let answer = within(limit, client.revoke(addr, &request)).await;
+    let checked = answer.and_then(|answer| match answer.check() {
+        Ok(()) => Ok(answer),
+        Err(problem) => Err(NodeError::NoAnswer(problem)),
+    });
+    match checked {
         Ok(answer) => *theirs = answer.revocation_lists,
         Err(e) => {
             return Some(format!(

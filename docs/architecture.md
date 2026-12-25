@@ -435,7 +435,7 @@ Each tick, and once for the whole test, the load is assessed:
 When requests wait for connections, there are either too few of them, or the server
 does not answer as fast as usual. While requests wait, all connections are busy. So the
 time for which they were busy is compared with the time that all requests that were due
-would have needed at the usual speed of the server. If that is less, the connections
+would have needed at the usual speed of the server. If that is clearly less, by a tenth, the connections
 would have been enough, and the server is also to blame (`Slowdown`): it paused or
 became slower, or it takes much longer for some requests than for others. Otherwise it
 is not, and requests that are dropped at the in-flight limit or unfinished at the end do

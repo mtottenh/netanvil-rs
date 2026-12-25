@@ -706,14 +706,18 @@ fn waits_dominate(metrics: &AggregateMetrics) -> bool {
 ///
 /// If the server has been slow from the start, that is its usual speed: nothing
 /// tells it from one that needs more connections.
+///
+/// If the queue is worked off before the test ends, both times are about the same,
+/// except that the median is not quite the mean. So the difference has to be clear.
 fn were_enough_connections(load: &Load, metrics: &AggregateMetrics) -> Option<bool> {
+    const CLEARLY_LESS: f64 = 0.9;
     let usual_ns = load.usual_service_ns?;
     let attempted = load.dispatched + load.dropped;
     // Otherwise it works off a queue from before.
     let is_comparable = attempted >= metrics.total_requests();
     let needed_ns = attempted as f64 * usual_ns as f64;
     let busy_ns = metrics.connection_waits().service_sum_ns as f64;
-    is_comparable.then_some(needed_ns < busy_ns)
+    is_comparable.then_some(needed_ns < CLEARLY_LESS * busy_ns)
 }
 
 /// Whether so many of the requests were delayed that this says something. Among a
@@ -1185,6 +1189,15 @@ mod tests {
         }
     }
 
+    /// The connections are just enough, so short pauses are too much.
+    #[test]
+    fn a_server_that_pauses_is_blamed_if_it_was_busy_before() {
+        let model = Model { rps: 200, ..MODEL };
+        let (_, end) = model.run(pauses(0.17));
+        assert_eq!(end.assessment, BothSaturated, "{end:?}");
+        assert!(end.server_signals.contains(&ServerSignal::Slowdown));
+    }
+
     /// The server is as fast as ever, and more connections are all it takes.
     #[test]
     fn a_server_is_not_blamed_for_a_lack_of_connections() {
@@ -1242,6 +1255,23 @@ mod tests {
         for info in &ticks[20..] {
             assert_eq!(info.server_signals, [], "{info:?}");
         }
+    }
+
+    /// Then the connections were busy for just as long as the requests needed, give
+    /// or take what some answers are late.
+    #[test]
+    fn a_server_is_not_blamed_if_the_queue_is_worked_off_in_the_end() {
+        let model = Model {
+            rps: 20,
+            connections: 1,
+            secs: 3,
+            drain: 10,
+            ..MODEL
+        };
+        let (_, end) = model.run(|_, n| if n % 4 == 0 { 0.115 } else { 0.1 });
+        assert_eq!(end.in_flight_count, 0);
+        assert_eq!(end.client_signals, [ClientSignal::TooFewConnections]);
+        assert_eq!(end.server_signals, [], "{end:?}");
     }
 
     #[test]

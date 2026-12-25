@@ -2,12 +2,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use netanvil_types::{ExecutionError, ExecutionResult, FastOpen, RequestContext, TimingBreakdown};
 
 use crate::wait::ConnectionWait;
+use crate::within::within_and_receive;
 
 /// Progress of one request.
 ///
@@ -156,10 +158,22 @@ impl Attempt {
         timeout: Duration,
         request: impl Future<Output = Result<(), ExecutionError>>,
     ) -> ExecutionResult {
+        self.run_and_receive(context, timeout, request, || {}).await
+    }
+
+    /// The same if another task receives the reply. When the time is over, `receive`
+    /// hands over what that task has not got to yet.
+    pub async fn run_and_receive(
+        &self,
+        context: &RequestContext,
+        timeout: Duration,
+        request: impl Future<Output = Result<(), ExecutionError>>,
+        receive: impl FnMut(),
+    ) -> ExecutionResult {
         self.wait.set_timeout(timeout);
-        let error = match compio::time::timeout(timeout, request).await {
-            Ok(result) => result.err(),
-            Err(_elapsed) => Some(self.timed_out(timeout)),
+        let error = match within_and_receive(timeout, pin!(request), receive).await {
+            Some(result) => result.err(),
+            None => Some(self.timed_out(timeout)),
         };
         self.finish(context, error)
     }
@@ -212,6 +226,7 @@ impl Attempt {
             },
             status: self.status.get(),
             bytes_sent: self.bytes_sent.get(),
+            bytes_received: self.bytes_received.get(),
             response_size: self.bytes_received.get(),
             error,
             response_headers: None,
@@ -222,6 +237,9 @@ impl Attempt {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use compio::io::AsyncRead;
     use netanvil_types::ClientError;
 
     use super::*;
@@ -253,6 +271,29 @@ mod tests {
         assert!(matches!(r.error, Some(ExecutionError::Timeout)));
         assert_eq!((r.request_id, r.bytes_sent), (9, 10));
         assert!(r.timing.total >= Duration::from_millis(5));
+    }
+
+    /// It gets no processor from the time the request is sent until after its timeout.
+    #[compio::test]
+    async fn a_reply_in_time_counts_even_if_it_is_noticed_late() {
+        // Each time, the choice could be right by accident.
+        for _ in 0..30 {
+            let (socket, mut sender) = std::os::unix::net::UnixStream::pair().unwrap();
+            sender.write_all(b"reply").unwrap();
+            let mut socket = compio::net::UnixStream::from_std(socket).unwrap();
+            let a = Attempt::start();
+            let context = context();
+            let mut request = pin!(a.run(&context, Duration::from_millis(5), async {
+                let received = socket.read(Vec::with_capacity(10)).await;
+                a.received(received.0.unwrap() as u64);
+                Ok(())
+            }));
+            assert!(futures::poll!(request.as_mut()).is_pending());
+            std::thread::sleep(Duration::from_millis(10));
+            let r = request.await;
+            assert!(r.error.is_none(), "{:?}", r.error);
+            assert_eq!(r.response_size, 5);
+        }
     }
 
     #[compio::test]

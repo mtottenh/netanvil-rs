@@ -5,6 +5,7 @@
 mod clients;
 
 use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -24,7 +25,8 @@ fn alone() -> MutexGuard<'static, ()> {
 }
 
 /// The binary, in a process that may only have this many open files. The shell
-/// can redirect its output.
+/// can redirect its output. Files that this test happens to have inherited, like
+/// the lock of a script that runs it, are not passed on: they would count.
 fn limited(files: u32, redirect: &str, log: &str, args: &[&str]) -> Command {
     let mut command = Command::new("sh");
     command
@@ -36,6 +38,16 @@ fn limited(files: u32, redirect: &str, log: &str, args: &[&str]) -> Command {
         .env("NETANVIL_CERTS", machine().dir().path())
         .env("RUST_LOG", log)
         .stdin(Stdio::null());
+    let only_standard_streams = || {
+        let flags = libc::CLOSE_RANGE_CLOEXEC as libc::c_int;
+        // SAFETY: no pointers. Closing them at once would close one that `Command` needs.
+        match unsafe { libc::close_range(3, libc::c_uint::MAX, flags) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    };
+    // SAFETY: a single system call, which is allowed after a fork.
+    unsafe { command.pre_exec(only_standard_streams) };
     command
 }
 
@@ -116,6 +128,33 @@ fn a_test_without_files_for_connections_is_refused() {
     let (code, said) = run(16, "off", &args("1"));
     assert_eq!(code, 0, "{said}");
     assert!(server.connections() > 0);
+}
+
+/// There is none with which it starts and then cannot do its work.
+#[test]
+fn with_any_number_of_files_a_test_works_or_says_that_it_needs_more() {
+    let _alone = alone();
+    let server = recording::http();
+    let url = format!("http://{}/", server.addr);
+    let mut args = vec!["test", "--url", &url, "--cores", "1"];
+    args.extend(["--rps", "50", "--duration", "200ms"]);
+    let works: Vec<_> = (4..=18)
+        .map(|files| {
+            let before = server.connections();
+            // The shell would need another file to redirect the output.
+            let output = limited(files, "", "off", &args).output().unwrap();
+            let code = output.status.code().unwrap();
+            let said = format!("{output:?}");
+            assert!(!said.contains("panicked"), "{files}: {said}");
+            if code != 0 {
+                assert!(said.contains("LimitNOFILE"), "{files}: {said}");
+                assert_eq!(server.connections(), before, "{files}: {said}");
+            }
+            code == 0
+        })
+        .collect();
+    assert!(works.is_sorted(), "{works:?}");
+    assert!(!works[0] && works[14], "{works:?}");
 }
 
 #[test]

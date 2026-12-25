@@ -40,6 +40,8 @@ Nobody works on these. Those with a question need a decision first.
 - [ ] Measurements on a machine with many cores, chiplets and sockets. So far, larger
   machines are only simulated.
 - [ ] One timer thread per last-level cache, if the measurements show that one is not enough
+- [ ] Requests from several source addresses, for more connections to one target than one
+  address has ports, and for targets that treat clients by their address
 - [ ] Load tests of Rust functions. The design and prototypes are on the branch
   `claude/balter-api-design`. Open: tokio as an optional dependency, and whether it is published.
 - [ ] Login with the accounts of a company (single sign-on). The login is built for further methods.

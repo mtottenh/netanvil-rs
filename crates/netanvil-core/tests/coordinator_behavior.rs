@@ -253,6 +253,19 @@ fn a_thread_that_does_not_stop_costs_one_grace_period_but_not_the_result() {
     assert!(fake.control_rx.drain().any(aborted));
 }
 
+/// A worker that is told to end at once can do so before the timer thread sends
+/// its last requests.
+#[test]
+fn requests_that_no_worker_has_seen_are_abandoned() {
+    let mut fake = fake(Duration::from_millis(10));
+    fake.metrics_tx.send(snapshot(5)).unwrap();
+    fake.timer_stats.dispatched.store(14, Relaxed);
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    let result = fake.coordinator.run().unwrap();
+    assert_eq!((result.total_requests, result.abandoned_requests), (5, 9));
+}
+
 #[test]
 fn a_stop_command_reaches_busy_workers_directly() {
     let mut fake = fake(Duration::from_secs(3600));

@@ -128,6 +128,8 @@ impl AgentServer {
     /// A single tokio `current_thread` runtime does all control-plane HTTP
     /// serving.
     pub fn run(self) -> std::io::Result<()> {
+        // A leader that gets no answer takes this agent for lost.
+        let _responsive = netanvil_core::priority::stay_responsive();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

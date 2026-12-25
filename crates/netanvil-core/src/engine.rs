@@ -28,6 +28,7 @@ use crate::io_worker::{io_worker_loop, panic_message, IoWorkerConfig, WorkerMetr
 use crate::isolation::AffinityGuard;
 use crate::limits::Limits;
 use crate::placement::{self, CoreLayout, CpuClaim};
+use crate::priority;
 use crate::result::TestResult;
 use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
 use crate::signal::{make_signal_source, HttpSignalPoller};
@@ -315,6 +316,7 @@ where
 
         // The coordinator runs on this thread. Pin it before spawning anything,
         // so that threads started by libraries stay off the hot cores.
+        let _responsive = priority::stay_responsive();
         let _restore_affinity = AffinityGuard::save();
         if let Some(cpu) = plan.layout().coordinator {
             if let Err(e) = pin_current_thread(cpu) {
@@ -737,10 +739,8 @@ fn prepare_worker_thread(core_id: usize, cpu: Option<CpuId>) {
             "I/O worker: not using the real-time priority that this process was started with"
         );
     }
-    // Elevate I/O worker priority (nice -10)
-    #[cfg(target_os = "linux")]
-    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -10) } != 0 {
-        tracing::debug!(core_id, "I/O worker: nice -10 failed (not privileged)");
+    if !priority::set_nice(priority::WORKER) {
+        tracing::debug!(core_id, "I/O worker: no right to raise the priority");
     }
 }
 
@@ -1010,8 +1010,7 @@ fn prioritize_timer(share: Option<f64>, set_real_time: impl FnOnce() -> bool) ->
     }
     // Without breaks, an inherited one is no good either.
     leave_real_time();
-    // SAFETY: only sets the priority of this thread.
-    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -20) } == 0 {
+    if priority::set_nice(priority::TIMER) {
         tracing::info!("timer thread: nice -20 (SCHED_FIFO unavailable)");
     } else {
         tracing::warn!("timer thread: failed to elevate priority");

@@ -111,7 +111,8 @@ The following rate-mode flags are documented in full in
 	Never poll while waiting for the next request. Without this, a worker wakes
 	up shortly before a request is due and polls until then, for some 10 to 100
 	microseconds, because requests would be late by the time it takes to wake
-	up. It does not do so if there is a CPU quota that is not enough for all
+	up: with this option, typically by 10 to 40 microseconds instead of 1 or 2.
+	It does not do so if there is a CPU quota that is not enough for all
 	workers, and pauses when it has to wait for a CPU itself. It does not notice
 	when others have to wait because of it. So use this option if the target or
 	other work runs on the same CPUs or on their hyperthread siblings, if the
@@ -342,6 +343,9 @@ Live control API on port 8080 -- start the test in the background then poll:
 	curl --cacert ca.crt --cert operator.crt --key operator.key https://localhost:8080/metrics
 	curl --cacert ca.crt --cert operator.crt --key operator.key -X PUT https://localhost:8080/hold -H 'Content-Type: application/json' -d '{"rps": 5000}'
 	```
+
+The new rate applies at once, but _/metrics_ only shows it after the next control
+interval.
 
 # SEE ALSO
 

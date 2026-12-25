@@ -26,12 +26,14 @@ static IS_BUSY: AtomicBool = AtomicBool::new(false);
 /// Never closed, so that a signal handler cannot hit another file with this number.
 static TTY: AtomicI32 = AtomicI32::new(-1);
 static BEFORE: Settings = Settings(UnsafeCell::new(MaybeUninit::uninit()));
+/// BEFORE can be read.
+static IS_KNOWN: AtomicBool = AtomicBool::new(false);
 
 /// The settings of the terminal before the view.
 struct Settings(UnsafeCell<MaybeUninit<libc::termios>>);
 
-// SAFETY: `enter` writes them before it sets IS_SHOWN, and `restore` reads them after
-// it has cleared it. Both have IS_BUSY meanwhile.
+// SAFETY: `enter` writes them while it has IS_BUSY, and not while IS_KNOWN is set. All
+// others only read them, and only while it is.
 unsafe impl Sync for Settings {}
 
 /// Another screen, no cursor, pasted text with marks, and no new line behind the last
@@ -50,18 +52,21 @@ pub fn is_shown() -> bool {
     IS_SHOWN.load(SeqCst)
 }
 
-/// Take IS_BUSY. Others have it for much less than a millisecond, unless this has
-/// interrupted them: then there is no use in waiting.
-fn lock() {
+/// Take IS_BUSY. Returns whether that was possible: others have it for much less than a
+/// millisecond, unless this has interrupted them, or the terminal takes nothing. Then
+/// there is no use in waiting.
+fn lock() -> bool {
     for _ in 0..100 {
         if !IS_BUSY.swap(true, SeqCst) {
-            return;
+            return true;
         }
         // SAFETY: without descriptors, this only waits.
         unsafe { libc::poll(std::ptr::null_mut(), 0, 1) };
     }
+    false
 }
 
+/// Only for whoever has it.
 fn unlock() {
     IS_BUSY.store(false, SeqCst);
 }
@@ -69,28 +74,33 @@ fn unlock() {
 /// Leave the view, if it is there. Calls nothing that a signal handler may not call.
 /// Returns whether there was something to do.
 pub fn restore(patience: Duration) -> bool {
-    if !IS_SHOWN.swap(false, SeqCst) {
-        return false;
-    }
-    lock();
-    LEFT.store(END.len(), SeqCst);
+    // The process can end as soon as this returns. So if somebody else is at it, let them
+    // finish, or do what matters most in their place.
+    let is_alone = lock();
+    let was_shown = IS_SHOWN.swap(false, SeqCst);
     let (tty, until) = (TTY.load(SeqCst), Instant::now() + patience);
     // First, because it never waits: another signal may end the process meanwhile.
-    // SAFETY: `enter` has written the settings, see `Settings`. What was typed for
-    // the view is not for the shell.
-    unsafe {
-        libc::tcflush(tty, libc::TCIFLUSH);
-        libc::tcsetattr(tty, libc::TCSANOW, (*BEFORE.0.get()).as_ptr());
-    }
-    while !send_end() {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
+    if (was_shown || !is_alone) && IS_KNOWN.load(SeqCst) {
+        // SAFETY: see `Settings`. What was typed for the view is not for the shell.
+        unsafe {
+            libc::tcflush(tty, libc::TCIFLUSH);
+            libc::tcsetattr(tty, libc::TCSANOW, (*BEFORE.0.get()).as_ptr());
         }
-        wait_for_room(Some(left));
     }
-    unlock();
-    true
+    if was_shown {
+        LEFT.store(END.len(), SeqCst);
+        while !send_end() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            wait_for_room(Some(left));
+        }
+    }
+    if is_alone {
+        unlock();
+    }
+    was_shown
 }
 
 /// Go on with END. Returns whether that was all.
@@ -212,7 +222,9 @@ impl Terminal {
 
     /// Begin to show the view.
     pub fn enter(&mut self) -> io::Result<()> {
-        lock();
+        if !lock() {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
         let mut settings = MaybeUninit::uninit();
         // SAFETY: the pointers are valid. Settings are written only if they are read
         // successfully, and `BEFORE` is ours, see `Settings`.
@@ -220,7 +232,9 @@ impl Terminal {
             match libc::tcgetattr(self.tty, settings.as_mut_ptr()) {
                 0 => {
                     let mut raw = settings.assume_init();
+                    IS_KNOWN.store(false, SeqCst);
                     *BEFORE.0.get() = settings;
+                    IS_KNOWN.store(true, SeqCst);
                     LEFT.store(0, SeqCst);
                     libc::cfmakeraw(&mut raw);
                     // Before the change, so that nothing can happen in between.
@@ -277,13 +291,15 @@ impl Terminal {
         if self.unsent.is_empty() {
             return Ok(());
         }
-        lock();
-        // Somebody may have restored it just now.
-        let written = match is_shown() {
+        // Whoever has it for so long restores the terminal.
+        let is_alone = lock();
+        let written = match is_alone && is_shown() {
             true => write(self.tty, &self.unsent),
             false => Err(io::ErrorKind::NotConnected.into()),
         };
-        unlock();
+        if is_alone {
+            unlock();
+        }
         self.unsent.drain(..written?);
         Ok(())
     }
@@ -298,5 +314,25 @@ impl Terminal {
             Ok(read) => Ok(&buf[..read]),
             Err(_) => not_now().map(|none| &buf[..none]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The process ends when this returns, for example because of a second signal. Then
+    /// whoever has begun to restore the terminal has to be done with that.
+    #[test]
+    fn restoring_waits_for_whoever_is_at_it() {
+        assert!(lock());
+        let begin = Instant::now();
+        assert!(!restore(Duration::ZERO));
+        assert!(begin.elapsed() >= Duration::from_millis(100));
+        assert!(!lock(), "it is still theirs");
+        unlock();
+        assert!(!restore(Duration::ZERO));
+        assert!(lock(), "it is free again");
+        unlock();
     }
 }

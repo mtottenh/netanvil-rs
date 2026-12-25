@@ -154,27 +154,31 @@ fn collect_completions(since: Instant) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use compio::io::AsyncRead;
+    use compio::net::UnixStream;
+
     use super::*;
     use crate::oneshot;
 
     const MS: Duration = Duration::from_millis(1);
 
-    /// A socket with these datagrams in it.
-    fn socket_with(datagrams: usize) -> compio::net::UdpSocket {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        for _ in 0..datagrams {
-            sender
-                .send_to(b"reply", socket.local_addr().unwrap())
-                .unwrap();
-        }
-        compio::net::UdpSocket::from_std(socket).unwrap()
+    /// A socket with so many bytes in it. They are there at once, unlike those that are
+    /// sent through the network, even on this machine.
+    fn socket_with(bytes: usize) -> UnixStream {
+        let (socket, mut sender) = std::os::unix::net::UnixStream::pair().unwrap();
+        sender.write_all(&vec![7; bytes]).unwrap();
+        // It is not closed, as that would be a result as well.
+        std::mem::forget(sender);
+        UnixStream::from_std(socket).unwrap()
     }
 
-    async fn receive(socket: &compio::net::UdpSocket, datagrams: usize) {
-        for _ in 0..datagrams {
-            let received = socket.recv(Vec::with_capacity(10)).await;
-            assert_eq!(received.0.unwrap(), 5);
+    /// Each byte takes an operation of its own.
+    async fn receive(mut socket: &UnixStream, bytes: usize) {
+        for _ in 0..bytes {
+            let received = socket.read(Vec::with_capacity(1)).await;
+            assert_eq!(received.0.unwrap(), 1);
         }
     }
 
@@ -210,7 +214,6 @@ mod tests {
         assert!(futures::poll!(request.as_mut()).is_ready());
     }
 
-    /// Each of them takes an operation of its own.
     #[compio::test]
     async fn a_reply_in_many_parts_counts() {
         const PARTS: usize = 10 * QUIET_TURNS as usize;

@@ -227,6 +227,9 @@ impl Attempt {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use compio::io::AsyncRead;
     use netanvil_types::ClientError;
 
     use super::*;
@@ -265,16 +268,13 @@ mod tests {
     async fn a_reply_in_time_counts_even_if_it_is_noticed_late() {
         // Each time, the choice could be right by accident.
         for _ in 0..30 {
-            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            sender
-                .send_to(b"reply", socket.local_addr().unwrap())
-                .unwrap();
-            let socket = compio::net::UdpSocket::from_std(socket).unwrap();
+            let (socket, mut sender) = std::os::unix::net::UnixStream::pair().unwrap();
+            sender.write_all(b"reply").unwrap();
+            let mut socket = compio::net::UnixStream::from_std(socket).unwrap();
             let a = Attempt::start();
             let context = context();
             let mut request = pin!(a.run(&context, Duration::from_millis(5), async {
-                let received = socket.recv(Vec::with_capacity(10)).await;
+                let received = socket.read(Vec::with_capacity(10)).await;
                 a.received(received.0.unwrap() as u64);
                 Ok(())
             }));

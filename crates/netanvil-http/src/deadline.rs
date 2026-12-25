@@ -218,7 +218,9 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use compio::io::AsyncRead;
     use std::future::pending;
+    use std::io::Write;
     use std::pin::pin;
 
     fn deadlines(queue: &Queue) -> Vec<Instant> {
@@ -315,18 +317,13 @@ mod tests {
         let tasks = Rc::<Tasks>::default();
         let limits = Deadlines::new(LIMIT);
         for _ in 0..30 {
-            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            for _ in 0..2 {
-                sender
-                    .send_to(b"reply", socket.local_addr().unwrap())
-                    .unwrap();
-            }
-            let socket = compio::net::UdpSocket::from_std(socket).unwrap();
+            let (socket, mut sender) = std::os::unix::net::UnixStream::pair().unwrap();
+            sender.write_all(b"reply").unwrap();
+            let mut socket = compio::net::UnixStream::from_std(socket).unwrap();
             let connection = compio::runtime::spawn(async move {
                 for _ in 0..2 {
-                    let received = socket.recv(Vec::with_capacity(10)).await;
-                    assert_eq!(received.0.unwrap(), 5);
+                    let received = socket.read(Vec::with_capacity(3)).await;
+                    assert!(received.0.unwrap() > 0);
                 }
             });
             let mut connection = pin!(connection);

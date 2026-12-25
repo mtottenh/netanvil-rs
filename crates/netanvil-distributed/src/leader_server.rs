@@ -6,9 +6,9 @@
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
-use axum::http::{header, Method};
+use axum::http::header;
 use axum::response::IntoResponse;
-use netanvil_serve::{Permission, Routes, Service};
+use netanvil_serve::{route, Permission, Routes, Service};
 
 use crate::coordinator::{DistributedProgressUpdate, NodeProgress};
 
@@ -71,18 +71,29 @@ impl LeaderServer {
     /// Serve metrics. Async — call from a shared tokio runtime.
     pub async fn serve(self, service: Service) -> std::io::Result<()> {
         let metrics = Permission::ReadMetrics;
-        let prometheus = "/metrics/prometheus";
         let routes = Routes::default()
-            .add(metrics, Method::GET, prometheus, handle_prometheus)
-            .add(metrics, Method::GET, "/metrics", handle_prometheus)
+            .add(metrics, route!(get_metrics_prometheus))
+            .add(metrics, route!(get_metrics))
             .with_state(self.state);
         service.serve(routes).await
     }
 }
 
-/// Prometheus scrape handler using the shared metrics state.
-/// Also used by `leader_api` for the `/metrics/prometheus` route.
-pub async fn handle_prometheus(State(state): State<LeaderMetricsState>) -> impl IntoResponse {
+/// The same as `/metrics/prometheus`.
+#[utoipa::path(get, path = "/metrics",
+    responses((status = 200, body = String, content_type = "text/plain")),
+    tag = "system")]
+async fn get_metrics(state: State<LeaderMetricsState>) -> impl IntoResponse {
+    get_metrics_prometheus(state).await
+}
+
+/// The numbers of the latest test and of each agent, for Prometheus.
+#[utoipa::path(get, path = "/metrics/prometheus",
+    responses((status = 200, body = String, content_type = "text/plain")),
+    tag = "system")]
+pub(crate) async fn get_metrics_prometheus(
+    State(state): State<LeaderMetricsState>,
+) -> impl IntoResponse {
     let body = match state.snapshot() {
         Some(p) => format_prometheus(&p),
         None => "# No metrics available yet\n".to_string(),

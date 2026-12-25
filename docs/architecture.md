@@ -638,7 +638,8 @@ faster. So:
   rank, for the verdict as well, and `MetricsSummary` has both kinds of
   percentiles. Requests not sent at the in-flight limit raise the percentile,
   too, but for a controller not above the slowest answer. A short pause of the
-  target causes many of them, and there is a constraint of its own for them.
+  target causes many of them, and there is a constraint of its own for them,
+  `InFlightDropFraction`, which the command line adds to all others.
   Requests that were turned down (`Rejected`, `NotConnected`) make the
   percentiles neither better nor worse. How many are acceptable is up to error
   rate constraints. But when more than half of all requests fail (judged from
@@ -701,6 +702,24 @@ The error, timeout and drop fractions are judged by an exact binomial test on as
 many recent windows as it takes to be conclusive (`evidence.rs`). At a few
 requests per second a single failure is above any useful limit, and cutting the
 rate for it would make the next one look worse still.
+
+If too many requests got no answer, the latency is not known, only that it is
+longer than some time, and a setpoint has no error to work with. It takes the
+largest possible one for each window in which such requests ended (automatic gains
+use an average, which a single such window moves only part of the way there). To
+prove that they are rare again takes hundreds of requests, which is minutes at a low
+rate. Repeating the error until then would integrate one event again and again. So the
+rate is held in the windows after it, and only until so many requests were answered
+in a row that the failures cannot have gone on as they were (`Evidence::is_over`).
+While the target fails, each window has failures of its own, at the latest after
+the timeout, so the rate goes on falling.
+
+The default smoothing of percentiles is a median, which discards a few extreme
+windows. Those in which too many requests got no answer are not extreme by
+chance, so they bypass it. Otherwise a target that loses everything in every third
+window would look fine. Between such windows the error is positive, so a setpoint
+alone can still settle where far more than 1% get no answer. A threshold for
+`TimeoutFraction` limits that.
 
 Policies are defined in time, not in control ticks, so the control interval does
 not change what a configuration means. Measurements that a window does not
@@ -893,6 +912,11 @@ Besides, there can be ports with less on them:
   access to the API. `leader` has no other port.
 - *health* (`--health-listen` of `agent` and `leader-server`): only `GET /health`, over
   plain HTTP and for everybody, for load balancers and Kubernetes.
+
+A route is a handler together with its documentation (`route!` in `netanvil-serve`).
+Method and path come from there, so a handler without `#[utoipa::path]` cannot be added.
+`GET /docs` of every service is made from the routes that it has, with the permission that
+each of them needs. A test looks for each route in the manual pages.
 
 The endpoints for a running test are written once, in `netanvil_api::control`. Each
 server of a single test only says which one they are about (`trait Controls`), so they
@@ -1165,7 +1189,10 @@ somewhere else has caused it. So these checks come first, on every service:
   cannot do without asking first.
 
 The page at `/docs` loads its script from a CDN. It is sandboxed, so that the
-script is not of the same origin as the API.
+script is not of the same origin as the API and cannot use it with the certificate of
+whoever looks at the page. The version of the script is fixed, and the browser only runs
+it if it has the hash that the page names (`docs.html` in `netanvil-serve`). The page can
+neither load nor send anything else, so what it shows stays with its reader.
 
 A proxy in front of a service has to pass on connections as they are. If it ends TLS,
 the service only sees its certificate, and all its users can do the same.
@@ -1676,7 +1703,7 @@ by a single crate: a second one that wants it has to add a row.
 | `ring` | `certs`, `login`, `distributed` |
 | `time` | `serve`, `certs`, `login` |
 | `tokio-rustls` | `serve` |
-| `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `memchr`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa`, `utoipa-scalar` | every crate |
+| `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `memchr`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa` | every crate |
 
 Two crates are at the bottom of everything, so these are all the libraries that they
 use:

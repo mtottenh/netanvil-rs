@@ -10,8 +10,8 @@
 //! - A [`Mark`] in a certificate says who its owner is. [`Port`] says whose
 //!   certificates count at a service: whoever controls an agent has no say in the
 //!   API of a leader.
-//! - [`Routes`] says which [`Permission`] each route needs. A route without one
-//!   cannot be added.
+//! - [`Routes`] says which [`Permission`] each route needs. A route can neither
+//!   be added without one nor without documentation, from which `GET /docs` is made.
 //! - [`Kind::permissions`] is the only list of who may do what.
 //! - [`Caller`] is a client as a handler sees it: a name, and what it may do.
 //! - [`Audit`] is the record of who has changed something.
@@ -30,15 +30,17 @@ mod health;
 mod limits;
 mod mark;
 mod permission;
+mod route;
 mod server;
 #[cfg(test)]
 mod tests;
 
 pub use access::{is_loopback, Access, Caller, Credentials, Port, Who};
-pub use answer::{without_values, ApiResponse, JsonBody, Refused};
+pub use answer::{without_values, ApiResponse, JsonBody, Path, Query, Refused};
 pub use audit::{timestamp, About, Audit};
 pub use guard::MAX_BODY_BYTES;
 pub use health::HealthPort;
 pub use mark::{Kind, Mark, Name, Serial, Usage};
 pub use permission::Permission;
-pub use server::{Route, Routes, Service};
+pub use route::{Documented, Route, Routes};
+pub use server::Service;

@@ -1152,12 +1152,16 @@ fn answers_only(
         })
     });
     let latest: Vec<_> = latest.collect();
-    // Whether it could cope with far more, and what it did before a pause, are other questions.
-    let asked = latest.first()?.figures.asked;
-    let is_other = |then: f64| asked.is_some_and(|now| then > 1.5 * now || now > 1.5 * then);
-    let same = latest.iter();
-    let same = same.take_while(|then| !then.figures.asked.is_some_and(is_other));
-    let lengths = BEHIND_FOR..=same.count().min(LOOKS_BACK);
+    // What it did at quite another rate, or before a pause, is another question. But a rate that
+    // climbs is no reason to forget what was not answered.
+    let asked = |i: usize| latest[i].figures.asked.unwrap_or(f64::NAN);
+    let has_jumped = |i: &usize| {
+        let is_far = |a: f64, b: f64| a > 1.5 * b || b > 1.5 * a;
+        // That can be in the middle of an interval.
+        (1..=2.min(*i)).any(|n| is_far(asked(i - n), asked(*i)))
+    };
+    let same = (1..latest.len()).find(has_jumped).unwrap_or(latest.len());
+    let lengths = BEHIND_FOR..=same.min(LOOKS_BACK);
     let all: Vec<_> = lengths
         .map_while(|length| Stretch::of(about, &latest, length, secs))
         .collect();
@@ -2278,6 +2282,18 @@ mod tests {
             (sent, f64::from(done), Some(20.0 * sent))
         });
         assert_eq!(slow_after(rises), None);
+        // Somebody doubles the rate every six seconds, and answers take twice as long then.
+        let half = Some(500.0);
+        let steps = [(50.0, 25.0, half)].into_iter();
+        let steps = steps.chain([(50.0, 50.0, half); 5]);
+        let steps = steps.chain([(100.0, 25.0, half)]);
+        let steps = steps.chain([(100.0, 100.0, Some(1_000.0)); 5]);
+        let steps = steps.chain([(200.0, 100.0, Some(1_000.0)), (200.0, 0.0, None)]);
+        let steps = steps.chain([(200.0, 200.0, Some(2_000.0)); 4]);
+        let steps = steps.chain([(400.0, 200.0, Some(2_000.0)); 2]);
+        let steps = steps.chain([(400.0, 0.0, None); 2]);
+        let steps = steps.chain([(400.0, 400.0, Some(4_000.0)); 10]);
+        assert_eq!(slow_after(steps), None);
     }
 
     /// If requests come by chance, their number changes although the rate does not.
@@ -2447,20 +2463,40 @@ mod tests {
     /// Somebody lets it recover, and wants to know whether it copes now.
     #[test]
     fn what_was_before_a_pause_does_not_count() {
-        for meanwhile in [0.0, 2.0] {
+        // It begins and ends in the middle of a second.
+        for (meanwhile, between) in [(0.0, 5.0), (2.0, 6.0), (6.0, 8.0)] {
             let time = Some(2_000.0);
             let some_hang = [(10.0, 8.0, time); 30].into_iter();
-            let pause = some_hang.chain([(meanwhile, meanwhile, time); 10]);
+            let pause = some_hang.chain([(between, 8.0, time)]);
+            let pause = pause.chain([(meanwhile, meanwhile, time); 10]);
+            let pause = pause.chain([(between, meanwhile, time)]);
             let answers = |then: f64| {
                 let begins = pause.clone().chain([(10.0, meanwhile, time); 2]);
                 let slow = slow_in(begins.chain([(10.0, then, time); 30]), |_| 1.0);
                 assert!(slow[29], "before the pause");
-                slow[30..].iter().position(|is_slow| *is_slow)
+                slow[31..].iter().position(|is_slow| *is_slow)
             };
             assert_eq!(answers(10.0), None, "{meanwhile}/s in the pause");
             // It does not.
-            assert_eq!(answers(8.0), Some(23), "{meanwhile}/s in the pause");
+            let again = answers(8.0).unwrap();
+            assert!((20..=25).contains(&again), "{meanwhile}/s: {again}");
         }
+    }
+
+    /// A tenth more in each second is a lot more after some seconds. What hangs from before
+    /// must not hide what comes later.
+    #[test]
+    fn a_rate_that_climbs_does_not_hide_what_is_not_answered() {
+        let rates = (0..66).map(|n| (50.0 * 1.1_f64.powi(n % 22)).round());
+        let slow = |part: f64| {
+            let seconds = rates.clone();
+            let seconds = seconds.map(|n| (n, (part * n).round(), Some(50.0)));
+            slow_in(seconds, |_| 1.0)
+        };
+        for time in slow(0.8).chunks(22) {
+            assert!(!time[7..].contains(&false), "{time:?}");
+        }
+        assert!(!slow(1.0).contains(&true));
     }
 
     /// Two fifths take 4 s, and until then, nobody knows whether they are answered.

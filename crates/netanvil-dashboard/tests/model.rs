@@ -8,10 +8,10 @@ use made_up::MadeUp;
 use netanvil_dashboard::model::{Model, Place};
 use netanvil_dashboard::App;
 use netanvil_proto::live::{
-    About, Cause, Figures, Node, Phase, Role, Signals, Snapshot, State, Thread,
+    About, Cause, Figures, Needs, Node, Phase, Role, Signals, Snapshot, State, Thread,
 };
 use netanvil_proto::log::{Level, Line};
-use netanvil_types::ClientSignal;
+use netanvil_types::{ClientSignal, ServerSignal};
 
 fn noticed(app: &App) -> Vec<String> {
     let lines = app.model.log.iter().filter(|line| line.noticed.is_some());
@@ -125,14 +125,16 @@ fn a_problem_that_is_known_better_goes_on() {
     assert_eq!(noticed(&app), expected);
 }
 
-/// Requests that have waited for a connection for too long are still a part of the same.
-#[test]
-fn a_wait_does_not_end_because_some_give_up() {
+/// What is told of 30 seconds, of which 90 of 100 requests wait for a connection in the
+/// first 20. What the engine says about each can change.
+fn told_of_a_wait(signals_at: fn(u64) -> Signals) -> Vec<String> {
     let start = Instant::now();
-    let mut app = App::new(About::default(), start);
+    let about = About {
+        needs: Needs::Connection,
+        ..Default::default()
+    };
+    let mut app = App::new(about, start);
     for number in 1..=30 {
-        let gives_up = (11..=20).contains(&number);
-        let few = gives_up.then_some(ClientSignal::TooFewConnections);
         let figures = Figures {
             sent: Some(100.0),
             done: Some(100.0),
@@ -141,10 +143,7 @@ fn a_wait_does_not_end_because_some_give_up() {
             waiting: Some(if number <= 20 { 90 } else { 0 }),
             ..Default::default()
         };
-        let signals = Signals {
-            client: few.into_iter().collect(),
-            ..Default::default()
-        };
+        let signals = signals_at(number);
         app.model.push(
             Snapshot {
                 figures: figures.clone(),
@@ -160,12 +159,47 @@ fn a_wait_does_not_end_because_some_give_up() {
             start,
         );
     }
+    noticed(&app)
+}
+
+/// Requests that have waited for a connection for too long are still a part of the same.
+#[test]
+fn a_wait_does_not_end_because_some_give_up() {
+    let told = told_of_a_wait(|number| {
+        let gives_up = (11..=20).contains(&number);
+        let few = gives_up.then_some(ClientSignal::TooFewConnections);
+        Signals {
+            client: few.into_iter().collect(),
+            ..Default::default()
+        }
+    });
     let expected = [
         "1 a  Warn at least 90 of 100 requests wait for a connection",
         "11 a  Error too few connections for the requests that wait",
         "21 a  Info no longer FAILS, after 0",
     ];
-    assert_eq!(noticed(&app), expected);
+    assert_eq!(told, expected);
+}
+
+/// If the target stops to answer, that is another problem, and they wait all the same.
+#[test]
+fn a_wait_does_not_end_because_nothing_is_answered() {
+    let told = told_of_a_wait(|number| {
+        let nothing = (8..=14).contains(&number);
+        let nothing = nothing.then_some(ServerSignal::NoResponses);
+        Signals {
+            target: nothing.into_iter().collect(),
+            ..Default::default()
+        }
+    });
+    let expected = [
+        "1 a  Warn at least 90 of 100 requests wait for a connection",
+        "8 a  Error nothing is answered any more, 100 requests wait",
+        "15 a  Warn at least 90 of 100 requests wait for a connection",
+        "15 a  Info no longer SLOW, after 0",
+        "21 a  Info no longer WAITS, after 0",
+    ];
+    assert_eq!(told, expected);
 }
 
 fn snapshot(number: u64, at: f64, phase: Phase) -> Snapshot {

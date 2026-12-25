@@ -206,7 +206,7 @@ impl Page<'_> {
                 look,
                 f.fulfilled(),
                 fmt::part,
-                is_low(app.back_from_here(), place) || is_behind(f),
+                is_low(&app.model.about, app.back_from_here(), place) || is_behind(f),
             ),
             number(
                 look,
@@ -233,7 +233,7 @@ impl Page<'_> {
             true => line,
             false => Line::default(),
         };
-        let is_low = is_low(self.app.back_from_here(), place);
+        let is_low = is_low(&self.app.model.about, self.app.back_from_here(), place);
         let others = thread.others.as_ref();
         let taken = others.map(|o| (o.programs + o.interrupts + o.stolen).min(1.0));
         let who = others.and_then(|others| others.users.first());

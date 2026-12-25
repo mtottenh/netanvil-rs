@@ -13,7 +13,7 @@ use super::chart::Chart;
 use super::parts::*;
 use super::Page;
 use crate::app::Item;
-use crate::findings::{at_least, capital, have_waited, waits_for_connections};
+use crate::findings::{at_least, awaited, capital, have_waited, waits_for_connections};
 use crate::fmt;
 use crate::model::Place;
 
@@ -75,11 +75,16 @@ impl Page<'_> {
             have_waited.set(have_waited.get() || waits_for_connections(f));
             Some((pick(&f.service)?, pick(&f.response)?))
         });
-        let solid = match have_waited.get() {
+        let solid = self.solid_part(have_waited.get());
+        (Chart::new(series, self.look.solid()), solid)
+    }
+
+    /// Who needed the time from the start of a request to its end.
+    fn solid_part(&self, have_waited: bool) -> &'static str {
+        match have_waited || self.app.model.about.no_answers {
             true => "from start",
             false => "target",
-        };
-        (Chart::new(series, self.look.solid()), solid)
+        }
     }
 
     /// What the numbers do not say by themselves.
@@ -93,9 +98,8 @@ impl Page<'_> {
         let waiting = waiting.map(|(waiting, all)| {
             let part = format!("{}{}", at_least(f), fmt::part(waiting as f64 / all as f64));
             let part = capital(&part);
-            format!(
-                " {part} of those in flight wait for a connection: part of the time from the start"
-            )
+            let what = awaited(self.app.model.about.needs);
+            format!(" {part} of those in flight wait for a {what}: part of the time from the start")
         });
         let unanswered = f.unanswered_part().filter(|part| *part >= WORTH_A_LINE);
         let unanswered = unanswered.map(|part| {
@@ -194,9 +198,9 @@ impl Page<'_> {
         let names = items.iter().filter_map(|item| Some(width_of(&of(item)?.0)));
         let names = names.max().unwrap_or(0).clamp(12, 24) as u16;
         let have_waited = have_waited(self.app.back_from_here(), &self.app.place);
-        let parts = match have_waited {
-            true => "█ from start ░ late",
-            false => "█ target ░ late",
+        let parts = match self.solid_part(have_waited) {
+            "target" => "█ target ░ late",
+            _ => "█ from start ░ late",
         };
         let columns = [left("", names, 0), right("ms", 8, 0), left(parts, 0, 0)];
         self.table(area, buf, &columns, &items, |item, widths| {

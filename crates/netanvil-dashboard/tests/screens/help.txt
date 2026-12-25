@@ -18,7 +18,7 @@
   lg-01   │  FAILS       more than 5% of the requests fail          │          ┃
   lg-02   │  SLOW        answers take over 5 s, or do not come      │          ┃
   lg-03   │  LATE        requests start more than 1 ms late         │          ┃
-  lg-04   │  WAITS       requests wait for a connection             │          │
+  lg-04   │  WAITS       requests wait for a connection or socket   │          │
   lg-05   │  LOW         less is sent than was asked for            │          │
   lg-06   │ ░            should not be there; – is not known        │          │
  ↑↓ choose╰─────────────────────────────────────────────────────────╯ve

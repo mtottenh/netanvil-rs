@@ -1,7 +1,7 @@
 //! One thread: what is wrong with it, how it spends its time, who else uses its CPU,
 //! and how it differs from the others that do the same.
 
-use netanvil_proto::live::{Figures, Node, Others, Role, State, Thread};
+use netanvil_proto::live::{Figures, Needs, Node, Others, Role, State, Thread};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -319,6 +319,10 @@ impl Page<'_> {
             let own = pick(&thread.figures);
             let usual = others.iter().filter_map(|thread| pick(&thread.figures));
             let usual = median(usual).filter(|_| compares);
+            let what = match (what, self.app.model.about.needs) {
+                (WAITING, Needs::UdpSocket | Needs::DnsSocket) => "of these, wait for a socket",
+                (what, _) => what,
+            };
             Span::styled(format!(" {what}"), look.dim()).render(here, buf);
             let is_odd = own
                 .zip(usual)

@@ -64,6 +64,14 @@ fn compare(name: &str, app: &mut App, width: u16, height: u16) {
     }
 }
 
+/// The lines of the screen that start with one of these.
+fn lines(app: &mut App, starts: &[&str]) -> String {
+    let screen = text(&draw(app, 100, 30));
+    let of_these = |line: &&str| starts.iter().any(|start| line.starts_with(start));
+    let lines: Vec<_> = screen.lines().filter(of_these).collect();
+    lines.join("\n")
+}
+
 fn keys(app: &mut App, keys: &str) {
     for key in keys.split_whitespace() {
         let key = match key {
@@ -226,7 +234,7 @@ fn the_load_is_not_ok_if_nobody_knows_what_was_sent() {
         let line = screen.lines().find(|line| line.starts_with(" Load"));
         line.expect("the load").to_string()
     };
-    let expected = " Load     ?      at most 20,000 of 20,000 requests/s, as some time out unsent";
+    let expected = " Load     ?      at most 20,000 of 20,000 requests/s, as some end unsent";
     assert_eq!(load(20_000.0, 20_000.0), expected);
     assert_eq!(
         load(10_000.0, 5_000.0),
@@ -236,6 +244,62 @@ fn the_load_is_not_ok_if_nobody_knows_what_was_sent() {
         load(20_000.0, 100.0),
         " Load     ok     20,000 of 20,000 requests/s"
     );
+}
+
+/// How many requests wait for a stream of HTTP/2 is not known, and that they do makes the
+/// target look slow.
+#[test]
+fn the_load_is_not_ok_if_requests_may_wait_for_a_stream() {
+    let load = |p99: f64| {
+        let mut app = with("fine", |now| {
+            now.nodes.truncate(1);
+            now.control = None;
+            for figures in [&mut now.figures, &mut now.nodes[0].figures] {
+                (figures.asked, figures.sent) = (Some(100.0), Some(100.0));
+                (figures.done, figures.waiting) = (Some(100.0), None);
+                figures.service.p99 = Some(p99);
+            }
+            if p99 > 5_000.0 {
+                now.nodes[0].signals.target = vec![ServerSignal::SlowResponses];
+            }
+        });
+        app.model.about.needs = Needs::Stream;
+        lines(&mut app, &[" Load"])
+    };
+    assert_eq!(load(500.0), " Load     ok     100 of 100 requests/s");
+    assert_eq!(
+        load(6_000.0),
+        " Load     ?      at most 100 of 100 requests/s, as some may wait unsent"
+    );
+}
+
+/// If a test does not wait for answers, nobody knows how the target copes.
+#[test]
+fn a_target_that_does_not_answer_is_not_called_ok() {
+    let mut app = with("fine", |now| {
+        now.nodes.truncate(1);
+        now.control = None;
+        for figures in [&mut now.figures, &mut now.nodes[0].figures] {
+            figures.failed = Some([].into_iter().collect());
+        }
+    });
+    let target = |app: &mut App| lines(app, &[" Target"]);
+    assert!(target(&mut app).starts_with(" Target   ok "));
+    let latency = |app: &mut App| {
+        app.go(Place::Test, Screen::Latency);
+        let screen = text(&draw(app, 80, 24));
+        app.go(Place::Test, Screen::Overview);
+        screen
+    };
+    assert!(latency(&mut app).contains("█ target ░ late"));
+    app.model.about.no_answers = true;
+    assert_eq!(
+        target(&mut app),
+        " Target   ?      the test does not wait for answers"
+    );
+    let screen = latency(&mut app);
+    assert!(!screen.contains("target"), "{screen}");
+    assert!(screen.contains("█ from start ░ late"), "{screen}");
 }
 
 /// What waits for a connection when somebody pauses the test is sent as soon as there is one.
@@ -255,12 +319,7 @@ fn a_pause_is_not_called_silent_while_something_is_sent() {
         }
         app.clock += Duration::from_secs(3);
         app.model.push(now, app.clock);
-        let screen = text(&draw(&mut app, 100, 30));
-        let lines = screen.lines().filter(|line| {
-            let mut starts = [" Load", " Target"].iter();
-            starts.any(|start| line.starts_with(start))
-        });
-        lines.map(String::from).collect::<Vec<_>>().join("\n")
+        lines(&mut app, &[" Load", " Target"])
     };
     let load = |lines: String| lines.lines().next().map(String::from);
     // They can be from before the pause.

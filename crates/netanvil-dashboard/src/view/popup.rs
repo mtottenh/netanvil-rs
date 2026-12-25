@@ -189,7 +189,7 @@ pub fn help(app: &App, look: Look, area: Rect, buf: &mut Buffer) {
         word(Word::Fails, "more than 5% of the requests fail"),
         word(Word::Slow, "answers take over 5 s, or do not come"),
         word(Word::Late, "requests start more than 1 ms late"),
-        word(Word::Waits, "requests wait for a connection"),
+        word(Word::Waits, "requests wait for a connection or socket"),
         word(Word::Low, "less is sent than was asked for"),
         Line::from(vec![
             Span::styled(pad("░", WIDTH), look.gap()),

@@ -15,7 +15,7 @@ use netanvil_proto::live::{
 use netanvil_proto::log::{Level, Line};
 use netanvil_types::text::printable;
 
-use crate::findings::{self, Problem, Word};
+use crate::findings::{self, waits_for_connections, Problem, Word};
 use crate::fmt;
 
 /// The name of the only node of a test without agents.
@@ -266,7 +266,7 @@ impl Model {
             let known = known.find(|earlier| earlier.topic == problem.topic);
             problem.since = known.map_or(at, |earlier| earlier.since);
         }
-        self.tell(at, &problems);
+        self.tell(at, &now, &problems);
         if is_replaced {
             self.history.pop();
         }
@@ -376,7 +376,7 @@ impl Model {
     }
 
     /// The log says when a problem began, and when it was over.
-    fn tell(&mut self, at: Secs, problems: &[Problem]) {
+    fn tell(&mut self, at: Secs, now: &Snapshot, problems: &[Problem]) {
         let is_told = |p: &&Problem| p.word().is_trouble() && !p.is_part;
         let begun = problems.iter().filter(is_told);
         let begun = begun.filter(|p| p.since == at).map(|p| {
@@ -394,8 +394,12 @@ impl Model {
             let later: Vec<_> = later.chain(problems).map(|p| &p.topic).collect();
             // It may only be known better: of a thread and not of the whole agent, of an agent
             // that was silent and is lost now, or of requests that have waited for a connection
-            // for too long.
+            // for too long. They still wait, too, if nothing is answered any more.
             let goes_on = |p: &&Problem| {
+                let figures = figures_of(now, p.place());
+                if p.word() == Word::Waits && figures.is_some_and(waits_for_connections) {
+                    return true;
+                }
                 problems.iter().any(|now| {
                     let is_same = match now.word() {
                         Word::Lost => p.word() <= Word::Silent,

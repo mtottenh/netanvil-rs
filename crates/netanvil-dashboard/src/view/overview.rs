@@ -306,7 +306,7 @@ impl Page<'_> {
             if sent <= 0.0 {
                 return (Word::Ok, "paused by hand: nothing is sent".into());
             }
-            if !catches_up(app.back_from_here(), &app.place) {
+            if !catches_up(&app.model.about, app.back_from_here(), &app.place) {
                 // They can be from just before the pause.
                 return (Word::Ok, "paused by hand".into());
             }
@@ -315,21 +315,23 @@ impl Page<'_> {
             let text = format!("paused by hand, but {}/s {text}", width(sent));
             return (Word::Late, text);
         }
-        let is_unclear = may_be_unsent(f);
-        let at_most = if is_unclear { "at most " } else { "" };
+        let about = &app.model.about;
+        let is_slow = app.problems().iter().any(|p| p.word() == Word::Slow);
+        let unsent = may_be_unsent(about, app.back_from_here(), &app.place, is_slow);
+        let at_most = unsent.map_or("", |_| "at most ");
         let mut text = format!("{at_most}{} of {} requests/s", width(sent), width(asked));
         if is_part {
             text += ", its share";
         }
         let is_silent = |node: &&Node| node.state == State::Silent && !is_part;
         let silent: Vec<_> = now.nodes.iter().filter(is_silent).collect();
-        let mut word = if is_low(app.back_from_here(), &app.place) {
+        let mut word = if is_low(about, app.back_from_here(), &app.place) {
             text += &format!(", {}", fmt::known(f.achieved(), fmt::part));
             Word::Low
-        } else if is_unclear {
-            text += ", as some time out unsent";
+        } else if let Some(why) = unsent {
+            text += &format!(", {why}");
             Word::Unknown
-        } else if catches_up(app.back_from_here(), &app.place) {
+        } else if catches_up(about, app.back_from_here(), &app.place) {
             text += ", to make up for lost time";
             Word::Late
         } else {
@@ -387,6 +389,16 @@ impl Page<'_> {
             true => format!("{} fail", fmt::part(failed)),
             false => "none fail".into(),
         };
+        if app.model.about.no_answers {
+            let text = "the test does not wait for answers";
+            return (
+                Word::Unknown,
+                match failed > 0.0 {
+                    true => format!("{text}, and {fails}"),
+                    false => text.into(),
+                },
+            );
+        }
         if have_waited(app.back_from_here(), &app.place) {
             let got = fmt::known(f.sent, |sent| fmt::rate(sent, 11));
             let usage = usage(app.back_from_here(), &app.place);
@@ -397,7 +409,7 @@ impl Page<'_> {
             // Not from the start, because that is where they wait.
             let text = format!("gets {got}/s and needs {time} ms for each on average, {fails}");
             // Whether it copes with the others, too, is not known.
-            return match is_low(app.back_from_here(), &app.place) {
+            return match is_low(&app.model.about, app.back_from_here(), &app.place) {
                 true => (Word::Unknown, text),
                 false => (Word::Ok, text),
             };

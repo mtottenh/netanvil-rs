@@ -144,9 +144,13 @@ fn a_udp_server_at_its_limit_is_not_overloaded_further() {
 
 fn assert_backs_off_from_silence(config: TestConfig) {
     let (result, rates) = rates_of(config);
+    // In 20 s, 5 connections carry 20 requests that take 5 s each. All others have
+    // waited. If one gets a connection just before its time is up, the speed of the
+    // machine decides whether it is sent, so either side can be to blame.
     assert!(
-        result.client_errors > 0,
-        "no request waited for a connection"
+        result.unanswered > 200,
+        "few requests waited for a connection: {:?}",
+        result.counts
     );
     let highest = rates.iter().copied().fold(0.0, f64::max);
     let last = *rates.last().unwrap();

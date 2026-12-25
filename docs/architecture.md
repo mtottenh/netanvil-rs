@@ -633,7 +633,8 @@ faster. So:
   rank, for the verdict as well, and `MetricsSummary` has both kinds of
   percentiles. Requests not sent at the in-flight limit raise the percentile,
   too, but for a controller not above the slowest answer. A short pause of the
-  target causes many of them, and there is a constraint of its own for them.
+  target causes many of them, and there is a constraint of its own for them,
+  `InFlightDropFraction`, which the command line adds to all others.
   Requests that were turned down (`Rejected`, `NotConnected`) make the
   percentiles neither better nor worse. How many are acceptable is up to error
   rate constraints. But when more than half of all requests fail (judged from

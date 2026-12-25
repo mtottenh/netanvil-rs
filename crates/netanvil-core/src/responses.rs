@@ -16,7 +16,9 @@ pub(crate) struct Responses {
     /// Bodies and headers of all that wait.
     bytes: Cell<usize>,
     max_bytes: usize,
-    dropped: Cell<u64>,
+    /// How many the generator will never see because of each limit.
+    over_number: Cell<u64>,
+    over_bytes: Cell<u64>,
     core_id: usize,
 }
 
@@ -26,7 +28,8 @@ impl Responses {
             waiting: RefCell::default(),
             bytes: Cell::new(0),
             max_bytes,
-            dropped: Cell::new(0),
+            over_number: Cell::new(0),
+            over_bytes: Cell::new(0),
             core_id,
         }
     }
@@ -41,11 +44,22 @@ impl Responses {
             waiting.push_back(result);
             return;
         }
-        // The worker reports the total at the end.
-        if self.dropped.replace(self.dropped.get() + 1) == 0 {
+        // The first of each kind. The total follows at the end.
+        let is_first = |dropped: &Cell<u64>| dropped.replace(dropped.get() + 1) == 0;
+        if waiting.len() == MAX_WAITING {
+            if is_first(&self.over_number) {
+                tracing::warn!(
+                    core_id = self.core_id,
+                    "{MAX_WAITING} responses wait for the plugin, so on_response does not see \
+                     all of them"
+                );
+            }
+        } else if is_first(&self.over_bytes) {
             tracing::warn!(
                 core_id = self.core_id,
-                "too many responses wait for the plugin, so on_response does not see all of them"
+                "responses that wait for the plugin take {} MiB, so on_response does not see all \
+                 of them; a larger --plugin-memory makes room for more",
+                self.max_bytes >> 20
             );
         }
     }
@@ -56,9 +70,22 @@ impl Responses {
         Some(result)
     }
 
-    /// How many the generator will never see.
-    pub fn dropped(&self) -> u64 {
-        self.dropped.get()
+    /// How many the generator has not seen. For the end of the test.
+    pub fn report_dropped(&self) {
+        let over_bytes = self.over_bytes.get();
+        let dropped = self.over_number.get() + over_bytes;
+        if dropped == 0 {
+            return;
+        }
+        let remedy = match over_bytes {
+            0 => String::new(),
+            n => format!("; {n} of them would have needed a larger --plugin-memory"),
+        };
+        tracing::warn!(
+            core_id = self.core_id,
+            "{dropped} responses did not reach on_response of the plugin, \
+             because too many were waiting{remedy}"
+        );
     }
 }
 
@@ -92,6 +119,11 @@ mod tests {
         }
     }
 
+    /// Because of the number, and of the bytes.
+    fn dropped(responses: &Responses) -> (u64, u64) {
+        (responses.over_number.get(), responses.over_bytes.get())
+    }
+
     fn take(responses: &Responses) -> Vec<u64> {
         std::iter::from_fn(|| responses.pop().map(|r| r.request_id)).collect()
     }
@@ -104,12 +136,14 @@ mod tests {
             responses.push(result(id, body));
         }
         assert_eq!(take(&responses), [0, 2]);
-        assert_eq!(responses.dropped(), 2);
+        assert_eq!(dropped(&responses), (0, 2));
 
-        // What was taken makes room.
-        responses.push(result(4, 900));
-        assert_eq!(take(&responses), [4]);
-        assert_eq!(responses.dropped(), 2);
+        // What was taken makes room, also for more than the first, which always
+        // has some.
+        responses.push(result(4, 400));
+        responses.push(result(5, 500));
+        assert_eq!(take(&responses), [4, 5]);
+        assert_eq!(dropped(&responses), (0, 2));
     }
 
     #[test]
@@ -120,7 +154,7 @@ mod tests {
             responses.push(result(9, 0));
             assert_eq!(take(&responses), [id]);
         }
-        assert_eq!(responses.dropped(), 2);
+        assert_eq!(dropped(&responses), (0, 2));
     }
 
     #[test]
@@ -130,6 +164,6 @@ mod tests {
             responses.push(result(id, 1));
         }
         assert_eq!(take(&responses).len(), MAX_WAITING);
-        assert_eq!(responses.dropped(), 5);
+        assert_eq!(dropped(&responses), (5, 0));
     }
 }

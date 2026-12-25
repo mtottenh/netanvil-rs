@@ -508,6 +508,21 @@ fn bodies_can_be_bytes() {
     generator("false");
 }
 
+#[test]
+fn bodies_arrive_whatever_the_script_does_to_the_constructors() {
+    let script = "
+        const Original = Uint8Array;
+        let seen = '';
+        function response_config() { return { body: 'bytes' }; }
+        function on_response(r) { seen = (r.body instanceof Original) + r.body.join(); }
+        const generate = () => ({ method: 'GET', url: 'http://t/' + seen });
+        globalThis.Uint8Array = function () { throw new Error('replaced'); };
+        globalThis.ArrayBuffer = undefined;";
+    let mut generator = load(script).unwrap();
+    generator.on_response(&response());
+    assert_eq!(url(&mut generator).unwrap(), "true111,107");
+}
+
 /// They are array buffers, which have a quarter of the memory.
 #[test]
 fn bodies_count_as_memory_of_the_script() {

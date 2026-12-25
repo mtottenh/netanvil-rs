@@ -1347,7 +1347,8 @@ function generate(ctx) {
 
 `on_response` gets the body as a string. Bytes that are not UTF-8 are replaced by
 U+FFFD. With `body: "bytes"` in `response_config` it is a `Uint8Array`. For DNS that
-is the only choice.
+is the only choice. The result is the same object in each call, with other values. A
+script that keeps something for later has to copy the fields it needs, not `result`.
 
 ### Responses of Each Protocol
 
@@ -1389,14 +1390,15 @@ What `on_response` gets as `status` and `body`:
   size. `on_response` is not called for dropped responses, so a plugin must not count
   on seeing every one. They still count in the results, which do not say that the
   plugin missed them. A warning in the log does, on each core when it begins, and at
-  the end of the test with the number; with agents, that is the log of the agent.
+  the end of the test with the number; with agents, that is the log of the agent. It
+  says whether a larger `--plugin-memory` would have helped.
 - Bodies take memory in addition to that of the plugin. For each core, allow for
 
   > `--plugin-memory` + requests in flight x size of a body
 
   The first part is for responses that wait, the second for those that are still being
-  received. 1000 requests in flight with bodies of 1 MiB take about 1 GiB. What limits
-  this is `--max-in-flight`, `--max-connections`, and for TCP `--max-response-bytes`.
+  received. 1000 requests in flight with bodies of 1 MiB take about 1 GiB. With TCP,
+  HTTP/1 and Redis, there is at most one per connection. What limits this is `--max-in-flight`, `--max-connections`, and for TCP `--max-response-bytes`.
 - Where responses never have a body, a plugin that asks for them is refused at the
   start: in the TCP modes `sink`, `source` and `bidir`, with a response size of 0 in
   `rr` and `crr`, and with `--no-response`.

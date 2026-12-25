@@ -539,13 +539,8 @@ where
 
         // Last chance for the generator to see the results of the final requests.
         self.deliver_responses();
-        let unseen = self.responses.as_ref().map_or(0, |r| r.dropped());
-        if unseen > 0 {
-            tracing::warn!(
-                core_id = self.core_id,
-                "{unseen} responses did not reach on_response of the plugin, \
-                 because too many were waiting"
-            );
+        if let Some(responses) = &self.responses {
+            responses.report_dropped();
         }
         // Nothing else has to run on this thread any more, so it may wait.
         self.event_recorder.finish();

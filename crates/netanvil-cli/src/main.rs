@@ -412,9 +412,12 @@ fn hide_secret(error: &mut clap::Error, arguments: &[OsString]) {
         error.kind(),
         ErrorKind::InvalidValue | ErrorKind::ValueValidation
     );
-    if (SECRET_OPTIONS.contains(&name) || !is_wrong)
-        && error.get(ContextKind::InvalidValue).is_some()
-    {
+    // clap says that a value is missing if this one is empty.
+    let has_value = match error.get(ContextKind::InvalidValue) {
+        Some(ContextValue::String(value)) => !value.is_empty(),
+        value => value.is_some(),
+    };
+    if has_value && (SECRET_OPTIONS.contains(&name) || !is_wrong) {
         hide(error, ContextKind::InvalidValue);
     }
 }
@@ -742,6 +745,9 @@ mod tests {
             &["--payload", "--durationS3CRET"],
             &["--payload", "--duration-s-3cret=x"],
             &["-H", "--s-3cret"],
+            &["-H", "--token"],
+            &["--payload", "--token"],
+            &["--", "--token"],
             &["--", "--s-3cret"],
             &["--", "--payload"],
             &["-S3CRET"],
@@ -755,6 +761,10 @@ mod tests {
         let error = said(&["--payload", "-----BEGIN PRIVATE KEY-----"]);
         assert!(error.contains("'...'"), "{error}");
         assert!(error.contains("--payload=-1"), "{error}");
+        for option in ["--payload", "--header"] {
+            let error = said(&[option]);
+            assert!(error.contains("a value is required"), "{error}");
+        }
         // The `=` helps indeed.
         let args = ["--url", "tcp://t:1", "--payload=-----BEGIN"];
         assert!(parse(&format!("test {}", args.join(" "))).is_ok());

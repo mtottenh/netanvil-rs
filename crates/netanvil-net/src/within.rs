@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 pub const QUIET_TURNS: u32 = 3;
 
 /// The most turns for a request that gets something in each. A server that sends
-/// without an end must not keep it alive.
-pub const MAX_TURNS: u32 = 64;
+/// without an end must not keep it alive, and each turn can take long then.
+pub const MAX_TURNS: u32 = 16;
 
 /// Run `future` until it is done, or for as long as the limit allows. `None` if
 /// that was not enough.
@@ -211,7 +211,7 @@ mod tests {
 
     #[compio::test]
     async fn a_reply_in_many_parts_counts() {
-        const PARTS: usize = 10 * QUIET_TURNS as usize;
+        const PARTS: usize = 4 * QUIET_TURNS as usize;
         let socket = socket_with(PARTS);
         held_up(pin!(receive(&socket, PARTS)))
             .await

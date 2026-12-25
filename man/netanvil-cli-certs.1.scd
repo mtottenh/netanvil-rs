@@ -191,7 +191,8 @@ A certificate that has ended is refused, so get the next one before that. In the
 third of the life of a certificate, but at most 30 days before it ends, a service or a
 leader that uses it says so in its log once a day. A leader also says it about the
 certificates of its agents. *list* shows when each of them ends, and the metric
-_netanvil_certificate_end_timestamp_seconds_ has the time for programs that watch it.
+_netanvil_certificate_end_timestamp_seconds_ has the time for programs that watch it. At a
+leader, _netanvil_node_certificate_end_timestamp_seconds_ has the same for its agents.
 
 On the machine that needs the next certificate:
 

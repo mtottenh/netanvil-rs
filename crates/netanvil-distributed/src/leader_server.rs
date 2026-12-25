@@ -277,13 +277,6 @@ fn format_prometheus(p: &DistributedProgressUpdate) -> String {
         "p99 latency per agent node.",
         nodes(|n| Some(format!("{:.6}", n.latency_p99_ns? as f64 / 1e9))),
     );
-    family(
-        &mut out,
-        "netanvil_node_certificate_end_timestamp_seconds",
-        "gauge",
-        "When the certificate of each agent node ends.",
-        nodes(|n| Some(unix_seconds(n.certificate_until?).to_string())),
-    );
 
     // Controller-specific gauges (e.g., ramp ceiling state)
     for (name, value) in &p.controller_state {
@@ -295,17 +288,24 @@ fn format_prometheus(p: &DistributedProgressUpdate) -> String {
 /// What is known about the agents whether there is a test or not.
 fn format_agents(agents: &[AgentStatus]) -> String {
     let mut out = String::new();
-    let uses = agents
-        .iter()
+    let nodes = |value: fn(&AgentStatus) -> Option<String>| {
         // It has only a name of its own if it has answered.
-        .filter(|agent| agent.last_seen.is_some())
-        .map(|agent| (agent.id.0.as_str(), Some(agent.unknown_uses.to_string())));
+        let known = agents.iter().filter(|agent| agent.last_seen.is_some());
+        known.map(move |agent| (agent.id.0.as_str(), value(agent)))
+    };
+    family(
+        &mut out,
+        "netanvil_node_certificate_end_timestamp_seconds",
+        "gauge",
+        "When the certificate of each agent node ends.",
+        nodes(|agent| Some(unix_seconds(agent.certificate.as_ref()?.until).to_string())),
+    );
     family(
         &mut out,
         "netanvil_node_unknown_uses_total",
         "counter",
         "How often somebody else has used the agent node in the name of this leader.",
-        uses,
+        nodes(|agent| Some(agent.unknown_uses.to_string())),
     );
     out
 }
@@ -329,6 +329,7 @@ fn family<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AgentCertificate;
     use netanvil_certs::testing;
     use netanvil_proto::cluster::Counts;
     use netanvil_types::{MetricsSummary, NodeId};
@@ -337,7 +338,6 @@ mod tests {
     fn node(id: &str, requests: u64, active: bool) -> NodeProgress {
         NodeProgress {
             id: NodeId(id.into()),
-            certificate_until: active.then(|| UNIX_EPOCH + Duration::from_secs(2_000_000_000)),
             active,
             counts: Counts {
                 requests,
@@ -409,7 +409,6 @@ mod tests {
             "netanvil_active_nodes{node_id=\"leader\"} 0",
             "netanvil_node_request_rate{node_id=\"agent-1\"} 0.0",
             "netanvil_node_active{node_id=\"agent-1\"} 0",
-            "netanvil_node_certificate_end_timestamp_seconds{node_id=\"agent-1\"} 2000000000",
         ] {
             assert!(body.lines().any(|l| l == line), "{line} not in {body}");
         }
@@ -432,19 +431,29 @@ mod tests {
         assert!(!body.contains("seconds{node_id=\"agent-2\"}"), "lost");
     }
 
+    /// There has not been a test yet, but the leader looks at its agents all the time.
     #[test]
-    fn prometheus_learns_who_else_uses_an_agent() {
+    fn prometheus_has_what_is_known_about_the_agents() {
         let state = LeaderMetricsState::new(testing::client(Kind::Leader, Kind::Agent));
         let known = AgentStatus {
             id: NodeId("agent-1".into()),
+            certificate: Some(AgentCertificate {
+                name: None,
+                until: UNIX_EPOCH + Duration::from_secs(2_000_000_000),
+                der: Vec::new(),
+            }),
             last_seen: Some(UNIX_EPOCH),
             unknown_uses: 2,
             ..AgentStatus::unknown("a:1")
         };
         *state.agents().lock().unwrap() = vec![known, AgentStatus::unknown("b:1")];
         let body = state.exposition();
-        let line = "netanvil_node_unknown_uses_total{node_id=\"agent-1\"} 2";
-        assert!(body.lines().any(|l| l == line), "{body}");
+        for line in [
+            "netanvil_node_certificate_end_timestamp_seconds{node_id=\"agent-1\"} 2000000000",
+            "netanvil_node_unknown_uses_total{node_id=\"agent-1\"} 2",
+        ] {
+            assert!(body.lines().any(|l| l == line), "{line} not in {body}");
+        }
         // It has not said its name yet.
         assert!(!body.contains("b:1"), "{body}");
     }

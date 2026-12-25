@@ -31,6 +31,7 @@ struct Fake {
     id: String,
     /// The name in its certificate.
     certificate: &'static str,
+    certificate_until: SystemTime,
     instance: String,
     version: u32,
     workers: usize,
@@ -121,6 +122,7 @@ fn agent(id: &str) -> Fake {
     Fake {
         id: id.into(),
         certificate: "agent",
+        certificate_until: SystemTime::UNIX_EPOCH,
         instance: format!("process {id}"),
         version: PROTOCOL_VERSION,
         workers: 1,
@@ -427,9 +429,10 @@ impl Cluster {
 impl NodeClient for Cluster {
     fn certificate(&self, addr: &str) -> Option<AgentCertificate> {
         let agents = self.0.borrow();
+        let agent = agents.get(addr)?;
         Some(AgentCertificate {
-            name: Some(agents.get(addr)?.certificate.parse().unwrap()),
-            until: SystemTime::UNIX_EPOCH,
+            name: Some(agent.certificate.parse().unwrap()),
+            until: agent.certificate_until,
             der: Vec::new(),
         })
     }
@@ -2675,6 +2678,32 @@ async fn agents_get_the_lists_of_their_leader() {
         let before = given(&["a", "b", "same", "newer"]);
         tokio::time::sleep(secs(65.0)).await;
         assert_eq!(given(&["a", "b", "same", "newer"]), before);
+    };
+    let (seen, ()) = tokio::join!(run(&cluster, leader), meanwhile);
+    assert_eq!(seen.result().error, None);
+}
+
+/// A test can take longer than the certificate of an agent, which is renewed meanwhile.
+#[tokio::test(start_paused = true)]
+async fn everybody_can_see_when_the_present_certificate_of_an_agent_ends() {
+    let cluster = Cluster::of(&[agent("a")]);
+    let agents: Arc<Mutex<Vec<AgentStatus>>> = Arc::default();
+    let mut leader = coordinator(&cluster, config(60));
+    leader.set_agents(agents.clone());
+    let until = || {
+        let agents = agents.lock().unwrap();
+        agents[0].certificate.as_ref().map(|c| c.until)
+    };
+    let meanwhile = async {
+        tokio::time::sleep(secs(10.0)).await;
+        assert_eq!(until(), Some(SystemTime::UNIX_EPOCH));
+        let new = SystemTime::UNIX_EPOCH + secs(1000.0);
+        let renew = |agents: &mut BTreeMap<String, Fake>| {
+            agents.get_mut("a:1").unwrap().certificate_until = new;
+        };
+        renew(&mut cluster.0.borrow_mut());
+        tokio::time::sleep(secs(10.0)).await;
+        assert_eq!(until(), Some(new));
     };
     let (seen, ()) = tokio::join!(run(&cluster, leader), meanwhile);
     assert_eq!(seen.result().error, None);

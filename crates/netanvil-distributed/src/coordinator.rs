@@ -118,8 +118,6 @@ pub struct DistributedProgressUpdate {
 #[derive(Debug, Clone)]
 pub struct NodeProgress {
     pub id: NodeId,
-    /// When the certificate of the agent ends.
-    pub certificate_until: Option<SystemTime>,
     pub active: bool,
     pub counts: Counts,
     pub current_rps: f64,
@@ -1605,6 +1603,8 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             };
             agent.error = node.error.clone().filter(|_| node.lost);
             agent.last_seen = Some(node.last_seen);
+            // It can get another one while the test runs.
+            agent.certificate = self.client.certificate(&node.addr);
         }
     }
 
@@ -1621,7 +1621,6 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 counts += node.counts();
                 NodeProgress {
                     id: node.id.clone(),
-                    certificate_until: node.certificate.as_ref().map(|c| c.until),
                     active: node.is_running(),
                     counts: node.counts(),
                     current_rps: latest.map_or(0.0, |w| w.request_rate),

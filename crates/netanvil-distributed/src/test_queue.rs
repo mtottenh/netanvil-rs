@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
+use axum::http::StatusCode;
 use netanvil_proto::cluster::TestRef;
 use netanvil_serve::{timestamp, Caller, Credentials, Permission, Refused, Who};
 use netanvil_types::{
@@ -62,24 +63,24 @@ struct QueueInner {
 #[derive(Clone)]
 struct QueueEntry {
     info: TestInfo,
-    config: TestConfig,
+    /// Shared, because to copy a large one takes long and the queue is locked then.
+    config: Arc<TestConfig>,
     /// How large it is on the disk. `None` for a test that is not stored.
     bytes: Option<u64>,
     number: u64,
 }
 
 impl QueueEntry {
-    /// What has to be in its file, if it has one. That is no place for secrets.
-    fn to_store(&self) -> Option<StoredTestEntry> {
-        self.bytes?;
-        let mut config = self.config.clone();
+    /// What has to be in its file. That is no place for secrets. This can take long.
+    fn to_store(&self, result: Option<StoredTestResult>) -> StoredTestEntry {
+        let mut config = TestConfig::clone(&self.config);
         config.withhold_secrets();
-        Some(StoredTestEntry {
+        StoredTestEntry {
             info: self.info.clone(),
             config,
-            result: None,
+            result,
             number: self.number,
-        })
+        }
     }
 }
 
@@ -152,6 +153,18 @@ impl From<Refused> for EnqueueError {
     }
 }
 
+impl From<EnqueueError> for Refused {
+    fn from(e: EnqueueError) -> Self {
+        let status = match e {
+            EnqueueError::NotAllowed(refused) => return refused,
+            EnqueueError::Invalid(e) => return Self::invalid(format!("invalid test: {e}")),
+            EnqueueError::TooMuch(_) => StatusCode::TOO_MANY_REQUESTS,
+            EnqueueError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(status, e.to_string())
+    }
+}
+
 /// How a test ended.
 type Outcome = Result<DistributedTestResult, NetAnvilError>;
 
@@ -179,7 +192,7 @@ impl TestQueue {
                     Ok(config) => {
                         tracing::info!(test_id = %info.id, "the test is still queued");
                         pending.push_back(QueueEntry {
-                            config,
+                            config: config.into(),
                             bytes: Some(store.files().size(&info.id)),
                             info,
                             number: entry.number,
@@ -240,8 +253,7 @@ impl TestQueue {
         let mut entry = self.new_entry(config);
         entry.info.submitted_by = Some(by.who().clone());
         entry.info.plugin_sha256 = plugin_sha256(&entry.config);
-        entry.bytes = Some(0);
-        let stored = entry.to_store().expect("it has a size");
+        let stored = entry.to_store(None);
         let json = entry_json(&stored)?;
         let bytes = json.len() as u64;
         entry.bytes = Some(bytes);
@@ -278,7 +290,7 @@ impl TestQueue {
         inner.next_number += 1;
         QueueEntry {
             info: TestInfo::queued(id, summary),
-            config,
+            config: config.into(),
             bytes: None,
             number,
         }
@@ -472,11 +484,21 @@ impl TestQueue {
     /// Store a test that has just [ended](QueueInner::end). Until then, the end is only
     /// known here.
     fn store(&self, to_store: Option<ToStore>) -> Result<(), NotStored> {
-        let Some(to_store) = to_store else {
+        let Some(ToStore {
+            files,
+            entry,
+            result,
+        }) = to_store
+        else {
             return Ok(());
         };
-        let written = to_store.files.write(&to_store.entry);
-        self.lock().has_ended(to_store, written)
+        let bytes = entry.bytes;
+        let to_write = entry.to_store(result);
+        let written = files.write(&to_write);
+        let stored = self.lock().has_ended(&to_write, bytes, written);
+        // Only now, as others would have to wait until the memory of a large one is free.
+        drop(entry);
+        stored
     }
 
     /// Cancel a test of this process, from [`enqueue_own`](Self::enqueue_own).
@@ -521,7 +543,8 @@ impl TestQueue {
                 next.map(|e| (e.info.id.clone(), e.config.clone(), e.bytes.is_some()))
             };
             match next {
-                Some((id, mut test, submitted)) => {
+                Some((id, test, submitted)) => {
+                    let mut test = TestConfig::clone(&test);
                     let artifacts = match submitted {
                         true => self.policy.create_artifacts(&mut test).map(Some),
                         false => Ok(None),
@@ -589,18 +612,18 @@ impl TestQueue {
             };
             entry.info.status = TestStatus::Running;
             entry.info.started_at = Some(timestamp(SystemTime::now()));
-            let to_store = entry.to_store();
             let files = inner.store.files().clone();
             inner.running = Some(RunningTest {
-                entry,
+                entry: entry.clone(),
                 progress,
                 commands: coordinator.commands(),
                 is_ending,
                 was_cancelled: false,
             });
-            to_store.map(|to_store| (to_store, files))
+            entry.bytes.map(|_| (entry, files))
         };
         if let Some((entry, files)) = to_store {
+            let entry = entry.to_store(None);
             // Before anything happens: after a crash, this test must not be
             // mistaken for one that can still be run.
             if let Err(e) = files.write(&entry) {
@@ -857,21 +880,16 @@ impl QueueInner {
                 number: entry.number,
             });
         }
-        let Some(bytes) = entry.bytes else {
+        if entry.bytes.is_none() {
             self.running.take_if(|_| is_running);
             self.forget_unstored();
             return None;
-        };
-        entry.config.withhold_secrets();
+        }
+        let files = self.store.files().clone();
         Some(ToStore {
-            files: self.store.files().clone(),
-            entry: StoredTestEntry {
-                info: entry.info,
-                config: entry.config,
-                result,
-                number: entry.number,
-            },
-            bytes,
+            files,
+            entry,
+            result,
         })
     }
 
@@ -879,21 +897,23 @@ impl QueueInner {
     /// ends.
     fn has_ended(
         &mut self,
-        ToStore { entry, bytes, .. }: ToStore,
+        entry: &StoredTestEntry,
+        bytes: Option<u64>,
         written: std::io::Result<()>,
     ) -> Result<(), NotStored> {
-        let stored = has_final(&mut self.store, &entry, written);
+        let stored = has_final(&mut self.store, entry, written);
         let id = &entry.info.id;
         self.running.take_if(|test| test.entry.info.id == *id);
         self.unstored.retain(|test| test.info.id != *id);
         if let Err(e) = &stored {
+            let is_small = bytes.is_some_and(|bytes| bytes <= Self::LARGEST_UNSTORED);
             self.unstored.push(Finished {
                 info: TestInfo {
                     not_stored: Some(e.why.clone()),
-                    ..entry.info
+                    ..entry.info.clone()
                 },
-                config: (bytes <= Self::LARGEST_UNSTORED).then_some(entry.config),
-                result: entry.result,
+                config: is_small.then(|| entry.config.clone()),
+                result: entry.result.clone(),
                 number: entry.number,
             });
             self.forget_unstored();
@@ -907,12 +927,11 @@ impl QueueInner {
     }
 }
 
-/// A test that has ended, as its file has to be.
+/// A test that has ended, which its file has to say.
 struct ToStore {
     files: Files,
-    entry: StoredTestEntry,
-    /// How large it was before.
-    bytes: u64,
+    entry: QueueEntry,
+    result: Option<StoredTestResult>,
 }
 
 /// The final state of a test could not be stored.
@@ -1130,11 +1149,14 @@ mod tests {
                     assert!(has_room, "{bytes}");
                     queue.cancel(&id, &ann).unwrap();
                 }
-                Err(EnqueueError::TooMuch(e)) => {
-                    assert!(!has_room, "{bytes}: {e}");
-                    assert!(e.contains("no more than 128 MiB can wait"), "{e}");
+                Err(e) => {
+                    let refused = Refused::from(e);
+                    assert!(!has_room, "{bytes}: {}", refused.error);
+                    // Unlike with a wrong test, it is worth to submit it again.
+                    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+                    let why = refused.error;
+                    assert!(why.contains("no more than 128 MiB can wait"), "{why}");
                 }
-                Err(e) => panic!("{e}"),
             }
             queue.enqueue(config(), &bob).unwrap();
         }
@@ -1228,6 +1250,10 @@ mod tests {
             was_cancelled: false,
         });
         let to_store = inner.record_outcome(Ok(distributed()));
+        // To copy a large one would hold up everybody who needs the queue.
+        let config = &to_store.as_ref().unwrap().entry.config;
+        let running = &inner.running.as_ref().unwrap().entry.config;
+        assert!(Arc::ptr_eq(config, running));
         let status = |inner: &QueueInner| inner.info(&id).unwrap().status;
         assert!(!status(&inner).is_final());
         assert_eq!(

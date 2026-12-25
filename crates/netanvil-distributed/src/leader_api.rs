@@ -30,7 +30,7 @@ use crate::leader_server::{
 };
 use crate::result_store::StoredTestResult;
 use crate::test_info::{TestId, TestInfo};
-use crate::test_queue::{CancelResult, EnqueueError, NotSent, TestQueue};
+use crate::test_queue::{CancelResult, NotSent, TestQueue};
 
 /// Shared state for the leader API server.
 pub struct LeaderApiState {
@@ -180,16 +180,7 @@ async fn create_test(
     request: Request,
 ) -> Result<(Extension<About>, Json<Submitted>), Refused> {
     let queue = state.queue.clone();
-    let enqueue = move |config: TestConfig| {
-        queue.enqueue(config, &caller).map_err(|e| match e {
-            EnqueueError::NotAllowed(refused) => refused,
-            EnqueueError::Invalid(e) => Refused::invalid(format!("invalid test: {e}")),
-            EnqueueError::TooMuch(e) => Refused::new(StatusCode::TOO_MANY_REQUESTS, e),
-            EnqueueError::Storage(_) => {
-                Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-            }
-        })
-    };
+    let enqueue = move |config: TestConfig| Ok(queue.enqueue(config, &caller)?);
     let id = JsonBody::read(request, explain_test, enqueue).await?;
     let test = state.queue.get_info(&id);
     let body = Json(Submitted { ok: true, test });

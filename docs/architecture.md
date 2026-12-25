@@ -599,18 +599,21 @@ faster. So:
 - **Reports** show the percentiles of the *successful* requests, next to the
   number of failures of each kind. They are missing, not 0, if none succeeded.
 - **Rate controllers** treat every request that waited or was sent and got no
-  answer (`TimedOut`, `Broken`, `GaveUp`), or that was not sent at the in-flight
-  limit, as slower than all that were answered. When more than 1% are like that,
-  the p99 lies among them, and a p99 constraint is violated however fast the
-  others are. When 0.9% are, the p99 of all is nearly the slowest of the others,
-  not their p99. `Waited` calculates that rank, for the verdict as well, and
-  `MetricsSummary` has both kinds of percentiles. Requests that were turned down
-  (`Rejected`, `NotConnected`) make the percentiles neither better nor worse.
-  How many are acceptable is up to error rate constraints. But when more than
-  half of all requests fail (judged from several windows if they are few), no
-  latency limit is met: otherwise the few that are served quickly would let the
-  rate grow without end. `NotIssued` says nothing about the target.
-  `Outcome::latency_evidence()` decides this for each outcome.
+  answer (`TimedOut`, `Broken`, `GaveUp`) as slower than all that were answered.
+  When more than 1% are like that, the p99 lies among them, and a p99 constraint
+  is violated however fast the others are. When 0.9% are, the p99 of all is
+  nearly the slowest of the others, not their p99. `Waited` calculates that
+  rank, for the verdict as well, and `MetricsSummary` has both kinds of
+  percentiles. Requests not sent at the in-flight limit raise the percentile,
+  too, but for a controller not above the slowest answer. A short pause of the
+  target causes many of them, and there is a constraint of its own for them.
+  Requests that were turned down (`Rejected`, `NotConnected`) make the
+  percentiles neither better nor worse. How many are acceptable is up to error
+  rate constraints. But when more than half of all requests fail (judged from
+  several windows if they are few), no latency limit is met: otherwise the few
+  that are served quickly would let the rate grow without end. `NotIssued` says
+  nothing about the target. `Outcome::latency_evidence()` decides this for each
+  outcome.
 
 The two histograms answer different questions:
 

@@ -420,6 +420,36 @@ fn a_queue_stays_under_control_when_the_target_rises() {
     assert_steady("20 to 200 ms", &result, 700.0, 1001.0);
 }
 
+/// Has a p99 of some 50 ms, whatever the rate, but does not answer from `from`
+/// to `to`.
+fn pausing(seed: u64, from: f64, to: f64) -> RequestQueue {
+    let mut queue = RequestQueue::pool(seed);
+    queue.servers = during(from, to, 0.0, 1000.0);
+    queue.slowness = Box::new(|_| 1.3);
+    queue
+}
+
+/// While the target pauses, requests are dropped at the in-flight limit. That is no
+/// reason to call the latency infinite until hundreds of others were answered.
+#[test]
+fn drops_in_a_short_pause_do_not_stop_a_setpoint() {
+    let gains = json!({ "kp": 0.1, "ki": 0.05 });
+    for seed in 1..=5 {
+        for from in [24.0, 24.7, 25.6] {
+            let mut queue = pausing(seed, from, from + 0.5);
+            (queue.limit, queue.timeout_s) = (20, 2.0);
+            let mut config = p99_setpoint(100.0, gains.clone());
+            config["Adaptive"]["warmup"]["rps"] = json!(50.0);
+            config["Adaptive"]["bounds"]["min_rps"] = json!(5.0);
+            let mut sim = Loop::new(config, 3.0, 200.0);
+            let result = run(&mut sim, &mut queue, 200.0);
+            let case = format!("seed {seed}, pause at {from} s: {result:.0?}");
+            assert!(lowest(&result) > 20.0, "{case}");
+            assert!(mean(after(&result, 100.0)) > 60.0, "{case}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Limits
 // ---------------------------------------------------------------------------

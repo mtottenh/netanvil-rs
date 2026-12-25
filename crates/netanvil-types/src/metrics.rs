@@ -242,7 +242,8 @@ pub struct MetricsSummary {
     pub latency_p90_ns: Option<u64>,
     pub latency_p99_ns: Option<u64>,
     /// Latency percentiles of all requests that were answered or waited in vain,
-    /// see [`Waited`](crate::Waited).
+    /// see [`Waited`](crate::Waited). If one lies among the latter, it is the
+    /// slowest answer.
     pub latency_of_all: LatencyPercentiles,
     /// Service time percentiles: latency without client-side delay.
     pub service_time_p50_ns: Option<u64>,

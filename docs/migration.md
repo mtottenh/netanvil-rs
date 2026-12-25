@@ -97,7 +97,8 @@ to get the old number, which was the number of CPUs minus 2.
   slower than all of them. It used to be the 95th percentile of the others, as in the
   report, unless more than 5% got no answer. So a test can fail that has passed. The
   verdict says how many there were, and JSON has them as `unanswered`. Limits and
-  setpoints of an adaptive rate use the same percentile.
+  setpoints of an adaptive rate use the same percentile, except that requests not sent
+  at the limit of `--max-in-flight` do not raise it above the slowest answer.
 - **An adaptive rate with a latency limit is also lowered when more than half of all
   requests fail**, however fast the others are.
 - **The rate in `step` mode changes at the times of the steps**, no longer at the end

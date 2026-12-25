@@ -1,7 +1,6 @@
 //! Which of the requests a percentile of the latency is, if some got no answer.
 
 use crate::counts::Counts;
-use crate::metrics::MetricsSummary;
 
 /// The requests that a percentile of the latency is about.
 ///
@@ -55,17 +54,6 @@ impl Waited {
         let answered = self.answered as f64;
         // From the middle, a histogram certainly rounds up to the same rank.
         (rank <= answered).then(|| (rank - 0.5) / answered)
-    }
-}
-
-impl From<&MetricsSummary> for Waited {
-    fn from(window: &MetricsSummary) -> Self {
-        Self {
-            answered: window.total_requests.saturating_sub(window.total_errors),
-            unanswered: window
-                .unanswered_count
-                .saturating_add(window.in_flight_drops),
-        }
     }
 }
 

@@ -306,7 +306,7 @@ mod tests {
     #[test]
     fn handlers_do_not_change_the_last_error() {
         let _alone = ALONE.lock();
-        let wakes = Wakes::new().unwrap();
+        let _wakes = Wakes::new().unwrap();
         WANTED_INTERRUPTS.store(1, SeqCst);
         // SAFETY: the pointer is valid in this thread.
         let last = |new| unsafe { std::mem::replace(&mut *libc::__errno_location(), new) };
@@ -324,7 +324,6 @@ mod tests {
             handler(signal);
             assert_eq!(last(0), libc::EXDEV, "{signal}");
         }
-        drop(wakes);
     }
 
     /// There is one pipe for the whole process.

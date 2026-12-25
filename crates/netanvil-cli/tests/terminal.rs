@@ -751,7 +751,7 @@ fn a_test_can_be_watched_from_elsewhere() {
     assert_eq!(leader.get(&id, "")["status"], "running");
 
     // Whoever leaves at once has said it nevertheless.
-    let mut terminal = Terminal::run(&mut leader.watch("--test ").arg(&id), SIZE, None, None);
+    let mut terminal = Terminal::run(leader.watch("--test ").arg(&id), SIZE, None, None);
     terminal.wait_for_text("of 100 requests/s");
     answer(&mut terminal, "s", "Stop the test?");
     terminal.send("q");
@@ -859,7 +859,7 @@ fn whoever_watches_waits_for_the_next_test_and_stays_until_they_leave() {
     terminal.wait_for_text(&format!("how the last one was: --test {id}"));
     terminal.signal(libc::SIGINT);
     assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
-    let mut terminal = Terminal::run(&mut leader.watch("--test ").arg(&id), SIZE, None, None);
+    let mut terminal = Terminal::run(leader.watch("--test ").arg(&id), SIZE, None, None);
     terminal.wait_for_text("the test is completed");
     terminal.signal(libc::SIGTERM);
     assert_eq!(terminal.end().signal(), Some(libc::SIGTERM));
@@ -900,7 +900,7 @@ fn whoever_cannot_watch_is_told_why() {
     let id = leader.submit(&server, "10m");
     wait_until("the end", || leader.get(&id, "")["status"] == "failed");
     // There were no agents, but it says so.
-    let mut terminal = Terminal::run(&mut leader.watch("--test ").arg(&id), SIZE, None, None);
+    let mut terminal = Terminal::run(leader.watch("--test ").arg(&id), SIZE, None, None);
     terminal.wait_for_text("the test failed: ");
     terminal.send("q");
     assert!(terminal.end().success());

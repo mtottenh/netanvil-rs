@@ -98,6 +98,8 @@ fn responses_of_every_shape_leave_the_connection_usable() {
                 assert_eq!(result.response_body.as_deref(), body.map(str::as_bytes));
                 let size = body.map_or(0, str::len) as u64;
                 assert_eq!(result.response_size, size, "{case}");
+                // The head, the framing of the body and trailers as well.
+                assert_eq!(result.bytes_received, response.len() as u64, "{case}");
             }
         });
         assert_eq!(server.accepted(), 1);
@@ -140,6 +142,56 @@ fn large_bodies_arrive_complete_in_both_directions() {
             let overhead = result.bytes_sent - body.len() as u64;
             assert!((30..20_000).contains(&overhead), "{overhead}");
         });
+    }
+}
+
+/// On connections that are used again and shared, every byte counts once, and
+/// what TLS adds does not.
+#[test]
+fn the_bytes_of_all_requests_are_those_that_the_server_counted() {
+    let certs = Certs::new();
+    for (is_tls, http_version) in [
+        (false, HttpVersion::Http1),
+        (false, HttpVersion::Http2c),
+        (true, HttpVersion::Http1),
+        (true, HttpVersion::Http2),
+    ] {
+        let case = format!("{is_tls} {http_version:?}");
+        let tls = is_tls.then(|| certs.server(&["h2", "http/1.1"]));
+        let server = hyper_server(tls, |request| async move {
+            let size = request.uri().path().len() * 1000;
+            Response::new(full(vec![b'x'; size]))
+        });
+        let config = HttpConfig {
+            tls: certs.client(),
+            ..version(http_version)
+        };
+        let results = block_on(async {
+            let executor = HttpExecutor::with_config(config);
+            let url = server.url(if is_tls { "https" } else { "http" });
+            let mut results = Vec::new();
+            for n in 0..5 {
+                let spec = get(format!("{url}{}", "a".repeat(n)));
+                results.push(send(&executor, spec).await);
+                let some = (0..n).map(|_| send(&executor, get(&url)));
+                results.extend(join_all(some).await);
+            }
+            results
+        });
+        results.iter().for_each(assert_ok);
+        let sum = |of: fn(&ExecutionResult) -> u64| results.iter().map(of).sum::<u64>();
+        let seen = || {
+            let [written, read] = [&server.seen.written, &server.seen.read];
+            (written.load(Ordering::SeqCst), read.load(Ordering::SeqCst))
+        };
+        let counted = (sum(|r| r.bytes_received), sum(|r| r.bytes_sent));
+        // The server counts what it wrote after the client may have got it.
+        let start = Instant::now();
+        while seen() != counted && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(counted, seen(), "{case}");
+        assert!(sum(|r| r.response_size) < counted.0, "{case}");
     }
 }
 
@@ -462,6 +514,7 @@ fn a_response_in_the_middle_of_the_body_counts_even_if_the_server_closes() {
             let result = send(&executor, endless_upload(server.url())).await;
             assert!(result.error.is_none(), "{:?}", result.error);
             assert_eq!((result.status, result.response_size), (Some(413), 3));
+            assert_eq!(result.bytes_received, response.len() as u64);
         }
     });
     assert_eq!(server.accepted(), 3);
@@ -529,9 +582,10 @@ fn a_connection_survives_the_cancellation_of_its_waiter() {
 
 #[test]
 fn an_unfinished_response_is_an_error_and_its_connection_is_not_reused() {
+    let response = b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhello";
     let server = raw_server(|_, mut stream| {
         read_request(&stream);
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhello");
+        let _ = stream.write_all(response);
     });
     block_on(async {
         let executor = HttpExecutor::new();
@@ -540,6 +594,7 @@ fn an_unfinished_response_is_an_error_and_its_connection_is_not_reused() {
             let error = result.error.unwrap();
             assert!(matches!(&error, ExecutionError::Http(_)), "{error:?}");
             assert_eq!((result.status, result.response_size), (Some(200), 5));
+            assert_eq!(result.bytes_received, response.len() as u64);
         }
     });
     assert_eq!(server.accepted(), 2);
@@ -560,9 +615,10 @@ fn garbage_is_an_error_with_a_reason() {
 
 #[test]
 fn a_timeout_in_the_middle_of_a_body_reports_what_arrived() {
+    let response = b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhello";
     let server = raw_server(|_, mut stream| {
         while read_request(&stream).is_some() {
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhello");
+            let _ = stream.write_all(response);
         }
     });
     block_on(async {
@@ -571,6 +627,7 @@ fn a_timeout_in_the_middle_of_a_body_reports_what_arrived() {
             let result = send(&executor, get(server.url())).await;
             assert!(matches!(result.error, Some(ExecutionError::Timeout)));
             assert_eq!((result.status, result.response_size), (Some(200), 5));
+            assert_eq!(result.bytes_received, response.len() as u64);
             assert!(result.bytes_sent > 0);
             let timing = &result.timing;
             assert!(timing.tcp_connect > Duration::ZERO);

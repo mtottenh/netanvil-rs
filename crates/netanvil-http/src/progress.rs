@@ -8,6 +8,8 @@ use bytes::Bytes;
 use netanvil_net::ConnectionWait;
 use netanvil_types::{ExecutionError, ExecutionResult, RequestContext, TimingBreakdown};
 
+use crate::stream::Traffic;
+
 /// Filled in while the request runs, so that one which times out or fails
 /// halfway still reports how far it got.
 pub(crate) struct Progress {
@@ -18,10 +20,11 @@ pub(crate) struct Progress {
     pub(crate) tls: Cell<Duration>,
     sent_at: Cell<Option<Instant>>,
     head: Cell<Option<Head>>,
-    /// Bytes written to the connections that this request is done with.
+    /// Bytes on the connections that this request is done with.
     bytes_sent: Cell<u64>,
-    /// Bytes written to the current connection and not credited to anyone.
-    written: RefCell<Option<Rc<Cell<u64>>>>,
+    bytes_received: Cell<u64>,
+    /// Bytes on the current connection that are not credited to anyone.
+    traffic: RefCell<Option<Rc<Traffic>>>,
     body_received: Cell<u64>,
     headers: RefCell<Option<Vec<(String, String)>>>,
     body: RefCell<Option<Bytes>>,
@@ -44,7 +47,8 @@ impl Progress {
             sent_at: Cell::default(),
             head: Cell::default(),
             bytes_sent: Cell::default(),
-            written: RefCell::default(),
+            bytes_received: Cell::default(),
+            traffic: RefCell::default(),
             body_received: Cell::default(),
             headers: RefCell::default(),
             body: RefCell::default(),
@@ -52,19 +56,22 @@ impl Progress {
     }
 
     /// The request is given to an established connection, which counts what it
-    /// writes in `written`.
+    /// carries in `traffic`.
     ///
     /// Requests that share a connection may be credited with each other's
     /// bytes, but every byte counts for exactly one of them.
-    pub(crate) fn sending(&self, written: Rc<Cell<u64>>) {
-        self.credit_written();
-        self.written.replace(Some(written));
+    pub(crate) fn sending(&self, traffic: Rc<Traffic>) {
+        self.credit_traffic();
+        self.traffic.replace(Some(traffic));
         self.sent_at.set(Some(Instant::now()));
     }
 
-    fn credit_written(&self) {
-        let written = self.written.borrow().as_ref().map_or(0, |w| w.take());
-        self.bytes_sent.set(self.bytes_sent.get() + written);
+    fn credit_traffic(&self) {
+        if let Some(traffic) = &*self.traffic.borrow() {
+            let (sent, received) = (&self.bytes_sent, &self.bytes_received);
+            sent.set(sent.get() + traffic.written.take());
+            received.set(received.get() + traffic.read.take());
+        }
     }
 
     pub(crate) fn response_head(&self, status: u16) {
@@ -101,7 +108,7 @@ impl Progress {
         let end = Instant::now();
         self.wait.is_over(error.as_ref(), end);
         let start = self.wait.start();
-        self.credit_written();
+        self.credit_traffic();
         let head = self.head.get();
         let first_byte = |head: Head| head.at - self.sent_at.get().unwrap_or(start);
         ExecutionResult {
@@ -120,6 +127,7 @@ impl Progress {
             },
             status: head.map(|head| head.status),
             bytes_sent: self.bytes_sent.get(),
+            bytes_received: self.bytes_received.get(),
             response_size: self.body_received.get(),
             error,
             response_headers: self.headers.into_inner(),

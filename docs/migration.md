@@ -96,6 +96,12 @@ to get the old number, which was the number of CPUs minus 2.
   because a connection was refused. So they can be lower or higher than before for
   the same target. Latency fields and `error_rate` in JSON are `null` if there is
   nothing to calculate them from. They used to be 0.
+- **Received bytes of HTTP include the status line, headers and framing**, as those sent
+  always did. They used to be the bodies alone, and 0 for answers without one. So
+  `total_bytes_received` and `throughput_recv_mbps` are higher than before, by far if
+  the bodies are small. The same goes for `throughput-recv` in `--require` and in
+  limits and setpoints of an adaptive rate. `--max-bytes` ends a test earlier.
+  `response_size` in the event log and in plugins is still the size of the body.
 - **Requests without an answer raise the latency in `--require`.** If 4% of all
   got none, `latency-p95` is nearly the highest latency of the others, as these are
   slower than all of them. It used to be the 95th percentile of the others, as in the

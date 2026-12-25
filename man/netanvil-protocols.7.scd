@@ -527,8 +527,10 @@ For TCP, Redis, DNS and UDP, the numbers of bytes include everything that was
 written to and read from a connection or socket, also by requests that failed or
 timed out. So they include the framing and its padding, what *--mode* tells the
 server about sizes, the numbers of _sequenced_ datagrams and the whole RESP
-message, but no headers of UDP, TCP or lower layers. For HTTP, headers count as
-sent, but only bodies as received, and TLS adds nothing.
+message, but no headers of UDP, TCP or lower layers. For HTTP, they include request
+and status lines, headers, the framing of chunked bodies and the frames of HTTP/2, but
+nothing that TLS adds. In plugins and the event log, _response_size_ is the size of
+the body for HTTP.
 
 These are missing:
 
@@ -538,6 +540,8 @@ These are missing:
   their connection (*--no-response*, *--mode sink* and *bidir*), or for UDP, all
   of them
 - the commands that prepare a Redis connection (AUTH and SELECT)
+- what an HTTP server sends on a connection after the last request on it, such as an
+  answer that comes after the timeout
 
 Bytes count as sent when the kernel has taken them, or for HTTP, when they are in
 a buffer in front of it. If a request times out while it is written, or the

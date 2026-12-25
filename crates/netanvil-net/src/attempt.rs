@@ -2,11 +2,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use netanvil_types::{ExecutionError, ExecutionResult, RequestContext, TimingBreakdown};
 
 use crate::wait::ConnectionWait;
+use crate::within::within;
 
 /// Progress of one request.
 ///
@@ -141,9 +143,9 @@ impl Attempt {
         request: impl Future<Output = Result<(), ExecutionError>>,
     ) -> ExecutionResult {
         self.wait.set_timeout(timeout);
-        let error = match compio::time::timeout(timeout, request).await {
-            Ok(result) => result.err(),
-            Err(_elapsed) => Some(self.timed_out(timeout)),
+        let error = match within(timeout, pin!(request)).await {
+            Some(result) => result.err(),
+            None => Some(self.timed_out(timeout)),
         };
         self.finish(context, error)
     }

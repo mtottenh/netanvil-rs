@@ -4,12 +4,13 @@ use std::cell::{Cell, OnceCell};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use compio::net::TcpStream;
-use netanvil_net::{BufferCache, ConnectOptions};
+use netanvil_net::{within, BufferCache, ConnectOptions};
 use netanvil_types::config::{DnsMode, HttpVersion};
 use netanvil_types::ExecutionError;
 use rustls::pki_types::ServerName;
@@ -70,10 +71,11 @@ impl Connector {
     ) -> Result<(HttpStream, bool), ExecutionError> {
         let phase = Cell::new("name resolution");
         let limit = self.config.connect_timeout;
-        match compio::time::timeout(limit, self.open(endpoint, progress, &phase)).await {
-            Ok(result) => result,
+        let open = pin!(self.open(endpoint, progress, &phase));
+        match within(limit, open).await {
+            Some(result) => result,
             // Unlike a refusal, this says that the target is slow.
-            Err(_elapsed) => Err(ExecutionError::TimedOut(format!(
+            None => Err(ExecutionError::TimedOut(format!(
                 "{} not finished after {limit:?}",
                 phase.get()
             ))),

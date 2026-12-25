@@ -8,7 +8,6 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use compio::net::UdpSocket;
-use compio::time::timeout_at;
 use netanvil_types::{ClientError, ExecutionError};
 
 use crate::attempt::Attempt;
@@ -19,6 +18,7 @@ use crate::pool::{Checkout, Closing, Lease, Pool, PoolConfig, Reusable};
 use crate::ports::{is_recently_closed, note_closed};
 use crate::reclaim::{Reclaimer, Waiting};
 use crate::wait::Next;
+use crate::within::within;
 
 /// Fits the usual limit of 1024 file descriptors on machines with a few cores.
 pub const DEFAULT_MAX_SOCKETS: usize = 128;
@@ -202,8 +202,8 @@ impl UdpSockets {
         // after a while, but only once: each of many queued requests does.
         for patience in [1, 2] {
             self.reclaimer.reclaim(waiting);
-            let until = start + patience * self.loss_timeout;
-            if let Ok(checkout) = timeout_at(until, acquire.as_mut()).await {
+            let left = (patience * self.loss_timeout).saturating_sub(start.elapsed());
+            if let Some(checkout) = within(left, acquire.as_mut()).await {
                 wait.left();
                 if wait.can_be_answered(&requests.replies) && !requests.turns_away(start) {
                     if requests

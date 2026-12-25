@@ -16,6 +16,7 @@
 //! - [`Message`] -- what to send, without copying large payloads.
 //! - [`StreamReader`] -- buffered reads for framed protocols.
 //! - [`Metered`] -- counts what is written to and read from a connection.
+//! - [`within`] -- a time limit that does not lose what is done in time.
 //! - [`Attempt`] -- turns one request's progress into an `ExecutionResult`.
 //! - [`classify_connect`] / [`classify_io`] -- one mapping from OS errors to
 //!   `ExecutionError`.
@@ -38,6 +39,7 @@ mod reply_times;
 mod reuse;
 mod udp;
 mod wait;
+mod within;
 
 pub use attempt::{Attempt, REPLY_STALLED};
 pub use buffer::BufferCache;
@@ -57,3 +59,4 @@ pub use reply_times::ReplyTimes;
 pub use reuse::{ReusePolicy, Uses};
 pub use udp::{ExclusiveSocket, UdpSockets, DEFAULT_MAX_SOCKETS, MAX_DATAGRAM};
 pub use wait::{ConnectionWait, Next};
+pub use within::within;

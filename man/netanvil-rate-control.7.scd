@@ -305,10 +305,12 @@ _"gains": {"kp": 0.05, "ki_per_s": 0.005, "kd_s": 0}_.
 
 If more than 1% of the requests got no answer, there is no p99, only a time that it
 is longer than. _e_ is then -2, its limit, but only for intervals in which such
-requests ended. After these, the rate is held until so many others were answered
-that this cannot have gone on: 3 requests divided by the fraction that got none, or
-a single one if none was answered before. So a short pause of the target lowers the
-rate once, and a target that is really down gets less load with every interval.
+requests ended. (Automatic tuning uses an average of the latency, so a single such
+interval gives a smaller error.) After these intervals, the rate is held until so
+many others were answered that this cannot have gone on: 3 requests divided by the
+fraction that got none, or a single one if none was answered before. So a short
+pause of the target lowers the rate once, and a target that is really down gets less
+load with every interval.
 
 If pauses come again and again, the rate grows between them. A setpoint only
 balances the two, so many more than 1% of the requests can be without an answer. It

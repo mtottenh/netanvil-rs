@@ -463,9 +463,9 @@ fn setpoint_alone(gains: &Value, max: f64) -> Value {
 fn timeouts_in_short_pauses_do_not_add_up() {
     let high = json!({ "kp": 0.1, "ki_per_s": 0.05 });
     let low = json!({ "kp": 0.05, "ki_per_s": 0.005 });
-    for gains in [high, low, json!({})] {
+    for gains in [&high, &low, &json!({})] {
         for (dt, every) in [(1.0, 30.0), (1.0, 60.0), (3.0, 30.0), (3.0, 60.0)] {
-            if gains == json!({}) && every == 30.0 {
+            if *gains == json!({}) && every == 30.0 {
                 // The tuning takes each pause for an overshoot and waits after it.
                 continue;
             }
@@ -477,10 +477,16 @@ fn timeouts_in_short_pauses_do_not_add_up() {
                     false => 1000.0,
                 });
                 queue.timeout_s = 0.3;
-                let mut sim = Loop::new(setpoint_alone(&gains, 50.0), dt, 1200.0);
+                let mut sim = Loop::new(setpoint_alone(gains, 50.0), dt, 1200.0);
                 let result = run(&mut sim, &mut queue, 1200.0);
                 let case = format!("{gains}, interval {dt} s, every {every} s, seed {seed}");
-                assert_between(&case, mean(after(&result, 600.0)), 40.0, 50.0);
+                // These gains integrate each pause for the longest time.
+                let least = if *gains == high && dt == 3.0 {
+                    40.0
+                } else {
+                    47.0
+                };
+                assert_between(&case, mean(after(&result, 600.0)), least, 50.0);
             }
         }
     }
@@ -568,6 +574,45 @@ fn the_rate_is_held_after_requests_without_an_answer() {
         // Without any request, the next error stands for that time, too.
         near("none", change(0, 0), 0.0);
         near("after none", change(10, 0), 0.6 * ki * 2.0 * dt);
+    }
+}
+
+/// A target that turns most requests down soon proves that this is over. Whether the
+/// others get answers again takes longer.
+#[test]
+fn the_rate_is_held_until_all_kinds_of_failures_are_over() {
+    let gains = json!({ "kp": 0.001, "ki_per_s": 0.000_5 });
+    let mut p99 = setpoint(json!("LatencyP99"), 100.0, gains);
+    p99["smoother"] = json!({ "type": "None" });
+    let config = adaptive(1.0, 1000.0, 3.0, json!([p99]), json!({}));
+    let mut sim = Loop::new(config, 1.0, 600.0);
+    sim.run(3.0, |_, _, dt| some_unanswered(150, 0, 40.0, dt));
+    sim.run(1.0, |_, _, dt| MetricsSummary {
+        total_errors: 136,
+        ..some_unanswered(150, 3, 40.0, dt)
+    });
+    let before = sim.rate();
+    // Enough after 136 of 150, but not after 3 of the other 17.
+    sim.run(1.0, |_, _, dt| some_unanswered(3, 0, 40.0, dt));
+    assert_eq!(sim.rate(), before);
+}
+
+/// All of its requests were answered, so it may be an outlier.
+#[test]
+fn a_single_slow_window_does_not_lower_the_rate() {
+    for dt in [1.0, 3.0] {
+        let gains = json!({ "kp": 0.05, "ki_per_s": 0.005 });
+        let mut sim = Loop::new(setpoint_alone(&gains, 1000.0), dt, 600.0);
+        sim.run(30.0, |_, _, dt| some_unanswered(150, 0, 40.0, dt));
+        for ms in [2000.0, 40.0, 40.0, 40.0] {
+            let before = sim.rate();
+            sim.run(dt, |_, _, dt| some_unanswered(150, 0, ms, dt));
+            let after = sim.rate();
+            assert!(
+                after >= before,
+                "interval {dt} s, {ms} ms: {before} {after}"
+            );
+        }
     }
 }
 

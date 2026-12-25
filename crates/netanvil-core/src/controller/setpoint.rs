@@ -190,6 +190,14 @@ struct Proposal {
     dt: f64,
 }
 
+/// The last measured error.
+struct LastError {
+    at: Instant,
+    error: f64,
+    /// Seconds since then in which the rate was held because the error is unknown.
+    waited: f64,
+}
+
 pub struct SetpointConstraint {
     id: String,
     source: MetricSource,
@@ -204,10 +212,7 @@ pub struct SetpointConstraint {
     approach: Approach,
     test_limit: Duration,
     attempts: u32,
-    /// Time and value of the last measured error.
-    last_error: Option<(Instant, f64)>,
-    /// Seconds since then in which the rate was held because the error is unknown.
-    waited: f64,
+    last_error: Option<LastError>,
     q_applied: Option<f64>,
     proposal: Option<Proposal>,
     last_severity: f64,
@@ -255,7 +260,6 @@ impl SetpointConstraint {
             test_limit,
             attempts: 0,
             last_error: None,
-            waited: 0.0,
             q_applied: None,
             proposal: None,
             last_severity: 0.0,
@@ -283,7 +287,6 @@ impl SetpointConstraint {
     /// proportional move is then relative to the next measurement.
     fn reset_history(&mut self) {
         self.last_error = None;
-        self.waited = 0.0;
         self.q_applied = None;
         self.proposal = None;
     }
@@ -765,7 +768,9 @@ impl SetpointConstraint {
     /// positive either, so the rate must not grow.
     fn wait_for_news(&mut self, ctx: &EvalContext) -> Evaluation {
         // The next error does not apply to this time.
-        self.waited += ctx.dt;
+        if let Some(last) = &mut self.last_error {
+            last.waited += ctx.dt;
+        }
         Evaluation::hold_without_data(self.last_severity)
     }
 
@@ -777,19 +782,22 @@ impl SetpointConstraint {
         let error = self.error(ratio);
         // The metric need not have a value in every window.
         let longest_gap = MAX_GAP.max(self.source.spacing(self.interval));
-        let (slope, dt) = match self.last_error {
-            Some((at, last)) if at < ctx.now => {
-                let gap = ctx.now.duration_since(at);
-                let measured = gap.as_secs_f64() - self.waited;
+        let (slope, dt) = match &self.last_error {
+            Some(last) if last.at < ctx.now => {
+                let gap = ctx.now.duration_since(last.at);
+                let measured = gap.as_secs_f64() - last.waited;
                 (
-                    (error - last) / gap.as_secs_f64(),
+                    (error - last.error) / gap.as_secs_f64(),
                     measured.min(longest_gap.as_secs_f64()).max(ctx.dt),
                 )
             }
             _ => (0.0, ctx.dt),
         };
-        self.last_error = Some((ctx.now, error));
-        self.waited = 0.0;
+        self.last_error = Some(LastError {
+            at: ctx.now,
+            error,
+            waited: 0.0,
+        });
 
         let q = gains.kp * error + gains.kd * slope;
         let q_applied = self.q_applied.unwrap_or(q);

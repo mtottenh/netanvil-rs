@@ -454,7 +454,13 @@ fn a_ca_between_without_a_list_is_named() {
             }
         }
     }
-    let of_between = list(&between, &key, (1, now()), None);
+    // Again every day, as it is easy to miss.
+    cluster.wait(DAY);
+    for notices in [agent.refresh(), leader.refresh()] {
+        let expected = ["no list of the CA", "\"CN=between\"", "Add its newest list"];
+        assert_one(&notices, Level::WARN, &expected);
+    }
+    let of_between = list(&between, &key, (1, cluster.now()), None);
     fs::write(cluster.crl(), cluster.lists() + &of_between).unwrap();
     let agent = cluster.agent();
     talk(&cluster.leader(), &agent).unwrap();
@@ -1368,8 +1374,11 @@ fn a_ca_without_a_list_warns_that_nothing_is_revoked() {
     talk(&cluster.leader(), &agent).unwrap();
     let expected = ["there is no list of the CA", "still accepted"];
     assert_one(&agent.refresh(), Level::WARN, &expected);
-    cluster.wait(2 * DAY);
+    // Again every day, as it is easy to miss.
+    cluster.wait(DAY - MINUTE);
     assert_eq!(agent.refresh(), []);
+    cluster.wait(MINUTE);
+    assert_one(&agent.refresh(), Level::WARN, &expected);
     fs::write(cluster.crl(), list).unwrap();
     assert_eq!(problems(&agent.refresh()), Vec::<&str>::new());
 }

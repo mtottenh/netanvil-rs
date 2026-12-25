@@ -2603,7 +2603,7 @@ async fn agents_get_the_lists_of_their_leader() {
     ]);
     *cluster.1.borrow_mut() = vec![list("X", Some(2)), list("Y", None), list("Z", Some(1))];
     let agents: Arc<Mutex<Vec<AgentStatus>>> = Arc::default();
-    let mut leader = coordinator(&cluster, config(200));
+    let mut leader = coordinator(&cluster, config(300));
     leader.set_agents(agents.clone());
 
     let given = |ids: &[&str]| {
@@ -2621,7 +2621,14 @@ async fn agents_get_the_lists_of_their_leader() {
     let meanwhile = async {
         tokio::time::sleep(secs(10.0)).await;
         let new = list("X", Some(2));
-        assert_eq!(status("a"), (vec![new.clone(), list("Y", None)], vec![]));
+        let (lists, warnings) = status("a");
+        assert_eq!(lists, [new.clone(), list("Y", None)]);
+        let none_either =
+            "has no list of what the CA Y has revoked, and this leader has none either";
+        assert!(
+            warnings.len() == 1 && warnings[0].contains(none_either),
+            "{warnings:?}"
+        );
         assert_eq!(status("b"), (vec![new.clone()], vec![]));
         assert_eq!(status("same"), (vec![new], vec![]));
         assert_eq!(status("other-ca"), (vec![list("Y", Some(9))], vec![]));
@@ -2640,9 +2647,17 @@ async fn agents_get_the_lists_of_their_leader() {
         let (_, warnings) = status("without");
         let expected = "has no list of what the CA X has revoked, and does not take that";
         assert!(warnings[0].contains(expected), "{warnings:?}");
+        // Also at the next look, when there is nothing to hand over.
+        tokio::time::sleep(secs(65.0)).await;
+        let (_, warnings) = status("a");
+        assert!(
+            warnings.len() == 1 && warnings[0].contains(none_either),
+            "{warnings:?}"
+        );
+        assert_eq!(given(&["a", "b"]), 2);
 
         // Somebody revokes a certificate, or the reason is gone.
-        cluster.1.borrow_mut()[0] = list("X", Some(4));
+        cluster.1.borrow_mut()[..2].clone_from_slice(&[list("X", Some(4)), list("Y", Some(1))]);
         cluster
             .0
             .borrow_mut()

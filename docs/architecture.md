@@ -1149,13 +1149,15 @@ with a warning: it would help nobody if all agents stood still because of a forg
 In a company, there can be other CAs between the one in `ca.crt` and a certificate. Each of
 them counts for itself. If there is a list of a CA, it has to have an answer about what this
 CA has signed on the way to the certificate, and that must not be revoked. Without a list,
-nobody can know, so whatever the CA has signed is accepted, with a warning about this CA.
-So no list locks out what another CA has signed. `webpki` checks both, for one way after the
-other from the certificate to a trusted CA. Only `netanvil-certs` decides which lists it
-gets, by their signatures: names of CAs are not unique, and what a list says about the key
-of its CA was chosen by whoever made it. So two lists are only of one CA if one key has
-signed both, which is known once somebody has shown the CA, or once it is in a certificate
-file of the machine. Until then, no list of a CA in between replaces another one.
+nobody can know, so whatever the CA has signed is accepted, with a warning about this CA
+once a day. A leader warns in its log and in `GET /agents` as well if neither it nor an agent
+has a list of a CA that both go by. So no list locks out what another CA has signed. `webpki`
+checks both, for one way after the other from the certificate to a trusted CA. Only
+`netanvil-certs` decides which lists it gets, by their signatures: names of CAs are not
+unique, and what a list says about the key of its CA was chosen by whoever made it. So two
+lists are only of one CA if one key has signed both, which is known once somebody has shown
+the CA, or once it is in a certificate file of the machine. Until then, no list of a CA in
+between replaces another one.
 
 Agents get the list from their leaders. `GET /info` says which one an agent goes by for each
 CA in its `ca.crt`, and for each one between those and the certificate of whoever asks. A

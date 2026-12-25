@@ -570,7 +570,7 @@ impl<S: Side> Live<S> {
                 )
             });
 
-            notices.once(Topic::NoList(id), Level::WARN, ca.list.is_none(), || {
+            notices.daily(Topic::NoList(id), Level::WARN, ca.list.is_none(), || {
                 format!(
                     "there is no list of the CA {id} in {lists}. So whatever it has revoked is \
                      still accepted here"
@@ -578,7 +578,7 @@ impl<S: Side> Live<S> {
             });
         }
         for CaWithoutList { id, name } in S::cas_without_list(&believed.verifier) {
-            notices.once(Topic::NoList(id), Level::WARN, true, || {
+            notices.daily(Topic::NoList(id), Level::WARN, true, || {
                 format!(
                     "there is no list of the CA {id} in {lists}. Its name is {name:?}, and it is \
                      between a CA in {place} and a certificate that somebody uses. So whatever \

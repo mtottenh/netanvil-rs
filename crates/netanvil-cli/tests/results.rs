@@ -794,7 +794,7 @@ fn an_interrupted_command_ends_the_loop_of_a_shell() {
             server.addr
         );
         // Ctrl-C reaches all processes of the terminal, which are a group.
-        let mut shell = cli("");
+        let shell = cli("");
         let mut shell = Command::new("bash")
             .args(["-c", &script])
             .envs(shell.get_envs().filter_map(|(k, v)| Some((k, v?))))
@@ -931,7 +931,7 @@ fn the_control_api_says_that_a_test_was_interrupted() {
     let options = "--api-port 0 --timeout 1h --drain-timeout 1h";
     let mut test = long_test(silent.local_addr().unwrap(), options);
     let child = test.stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
-    let mut child = KilledOnPanic(child.unwrap());
+    let mut child = KilledOnDrop(child.unwrap());
     let mut log = BufReader::new(child.0.stderr.take().unwrap()).lines();
     let api = url_of_api(&mut log);
     let mut wait_for = |text| assert!(log.any(|line| line.unwrap().contains(text)));
@@ -969,7 +969,7 @@ fn signals_end_a_command_whose_log_nobody_reads() {
     ] {
         let mut command = cli(&args);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = KilledOnPanic(command.spawn().unwrap());
+        let mut child = KilledOnDrop(command.spawn().unwrap());
         let stderr = child.0.stderr.take().unwrap();
         // SAFETY: `stderr` is open. The smallest pipe has a page.
         let capacity = unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
@@ -1101,7 +1101,7 @@ fn a_leader_whose_agent_is_stuck_is_left_after_two_signals() {
     let server = recording::http();
     let mut command = cli("agent --listen 127.0.0.1:0 --cores 1");
     let command = command.stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut agent = KilledOnPanic(command.spawn().unwrap());
+    let mut agent = KilledOnDrop(command.spawn().unwrap());
     let mut log = BufReader::new(agent.0.stderr.take().unwrap()).lines();
     let line = log.find_map(|line| {
         let line = line.unwrap();
@@ -1111,7 +1111,7 @@ fn a_leader_whose_agent_is_stuck_is_left_after_two_signals() {
     let addr = line.unwrap();
     let _log = std::thread::spawn(move || log.map_while(Result::ok).count());
     let temporary = tempfile::tempdir().unwrap();
-    let command = cli(&format!(
+    let mut command = cli(&format!(
         "leader --workers {addr} --url http://{}/ --rps 50 --duration 1m --cores 1 \
          --output json",
         server.addr
@@ -1122,7 +1122,6 @@ fn a_leader_whose_agent_is_stuck_is_left_after_two_signals() {
         // SAFETY: it is a child that nobody has waited for yet.
         move || assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0),
     );
-    let mut command = command;
     command.env("TMPDIR", temporary.path());
     let ended = interrupt_after(command, &moments, 0, libc::SIGTERM, before);
     assert_eq!(ended.code, 143, "{}", ended.stderr);
@@ -1194,15 +1193,14 @@ fn stored_tests(dir: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
-/// A test that fails must not leave a daemon behind.
-struct KilledOnPanic(std::process::Child);
+/// A test must not leave a daemon behind, whether it fails or not.
+struct KilledOnDrop(std::process::Child);
 
-impl Drop for KilledOnPanic {
+impl Drop for KilledOnDrop {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+        // Does nothing if somebody has waited for it already.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -1225,7 +1223,7 @@ fn end_daemon(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .spawn()
-    .map(KilledOnPanic)
+    .map(KilledOnDrop)
     .unwrap();
     let mut log = BufReader::new(child.0.stderr.take().unwrap()).lines();
     let mut seen = String::new();

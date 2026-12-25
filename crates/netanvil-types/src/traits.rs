@@ -388,9 +388,8 @@ pub trait RateController {
     /// stays authoritative.
     fn resume_from(&mut self, _rps: f64) {}
 
-    /// Return controller-specific state as key-value pairs for Prometheus.
-    /// The distributed coordinator includes these in progress updates so
-    /// they can be rendered as gauges (e.g., ramp ceiling, effective ceiling).
+    /// Metrics of this controller, with the names that Prometheus knows them by.
+    /// A name that ends with `_total` is that of a counter, all others are gauges.
     /// Default: empty (no custom state to export).
     fn controller_state(&self) -> Vec<(&'static str, f64)> {
         Vec::new()

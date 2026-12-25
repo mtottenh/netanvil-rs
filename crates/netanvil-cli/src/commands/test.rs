@@ -5,8 +5,7 @@ use std::rc::Rc;
 
 use anyhow::Context;
 
-use netanvil_api::{ControlServer, SharedState, TestSide};
-use netanvil_core::report::ProgressLine;
+use netanvil_api::{document, ControlServer, SharedState, TestSide};
 use netanvil_core::WorkerCommand;
 use netanvil_runner::Hooks;
 use netanvil_serve::Access;
@@ -19,6 +18,7 @@ use crate::commands::signals::{Interrupts, Nth};
 use crate::cpu_args::CpuArgs;
 use crate::output::{self, note, Failure, OutputArgs, Progress};
 use crate::parsing::format_bandwidth;
+use crate::report::ProgressLine;
 
 pub fn run(
     config: TestConfig,
@@ -71,7 +71,7 @@ pub fn run(
     let shown = progress.clone();
     let hooks = hooks.on_progress(move |update| {
         state.update_from_progress(update);
-        let line = ProgressLine::new(update);
+        let line = ProgressLine(update);
         shown.borrow_mut().show(update.elapsed, line);
     });
 
@@ -94,7 +94,7 @@ pub fn run(
         }),
         false => error,
     };
-    output::finish(&result, &verdict, error, output.format)
+    output::finish(document(&result, None, Some(verdict)), error, output.format)
 }
 
 /// What can be checked before anything is started. Also returns what the control API

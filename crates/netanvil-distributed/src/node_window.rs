@@ -25,6 +25,8 @@ struct Node {
 /// What a node did between its last two different reports.
 #[derive(Debug, Clone, Default)]
 pub struct NodeWindow {
+    /// Completed in it.
+    pub requests: u64,
     pub request_rate: f64,
     pub send_bps: f64,
     pub recv_bps: f64,
@@ -97,6 +99,7 @@ impl NodeWindows {
             counts += added;
             histograms.merge(&new_samples);
             let latest = NodeWindow {
+                requests: added.requests,
                 request_rate: added.requests as f64 / secs,
                 send_bps: added.bytes_sent as f64 / secs,
                 recv_bps: added.bytes_received as f64 / secs,

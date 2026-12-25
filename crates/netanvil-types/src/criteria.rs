@@ -194,6 +194,11 @@ pub struct Measured<'a> {
     /// Quantile (0 to 1) of the response time in nanoseconds, if there is any.
     pub response_time: &'a dyn Fn(f64) -> Option<u64>,
     pub service_time: &'a dyn Fn(f64) -> Option<u64>,
+    /// Whether this is the result of the whole test that was asked for. Good
+    /// values of another one prove nothing.
+    pub is_complete: bool,
+    /// What went wrong with the control of the rate. Becomes part of the notes.
+    pub rate_warnings: &'a [String],
 }
 
 /// Why there is no value to compare.
@@ -345,6 +350,7 @@ impl Measured<'_> {
 /// Requests that count as failed for a verdict, by what became of them. More
 /// than the errors of the result, which are about requests with an outcome.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Failures {
     pub errors: u64,
     /// Had no outcome at the end of the test.
@@ -370,7 +376,7 @@ impl Failures {
         if self.total() > self.errors {
             notes.push(format!(
                 "error-rate and failed-requests are about all requests that were due; the error \
-                 rate of the result (error_rate) is only about those with an outcome, so it leaves \
+                 rate of the result (error_ratio) is only about those with an outcome, so it leaves \
                  out {} failed requests",
                 self.total() - self.errors
             ));
@@ -406,6 +412,7 @@ impl Failures {
 
 /// Whether a test has passed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Verdict {
     /// Whether the test was completed and all criteria are met.
     pub passed: bool,
@@ -420,7 +427,9 @@ pub struct Verdict {
 
 /// What came of one criterion.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Judgement {
+    #[cfg_attr(feature = "openapi", schema(value_type = String))]
     pub criterion: Criterion,
     /// The measured value. Without one, the criterion is not met.
     pub actual: Option<f64>,
@@ -453,7 +462,8 @@ impl std::fmt::Display for Judgement {
 }
 
 impl Verdict {
-    /// Judge a result by these criteria, and by whether any request succeeded.
+    /// Judge a result by these criteria, by whether any request succeeded, and by
+    /// whether it is complete.
     pub fn new(criteria: &[Criterion], measured: &Measured<'_>) -> Self {
         let anything = Criterion {
             metric: ResultMetric::Counted(Counted::SuccessfulRequests),
@@ -478,11 +488,13 @@ impl Verdict {
             })
             .collect();
         let failures = measured.failures();
+        let mut notes = failures.notes();
+        notes.extend_from_slice(measured.rate_warnings);
         Self {
-            passed: criteria.iter().all(|c| c.met),
+            passed: measured.is_complete && criteria.iter().all(|c| c.met),
             criteria,
             failures,
-            notes: failures.notes(),
+            notes,
         }
     }
 
@@ -522,6 +534,8 @@ mod tests {
                 backpressure_drops,
                 response_time: &quantile(100e6),
                 service_time: &quantile(10e6),
+                is_complete: true,
+                rate_warnings: &[],
             },
         )
     }

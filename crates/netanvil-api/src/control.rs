@@ -13,7 +13,6 @@ use netanvil_types::target::Targets;
 use netanvil_types::{check_headers, ControllerView, HoldCommand, Protocol};
 use serde_json::Value;
 
-use crate::prometheus;
 use crate::state::SharedState;
 
 /// The coordinator answers at once, unless its machine is overloaded.
@@ -124,7 +123,7 @@ async fn get_status<C: Controls>(State(controls): State<C>) -> Json<TestStatus> 
 /// All numbers, as of the latest control interval.
 #[utoipa::path(get, path = "/metrics",
     responses(
-        (status = 200, body = MetricsView,
+        (status = 200, body = LiveView,
          description = "Or, before there are any: `{\"ok\": false, \"error\": \"no metrics yet\"}`"),
     ),
     tag = "control")]
@@ -140,9 +139,8 @@ async fn get_metrics<C: Controls>(State(controls): State<C>) -> Response {
     responses((status = 200, body = String, content_type = "text/plain")),
     tag = "control")]
 async fn get_metrics_prometheus<C: Controls>(State(controls): State<C>) -> impl IntoResponse {
-    let format = "text/plain; version=0.0.4; charset=utf-8";
-    let body = prometheus::exposition(&controls.shown());
-    ([(header::CONTENT_TYPE, format)], body)
+    let body = controls.shown().prometheus();
+    ([(header::CONTENT_TYPE, prometheus::CONTENT_TYPE)], body)
 }
 
 /// The older name of `PUT /hold`.

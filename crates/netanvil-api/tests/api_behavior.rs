@@ -202,9 +202,9 @@ fn get_metrics_returns_latency_data() {
         assert_eq!(status, 200);
 
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert!(json["current_rps"].as_f64().is_some());
+        assert!(json["window"]["request_rate_rps"].as_f64().is_some());
         assert!(json["total_requests"].as_u64().is_some());
-        assert!(json["latency_p99_ms"].as_f64().is_some());
+        assert!(json["window"]["latency_p99_ms"].as_f64().is_some());
     });
 }
 

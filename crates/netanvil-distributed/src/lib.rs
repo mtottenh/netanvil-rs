@@ -17,8 +17,8 @@ pub mod test_queue;
 
 pub use client::{HttpNodeClient, NodeClient, NodeError};
 pub use coordinator::{
-    AgentStatus, DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult,
-    LeaderCommand, NodeOutcome, NodeProgress, NodeStatus,
+    AgentStatus, DistributedCoordinator, DistributedTestResult, LeaderCommand, NodeOutcome,
+    NodeStatus,
 };
 pub use leader_api::LeaderApiState;
 pub use leader_server::{LeaderMetricsState, LeaderServer};

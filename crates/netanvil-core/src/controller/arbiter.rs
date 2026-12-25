@@ -886,19 +886,22 @@ impl RateController for Arbiter {
         let now = self.clock.now();
         let remaining = self.cooldown_remaining(now);
         let mut state = vec![
-            ("netanvil_arbiter_ceiling", self.ceiling.ceiling()),
+            (
+                "netanvil_arbiter_ceiling_requests_per_second",
+                self.ceiling.ceiling(),
+            ),
             (
                 "netanvil_arbiter_in_cooldown",
                 if remaining > 0.0 { 1.0 } else { 0.0 },
             ),
             ("netanvil_arbiter_cooldown_remaining_seconds", remaining),
-            ("netanvil_arbiter_backoff_count", self.backoff_count as f64),
+            ("netanvil_arbiter_backoffs_total", self.backoff_count as f64),
         ];
         if let Some(floor) = self.known_good.floor() {
-            state.push(("netanvil_arbiter_floor", floor));
+            state.push(("netanvil_arbiter_floor_requests_per_second", floor));
         }
         if let Some(rate) = self.growth.failure_rate() {
-            state.push(("netanvil_arbiter_failure_rate", rate));
+            state.push(("netanvil_arbiter_failure_rate_requests_per_second", rate));
         }
         state
     }

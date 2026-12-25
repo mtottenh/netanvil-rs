@@ -8,14 +8,15 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use netanvil_core::{Report, TestResult, WorkerCommand};
+use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_runner::{run, Hooks};
 use netanvil_test_servers::network;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    DnsProtocolConfig, InFlightCap, Protocol, ProtocolConfig, RateConfig, RedisProtocolConfig,
-    SaturationAssessment, TcpProtocolConfig, TestConfig, UdpMatching, UdpProtocolConfig,
+    ClientSignal, DnsProtocolConfig, InFlightCap, PacketCounterDeltas, Protocol, ProtocolConfig,
+    RateConfig, RedisProtocolConfig, SaturationAssessment, TcpProtocolConfig, TestConfig,
+    UdpMatching, UdpProtocolConfig,
 };
 
 fn tcp() -> ProtocolConfig {
@@ -88,9 +89,14 @@ fn packets(r: &TestResult) -> (u64, u64, u64) {
 }
 
 #[track_caller]
-fn assert_summary_says(result: &TestResult, expected: &str) {
-    let summary = Report::new(result).to_string();
-    assert!(summary.contains(expected), "no {expected:?} in {summary}");
+fn assert_loss(result: &TestResult, expected: &str) {
+    let loss = PacketCounterDeltas {
+        sent: result.packets_sent,
+        received: result.packets_received,
+        lost: result.packets_lost,
+        ..Default::default()
+    };
+    assert_eq!(loss.describe_loss().as_deref(), Some(expected));
 }
 
 /// Receives datagrams and never answers.
@@ -153,7 +159,7 @@ fn a_udp_server_that_drops_one_percent_shows_one_percent_loss() {
         "{:?}",
         result.counts
     );
-    assert_summary_says(&result, "1.00% (10 of 1000 datagrams got no reply)");
+    assert_loss(&result, "1.00% (10 of 1000 datagrams got no reply)");
 
     // Still waited for at the end of the test.
     let (addr, _) = udp_dropping_every(100);
@@ -166,7 +172,7 @@ fn a_udp_server_that_drops_one_percent_shows_one_percent_loss() {
         result.counts
     );
     assert_eq!(result.abandoned_requests, 10);
-    assert_summary_says(&result, "1.00% (10 of 1000 datagrams got no reply)");
+    assert_loss(&result, "1.00% (10 of 1000 datagrams got no reply)");
 }
 
 #[test]
@@ -209,7 +215,7 @@ fn a_silent_datagram_server_shows_total_loss() {
         let result = result_of(config.clone());
         assert_eq!(packets(&result), (100, 0, 100));
         assert_eq!((result.total_requests, result.abandoned_requests), (0, 100));
-        assert_summary_says(&result, "100.00% (100 of 100 datagrams got no reply)");
+        assert_loss(&result, "100.00% (100 of 100 datagrams got no reply)");
 
         let result = result_of(with_timeout(config));
         assert_eq!(packets(&result), (100, 0, 100));
@@ -220,7 +226,7 @@ fn a_silent_datagram_server_shows_total_loss() {
             result.counts
         );
         assert_eq!(result.abandoned_requests, 0);
-        assert_summary_says(&result, "100.00% (100 of 100 datagrams got no reply)");
+        assert_loss(&result, "100.00% (100 of 100 datagrams got no reply)");
     }
 }
 
@@ -233,8 +239,7 @@ fn a_silent_stream_server_shows_up_in_the_result() {
         let result = result_of(config.clone());
         assert_eq!((result.total_requests, result.abandoned_requests), (0, 100));
         assert_eq!(result.packet_loss, None);
-        assert_summary_says(&result, "Abandoned:            100");
-        assert_summary_says(&result, "Error rate:              n/a\n");
+        assert_eq!(result.error_rate, None);
 
         let result = result_of(with_timeout(config));
         assert_eq!(
@@ -670,7 +675,11 @@ fn a_backlog_that_is_not_sent_is_not_blamed_on_the_server() {
         "{:?}",
         result.saturation
     );
-    assert_summary_says(&result, "too few connections");
+    let signals = &result.saturation.client_signals;
+    assert!(
+        signals.contains(&ClientSignal::TooFewConnections),
+        "{signals:?}"
+    );
 }
 
 /// The server answers everything, but takes most of the timeout. There are

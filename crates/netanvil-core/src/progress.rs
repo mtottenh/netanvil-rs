@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use hdrhistogram::Histogram;
-use netanvil_types::{Counts, MetricsSummary, PacketCounterDeltas, SaturationInfo};
+use netanvil_metrics::LatencyBuckets;
+use netanvil_types::{Counts, FirstErrors, MetricsSummary, PacketCounterDeltas, SaturationInfo};
 
 /// Snapshot of live progress during a test, emitted each tick.
 #[derive(Debug, Clone)]
@@ -17,11 +17,11 @@ pub struct ProgressUpdate {
     /// Totals since the end of the warmup.
     pub counts: Counts,
     pub window: MetricsSummary,
-    /// Latencies since the end of the warmup, suitable for Prometheus. Each
-    /// entry is (upper bound in nanoseconds, cumulative count).
-    pub latency_buckets: Vec<(f64, u64)>,
-    /// Sum of the same latencies in nanoseconds.
-    pub latency_sum_ns: f64,
+    /// Latencies since the end of the warmup.
+    pub latencies: LatencyBuckets,
+    /// Why requests have failed since the end of the warmup, and when that began
+    /// in seconds since the start.
+    pub first_errors: FirstErrors<f64>,
     /// Requests that the timer thread dropped since the end of the warmup,
     /// unlike `saturation`, which is about this tick.
     pub backpressure_drops: u64,
@@ -29,6 +29,8 @@ pub struct ProgressUpdate {
     pub saturation: SaturationInfo,
     /// Protocol-level packet counters (cumulative).
     pub packets: PacketCounterDeltas,
+    /// Metrics of the rate controller, with the names that Prometheus knows them by.
+    pub controller_state: Vec<(&'static str, f64)>,
 }
 
 impl ProgressUpdate {
@@ -40,50 +42,5 @@ impl ProgressUpdate {
             mbps(self.counts.bytes_sent),
             mbps(self.counts.bytes_received),
         )
-    }
-}
-
-/// Standard Prometheus latency bucket boundaries in nanoseconds.
-const BUCKET_BOUNDS_NS: &[u64] = &[
-    1_000_000,      // 1ms
-    5_000_000,      // 5ms
-    10_000_000,     // 10ms
-    25_000_000,     // 25ms
-    50_000_000,     // 50ms
-    100_000_000,    // 100ms
-    250_000_000,    // 250ms
-    500_000_000,    // 500ms
-    1_000_000_000,  // 1s
-    2_500_000_000,  // 2.5s
-    5_000_000_000,  // 5s
-    10_000_000_000, // 10s
-];
-
-/// See [`ProgressUpdate::latency_buckets`].
-pub fn latency_buckets(latencies: &Histogram<u64>) -> Vec<(f64, u64)> {
-    let mut buckets = Vec::with_capacity(BUCKET_BOUNDS_NS.len() + 1);
-    for &bound in BUCKET_BOUNDS_NS {
-        buckets.push((bound as f64, latencies.count_between(0, bound)));
-    }
-    buckets.push((f64::INFINITY, latencies.len()));
-    buckets
-}
-
-/// Accurate to the resolution of the histogram, 0.1%.
-pub fn latency_sum_ns(latencies: &Histogram<u64>) -> f64 {
-    latencies.mean() * latencies.len() as f64
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_latency_sum_adds_up_all_latencies() {
-        let mut latencies = Histogram::new(3).unwrap();
-        latencies.record_n(1_000_000, 9).unwrap();
-        latencies.record_n(1_000_000_000, 1).unwrap();
-        let sum = latency_sum_ns(&latencies);
-        assert!((sum / 1.009e9 - 1.0).abs() < 0.001, "{sum}");
     }
 }

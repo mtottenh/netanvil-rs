@@ -16,12 +16,11 @@ use std::time::Duration;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::Json;
-use netanvil_core::TestResult;
 use netanvil_types::old_format::explain_test;
 use netanvil_types::{NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig};
 
 use netanvil_api::control::{self, Controls, Needed, Purpose, RunningTest};
-use netanvil_api::SharedState;
+use netanvil_api::{document, SharedState};
 use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::*;
 use netanvil_serve::{
@@ -293,20 +292,20 @@ async fn post_test_start(
 /// The result of the last test, of a leader as well.
 #[utoipa::path(get, path = "/test/result",
     responses(
-        (status = 200, body = Object),
+        (status = 200, body = ResultDocument),
         (status = 404, body = ApiResponse, description = "There is none, or the test has failed"),
     ),
     tag = "agent")]
-async fn get_test_result(State(state): State<Agent>) -> Result<Json<TestResult>, Refused> {
+async fn get_test_result(State(state): State<Agent>) -> Result<Json<ResultDocument>, Refused> {
     let node = state.lock();
     let outcome = node.test.as_ref().and_then(|t| t.outcome.as_ref());
     let Outcome { result, error, .. } =
         outcome.ok_or_else(|| Refused::not_found("no test result available"))?;
     match (result, error) {
-        // The test failed, but what is known of it may still help.
-        (Some(r), _) if r.stuck_threads > 0 => Ok(Json(r.clone())),
+        // The test failed, but what is known of it may still help. It says what is missing.
+        (Some(r), Some(_)) if r.stuck_threads > 0 => Ok(Json(document(r, None, None))),
         (_, Some(e)) => Err(Refused::not_found(format!("the last test failed: {e}"))),
-        (Some(r), None) => Ok(Json(r.clone())),
+        (Some(r), None) => Ok(Json(document(r, None, None))),
         (None, None) => Err(Refused::not_found("no test result available")),
     }
 }

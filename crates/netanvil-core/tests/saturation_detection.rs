@@ -233,6 +233,7 @@ fn aggregate_merges_scheduling_delay_fields() {
     let empty_size_hist = || Histogram::<u64>::new_with_bounds(1, 1_073_741_824, 3).unwrap();
 
     let snap_a = MetricsSnapshot {
+        first_errors: Default::default(),
         latency_histogram: empty_hist(),
         service_time_histogram: netanvil_metrics::histogram::new_latency_histogram(),
         latency_overflow_count: 0,
@@ -278,6 +279,7 @@ fn aggregate_merges_scheduling_delay_fields() {
     };
 
     let snap_b = MetricsSnapshot {
+        first_errors: Default::default(),
         latency_histogram: empty_hist(),
         service_time_histogram: netanvil_metrics::histogram::new_latency_histogram(),
         latency_overflow_count: 0,
@@ -356,10 +358,10 @@ fn saturation_healthy_when_no_signals() {
         scheduling_delay_max_ns: 500_000,  // 0.5ms
         delayed_request_ratio: 0.0,
         rate_achievement: 1.0,
-        cpu_affinity_ratio: 0.0,
-        tcp_rtt_mean_ms: 0.0,
-        tcp_rtt_max_ms: 0.0,
-        tcp_retransmit_ratio: 0.0,
+        cpu_affinity_ratio: None,
+        tcp_rtt_mean_ms: None,
+        tcp_rtt_max_ms: None,
+        tcp_retransmit_ratio: None,
         assessment: SaturationAssessment::Healthy,
         in_flight_drops: 0,
         in_flight_count: 0,
@@ -391,10 +393,10 @@ fn saturation_client_when_backpressure() {
         scheduling_delay_max_ns: 500_000,  // 0.5ms
         delayed_request_ratio: 0.0,
         rate_achievement: 0.95,
-        cpu_affinity_ratio: 0.0,
-        tcp_rtt_mean_ms: 0.0,
-        tcp_rtt_max_ms: 0.0,
-        tcp_retransmit_ratio: 0.0,
+        cpu_affinity_ratio: None,
+        tcp_rtt_mean_ms: None,
+        tcp_rtt_max_ms: None,
+        tcp_retransmit_ratio: None,
         assessment: SaturationAssessment::ClientSaturated,
         in_flight_drops: 0,
         in_flight_count: 0,
@@ -425,10 +427,10 @@ fn saturation_info_serializes_to_json() {
         scheduling_delay_max_ns: 50_000_000, // 50.0ms
         delayed_request_ratio: 0.15,
         rate_achievement: 0.88,
-        cpu_affinity_ratio: 0.0,
-        tcp_rtt_mean_ms: 0.0,
-        tcp_rtt_max_ms: 0.0,
-        tcp_retransmit_ratio: 0.0,
+        cpu_affinity_ratio: None,
+        tcp_rtt_mean_ms: None,
+        tcp_rtt_max_ms: None,
+        tcp_retransmit_ratio: None,
         assessment: SaturationAssessment::ClientSaturated,
         in_flight_drops: 0,
         in_flight_count: 0,

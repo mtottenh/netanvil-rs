@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use netanvil_proto::cluster::TestRef;
+use netanvil_proto::{LiveView, ResultDocument};
 use netanvil_serve::{timestamp, Caller, Credentials, Permission, Refused, Who};
 use netanvil_types::{
     ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
@@ -16,11 +17,10 @@ use netanvil_types::{
 
 use crate::client::HttpNodeClient;
 use crate::coordinator::{
-    AgentStatus, DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult,
-    LeaderCommand, NodeStatus,
+    AgentStatus, DistributedCoordinator, DistributedTestResult, LeaderCommand, NodeStatus,
 };
 use crate::leader_server::LeaderMetricsState;
-use crate::result_store::{in_excess, ResultStore, StoredTestEntry, StoredTestResult};
+use crate::result_store::{in_excess, ResultStore, StoredTestEntry};
 use crate::signal::HttpSignalPoller;
 use crate::test_info::{plugin_sha256, TestId, TestInfo, TestStatus};
 
@@ -60,7 +60,7 @@ struct QueueEntry {
 }
 
 impl QueueEntry {
-    fn stored(&self, result: Option<StoredTestResult>) -> Option<StoredTestEntry> {
+    fn stored(&self, result: Option<ResultDocument>) -> Option<StoredTestEntry> {
         Some(StoredTestEntry {
             info: self.info.clone(),
             config: self.to_store.clone()?,
@@ -74,14 +74,14 @@ impl QueueEntry {
 struct Finished {
     info: TestInfo,
     config: Option<TestConfig>,
-    result: Option<StoredTestResult>,
+    result: Option<ResultDocument>,
     number: u64,
 }
 
 struct RunningTest {
     entry: QueueEntry,
     /// Live progress from the coordinator.
-    progress: Arc<Mutex<Option<DistributedProgressUpdate>>>,
+    progress: Arc<Mutex<Option<LiveView>>>,
     commands: flume::Sender<LeaderCommand>,
     /// It generates no more load, or was cancelled. Changes come too late.
     is_ending: Arc<AtomicBool>,
@@ -274,7 +274,7 @@ impl TestQueue {
 
     /// Get a finished test, whether it could be stored or not. `None` as long as
     /// it has not finished.
-    pub fn get_finished(&self, id: &TestId) -> Option<(TestInfo, Option<StoredTestResult>)> {
+    pub fn get_finished(&self, id: &TestId) -> Option<(TestInfo, Option<ResultDocument>)> {
         let info = self.get_info(id).filter(|i| i.status.is_final())?;
         Some((info, self.get_result(id)))
     }
@@ -295,7 +295,7 @@ impl TestQueue {
     }
 
     /// Get the result of a finished test.
-    pub fn get_result(&self, id: &TestId) -> Option<StoredTestResult> {
+    pub fn get_result(&self, id: &TestId) -> Option<ResultDocument> {
         let inner = self.lock();
         match inner.unstored(id) {
             Some(test) => test.result.clone(),
@@ -304,7 +304,7 @@ impl TestQueue {
     }
 
     /// Get live progress for the currently running test.
-    pub fn get_progress(&self, id: &TestId) -> Option<DistributedProgressUpdate> {
+    pub fn get_progress(&self, id: &TestId) -> Option<LiveView> {
         let inner = self.lock();
         let progress = inner.running(id)?.progress.lock().unwrap().clone();
         progress
@@ -550,11 +550,7 @@ impl TestQueue {
                     Some(_) => TestStatus::Failed,
                     None => TestStatus::Completed,
                 };
-                (
-                    status,
-                    Some(StoredTestResult::from_distributed(&r, criteria)),
-                    r.error,
-                )
+                (status, Some(r.document(criteria)), r.error)
             }
             Err(e) => {
                 running.entry.info.invalid = matches!(e, NetAnvilError::Config(_));
@@ -588,7 +584,7 @@ fn still_unwanted(
     result: &DistributedTestResult,
 ) -> Vec<String> {
     // It has then ended the earlier ones on every agent.
-    let has_begun = !result.cancelled || result.counts.requests > 0;
+    let has_begun = !result.cancelled || result.tally.counts.requests > 0;
     let has_lost = result.nodes.iter().any(|n| n.status == NodeStatus::Lost);
     let is_left = |id: &&String| match **id == latest.0 {
         true => has_lost,
@@ -715,7 +711,7 @@ impl QueueInner {
         &mut self,
         mut entry: QueueEntry,
         status: TestStatus,
-        result: Option<StoredTestResult>,
+        result: Option<ResultDocument>,
         error: Option<String>,
     ) -> Result<(), NotStored> {
         let info = &mut entry.info;
@@ -724,8 +720,8 @@ impl QueueInner {
             (None, Some(r)) => tracing::info!(
                 test_id = %info.id,
                 %status,
-                total_requests = r.total_requests,
-                total_errors = r.total_errors,
+                total_requests = r.figures.totals.total_requests,
+                total_errors = r.figures.totals.total_errors,
                 "test ended"
             ),
             (None, None) => tracing::info!(test_id = %info.id, %status, "test ended"),

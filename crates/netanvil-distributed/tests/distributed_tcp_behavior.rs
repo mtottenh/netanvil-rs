@@ -78,7 +78,7 @@ fn distributed_tcp_test_with_two_agents() {
 
     let result = run(vec![agent1, agent2], config);
 
-    let total = result.counts.requests;
+    let total = result.tally.counts.requests;
     let duration_secs = result.duration.as_secs_f64();
 
     eprintln!("Distributed TCP test: {total} requests in {duration_secs:.1}s");
@@ -86,8 +86,8 @@ fn distributed_tcp_test_with_two_agents() {
         let (id, m) = (&node.id, &node.result);
         eprintln!(
             "  {id}: {} requests, {:.1} RPS",
-            m.counts.requests,
-            m.counts.requests as f64 / m.duration_secs
+            m.tally.counts.requests,
+            m.tally.counts.requests as f64 / m.duration_secs
         );
     }
 
@@ -107,9 +107,9 @@ fn distributed_tcp_test_with_two_agents() {
     for node in &result.nodes {
         let (id, m) = (&node.id, &node.result);
         assert!(
-            m.counts.requests > 0,
+            m.tally.counts.requests > 0,
             "node {id} should have contributed TCP requests, got {}",
-            m.counts.requests
+            m.tally.counts.requests
         );
     }
 }
@@ -140,7 +140,7 @@ fn distributed_udp_test_with_two_agents() {
 
     let result = run(vec![agent1, agent2], config);
 
-    let total = result.counts.requests;
+    let total = result.tally.counts.requests;
     eprintln!(
         "Distributed UDP test: {total} requests in {:.1}s",
         result.duration.as_secs_f64()
@@ -160,9 +160,9 @@ fn distributed_udp_test_with_two_agents() {
     for node in &result.nodes {
         let (id, m) = (&node.id, &node.result);
         assert!(
-            m.counts.requests > 0,
+            m.tally.counts.requests > 0,
             "node {id} should have contributed UDP requests, got {}",
-            m.counts.requests
+            m.tally.counts.requests
         );
     }
 }
@@ -187,8 +187,8 @@ fn distributed_tcp_test_completes_within_duration() {
     );
 
     assert!(
-        result.counts.requests > 0,
+        result.tally.counts.requests > 0,
         "should have generated TCP requests, got {}",
-        result.counts.requests
+        result.tally.counts.requests
     );
 }

@@ -21,6 +21,9 @@ use tokio::task::{spawn_local, LocalSet};
 use tokio::time::{sleep, timeout};
 
 /// Runs until somebody stops it.
+/// What the message of a request says that nobody accepted.
+const REFUSED: &str = "onnection refused";
+
 fn endless() -> TestConfig {
     let test = json!({
         "targets": ["http://127.0.0.1:1/"],
@@ -473,7 +476,11 @@ async fn only_the_owner_and_operators_see_what_a_test_sends() {
         let operator = Client::new(Kind::Operator, "olga");
         let target = recording::http_with_headers();
         let plain = json!({
-            "targets": [format!("http://{}/page?key=word-in-url", target.addr)],
+            // Nobody listens at the second one.
+            "targets": [
+                format!("http://{}/page?key=word-in-url", target.addr),
+                "http://127.0.0.1:1/",
+            ],
             "method": "POST",
             "headers": [["x-key", "word-in-header"]],
             "body": "word-in-body",
@@ -482,6 +489,7 @@ async fn only_the_owner_and_operators_see_what_a_test_sends() {
             "rate": { "type": "Static", "rps": 20 },
         });
         let running = ann.submit(&addr, plain).await;
+        let numbers = format!("/tests/{running}/metrics");
         let scripted = TestConfig {
             // Lua quotes what it does not understand.
             plugin: lua("x = 'word-in-plugin' y word_in_error"),
@@ -491,6 +499,14 @@ async fn only_the_owner_and_operators_see_what_a_test_sends() {
         let waits = async {
             while target.requests().is_empty() {
                 sleep(Duration::from_millis(20)).await;
+            }
+            // The message of an error may quote the target.
+            loop {
+                let (_, live) = ann.ask(&addr, "GET", &numbers, json!(null)).await;
+                if live.contains(REFUSED) {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
             }
         };
         timeout(Duration::from_secs(60), waits).await.unwrap();
@@ -535,6 +551,15 @@ async fn only_the_owner_and_operators_see_what_a_test_sends() {
                 for word in of_ann {
                     assert_eq!(answers.contains(word), sees_running, "{who}: {word}");
                 }
+                let messages = answers.matches(REFUSED).count();
+                let expected = match (sees_running, is_running) {
+                    (false, _) => 0..=0,
+                    // Of the running test and its numbers by themselves.
+                    (true, true) => 2..=2,
+                    // Now also in its result: of all and of the agent.
+                    (true, false) => 2..=4,
+                };
+                assert!(expected.contains(&messages), "{who}: {messages}");
                 let [plugin, error] = of_operator.map(|word| answers.contains(word));
                 assert_eq!(plugin, sees_failing, "{who}");
                 // It is only known when the test has failed.
@@ -566,7 +591,7 @@ async fn an_error_in_a_result_is_only_for_whoever_sees_the_plugin() {
         until(&queue, &id, TestStatus::is_final).await;
         let file = dir.path().join(format!("{id}.json"));
         let mut entry: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        let error = &mut entry["result"]["nodes"][0]["error"];
+        let error = &mut entry["result"]["agents"][0]["error"];
         assert_eq!(*error, json!(null));
         *error = json!("word-in-plugin");
         std::fs::write(&file, entry.to_string()).unwrap();

@@ -15,6 +15,7 @@ mod doc_tests;
 mod output;
 mod parsing;
 mod rate_args;
+mod report;
 mod stderr;
 mod target_args;
 mod test_args;

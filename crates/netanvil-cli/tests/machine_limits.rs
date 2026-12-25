@@ -171,14 +171,14 @@ fn a_leader_says_which_agent_a_warning_is_about() {
     assert!(about.starts_with("    small: "), "{said}");
 
     let (_, result) = json(2_000, &args);
-    let nodes = result["nodes"].as_array().unwrap();
-    assert_eq!(nodes.len(), 2);
-    for node in nodes {
-        if node["node_id"] == "large" {
-            assert_eq!(node.get("warnings"), None, "{result}");
+    let agents = result["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 2);
+    for agent in agents {
+        if agent["id"] == "large" {
+            assert_eq!(agent.get("warnings"), None, "{result}");
             continue;
         }
-        let warnings = node["warnings"].as_array().unwrap();
+        let warnings = agent["warnings"].as_array().unwrap();
         assert_eq!(warnings.len(), 1, "{result}");
         assert!(warnings[0].as_str().unwrap().contains(warning), "{result}");
     }

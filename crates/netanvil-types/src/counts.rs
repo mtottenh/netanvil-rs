@@ -45,6 +45,7 @@ pub struct Counts {
 /// Connections opened with TCP Fast Open on which a request was answered, by
 /// what became of the data in their SYN. All 0 if it was not asked for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct FastOpenCounts {
     /// The server took the data.
     pub accepted: u64,

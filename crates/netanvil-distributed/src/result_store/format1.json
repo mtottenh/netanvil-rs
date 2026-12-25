@@ -1,0 +1,216 @@
+{
+  "info": {
+    "id": "t-7",
+    "status": "failed",
+    "created_at": "2026-01-02T03:04:05Z",
+    "started_at": null,
+    "completed_at": null,
+    "config_summary": "test",
+    "error": "1 of 2 agents failed: b (127.0.0.1:2): no answer for 10.5s"
+  },
+  "config": {
+    "targets": [
+      "http://localhost"
+    ],
+    "method": "GET",
+    "duration": "10s",
+    "rate": {
+      "type": "Static",
+      "rps": 100.0
+    },
+    "scheduler": "ConstantRate",
+    "headers": [],
+    "body": null,
+    "cores": 0,
+    "timeout": null,
+    "max_in_flight": 0,
+    "connections": {
+      "max_connections": null,
+      "connect_timeout": "5s",
+      "connection_policy": "KeepAlive",
+      "dns_mode": null,
+      "tcp_fast_open": false
+    },
+    "control_interval": "3s",
+    "error_threshold": 400,
+    "external_metrics": null,
+    "bandwidth": null,
+    "warmup": null,
+    "max_requests": null,
+    "max_errors": null,
+    "max_refused": null,
+    "drain_timeout": null,
+    "spin": true,
+    "plugin": null,
+    "protocol": null,
+    "http_version": "Http1",
+    "tls_client": null,
+    "max_bytes": null,
+    "tracked_response_headers": [],
+    "check_md5": false,
+    "response_signal_headers": [],
+    "event_log": null,
+    "health_sample_rate": 0.0,
+    "control_trace": null,
+    "criteria": [
+      "latency-p95 < 100",
+      "error-rate < 1"
+    ]
+  },
+  "result": {
+    "total_requests": 97,
+    "total_errors": 7,
+    "timeouts": 4,
+    "rejected": 1,
+    "not_connected": 1,
+    "broken": 0,
+    "client_errors": 1,
+    "generator_errors": 2,
+    "in_flight_drops": 11,
+    "abandoned_requests": 1,
+    "unanswered": 17,
+    "packets": {
+      "sent": 100,
+      "received": 90,
+      "lost": 5,
+      "given_up": 2,
+      "surplus": 1
+    },
+    "packet_loss": {
+      "min": 0.05154639175257732,
+      "max": 0.08247422680412371
+    },
+    "tcp_fast_open": {
+      "accepted": 3,
+      "no_cookie": 0,
+      "ignored": 0,
+      "lost": 1
+    },
+    "duration_secs": 9.875,
+    "request_rate": 9.822784810126583,
+    "error_rate": 0.07216494845360824,
+    "latency_p50_ms": 20.004863,
+    "latency_p90_ms": 20.004863,
+    "latency_p99_ms": 20.004863,
+    "service_time_p50_ms": 10.002431,
+    "service_time_p90_ms": 10.002431,
+    "service_time_p99_ms": 10.002431,
+    "bytes_sent": 12500,
+    "bytes_received": 987654,
+    "throughput_send_mbps": 0.010126582278481013,
+    "throughput_recv_mbps": 0.8001247594936709,
+    "response_header_values": {
+      "x-cache": {
+        "values": {
+          "hit": 80,
+          "miss": 9
+        },
+        "other": 1
+      }
+    },
+    "md5_mismatches": 0,
+    "event_log_drops": 0,
+    "saturation": "BothSaturated",
+    "client_signals": [
+      "Backpressure",
+      "LateStarts"
+    ],
+    "nodes": [
+      {
+        "node_id": "a",
+        "addr": "127.0.0.1:1",
+        "certificate": "agent-a",
+        "status": "completed",
+        "total_requests": 57,
+        "total_errors": 7,
+        "timeouts": 4,
+        "generator_errors": 0,
+        "in_flight_drops": 0,
+        "abandoned_requests": 0,
+        "current_rps": 5.772151898734177,
+        "target_rps": 60.0,
+        "error_rate": 0.12280701754385964,
+        "latency_p50_ms": 20.004863,
+        "latency_p90_ms": 20.004863,
+        "latency_p99_ms": 20.004863,
+        "saturation": "ClientSaturated",
+        "client_signals": [
+          "Backpressure",
+          "LateStarts"
+        ],
+        "workers_behind": 1,
+        "only_some_workers_behind": true,
+        "worst_workers": [
+          {
+            "worker": 1,
+            "cpu": 3,
+            "requests_due": 40,
+            "backpressure_drops": 2
+          }
+        ],
+        "warnings": [
+          "this machine has only 2 cores"
+        ]
+      },
+      {
+        "node_id": "b",
+        "addr": "127.0.0.1:2",
+        "status": "lost",
+        "error": "no answer for 10.5s",
+        "total_requests": 40,
+        "total_errors": 0,
+        "timeouts": 0,
+        "generator_errors": 0,
+        "in_flight_drops": 0,
+        "abandoned_requests": 0,
+        "current_rps": 10.0,
+        "target_rps": 40.0,
+        "error_rate": 0.0,
+        "latency_p50_ms": null,
+        "latency_p90_ms": null,
+        "latency_p99_ms": null,
+        "saturation": "ServerSaturated",
+        "workers_behind": null,
+        "only_some_workers_behind": null,
+        "worst_workers": []
+      }
+    ],
+    "verdict": {
+      "passed": false,
+      "criteria": [
+        {
+          "criterion": "successful-requests > 0",
+          "actual": 90.0,
+          "met": true
+        },
+        {
+          "criterion": "latency-p95 < 100",
+          "actual": null,
+          "met": false,
+          "reason": "90 requests were successful and 17 got no answer (11 of them were not sent at the in-flight limit), which counts as slower than any limit"
+        },
+        {
+          "criterion": "error-rate < 1",
+          "actual": 22.413793103448278,
+          "met": false
+        }
+      ],
+      "failures": {
+        "errors": 7,
+        "abandoned": 1,
+        "in_flight_drops": 11,
+        "backpressure_drops": 5,
+        "generator_errors": 2
+      },
+      "notes": [
+        "error-rate and failed-requests are about all requests that were due; the error rate of the result (error_rate) is only about those with an outcome, so it leaves out 19 failed requests",
+        "1 requests had no answer when the test ended; they count as failed and as slower than any limit",
+        "11 requests were not sent because the in-flight limit was reached: as many others as it allows had no answer yet; they count as failed and as slower than any limit; if the target does answer and is just slow for this rate, raise --max-in-flight or lower the rate",
+        "5 requests were not sent because the load generator was too slow; they count as failed, but not as slow, as this is not due to the target; the saturation of the client says what helps",
+        "2 requests were not sent because they could not be generated; they count as failed, but not as slow",
+        "the signal load was missing"
+      ]
+    }
+  },
+  "number": 7
+}

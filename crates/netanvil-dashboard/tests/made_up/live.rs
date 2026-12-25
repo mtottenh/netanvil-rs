@@ -1,5 +1,6 @@
 //! A made-up test that goes on by itself.
 
+use std::ffi::c_int;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,17 @@ pub enum Event {
 pub struct Live {
     pub test: MadeUp,
     events: Sender<Event>,
+    interrupts: u32,
+}
+
+/// Handle this signal, as a program does that stops its test then.
+pub fn handle(signal: c_int) {
+    extern "C" fn received(signal: c_int) {
+        netanvil_dashboard::received(signal);
+    }
+    let handler = received as extern "C" fn(c_int);
+    // SAFETY: a handler may call that.
+    unsafe { libc::signal(signal, handler as libc::sighandler_t) };
 }
 
 impl Live {
@@ -34,6 +46,7 @@ impl Live {
         Self {
             test: MadeUp::new(which, began),
             events,
+            interrupts: 0,
         }
     }
 
@@ -61,9 +74,10 @@ impl Source for Live {
         self.say(Event::Told(command));
     }
 
-    fn interrupted(&mut self, times: u32) {
+    fn interrupted(&mut self) {
+        self.interrupts += 1;
         self.test.apply(Command::Stop);
-        self.say(Event::Interrupted(times));
+        self.say(Event::Interrupted(self.interrupts));
     }
 
     fn left(&mut self) {

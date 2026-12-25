@@ -30,8 +30,11 @@ pub fn run(
     // What this program says, for whoever watches a test at the leader.
     log: Option<Arc<Log>>,
 ) -> Result<(), Failure> {
-    let (artifact_dir, health_listen) = (exposure.artifact_dir()?, exposure.health_listen);
-    access::refuse_tokens(&[access::AGENT_TOKEN, access::METRICS_TOKEN])?;
+    let (artifact_dir, health_listen) = (
+        exposure.artifact_dir().map_err(Failure::usage)?,
+        exposure.health_listen,
+    );
+    access::refuse_tokens(&[access::AGENT_TOKEN, access::METRICS_TOKEN]).map_err(Failure::usage)?;
 
     // Before auto-detecting cores: a previous --isolate-cpus run may have
     // confined PID 1, and therefore this process, to one housekeeping core.
@@ -62,7 +65,8 @@ pub fn run(
         tracing::warn!("not isolating CPUs: {problem}");
     }
 
-    let access = Certificates::new(certs)?.agent(files, exposure)?;
+    let access = Certificates::new(certs).and_then(|all| all.agent(files, exposure));
+    let access = access.map_err(Failure::usage)?;
 
     tracing::info!(
         cores,

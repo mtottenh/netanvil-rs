@@ -2,13 +2,14 @@ pub mod agent;
 pub mod certs;
 pub mod leader;
 pub mod leader_server;
-mod signals;
+pub mod signals;
 pub mod test;
 pub mod watch;
 
 use anyhow::Context;
 use netanvil_serve::{Access, Port, Service};
-use netanvil_types::TestConfig;
+use netanvil_types::parse::format_duration;
+use netanvil_types::{RateConfig, TestConfig};
 
 /// Listen on `--metrics-port` of a leader.
 fn listen_for_metrics(leader: Port, port: u16, access: Access) -> anyhow::Result<Service> {
@@ -16,6 +17,23 @@ fn listen_for_metrics(leader: Port, port: u16, access: Access) -> anyhow::Result
         .with_context(|| format!("cannot listen on --metrics-port {port}"))?;
     tracing::info!(addr = %service.local_addr()?, "metrics listening");
     Ok(service)
+}
+
+/// Point out parts of the test that never happen.
+fn warn_about_schedule(config: &TestConfig) {
+    let RateConfig::Step { steps } = &config.rate else {
+        return;
+    };
+    let end = config.duration;
+    let late = steps.iter().filter(|(start, _)| *start >= end);
+    let late: Vec<_> = late.map(|(start, _)| format_duration(*start)).collect();
+    if !late.is_empty() {
+        tracing::warn!(
+            "the test ends after {}, so these steps never happen: {}",
+            format_duration(end),
+            late.join(", ")
+        );
+    }
 }
 
 /// Fail if the rate depends on a signal that nothing can provide. `has_api` is

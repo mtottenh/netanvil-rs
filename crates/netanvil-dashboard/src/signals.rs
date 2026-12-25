@@ -14,9 +14,11 @@ use crate::terminal::{self, poll};
 /// What the thread of the view is woken up for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wake {
-    /// SIGINT, if the view cares about it, and unless there were too many of them.
-    Interrupt,
-    /// A signal whose default action ends the process. Also SIGINT, if nobody else cares.
+    /// The process has received SIGINT, and handles that itself.
+    Interrupted,
+    /// The same for any other signal.
+    Terminated,
+    /// A signal whose default action ends the process.
     End(c_int),
     /// SIGTSTP.
     Stop,
@@ -28,13 +30,13 @@ pub enum Wake {
 
 /// Where handlers write to, or -1.
 static PIPE: AtomicI32 = AtomicI32::new(-1);
-/// How often SIGINT came, and how often the thread of the view wants to know about it.
-static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
-static WANTED_INTERRUPTS: AtomicU32 = AtomicU32::new(0);
 /// How often one came that ends the process.
 static ENDS: AtomicU32 = AtomicU32::new(0);
 
+// These are no numbers of signals.
 const LOOK: u8 = 0;
+const INTERRUPTED: u8 = 254;
+const TERMINATED: u8 = 255;
 
 /// The end of the pipe that is read. There is one for the whole process, which is
 /// never closed.
@@ -51,6 +53,18 @@ pub fn look() {
     wake(LOOK);
 }
 
+/// The process handles this signal itself, and stops the test because of it. That is said
+/// in the view, if there is one. Whoever has pressed Ctrl-C there wants to see the end, but
+/// any other signal can be followed by one that nobody can handle, so the view goes. Can be
+/// called by a signal handler.
+pub fn received(signal: c_int) {
+    let byte = match signal {
+        libc::SIGINT => INTERRUPTED,
+        _ => TERMINATED,
+    };
+    undisturbed(|| wake(byte));
+}
+
 impl Wakes {
     pub fn new() -> io::Result<Self> {
         let mut ends = [-1; 2];
@@ -65,7 +79,6 @@ impl Wakes {
             }
         }
         PIPE.store(ends[1], SeqCst);
-        INTERRUPTS.store(0, SeqCst);
         ENDS.store(0, SeqCst);
         Ok(Self(ends[0]))
     }
@@ -80,12 +93,15 @@ impl Wakes {
         // SAFETY: the pointer and the length are those of a slice.
         let read = unsafe { libc::read(self.0, buf.as_mut_ptr().cast(), buf.len()) };
         let read = &buf[..usize::try_from(read).unwrap_or(0)];
-        let wakes = read.iter().map(|byte| match c_int::from(*byte) {
-            libc::SIGINT if WANTED_INTERRUPTS.load(SeqCst) > 0 => Wake::Interrupt,
-            libc::SIGTSTP => Wake::Stop,
-            libc::SIGCONT => Wake::GoesOn,
-            0 => Wake::Look,
-            signal => Wake::End(signal),
+        let wakes = read.iter().map(|byte| match *byte {
+            LOOK => Wake::Look,
+            INTERRUPTED => Wake::Interrupted,
+            TERMINATED => Wake::Terminated,
+            signal => match c_int::from(signal) {
+                libc::SIGTSTP => Wake::Stop,
+                libc::SIGCONT => Wake::GoesOn,
+                signal => Wake::End(signal),
+            },
         });
         wakes.collect()
     }
@@ -107,15 +123,6 @@ fn undisturbed(work: impl FnOnce()) {
 
 extern "C" fn tell(signal: c_int) {
     undisturbed(|| wake(signal as u8));
-}
-
-/// The first ones are for the test, the next one ends the process, whatever happens.
-extern "C" fn interrupt(signal: c_int) {
-    let wanted = WANTED_INTERRUPTS.load(SeqCst);
-    undisturbed(|| match INTERRUPTS.fetch_add(1, SeqCst) < wanted {
-        true => wake(signal as u8),
-        false => end_now(signal),
-    });
 }
 
 /// The thread of the view has something to print before the process ends. The second
@@ -179,18 +186,13 @@ impl Handlers {
         this
     }
 
-    /// For the whole test. `ends` are signals that end the process, `interrupts` is how
-    /// many SIGINT are for the view, if it cares about them.
-    pub fn of_test(ends: &[c_int], interrupts: Option<u32>) -> Self {
+    /// For the whole test. `ends` are signals that end the process.
+    pub fn of_test(ends: &[c_int]) -> Self {
         let mut this = Self::default();
         for signal in ends {
             this.add(*signal, end);
         }
         this.add(libc::SIGABRT, end_at_once);
-        WANTED_INTERRUPTS.store(interrupts.unwrap_or(0), SeqCst);
-        if interrupts.is_some() {
-            this.add(libc::SIGINT, interrupt);
-        }
         this
     }
 }
@@ -226,10 +228,11 @@ pub fn block() {
     }
 }
 
-/// Send a signal to this process, for a key that sends none in the view.
-pub fn send(signal: c_int) {
+/// Send the signal of a key that sends none in the view. As without the view, it is for
+/// all processes in front of the terminal: a script that runs this one ends with it.
+pub fn send_to_all(signal: c_int) {
     // SAFETY: this only sends a signal.
-    unsafe { libc::kill(libc::getpid(), signal) };
+    unsafe { libc::kill(0, signal) };
 }
 
 /// Stop, as Ctrl-Z does it, and return when it goes on. `everybody` stops the other
@@ -239,13 +242,13 @@ pub fn send(signal: c_int) {
 pub fn stop(wakes: &Wakes, everybody: bool) -> Vec<Wake> {
     // SAFETY: the default action runs no code of this process.
     let before = unsafe { libc::signal(libc::SIGTSTP, libc::SIG_DFL) };
-    // SAFETY: this only sends a signal.
-    unsafe {
-        match everybody {
-            true => libc::kill(0, libc::SIGTSTP),
-            false => libc::kill(libc::getpid(), libc::SIGTSTP),
-        }
-    };
+    match everybody {
+        true => send_to_all(libc::SIGTSTP),
+        // SAFETY: this only sends a signal.
+        false => unsafe {
+            libc::kill(libc::getpid(), libc::SIGTSTP);
+        },
+    }
     let mut came = Vec::new();
     // The signal takes a moment to arrive. The process then stands still in here, and
     // when it goes on, the time may be over before the handler has run.
@@ -286,24 +289,24 @@ mod tests {
     fn signals_that_come_together_are_told_apart() {
         let _alone = ALONE.lock();
         let wakes = Wakes::new().unwrap();
-        WANTED_INTERRUPTS.store(1, SeqCst);
         assert_eq!(wakes.read(), []);
         for signal in [libc::SIGTERM, libc::SIGCONT, libc::SIGINT] {
             tell(signal);
         }
         look();
+        // These are not for the view, which only hears of them.
+        received(libc::SIGINT);
+        received(libc::SIGTERM);
         let expected = [
             Wake::End(libc::SIGTERM),
             Wake::GoesOn,
-            Wake::Interrupt,
+            Wake::End(libc::SIGINT),
             Wake::Look,
+            Wake::Interrupted,
+            Wake::Terminated,
         ];
         assert_eq!(wakes.read(), expected);
         assert_eq!(wakes.read(), []);
-        // Without anybody who counts it, it is a signal like the others.
-        WANTED_INTERRUPTS.store(0, SeqCst);
-        end(libc::SIGINT);
-        assert_eq!(wakes.read(), [Wake::End(libc::SIGINT)]);
     }
 
     /// They may come between a call that fails and the look at its error.
@@ -312,7 +315,6 @@ mod tests {
     fn handlers_do_not_change_the_last_error() {
         let _alone = ALONE.lock();
         let _wakes = Wakes::new().unwrap();
-        WANTED_INTERRUPTS.store(1, SeqCst);
         // SAFETY: the pointer is valid in this thread.
         let last = |new| unsafe { std::mem::replace(&mut *libc::__errno_location(), new) };
         // Until the pipe takes nothing more, so that writing to it fails.
@@ -322,13 +324,15 @@ mod tests {
         }
         for (handler, signal) in [
             (tell as extern "C" fn(c_int), libc::SIGCONT),
-            (interrupt, libc::SIGINT),
             (end, libc::SIGTERM),
         ] {
             last(libc::EXDEV);
             handler(signal);
             assert_eq!(last(0), libc::EXDEV, "{signal}");
         }
+        last(libc::EXDEV);
+        received(libc::SIGINT);
+        assert_eq!(last(0), libc::EXDEV);
     }
 
     /// There is one pipe for the whole process.

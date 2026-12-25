@@ -14,7 +14,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use made_up::live::{Event, Live};
+use made_up::live::{handle, Event, Live};
 use netanvil_dashboard::testing::{Screen, Terminal};
 use netanvil_dashboard::{is_gone, is_shown, wait_until_gone};
 use netanvil_dashboard::{App, CtrlC, Dashboard, Look, Setup, Source};
@@ -40,9 +40,12 @@ fn the_program() {
         look: Look::detect(),
         ctrl_c: match &plan[..] {
             "leave" => CtrlC::Leave,
-            _ => CtrlC::Count(2),
+            _ => CtrlC::Interrupt,
         },
-        ends: vec![libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT],
+        ends: match &plan[..] {
+            "handle signals" => vec![libc::SIGHUP],
+            _ => vec![libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT],
+        },
         on_panic: {
             let log = log.clone();
             Box::new(move |panic| log.lock().unwrap().push_str(&format!("{panic}\n")))
@@ -58,6 +61,10 @@ fn the_program() {
         Ok(view) => view,
         Err(why) => return note(&format!("no view: {why}")),
     };
+    handle(libc::SIGINT);
+    if plan == "handle signals" {
+        handle(libc::SIGTERM);
+    }
     let is_seen = std::io::stderr().is_terminal();
     for event in happens {
         let text = format!("event: {event:?}");
@@ -76,7 +83,8 @@ fn the_program() {
                 _ => {}
             },
             Event::Told(netanvil_dashboard::Command::StopNow) => break,
-            Event::Interrupted(2) if plan != "never end" => break,
+            Event::Interrupted(2) if plan != "handle signals" => break,
+            Event::Interrupted(4) => break,
             _ => {}
         }
     }
@@ -91,8 +99,10 @@ fn the_program() {
     drop(view);
     if is_patient {
         assert!(!is_shown() && !is_gone());
+        wait_until_gone(Some(Duration::from_millis(1)));
+        assert!(!is_gone());
         note("no view, but the terminal does not know that");
-        wait_until_gone();
+        wait_until_gone(None);
         assert!(is_gone());
     }
     note("the report");
@@ -130,8 +140,8 @@ impl Source for Program {
         self.test.tell(command);
     }
 
-    fn interrupted(&mut self, times: u32) {
-        self.test.interrupted(times);
+    fn interrupted(&mut self) {
+        self.test.interrupted();
     }
 
     fn left(&mut self) {
@@ -290,16 +300,39 @@ fn ctrl_l_repairs_what_others_have_written() {
     terminal.end();
 }
 
+/// The program stops its test for both. Something worse can follow `kill`, which nobody
+/// can handle.
 #[test]
-fn the_third_interrupt_ends_the_program_whatever_it_does() {
-    let mut terminal = start("never end");
+fn whoever_presses_ctrl_c_sees_the_end_and_kill_takes_the_view_away() {
+    let mut terminal = start("handle signals");
     terminal.send("\x03");
     terminal.wait_for_text("waiting for the last requests");
     interrupt_again(&mut terminal);
     terminal.wait_for_text("Ctrl-C again ends without");
+    assert!(terminal.screen.is_other());
+    terminal.signal(libc::SIGTERM);
+    terminal.wait_for_text("event: Left");
+    let expected = ["a line of the log", "Interrupted(2)", "event: Left"];
+    assert_in_order(&terminal, &expected);
+    // It hears of them all the same.
+    terminal.signal(libc::SIGTERM);
+    assert!(terminal.end().success());
+    assert_in_order(&terminal, &["Left", "Interrupted(4)", "the report"]);
+}
+
+/// Without the view, the terminal sends it to all of them.
+#[test]
+fn ctrl_c_is_for_a_script_as_well() {
+    let script = r#"trap 'echo "the script, too"' INT; "$0" "$@"; echo "the next one""#;
+    let mut command = command("run", &["sh", "-c", script]);
+    let mut terminal = Terminal::run(&mut command, (80, 24), None, None);
+    terminal.wait_for_text("checkout-soak");
+    terminal.send("\x03");
+    terminal.wait_for_text("waiting for the last requests");
     interrupt_again(&mut terminal);
-    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
-    assert!(terminal.is_restored());
+    assert!(terminal.end().success());
+    let expected = ["the report", "the script, too", "the next one"];
+    assert_in_order(&terminal, &expected);
 }
 
 #[test]

@@ -168,7 +168,7 @@ pub fn print(text: &str) -> anyhow::Result<()> {
     }
     if std::io::stdout().is_terminal() {
         // A view would take it along when it goes.
-        netanvil_dashboard::wait_until_gone();
+        stderr::get().wait_for_terminal();
     }
     let mut stdout = std::io::stdout().lock();
     let written = stdout.write_all(text.as_bytes());
@@ -178,7 +178,7 @@ pub fn print(text: &str) -> anyhow::Result<()> {
 }
 
 /// Print to stderr. Unlike `eprint!`, this does not panic if stderr is closed or
-/// full: that must not cost anybody the result.
+/// full: that must not cost anybody the result. After a signal, it does not wait.
 pub fn note(text: std::fmt::Arguments) {
     stderr::get().write(text.to_string().as_bytes());
 }

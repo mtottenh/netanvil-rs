@@ -17,6 +17,7 @@ use netanvil_types::{
 };
 
 use crate::access::{self, Certificates};
+use crate::commands::signals::{Interrupts, Nth};
 use crate::cpu_args::CpuArgs;
 use crate::dashboard::{local, View};
 use crate::output::{self, note, Failure, OutputArgs, Progress};
@@ -33,6 +34,10 @@ pub fn run(
 ) -> Result<ExitCode, Failure> {
     let (config, api) = check(spec, api_port, certs)?;
     cpus.apply(config.num_cores).map_err(Failure::usage)?;
+    let interrupts = Interrupts::start(
+        output.format,
+        "interrupted; the test ended at once, without a result",
+    )?;
     describe(&config);
 
     let criteria = config.criteria.clone();
@@ -49,53 +54,67 @@ pub fn run(
         NetAnvilError::Config(_) => Failure::usage(e),
         _ => anyhow::Error::from(e).into(),
     })?;
+    state.set_target_changes(test.target_changes());
 
-    let mut hooks = Hooks::new();
-    let mut commands = None;
-    let mut on_drain: Vec<Box<dyn FnOnce()>> = Vec::new();
-    if let Some((port, access)) = api {
-        let (test, sender) = serve(port, access, state.clone())?;
-        hooks = hooks
-            .commands(test.commands)
-            .pushed_signals(test.pushed_signals);
-        on_drain.push(test.on_drain);
-        commands = Some(sender);
-    }
-    let (mut view, mut teller) = (None, None);
-    if let Some((config, log)) = seen.zip(log) {
-        let (shown, connected) = local::show(&config, commands, log, hooks);
-        hooks = connected;
-        if let Some((dashboard, tells)) = shown {
-            on_drain.push(Box::new(tells.on_drain()));
-            (view, teller) = (Some(dashboard), Some(tells));
+    let (hooks, commands) = match api {
+        Some((port, access)) => serve(port, access, state.clone())?,
+        None => {
+            let (commands, received) = flume::unbounded();
+            // These are only for signals and the view.
+            let hooks = Hooks::new().commands(received).keep_in_flight_limit();
+            (hooks, commands)
         }
+    };
+    let mut hooks = hooks.on_drain(interrupts.on_drain());
+    let stop = commands.clone();
+    interrupts.test_starts(move |nth| {
+        // Nobody receives it if the test has just ended.
+        let _ = stop.send(match nth {
+            Nth::First => WorkerCommand::Stop,
+            Nth::Second => WorkerCommand::StopNow,
+        });
+        true
+    });
+    let mut shown = None;
+    if let Some((config, log)) = seen.zip(log) {
+        (shown, hooks) = local::show(&config, commands, log, hooks);
     }
+    let (view, teller) = shown.unzip();
     let progress = Rc::new(RefCell::new(Progress::new()));
     let shown = progress.clone();
-    let hooks = hooks
-        .on_drain(move || on_drain.into_iter().for_each(|callback| callback()))
-        .on_progress(move |update| {
-            state.update_from_progress(update);
-            if teller.as_ref().is_some_and(|teller| teller.tell(update)) {
-                return;
-            }
-            let line = ProgressLine::new(update);
-            shown.borrow_mut().show(update.elapsed, line);
-        });
+    let hooks = hooks.on_progress(move |update| {
+        state.update_from_progress(update);
+        if teller.as_ref().is_some_and(|teller| teller.tell(update)) {
+            return;
+        }
+        let line = ProgressLine::new(update);
+        shown.borrow_mut().show(update.elapsed, line);
+    });
 
     let result = test.run(hooks);
     let has_line = !view.as_ref().is_some_and(View::is_open);
+    // Before signals end this program again, which would leave the view on the terminal.
     drop(view);
+    let was_stopped = interrupts.end();
     if has_line {
         progress.borrow().end();
     }
+    let by_signal = "the test was stopped by a signal";
     let result = result.map_err(|e| match e {
         // For example an event log that cannot be created.
         NetAnvilError::Config(_) => Failure::usage(e),
+        _ if was_stopped => anyhow::Error::from(e).context(by_signal).into(),
         _ => anyhow::Error::from(e).context("load test failed").into(),
     })?;
     let verdict = result.judge(&criteria);
     let error = result.incomplete.clone().map(anyhow::Error::msg);
+    let error = match was_stopped {
+        true => Some(match error {
+            Some(error) => error.context(by_signal),
+            None => anyhow::anyhow!(by_signal),
+        }),
+        false => error,
+    };
     output::finish(&result, &verdict, error, output.format)
 }
 
@@ -113,6 +132,7 @@ pub(crate) fn check(
             .map_err(|e| Failure::usage(anyhow::anyhow!("--external-metrics-url: {e}")))?;
     }
     config.validate().map_err(Failure::usage)?;
+    super::warn_about_schedule(&config);
     super::check_signals(&config, api_port.is_some()).map_err(Failure::usage)?;
     let api = |port| {
         access::refuse_tokens(&[access::API_TOKEN])?;
@@ -123,20 +143,28 @@ pub(crate) fn check(
     Ok((config, api))
 }
 
-/// Offer the control API while the test runs. Returns what the test needs for that, and
-/// another way to give it commands.
+/// Offer the control API while the test runs. Also returns where to send commands.
 fn serve(
     port: u16,
     access: Access,
     state: SharedState,
-) -> Result<(TestSide, flume::Sender<WorkerCommand>), Failure> {
+) -> Result<(Hooks, flume::Sender<WorkerCommand>), Failure> {
     let (server, test) = ControlServer::new(&port.to_string(), access, state)
         .context(format!("failed to start API server on port {port}"))?;
     let addr = server.local_addr().context("no address for the API")?;
-    let commands = server.commands();
+    let sender = server.commands();
     let _server_handle = server.spawn();
     tracing::info!(%addr, "control API listening");
-    Ok((test, commands))
+    let TestSide {
+        commands,
+        on_drain,
+        pushed_signals,
+    } = test;
+    let hooks = Hooks::new()
+        .commands(commands)
+        .on_drain(on_drain)
+        .pushed_signals(pushed_signals);
+    Ok((hooks, sender))
 }
 
 /// Say what is about to happen.

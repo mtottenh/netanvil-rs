@@ -200,18 +200,19 @@ its rate, a note in the result says so, because its figures are also about that 
 
 # CTRL-C
 
-It never asks. The first one stops the test, waits for the requests in flight, and
-writes the result. The second one does not wait for them any more. The third one ends the
-program without a result. That holds in the view and after *q*. In the view, whoever
-holds the key down has pressed it once, but once more after every 2 seconds. A result of a
-test that was stopped is incomplete and says so, and the exit status is 1.
+It never asks, and does what it does without the view. The first one stops the test, waits
+for the requests in flight, and writes the result. The second one does not wait for them
+any more. The third one ends the program without a result, and so does the time if it has
+not ended 2 seconds after the second one. Whoever holds the key down has pressed it once,
+but once more after every 2 seconds. A result of a test that was stopped is incomplete and
+says so. Afterwards, the program ends itself with the signal, and a script that has
+started it ends as well, see *netanvil-cli*(1).
 
-Without *--dashboard*, *test* ends at the first Ctrl-C and writes nothing. *watch* only
-shows a test: there, Ctrl-C leaves the view as *q* does, and the test goes on.
+*watch* only shows a test: there, Ctrl-C leaves the view as *q* does, and the test goes on.
 
-SIGTERM is not a key: it does what it does without the view, and leaves the terminal
-in order. *test* ends at once, without a result. *leader* closes the view, stops the test
-and writes the result.
+SIGTERM does the same as Ctrl-C, but it closes the view at once. Whoever sends it may
+kill the program some seconds later, and then nobody could restore the terminal. SIGHUP
+and SIGQUIT end the program at once, as without the view.
 
 # WHAT AGENTS TELL
 

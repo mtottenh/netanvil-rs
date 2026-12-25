@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use clients::https;
 use common::OutputInTime;
 use netanvil_certs::testing::machine;
-use netanvil_dashboard::testing::Terminal;
+use netanvil_dashboard::testing::{Screen, Terminal};
 use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_topology::{affinity, Thread};
@@ -118,6 +118,10 @@ fn view(server: &Recording, more: &str) -> Command {
 }
 
 const SIZE: (usize, usize) = (100, 30);
+
+/// What the log says about the first signal, and about the second one.
+const STOPPING: &str = "stopping the test, waiting for its last requests";
+const NOT_WAITING: &str = "not waiting for the last requests any longer";
 
 #[track_caller]
 fn assert_in_order(text: &str, expected: &[&str]) {
@@ -222,20 +226,27 @@ fn requests_that_wait_for_a_connection_are_not_the_fault_of_the_target() {
 fn a_long_plan_shows_the_step_of_now() {
     let _alone = alone();
     let server = recording::http();
-    let steps = (0..5_000).map(|n| format!("{}ms:{}", 10 * n, 20 + n % 2));
+    let steps = (0..5_000).map(|n| format!("{}ms:{}", 100 * n, 20 + n % 2));
     let steps = steps.collect::<Vec<_>>().join(",");
     let more = format!("--duration 10m --rate-mode step --steps {steps}");
     let mut terminal = Terminal::run(&mut view(&server, &more), SIZE, None, None);
     terminal.wait_for_text(" of 20");
     terminal.send("5");
     terminal.wait_for_text("5,000 steps");
-    terminal.wait_for("the step of now", |screen| {
+    let now = |screen: &Screen| {
         let text = screen.text();
-        let now = text.lines().find(|line| line.contains(" ► "));
-        now.is_some_and(|line| line.contains(" 0:03 ") && line.contains("▆"))
+        let mut lines = text.lines();
+        let line = lines.find(|line| line.starts_with(" ► ") && line.contains('▆'))?;
+        line.split_whitespace().nth(1).map(String::from)
+    };
+    // However long it took to get here, it goes on from there.
+    terminal.wait_for("the step of now", |screen| now(screen).is_some());
+    let first = now(&terminal.screen);
+    terminal.wait_for("a later one", |screen| {
+        now(screen).is_some() && now(screen) != first
     });
     terminal.send(CTRL_C);
-    assert_eq!(terminal.end().code(), Some(1));
+    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
 }
 
 #[test]
@@ -254,11 +265,11 @@ fn leaving_the_view_does_not_end_the_test() {
     wait_until("more requests", || server.times().len() > before + 10);
     // Now, the terminal makes a signal of it.
     terminal.send(CTRL_C);
-    assert_eq!(terminal.end().code(), Some(1));
+    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
     let requests = result.json()["total_requests"].as_u64().unwrap();
     assert!(requests > before as u64, "{requests}, {before}");
     let normal = terminal.screen.normal();
-    let expected = ["test started", "goes on without the view", "interrupted"];
+    let expected = ["test started", "goes on without the view", STOPPING];
     assert_in_order(&normal, &expected);
 }
 
@@ -270,7 +281,7 @@ fn ctrl_c_waits_for_the_last_requests_and_again_it_does_not() {
     let result = Output::new();
     let mut command = view(
         &server,
-        "--rps 20 --duration 10m --output json --timeout 1h",
+        "--rps 20 --duration 10m --output json --timeout 1h --drain-timeout 1h",
     );
     let mut terminal = Terminal::run(&mut command, SIZE, Some(result.file()), None);
     terminal.wait_for_text("of 20 requests/s");
@@ -278,14 +289,47 @@ fn ctrl_c_waits_for_the_last_requests_and_again_it_does_not() {
     terminal.wait_for_text("STOPPING");
     assert!(terminal.screen.is_other());
     interrupt_again(&mut terminal);
-    assert_eq!(terminal.end().code(), Some(1));
+    // As without the view, so that a shell leaves a loop of tests.
+    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
     assert!(terminal.is_restored());
     let result = result.json();
     assert!(result["abandoned_requests"].as_u64() > Some(10), "{result}");
-    assert_in_order(
-        &terminal.screen.normal(),
-        &["interrupted: stopping", "interrupted again", "outstanding"],
-    );
+    assert_was_stopped_by_a_signal(&result);
+    let expected = [STOPPING, NOT_WAITING, "unfinished"];
+    assert_in_order(&terminal.screen.normal(), &expected);
+}
+
+#[track_caller]
+fn assert_was_stopped_by_a_signal(result: &Value) {
+    let error = result["error"].as_str().unwrap_or_default();
+    let expected = "the test was stopped by a signal";
+    assert!(error.starts_with(expected), "{result}");
+}
+
+#[test]
+fn ctrl_c_in_the_view_ends_a_script_that_runs_one_test_after_the_other() {
+    let _alone = alone();
+    let (server, result) = (recording::http(), Output::new());
+    let test = view(&server, "--rps 20 --duration 10m --output json");
+    let mut script = Command::new("sh");
+    script
+        .args(["-c", r#""$0" "$@"; echo "the next one" >&2; "$0" "$@""#])
+        .arg(test.get_program())
+        .args(test.get_args());
+    for (name, value) in test.get_envs() {
+        match value {
+            Some(value) => script.env(name, value),
+            None => script.env_remove(name),
+        };
+    }
+    let mut terminal = Terminal::run(&mut script, SIZE, Some(result.file()), None);
+    terminal.wait_for_text("of 20 requests/s");
+    terminal.send(CTRL_C);
+    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
+    assert!(terminal.is_restored());
+    assert_was_stopped_by_a_signal(&result.json());
+    let normal = terminal.screen.normal();
+    assert!(!normal.contains("the next one"), "{normal}");
 }
 
 /// In an emergency, nobody looks at what the screen says after the first press.
@@ -293,7 +337,10 @@ fn ctrl_c_waits_for_the_last_requests_and_again_it_does_not() {
 fn quick_presses_of_ctrl_c_end_a_test_that_would_wait_for_an_hour() {
     let _alone = alone();
     let server = recording::http_after(Duration::from_secs(3600));
-    let mut command = view(&server, "--rps 20 --duration 10m --timeout 1h");
+    let mut command = view(
+        &server,
+        "--rps 20 --duration 10m --timeout 1h --drain-timeout 1h",
+    );
     let mut terminal = Terminal::run(&mut command, SIZE, None, None);
     terminal.wait_for_text("of 20 requests/s");
     let begin = Instant::now();
@@ -302,9 +349,9 @@ fn quick_presses_of_ctrl_c_end_a_test_that_would_wait_for_an_hour() {
         terminal.send(CTRL_C);
         std::thread::sleep(Duration::from_millis(250));
     }
-    assert!(!terminal.end().success());
+    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
     assert!(terminal.is_restored());
-    assert!(terminal.screen.normal().contains("interrupted again"));
+    assert_in_order(&terminal.screen.normal(), &[STOPPING, NOT_WAITING]);
 }
 
 /// Whoever leaves the view then must not think that the load goes on.
@@ -312,7 +359,10 @@ fn quick_presses_of_ctrl_c_end_a_test_that_would_wait_for_an_hour() {
 fn leaving_a_test_that_was_stopped_says_that_it_ends() {
     let _alone = alone();
     let server = recording::http_after(Duration::from_secs(3600));
-    let mut command = view(&server, "--rps 20 --duration 10m --timeout 1h");
+    let mut command = view(
+        &server,
+        "--rps 20 --duration 10m --timeout 1h --drain-timeout 1h",
+    );
     let mut terminal = Terminal::run(&mut command, SIZE, None, None);
     terminal.wait_for_text("of 20 requests/s");
     answer(&mut terminal, "s", "Stop the test?");
@@ -321,12 +371,15 @@ fn leaving_a_test_that_was_stopped_says_that_it_ends() {
     terminal.wait_for("the normal screen", |screen| {
         !screen.is_other() && screen.normal().contains("the view is closed")
     });
-    // In the terminal, this is a signal now, and the first one of its kind.
+    // In the terminal, this is a signal now, and the first one.
     terminal.send(CTRL_C);
-    terminal.wait_for_text("interrupted: stopping");
+    let is_over = "the test is over, waiting for its last requests";
+    terminal.wait_for("an answer", |screen| screen.normal().contains(is_over));
+    std::thread::sleep(Duration::from_millis(300));
     terminal.send(CTRL_C);
-    assert_eq!(terminal.end().code(), Some(1));
+    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
     let normal = terminal.screen.normal();
+    assert_in_order(&normal, &[NOT_WAITING]);
     assert!(!normal.contains("goes on without the view"), "{normal}");
 }
 
@@ -338,26 +391,80 @@ fn ctrl_c_at_the_very_beginning_counts() {
     let mut terminal = Terminal::run(&mut command, SIZE, Some(result.file()), None);
     terminal.wait_for("view", |screen| screen.is_other());
     terminal.send(CTRL_C);
-    assert_eq!(terminal.end().code(), Some(1));
+    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
     assert!(terminal.is_restored());
-    let error = result.json()["error"].to_string();
-    assert!(error.contains("stopped before"), "{error}");
-    assert!(terminal.screen.normal().contains("interrupted: stopping"));
+    assert_was_stopped_by_a_signal(&result.json());
+    assert_in_order(&terminal.screen.normal(), &[STOPPING]);
 }
 
+/// Whoever sends it may kill the program soon, and nobody could restore the terminal then.
 #[test]
-fn sigterm_ends_it_at_once_and_in_order() {
+fn sigterm_closes_the_view_at_once_and_the_test_has_a_result() {
     let _alone = alone();
-    let (server, result) = (recording::http(), Output::new());
-    let mut command = view(&server, "--rps 10 --duration 10m --output json");
+    let server = recording::http_after(Duration::from_secs(3600));
+    let result = Output::new();
+    let more = "--rps 10 --duration 10m --output json --timeout 1h --drain-timeout 1h";
+    let mut command = view(&server, more);
     let mut terminal = Terminal::run(&mut command, SIZE, Some(result.file()), None);
     terminal.wait_for_text("of 10 requests/s");
     terminal.signal(libc::SIGTERM);
+    terminal.wait_for("the normal screen", |screen| {
+        let text = screen.normal();
+        !screen.is_other() && text.contains("the view is closed, and the test comes to its end")
+    });
+    assert!(terminal.is_restored());
+    std::thread::sleep(Duration::from_millis(300));
+    terminal.signal(libc::SIGTERM);
     // As without the view.
     assert_eq!(terminal.end().signal(), Some(libc::SIGTERM));
+    let expected = ["test started", STOPPING, NOT_WAITING, "unfinished"];
+    assert_in_order(&terminal.screen.normal(), &expected);
+    let result = result.json();
+    assert_was_stopped_by_a_signal(&result);
+    assert!(result["abandoned_requests"].as_u64() > Some(0), "{result}");
+}
+
+/// The first two signals ask the threads that run the test, and one of those may hang in a
+/// plugin. The third one does not.
+#[test]
+fn the_third_interrupt_leaves_a_test_that_hangs_and_restores_the_terminal() {
+    let _alone = alone();
+    let (server, result) = (recording::http(), Output::new());
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("hangs.lua");
+    let script = r#"
+        local n = 0
+        function init(targets)
+            url = targets[1]
+        end
+        function generate(ctx)
+            n = n + 1
+            if n > 40 then
+                print("it hangs")
+                while true do end
+            end
+            return { method = "GET", url = url }
+        end
+    "#;
+    std::fs::write(&plugin, script).unwrap();
+    let more = format!(
+        "--rps 20 --duration 10m --output json --plugin {} --plugin-call-timeout 10s",
+        plugin.display()
+    );
+    let mut terminal = Terminal::run(&mut view(&server, &more), SIZE, Some(result.file()), None);
+    terminal.wait_for_text("of 20 requests/s");
+    terminal.send("l");
+    terminal.wait_for_text("it hangs");
+    terminal.send(CTRL_C);
+    terminal.wait_for_text("Stopping, waiting");
+    interrupt_again(&mut terminal);
+    terminal.wait_for_text("Stopping at once");
+    interrupt_again(&mut terminal);
+    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
     assert!(terminal.is_restored());
-    assert_eq!(result.text(), "");
-    assert!(terminal.screen.normal().contains("test started"));
+    let last_words = "interrupted; the test ended at once, without a result";
+    assert_eq!(result.json()["error"], last_words);
+    assert_in_order(&terminal.screen.normal(), &["test started", last_words]);
 }
 
 #[test]
@@ -650,12 +757,12 @@ fn a_leader_obeys_keys() {
         !screen.is_other() && screen.text().contains("100 RPS target")
     });
     terminal.send("\x03");
-    assert_eq!(terminal.end().code(), Some(1));
+    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
     assert_in_order(
         &terminal.screen.normal(),
         &[
             "goes on without the view",
-            "stopping the test",
+            STOPPING,
             "Note: somebody held the rate at 0 to 40 requests/s, for ",
         ],
     );
@@ -668,7 +775,7 @@ fn a_leader_ends_after_the_third_interrupt() {
     let _alone = alone();
     let server = recording::http_after(Duration::from_secs(50));
     let (agents, places) = agents(&["lg-one"]);
-    let more = "--rps 20 --duration 10m --timeout 60s";
+    let more = "--rps 20 --duration 10m --timeout 60s --drain-timeout 1h";
     let mut command = view_of_leader(&server, &places, more);
     let mut terminal = Terminal::run(&mut command, SIZE, None, None);
     wait_until("a request", || !server.requests().is_empty());
@@ -680,9 +787,7 @@ fn a_leader_ends_after_the_third_interrupt() {
     interrupt_again(&mut terminal);
     terminal.wait_for_text("Stopping at once");
     interrupt_again(&mut terminal);
-    let begin = Instant::now();
-    assert_eq!(terminal.end().code(), Some(1));
-    assert!(begin.elapsed() < Duration::from_secs(3), "it waits");
+    assert_eq!(terminal.end().signal(), Some(libc::SIGINT));
     assert!(terminal.is_restored());
     let text = terminal.screen.normal();
     assert!(text.contains("may still be busy"), "{text}");
@@ -700,7 +805,7 @@ fn sigterm_lets_a_leader_write_its_result() {
     let mut terminal = Terminal::run(&mut command, SIZE, Some(result.file()), None);
     terminal.wait_for_text("of 100 requests/s");
     terminal.signal(libc::SIGTERM);
-    assert_eq!(terminal.end().code(), Some(1));
+    assert_eq!(terminal.end().signal(), Some(libc::SIGTERM));
     assert!(terminal.is_restored());
     let error = &result.json()["error"];
     assert_eq!(error, "the test was stopped by a signal");

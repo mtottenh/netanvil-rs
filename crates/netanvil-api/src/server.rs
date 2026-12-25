@@ -100,14 +100,14 @@ impl ControlServer {
         Ok((server, test))
     }
 
-    /// Reaches the test like whatever its clients want, for others in this process.
-    pub fn commands(&self) -> flume::Sender<WorkerCommand> {
-        self.command_tx.clone()
-    }
-
     /// The address that the server listens on.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.service.local_addr()
+    }
+
+    /// Where the test gets its commands from, for others that control it as well.
+    pub fn commands(&self) -> flume::Sender<WorkerCommand> {
+        self.command_tx.clone()
     }
 
     /// Spawn the server on a background thread.

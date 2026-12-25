@@ -20,6 +20,10 @@ use crate::stderr;
 /// How many lines wait for the view, which has more itself.
 pub const LINES: usize = 1_000;
 
+/// Signals that end whoever runs a test at once, with and without the view. The others are
+/// for [`Interrupts`](crate::commands::signals::Interrupts).
+const ENDS: [i32; 2] = [libc::SIGHUP, libc::SIGQUIT];
+
 /// What to say if a command does not have this option, but somebody wants it.
 pub fn about_option(error: &clap::Error) -> Option<String> {
     let name = error.get(ContextKind::InvalidArg);
@@ -147,23 +151,6 @@ impl Output {
             false => {
                 tracing::info!("the test goes on without the view; Ctrl-C stops it, with a result")
             }
-        }
-    }
-}
-
-/// What the first interrupt does to the test, and what the second one does.
-fn stop(times: u32) -> Command {
-    match times {
-        1 => {
-            tracing::warn!(
-                "interrupted: stopping the test and waiting for its last requests; to stop at \
-                 once, interrupt this again"
-            );
-            Command::Stop
-        }
-        _ => {
-            tracing::warn!("interrupted again: stopping the test at once, with a result");
-            Command::StopNow
         }
     }
 }

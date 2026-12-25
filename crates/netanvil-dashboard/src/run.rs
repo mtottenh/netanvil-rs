@@ -31,11 +31,9 @@ pub trait Source: Send + 'static {
 
     fn tell(&mut self, command: Command);
 
-    /// SIGINT or Ctrl-C came, for the first time, the second and so on. Only with
-    /// [`CtrlC::Count`], and also after the view was left.
-    fn interrupted(&mut self, times: u32) {
-        let _ = times;
-    }
+    /// The process has stopped the test because of a signal, as it has said with
+    /// [`received`](crate::received). Also after the view was left.
+    fn interrupted(&mut self) {}
 
     /// Somebody has left the view, or it cannot be shown any more. The test goes on.
     fn left(&mut self) {}
@@ -56,10 +54,10 @@ pub trait Source: Send + 'static {
 /// Who cares about Ctrl-C, which is a key and no signal in the view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CtrlC {
-    /// The thread handles SIGINT, too. That many are for [`Source::interrupted`], and
-    /// the next one ends the process without asking anybody.
-    Count(u32),
-    /// It leaves the view. SIGINT does what it does without the view.
+    /// It is SIGINT for this process and the script that runs it, as it would be without
+    /// the view. The process handles it, and says so with [`received`](crate::received).
+    Interrupt,
+    /// It leaves the view.
     Leave,
 }
 
@@ -152,11 +150,7 @@ impl Dashboard {
         let over = is_over.clone();
         let (started, starts) = sync_channel(1);
         catch_panics(setup.on_panic);
-        let interrupts = match setup.ctrl_c {
-            CtrlC::Count(wanted) => Some(wanted),
-            CtrlC::Leave => None,
-        };
-        let handlers = Handlers::of_test(&setup.ends, interrupts);
+        let handlers = Handlers::of_test(&setup.ends);
         let thread = std::thread::Builder::new().name("netanvil-view".into());
         let thread = thread.spawn(move || {
             signals::block();
@@ -165,7 +159,7 @@ impl Dashboard {
             let mut app = App::new(setup.about, now);
             app.ctrl_c = match setup.ctrl_c {
                 CtrlC::Leave => "leave the view",
-                CtrlC::Count(_) => "stop with a result; again: at once",
+                CtrlC::Interrupt => "stop with a result; again: at once",
             };
             let mut view = View {
                 app,
@@ -374,16 +368,18 @@ impl<S: Source> View<S> {
 
     fn wake_up(&mut self, wake: Wake) {
         match wake {
-            Wake::Interrupt => {
+            Wake::Interrupted => {
+                self.source.interrupted();
                 self.interrupts += 1;
-                self.source.interrupted(self.interrupts);
-                let notice = match self.interrupts {
+                self.app.notify(match self.interrupts {
                     1 => "Stopping, waiting for the last requests. Ctrl-C again: at once.",
-                    2 => "Stopping at once. Ctrl-C again ends without a result.",
-                    _ => "Ending without a result.",
-                };
-                self.app.notify(notice);
+                    _ => "Stopping at once. Ctrl-C again ends without a result.",
+                });
                 self.is_new = true;
+            }
+            Wake::Terminated => {
+                self.source.interrupted();
+                self.close();
             }
             Wake::End(signal) => {
                 self.uncover();
@@ -455,7 +451,7 @@ impl<S: Source> View<S> {
                 }
                 Input::Key(Key::Ctrl('l')) => self.terminal.forget(),
                 Input::Key(Key::Ctrl('z')) => self.stop(true),
-                Input::Key(Key::Ctrl('\\')) => signals::send(libc::SIGQUIT),
+                Input::Key(Key::Ctrl('\\')) => signals::send_to_all(libc::SIGQUIT),
                 Input::Key(key) => match self.app.key(key) {
                     Some(Action::Leave) => self.close(),
                     Some(Action::Tell(commands)) => {
@@ -476,8 +472,7 @@ impl<S: Source> View<S> {
     fn ctrl_c(&mut self) {
         match self.ctrl_c {
             CtrlC::Leave => self.close(),
-            // The handler counts, so it can end the process if all else fails.
-            CtrlC::Count(_) => signals::send(libc::SIGINT),
+            CtrlC::Interrupt => signals::send_to_all(libc::SIGINT),
         }
     }
 

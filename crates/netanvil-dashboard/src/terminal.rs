@@ -139,10 +139,16 @@ pub fn is_gone() -> bool {
     is_free && LEFT.load(SeqCst) == 0
 }
 
-/// Wait until the terminal has taken all that [`restore`] had to leave out.
-pub fn wait_until_gone() {
+/// Wait until the terminal has taken all that [`restore`] had to leave out. `None` waits as
+/// long as it takes.
+pub fn wait_until_gone(patience: Option<Duration>) {
+    let until = patience.map(|patience| Instant::now() + patience);
     while LEFT.load(SeqCst) > 0 && !is_gone() {
-        wait_for_room(None);
+        let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+        if left.is_some_and(|left| left.is_zero()) {
+            return;
+        }
+        wait_for_room(left);
     }
 }
 

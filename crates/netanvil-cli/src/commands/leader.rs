@@ -1,4 +1,3 @@
-use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -15,13 +14,11 @@ use netanvil_serve::{Access, Credentials, Port};
 use netanvil_types::{TestConfig, TestSpec};
 
 use crate::access::{self, Certificates, ClusterFiles};
-use crate::commands::signals::Signals;
+use crate::commands::signals::{Interrupts, Nth};
 use crate::dashboard::remote::{self, Here};
 use crate::dashboard::View;
 use crate::output::{self, Failure, OutputArgs, Progress};
 
-/// Signals that end a leader at once, with and without the view.
-const ENDS: [i32; 2] = [libc::SIGHUP, libc::SIGQUIT];
 /// How often to look for something new.
 const POLL: Duration = Duration::from_millis(250);
 
@@ -65,10 +62,15 @@ pub fn run(
         .build()
         .context("failed to create tokio runtime")?;
     // From here on, signals cannot leave the directory behind.
-    let mut signals = rt.block_on(async { Signals::new() })?;
+    let interrupts = Interrupts::start(
+        output.format,
+        "interrupted; the agents may still be busy for a while",
+    )?;
 
     // Temporary result store (one-shot mode doesn't persist to disk).
-    let tmp_dir = tempfile::tempdir().context("failed to create temp dir for results")?;
+    let tmp_dir = interrupts
+        .temporary_dir()
+        .context("failed to create temp dir for results")?;
     let store = ResultStore::open(tmp_dir.path(), 1).context("failed to open temp result store")?;
 
     let mut queue = TestQueue::new(store);
@@ -90,20 +92,22 @@ pub fn run(
         leader_metrics: leader_metrics.clone(),
     };
 
-    let (cancelled_queue, cancelled_id) = (queue.clone(), test_id.clone());
+    let (stopped_queue, stopped_id) = (queue.clone(), test_id.clone());
+    interrupts.test_starts(move |nth| {
+        let stopped = stopped_queue.stop_own(&stopped_id, nth == Nth::Second);
+        !matches!(stopped, CancelResult::OnlyWaiting)
+    });
 
     // Clone for use after the async block.
     let result_queue = queue.clone();
     let result_test_id = test_id.clone();
 
-    let shown = log.and_then(|log| remote::show(about, &ENDS, log));
+    let shown = log.and_then(|log| remote::show(about, log));
     let (view, teller) = shown.unzip();
-    let view = RefCell::new(view);
-    let is_covered = || view.borrow().as_ref().is_some_and(View::is_open);
+    let is_covered = || view.as_ref().is_some_and(View::is_open);
 
-    let was_interrupted = Cell::new(false);
-    let interrupted_once = &was_interrupted;
-    let abandoned = rt.block_on(async {
+    let mut line = Progress::new();
+    rt.block_on(async {
         let scheduler = scheduler_queue.run_scheduler(queue_config);
         tokio::pin!(scheduler);
 
@@ -118,7 +122,6 @@ pub fn run(
         tokio::pin!(metrics_future);
 
         // Progress polling loop.
-        let mut shown = Progress::new();
         let progress_poll = async {
             loop {
                 tokio::time::sleep(POLL).await;
@@ -127,7 +130,7 @@ pub fn run(
                 let status = info.as_ref().map(|i| i.status);
 
                 if let Some(progress) = queue.get_progress(&test_id).filter(|_| !is_covered()) {
-                    let line = format!(
+                    let text = format!(
                         "  [{:.1}s] {:.0} RPS target | {} requests | {} errors | {} nodes",
                         progress.elapsed.as_secs_f64(),
                         progress.target_rps,
@@ -135,7 +138,7 @@ pub fn run(
                         progress.counts.errors,
                         progress.active_nodes,
                     );
-                    shown.show(progress.elapsed, line);
+                    line.show(progress.elapsed, text);
                 }
 
                 if status.is_some_and(|s| s.is_final()) {
@@ -155,63 +158,34 @@ pub fn run(
             }
         };
 
-        // The test then ends like any other, with a result. With the view, Ctrl-C is not
-        // among these signals.
-        let interrupted = async {
-            signals.next().await;
-            // Whoever sends one may not wait for long before the next, which nobody can
-            // handle.
-            drop(view.take());
-            match cancelled_queue.cancel_own(&cancelled_id) {
-                CancelResult::OnlyWaiting => tracing::warn!(
-                    "the test is over, waiting for its last requests; to leave at once without a \
-                     result, interrupt this again"
-                ),
-                _ => {
-                    interrupted_once.set(true);
-                    tracing::warn!(
-                        "stopping the agents; to leave at once, interrupt this again: the agents \
-                         then stop when they notice that this leader is gone"
-                    );
-                }
-            }
-            signals.next().await;
-        };
-
         // Run all concurrently; progress_poll completes when test finishes.
-        let abandoned = tokio::select! {
-            _ = &mut scheduler => false,
-            _ = &mut metrics_future => false,
-            _ = progress_poll => false,
-            _ = watched => true,
-            _ = interrupted => true,
-        };
-        let has_line = !is_covered();
-        drop(view.take());
-        if has_line {
-            shown.end();
+        tokio::select! {
+            _ = &mut scheduler => {},
+            _ = &mut metrics_future => {},
+            _ = progress_poll => {},
+            _ = watched => {},
         }
-        abandoned
     });
+    let has_line = !is_covered();
+    drop(view);
+    if has_line {
+        line.end();
+    }
     let info = result_queue.get_info(&result_test_id);
     let result = result_queue.get_result(&result_test_id);
     if let Err(e) = tmp_dir.close() {
         tracing::warn!("cannot remove temporary files: {e}");
     }
-    signals.stop();
-    if abandoned {
-        return Err(anyhow!("interrupted; the agents may still be busy for a while").into());
-    }
+    let was_stopped = interrupts.end();
 
     let info = info.context("the test is not known any more")?;
     let error = info.error.map(|e| anyhow!("the test failed: {e}"));
     let error = match error {
         // Whoever stopped the test needs to know what else went wrong.
-        Some(error) if was_interrupted.get() => {
-            Some(anyhow!("the test was stopped by a signal; {error}"))
-        }
-        None if info.status == TestStatus::Cancelled => Some(match was_interrupted.get() {
+        Some(error) if was_stopped => Some(anyhow!("the test was stopped by a signal; {error}")),
+        None if info.status == TestStatus::Cancelled => Some(match was_stopped {
             true => anyhow!("the test was stopped by a signal"),
+            // By somebody who pressed a key in the view.
             false => anyhow!("the test was stopped before its end"),
         }),
         error => error,
@@ -250,6 +224,7 @@ pub(crate) fn check(
 ) -> Result<Checked, Failure> {
     let config = spec.into_config().map_err(Failure::usage)?;
     config.validate().map_err(Failure::usage)?;
+    super::warn_about_schedule(&config);
     super::check_signals(&config, false).map_err(Failure::usage)?;
 
     let certificates = || {

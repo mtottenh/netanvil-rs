@@ -23,6 +23,8 @@ pub struct Screen {
     height: usize,
     /// The normal one, with everything that has scrolled out of it.
     normal: Vec<Vec<String>>,
+    /// Its rows whose line goes on in the next one.
+    wrapped: BTreeSet<usize>,
     /// The one that the view uses, while it is there.
     other: Option<Vec<Vec<String>>>,
     cursor: (usize, usize),
@@ -46,6 +48,7 @@ impl Screen {
             width,
             height,
             normal: vec![vec![" ".into(); width]; height],
+            wrapped: BTreeSet::new(),
             other: None,
             cursor: (0, 0),
             before: (0, 0),
@@ -82,9 +85,17 @@ impl Screen {
         Self::text_of(&rows[rows.len() - self.height..])
     }
 
-    /// Everything that was printed without the view.
+    /// Everything that was printed without the view, in lines of any length.
     pub fn normal(&self) -> String {
-        Self::text_of(&self.normal)
+        let mut text = String::new();
+        for (y, row) in self.normal.iter().enumerate() {
+            text.push_str(&row.concat());
+            if !self.wrapped.contains(&y) {
+                text.truncate(text.trim_end_matches(' ').len());
+                text.push('\n');
+            }
+        }
+        text.trim_end().into()
     }
 
     pub fn resize(&mut self, width: usize, height: usize) {
@@ -165,6 +176,9 @@ impl Screen {
         let width = if self.is_narrow { 1 } else { width };
         if x + width > self.width {
             if self.wraps {
+                if self.other.is_none() {
+                    self.wrapped.insert(self.normal.len() - self.height + y);
+                }
                 self.cursor.0 = 0;
                 self.new_line();
                 return self.print(c);

@@ -22,10 +22,7 @@ use netanvil_types::{
     ControllerView, Counts, HoldCommand, MetricsSummary, SaturationInfo, TestConfig,
 };
 
-use super::{note, without_view, IsOpen, Output, View};
-
-/// Signals that end a test at once and without a result, with and without the view.
-const ENDS: [i32; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+use super::{note, without_view, IsOpen, Output, View, ENDS};
 
 /// The side of the thread that controls the test.
 pub struct Teller {
@@ -83,19 +80,13 @@ fn about(config: &TestConfig) -> About {
 }
 
 /// Show the view, if that is possible, and connect it with the test that these `hooks`
-/// are for. `commands` reach the test, if somebody else can change it as well.
+/// are for. `commands` reach the test.
 pub fn show(
     config: &TestConfig,
-    commands: Option<flume::Sender<WorkerCommand>>,
+    commands: flume::Sender<WorkerCommand>,
     log: Arc<Log>,
-    mut hooks: Hooks,
+    hooks: Hooks,
 ) -> (Option<(View, Teller)>, Hooks) {
-    let mut receiver = None;
-    let commands = commands.unwrap_or_else(|| {
-        let (sender, commands) = flume::unbounded();
-        receiver = Some(commands);
-        sender
-    });
     let (sender, news) = sync_channel(64);
     let output = Output::new(log);
     let is_open = output.is_open.clone();
@@ -121,26 +112,23 @@ pub fn show(
         threads: Threads::new(connections, move || machine.quota_used_up()),
         snapshots: Snapshots::new(config.warmup_duration, connections),
     };
-    // The third interrupt ends this program, whatever the test does.
-    let ctrl_c = CtrlC::Count(2);
-    let view = match View::show(about(config), ctrl_c, &ENDS, is_open, source) {
+    let view = match View::show(about(config), CtrlC::Interrupt, &ENDS, is_open, source) {
         Ok(view) => view,
         Err(why) => {
             without_view(&why);
             return (None, hooks);
         }
     };
-    if let Some(commands) = receiver {
-        hooks = hooks.commands(commands).keep_in_flight_limit();
-    }
     let (thread, interval) = (view.thread_id(), Rc::default());
     let onlooker = Onlooker {
         news: sender.clone(),
         interval: Rc::clone(&interval),
     };
+    let on_drain = sender.clone();
     let hooks = hooks
         .ready(is_ready)
         .on_layout(move |layout| keep_off(Some(thread), layout))
+        .on_drain(move || on_drain.send(News::Draining(Instant::now())))
         .watch_workers(onlooker);
     let teller = Teller {
         news: sender,
@@ -151,12 +139,6 @@ pub fn show(
 }
 
 impl Teller {
-    /// To be called when no more requests are sent.
-    pub fn on_drain(&self) -> impl FnOnce() {
-        let news = self.news.clone();
-        move || news.send(News::Draining(Instant::now()))
-    }
-
     /// Hand over what is new. Returns false if nobody looks any more.
     pub fn tell(&self, update: &ProgressUpdate) -> bool {
         let interval = self.interval.take();
@@ -303,8 +285,8 @@ impl Source for Local {
         self.ask_controller();
     }
 
-    fn interrupted(&mut self, times: u32) {
-        self.tell(super::stop(times));
+    fn interrupted(&mut self) {
+        self.output.is_ending = true;
     }
 
     fn left(&mut self) {

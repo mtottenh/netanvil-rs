@@ -20,7 +20,7 @@ use netanvil_proto::log::Log;
 use netanvil_types::HoldCommand;
 use tokio::sync::Notify;
 
-use super::{note, without_view, IsOpen, Output, View};
+use super::{note, without_view, IsOpen, Output, View, ENDS};
 
 /// Knows how the test is, and takes commands for it.
 pub trait Leader {
@@ -228,8 +228,8 @@ enum Message {
 enum Wish {
     LookAt(Sight),
     Tell(Command),
-    /// End this program, without a result.
-    GiveUp,
+    /// Nothing more, and the test goes on elsewhere.
+    Leave,
 }
 
 /// What somebody looks at: this agent, and whether it is one of its threads.
@@ -239,12 +239,12 @@ struct Sight {
     closely: bool,
 }
 
-/// Show the view of a test whose leader is this program, if that is possible. The third
-/// interrupt makes [`Teller::serve`] return, and one more ends this program. `log` is
+/// Show the view of a test whose leader is this program, if that is possible. `log` is
 /// what this program says.
-pub fn show(about: About, ends: &[i32], log: Arc<Log>) -> Option<(View, Teller)> {
+pub fn show(about: About, log: Arc<Log>) -> Option<(View, Teller)> {
     let (source, teller) = connect(64, log, false);
-    let shown = View::show(about, CtrlC::Count(3), ends, teller.is_open.clone(), source);
+    let is_open = teller.is_open.clone();
+    let shown = View::show(about, CtrlC::Interrupt, &ENDS, is_open, source);
     let view = shown.map_err(|why| without_view(&why)).ok()?;
     Some((view, teller))
 }
@@ -256,13 +256,13 @@ pub fn show_from_elsewhere(mut first: Answer, log: Arc<Log>) -> Result<(View, Te
     let (_, about) = first.news.about.take().unwrap_or_default();
     let (source, mut teller) = connect(64, log, true);
     let is_open = teller.is_open.clone();
-    let view = View::show(about, CtrlC::Leave, &ENDS, is_open, source)?;
+    let view = View::show(about, CtrlC::Leave, &ENDS_WATCH, is_open, source)?;
     teller.pass(first);
     Ok((view, teller))
 }
 
 /// Signals that end a program which only watches.
-const ENDS: [i32; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+const ENDS_WATCH: [i32; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
 
 /// What to ask a leader elsewhere at first. Its log is not that of this program.
 pub fn first_question() -> Question {
@@ -320,7 +320,7 @@ enum Next {
 
 impl Teller {
     /// Ask the leader as often as that, and pass on what somebody wants. Returns when
-    /// that is to end this program without a result.
+    /// they have left the view of a test that goes on elsewhere.
     pub async fn serve(mut self, leader: &impl Leader, every: Duration) {
         let (sight, at_once) = (RefCell::new(Sight::default()), Notify::new());
         let (wishes, news) = (self.wishes.clone(), self.news.clone());
@@ -361,7 +361,7 @@ impl Teller {
                             let _ = news.try_send(Message::NotDone(command, not_done));
                         }
                     }
-                    Wish::GiveUp => return,
+                    Wish::Leave => return,
                 }
                 at_once.notify_one();
             }
@@ -466,18 +466,15 @@ impl Source for Remote {
         self.wish(Wish::Tell(command));
     }
 
-    fn interrupted(&mut self, times: u32) {
-        match times {
-            1 | 2 => self.tell(super::stop(times)),
-            _ => self.wish(Wish::GiveUp),
-        }
+    fn interrupted(&mut self) {
+        self.output.is_ending = true;
     }
 
     fn left(&mut self) {
         if self.is_elsewhere {
             // There is nothing else to do here.
             self.output.is_open.store(false, Relaxed);
-            self.wish(Wish::GiveUp);
+            self.wish(Wish::Leave);
         } else {
             self.output.left();
         }
@@ -690,23 +687,19 @@ pub mod tests {
         };
         assert_eq!(last, Some(expected));
 
-        for command in [Command::Hold(5.0), Command::Release] {
-            view.tell(command);
-        }
-        view.interrupted(1);
-        view.interrupted(2);
-        assert!(tokio::time::timeout(moment, &mut serve).await.is_err());
-        let told = [
+        let wanted = [
             Command::Hold(5.0),
             Command::Release,
             Command::Stop,
             Command::StopNow,
         ];
-        assert_eq!(*leader.told.borrow(), told);
+        wanted.into_iter().for_each(|command| view.tell(command));
+        // The program does itself what a signal asks for.
+        view.interrupted();
+        assert!(tokio::time::timeout(moment, serve).await.is_err());
+        assert_eq!(*leader.told.borrow(), wanted);
         view.update(&mut app);
         assert_eq!(app.notice(), Some("No effect: nobody holds it."));
-        view.interrupted(3);
-        assert!(tokio::time::timeout(moment, serve).await.is_ok());
     }
 
     /// Let the leader be asked for that long.

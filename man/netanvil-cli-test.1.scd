@@ -124,6 +124,7 @@ The following rate-mode flags are documented in full in
 
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core: _auto_, _unlimited_ or a number.
+	_0_ is the same as _auto_.
 	Requests beyond the limit are not sent. They count as failed and as slow
 	for *--require*, as earlier requests had no answer in time.
 	_auto_ allows for as many as the rate and *--timeout* can produce, between
@@ -243,9 +244,9 @@ protocol than that of the target, unless it is given with its default value.
 *--dashboard*
 	Show the test on the whole terminal while it runs: whether the load is the one
 	that was asked for, which side has the trouble if it is not, down to the thread,
-	and the log. Keys can change the rate and stop the test. Ctrl-C then stops the
-	test with a result. The usual output comes afterwards. Without a terminal, there
-	is only that one. See *netanvil-dashboard*(7).
+	and the log. Keys can change the rate and stop the test. The usual output comes
+	afterwards. Without a terminal, there is only that one. See
+	*netanvil-dashboard*(7).
 
 *--api-port* _PORT_
 	Enable the HTTP control API on this port, on all interfaces. Allows
@@ -260,6 +261,9 @@ protocol than that of the target, unless it is given with its default value.
 	until the drain timeout. A second *POST /stop* ends it at once. If the
 	test has already come to its end by itself, the first one has no effect.
 	While the test waits, all changes are refused with status 409.
+
+	*PUT /targets* is refused with status 409 as well if a plugin would ignore
+	new targets. The guide to plugins says when.
 
 *--certs* _DIR_
 	Directory with the certificates for the control API. The default is the one
@@ -300,6 +304,16 @@ protocol than that of the target, unless it is given with its default value.
 	Record per-tick controller decisions to a JSONL file (adaptive mode
 	only). See *netanvil-rate-control*(7). If it cannot be written
 	completely, the command ends with status 1.
+
+# SIGNALS
+
+When it is interrupted with Ctrl-C or SIGTERM, *test* sends no more requests, waits
+for outstanding ones until *--drain-timeout* and prints the result. If the load has
+already ended by itself, it only goes on waiting, and the result is as if it had not
+been interrupted. A second time, it stops waiting and prints the result. A third time,
+or 2 seconds after the second one, it exits at once and without a result. It also does
+so the first time if it has not started to send requests yet. A shell sees status 130 or
+143, see *netanvil-cli*(1).
 
 # EXIT STATUS
 

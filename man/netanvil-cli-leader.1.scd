@@ -240,11 +240,12 @@ interval. The test then counts as failed: the command prints the result, with th
 state of each agent, and exits with status 1.
 
 When it is interrupted with Ctrl-C or SIGTERM, *leader* stops the agents, waits for
-outstanding requests until *--drain-timeout*, prints the result and exits with
-status 1. If the load has already ended by itself, it only goes on waiting, and the
-result is as if it had not been interrupted. A second time, it exits at once, but the
-agents still wait for these requests. *POST /stop* on an agent frees it earlier, but
-only the second one if the agent is waiting already, see *netanvil-cli-agent*(1).
+outstanding requests until *--drain-timeout* and prints the result. If the load has
+already ended by itself, it only goes on waiting, and the result is as if it had not
+been interrupted. A second time, the agents stop waiting as well, and it prints the
+result. A third time, or 2 seconds after the second one, it exits at once and without
+a result, for example because an agent does not answer. A shell sees status 130 or
+143, see *netanvil-cli*(1).
 
 Agents stop by themselves if the leader disappears: after the same time
 without contact (10.5 seconds by default), and then they wait for outstanding

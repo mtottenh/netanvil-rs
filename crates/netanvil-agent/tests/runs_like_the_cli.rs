@@ -704,6 +704,79 @@ fn control_requests_reach_the_running_test() {
     agent.finish();
 }
 
+/// Nobody would notice that the requests still go to the old ones.
+#[test]
+fn new_targets_that_would_have_no_effect_are_refused() {
+    let agent = Agent::start();
+    let http = recording::http();
+    let udp = recording::udp_echo();
+    let of_type = |plugin_type, source: String| {
+        Some(PluginConfig {
+            plugin_type,
+            source: source.into(),
+            limits: Default::default(),
+        })
+    };
+    let url = format!("http://{}/", http.addr);
+    let hybrid = format!(
+        "function configure() return {{ method = 'GET', url_patterns = {{
+            {{ pattern = '{url}', weight = 1 }} }} }} end"
+    );
+    let fixed = format!("function generate(ctx) return {{ url = '{url}' }} end");
+    let rhai = format!("fn generate(ctx) {{ #{{ url: \"{url}\" }} }}");
+    let own = format!(
+        "function generate(ctx) return {{ payload = 'x', target = '{}' }} end",
+        udp.addr
+    );
+    let without = "function generate(ctx) return { payload = 'x' } end";
+    let datagrams = || Some(ProtocolConfig::Udp(Default::default()));
+    let makes_urls = "makes the URLs itself and has no update_targets";
+    for (scheme, server, plugin, expected) in [
+        (
+            "http",
+            &http,
+            of_type(PluginType::Hybrid, hybrid),
+            Some("configure()"),
+        ),
+        ("http", &http, lua(&fixed), Some(makes_urls)),
+        (
+            "http",
+            &http,
+            of_type(PluginType::Rhai, rhai),
+            Some(makes_urls),
+        ),
+        ("http", &http, None, None),
+        (
+            "udp",
+            &udp,
+            lua(&own),
+            Some("without a target of their own"),
+        ),
+        ("udp", &udp, lua(without), None),
+    ] {
+        let protocol = datagrams().filter(|_| scheme == "udp");
+        let test = TestConfig {
+            duration: Duration::from_secs(300),
+            plugin,
+            ..config(scheme, server, protocol)
+        };
+        let before = server.requests().len();
+        assert_eq!(agent.start_test(&test).0, 200);
+        wait_until("a request arrives", || server.requests().len() > before);
+        let targets = json!({ "targets": [format!("{scheme}://{}", server.addr)] });
+        let (status, error) = agent.send("PUT", "/targets", &targets);
+        match expected {
+            Some(reason) => {
+                assert_eq!(status, 409, "{:?}", test.plugin);
+                assert!(error.contains(reason), "{error}");
+            }
+            None => assert_eq!(status, 200, "{:?}: {error}", test.plugin),
+        }
+        assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+        agent.finish();
+    }
+}
+
 /// Without waiting for the end of a control interval.
 #[test]
 fn a_running_test_changes_its_rate_at_once() {

@@ -664,6 +664,38 @@ async fn slow_replies_to_some_requests_are_told_from_lost_ones() {
     }
 }
 
+/// Over TCP, without the length in front of it.
+#[compio::test]
+async fn bodies_are_the_responses_that_count() {
+    let keep = || DnsConfig {
+        keep_response_bodies: true,
+        ..Default::default()
+    };
+    let is_answer = |r: &ExecutionResult, rcode: u8| {
+        let body = r.response_body.as_ref().unwrap();
+        body.len() == 29 && body[2..4] == [0x81, 0x80 | rcode] && body[12..].starts_with(b"\x07exa")
+    };
+    // A failure as well: the server said what is wrong.
+    for rcode in [0, 2] {
+        let r = run(keep(), &spec(serve(move |query| answer(query, rcode)))).await;
+        assert!(is_answer(&r, rcode), "{r:?}");
+        assert_eq!(r.error.is_some(), rcode == 2);
+        let r = run(keep(), &spec(serve_tcp(move |query| answer(query, rcode)))).await;
+        assert!(is_answer(&r, rcode), "{r:?}");
+    }
+    let r = run(DnsConfig::default(), &spec(serve(|query| answer(query, 0)))).await;
+    assert!(r.error.is_none() && r.response_body.is_none());
+
+    let r = run(keep(), &spec(serve_tcp(wrong_id))).await;
+    assert!(r.error.is_some() && r.response_body.is_none(), "{r:?}");
+    let without_tcp = DnsConfig {
+        tcp_fallback: false,
+        ..keep()
+    };
+    let r = run(without_tcp, &spec(serve(truncated))).await;
+    assert!(r.error.is_some() && r.response_body.is_none(), "{r:?}");
+}
+
 /// All that are due during a stall of the server wait for a socket. Those that wait
 /// longest have the highest latency, so they may not be missing.
 #[compio::test]

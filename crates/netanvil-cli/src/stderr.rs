@@ -4,7 +4,8 @@
 //! so can a pipe that nobody reads. Whoever writes there has to wait then, and that
 //! can be the thread that controls a test. Therefore stderr is opened a second time
 //! here, non-blocking, which others with the same terminal or pipe do not notice.
-//! What it does not take now is written later.
+//! What it does not take now is written later, but the program does not wait for that
+//! when a signal has asked it to end.
 //!
 //! While a view covers the terminal, everything is kept until it is gone.
 
@@ -31,6 +32,7 @@ pub struct Stderr {
     helper: OnceLock<Thread>,
     /// If the terminal was ever covered.
     keeper: OnceLock<Keeper>,
+    hurry: Hurry,
 }
 
 struct Waiting {
@@ -47,6 +49,10 @@ struct Waiting {
 /// More does not wait.
 const MOST: usize = 1 << 20;
 
+/// How often whoever waits for a reader looks for a signal. To be woken by its handler
+/// would take a file, and a program can be short of them.
+const LOOK: Duration = Duration::from_millis(50);
+
 impl Stderr {
     fn open() -> Self {
         Self::of(open_again(), is_own_terminal())
@@ -62,7 +68,18 @@ impl Stderr {
             }),
             helper: OnceLock::new(),
             keeper: OnceLock::new(),
+            hurry: Hurry {
+                is_on: AtomicBool::new(false),
+                patience: Duration::from_millis(100),
+                is_hopeless: AtomicBool::new(false),
+            },
         }
+    }
+
+    /// A signal has asked this program to end: from now on, do not wait for somebody who
+    /// reads nothing. Can be called by a signal handler.
+    pub fn hurry(&self) {
+        self.hurry.is_on.store(true, SeqCst);
     }
 
     /// Have a thread that writes what had to wait as soon as that is possible.
@@ -74,7 +91,9 @@ impl Stderr {
         let helper = std::thread::Builder::new().name("netanvil-stderr".into());
         let helper = helper.spawn(move || loop {
             std::thread::park();
-            self.flush();
+            while let Some(fd) = self.send() {
+                wait_for(fd, None);
+            }
         });
         if let Ok(helper) = helper {
             let _ = self.helper.set(helper.thread().clone());
@@ -107,7 +126,7 @@ impl Stderr {
     }
 
     fn write_now(&self, bytes: &[u8]) {
-        self.lock().write(bytes);
+        self.lock().write(bytes, &self.hurry);
         self.flush_later();
     }
 
@@ -122,26 +141,70 @@ impl Stderr {
         !self.lock().bytes.is_empty()
     }
 
-    /// Wait until everything is written, however long that takes.
+    /// Wait until the view is gone and everything is written, however long that takes, or
+    /// after a signal, until nobody reads.
     pub fn flush(&self) {
-        self.flush_until(None);
-    }
-
-    fn flush_until(&self, end: Option<Instant>) {
-        loop {
-            let fd = {
-                let mut waiting = self.lock();
-                waiting.send();
-                match &waiting.file {
-                    Some(file) if waiting.is_behind() => file.as_raw_fd(),
-                    _ => return,
-                }
-            };
-            let left = end.map(|end| end.saturating_duration_since(Instant::now()));
-            if left.is_some_and(|left| left.is_zero()) {
+        self.wait_for_terminal();
+        while let Some(fd) = self.send() {
+            if !self.hurry.wait_for_reader(fd) {
                 return;
             }
-            wait_for(fd, left);
+        }
+    }
+
+    /// Wait until the view is gone from the terminal, unless a signal is more important.
+    pub fn wait_for_terminal(&self) {
+        netanvil_dashboard::wait_until_gone(self.hurry.patience());
+    }
+
+    /// Give it what it takes now. Returns whom to wait for if that was not all.
+    fn send(&self) -> Option<RawFd> {
+        let mut waiting = self.lock();
+        waiting.send();
+        let file = waiting.file.as_ref().filter(|_| waiting.is_behind());
+        file.map(File::as_raw_fd)
+    }
+}
+
+/// Whether a signal has asked this program to end, and what that means for whoever waits
+/// for a reader.
+struct Hurry {
+    is_on: AtomicBool,
+    /// How long a reader may take nothing then.
+    patience: Duration,
+    /// One of them took nothing for that long. Then the others do not wait at all.
+    is_hopeless: AtomicBool,
+}
+
+impl Hurry {
+    /// `None` is as long as it takes.
+    fn patience(&self) -> Option<Duration> {
+        self.is_on.load(SeqCst).then_some(self.patience)
+    }
+
+    /// Wait until somebody has read something, or is gone. Returns false if that takes too
+    /// long.
+    fn wait_for_reader(&self, fd: RawFd) -> bool {
+        while !self.is_on.load(SeqCst) {
+            if wait_for(fd, Some(LOOK)) {
+                return true;
+            }
+        }
+        wait_for(fd, Some(self.patience))
+    }
+
+    /// For what cannot be opened again, such as a socket or the terminal of another user.
+    fn write_all(&self, bytes: &[u8]) {
+        // Whatever takes anything takes this much.
+        for part in bytes.chunks(libc::PIPE_BUF) {
+            let is_ready = match self.is_hopeless.load(SeqCst) {
+                true => wait_for(libc::STDERR_FILENO, Some(Duration::ZERO)),
+                false => self.wait_for_reader(libc::STDERR_FILENO),
+            };
+            self.is_hopeless.store(!is_ready, SeqCst);
+            if !is_ready || io::stderr().write_all(part).is_err() {
+                return;
+            }
         }
     }
 }
@@ -199,9 +262,16 @@ impl Stderr {
         let mut waiting = self.lock();
         keeper.is_covered.store(false, SeqCst);
         // However much there is, as warnings are among it.
-        waiting.add(&kept.take());
+        waiting.add(&kept.take(), &self.hurry);
         drop(waiting);
-        self.flush_until(Some(Instant::now() + patience));
+        let end = Instant::now() + patience;
+        while let Some(fd) = self.send() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            wait_for(fd, Some(left));
+        }
         self.flush_later();
     }
 }
@@ -285,21 +355,21 @@ impl Waiting {
         !self.bytes.is_empty() && !(self.is_own_terminal && netanvil_dashboard::is_shown())
     }
 
-    fn write(&mut self, bytes: &[u8]) {
+    fn write(&mut self, bytes: &[u8], hurry: &Hurry) {
         self.send();
         if !self.bytes.is_empty() && self.bytes.len() + bytes.len() > MOST {
             self.lost += 1;
             return;
         }
-        self.add(bytes);
+        self.add(bytes, hurry);
     }
 
-    fn add(&mut self, bytes: &[u8]) {
+    fn add(&mut self, bytes: &[u8], hurry: &Hurry) {
         if self.file.is_none() {
             if self.is_own_terminal {
-                netanvil_dashboard::wait_until_gone();
+                netanvil_dashboard::wait_until_gone(hurry.patience());
             }
-            let _ = io::stderr().write_all(bytes);
+            hurry.write_all(bytes);
             return;
         }
         self.bytes.extend_from_slice(bytes);
@@ -376,8 +446,8 @@ pub fn is_stdout() -> bool {
         .is_some_and(|(out, err)| out == err)
 }
 
-/// Wait until it takes something, or is gone, or the time is over.
-fn wait_for(fd: RawFd, time: Option<Duration>) {
+/// Wait until it takes something or is gone. Returns false if the time is over before.
+fn wait_for(fd: RawFd, time: Option<Duration>) -> bool {
     let mut wanted = libc::pollfd {
         fd,
         events: libc::POLLOUT,
@@ -386,6 +456,7 @@ fn wait_for(fd: RawFd, time: Option<Duration>) {
     let ms = time.map_or(-1, |time| time.as_micros().div_ceil(1_000) as i32);
     // SAFETY: the pointer is that of one valid entry.
     unsafe { libc::poll(&mut wanted, 1, ms) };
+    wanted.revents != 0
 }
 
 #[cfg(test)]
@@ -549,6 +620,48 @@ mod tests {
         }
         let first = kept().swap_remove(0);
         assert!(first.starts_with("(9000 lines"), "{first}");
+    }
+
+    /// Such as a pager that nobody scrolls.
+    #[test]
+    fn after_a_signal_nobody_waits_for_a_reader_who_takes_nothing() {
+        let (stderr, _reader) = pipe();
+        (0..5_000).for_each(|n| stderr.write(line(n).as_bytes()));
+        let (done, is_done) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // It begins before the signal, and the next one afterwards.
+                for _ in 0..2 {
+                    stderr.flush();
+                    done.send(()).unwrap();
+                }
+            });
+            let a_while = Duration::from_millis(200);
+            assert!(is_done.recv_timeout(a_while).is_err());
+            stderr.hurry();
+            for _ in 0..2 {
+                // If this hangs, so does the test, and says where.
+                is_done.recv().unwrap();
+            }
+        });
+        assert!(stderr.is_behind());
+    }
+
+    #[test]
+    fn after_a_signal_whoever_reads_gets_the_rest() {
+        let (mut stderr, mut reader) = pipe();
+        // Such a reader may be slow, too.
+        stderr.hurry.patience = Duration::from_secs(60);
+        stderr.hurry();
+        (0..5_000).for_each(|n| stderr.write(line(n).as_bytes()));
+        assert!(stderr.is_behind());
+        let expected: String = (0..5_000).map(line).collect();
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| read(&mut reader, expected.len()));
+            stderr.flush();
+            assert!(!stderr.is_behind());
+            assert!(read.join().unwrap() == expected);
+        });
     }
 
     #[test]

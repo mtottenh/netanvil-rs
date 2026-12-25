@@ -59,7 +59,7 @@ pub struct Hooks {
     start_gate: Option<flume::Receiver<Placement>>,
     send_permit: Option<SendPermit>,
     on_window: Option<netanvil_core::WindowCallback>,
-    on_drain: Option<Box<dyn FnOnce()>>,
+    on_drain: Vec<Box<dyn FnOnce()>>,
     on_layout: Option<netanvil_core::LayoutCallback>,
     workers_observer: Option<Box<dyn WorkersObserver>>,
     event_recorder: Option<EventRecorderFactory>,
@@ -82,9 +82,9 @@ impl Hooks {
         self
     }
 
-    /// The commands are only for somebody who looks at the test, and are no reason
-    /// to raise the automatic limit of requests in flight: that would change slow
-    /// tests. A rate that is held above the highest of the configuration can then
+    /// The commands only end the test, or are for somebody who looks at it. That is no
+    /// reason to raise the automatic limit of requests in flight, which would change
+    /// slow tests. A rate that is held above the highest of the configuration can then
     /// reach the limit.
     pub fn keep_in_flight_limit(mut self) -> Self {
         self.keep_in_flight_limit = true;
@@ -129,9 +129,9 @@ impl Hooks {
     }
 
     /// Called when no more requests are sent and the wait for outstanding ones
-    /// begins.
+    /// begins. There can be several.
     pub fn on_drain(mut self, callback: impl FnOnce() + 'static) -> Self {
-        self.on_drain = Some(Box::new(callback));
+        self.on_drain.push(Box::new(callback));
         self
     }
 

@@ -616,7 +616,9 @@ which `ExecutionResult::outcome()` derives in one place:
 
 All but `Success` are errors, and the last two are client errors.
 Each has a counter in `Counts`, which is what workers, nodes and results add up.
-`status` in an `ExecutionResult` is only passed on to scripts and the event log.
+`status` in an `ExecutionResult` is only passed on to scripts and the event log. What
+it is for each protocol is in [plugins.md](plugins.md#responses-of-each-protocol);
+TCP and UDP have none.
 
 ### Latency
 
@@ -829,7 +831,8 @@ Readers then return all batches before that and report an error at the end.
 
 ## Control API
 
-There are two axum-based HTTP servers:
+There are three HTTP servers (axum) with an API. They and the ports below are run by
+`netanvil-serve`, and all clients but those of the health port need a certificate:
 
 **Standalone control server** (`netanvil-api`) — started with `--api-port`
 during a local test. Exposes live metrics, mid-test rate changes, target/header updates, and signal
@@ -849,16 +852,29 @@ ends the test, not the agent. After a failure `GET /test/result` returns 404 wit
 the reason. An agent gives no verdict, so the `notes` of one, such as that somebody
 held the rate, are part of the result there.
 
+**Leader daemon** (`netanvil-distributed`) — started with `netanvil-cli leader-server`.
+Queues tests, runs them on agents and stores the results. Its API is about many
+tests, so its paths have the ID of one (`/tests/{id}/hold`), and there are no
+endpoints for targets and headers.
+
+Besides, there can be ports with less on them:
+
+- *metrics* (`--metrics-port` of `agent`, `leader` and `leader-server`): only
+  `GET /metrics/prometheus` and the like, so that whoever scrapes them needs no
+  access to the API. `leader` has no other port.
+- *health* (`--health-listen` of `agent` and `leader-server`): only `GET /health`, over
+  plain HTTP and for everybody, for load balancers and Kubernetes.
+
 The endpoints for a running test are written once, in `netanvil_api::control`. Each
-server only says which test they are about (`trait Controls`), so they behave the
-same in both:
+server of a single test only says which one they are about (`trait Controls`), so they
+behave the same at a local test and at an agent:
 
 | Endpoint | Effect |
 |----------|--------|
 | `GET /metrics`, `GET /metrics/prometheus`, `GET /status` | The latest numbers, also when no test runs. The state of a test is `running` from the start, `draining` while it waits for its last requests, then `completed`. An agent that prepares a test shows `starting`, and one without a test an empty state |
 | `PUT /hold`, `DELETE /hold` | Hold the rate, and return to the controller. 0 pauses the load. `PUT /rate` is an older name of `PUT /hold` |
 | `GET /controller`, `PUT /controller` | Look at the rate controller, or change its parameters |
-| `PUT /targets`, `PUT /headers` | Replace all of them |
+| `PUT /targets`, `PUT /headers` | Replace all of them. 409 if the generators of the test would ignore new targets, which `RequestGenerator::target_changes` says before the test starts; 400 for headers if the protocol has none |
 | `PUT /signal` | Give the controller an external signal |
 | `POST /stop` | End the test |
 
@@ -1288,7 +1304,10 @@ This is also how long an agent goes on if its leader is gone: 10.5 seconds with 
 default interval, and after that it waits for outstanding requests until the drain
 timeout. A leader therefore does not leave at once when it is interrupted. It
 cancels the test, waits for the agents and prints the result, or stores it if it is
-a daemon. A second signal ends it without waiting, and the agents by their lease. A
+a daemon. A second signal ends the daemon without waiting, and the agents by their
+lease. `leader` first tells the agents not to wait for requests in flight any longer,
+and leaves 2 seconds later. Then it ends itself with the same signal, as `test` does,
+for the shell to see it. Nothing on that way waits for a reader of the log. A
 daemon that was killed also stops them when it is back, before its next test.
 
 **Changes of the rate.** A rate controller with a schedule says in how much time its
@@ -1536,11 +1555,10 @@ When the engine counts these requests, `Connections` can go.
 The coordinator, the workers and the timer thread never wait for the view, and the
 view never waits for the terminal.
 
-- **One thread** (`netanvil-view`) takes in what is new, draws, reads the keys and
-  handles the signals. It gives up any priority that it inherits, takes nice 19, and
-  runs on the CPU of the coordinator, or else on any that belongs to no worker and not
-  to the timer thread. It draws at most four times a second, unless somebody presses
-  keys.
+- **One thread** (`netanvil-view`) takes in what is new, draws and reads the keys. It
+  gives up any priority that it inherits, takes nice 19, and runs on the CPU of the
+  coordinator, or else on any that belongs to no worker and not to the timer thread. It
+  draws at most four times a second, unless somebody presses keys.
 - **Handing over** is a `try_send` into a channel with 64 places. If the view gets no
   CPU for so long, it says how many intervals are missing. No lock is shared that the
   test would have to wait for.
@@ -1554,14 +1572,19 @@ view never waits for the terminal.
 - **Whatever ends the view** restores the terminal: the end of the test, a panic in
   any thread, a signal, Ctrl-Z. `terminal::restore` also works in a signal handler. If
   the terminal takes nothing just then, it gets the rest as soon as it does.
+- **Ctrl-C** is only a key as long as the view reads it, so the view sends the signal
+  itself, like the terminal to this program and the script that runs it. What stops a
+  test is the same with and without the view (`Interrupts` in the CLI), and only tells
+  the view (`netanvil_dashboard::received`).
 - **A channel for commands** usually makes the engine allow more requests in flight,
-  because somebody can raise the rate. For the view it does not
-  (`TestOptions::keep_in_flight_limit`), or some tests would change just because
-  somebody looks.
+  because somebody can raise the rate. For the view it does not, nor for signals, which
+  only stop a test (`TestOptions::keep_in_flight_limit`). Otherwise some tests would
+  change just because somebody looks.
 
 Without the option, two things remain, because the usual output must not hold up the
 coordinator either when the terminal takes nothing, as after Ctrl-S: stderr is opened
-a second time, and a sleeping thread writes later what had to wait.
+a second time, and a sleeping thread writes later what had to wait. The program ends when
+all of it is written. But after a signal it does not wait for a reader who takes nothing.
 
 ### With agents
 

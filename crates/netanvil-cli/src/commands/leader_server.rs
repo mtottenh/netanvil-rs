@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Context};
 
 use netanvil_distributed::{
     LeaderApiState, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue,
@@ -12,6 +12,7 @@ use netanvil_types::{MetricsSource, SubmissionPolicy};
 
 use crate::access::{self, ApiFiles, Certificates, ClusterFiles, Exposure};
 use crate::commands::signals::Signals;
+use crate::output::Failure;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -29,16 +30,20 @@ pub fn run(
     external_metrics: Option<MetricsSource>,
     // For whoever watches a test.
     log: Option<Arc<Log>>,
-) -> Result<()> {
-    let (artifact_dir, health_listen) = (exposure.artifact_dir()?, exposure.health_listen);
-    access::refuse_tokens(&[
-        access::AGENT_TOKEN,
-        access::API_TOKEN,
-        access::METRICS_TOKEN,
-    ])?;
-    let certificates = Certificates::new(certs)?;
-    let access = certificates.leader_api(api_files, exposure)?;
-    let credentials = certificates.leader(files)?;
+) -> Result<(), Failure> {
+    let health_listen = exposure.health_listen;
+    let settings = || {
+        let artifact_dir = exposure.artifact_dir()?;
+        access::refuse_tokens(&[
+            access::AGENT_TOKEN,
+            access::API_TOKEN,
+            access::METRICS_TOKEN,
+        ])?;
+        let certificates = Certificates::new(certs)?;
+        let access = certificates.leader_api(api_files, exposure)?;
+        anyhow::Ok((artifact_dir, access, certificates.leader(files)?))
+    };
+    let (artifact_dir, access, credentials) = settings().map_err(Failure::usage)?;
 
     tracing::info!(
         listen = %listen,
@@ -62,9 +67,13 @@ pub fn run(
             port.with_context(|| format!("cannot listen on --health-listen {addr}"))
         })
         .transpose()?;
-    tracing::info!(addr = %api.local_addr()?, "leader API listening");
+    let api_addr = api.local_addr().context("no address for the API")?;
+    tracing::info!(addr = %api_addr, "leader API listening");
     if let Some(port) = &health {
-        tracing::info!(addr = %port.local_addr()?, "health listening");
+        let addr = port
+            .local_addr()
+            .context("no address for the health port")?;
+        tracing::info!(%addr, "health listening");
     }
 
     // Open result store.
@@ -118,7 +127,7 @@ pub fn run(
         .build()
         .context("failed to create tokio runtime")?;
 
-    rt.block_on(async move {
+    let ended = rt.block_on(async move {
         let mut signals = Signals::new()?;
         // Ends when it is shut down.
         let scheduler = queue.run_scheduler(queue_config);
@@ -154,5 +163,6 @@ pub fn run(
             result = health => result.context("health port failed"),
             _ = interrupted => Err(anyhow!("interrupted; the agents may still be busy for a while")),
         }
-    })
+    });
+    Ok(ended?)
 }

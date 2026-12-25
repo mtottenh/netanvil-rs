@@ -11,7 +11,7 @@ mod made_up;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
-use made_up::live::{Event, Live};
+use made_up::live::{handle, Event, Live};
 use made_up::{MadeUp, TESTS};
 use netanvil_dashboard::{view, Action, CtrlC, Dashboard, Key, Look, Setup};
 use ratatui::buffer::Buffer;
@@ -66,11 +66,12 @@ fn show(which: &str) -> Result<(), String> {
     let setup = Setup {
         about: test.test.about(),
         look: Look::detect(),
-        ctrl_c: CtrlC::Count(2),
+        ctrl_c: CtrlC::Interrupt,
         ends: Vec::new(),
         on_panic: Box::new(|_| {}),
     };
     let view = Dashboard::start(setup, test)?;
+    handle(libc::SIGINT);
     for event in happens {
         let is_over = matches!(event, Event::Over | Event::Left);
         if is_over || event == Event::Interrupted(2) {

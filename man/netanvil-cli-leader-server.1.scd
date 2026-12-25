@@ -240,8 +240,9 @@ The daemon has a REST-style API on *--listen*:
   and answers.
 
 A request that is refused is answered with _{"ok": false, "error": "..."}_. The status
-is 400 if the path, the query or the body is wrong, 403 if the certificate is not for this, 404 if there is no
-such test, and 409 if it is not running or sends no more requests.
+is 400 if the path, the query or the body is wrong, 403 if the certificate is not for
+this, 404 if there is no such test, and 409 if it is not running or sends no more
+requests.
 
 # FIELDS OF A TEST
 

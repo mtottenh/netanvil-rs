@@ -25,7 +25,7 @@ use crate::tls::{
     is_of_another_ca, provider, unix_time, Clients, Own, OwnContent, Servers, Trust, TrustContent,
     Validity, LOCK,
 };
-use crate::{Error, Files, Fingerprint, Lifetime, List};
+use crate::{Dir, Error, Files, Fingerprint, Lifetime, List, Places};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -551,9 +551,19 @@ impl Files {
     /// For a service of this kind. Nobody can talk to it without a certificate of a
     /// CA that it trusts. What such a client may do is not decided here.
     pub fn server(&self, kind: Kind, clock: Clock) -> Result<Arc<ServerFiles>, Error> {
+        self.server_beside(kind, clock, Places::usual())
+    }
+
+    /// The same on a machine that has other certificates in these directories.
+    pub(crate) fn server_beside(
+        &self,
+        kind: Kind,
+        clock: Clock,
+        others: Vec<Dir>,
+    ) -> Result<Arc<ServerFiles>, Error> {
         // What a client has to be depends on what it wants.
         let live = Live::start(self, kind, kind, clock)?;
-        Ok(Arc::new(ServerFiles(live)))
+        Ok(Arc::new(ServerFiles { live, others }))
     }
 
     /// For a client of this kind. It only talks to services of the kind `server` with a
@@ -573,7 +583,11 @@ impl Files {
 const HAS_CIPHERS: &str = "the provider has ciphers for the usual versions of TLS";
 
 /// The files of a service while it runs.
-pub struct ServerFiles(Live<ServerSide>);
+pub struct ServerFiles {
+    live: Live<ServerSide>,
+    /// Where else this machine can have keys.
+    others: Vec<Dir>,
+}
 
 struct ServerSide {
     config: Arc<ServerConfig>,
@@ -610,13 +624,13 @@ impl Side for ServerSide {
 impl ServerFiles {
     /// See [`ClientFiles::refresh`].
     pub fn refresh(&self) -> Vec<Notice> {
-        self.0.refresh()
+        self.live.refresh()
     }
 
     /// The same as [`take_lists`](ServerTls::take_lists). Returns what people should
     /// know now.
     pub fn take(&self, lists: &str) -> Result<Vec<Notice>, String> {
-        let mut notices = self.0.take(lists)?;
+        let mut notices = self.live.take(lists)?;
         if !notices.is_empty() {
             notices.extend(self.refresh());
         }
@@ -631,35 +645,55 @@ impl ServerFiles {
 
 impl ServerTls for ServerFiles {
     fn kind(&self) -> Kind {
-        self.0.kind
+        self.live.kind
     }
 
     fn config(&self) -> Arc<ServerConfig> {
-        self.0.side().config.clone()
+        self.live.side().config.clone()
     }
 
     fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), String> {
         let (certificate, others) = certificates
             .split_first()
             .ok_or("a client certificate is required")?;
-        let is_fresh = self.0.is_kept_fresh();
+        let is_fresh = self.live.is_kept_fresh();
         is_fresh.map_err(|why| format!("this {} {why}", self.kind()))?;
-        let now = unix_time(self.0.clock.now())?;
-        let clients = self.0.side().clients.clone();
+        let now = unix_time(self.live.clock.now())?;
+        let clients = self.live.side().clients.clone();
         let checked = clients.verify_client_cert(certificate, others, now);
         checked.map(drop).map_err(|e| what_has_changed(&e))
     }
 
     fn until(&self) -> SystemTime {
-        self.0.side().until
+        self.live.side().until
     }
 
     fn revocation_lists(&self) -> Vec<RevocationList> {
-        self.0.side().trust.newest_lists()
+        self.live.side().trust.newest_lists()
     }
 
     fn take_lists(&self, lists: &str) -> Result<(), String> {
         self.take(lists).map(log)
+    }
+
+    fn may_run_code(&self) -> Result<(), String> {
+        let files = &self.live.files;
+        let own = [&files.trusted, &files.certificate, &files.key];
+        let own = own.map(|path| Dir::at(files::above(path).into()));
+        for dir in own.iter().chain(&self.others) {
+            let found = dir.key_to_other_machines();
+            let found = found.map_err(|e| format!("cannot look for keys beside this one: {e}"));
+            if let Some(key) = found? {
+                return Err(format!(
+                    "this {} runs no plugins, because it can read {}: whoever broke out of a \
+                     plugin could control other machines with that key. Let it run as a user \
+                     who cannot read that, see AN AGENT BESIDE A LEADER in netanvil-cli-certs(1)",
+                    self.kind(),
+                    key.display()
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -854,9 +888,10 @@ fn keep_fresh<T: Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
 
     use super::*;
-    use crate::{Ca, Dir, Scope};
+    use crate::{Ca, Scope};
 
     /// The machine with the CA of a cluster, which is also an agent and a leader of it.
     fn cluster(tmp: &tempfile::TempDir, name: &str) -> Dir {
@@ -878,18 +913,48 @@ mod tests {
         fs::write(ours.revoked(), of_ca(&ours) + &of_ca(&other)).unwrap();
         let clock = Clock::new(SystemTime::now);
         let agent = ours.files(Kind::Agent);
-        let agent = agent.server(Kind::Agent, clock).unwrap();
+        let agent = agent.server_beside(Kind::Agent, clock, vec![]).unwrap();
 
         let revoke = |dir: &Dir| {
             let ca = dir.ca().unwrap();
             let serial = Serial::from_bytes(&[1; 20]);
             dir.revoke(&ca, &[serial], SystemTime::now()).unwrap()
         };
-        let mut in_use = Trust::clone(&agent.0.side().trust);
+        let mut in_use = Trust::clone(&agent.live.side().trust);
         assert_eq!(in_use.take(&revoke(&other)), Ok(true));
         revoke(&ours);
-        assert!(agent.0.store(&in_use).unwrap());
+        assert!(agent.live.store(&in_use).unwrap());
         let newest = of_ca(&ours) + &of_ca(&other);
         assert_eq!(fs::read_to_string(ours.revoked()).unwrap(), newest);
+    }
+
+    /// Its own files can be in several directories.
+    #[test]
+    fn a_service_looks_for_keys_beside_each_of_its_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cluster = cluster(&tmp, "cluster");
+        let usual = cluster.files(Kind::Agent);
+        let elsewhere = |path: PathBuf, dir: &str| {
+            let dir = tmp.path().join(dir);
+            fs::create_dir(&dir).unwrap();
+            let copy = dir.join(path.file_name().unwrap());
+            fs::copy(path, &copy).unwrap();
+            copy
+        };
+        let files = Files {
+            trusted: elsewhere(usual.trusted, "a"),
+            certificate: elsewhere(usual.certificate, "b"),
+            key: elsewhere(usual.key, "c"),
+        };
+        let clock = Clock::new(SystemTime::now);
+        let agent = files.server_beside(Kind::Agent, clock, vec![]).unwrap();
+        for dir in ["a", "b", "c"] {
+            assert_eq!(agent.may_run_code(), Ok(()));
+            let key = tmp.path().join(dir).join("leader.key");
+            fs::copy(cluster.key(Kind::Leader), &key).unwrap();
+            let why = agent.may_run_code().unwrap_err();
+            assert!(why.contains(key.to_str().unwrap()), "{why}");
+            fs::remove_file(key).unwrap();
+        }
     }
 }

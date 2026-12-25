@@ -69,8 +69,14 @@ impl Machine {
     }
 
     pub fn server(&self, kind: Kind) -> Arc<ServerFiles> {
+        self.server_beside(kind, &[])
+    }
+
+    /// The same if there are other certificates in these directories.
+    pub fn server_beside(&self, kind: Kind, others: &[&Dir]) -> Arc<ServerFiles> {
         let files = self.dir.files(kind);
-        files.server(kind, self.clock()).unwrap()
+        let others = others.iter().copied().cloned().collect();
+        files.server_beside(kind, self.clock(), others).unwrap()
     }
 
     /// Let the CA of this machine take back the certificate of this kind. Whoever uses

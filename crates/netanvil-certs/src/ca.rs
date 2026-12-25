@@ -38,7 +38,7 @@ pub enum Scope {
 }
 
 impl Scope {
-    fn limits(self) -> Option<NameConstraints> {
+    pub(crate) fn limits(self) -> Option<NameConstraints> {
         match self {
             Self::Cluster => None,
             Self::ThisMachine => Some(NameConstraints {

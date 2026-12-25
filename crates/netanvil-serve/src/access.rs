@@ -87,6 +87,10 @@ pub trait ServerTls: Send + Sync {
     /// the service trusts has signed them. Older ones than the present change nothing, and
     /// neither do those of other CAs. It does not matter who has brought them.
     fn take_lists(&self, lists: &str) -> Result<(), String>;
+
+    /// Whether the service may run code of its clients. An error says why not: if that
+    /// code broke out, it would find something that is worth more than the service.
+    fn may_run_code(&self) -> Result<(), String>;
 }
 
 /// The newest list of revoked certificates of a CA that somebody trusts. Two of them are

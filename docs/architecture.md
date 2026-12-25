@@ -814,6 +814,7 @@ build without it.
 | Somebody who may do everything at a leader (`operator`) | Run plugins on all agents, control every test | Trusted with that. The leader records what they do |
 | Somebody who listens on the network | Read and repeat what is sent | Everything is encrypted, and each connection proves anew who is there |
 | An agent that was taken over | Answer the leader with anything, use the credentials for the target in the tests that it gets | Size limits, no redirects. Its certificate is of no use as a client, so it can control nobody, and it cannot report in the name of another agent |
+| A plugin that got out of its limits | What the agent can do | An agent runs no plugins if it can read a key that is good for other machines |
 | Another user of the leader's machine | Read files | Stored tests, which can contain credentials for the target, are only for the user who runs the leader. A key that others can read is refused |
 
 Not covered: what other programs of the same user do, as they can read its keys. What
@@ -1000,6 +1001,15 @@ the last one whose results it has removed (`complete-since` in its directory). F
 before, like `netanvil-cli leader`, which stores nothing, it can only say that the address is
 another one than its own now. This finds somebody who does not hide, and proves nothing: an
 agent only knows its last use, and only since it was started.
+
+**Keys beside plugins.** The sandbox of plugins limits what they can do, but it is one line of
+defence. A key that is good for every machine should not be behind it alone. So before a
+test with a plugin, the agent tries to open the keys of leaders, operators and CAs in all
+usual directories (`ServerTls::may_run_code`), and refuses the plugin if it can. It does not
+ask who owns them, as only the result counts, so an agent that runs as root is always
+refused there. If all CAs beside a key can only vouch for this machine, which their
+name constraints say, then the key is no use elsewhere, and a try-out can run everything as one
+user.
 
 **Making certificates.** `netanvil-cli certs` (crate `netanvil-certs`) keeps a CA on
 one machine. Every other machine makes its own key and sends a request, so that no

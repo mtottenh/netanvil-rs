@@ -410,6 +410,9 @@ impl Agent {
     fn check(&self, config: &TestConfig) -> Result<(), StartError> {
         config.validate()?;
         self.policy.check(config)?;
+        if config.plugin.is_some() {
+            self.tls.may_run_code().map_err(StartError::Rejected)?;
+        }
         Ok(())
     }
 

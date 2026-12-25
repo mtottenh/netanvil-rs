@@ -140,6 +140,10 @@ is time for the next one: `netanvil-cli certs renew leader` begins with the same
 again. `certs revoke` takes one away before it ends, and leaders tell their agents.
 netanvil-cli-certs(1) has the details.
 
+Agents run the plugins of others. So an agent that can read the key of a leader takes no
+plugins: on a machine with both, let them run as two users. For the try-out above, that is
+not necessary, because its keys are of no use for other machines.
+
 | Kind | Who has it | What it is good for |
 |---|---|---|
 | `agent`, `server` | An agent, and the API of a leader or a test | Clients know that they talk to the right machine |

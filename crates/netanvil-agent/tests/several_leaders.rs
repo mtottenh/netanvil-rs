@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing::Machine;
-use netanvil_certs::{ClientFiles, ServerFiles};
+use netanvil_certs::{Ca, ClientFiles, Dir, Places, Scope, ServerFiles};
 use netanvil_proto::cluster::*;
-use netanvil_serve::{Access, ClientTls, Kind, Port, Serial};
+use netanvil_serve::{Access, ClientTls, Kind, Port, Serial, ServerTls};
 use netanvil_test_servers::recording;
-use netanvil_types::{Placement, RateConfig, TestConfig};
+use netanvil_types::{Placement, PluginConfig, PluginType, RateConfig, TestConfig};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
@@ -150,6 +150,18 @@ fn config(target: &str) -> TestConfig {
     }
 }
 
+fn with_plugin(target: &str) -> TestConfig {
+    let source = "function generate() return { method = 'GET', url = 'http://127.0.0.1:1/' } end";
+    TestConfig {
+        plugin: Some(PluginConfig {
+            plugin_type: PluginType::Lua,
+            source: source.into(),
+            limits: Default::default(),
+        }),
+        ..config(target)
+    }
+}
+
 /// The list comes from the other leader, while the test of the first one runs. Whose
 /// certificate is on it cannot control anything any more, and so its test ends.
 #[test]
@@ -271,4 +283,65 @@ fn an_agent_tells_who_has_used_it_before() {
     first.send::<Value>("/test/start", &config).unwrap();
     let used = second.info().last_use.unwrap();
     is_by(&used, &first, "first", None);
+}
+
+fn cluster(tmp: &tempfile::TempDir) -> Dir {
+    let places = Places::new(Some(tmp.path().join("cluster"))).unwrap();
+    let dir = places.for_new_files().unwrap();
+    let now = std::time::SystemTime::now();
+    let ca = Ca::new(Scope::Cluster, now).unwrap();
+    dir.init(&ca, &[Kind::Leader], now).unwrap();
+    dir
+}
+
+/// Plugins are code of somebody else. If one got out of its limits, it should not find
+/// a key that controls every agent.
+#[test]
+fn an_agent_beside_a_leader_runs_no_plugins() {
+    let machine = Machine::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let cluster = cluster(&tmp);
+    let agent = start_agent(machine.server_beside(Kind::Agent, &[&cluster]));
+    let leader = Leader::new(&machine, "leader1", &agent);
+    let [plain, plugin] = [config, with_plugin].map(|config| config("127.0.0.1:1"));
+    for key in [cluster.of_ca().join("ca.key"), cluster.key(Kind::Leader)] {
+        let by_hand = leader.send::<Value>("/test/start", &plugin).map(drop);
+        let of_leader = leader.prepare("t", &plugin).map(drop);
+        for refused in [by_hand, of_leader] {
+            let error = refused.unwrap_err();
+            assert!(error.contains("runs no plugins"), "{error}");
+            assert!(error.contains("AN AGENT BESIDE A LEADER"), "{error}");
+        }
+        assert_eq!(leader.info().last_use, None);
+        fs::remove_file(key).unwrap();
+    }
+    // The keys of the try-out are of no use for others, and they are all there.
+    assert!(machine.dir().key(Kind::Leader).exists());
+    assert_eq!(leader.prepare("plugin", &plugin), Ok(None));
+    leader.stop("plugin");
+
+    fs::write(cluster.key(Kind::Leader), "").unwrap();
+    assert!(leader.prepare("plugin2", &plugin).is_err());
+    // Other tests are only numbers and addresses.
+    assert!(leader.prepare("plain", &plain).is_ok());
+    leader.stop("plain");
+}
+
+/// Each time, as a key can come later.
+#[test]
+fn a_service_looks_for_keys_whenever_there_is_a_plugin() {
+    let machine = Machine::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let cluster = cluster(&tmp);
+    let agent = machine.server_beside(Kind::Agent, &[&cluster]);
+    let key = cluster.key(Kind::Leader);
+    fs::remove_file(cluster.of_ca().join("ca.key")).unwrap();
+    let content = fs::read(&key).unwrap();
+    for _ in 0..2 {
+        let why = agent.may_run_code().unwrap_err();
+        assert!(why.contains(key.to_str().unwrap()), "{why}");
+        fs::remove_file(&key).unwrap();
+        assert_eq!(agent.may_run_code(), Ok(()));
+        fs::write(&key, &content).unwrap();
+    }
 }

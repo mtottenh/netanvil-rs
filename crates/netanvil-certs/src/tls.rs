@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use netanvil_serve::{timestamp, Kind, Mark, RevocationList, Serial, Usage};
+use rcgen::CertificateParams;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::CryptoProvider;
@@ -29,7 +30,7 @@ use crate::certificate::{
 };
 use crate::files::{self, Rule};
 use crate::keys::{has_passphrase, to_pem};
-use crate::{Address, Details, Error, Fingerprint, List};
+use crate::{Address, Details, Error, Fingerprint, List, Scope};
 
 /// The name of the file with the lists of revoked certificates.
 pub(crate) const LISTS: &str = "crl.pem";
@@ -338,6 +339,13 @@ impl TrustedCa {
     /// When its certificate ends, and with it all that it has signed.
     pub fn until(&self) -> SystemTime {
         self.validity.until
+    }
+
+    /// Whether it can only vouch for servers on this machine.
+    pub(crate) fn is_for_this_machine(&self) -> bool {
+        // Whatever cannot be read does not say so.
+        let params = CertificateParams::from_ca_cert_der(&self.der);
+        params.is_ok_and(|params| params.name_constraints == Scope::ThisMachine.limits())
     }
 
     /// The newest list that it has signed. Without one, nobody knows whether it has

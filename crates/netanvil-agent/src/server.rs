@@ -60,6 +60,10 @@ impl AgentServer {
         let id = NodeId(node_id.unwrap_or_else(|| default_id(addr.port())));
         id.check()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        if let Err(why) = tls.may_run_code() {
+            // Whoever sets this up should not learn that from a test.
+            tracing::warn!("{why}");
+        }
         let agent = Agent::new(id, addr.to_string(), cores, AGENT_START_TIMEOUT, tls);
         Ok(Self {
             service,

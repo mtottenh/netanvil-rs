@@ -176,6 +176,10 @@ impl ServerTls for Tls {
     fn take_lists(&self, _: &str) -> Result<(), String> {
         unimplemented!()
     }
+
+    fn may_run_code(&self) -> Result<(), String> {
+        unimplemented!()
+    }
 }
 
 fn access() -> Access {

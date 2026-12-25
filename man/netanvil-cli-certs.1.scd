@@ -277,6 +277,34 @@ key of a server got into wrong hands, give the service another address as well.
 If the key of the CA itself got into wrong hands, no list helps. Make a new CA and new
 certificates for all machines.
 
+# AN AGENT BESIDE A LEADER
+
+Agents run the code of plugins. If a plugin ever got out of its limits, it could read
+whatever the agent can read. So an agent refuses every test with a plugin as long as it
+can read one of these keys, which are good for all machines, and names the file:
+
+- the key of a leader or an operator: _leader.key_, _operator.key_, and those that are not used
+  yet or not any more, such as _leader.new.key_ and _leader.key.old_
+- the key of the CA, _ca/ca.key_
+
+It looks for them in the directory of its own files, in that of _NETANVIL_CERTS_, in
+_~/.config/netanvil_ and in _/etc/netanvil_, each time that it gets a plugin. *It does not
+find keys in other places.* Those are up to you. Tests without a plugin run all the same.
+
+If both have to be on one machine, let the agent run as another user than the leader, with a
+directory of its own, and keep that of the leader closed for it:
+
+	netanvil-cli agent --certs /var/lib/netanvil-agent/certs
+
+	netanvil-cli leader-server --workers localhost:9090 --certs /var/lib/netanvil-leader/certs
+
+An agent that runs as root can read every key, so there it never runs a plugin beside one.
+
+A try-out (*init* without *--cluster*) has all keys in one directory, and plugins run
+there. Its keys are of no use for other machines, as its CA can only vouch for servers on
+the machine itself. The agent looks at what the CAs in the _ca.crt_ beside a key can sign,
+and all of them have to be of this kind.
+
 # FILES
 
 All of these are in the directory of *--certs*:

@@ -121,6 +121,19 @@ pub fn read(path: &Path, rule: Rule) -> Result<Vec<u8>, Error> {
     read_all(file, path)
 }
 
+/// Whether this process gets the content of a file, whoever may read it besides.
+pub(crate) fn is_open_to_us(path: &Path) -> Result<bool, Error> {
+    let open = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path);
+    match open {
+        Ok(_) => Ok(true),
+        Err(e) if is_missing(&e) || e.kind() == io::ErrorKind::PermissionDenied => Ok(false),
+        Err(e) => Err(Error::io(path)(e)),
+    }
+}
+
 /// The content of a file from anybody. Nothing in it may be believed.
 pub(crate) fn read_untrusted(path: &Path) -> Result<Vec<u8>, Error> {
     read_all(File::open(path).map_err(Error::io(path))?, path)

@@ -533,6 +533,7 @@ impl StallDetector {
 pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo {
     let requests = metrics.total_requests();
     let mean = |sum: u64| sum.checked_div(requests).unwrap_or(0);
+    let service = metrics.service_time_histogram();
 
     let mut info = SaturationInfo {
         backpressure_drops: load.dropped,
@@ -550,8 +551,7 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
         connection_wait_max_ns: metrics.connection_waits().max_ns,
         connection_wait_ratio: ratio(metrics.connection_waits().longer_than_service, requests),
         service_time_usual_ns: load.usual_service_ns,
-        service_time_mean_ns: (metrics.service_time_histogram().len() > 0)
-            .then(|| metrics.service_time_histogram().mean() as u64),
+        service_time_mean_ns: (!service.is_empty()).then(|| service.mean() as u64),
         handout_lead_mean_ns: metrics.handout_lead_sum_ns().checked_div(requests),
         spin_ratio: metrics.spin_ratio(),
         rate_achievement: 1.0,

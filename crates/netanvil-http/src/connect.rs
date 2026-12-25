@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use compio::net::TcpStream;
-use netanvil_net::ConnectOptions;
+use netanvil_net::{BufferCache, ConnectOptions};
 use netanvil_types::config::{DnsMode, HttpVersion};
 use netanvil_types::ExecutionError;
 use rustls::pki_types::ServerName;
@@ -18,7 +18,7 @@ use crate::config::HttpConfig;
 use crate::observed::{ObserveConfig, Observer};
 use crate::progress::Progress;
 use crate::resolve::Resolver;
-use crate::stream::{HttpStream, SocketIo, SocketReader};
+use crate::stream::{HttpStream, SocketIo, SocketReader, MAX_PENDING_WRITE};
 use crate::tasks::{Sockets, Tasks};
 use crate::throttle::{self, MaybeThrottled, ThrottledStream};
 use crate::{error, tls};
@@ -41,6 +41,7 @@ pub(crate) struct Connector {
     observe: Option<ObserveConfig>,
     resolver: Resolver,
     sockets: Rc<Sockets>,
+    write_buffers: Rc<BufferCache>,
 }
 
 impl Connector {
@@ -55,6 +56,7 @@ impl Connector {
             tls: tls.map_or_else(OnceCell::new, OnceCell::from),
             observe,
             sockets: tasks.sockets(),
+            write_buffers: Rc::new(BufferCache::new(MAX_PENDING_WRITE)),
             resolver: Resolver::new(tasks),
         }
     }
@@ -150,9 +152,6 @@ impl Connector {
     /// Connect to the first address that accepts.
     async fn connect_any(&self, addrs: &[SocketAddr]) -> Result<TcpStream, ExecutionError> {
         let options = ConnectOptions {
-            // With Nagle's algorithm, the end of a request body could wait up to
-            // 40 ms for the server to acknowledge the part before it.
-            nodelay: Some(true),
             max_segment: self.config.bandwidth_bps.map(|_| throttle::MAX_SEGMENT),
             ..Default::default()
         };
@@ -193,6 +192,7 @@ impl Connector {
             SocketReader::new(stream, observer),
             writer,
             self.sockets.clone(),
+            self.write_buffers.clone(),
         )
     }
 

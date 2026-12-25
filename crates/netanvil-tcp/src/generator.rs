@@ -6,7 +6,7 @@ use bytes::Bytes;
 use netanvil_sampling::{SampleOutput, Sampler};
 use netanvil_types::distribution::ValueDistribution;
 use netanvil_types::target::Targets;
-use netanvil_types::{GenerateError, RequestContext, RequestGenerator};
+use netanvil_types::{GenerateError, RequestContext, RequestGenerator, TcpProtocolConfig};
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
 
@@ -48,7 +48,7 @@ impl SimpleTcpGenerator {
             payload: payload.into(),
             framing,
             expect_response,
-            response_max_bytes: 65536,
+            response_max_bytes: TcpProtocolConfig::default().max_response_bytes,
             mode: TcpTestMode::Echo,
             request_size_sampler: sampler(&ValueDistribution::Fixed(0)),
             response_size_sampler: sampler(&ValueDistribution::Fixed(0)),
@@ -59,6 +59,7 @@ impl SimpleTcpGenerator {
         }
     }
 
+    /// Set the size from which on responses are an error, if the server decides it.
     pub fn with_response_max_bytes(mut self, max: usize) -> Self {
         self.response_max_bytes = max;
         self

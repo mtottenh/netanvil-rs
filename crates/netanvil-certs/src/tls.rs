@@ -37,7 +37,7 @@ use crate::certificate::{
 };
 use crate::files::{self, Rule};
 use crate::keys::{has_passphrase, to_pem};
-use crate::{Address, Details, Error, Fingerprint, List, Number, Scope};
+use crate::{Address, Details, Error, Fingerprint, List, Number, Scope, UserCa};
 
 /// The name of the file with the lists of revoked certificates.
 pub(crate) const LISTS: &str = "crl.pem";
@@ -96,11 +96,7 @@ impl Files {
     /// Whom to believe, if this is in the files. The paths are for errors.
     pub(crate) fn trust(&self, content: &TrustContent) -> Result<Trust, Error> {
         let cas = certificates(&content.cas)
-            .and_then(|all| {
-                all.into_iter()
-                    .map(TrustedCa::read)
-                    .collect::<Result<Vec<_>, _>>()
-            })
+            .and_then(TrustedCa::all_of_a_cluster)
             .map_err(Error::file(&self.trusted))?;
         let lists = match &content.lists {
             Some(pem) => List::all(pem),
@@ -467,6 +463,17 @@ impl Trust {
         }
         Ok(kept)
     }
+
+    /// The one of these CAs that has signed the certificate of somebody of this kind.
+    pub fn signer(&self, chain: &[CertificateDer], kind: Kind) -> Option<&TrustedCa> {
+        self.cas.iter().find(|ca| {
+            let only = Self {
+                cas: vec![TrustedCa::clone(ca)],
+                others: Vec::new(),
+            };
+            !is_of_another_ca(&only, chain, kind)
+        })
+    }
 }
 
 /// A list in use that is newer than the one in the files.
@@ -528,6 +535,21 @@ impl TrustedCa {
 
     pub(crate) fn pem(&self) -> String {
         to_pem("CERTIFICATE", &self.der)
+    }
+
+    /// All that somebody in a cluster is to trust. A [`UserCa`] is not one of them: its key
+    /// is on a machine that many can reach.
+    pub(crate) fn all_of_a_cluster(cas: Vec<CertificateDer<'static>>) -> Result<Vec<Self>, String> {
+        let cas = cas.into_iter().map(Self::read);
+        let cas: Vec<_> = cas.collect::<Result<_, _>>()?;
+        match cas.iter().any(|ca| UserCa::is(&ca.der)) {
+            true => Err(
+                "there is a CA in it that is only for the users of a leader. Nobody but the API of \
+                 that leader may trust it"
+                    .into(),
+            ),
+            false => Ok(cas),
+        }
     }
 
     /// With the key of anything else, its owner could sign for others.
@@ -1347,7 +1369,7 @@ impl fmt::Debug for Servers {
 /// For what `rustls` has no error, or none that helps.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-struct WrongServer(String);
+pub(crate) struct WrongServer(pub String);
 
 impl From<WrongServer> for rustls::Error {
     fn from(why: WrongServer) -> Self {

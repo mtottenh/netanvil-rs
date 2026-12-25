@@ -188,7 +188,7 @@ fn verified_at() -> UnixTime {
     UnixTime::since_unix_epoch(now().duration_since(UNIX_EPOCH).unwrap())
 }
 
-fn roots(ca: &CertificateDer<'static>) -> Arc<RootCertStore> {
+pub fn roots(ca: &CertificateDer<'static>) -> Arc<RootCertStore> {
     let mut roots = RootCertStore::empty();
     roots.add(ca.clone()).unwrap();
     Arc::new(roots)

@@ -386,7 +386,7 @@ pub(crate) fn create_dir(path: &Path) -> Result<(), Error> {
 }
 
 /// The same with all directories above it that are missing.
-pub(crate) fn create_dir_all(path: &Path) -> Result<(), Error> {
+pub fn create_dir_all(path: &Path) -> Result<(), Error> {
     if path.is_dir() {
         return Ok(());
     }

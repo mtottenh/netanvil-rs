@@ -17,14 +17,14 @@ use rustls::time_provider::TimeProvider;
 use rustls::{CertificateError, ClientConfig, ServerConfig};
 use tracing::Level;
 
-use crate::beside::key_to_other_machines;
+use crate::beside::Elsewhere;
 use crate::certificate::{how_to_renew, utc};
 use crate::files::{self, Step};
 use crate::tls::{
     has_been_revoked, is_of_another_ca, provider, unix_time, CaWithoutList, Clients, Kept, Own,
     OwnContent, Servers, Taken, Trust, TrustContent, Validity, LOCK,
 };
-use crate::{Dir, Error, Files, Fingerprint, Lifetime, List, Places};
+use crate::{Error, Files, Fingerprint, Lifetime, List};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -69,7 +69,7 @@ pub struct Notice {
 
 /// What a notice is about.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Topic {
+pub(crate) enum Topic {
     /// Files that cannot be used.
     Unusable(&'static str),
     Revoked(Serial),
@@ -87,15 +87,23 @@ enum Topic {
 }
 
 /// Notices that are not said again and again.
-struct Notices<'a> {
+pub(crate) struct Notices<'a> {
     /// When each of them was said last.
     said: &'a mut HashMap<Topic, SystemTime>,
     now: SystemTime,
-    new: Vec<Notice>,
+    pub new: Vec<Notice>,
 }
 
-impl Notices<'_> {
-    fn say(&mut self, level: Level, text: String) {
+impl<'a> Notices<'a> {
+    pub fn new(said: &'a mut HashMap<Topic, SystemTime>, now: SystemTime) -> Self {
+        Self {
+            said,
+            now,
+            new: Vec::new(),
+        }
+    }
+
+    pub fn say(&mut self, level: Level, text: String) {
         self.new.push(Notice { level, text });
     }
 
@@ -122,15 +130,15 @@ impl Notices<'_> {
 }
 
 /// Files that only make sense together, and what was made from them.
-struct Part<C, V> {
+pub(crate) struct Part<C, V> {
     content: C,
-    value: V,
+    pub value: V,
     /// Why the files cannot be used now, and how often in a row that was so.
     failure: Option<(Error, u32)>,
 }
 
 impl<C: PartialEq, V> Part<C, V> {
-    fn new(content: C, value: V) -> Self {
+    pub fn new(content: C, value: V) -> Self {
         Self {
             content,
             value,
@@ -139,7 +147,7 @@ impl<C: PartialEq, V> Part<C, V> {
     }
 
     /// Look at the files again. Returns whether there is something new to use.
-    fn refresh(
+    pub fn refresh(
         &mut self,
         content: Result<C, Error>,
         make: impl FnOnce(&C, &V) -> Result<V, Error>,
@@ -167,7 +175,7 @@ impl<C: PartialEq, V> Part<C, V> {
         is_new
     }
 
-    fn report(&self, what: &'static str, notices: &mut Notices) {
+    pub fn report(&self, what: &'static str, notices: &mut Notices) {
         // Somebody may be replacing one file after the other. So the first time says
         // nothing.
         let failure = self.failure.as_ref().filter(|(_, times)| *times > 1);
@@ -186,7 +194,7 @@ impl<C: PartialEq, V> Part<C, V> {
 /// The looks at files that a thread does again and again. Without them, nobody would notice
 /// any more what was revoked.
 #[derive(Default)]
-struct Looks(Mutex<Looking>);
+pub struct Looks(Mutex<Looking>);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Looking {
@@ -203,8 +211,8 @@ enum Looking {
 }
 
 /// Why nobody looks at the files any more.
-const ENDED_BY_AN_ERROR: &str = "cannot look at its certificates any more because of an error \
-                                 in the program, and has to be started again";
+const ENDED_BY_AN_ERROR: &str = "cannot look at its files any more because of an error in the \
+                                 program, and has to be started again";
 
 impl Looking {
     /// Whether a look has not ended for too long `now`, or nobody looks any more.
@@ -217,8 +225,8 @@ impl Looking {
         match since > Files::LONGEST_LOOK {
             false => Ok(()),
             true => Err(format!(
-                "has not been able to look at its certificates for {} seconds, so nobody knows \
-                 what was revoked since. Does the disk that they are on still answer?",
+                "has not been able to look at its files for {} seconds, so nobody knows what was \
+                 revoked since. Does the disk that they are on still answer?",
                 since.as_secs()
             )),
         }
@@ -259,8 +267,23 @@ impl Looks {
         *self.looking() = Looking::Failed;
     }
 
-    fn check(&self, now: Instant) -> Result<(), String> {
+    /// Whether a look has not ended for too long `now`, or nobody looks any more.
+    pub fn check(&self, now: Instant) -> Result<(), String> {
         self.looking().check(now)
+    }
+
+    /// As if a look had begun as long ago as nobody may look.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn miss(&self) {
+        let long_ago = Instant::now().checked_sub(Files::LONGEST_LOOK + Duration::from_secs(1));
+        let long_ago = long_ago.expect("a machine that has run for more than 2 minutes");
+        *self.looking() = Looking::Since(long_ago);
+    }
+
+    /// The look under way ends now, as after [`Self::miss`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn end_look(&self) {
+        self.end(Instant::now());
     }
 }
 
@@ -303,7 +326,11 @@ struct Believed<V> {
 }
 
 /// One side of connections: a service or a client.
-trait Side: Sized + Send + Sync + 'static {
+pub(crate) trait Side: Sized + Send + Sync + 'static {
+    /// Whether it believes the other side because of the CAs and the lists in its files. All
+    /// others leave it to those who do to look after these files.
+    const BELIEVES_THEM: bool;
+
     /// Checks the other side.
     type Verifier: Send + Sync;
 
@@ -317,7 +344,7 @@ trait Side: Sized + Send + Sync + 'static {
 }
 
 /// The files of one side.
-struct Live<S: Side> {
+pub(crate) struct Live<S: Side> {
     files: Files,
     kind: Kind,
     peer: Kind,
@@ -340,7 +367,7 @@ struct Read<V> {
 
 impl<S: Side> Live<S> {
     /// What cannot work is an error now, and not only a notice.
-    fn start(files: &Files, kind: Kind, peer: Kind, clock: Clock) -> Result<Self, Error> {
+    pub fn start(files: &Files, kind: Kind, peer: Kind, clock: Clock) -> Result<Self, Error> {
         let now = clock.now();
         let content = files.read_trust()?;
         let trust = Self::believed(files, peer, files.trust(&content)?)?;
@@ -384,22 +411,20 @@ impl<S: Side> Live<S> {
         Arc::new(S::new(trust, verifier, own, clock))
     }
 
-    fn side(&self) -> Arc<S> {
+    pub fn side(&self) -> Arc<S> {
         self.side.read().unwrap().clone()
     }
 
     /// Whether somebody still looks at the files. An error in the program can end that, and
     /// a disk that does not answer.
     fn is_kept_fresh(&self) -> Result<(), String> {
-        match self.read.is_poisoned() {
-            false => self.looks.check(Instant::now()),
-            true => Err(ENDED_BY_AN_ERROR.into()),
-        }
+        still_looks(&self.read)?;
+        self.looks.check(Instant::now())
     }
 
     /// Look at the files again, and take over what is new. Returns what people should
     /// know now.
-    fn refresh(&self) -> Vec<Notice> {
+    pub fn refresh(&self) -> Vec<Notice> {
         let files = &self.files;
         let mut read = self.read.lock().unwrap();
         let now = self.clock.now();
@@ -410,11 +435,7 @@ impl<S: Side> Live<S> {
             is_of_another_ca: is_foreign,
             said,
         } = &mut *read;
-        let mut notices = Notices {
-            said,
-            now,
-            new: Vec::new(),
-        };
+        let mut notices = Notices::new(said, now);
         // Then a list of one of them is not lost if the files are older.
         trust.value.trust.show(&own.value.certificate.cert[1..]);
 
@@ -430,9 +451,9 @@ impl<S: Side> Live<S> {
         });
         // A list in use can be newer: somebody has brought it, or has put an older file
         // there.
-        let stored = match trust.value.kept.is_empty() {
-            true => Ok(Some(Vec::new())),
-            false => self.store(&trust.value.trust),
+        let stored = match S::BELIEVES_THEM && !trust.value.kept.is_empty() {
+            true => self.store(&trust.value.trust),
+            false => Ok(Some(Vec::new())),
         };
         let new_own = own.refresh(files.read_own(), |content, _| {
             files.own(content, self.kind, files.dir(self.kind), now)
@@ -444,7 +465,7 @@ impl<S: Side> Live<S> {
             *is_foreign = is_of_another_ca(&trust.value.trust, certificate, self.kind);
         }
         let (before, present) = (describe(&before), describe(&trust.value.trust));
-        if before != present {
+        if S::BELIEVES_THEM && before != present {
             let place = files.trusted.display();
             let text = format!("from now on, trusts what is in {place}: {present}");
             notices.say(Level::INFO, text);
@@ -477,7 +498,9 @@ impl<S: Side> Live<S> {
                 files.certificate.display()
             )
         });
-        self.about_trust(&trust.value, stored.as_ref().err(), &mut notices);
+        if S::BELIEVES_THEM {
+            self.about_trust(&trust.value, stored.as_ref().err(), &mut notices);
+        }
         if let Ok(Some(replaced)) = stored {
             // Whoever has put an older one there should know that it does not count.
             for Kept { ca, was, list } in replaced {
@@ -729,19 +752,19 @@ impl Files {
     /// For a service of this kind. Nobody can talk to it without a certificate of a
     /// CA that it trusts. What such a client may do is not decided here.
     pub fn server(&self, kind: Kind, clock: Clock) -> Result<Arc<ServerFiles>, Error> {
-        self.server_beside(kind, clock, Places::usual())
+        self.server_beside(kind, clock, Elsewhere::usual())
     }
 
-    /// The same on a machine that has other certificates in these directories.
+    /// The same on a machine that can have other keys there.
     pub(crate) fn server_beside(
         &self,
         kind: Kind,
         clock: Clock,
-        others: Vec<Dir>,
+        elsewhere: Elsewhere,
     ) -> Result<Arc<ServerFiles>, Error> {
         // What a client has to be depends on what it wants.
         let live = Live::start(self, kind, kind, clock)?;
-        Ok(Arc::new(ServerFiles { live, others }))
+        Ok(Arc::new(ServerFiles { live, elsewhere }))
     }
 
     /// For a client of this kind. It only talks to services of the kind `server` with a
@@ -758,23 +781,25 @@ impl Files {
 }
 
 /// Both sides use the same versions and ciphers.
-const HAS_CIPHERS: &str = "the provider has ciphers for the usual versions of TLS";
+pub(crate) const HAS_CIPHERS: &str = "the provider has ciphers for the usual versions of TLS";
 
 /// The files of a service while it runs.
 pub struct ServerFiles {
     live: Live<ServerSide>,
-    /// Where else this machine can have keys.
-    others: Vec<Dir>,
+    elsewhere: Elsewhere,
 }
 
-struct ServerSide {
-    config: Arc<ServerConfig>,
+/// The side of a service whose clients have certificates.
+pub(crate) struct ServerSide {
+    pub config: Arc<ServerConfig>,
     trust: Arc<Trust>,
     clients: Arc<Clients>,
-    until: SystemTime,
+    pub until: SystemTime,
 }
 
 impl Side for ServerSide {
+    const BELIEVES_THEM: bool = true;
+
     type Verifier = Clients;
 
     fn verifier(_: Kind, trust: &Trust) -> Result<Clients, String> {
@@ -791,9 +816,7 @@ impl Side for ServerSide {
             .expect(HAS_CIPHERS)
             .with_client_cert_verifier(clients.clone())
             .with_cert_resolver(Arc::new(SingleCertAndKey::from(own.certificate.clone())));
-        // A client that comes back would keep the certificate of its last visit,
-        // without another look at it.
-        config.session_storage = Arc::new(NoServerSessionStorage {});
+        forget_everybody(&mut config);
         Self {
             config: Arc::new(config),
             trust,
@@ -801,6 +824,25 @@ impl Side for ServerSide {
             until: own.validity.until,
         }
     }
+}
+
+impl ServerSide {
+    /// The CAs between a trusted one and the certificate of a client that is still good.
+    /// The error is for the client.
+    pub fn between(
+        &self,
+        client: &[CertificateDer<'static>],
+        now: SystemTime,
+    ) -> Result<Vec<CertificateDer<'static>>, String> {
+        let between = self.clients.between(client, unix_time(now)?);
+        between.map_err(|e| what_has_changed(&e))
+    }
+}
+
+/// A client that comes back would keep the certificate of its last visit, without another
+/// look at it.
+pub(crate) fn forget_everybody(config: &mut ServerConfig) {
+    config.session_storage = Arc::new(NoServerSessionStorage {});
 }
 
 impl ServerFiles {
@@ -824,14 +866,11 @@ impl ServerFiles {
         Ok(notices)
     }
 
-    /// The CAs between a trusted one and the certificate of a client that is still good.
     fn between(
         &self,
         client: &[CertificateDer<'static>],
     ) -> Result<Vec<CertificateDer<'static>>, String> {
-        let now = unix_time(self.live.clock.now())?;
-        let between = self.live.side().clients.between(client, now);
-        between.map_err(|e| what_has_changed(&e))
+        self.live.side().between(client, self.live.clock.now())
     }
 
     /// See [`ClientFiles::keep_fresh`].
@@ -878,7 +917,7 @@ impl ServerTls for ServerFiles {
 
     fn may_run_code(&self) -> Result<(), String> {
         let who = self.kind();
-        match key_to_other_machines(&self.live.files, &self.others) {
+        match self.elsewhere.key_to_other_machines(&self.live.files) {
             Ok(None) => Ok(()),
             Ok(Some(key)) => Err(format!(
                 "this {who} runs no plugins, because it can read the private key in {}. Whoever \
@@ -932,6 +971,8 @@ struct ClientSide {
 }
 
 impl Side for ClientSide {
+    const BELIEVES_THEM: bool = true;
+
     type Verifier = Servers;
 
     fn verifier(peer: Kind, trust: &Trust) -> Result<Servers, String> {
@@ -1069,7 +1110,8 @@ fn lasts(
     }
 }
 
-fn log(notices: Vec<Notice>) {
+/// Write them to the log.
+pub fn log(notices: Vec<Notice>) {
     for Notice { level, text } in notices {
         match level {
             Level::ERROR => tracing::error!("{text}"),
@@ -1079,8 +1121,18 @@ fn log(notices: Vec<Notice>) {
     }
 }
 
-/// `who` is what the log calls the program, as in "this agent".
-fn keep_fresh<T: Send + Sync + 'static>(
+/// Whether somebody still looks at the files behind this lock. An error in the program can
+/// end that.
+pub(crate) fn still_looks<T>(read: &Mutex<T>) -> Result<(), String> {
+    match read.is_poisoned() {
+        false => Ok(()),
+        true => Err(ENDED_BY_AN_ERROR.into()),
+    }
+}
+
+/// See [`ClientFiles::keep_fresh`]. `who` is what the log calls the program, as in "this
+/// agent".
+pub fn keep_fresh<T: Send + Sync + 'static>(
     files: &Arc<T>,
     looks: fn(&T) -> &Looks,
     refresh: fn(&T) -> Vec<Notice>,
@@ -1128,7 +1180,7 @@ fn look(looks: &Looks, refresh: impl FnOnce() -> Vec<Notice>) {
     let took = looks.end(Instant::now());
     if let Some(took) = took.filter(|took| *took > Files::LONGEST_LOOK) {
         let took = took.as_secs();
-        tracing::info!("a look at the certificates has ended after {took} seconds");
+        tracing::info!("a look at the files has ended after {took} seconds");
     }
 }
 
@@ -1140,7 +1192,7 @@ mod tests {
     use rustls::pki_types::pem::PemObject;
 
     use super::*;
-    use crate::{Ca, Scope};
+    use crate::{Ca, Dir, Scope};
 
     /// The machine with the CA of a cluster, which is also an agent and a leader of it.
     fn cluster(tmp: &tempfile::TempDir, name: &str) -> Dir {
@@ -1162,7 +1214,9 @@ mod tests {
         fs::write(ours.revoked(), of_ca(&ours) + &of_ca(&other)).unwrap();
         let clock = Clock::new(SystemTime::now);
         let agent = ours.files(Kind::Agent);
-        let agent = agent.server_beside(Kind::Agent, clock, vec![]).unwrap();
+        let agent = agent
+            .server_beside(Kind::Agent, clock, Elsewhere::default())
+            .unwrap();
 
         let revoke = |dir: &Dir| {
             let ca = dir.ca().unwrap();
@@ -1191,7 +1245,7 @@ mod tests {
             })
         };
         let agent = cluster.files(Kind::Agent);
-        let agent = agent.server_beside(Kind::Agent, clock.clone(), vec![]);
+        let agent = agent.server_beside(Kind::Agent, clock.clone(), Elsewhere::default());
         let leader = cluster.files(Kind::Leader);
         let leader = leader.client(Kind::Leader, Kind::Agent, clock);
         let (agent, leader) = (agent.unwrap(), leader.unwrap());
@@ -1213,7 +1267,7 @@ mod tests {
         let clock = Clock::new(SystemTime::now);
         let agent = || {
             let files = cluster.files(Kind::Agent);
-            let agent = files.server_beside(Kind::Agent, clock.clone(), vec![]);
+            let agent = files.server_beside(Kind::Agent, clock.clone(), Elsewhere::default());
             agent.unwrap()
         };
         let leader = || {
@@ -1253,7 +1307,7 @@ mod tests {
         }
         for (error, who) in both().into_iter().zip(["this agent has", "has"]) {
             let error = error.unwrap_err();
-            let expected = format!("{who} not been able to look at its certificates for ");
+            let expected = format!("{who} not been able to look at its files for ");
             let seconds = error
                 .strip_prefix(&expected)
                 .and_then(|rest| rest.split(' ').next());
@@ -1294,7 +1348,7 @@ mod tests {
         let seconds = limit.as_secs() + 1;
         assert!(
             error.starts_with(&format!(
-                "has not been able to look at its certificates for {seconds} seconds"
+                "has not been able to look at its files for {seconds} seconds"
             )),
             "{error}"
         );
@@ -1386,7 +1440,9 @@ mod tests {
             key: elsewhere(usual.key, "c"),
         };
         let clock = Clock::new(SystemTime::now);
-        let agent = files.server_beside(Kind::Agent, clock, vec![]).unwrap();
+        let agent = files
+            .server_beside(Kind::Agent, clock, Elsewhere::default())
+            .unwrap();
         for dir in ["a", "b", "c"] {
             assert_eq!(agent.may_run_code(), Ok(()));
             let key = tmp.path().join(dir).join("leader.key");

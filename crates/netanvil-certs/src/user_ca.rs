@@ -10,8 +10,10 @@ use rustls::pki_types::CertificateDer;
 
 use crate::ca::Wanted;
 use crate::certificate::Draft;
+use crate::files::{self, Rule};
 use crate::keys::{Id, PublicKey};
-use crate::{files, Ca, Error, Fingerprint, Lifetime};
+use crate::tls::parse;
+use crate::{Ca, Error, Fingerprint, Lifetime};
 
 /// 9999-12-31 23:59:59 UTC. In a certificate, this means that there is no end.
 const NEVER: Duration = Duration::from_secs(253_402_300_799);
@@ -25,8 +27,19 @@ const NEVER: Duration = Duration::from_secs(253_402_300_799);
 pub struct UserCa(Ca);
 
 impl UserCa {
+    /// The usual name of its directory.
+    pub const DIR: &str = "user-ca";
+
     /// Begins its name, by which it is recognised.
-    pub(crate) const NAME: &str = "netanvil user CA";
+    const NAME: &str = "netanvil user CA";
+
+    /// Whether this is the certificate of such a CA. One that cannot be read says nothing.
+    pub(crate) fn is(certificate: &CertificateDer) -> bool {
+        parse(certificate).is_ok_and(|ca| {
+            let mut names = ca.subject().iter_common_name();
+            names.any(|name| name.as_str().is_ok_and(|name| name.starts_with(Self::NAME)))
+        })
+    }
 
     fn new(now: SystemTime) -> Result<Self, Error> {
         Ca::self_signed(Self::NAME, None, now, UNIX_EPOCH + NEVER).map(Self)
@@ -49,10 +62,31 @@ impl UserCa {
         let ca = Ca::read_any(dir)?;
         match ca.is_for_users() {
             true => Ok(Self(ca)),
-            false => Err(Error::file(dir)(
-                "this is not a CA for the users of a leader".into(),
-            )),
+            false => Err(Error::file(dir)(NOT_FOR_USERS.into())),
         }
+    }
+
+    /// Put a new CA into this directory. Nothing counts any more that the old one has
+    /// signed.
+    ///
+    /// There is no moment with half of a CA. If somebody opens it when there is none, that
+    /// makes a new one as well.
+    pub fn reset(dir: &Path, now: SystemTime) -> Result<Self, Error> {
+        let above = files::above(dir);
+        files::check_dir(above)?;
+        if files::exists(dir)? {
+            // It is deleted there.
+            let old = files::unfinished_dir(above)?;
+            files::publish(dir, old.path())?;
+        }
+        Self::open(dir, now)
+    }
+
+    /// The content of the file with its certificate. Whoever believes the users does not
+    /// need the key.
+    pub(crate) fn read_certificate(dir: &Path) -> Result<Vec<u8>, Error> {
+        files::check_dir(dir)?;
+        files::read(&dir.join("ca.crt"), Rule::Trusted)
     }
 
     /// What a service has to trust to accept those who have logged in.
@@ -83,6 +117,8 @@ impl UserCa {
         self.0.issue(wanted, now)
     }
 }
+
+pub(crate) const NOT_FOR_USERS: &str = "this is not a CA for the users of a leader";
 
 /// How somebody has got a certificate: with this entry in the leader's list of
 /// users, and this proof. It is a URI in the certificate, beside the mark. So the

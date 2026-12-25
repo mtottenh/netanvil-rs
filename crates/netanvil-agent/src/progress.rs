@@ -151,6 +151,7 @@ mod tests {
         recorder.on_window(metrics, measured);
         recorder.on_progress(&ProgressUpdate {
             elapsed: Duration::from_secs(secs),
+            measured: Duration::from_secs(secs),
             remaining: Duration::ZERO,
             current_rps: 1.0,
             target_rps: 2.0,

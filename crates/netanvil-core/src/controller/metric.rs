@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use netanvil_types::{InternalMetric, MetricRef, MissingSignalBehavior, SignalDirection, Waited};
+use netanvil_types::{InternalMetric, MetricRef, MissingSignalBehavior, SignalDirection};
 
 use super::constraint::EvalContext;
 use super::evidence::Evidence;
@@ -234,11 +234,16 @@ fn internal(
     }
 }
 
-/// Requests that got no answer, and those not sent at the in-flight limit, have no
-/// recorded latency, but are slower than the others. So they move the percentile
-/// up, see [`Waited`]. When they are more than the part of the distribution above
-/// it, the percentile itself lies among them: it is longer than any limit, not what
-/// the survivors show.
+/// Requests that got no answer have no recorded latency, but are slower than the
+/// others. So they move the percentile up, see [`Waited`](netanvil_types::Waited).
+/// When they are more than the part of the distribution above it, the percentile
+/// itself lies among them: it is longer than any limit, not what the survivors show.
+///
+/// Those not sent at the in-flight limit move the percentile up as well, but not
+/// beyond the slowest answer. There is a constraint of its own for them, and here
+/// they would count twice: a target that stops for a moment gets no request while
+/// the limit is reached, so there are many of them, but the few that did wait show
+/// how long it took.
 ///
 /// Requests that the target turned down, with an error or by refusing the
 /// connection, are left out, because a test can allow for some of them with an
@@ -254,22 +259,22 @@ fn latency_ms(
     failures: &mut Failures,
 ) -> Option<f64> {
     let s = ctx.summary;
-    let waited = Waited::from(s);
-    // Of those that were due and involve the target.
-    let and_dropped = |requests: u64| {
-        let issued = requests.saturating_sub(s.not_issued_count);
-        issued.saturating_add(s.in_flight_drops)
-    };
-    let (due, without_service) = (and_dropped(s.total_requests), and_dropped(s.total_errors));
+    let answered = s.total_requests.saturating_sub(s.total_errors);
+    let involved = |requests: u64| requests.saturating_sub(s.not_issued_count);
     let exceeds = |evidence: &mut Evidence, failed: u64, total: u64, limit: f64| {
         total > 0 && evidence.judge(ctx.now, failed as f64, total as f64, limit) > limit
     };
     // Both keep their history up to date.
-    let most = exceeds(&mut failures.majority, without_service, due, MAJORITY);
+    let most = exceeds(
+        &mut failures.majority,
+        involved(s.total_errors),
+        involved(s.total_requests),
+        MAJORITY,
+    );
     let tail = exceeds(
         &mut failures.evidence,
-        waited.unanswered,
-        waited.total(),
+        s.unanswered_count,
+        answered.saturating_add(s.unanswered_count),
         // Exactly as many as this are allowed, however it is rounded.
         1.0 - quantile + 1e-12,
     );
@@ -390,7 +395,8 @@ mod tests {
     }
 
     /// Both are about the same percentile, or a rate that a controller holds would
-    /// not meet the criterion that belongs to it.
+    /// not meet the criterion that belongs to it. Only drops at the in-flight limit
+    /// are not infinitely slow for a controller, which has a constraint for them.
     #[test]
     fn a_criterion_and_a_controller_see_the_same_latency() {
         const DUE: u64 = 100_000;
@@ -421,8 +427,7 @@ mod tests {
             };
             let criterion = format!("latency-{name} < 50").parse().unwrap();
             let actual = Verdict::new(&[criterion], &measured).criteria[1].actual;
-            assert_eq!(seen, Reading::Value(actual.unwrap_or(f64::INFINITY)));
-            actual
+            (seen, actual)
         };
         for (metric, name, percent) in [
             (InternalMetric::LatencyP50, "p50", 50),
@@ -433,18 +438,28 @@ mod tests {
             for rejected in [0, 20_000] {
                 for unanswered in [0, 1, allowed / 2, allowed, allowed + 1] {
                     for dropped in [0, unanswered / 3, unanswered] {
-                        let judge = judge(metric.clone(), name, unanswered, dropped, rejected);
+                        let (seen, actual) =
+                            judge(metric.clone(), name, unanswered, dropped, rejected);
                         // Each took a microsecond longer than the one before.
                         let expected = percent as f64 / 100.0 * (DUE / 1000) as f64;
-                        match judge {
-                            Some(ms) => {
-                                assert!(unanswered <= allowed);
-                                assert!((ms - expected).abs() < 0.1, "{ms} {expected}");
-                            }
-                            None => {
-                                let most_failed = unanswered + rejected > (DUE + rejected) / 2;
-                                assert!(unanswered > allowed || most_failed);
-                            }
+                        let most_failed = |failed, due| failed + rejected > (due + rejected) / 2;
+                        if let Some(ms) = actual {
+                            assert!(unanswered <= allowed);
+                            assert!((ms - expected).abs() < 0.1, "{ms} {expected}");
+                            assert_eq!(seen, Reading::Value(ms));
+                            continue;
+                        }
+                        assert!(unanswered > allowed || most_failed(unanswered, DUE));
+                        let (failed, sent) = (unanswered - dropped, DUE - dropped);
+                        let too_many = failed * 100 > sent * (100 - percent);
+                        let Reading::Value(seen) = seen else {
+                            panic!("{seen:?}");
+                        };
+                        if too_many || most_failed(failed, sent) {
+                            assert_eq!(seen, f64::INFINITY);
+                        } else {
+                            let slowest = (DUE - unanswered) as f64 / 1000.0;
+                            assert!((seen - slowest).abs() < 0.1, "{seen} {slowest}");
                         }
                     }
                 }

@@ -2,6 +2,7 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use crate::controller::{ControllerInfo, ControllerType};
+use crate::counts::Counts;
 use crate::metrics::{MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision};
 use crate::request::{ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext};
 use crate::target::Targets;
@@ -204,6 +205,8 @@ pub trait MetricsCollector {
     /// not a completed request: it must not affect request counts, error
     /// counts or latencies.
     fn record_generator_error(&self, error: &GenerateError);
+    /// What has been counted since the previous snapshot. The window goes on.
+    fn counts(&self) -> Counts;
     /// Return everything recorded since the previous snapshot and start a new
     /// window.
     fn snapshot(&self) -> MetricsSnapshot;

@@ -42,6 +42,7 @@ pub fn worker_config(
         fire_rx,
         control_rx: flume::unbounded().1,
         metrics_tx,
+        counting: None,
         recycle_rx: flume::unbounded().1,
         core_id,
         num_workers: core_id + 1,

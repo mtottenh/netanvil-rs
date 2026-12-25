@@ -21,6 +21,8 @@ pub(crate) struct Threads {
     exit_grace: Duration,
     /// When to stop waiting for them. Set once they were told to end.
     give_up_at: Option<Instant>,
+    /// When to tell the user that they have not aborted yet.
+    notice_at: Option<Instant>,
 }
 
 /// What `Threads::wait` has waited for.
@@ -38,6 +40,7 @@ impl Threads {
             running: count,
             exit_grace: EXIT_GRACE,
             give_up_at: None,
+            notice_at: None,
         }
     }
 
@@ -99,36 +102,41 @@ impl Threads {
         }
     }
 
-    /// Wait until all threads have ended, which can take them `drain_timeout`,
+    /// The threads were told to end, which can take them `drain_timeout`.
+    pub fn expect_end(&mut self, drain_timeout: Duration) {
+        self.give_up_at = Some(Instant::now() + drain_timeout + self.exit_grace);
+    }
+
+    /// After [`expect_end`](Self::expect_end), wait until all threads have ended,
     /// or should have. Those that are still [running](Self::running) then are
     /// stuck. The time is up earlier if `is_abort` says for a command that it has
-    /// told them to abort.
+    /// told them to abort. Returns at `pause` if they are not finished by then, to
+    /// be called again.
     pub fn await_end<T>(
         &mut self,
-        drain_timeout: Duration,
+        pause: Option<Instant>,
         mut commands: Option<&flume::Receiver<T>>,
         mut is_abort: impl FnMut(T) -> bool,
     ) -> Result<()> {
-        let mut deadline = Instant::now() + drain_timeout + self.exit_grace;
-        self.give_up_at = Some(deadline);
-        // Say so if threads do not abort soon. Nobody else tells the user why the
-        // test goes on.
-        let mut notice_at = None;
         while self.running > 0 {
-            let until = notice_at.map_or(deadline, |at: Instant| at.min(deadline));
+            let give_up_at = self.give_up_at.unwrap_or_else(Instant::now);
+            let times = [self.notice_at, pause];
+            let until = times.into_iter().flatten().fold(give_up_at, Instant::min);
             match self.wait(until, commands) {
                 Wake::Exited(exit) => exit_result(&exit)?,
                 Wake::Command(Ok(command)) => {
                     if is_abort(command) {
-                        deadline = deadline.min(Instant::now() + self.exit_grace);
-                        self.give_up_at = Some(deadline);
-                        notice_at = Some(Instant::now() + Duration::from_secs(1));
+                        self.give_up_at = Some(give_up_at.min(Instant::now() + self.exit_grace));
+                        // Say so if threads do not abort soon. Nobody else tells
+                        // the user why the test goes on.
+                        self.notice_at = Some(Instant::now() + Duration::from_secs(1));
                     }
                 }
                 Wake::Command(Err(_)) => commands = None,
-                Wake::Timeout if until < deadline => {
-                    notice_at = None;
-                    let left = deadline.saturating_duration_since(Instant::now());
+                Wake::Timeout if until == give_up_at || Some(until) == pause => break,
+                Wake::Timeout => {
+                    self.notice_at = None;
+                    let left = give_up_at.saturating_duration_since(Instant::now());
                     tracing::warn!(
                         count = self.running,
                         "threads have not stopped yet, probably because of a plugin; \
@@ -136,7 +144,6 @@ impl Threads {
                         left.as_secs_f64().ceil()
                     );
                 }
-                Wake::Timeout => break,
             }
         }
         Ok(())

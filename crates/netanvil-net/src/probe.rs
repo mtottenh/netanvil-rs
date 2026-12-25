@@ -238,6 +238,31 @@ mod tests {
     }
 
     #[test]
+    fn what_was_calculated_does_not_outlive_news() {
+        let (replies, now) = (Rc::<ReplyTimes>::default(), Instant::now());
+        let needed = || replies.probes.time_to_reply(TIMEOUT, now);
+        let answered = |took| Probe::start(&replies, now - took).unwrap().answered(now);
+        (0..3).for_each(|_| answered(ms(400)));
+        assert_eq!(needed(), ms(500));
+        (0..4).for_each(|_| answered(ms(4)));
+        assert_eq!(needed(), ms(5));
+    }
+
+    #[test]
+    fn what_was_calculated_is_as_old_as_the_oldest_probe() {
+        let (replies, start) = (Rc::<ReplyTimes>::default(), Instant::now());
+        let needed = |at| replies.probes.time_to_reply(TIMEOUT, start + at);
+        for (at, took) in [(0, 4), (4000, 400), (5000, 4), (6000, 400)] {
+            let now = start + ms(at);
+            let probe = Probe::start(&replies, now - ms(took)).unwrap();
+            probe.answered(now);
+        }
+        assert_eq!(needed(ms(9000)), ms(5));
+        // Two of the other three were slow.
+        assert_eq!(needed(ms(10_000)), ms(500));
+    }
+
+    #[test]
     fn another_request_replaces_a_probe_without_a_reply() {
         let (replies, now) = (Rc::<ReplyTimes>::default(), Instant::now());
         let kept = || replies.probes.latest.borrow().len();

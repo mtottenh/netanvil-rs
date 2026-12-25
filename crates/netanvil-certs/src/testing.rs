@@ -7,11 +7,11 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
-use netanvil_serve::{Access, Credentials, Kind, Usage};
+use netanvil_serve::{Access, Caller, Credentials, Kind, Mark, Port, Usage};
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
 use rustls::{ClientConnection, ServerConfig, StreamOwned};
 
-use crate::{files, Ca, Dir, Files, Scope};
+use crate::{files, Ca, Dir, Files, Id, Scope};
 
 /// A machine with certificates of all kinds. Its files are gone when it is
 /// dropped.
@@ -51,6 +51,29 @@ impl Machine {
         files.server(kind, SystemTime::now()).unwrap()
     }
 
+    /// Somebody with a certificate of this kind and with this name: how they use such
+    /// a service, and how it knows them.
+    pub fn somebody(&self, port: Port, kind: Kind, name: &str) -> (Credentials, Caller) {
+        let name = name.parse().unwrap();
+        let mark = Mark { kind, name }.to_string();
+        let id = Id::new().unwrap().to_string();
+        let files = self.odd(&id, &[&mark], Some(Usage::Client));
+        let server = match port {
+            Port::Agent => Kind::Agent,
+            Port::Test | Port::LeaderServer => Kind::Server,
+        };
+        let credentials = files.client(kind, server, SystemTime::now()).unwrap();
+        let certificate = std::fs::read(files.certificate).unwrap();
+        let certificate = pem::parse(certificate).unwrap();
+        let caller = Caller::at(port, certificate.contents()).unwrap();
+        (credentials, caller)
+    }
+
+    /// Same, for those who do not need a connection.
+    pub fn caller(&self, port: Port, kind: Kind, name: &str) -> Caller {
+        self.somebody(port, kind, name).1
+    }
+
     /// The files of somebody whose certificate has these marks and is for this
     /// usage, if it says so. The CA has really signed it, but with another program:
     /// this one only makes some of them.
@@ -60,7 +83,8 @@ impl Machine {
         let ca = CertificateParams::from_ca_cert_pem(&read("ca.crt")).unwrap();
         let ca = ca.self_signed(&ca_key).unwrap();
 
-        let mut params = CertificateParams::new(["localhost".into()]).unwrap();
+        let addresses = ["localhost", "127.0.0.1"].map(String::from);
+        let mut params = CertificateParams::new(addresses).unwrap();
         let marks = marks.iter().map(|mark| (*mark).try_into().unwrap());
         params.subject_alt_names.extend(marks.map(SanType::URI));
         params.extended_key_usages = usage

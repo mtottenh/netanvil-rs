@@ -779,8 +779,20 @@ same in both:
   cases the test has to have the same result.
 
 The endpoints of a leader daemon are about one of many tests and have an ID in their
-path, so they have handlers of their own: 404 if there is no such test, 409 if it is
-not running or generates no more load. The bodies are the same, and so is the form of a refusal in all services:
+path, so they have handlers of their own: 404 if there is no such test, and 409 for a
+change if it is not running or generates no more load. `DELETE /tests/{id}` takes the
+place of `POST /stop`. What it does depends on the test, and `action` in the answer says
+so:
+
+| The test | Status | `action` | What happens |
+|----------|--------|----------|--------------|
+| waits in the queue | 200 | `cancelled` | It never begins. The status is 500 if that cannot be stored, because the leader would begin it after a restart |
+| is running | 200 | `stopping` | Its load ends, and it waits for its requests in flight |
+| waits for them after its load has ended by itself | 200 | `waiting` | Nothing, for the reason above |
+| waits for them, and this is the second time | 200 | `stopping` | The wait ends at once |
+| is over, or was cancelled in the queue | 409 | | Nothing, however often |
+
+The bodies are the same, and so is the form of a refusal in all services:
 `{"ok": false, "error": "..."}`, from `netanvil-serve`. A body above 64 MiB is refused
 with 413, if possible after the client has sent it, because many clients only look at
 the answer then.
@@ -906,11 +918,12 @@ A successful change always has a line, also if the client hangs up before it get
 answer. Only refusals and signals can come in any number. If one is the same as an
 earlier one, except for `time` and `address`, there is at most one line per minute: the
 first one is written at once, and of those that follow the last one, at the end of the
-minute or when a leader daemon ends. Within that time, 100 different ones of one
-certificate are told apart. Beyond that, each signal has a line of its own, and all
-refusals, which change nothing, share one. Reads, and requests that are not possible,
-are only in the log, at the level `debug`. So are those of a leader to an agent, which
-writes down instead whose test it prepares.
+minute or when a leader daemon ends. If the process is killed before that, this last
+one is lost. Within a minute, 100 different ones of one certificate are told apart.
+Beyond that, each signal has a line of its own, and all refusals, which change nothing,
+share one. Reads, and requests that are not possible, are only in the log, at the level
+`debug`. So are those of a leader to an agent, which writes down instead whose test it
+prepares.
 
 A client whose certificate has ended, comes from another CA or is not there at all gets
 no connection. Such a line only has `time`, `address`, `error` and `left_out`, because

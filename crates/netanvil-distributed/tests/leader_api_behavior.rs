@@ -566,12 +566,13 @@ fn a_running_test_can_be_controlled_and_cancelled_twice() {
 #[test]
 fn a_test_that_is_ending_takes_no_more_commands() {
     let addr = start_leader_and_agent();
-    // How often it is cancelled after the end of the load, and what comes of it.
-    for (duration, is_cancelled, attempts, expected) in [
-        ("1s", false, 0, "completed"),
-        ("1s", false, 1, "completed"),
-        ("1s", false, 2, "cancelled"),
-        ("300s", true, 0, "cancelled"),
+    // What is said to those who cancel it after the end of the load, and what comes of it.
+    for (duration, is_cancelled, actions, expected) in [
+        ("1s", false, &[][..], "completed"),
+        ("1s", false, &["waiting"], "completed"),
+        ("1s", false, &["waiting", "stopping"], "cancelled"),
+        ("300s", true, &[], "cancelled"),
+        ("300s", true, &["stopping"], "cancelled"),
     ] {
         // It waits for as long as somebody asks here, on a slow machine too.
         let (server, held_back) = recording::http_held_back();
@@ -590,9 +591,11 @@ fn a_test_that_is_ending_takes_no_more_commands() {
         }
         let hold = format!("/tests/{id}/hold");
         let put_hold = || http_request(&addr, "PUT", &hold, Some(r#"{"rps": 20}"#));
+        let cancel = || delete(&addr, &format!("/tests/{id}"));
         if is_cancelled {
             assert_eq!(put_hold().0, 200);
-            assert_eq!(delete(&addr, &format!("/tests/{id}")).0, 200);
+            let (status, reply) = cancel();
+            assert_eq!((status, &reply["action"]), (200, &"stopping".into()));
         } else {
             while put_hold().0 == 200 {
                 assert!(std::time::Instant::now() < deadline);
@@ -615,17 +618,27 @@ fn a_test_that_is_ending_takes_no_more_commands() {
         }
         let (_, test) = get(&addr, &format!("/tests/{id}"));
         assert_eq!(test["status"], "running", "it has to wait for its requests");
-        for action in &["waiting", "stopping"][..attempts] {
-            let (status, reply) = delete(&addr, &format!("/tests/{id}"));
+        for action in actions {
+            let (status, reply) = cancel();
             assert_eq!((status, &reply["action"]), (200, &(*action).into()));
         }
-        if attempts < 2 {
+        // The second time ends the wait for the answers.
+        let nobody_waits = usize::from(is_cancelled) + actions.len() == 2;
+        if !nobody_waits {
             drop(held_back);
         }
         wait_for_status(&addr, &id, expected);
         let (_, result) = get(&addr, &format!("/tests/{id}/result"));
-        let abandoned = result["result"]["abandoned_requests"].as_u64();
-        assert_eq!(abandoned.unwrap() > 0, attempts == 2, "{result}");
+        let count = |name: &str| result["result"][name].as_u64().unwrap();
+        let (finished, abandoned) = (count("total_requests"), count("abandoned_requests"));
+        let seen = server.requests().len() as u64;
+        let answered = if nobody_waits { 0 } else { seen };
+        assert_eq!(finished, answered, "{result}");
+        // One that is due while the test is cancelled can be abandoned without being sent.
+        assert!(finished + abandoned >= seen, "{result}");
+        let (status, reply) = cancel();
+        let error = format!("test already {expected}");
+        assert_eq!((status, &reply["error"]), (409, &error.into()));
     }
 }
 

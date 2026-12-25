@@ -220,7 +220,7 @@ Key API endpoints:
 | `/tests` | POST | Enqueue a new test |
 | `/tests` | GET | List tests (filter by status) |
 | `/tests/{id}` | GET | Test info and live progress |
-| `/tests/{id}` | DELETE | Cancel a running test |
+| `/tests/{id}` | DELETE | Cancel a queued or running test |
 | `/tests/{id}/result` | GET | Final aggregated result |
 | `/tests/{id}/hold` | PUT | Freeze rate at a given RPS |
 | `/tests/{id}/hold` | DELETE | Resume dynamic rate control |

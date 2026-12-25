@@ -45,10 +45,10 @@ workload) where an external scheduler or UI drives test execution.
 *--max-results* _N_
 	How many tests are kept after their end, with their results. That includes
 	those that were cancelled before they began. If there are more, whoever has
-	the most loses the oldest one. So many tests of one person or program do not
-	push out the results of those who have fewer. Tests that belong to nobody,
-	because older releases have stored them, count as those of one more person.
-	Default: _100_.
+	the most loses the one that ended first. So many tests of one person or
+	program do not push out the results of those who have fewer. Tests that
+	belong to nobody, because older releases have stored them, count as those of
+	one more person. Default: _100_.
 
 *--audit-log* _FILE_
 	File to which the daemon adds a line for each change that a client makes, and
@@ -173,7 +173,8 @@ is at most one line per minute: for the first one at once, and for the last one 
 end of the minute, so it can come after others with a later _time_. _left\_out_ says how
 many there were in between. A signal with another name or for another test is not the
 same. If one certificate has more than 100 different ones within a minute, each further
-signal has a line, and all further refusals share one.
+signal has a line, and all further refusals share one. The lines that still wait for the
+end of a minute are written when the daemon is stopped, and are lost if it is killed.
 
 The file grows with each change. It can be moved away at any time: the daemon then
 begins a new one. In addition, *GET /tests/{id}* says who has submitted and stopped a
@@ -227,10 +228,11 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   of a certificate. _plugin_sha256_ says which plugin it has.
 - *DELETE /tests/{id}* -- cancel a queued test or abort a running one, which then
   waits for its requests in flight. A second one ends that wait. Agents that do
-  not confirm it within 4 seconds count as lost. If the load has already ended by
-  itself, or the test has failed, the first one has no effect, and the _action_
-  in the answer is _waiting_. An error means that a cancelled test may run when
-  the daemon is started again.
+  not confirm it within 4 seconds count as lost. The _action_ in the answer is
+  _cancelled_ or _stopping_. If the load has already ended by itself, or the test
+  has failed, it is _waiting_, and the first one has no effect. The status is 409
+  once the test is over, and 500 if a cancelled test may run when the daemon is
+  started again.
 - *GET /tests/{id}/result* -- fetch the result, also that of a test which was
   cancelled or during which an agent failed. It has the state of each agent
   with _warnings_ about the limits of its machine (see *netanvil-cli*(1)), and in

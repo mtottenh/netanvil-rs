@@ -1688,7 +1688,7 @@ fn limits_of_services() -> Vec<Place> {
                 format!("With {unproven} places"),
             ),
             (
-                "The endpoints of a leader daemon",
+                "The bodies are the same",
                 format!("A body above {body} MiB is refused"),
             ),
         ]

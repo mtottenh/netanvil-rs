@@ -68,6 +68,7 @@ impl QueueEntry {
             spec: self.spec.clone()?,
             result,
             number: self.number,
+            ended: None,
         })
     }
 }
@@ -178,7 +179,7 @@ impl TestQueue {
             entry.info.status = TestStatus::Failed;
             entry.info.completed_at = Some(timestamp(SystemTime::now()));
             entry.info.error = Some(error);
-            entry.info.not_stored = save_final(&mut store, &entry).err().map(|e| e.why);
+            entry.info.not_stored = save_final(&mut store, &mut entry).err().map(|e| e.why);
             if entry.info.not_stored.is_some() {
                 unstored.push(Finished {
                     info: entry.info,
@@ -298,6 +299,7 @@ impl TestQueue {
                 spec: test.spec.clone()?,
                 result: test.result.clone(),
                 number: test.number,
+                ended: None,
             }),
             None => inner.store.load_entry(id),
         }
@@ -786,7 +788,7 @@ impl QueueInner {
         info.completed_at = Some(timestamp(SystemTime::now()));
         info.error = error;
         let stored = match entry.stored(result.clone()) {
-            Some(stored) => match save_final(&mut self.store, &stored) {
+            Some(mut stored) => match save_final(&mut self.store, &mut stored) {
                 Ok(()) => return Ok(()),
                 Err(e) => Err(e),
             },
@@ -815,7 +817,8 @@ struct NotStored {
 /// Store a finished test. If that fails, for example because the disk is full,
 /// it is at least made sure that the next leader does not run the test again.
 /// Removing a file needs no space.
-fn save_final(store: &mut ResultStore, entry: &StoredTestEntry) -> Result<(), NotStored> {
+fn save_final(store: &mut ResultStore, entry: &mut StoredTestEntry) -> Result<(), NotStored> {
+    entry.ended = Some(store.next_end());
     let id = &entry.info.id;
     let Err(e) = store.save(entry) else {
         return Ok(());
@@ -960,24 +963,45 @@ mod tests {
         machine().caller(Port::LeaderServer, Kind::Operator, name)
     }
 
-    /// Nothing can be stored, for example because the disk is full.
-    #[test]
-    fn nobody_pushes_out_the_unstored_results_of_others() {
-        let dir = tempfile::tempdir().unwrap();
-        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+    fn submit(queue: &TestQueue, by: &Caller) -> TestId {
         let spec = serde_json::json!({
             "targets": ["http://127.0.0.1:1/"],
             "duration": "1s",
             "rate": { "type": "Static", "rps": 1.0 },
         });
-        let submit = |by: &Caller| {
-            let spec = serde_json::from_value(spec.clone()).unwrap();
-            queue.enqueue(spec, by).unwrap()
-        };
+        let spec = serde_json::from_value(spec).unwrap();
+        queue.enqueue(spec, by).unwrap()
+    }
+
+    /// Within a second, their times do not say which of them ended last.
+    #[test]
+    fn the_latest_results_are_those_of_the_tests_that_ended_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 2).unwrap());
         let olga = operator("olga");
-        let of_olga = submit(&olga);
+        let all = [(); 5].map(|()| submit(&queue, &olga));
+        for i in [2, 4, 1, 3, 0] {
+            let cancelled = queue.cancel(&all[i], &olga);
+            assert_eq!(cancelled, Ok(CancelResult::Cancelled));
+        }
+        let left = |queue: &TestQueue| queue.list().into_iter().map(|test| test.id);
+        assert!(left(&queue).eq([all[0].clone(), all[3].clone()]));
+        // The next leader knows that too.
+        drop(queue);
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 1).unwrap());
+        let new = submit(&queue, &olga);
+        assert!(left(&queue).eq([all[0].clone(), new]));
+    }
+
+    /// Nothing can be stored, for example because the disk is full.
+    #[test]
+    fn nobody_pushes_out_the_unstored_results_of_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let olga = operator("olga");
+        let of_olga = submit(&queue, &olga);
         let ann = machine().caller(Port::LeaderServer, Kind::Submitter, "ann");
-        let of_ann: Vec<_> = (0..=QueueInner::UNSTORED).map(|_| submit(&ann)).collect();
+        let of_ann = [(); QueueInner::UNSTORED + 1].map(|()| submit(&queue, &ann));
         std::fs::remove_dir_all(dir.path()).unwrap();
         for (id, by) in [(&of_olga, &olga)]
             .into_iter()

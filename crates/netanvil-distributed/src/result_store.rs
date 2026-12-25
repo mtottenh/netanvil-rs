@@ -37,6 +37,9 @@ pub struct StoredTestEntry {
     /// Position in the order of submission.
     #[serde(default)]
     pub number: u64,
+    /// Position in the order in which tests ended. The time of that only has whole seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<u64>,
 }
 
 /// Serializable form of `DistributedTestResult`. Percentiles are those of all
@@ -302,11 +305,34 @@ pub struct ResultStore {
     max_results: usize,
     /// All tests in the order of submission. Their IDs are the names of their
     /// files.
-    index: Vec<(u64, TestInfo)>,
+    index: Vec<Known>,
     /// See [`ResultStore::complete_since`].
     complete_since: String,
     leader_id: String,
     unwanted: Vec<String>,
+}
+
+/// What is known of a stored test without reading its file, see [`StoredTestEntry`].
+struct Known {
+    number: u64,
+    ended: Option<u64>,
+    info: TestInfo,
+}
+
+impl Known {
+    fn new(entry: &StoredTestEntry) -> Self {
+        Self {
+            number: entry.number,
+            ended: entry.ended,
+            info: entry.info.clone(),
+        }
+    }
+
+    /// In the order of submission. Older releases did not number the tests, so the time
+    /// comes first.
+    fn place(&self) -> (&str, u64, &str) {
+        (&self.info.created_at, self.number, &self.info.id.0)
+    }
 }
 
 /// Without the list, an agent may be busy for a minute more when a test begins.
@@ -356,22 +382,19 @@ impl ResultStore {
                             tracing::error!("cannot remove the password from {path:?}: {e}");
                         }
                     }
-                    index.push((entry.number, entry.info));
+                    index.push(Known::new(&entry));
                 }
                 Err(e) => tracing::error!("cannot read the stored test {path:?}: {e}"),
             }
         }
-        // Older releases did not number them, so the time comes first.
-        index.sort_by(|(m, a), (n, b)| {
-            (&a.created_at, m, &a.id.0).cmp(&(&b.created_at, n, &b.id.0))
-        });
+        index.sort_by(|a, b| a.place().cmp(&b.place()));
         let leader_id = leader_id(&dir)?;
         let unwanted = unwanted(&dir.join(UNWANTED));
         let complete_since = match fs::read_to_string(dir.join(COMPLETE_SINCE)) {
             Ok(time) => time,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Older releases have only removed the oldest ones.
-                let started = index.iter().filter_map(|(_, info)| info.started_at.clone());
+                let started = index.iter().filter_map(|t| t.info.started_at.clone());
                 started
                     .min()
                     .unwrap_or_else(|| timestamp(SystemTime::now()))
@@ -419,26 +442,33 @@ impl ResultStore {
 
     /// All stored tests in the order of submission.
     pub fn list(&self) -> Vec<TestInfo> {
-        self.index.iter().map(|(_, info)| info.clone()).collect()
+        self.index.iter().map(|t| t.info.clone()).collect()
     }
 
     pub fn info(&self, id: &TestId) -> Option<&TestInfo> {
-        let mut all = self.index.iter().map(|(_, info)| info);
+        let mut all = self.index.iter().map(|t| &t.info);
         all.find(|i| i.id == *id)
     }
 
     /// A number for the next test.
     pub fn next_number(&self) -> u64 {
-        self.index.iter().map(|(n, _)| n + 1).max().unwrap_or(1)
+        self.index.iter().map(|t| t.number + 1).max().unwrap_or(1)
+    }
+
+    /// A number for the next test that [ends](StoredTestEntry::ended).
+    pub fn next_end(&self) -> u64 {
+        let ended = self.index.iter().filter_map(|t| t.ended);
+        ended.max().map_or(1, |n| n + 1)
     }
 
     /// Save a test entry (metadata + spec + optional result) to disk. When this
     /// returns, it survives a crash of the machine.
     pub fn save(&mut self, entry: &StoredTestEntry) -> std::io::Result<()> {
         write_entry(&self.entry_path(&entry.info.id), entry)?;
-        match self.index.iter_mut().find(|(_, i)| i.id == entry.info.id) {
-            Some((_, info)) => *info = entry.info.clone(),
-            None => self.index.push((entry.number, entry.info.clone())),
+        let known = Known::new(entry);
+        match self.index.iter_mut().find(|t| t.info.id == entry.info.id) {
+            Some(old) => *old = known,
+            None => self.index.push(known),
         }
         self.prune();
         Ok(())
@@ -446,13 +476,13 @@ impl ResultStore {
 
     /// Remove a test if it is stored as one that is still to be run.
     pub fn forget_queued(&mut self, id: &TestId) -> std::io::Result<()> {
-        let is_it = |i: &TestInfo| i.id == *id && i.status == TestStatus::Queued;
-        if !self.index.iter().any(|(_, i)| is_it(i)) {
+        let is_it = |t: &Known| t.info.id == *id && t.info.status == TestStatus::Queued;
+        if !self.index.iter().any(is_it) {
             return Ok(());
         }
         match fs::remove_file(self.entry_path(id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => self.index.retain(|(_, i)| !is_it(i)),
+            _ => self.index.retain(|t| !is_it(t)),
         }
         // Without this, the file could be back after a crash of the machine.
         match fs::File::open(&self.dir) {
@@ -476,21 +506,23 @@ impl ResultStore {
 
     /// Remove the finished tests in excess of the maximum.
     fn prune(&mut self) {
-        let finished = self.index.iter().map(|(_, info)| info);
-        let old = in_excess(finished.filter(|i| i.status.is_final()), self.max_results);
+        let is_final = |t: &&Known| t.info.status.is_final();
+        let mut finished: Vec<_> = self.index.iter().filter(is_final).collect();
+        finished.sort_by_key(|t| t.ended);
+        let old = in_excess(finished.iter().map(|t| &t.info), self.max_results);
         self.forget_until(&old);
         for id in &old {
             if let Err(e) = fs::remove_file(self.entry_path(id)) {
                 tracing::warn!("cannot remove the old test {id}: {e}");
             }
         }
-        self.index.retain(|(_, info)| !old.contains(&info.id));
+        self.index.retain(|t| !old.contains(&t.info.id));
     }
 
     /// These tests are about to be removed.
     fn forget_until(&mut self, old: &HashSet<TestId>) {
-        let old = self.index.iter().filter(|(_, info)| old.contains(&info.id));
-        let ends = old.filter_map(|(_, info)| info.completed_at.as_ref());
+        let old = self.index.iter().filter(|t| old.contains(&t.info.id));
+        let ends = old.filter_map(|t| t.info.completed_at.as_ref());
         let Some(end) = ends.max().filter(|end| **end > self.complete_since) else {
             return;
         };
@@ -502,10 +534,10 @@ impl ResultStore {
     }
 }
 
-/// Which of these finished tests, in the order of submission, have to go so that `max`
-/// are left. It is always the oldest one of whoever has the most, so many tests of one
-/// person do not push out the results of those who have fewer. Those without an owner
-/// count as those of one more person.
+/// Which of these finished tests have to go so that `max` are left. It is always the one
+/// that ended first of whoever has the most, so many tests of one person do not push out
+/// the results of those who have fewer. Those without an owner count as those of one more
+/// person. Tests that ended in the same second come in the order in which they ended.
 pub(crate) fn in_excess<'a>(
     finished: impl Iterator<Item = &'a TestInfo>,
     max: usize,
@@ -676,6 +708,7 @@ pub(crate) mod tests {
             spec: make_spec(),
             result: None,
             number,
+            ended: None,
         }
     }
 

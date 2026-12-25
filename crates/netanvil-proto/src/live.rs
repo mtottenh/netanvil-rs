@@ -173,10 +173,10 @@ pub struct Figures {
     /// How many of these wait for a connection, at least. They are not sent yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<u64>,
-    /// How long a request uses its connection on average, in milliseconds. Only known if
-    /// others wait for it all the time.
+    /// How many connections there are, if none of them was free since the last snapshot.
+    /// Then, they took all requests that were `sent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on_connection: Option<f64>,
+    pub busy_connections: Option<u64>,
     /// `None` if there is no limit, too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_flight_limit: Option<u64>,
@@ -553,20 +553,12 @@ impl Connections {
         in_flight - self.waiting(in_flight).unwrap_or(0)
     }
 
-    /// How long a request uses one on average, in milliseconds. That can be calculated if
-    /// all of them were in use from the beginning of an interval to its end.
-    fn time_of_each(
-        self,
-        before: Option<u64>,
-        now: Option<u64>,
-        sent_per_sec: Option<f64>,
-    ) -> Option<f64> {
+    /// All of them, if they were in use from the beginning of an interval to its end.
+    fn all_busy(self, before: Option<u64>, now: Option<u64>) -> Option<u64> {
         let (to_each, all) = self.limits()?;
         // Otherwise, those of one target can be free while requests wait for another one.
         let have_all_the_same = to_each == all;
-        let were_in_use = have_all_the_same && before? >= all && now? > all;
-        let sent = sent_per_sec.filter(|sent| were_in_use && *sent > 0.0)?;
-        known(all as f64 / sent * 1e3)
+        (have_all_the_same && before? >= all && now? > all).then_some(all)
     }
 }
 
@@ -670,7 +662,7 @@ impl Figures {
         let (before, now) = (measured.in_flight_before, window.in_flight);
         let sent = sent(&measured.counts, connections, before, now);
         let sent = sent.and_then(|sent| per_sec(sent as f64));
-        let is_certain = |_: &f64| few_timed_out(&measured.counts);
+        let is_certain = few_timed_out(&measured.counts);
         let [response, service] = latencies(window);
         // Without requests, the engine says zero.
         let had_requests = window.total_requests > 0;
@@ -692,7 +684,7 @@ impl Figures {
             unanswered: per_sec(Waited::new(&measured.counts, 0).unanswered as f64),
             in_flight: now,
             waiting: now.and_then(|now| connections.waiting(now)),
-            on_connection: connections.time_of_each(before, now, sent.filter(is_certain)),
+            busy_connections: connections.all_busy(before, now).filter(|_| is_certain),
             in_flight_limit: limit(saturation.in_flight_capacity),
             failed: Some(failures(
                 secs,
@@ -718,7 +710,7 @@ impl Figures {
         let (before, now) = (in_flight_before, window.in_flight);
         let sent = sent(counts, connections, before, now);
         let sent = sent.and_then(|sent| per_sec(sent as f64));
-        let is_certain = |_: &f64| few_timed_out(counts);
+        let is_certain = few_timed_out(counts);
         Self {
             asked: asked.and_then(known),
             sent,
@@ -741,7 +733,7 @@ impl Figures {
             unanswered: per_sec(Waited::new(counts, 0).unanswered as f64),
             in_flight: now,
             waiting: now.and_then(|now| connections.waiting(now)),
-            on_connection: connections.time_of_each(before, now, sent.filter(is_certain)),
+            busy_connections: connections.all_busy(before, now).filter(|_| is_certain),
             in_flight_limit: limit(window.in_flight_capacity),
             failed: Some(failures(secs, counts, window.dropped, None)),
         }
@@ -800,13 +792,10 @@ impl Figures {
         let waiting = known.iter().filter_map(|part| part.waiting);
         let waiting = waiting.fold(0, u64::saturating_add);
         let is_certain = known.iter().all(|part| part.waiting.is_some());
-        let sent = sum(|part| part.sent);
-        // As the target sees it: how many connections were in use on average.
-        let in_use = sum(|part| Some(part.on_connection? * part.sent?));
         let longest = known.iter().filter_map(|part| Some(part.delays?.longest));
         Self {
             asked: sum(|part| part.asked).map(|asked| rounded(asked + asked_of_others)),
-            sent,
+            sent: sum(|part| part.sent),
             done: sum(|part| part.done),
             response,
             service,
@@ -820,9 +809,7 @@ impl Figures {
             unanswered: sum(|part| part.unanswered),
             in_flight: count(|part| part.in_flight),
             waiting: Some(waiting).filter(|waiting| is_certain || *waiting > 0),
-            on_connection: in_use
-                .zip(sent)
-                .map(|(in_use, sent)| rounded(in_use / sent)),
+            busy_connections: count(|part| part.busy_connections),
             in_flight_limit: count(|part| part.in_flight_limit),
             failed,
         }
@@ -1094,7 +1081,6 @@ impl Figures {
             &mut self.sent,
             &mut self.done,
             &mut self.unanswered,
-            &mut self.on_connection,
         ];
         let quantiles = [&mut self.response, &mut self.service];
         let quantiles = quantiles.into_iter();
@@ -1466,9 +1452,12 @@ mod tests {
         let figures = of(up_to(2));
         assert_eq!((figures.sent, figures.waiting), (Some(25.5), Some(1)));
         // One of the two was free at the beginning.
-        assert_eq!(figures.on_connection, None);
+        assert_eq!(figures.busy_connections, None);
         let figures = of(up_to(1));
-        assert_eq!(figures.sent.zip(figures.on_connection), Some((25.0, 40.0)));
+        assert_eq!(
+            (figures.sent, figures.busy_connections),
+            (Some(25.0), Some(1))
+        );
         let nothing = WorkerWindow::default();
         let silent = Figures::of_worker(&nothing, seconds(2), None, up_to(2), None);
         assert_eq!(
@@ -1494,7 +1483,7 @@ mod tests {
         let of = |connections| {
             with_connections(connections, &window, &SaturationInfo::default(), counts)
         };
-        let known = |f: &Figures| (f.sent, f.waiting, f.on_connection);
+        let known = |f: &Figures| (f.sent, f.waiting, f.busy_connections);
         // 10 were in flight at the beginning, and all of them had a connection. Those that
         // failed never got one.
         let few = of(up_to(40));
@@ -1502,9 +1491,9 @@ mod tests {
         assert_eq!(few.unanswered_part(), Some(0.2));
         let enough = of(up_to(214));
         assert_eq!(known(&enough), (Some(142.0), Some(0), None));
-        // All of these were in use all the time, for 250 ms by each request.
+        // All of these were in use all the time.
         let full = of(up_to(10));
-        assert_eq!(known(&full), (Some(40.0), Some(204), Some(250.0)));
+        assert_eq!(known(&full), (Some(40.0), Some(204), Some(10)));
         // For all that is known, they can wait for one target of these.
         let of_each = |to_each: u64, targets| Connections {
             targets,
@@ -1527,9 +1516,10 @@ mod tests {
         let mostly_unanswered = |timeouts| {
             let counts = Counts { timeouts, ..counts };
             let connections = up_to(10);
-            with_connections(connections, &window, &SaturationInfo::default(), counts).on_connection
+            let saturation = SaturationInfo::default();
+            with_connections(connections, &window, &saturation, counts).busy_connections
         };
-        assert_eq!(mostly_unanswered(1), full.on_connection);
+        assert_eq!(mostly_unanswered(1), Some(10));
         assert_eq!(mostly_unanswered(2), None);
         // With other protocols, they can have failed later.
         let unknown = of(Connections::default());
@@ -1539,9 +1529,9 @@ mod tests {
             let whole = Figures::sum(&parts, Quantiles::default(), Quantiles::default());
             assert_eq!(whole.in_flight, Some(428));
             assert_eq!(whole.unanswered_part(), Some(0.2));
-            (whole.waiting, whole.on_connection)
+            (whole.waiting, whole.busy_connections)
         };
-        assert_eq!(sum([&full, &full]), (Some(408), Some(250.0)));
+        assert_eq!(sum([&full, &full]), (Some(408), Some(20)));
         assert_eq!(sum([&full, &enough]), (Some(204), None));
         // At least.
         assert_eq!(sum([&full, &unknown]), (Some(204), None));

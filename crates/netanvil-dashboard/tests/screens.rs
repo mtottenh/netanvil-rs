@@ -188,7 +188,7 @@ fn too_few_connections_are_not_a_slow_target() {
         // Each agent has 800 connections, and the target needs one for 200 ms.
         figures.in_flight = Some(12_000 * agents);
         figures.waiting = Some(11_200 * agents);
-        figures.on_connection = Some(200.0);
+        figures.busy_connections = Some(800 * agents);
         figures.unanswered = Some(211.0 * agents as f64);
     };
     let mut app = with("fine", |now| {
@@ -244,16 +244,16 @@ fn a_pause_is_not_called_silent_while_something_is_sent() {
     let mut app = with("fine", |now| now.nodes.truncate(1));
     let mut first_lines = |sent: f64, waiting: u64| {
         let mut now = app.now().unwrap().clone();
-        (now.number, now.at) = (now.number + 1, now.at + 1.0);
+        (now.interval, now.number, now.at) = (3.0, now.number + 1, now.at + 3.0);
         (now.held, now.control) = (Some(0.0), None);
         for figures in [&mut now.figures, &mut now.nodes[0].figures] {
             (figures.asked, figures.sent, figures.done) = (Some(0.0), Some(sent), Some(sent));
             (figures.in_flight, figures.waiting) = (Some(waiting + 5), Some(waiting));
-            figures.on_connection = Some(500.0).filter(|_| waiting > 0);
+            figures.busy_connections = Some(5).filter(|_| waiting > 0);
             figures.service.p99 = Some(4_000.0).filter(|_| sent > 0.0);
             figures.failed = Some([].into_iter().collect());
         }
-        app.clock += Duration::from_secs(1);
+        app.clock += Duration::from_secs(3);
         app.model.push(now, app.clock);
         let screen = text(&draw(&mut app, 100, 30));
         let lines = screen.lines().filter(|line| {
@@ -265,7 +265,7 @@ fn a_pause_is_not_called_silent_while_something_is_sent() {
     let load = |lines: String| lines.lines().next().map(String::from);
     // They can be from before the pause.
     assert_eq!(
-        load(first_lines(300.0, 220)).as_deref(),
+        load(first_lines(10.0, 230)).as_deref(),
         Some(" Load     ok     paused by hand")
     );
     assert_eq!(

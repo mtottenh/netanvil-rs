@@ -1521,6 +1521,9 @@ That is the least that can be true, and some of it stays unknown:
 
 - With several targets, nobody knows for which of them the requests wait. So the view
   does not say how long these need, or how many connections would be enough.
+- With one target, that follows from how many requests all connections take while none is
+  free. A target can answer many at once and then none for a while, so the view waits
+  until each connection was used five times on average.
 - A request that timed out may have had a connection or not. If some do while others
   wait, the view says how many were sent at most.
 - Nothing is known for HTTP/2, UDP and DNS, nor with a plugin, which may send its

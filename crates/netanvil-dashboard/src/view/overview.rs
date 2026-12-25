@@ -13,7 +13,8 @@ use super::parts::*;
 use super::Page;
 use crate::app::{App, Item};
 use crate::findings::{
-    catches_up, have_waited, is_low, may_be_unsent, seconds, word_of_thread, Problem, Side, Word,
+    catches_up, have_waited, is_low, may_be_unsent, seconds, usage, word_of_thread, Problem, Side,
+    Word,
 };
 use crate::fmt;
 use crate::model::{median, Place};
@@ -388,7 +389,8 @@ impl Page<'_> {
         };
         if have_waited(app.back_from_here(), &app.place) {
             let got = fmt::known(f.sent, |sent| fmt::rate(sent, 11));
-            let Some(time) = f.on_connection.map(|time| fmt::ms(Some(time))) else {
+            let usage = usage(app.back_from_here(), &app.place);
+            let Some(time) = usage.map(|usage| fmt::ms(Some(usage.time()))) else {
                 let text = format!("gets {got}/s, {fails}. How long it needs is not known");
                 return (Word::Unknown, text);
             };

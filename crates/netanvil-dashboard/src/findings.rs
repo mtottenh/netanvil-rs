@@ -128,6 +128,9 @@ const FAILING: f64 = 0.05;
 const TOO_LOW: f64 = 0.99;
 /// How many intervals it takes at most to tell something from chance.
 const TO_BE_CERTAIN: usize = 30;
+/// How many requests each connection must have had to say how long one needs it. If answers
+/// come all at once, chance can add or take one.
+const USES: f64 = 5.0;
 /// Less than this part of the time is not called waiting for a CPU.
 const WAITS: f64 = 0.05;
 /// A target that answers fewer requests than are sent falls behind. A single
@@ -502,9 +505,45 @@ pub fn may_be_unsent(figures: &Figures) -> bool {
     waits_for_connections(figures) && timed_out.is_some_and(|n| n > (1.0 - TOO_LOW) * done)
 }
 
+/// What requests do to their connections while none of these is free.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Usage {
+    pub connections: f64,
+    /// How many requests they take in a second.
+    per_sec: f64,
+}
+
+impl Usage {
+    /// How long a request needs its connection on average, in milliseconds.
+    pub fn time(self) -> f64 {
+        self.connections / self.per_sec * 1e3
+    }
+}
+
+/// How the connections were used in the latest of these, from as many as it takes to know
+/// that. `latest` goes back in time.
+pub fn usage<'a>(latest: impl Iterator<Item = &'a Snapshot>, place: &Place) -> Option<Usage> {
+    let (mut all, mut sent, mut time) = (None, 0.0, 0.0);
+    for now in latest {
+        let figures = figures_of(now, place)?;
+        // With one agent more or less, there are others.
+        let busy = figures.busy_connections?;
+        let connections = *all.get_or_insert(busy) as f64;
+        sent += figures.sent.filter(|_| all == Some(busy))? * now.interval;
+        time += now.interval;
+        if sent >= USES * connections {
+            return Some(Usage {
+                connections,
+                per_sec: sent / time,
+            });
+        }
+    }
+    None
+}
+
 /// Before the number of those that wait, if more of them may do so.
 pub fn at_least(figures: &Figures) -> &'static str {
-    match figures.on_connection {
+    match figures.busy_connections {
         Some(_) => "",
         None => "at least ",
     }
@@ -528,6 +567,7 @@ struct Seen<'a> {
     is_behind: bool,
     is_low: bool,
     have_waited: bool,
+    usage: Option<Usage>,
 }
 
 impl Seen<'_> {
@@ -577,32 +617,30 @@ impl Seen<'_> {
     /// What helps if there are too few connections. Whether the target should need less time
     /// is for others to say.
     fn for_connections(&self) -> String {
-        let f = self.figures;
-        let known = f.on_connection.zip(f.sent);
-        let Some((time, sent)) = known.filter(|_| waits_for_connections(f)) else {
+        let known = self.usage.zip(self.figures.asked);
+        let Some((usage, asked)) = known else {
             return "The target is slow or does not answer, or --max-connections is too low for \
                     the rate. If there are several targets, a single one can be the reason."
                 .into();
         };
-        let asked = f.asked.unwrap_or(sent);
-        let advice = match asked / sent {
+        let advice = match asked / usage.per_sec {
             times if times >= 1.05 => format!(
-                "The rate needs at least {} times as many (--max-connections), or a faster \
+                "The rate needs at least about {} times as many (--max-connections), or a faster \
                  target.",
                 fmt::rate(times, 7)
             ),
             times if times < 0.95 => format!(
                 "That is enough for the rate now. What still waits is from before, and gets \
                  less by {} requests/s.",
-                fmt::rate(sent - asked, 11)
+                fmt::rate(usage.per_sec - asked, 11)
             ),
             _ => "The rate needs a few more (--max-connections), or a faster target.".into(),
         };
-        let in_use = match (sent * time / 1e3).round() {
+        let in_use = match usage.connections {
             1.0 => "The only connection is".into(),
             all => format!("All {} connections are", fmt::count(all)),
         };
-        let time = fmt::ms(Some(time));
+        let time = fmt::ms(Some(usage.time()));
         format!("{in_use} in use, and a request needs one for {time} ms on average. {advice}")
     }
 
@@ -788,6 +826,7 @@ fn of_node(node: &Node, now: &Snapshot, history: &History<Moment>, about: &About
         is_behind: stays_behind(now, history, &here),
         is_low: is_low(back_from(now, history), &here),
         have_waited: have_waited(back_from(now, history), &here),
+        usage: usage(back_from(now, history), &here),
     };
     let has = |problems: &[Problem], word| problems.iter().any(|p: &Problem| p.word() == word);
     let is_stuck = seen.client.contains(&ClientSignal::UnresponsiveWorker);
@@ -880,6 +919,7 @@ fn join(now: &Snapshot, history: &History<Moment>, problems: &mut Vec<Problem>) 
         is_behind: stays_behind(now, history, &Place::Test),
         is_low: is_low(back_from(now, history), &Place::Test),
         have_waited: have_waited(back_from(now, history), &Place::Test),
+        usage: usage(back_from(now, history), &Place::Test),
     };
     let of_test = [
         (Side::Target, Word::Fails, test.fails()),
@@ -1183,13 +1223,13 @@ mod tests {
     /// certainly, although it is a part of the time from the start.
     #[test]
     fn a_wait_for_a_connection_is_told_from_a_slow_target() {
-        // 100 connections, and an answer takes 500 ms.
+        // An answer takes 500 ms.
         let figures = |waiting: Option<u64>| Figures {
             sent: Some(200.0),
             done: Some(200.0),
             in_flight: Some(2_000),
             waiting,
-            on_connection: waiting.filter(|n| *n > 0).map(|_| 500.0),
+            busy_connections: waiting.filter(|n| *n > 0).map(|_| 100),
             service: Quantiles {
                 p99: Some(10_033.0),
                 ..Default::default()
@@ -1201,7 +1241,8 @@ mod tests {
             one.figures = figures;
             one.signals.target = target.to_vec();
             one.signals.client = client.to_vec();
-            let now = snapshot(vec![one]);
+            let mut now = snapshot(vec![one]);
+            now.interval = 3.0;
             let (problems, _) = find(&About::default(), &now, &History::new(10));
             let mut problems = problems.into_iter().map(|p| {
                 let word = p.word().text();
@@ -1220,7 +1261,7 @@ mod tests {
         assert_eq!(
             advice,
             "All 100 connections are in use, and a request needs one for 500 ms on average. The \
-             rate needs at least 2 times as many (--max-connections), or a faster target."
+             rate needs at least about 2 times as many (--max-connections), or a faster target."
         );
         let (text, _) = told(Some(1_900), &[slow, ServerSignal::InFlightLimit], &[]);
         assert!(text.ends_with("connection, more are not sent"), "{text}");
@@ -1231,7 +1272,7 @@ mod tests {
         assert_eq!(same, advice);
         // Nobody knows for which of several targets they wait.
         let several = Figures {
-            on_connection: None,
+            busy_connections: None,
             ..figures(Some(1_900))
         };
         let (text, advice) = told_with(several, &[slow], &[]);
@@ -1292,11 +1333,42 @@ mod tests {
                 is_behind: true,
                 is_low: false,
                 have_waited: false,
+                usage: None,
             };
             seen.slow().unwrap().advice
         };
         assert!(falls_behind(Some(0)).ends_with("gets more than it can answer."));
         assert!(falls_behind(None).contains("too few connections, sockets or streams"));
+    }
+
+    /// How long they need it does not follow from a single interval if answers come together.
+    #[test]
+    fn how_long_requests_need_a_connection() {
+        // How many requests go out in each second.
+        let time = |sent: &[u32], busy: &[Option<u64>]| {
+            let seconds = sent.iter().zip(busy).map(|(sent, busy)| {
+                let mut now = second(10.0, f64::from(*sent));
+                now.figures.busy_connections = *busy;
+                now
+            });
+            let seconds: Vec<_> = seconds.collect();
+            let usage = usage(seconds.iter().rev(), &Place::Test)?;
+            Some((usage.connections, usage.time().round()))
+        };
+        // Five connections, and each request needs one for 2.5 s.
+        let bursts = [0, 5, 0, 5, 0, 0, 5, 0, 5, 0, 0, 5, 0, 5];
+        let busy = [Some(5); 14];
+        assert_eq!(time(&bursts[..11], &busy), None);
+        assert_eq!(time(&bursts[..12], &busy), Some((5.0, 2_200.0)));
+        assert_eq!(time(&bursts[..13], &busy), Some((5.0, 2_400.0)));
+        // As soon as that is known, it does not matter how it was before.
+        let faster = [0, 5, 10, 10, 10];
+        assert_eq!(time(&faster, &busy), Some((5.0, 500.0)));
+        // One of them was free, or there are more of them now.
+        assert_eq!(time(&[10; 3], &[Some(5), Some(5), None]), None);
+        assert_eq!(time(&[10; 3], &[Some(5), None, Some(5)]), None);
+        assert_eq!(time(&[10; 3], &[Some(5), Some(5), Some(6)]), None);
+        assert_eq!(time(&[], &[]), None);
     }
 
     /// The last requests that waited are answered when none waits any more.
@@ -1332,6 +1404,7 @@ mod tests {
                 is_behind: false,
                 is_low: false,
                 have_waited,
+                usage: None,
             };
             seen.slow().is_some()
         };

@@ -644,7 +644,7 @@ impl MadeUp {
                 )),
                 in_flight: Some((done * load.slow * 1.3 / 1000.0) as u64),
                 waiting: Some(0),
-                on_connection: None,
+                busy_connections: None,
                 in_flight_limit: Some(4096),
                 failed,
             },

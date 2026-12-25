@@ -152,6 +152,7 @@ extern "C" fn end_at_once(signal: c_int) {
 /// nothing that a signal handler may not call.
 pub fn end_now(signal: c_int) {
     terminal::restore(terminal::PATIENCE);
+    interrupt_others(|| ());
     // SAFETY: the default action runs no code of this process.
     unsafe {
         libc::signal(signal, libc::SIG_DFL);

@@ -312,6 +312,22 @@ impl<S: Source> View<S> {
                 Ok(Err(_)) | Err(_) => self.close(),
             }
         }
+        if let (State::Shown { .. }, CtrlC::Interrupt) = (&self.state, self.ctrl_c) {
+            self.last_keys();
+        }
+    }
+
+    /// The test is over. Whoever has pressed Ctrl-C just now means the script as well that
+    /// runs it, and without the view, that would have got it.
+    fn last_keys(&mut self) {
+        let mut buf = [0; 4096];
+        let now = Instant::now();
+        let keys = self
+            .parser
+            .feed(self.terminal.read(&mut buf).unwrap_or_default(), now);
+        if keys.contains(&Input::Key(Key::Ctrl('c'))) && self.presses.press(now) > 0 {
+            signals::interrupt();
+        }
     }
 
     /// Give the terminal back.

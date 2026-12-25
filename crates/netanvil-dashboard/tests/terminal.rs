@@ -7,6 +7,7 @@ mod made_up;
 
 use std::fs::File;
 use std::io::{IsTerminal, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
@@ -76,6 +77,7 @@ fn the_program() {
         }
         match event {
             Event::Told(netanvil_dashboard::Command::Hold(_)) => match &plan[..] {
+                "end while the view is busy" => break,
                 "panic" => panic!("everything is lost"),
                 "panic elsewhere" => {
                     let thread = std::thread::spawn(|| panic!("a part is lost"));
@@ -126,6 +128,20 @@ fn hang() -> ! {
     }
 }
 
+/// The view is busy until somebody has pressed a key.
+fn wait_for_a_key() {
+    let _ = std::io::stderr().write_all(b"it is busy\n");
+    let tty = File::open("/dev/tty").unwrap();
+    let mut waiting = 0;
+    while waiting == 0 {
+        std::thread::sleep(Duration::from_millis(20));
+        // SAFETY: there is room for the number.
+        unsafe { libc::ioctl(tty.as_raw_fd(), libc::FIONREAD, &mut waiting) };
+    }
+    // Then the end of the test comes before it looks for keys again.
+    std::thread::sleep(Duration::from_millis(200));
+}
+
 impl Source for Program {
     fn update(&mut self, app: &mut App) -> bool {
         if std::mem::take(&mut self.is_told) {
@@ -141,6 +157,9 @@ impl Source for Program {
     fn tell(&mut self, command: netanvil_dashboard::Command) {
         self.is_told = true;
         self.test.tell(command);
+        if self.plan == "end while the view is busy" {
+            wait_for_a_key();
+        }
     }
 
     fn interrupted(&mut self) {
@@ -346,6 +365,44 @@ fn ctrl_c_is_for_a_script_as_well_but_only_at_the_end() {
         "the next one",
     ];
     assert_in_order(&terminal, &expected);
+}
+
+/// Nobody can know that the test ends by itself just then.
+#[test]
+fn ctrl_c_is_for_a_script_as_well_when_the_view_does_not_read_it_any_more() {
+    let script = r#"trap 'echo "the script, too"' INT; "$0" "$@""#;
+    let mut command = command("end while the view is busy", &["sh", "-c", script]);
+    let mut terminal = Terminal::run(&mut command, (80, 24), None, None);
+    terminal.wait_for_text("checkout-soak");
+    pause(&mut terminal);
+    terminal.wait_for_text("it is busy");
+    terminal.send("\x03");
+    assert!(terminal.end().success());
+    assert_in_order(&terminal, &["the report", "the script, too"]);
+}
+
+/// Its end comes at once then, but the script has to know of Ctrl-C all the same.
+#[test]
+fn ctrl_c_is_for_a_script_as_well_if_something_else_ends_the_program() {
+    let id = tempfile::NamedTempFile::new().unwrap();
+    let script = r#"
+        trap 'echo "the script, too"' INT
+        sh -c 'echo $$ > "$ID"; exec "$0" "$@"' "$0" "$@"
+        echo "the next one"
+    "#;
+    let mut command = command("run", &["sh", "-c", script]);
+    command.env("ID", id.path());
+    let mut terminal = Terminal::run(&mut command, (80, 24), None, None);
+    terminal.wait_for_text("checkout-soak");
+    terminal.send("\x03");
+    terminal.wait_for_text("waiting for the last requests");
+    let id = std::fs::read_to_string(id.path()).unwrap();
+    // SAFETY: this only sends a signal.
+    unsafe { libc::kill(id.trim().parse().unwrap(), libc::SIGHUP) };
+    terminal.end();
+    let expected = ["a line of the log", "the script, too", "the next one"];
+    assert_in_order(&terminal, &expected);
+    assert!(!terminal.screen.normal().contains("the report"));
 }
 
 /// Then the end of the program has nothing to do with it.

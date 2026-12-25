@@ -104,11 +104,15 @@ to get the old number, which was the number of CPUs minus 2.
   of JSON results as `connection_wait_mean_ns`, `connection_wait_max_ns` and
   `connection_wait_ratio`, in results of a leader as `connection_wait_mean_ms`, and
   in the metrics for Prometheus. The event log has a new column `connection_wait_us`
-  before `total_us`, which still contains it, so read its columns by name.
+  before `total_us`, which still contains it, so read its columns by name. A criterion
+  about the service time can still fail because of the queue alone: requests without an
+  answer count as slower than all others, also if they were still waiting for a
+  connection when the test ended or gave up waiting.
 - **A test in which requests wait for a connection for longer than the server takes to
   answer them counts as limited by the client** (`TooFewConnections`). It used to
-  be healthy, or the server was said to answer slowly. There is a new reason for a
-  saturated server, `Pauses`.
+  be healthy, or the server was said to answer slowly. If the connections would have
+  been enough at the usual speed of the server, it is blamed as well. This is a new
+  reason for a saturated server, `Slowdown`.
 - **Requests without an answer raise the latency in `--require`.** If 4% of all
   got none, `latency-p95` is nearly the highest latency of the others, as these are
   slower than all of them. It used to be the 95th percentile of the others, as in the

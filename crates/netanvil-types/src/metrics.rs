@@ -126,9 +126,8 @@ pub struct ConnectionWaits {
     pub max_ns: u64,
     /// Requests that waited for longer than the target then took.
     pub longer_than_service: u64,
-    /// What the target took for all requests, and for the slowest.
+    /// What the target took for all requests together.
     pub service_sum_ns: u64,
-    pub service_max_ns: u64,
 }
 
 impl ConnectionWaits {
@@ -137,7 +136,6 @@ impl ConnectionWaits {
             max_ns: wait_ns,
             longer_than_service: u64::from(wait_ns > service_ns),
             service_sum_ns: service_ns,
-            service_max_ns: service_ns,
         });
     }
 
@@ -145,7 +143,6 @@ impl ConnectionWaits {
         self.max_ns = self.max_ns.max(other.max_ns);
         self.longer_than_service += other.longer_than_service;
         self.service_sum_ns = self.service_sum_ns.saturating_add(other.service_sum_ns);
-        self.service_max_ns = self.service_max_ns.max(other.service_max_ns);
     }
 }
 
@@ -576,11 +573,11 @@ pub enum ServerSignal {
     Errors,
     /// The p99 service time exceeds 5 seconds.
     SlowResponses,
-    /// Requests waited for a connection, but not much longer than the slowest
-    /// others took, which was at least ten times as long as usual. So these, and
-    /// not the number of connections alone, explain the waits: the server probably
-    /// paused.
-    Pauses,
+    /// Requests waited for a connection, as described at
+    /// [`ClientSignal::TooFewConnections`], but the connections would have been
+    /// enough if the server had always been as fast as it was at other times. It
+    /// paused, became slower, or took very long for some requests.
+    Slowdown,
     /// The in-flight limit was reached: requests were not sent, because too many
     /// others were unanswered.
     InFlightLimit,

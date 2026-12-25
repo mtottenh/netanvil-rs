@@ -698,7 +698,7 @@ fn a_backlog_that_is_not_sent_is_not_blamed_on_the_server() {
     let s = &result.saturation;
     let too_few = ClientSignal::TooFewConnections;
     assert!(s.client_signals.contains(&too_few), "{s:?}");
-    assert_eq!(s.server_signals, [ServerSignal::Pauses], "{s:?}");
+    assert_eq!(s.server_signals, [ServerSignal::Slowdown], "{s:?}");
     assert_summary_says(&result, "too few connections");
 }
 

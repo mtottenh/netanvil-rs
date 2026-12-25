@@ -3,6 +3,8 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use hdrhistogram::Histogram;
+use netanvil_metrics::histogram::new_latency_histogram;
 use netanvil_metrics::AggregateMetrics;
 use netanvil_types::{
     ClientSignal, MetricsSnapshot, SaturationAssessment, SaturationInfo, ServerSignal, WorkerDrops,
@@ -101,6 +103,8 @@ pub(crate) struct SaturationDetector {
     workers: Vec<WorkerLoad>,
     recent: RecentLoad,
     stall: StallDetector,
+    was_stalled: bool,
+    usual_speed: UsualSpeed,
     responsiveness: Responsiveness,
     /// Total rate that the timer thread follows.
     pub target: f64,
@@ -144,6 +148,8 @@ impl SaturationDetector {
             ],
             recent: RecentLoad::new(control_interval * 3, start),
             stall: StallDetector::default(),
+            was_stalled: false,
+            usual_speed: UsualSpeed::default(),
             responsiveness: Responsiveness::default(),
             target: 0.0,
             target_since: start,
@@ -250,11 +256,12 @@ impl SaturationDetector {
         let longest_silence = 2 * self.report_interval + REPORT_GRACE;
         let responsive =
             |w: &WorkerLoad| now.saturating_duration_since(w.reported_at) <= longest_silence;
+        self.usual_speed.observe(tick.service_time_histogram());
         let mut load = Load {
             expected,
             dispatched: new.dispatched,
             dropped: new.dropped,
-            ..self.in_flight_load()
+            ..self.state(total)
         };
         let unresponsive = !self.workers.iter().all(responsive);
         let service_p99 = total.service_time_histogram().value_at_quantile(0.99);
@@ -265,6 +272,7 @@ impl SaturationDetector {
             Duration::from_nanos(service_p99),
             self.report_interval,
         );
+        self.was_stalled = load.stalled;
 
         let responsiveness = &mut self.responsiveness;
         responsiveness.failing = unresponsive;
@@ -326,8 +334,9 @@ impl SaturationDetector {
                 + counts.in_flight_drops
                 + total.abandoned_requests(),
             dropped: self.dropped(timer),
+            ended_in_silence: self.was_stalled,
             // `stalled` is not set: what was never answered has been abandoned.
-            ..self.in_flight_load()
+            ..self.state(total)
         };
         let mut info = SaturationInfo {
             rate_achievement: achievement(counts.requests, self.expected),
@@ -349,10 +358,12 @@ impl SaturationDetector {
         info
     }
 
-    fn in_flight_load(&self) -> Load {
+    /// What does not belong to any period. `total` is the test so far.
+    fn state(&self, total: &AggregateMetrics) -> Load {
         Load {
             in_flight: self.in_flight(),
             in_flight_capacity: self.workers.iter().map(|w| w.capacity).sum(),
+            usual_service_ns: self.usual_speed.of(total),
             ..Default::default()
         }
     }
@@ -414,12 +425,56 @@ pub(crate) struct Load {
     pub in_flight_capacity: u64,
     /// The server stopped answering, see [`StallDetector`].
     pub stalled: bool,
+    /// That was so until the end of the test.
+    pub ended_in_silence: bool,
+    /// See [`UsualSpeed`].
+    pub usual_service_ns: Option<u64>,
 }
 
 impl Load {
     fn at_in_flight_limit(&self) -> bool {
         self.in_flight_capacity > 0 && self.in_flight >= self.in_flight_capacity
     }
+}
+
+/// How long the server takes for a request when it is doing well: the lowest
+/// median service time in any part of the test so far.
+///
+/// The median of the whole test would become that of the bad times if they last
+/// for long enough. More requests per part make it less a matter of luck, which
+/// lowers the result if service times vary a lot.
+#[derive(Default)]
+struct UsualSpeed {
+    /// Of the requests since the last part.
+    recent: Option<Histogram<u64>>,
+    best_ns: Option<u64>,
+}
+
+impl UsualSpeed {
+    const REQUESTS_PER_PART: u64 = 100;
+
+    fn observe(&mut self, tick: &Histogram<u64>) {
+        let recent = self.recent.get_or_insert_with(new_latency_histogram);
+        recent
+            .add(tick)
+            .expect("histograms of latencies have the same range");
+        if recent.len() >= Self::REQUESTS_PER_PART {
+            let median = recent.value_at_quantile(0.5);
+            self.best_ns = Some(self.best_ns.map_or(median, |best| best.min(median)));
+            recent.reset();
+        }
+    }
+
+    /// `total` is the test so far, which has to do until there is a part.
+    fn of(&self, total: &AggregateMetrics) -> Option<u64> {
+        self.best_ns.or_else(|| median(total))
+    }
+}
+
+/// Median service time, `None` if no request was successful.
+fn median(metrics: &AggregateMetrics) -> Option<u64> {
+    let service = metrics.service_time_histogram();
+    (!service.is_empty()).then(|| service.value_at_quantile(0.5))
 }
 
 /// Notices when a server that did answer no longer does.
@@ -608,7 +663,6 @@ fn client_signals(
         counts.not_issued + counts.generator_errors,
         counts.requests + counts.generator_errors,
     );
-    let gave_up = ratio(counts.client_errors - counts.not_issued, counts.requests);
     present([
         (ClientSignal::TooFewRequests, too_few),
         (ClientSignal::Backpressure, too_busy),
@@ -616,7 +670,7 @@ fn client_signals(
         (ClientSignal::Errors, failed > 0.05),
         (
             ClientSignal::TooFewConnections,
-            gave_up > 0.05 || waits_dominate(metrics),
+            counts.many_gave_up() || waits_dominate(metrics),
         ),
     ])
 }
@@ -642,24 +696,24 @@ fn waits_dominate(metrics: &AggregateMetrics) -> bool {
         && metrics.counts().connection_wait_mean_ns() >= Some(NOTICEABLE_WAIT_NS)
 }
 
-/// Whether the waits for a connection are due to a pause of the server.
+/// Whether there would have been enough connections if the server had taken as
+/// long as usual for every request. `None` if that is not known.
 ///
-/// Requests that arrive during a pause wait until it ends, just as long as those
-/// that have a connection. If the server is just as fast as ever, but there are
-/// too few connections for the rate, the queue grows, and the waits become much
-/// longer than any reply takes. Their maximum is then at least twice their mean,
-/// which is more than a reply takes, so 1.5 is a limit between the two cases.
+/// While requests wait, all connections are busy. If they are too few for the
+/// rate, the requests that were due would have kept them busy for longer than
+/// that at the usual speed as well. If not, the server was slower at times, by a
+/// pause or for good, or it takes much longer for some requests than for others.
 ///
-/// But no wait is longer than the timeout. If that is short, only the replies tell:
-/// the slowest is far from usual if there was a pause.
-fn waits_for_paused_server(metrics: &AggregateMetrics) -> bool {
-    let waits = metrics.connection_waits();
-    let service = metrics.service_time_histogram();
-    let usual = service.value_at_quantile(0.5);
-    waits_dominate(metrics)
-        && waits.max_ns <= waits.service_max_ns.saturating_mul(3) / 2
-        && !service.is_empty()
-        && waits.service_max_ns >= usual.saturating_mul(10)
+/// If the server has been slow from the start, that is its usual speed: nothing
+/// tells it from one that needs more connections.
+fn were_enough_connections(load: &Load, metrics: &AggregateMetrics) -> Option<bool> {
+    let usual_ns = load.usual_service_ns?;
+    let attempted = load.dispatched + load.dropped;
+    // Otherwise it works off a queue from before.
+    let is_comparable = attempted >= metrics.total_requests();
+    let needed_ns = attempted as f64 * usual_ns as f64;
+    let busy_ns = metrics.connection_waits().service_sum_ns as f64;
+    is_comparable.then_some(needed_ns < busy_ns)
 }
 
 /// Whether so many of the requests were delayed that this says something. Among a
@@ -686,15 +740,17 @@ fn server_signals(load: &Load, metrics: &AggregateMetrics) -> Vec<ServerSignal> 
         ratio(withheld, requests + withheld) > 0.01 || (requests == 0 && load.at_in_flight_limit());
 
     let errors = metrics.total_errors() - metrics.counts().client_errors;
+    let enough = waits_dominate(metrics)
+        .then(|| were_enough_connections(load, metrics))
+        .flatten();
     // If the queue for connections just grows, most requests that have no answer
     // are in it, and the server has never seen them.
-    let paused = waits_for_paused_server(metrics);
-    let only_queued = waits_dominate(metrics) && !paused;
+    let only_queued = enough == Some(false) && !load.ended_in_silence;
 
     present([
         (ServerSignal::Errors, ratio(errors, requests) > 0.05),
         (ServerSignal::SlowResponses, service_p99_ns > 5_000_000_000),
-        (ServerSignal::Pauses, paused),
+        (ServerSignal::Slowdown, enough == Some(true)),
         (ServerSignal::InFlightLimit, limit_reached && !only_queued),
         (ServerSignal::NoResponses, load.stalled),
         (
@@ -716,7 +772,11 @@ fn ratio(part: u64, whole: u64) -> f64 {
 mod tests {
     use super::*;
     use netanvil_metrics::HdrMetricsCollector;
-    use netanvil_types::{ExecutionResult, MetricsCollector, TimingBreakdown};
+    use netanvil_types::{
+        ClientError, ExecutionError, ExecutionResult, MetricsCollector, TimingBreakdown,
+    };
+    use rand::{rngs::SmallRng, SeedableRng};
+    use rand_distr::{Distribution, Exp1};
     use std::time::{Duration, Instant};
     use SaturationAssessment::*;
 
@@ -853,7 +913,11 @@ mod tests {
         let requests = snapshot.counts.requests;
         let mut aggregate = AggregateMetrics::new();
         aggregate.merge(&snapshot);
-        let info = assess(&on_schedule(requests), &aggregate);
+        let load = Load {
+            usual_service_ns: median(&aggregate),
+            ..on_schedule(requests)
+        };
+        let info = assess(&load, &aggregate);
         (info.client_signals, info.server_signals)
     }
 
@@ -878,6 +942,9 @@ mod tests {
         let few = (0..1000).map(|i| (if i < 90 { 900_000 } else { 0 }, 5_000));
         assert_eq!(signals_of_waits(few), healthy);
         assert_eq!(signals_of_waits([(9000, 10), (9000, 10)]), healthy);
+        // More of them, but the others have no reason to complain.
+        let some = (0..1000).map(|i| (if i < 150 { 20_000 } else { 0 }, 10_000));
+        assert_eq!(signals_of_waits(some), healthy);
     }
 
     #[test]
@@ -903,6 +970,7 @@ mod tests {
             aggregate.merge(&snapshot);
             let load = Load {
                 in_flight: abandoned,
+                usual_service_ns: Some(5_000_000),
                 ..on_schedule(200)
             };
             assess(&load, &aggregate).server_signals
@@ -916,20 +984,279 @@ mod tests {
         }
     }
 
+    /// A client that sends at a constant rate over a few connections, first come,
+    /// first served. Times are in seconds.
+    #[derive(Clone, Copy)]
+    struct Model {
+        rps: u64,
+        connections: usize,
+        timeout: f64,
+        /// 0 = unlimited.
+        max_in_flight: u64,
+        secs: u64,
+        /// How long the test waits for answers after that.
+        drain: u64,
+    }
+
+    const MODEL: Model = Model {
+        rps: 100,
+        connections: 5,
+        timeout: 30.0,
+        max_in_flight: 0,
+        secs: 20,
+        drain: 1,
+    };
+
+    impl Model {
+        /// The assessment of each second, and that of the whole test. `takes`
+        /// tells how long the server takes for a request that it gets at some
+        /// time.
+        fn run(self, takes: impl Fn(f64, u64) -> f64) -> (Vec<SaturationInfo>, SaturationInfo) {
+            let start = Instant::now();
+            let at = |secs: f64| start + Duration::from_secs_f64(secs);
+            let mut free_from = vec![0.0_f64; self.connections];
+            // The end of each request, or None if it is not sent.
+            let mut requests: Vec<(f64, Option<(f64, ExecutionResult)>)> = Vec::new();
+            for n in 0..self.rps * self.secs {
+                let due = n as f64 / self.rps as f64;
+                let ends = requests.iter().filter_map(|(_, sent)| sent.as_ref());
+                let in_flight = ends.filter(|(end, _)| *end > due).count() as u64;
+                if self.max_in_flight > 0 && in_flight >= self.max_in_flight {
+                    requests.push((due, None));
+                    continue;
+                }
+                let connection = free_from.iter_mut().min_by(|a, b| a.total_cmp(b)).unwrap();
+                let wait = (*connection - due).clamp(0.0, self.timeout);
+                let left = self.timeout - wait;
+                let service = if left > 0.0 {
+                    takes(due + wait, n)
+                } else {
+                    0.0
+                };
+                let error = match () {
+                    _ if left <= 0.0 => {
+                        let limit = self.connections;
+                        Some(ClientError::PoolExhausted { limit }.into())
+                    }
+                    _ if service > left => Some(ExecutionError::Timeout),
+                    _ => None,
+                };
+                let end = due + wait + service.min(left);
+                if left > 0.0 {
+                    *connection = end;
+                }
+                let result = ExecutionResult {
+                    request_id: n,
+                    intended_time: at(due),
+                    sent_time: at(due),
+                    actual_time: at(due),
+                    dispatch_time: at(due),
+                    timing: TimingBreakdown {
+                        connection_wait: Duration::from_secs_f64(wait),
+                        total: Duration::from_secs_f64(end - due),
+                        ..Default::default()
+                    },
+                    status: error.is_none().then_some(200),
+                    bytes_sent: 0,
+                    response_size: 0,
+                    error,
+                    response_headers: None,
+                    response_body: None,
+                };
+                requests.push((due, Some((end, result))));
+            }
+
+            let second = Duration::from_secs(1);
+            let length = Duration::from_secs(self.secs);
+            let mut detector = SaturationDetector::new(1, start, length, second);
+            detector.start(self.rps as f64);
+            let timer = TimerStats::new(1);
+            timer.measure_from(start);
+            let collector = HdrMetricsCollector::new(0, vec![], false);
+            let mut total = AggregateMetrics::new();
+            let mut ticks = Vec::new();
+            let mut last = 0.0;
+            for t in 1..=self.secs + self.drain {
+                let now = t as f64;
+                let is_now = |time: f64| last < time && time <= now;
+                let mut due = 0;
+                let mut drops = 0;
+                let mut in_flight = 0;
+                for (time, sent) in &requests {
+                    let is_due = is_now(*time) || (t == 1 && *time == 0.0);
+                    due += u64::from(is_due);
+                    match sent {
+                        Some((end, result)) if is_now(*end) => collector.record(result),
+                        Some((end, _)) => in_flight += u64::from(*time <= now && *end > now),
+                        None => drops += u64::from(is_due),
+                    }
+                }
+                timer.count_dispatched(0, due, start);
+                let mut snapshot = collector.snapshot();
+                snapshot.counts.in_flight_drops = drops;
+                snapshot.in_flight_count = in_flight;
+                snapshot.in_flight_capacity = self.max_in_flight;
+                detector.observe(0, &snapshot);
+                detector.workers[0].reported_at = at(now);
+                let mut tick = AggregateMetrics::new();
+                tick.merge(&snapshot);
+                total.merge(&snapshot);
+                ticks.push(detector.tick(at(now), &tick, &total, &timer, self.rps as f64));
+                last = now;
+            }
+            let mut unfinished = collector.snapshot();
+            unfinished.abandoned_requests = detector.in_flight();
+            total.merge(&unfinished);
+            let end = detector.finish(&total, &timer, false);
+            (ticks, end)
+        }
+    }
+
+    /// Answers in 20 ms, but nothing at the end of each second.
+    fn pauses(length: f64) -> impl Fn(f64, u64) -> f64 {
+        move |now, _| match now.fract() {
+            part if part < 1.0 - length => 0.02,
+            part => 1.0 - part + 0.02,
+        }
+    }
+
+    /// Different from one request to the next, 100 ms on average.
+    fn exponential(_: f64, n: u64) -> f64 {
+        let random: f64 = Exp1.sample(&mut SmallRng::seed_from_u64(n));
+        0.1 * random
+    }
+
+    /// The connections are enough for two and a half times the rate at the usual
+    /// speed. That most requests are then in the queue is the server's fault.
     #[test]
-    fn waits_during_a_pause_are_also_blamed_on_the_server() {
-        // Of 1000 requests, ten have a connection when the server stops for a
-        // second, and 300 arrive meanwhile.
-        let pause = |i| match i {
-            0..10 => (0, 1_000_000),
-            10..310 => ((310 - i) * 3_300, 5_000),
-            _ => (0, 5_000),
+    fn a_server_that_is_slower_at_times_is_blamed_for_the_waits() {
+        type Server = Box<dyn Fn(f64, u64) -> f64>;
+        let slow_from =
+            |start| -> Server { Box::new(move |now, _| if now < start { 0.02 } else { 0.2 }) };
+        let servers: [(&str, Server); 7] = [
+            ("slow from half", slow_from(10.0)),
+            // Most answers are slow ones.
+            ("slow nearly always", slow_from(1.5)),
+            ("silent for 0.75 of each second", Box::new(pauses(0.75))),
+            ("silent for 0.3 of each second", Box::new(pauses(0.3))),
+            (
+                "6% take a second",
+                Box::new(|_, n| if n % 50 < 3 { 1.0 } else { 0.02 }),
+            ),
+            ("slower and slower", Box::new(|now, _| 0.02 + 0.01 * now)),
+            ("slow, then silent", {
+                Box::new(|now, _| match now {
+                    ..1.0 => 0.02,
+                    ..5.0 => 0.2,
+                    _ => 1000.0,
+                })
+            }),
+        ];
+        let short = Model {
+            timeout: 1.0,
+            ..MODEL
         };
-        let expected = (
-            vec![ClientSignal::TooFewConnections],
-            vec![ServerSignal::Pauses],
-        );
-        assert_eq!(signals_of_waits((0..1000).map(pause)), expected);
+        let limited = Model {
+            max_in_flight: 200,
+            ..MODEL
+        };
+        for (case, takes) in servers {
+            for (options, model) in [("", MODEL), ("1s timeout", short), ("limit", limited)] {
+                let (ticks, end) = model.run(&takes);
+                let case = format!("{case} {options}: {end:?}");
+                assert!(
+                    end.client_signals
+                        .contains(&ClientSignal::TooFewConnections),
+                    "{case}"
+                );
+                assert_eq!(end.assessment, BothSaturated, "{case}");
+                let blamed = ticks.iter().filter(|t| !t.server_signals.is_empty());
+                assert!(blamed.count() >= 5, "{case}");
+                let many_unfinished = end.in_flight_count > 200;
+                let is_noted = end.server_signals.contains(&ServerSignal::Unfinished);
+                assert!(is_noted || !many_unfinished, "{case}");
+                if end.in_flight_drops > 100 {
+                    assert!(
+                        end.server_signals.contains(&ServerSignal::InFlightLimit),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The server is as fast as ever, and more connections are all it takes.
+    #[test]
+    fn a_server_is_not_blamed_for_a_lack_of_connections() {
+        let lack = |rps, connections| Model {
+            rps,
+            connections,
+            ..MODEL
+        };
+        for (case, model, takes) in [
+            (
+                "twice as many",
+                lack(20, 1),
+                (|_, _| 0.1) as fn(f64, u64) -> f64,
+            ),
+            ("a few more", lack(12, 1), |_, _| 0.1),
+            ("fast server", lack(1000, 1), |_, _| 0.002),
+            ("slightly irregular", lack(200, 10), |_, n| {
+                0.06 + 0.02 * (n * 3 % 5) as f64
+            }),
+            ("very irregular", lack(300, 10), exponential),
+            ("few and very irregular", lack(30, 1), exponential),
+            // This is not slower than usual, as far as anybody knows.
+            ("slow from the start", lack(100, 5), |_, _| 0.2),
+        ] {
+            let limited = Model {
+                max_in_flight: 50,
+                ..model
+            };
+            for model in [model, limited] {
+                let (ticks, end) = model.run(takes);
+                assert_eq!(
+                    end.client_signals,
+                    [ClientSignal::TooFewConnections],
+                    "{case}: {end:?}"
+                );
+                assert_eq!(end.server_signals, [], "{case}: {end:?}");
+                for info in ticks {
+                    assert_eq!(info.server_signals, [], "{case}: {info:?}");
+                }
+            }
+        }
+    }
+
+    /// With the queue from before the end, the numbers of these seconds are not
+    /// those of the load that is due.
+    #[test]
+    fn a_queue_that_is_worked_off_after_the_load_says_nothing_about_the_server() {
+        let model = Model {
+            rps: 200,
+            connections: 10,
+            drain: 20,
+            ..MODEL
+        };
+        let (ticks, _) = model.run(exponential);
+        for info in &ticks[20..] {
+            assert_eq!(info.server_signals, [], "{info:?}");
+        }
+    }
+
+    #[test]
+    fn waits_are_part_of_the_assessment() {
+        let model = Model {
+            rps: 20,
+            connections: 1,
+            secs: 5,
+            ..MODEL
+        };
+        let (_, end) = model.run(|_, _| 0.1);
+        // The n-th waits for 50 ms longer than the one before.
+        assert_eq!(end.connection_wait_max_ns / 1_000_000, 2_950);
+        assert_eq!(end.connection_wait_mean_ns / 1_000_000, 1_475);
+        assert_eq!((end.connection_wait_ratio * 60.0).round(), 57.0);
     }
 
     #[test]

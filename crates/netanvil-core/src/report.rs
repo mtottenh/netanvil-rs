@@ -358,8 +358,8 @@ fn describe_signal(signal: &ServerSignal) -> &'static str {
     match signal {
         ServerSignal::Errors => "it fails requests",
         ServerSignal::SlowResponses => "it answers slowly",
-        ServerSignal::Pauses => {
-            "it took about as long for some requests as others waited for a connection"
+        ServerSignal::Slowdown => {
+            "it was slower at times, otherwise there would have been enough connections"
         }
         ServerSignal::InFlightLimit => "the in-flight limit was reached",
         ServerSignal::NoResponses => "it stopped answering",

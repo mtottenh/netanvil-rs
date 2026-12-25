@@ -240,12 +240,13 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
         self.counts.set(counts);
     }
 
-    fn record_connection_wait(&self, timing: &TimingBreakdown) {
+    /// Returns the wait in nanoseconds.
+    fn record_connection_wait(&self, timing: &TimingBreakdown) -> u64 {
         let wait_ns = saturating_ns(timing.connection_wait);
         let mut waits = self.connection_waits.get();
         waits.add(wait_ns, saturating_ns(timing.service_time()));
         self.connection_waits.set(waits);
-        self.update_counts(|counts| counts.connection_wait_ns += wait_ns);
+        wait_ns
     }
 
     /// One sample in each histogram. The response time starts at the intended
@@ -342,10 +343,11 @@ fn md5_matches(headers: &[(String, String)], body: &[u8]) -> bool {
 impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
     fn record(&self, result: &ExecutionResult) {
         let total_delay_ns = self.record_scheduling_delay(result);
-        self.record_connection_wait(&result.timing);
+        let connection_wait_ns = self.record_connection_wait(&result.timing);
         let outcome = result.outcome(self.error_status_threshold);
         self.update_counts(|counts| {
             counts.add_outcome(outcome);
+            counts.connection_wait_ns += connection_wait_ns;
             // Traffic counts whatever came of the request, e.g. the part of a
             // response that arrived before a timeout.
             counts.bytes_sent += result.bytes_sent;
@@ -778,7 +780,6 @@ mod tests {
             max_ns: 2_000_000_000,
             longer_than_service: 2,
             service_sum_ns: 200_000_000,
-            service_max_ns: 100_000_000,
         };
         assert_eq!(snapshot.connection_waits, expected);
 

@@ -426,21 +426,27 @@ Each tick, and once for the whole test, the load is assessed:
   does not report, and for two ticks after, the server is not judged: requests
   time out and answers look slow because of the worker. For the whole test, only
   what was also seen at other times is held against the server.
-- **Server**: errors, a high service time, a pause during which requests had to wait
-  for a connection (`Pauses`), drops at the in-flight limit, no
+- **Server**: errors, a high service time, waits for a connection that would not have
+  been necessary if it had always been as fast as at other times (`Slowdown`), drops at the in-flight limit, no
   answers for much longer than usual while requests pile up, or (for the whole
   test) more than 5% of the requests unfinished at the end. `server_signals`
   tells which. More client capacity does not help.
 
-Requests that arrive during a pause wait for a connection until it ends. The longest
-wait is then about as long as the longest service time, of the requests that did have
-a connection. If there are just too few connections for the rate, the queue grows, and
-requests soon wait for much longer than any reply takes. The limit between the two is
-1.5 times the longest service time. As waits end with the timeout, that time must
-also be ten times the median to count as a pause. In both cases, `client_signals` has
-`TooFewConnections`, because more connections would have helped. In the second case,
-requests that are dropped at the in-flight limit or unfinished at the end do not speak
-against the server: most of them were in that queue.
+When requests wait for connections, there are either too few of them, or the server
+does not answer as fast as usual. While requests wait, all connections are busy. So the
+time for which they were busy is compared with the time that all requests that were due
+would have needed at the usual speed of the server. If that is less, the connections
+would have been enough, and the server is also to blame (`Slowdown`): it paused or
+became slower, or it takes much longer for some requests than for others. Otherwise it
+is not, and requests that are dropped at the in-flight limit or unfinished at the end do
+not speak against it either: most of them were in the queue. In both cases,
+`client_signals` has `TooFewConnections`, because more connections would have helped.
+
+The usual speed is the lowest median service time of any 100 successive requests or
+more, so it does not change when a server stays slow. A server that is slow from the
+start has no other speed. Then only `TooFewConnections` is reported, whose description
+says that the server may be slow. If the connections are only slightly too few, and
+the service times vary a lot, both are blamed. That is better than the opposite mistake.
 
 If a few workers drop much more of their requests than the others (more than 1%,
 at least 30 requests, and more than twice as large a part as the median worker), `workers_behind` says how many, and `worst_workers` names up to three

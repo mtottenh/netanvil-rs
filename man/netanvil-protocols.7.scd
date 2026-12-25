@@ -103,7 +103,9 @@ give a *--url* for each. For *http* and *https*, see *--dns-mode*.
 	finds all of them busy waits for one, and the wait is part of its
 	latency, but not of its service time. The result says how long
 	requests waited, and that there were too few connections if this took
-	longer than the target needed to answer. If it waits for most of the request timeout, it may fail with a
+	longer than the target needed to answer. If they would have been enough
+	had the target always been as fast as at other times, it is blamed as
+	well. If a request waits for most of the request timeout, it may fail with a
 	client-side error rather than as a timeout of the target. The streams of
 	an HTTP/2 connection are limited by the server instead, so waiting for one
 	counts as time that the server took. _0_ = unlimited. Default: unlimited

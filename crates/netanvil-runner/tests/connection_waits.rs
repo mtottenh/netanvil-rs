@@ -3,6 +3,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -179,18 +180,67 @@ fn enough_connections_are_healthy_with_fast_and_slow_servers() {
     }
 }
 
-/// Then the connections would have been enough otherwise.
+/// Then the connections would have been enough otherwise: for 250 requests per
+/// second in the last three cases.
 #[test]
-fn a_server_that_pauses_is_blamed_for_the_waits() {
-    let server = server(TCP_REPLY, |now| {
-        let pause = 1000 * MS..2000 * MS;
-        match pause.contains(&now) {
-            true => pause.end - now,
-            false => 5 * MS,
-        }
+fn a_server_that_is_slower_at_times_is_blamed_for_the_waits() {
+    let once = |now: Duration| match (1000 * MS..2000 * MS).contains(&now) {
+        true => 2000 * MS - now,
+        false => 5 * MS,
+    };
+    let from_half = |now| if now < 2000 * MS { 20 * MS } else { 200 * MS };
+    let again_and_again = |now: Duration| match now.subsec_millis() {
+        0..250 => 20 * MS,
+        ms => (1020 - ms) * MS,
+    };
+    let count = AtomicU64::new(0);
+    let some_requests = move |_| match count.fetch_add(1, Relaxed) % 50 {
+        0..3 => 1000 * MS,
+        _ => 20 * MS,
+    };
+    for (case, server, rps, connections) in [
+        ("one pause", server(TCP_REPLY, once), 300.0, 10),
+        ("slow from half", server(TCP_REPLY, from_half), 100.0, 5),
+        ("pauses", server(TCP_REPLY, again_and_again), 100.0, 5),
+        ("6% are slow", server(TCP_REPLY, some_requests), 100.0, 5),
+    ] {
+        let result = test(Protocol::Tcp, server, rps, Some(connections), 4);
+        let s = &result.saturation;
+        assert_eq!(
+            s.assessment,
+            SaturationAssessment::BothSaturated,
+            "{case} {s:?}"
+        );
+        assert!(
+            s.server_signals.contains(&ServerSignal::Slowdown),
+            "{case} {s:?}"
+        );
+    }
+}
+
+/// The server knows when it got each request, and the test when it was due.
+#[test]
+fn the_wait_for_a_connection_is_the_one_that_the_server_sees() {
+    let arrivals = Arc::new(Mutex::new(Vec::new()));
+    let log = arrivals.clone();
+    let server = server(TCP_REPLY, move |now| {
+        log.lock().unwrap().push(now);
+        100 * MS
     });
-    let result = test(Protocol::Tcp, server, 300.0, Some(10), 4);
+    let result = test(Protocol::Tcp, server, 20.0, Some(1), 3);
+    let arrivals = arrivals.lock().unwrap();
+    assert_eq!(arrivals.len(), 60);
+    let waits = (0..)
+        .zip(&*arrivals)
+        .map(|(n, at)| at.saturating_sub(50 * MS * n));
+    let mean = waits.clone().sum::<Duration>().as_secs_f64() / 60.0;
+    let max = waits.max().unwrap().as_secs_f64();
     let s = &result.saturation;
-    assert_eq!(s.assessment, SaturationAssessment::BothSaturated, "{s:?}");
-    assert_eq!(s.server_signals, [ServerSignal::Pauses], "{s:?}");
+    for (measured_ns, seen) in [
+        (s.connection_wait_mean_ns, mean),
+        (s.connection_wait_max_ns, max),
+    ] {
+        let measured = measured_ns as f64 / 1e9;
+        assert!((measured - seen).abs() < 0.1 * seen, "{measured} {seen}");
+    }
 }

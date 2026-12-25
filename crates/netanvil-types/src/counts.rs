@@ -73,6 +73,13 @@ impl Counts {
         (self.requests > 0).then(|| self.errors as f64 / self.requests as f64)
     }
 
+    /// Whether more than 5% of the requests got no connection or socket, or lost
+    /// it to another request.
+    pub fn many_gave_up(&self) -> bool {
+        let gave_up = self.client_errors.saturating_sub(self.not_issued);
+        gave_up as f64 > 0.05 * self.requests as f64
+    }
+
     /// How long a request waited for a connection on average, `None` without
     /// requests.
     pub fn connection_wait_mean_ns(&self) -> Option<u64> {

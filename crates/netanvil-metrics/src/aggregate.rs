@@ -598,7 +598,6 @@ mod tests {
                 &mut new.connection_waits.max_ns,
                 &mut new.connection_waits.longer_than_service,
                 &mut new.connection_waits.service_sum_ns,
-                &mut new.connection_waits.service_max_ns,
                 &mut new.cpu_affinity_hits,
                 &mut new.cpu_affinity_misses,
                 &mut new.cpu_affinity_unknown,

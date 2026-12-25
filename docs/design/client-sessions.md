@@ -363,7 +363,7 @@ per second). TLS is with X25519 first. Plain requests at 20,000: < 1 % (0/5).
 - With a stall of 2 s, all sessions started: 1,693 active at most, 1,271 at the end (calculated:
   1,670 and 1,270).
 
-**Found in today's code, and fixed on this branch**, each in a commit of its own:
+**Found in today's code, and fixed on this branch:**
 
 - The cache of 1,024 parsed URLs was emptied at once. With many different URLs, this stopped a
   worker for 1.4 ms; the p99 of delays was 1.1 instead of 0.3 ms.

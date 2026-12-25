@@ -37,7 +37,8 @@ pub struct StoredTestEntry {
     /// Position in the order of submission.
     #[serde(default)]
     pub number: u64,
-    /// Position in the order in which tests ended. The time of that only has whole seconds.
+    /// Position in the order in which tests ended. The time of that only has whole seconds,
+    /// and a clock can go back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<u64>,
 }
@@ -522,7 +523,9 @@ impl ResultStore {
     fn prune(&mut self) {
         let is_final = |t: &&Known| t.info.status.is_final();
         let mut finished: Vec<_> = self.index.iter().filter(is_final).collect();
-        finished.sort_by_key(|t| t.ended);
+        // One that has run for a day was submitted long before those that were cancelled
+        // meanwhile, but its result is the latest. Older releases only stored the time.
+        finished.sort_by_cached_key(|t| (t.ended, t.info.completed_at.clone()));
         let old = in_excess(finished.iter().map(|t| &t.info), self.max_results);
         self.forget_until(&old);
         for id in &old {
@@ -548,18 +551,15 @@ impl ResultStore {
     }
 }
 
-/// Which of these finished tests have to go so that `max` are left. It is always the one
-/// that ended first of whoever has the most, so many tests of one person do not push out
-/// the results of those who have fewer. Those without an owner count as those of one more
-/// person. Tests that ended in the same second come in the order in which they ended.
+/// Which of these tests, in the order in which they ended, have to go so that `max` are
+/// left. It is always the first one of whoever has the most, so many tests of one person do
+/// not push out the results of those who have fewer. Those without an owner count as those
+/// of one more person.
 pub(crate) fn in_excess<'a>(
     finished: impl Iterator<Item = &'a TestInfo>,
     max: usize,
 ) -> HashSet<TestId> {
-    let mut finished: Vec<_> = finished.collect();
-    // One that has run for a day was submitted long before those that were cancelled
-    // meanwhile, but its result is the latest.
-    finished.sort_by(|a, b| a.completed_at.cmp(&b.completed_at));
+    let finished: Vec<_> = finished.collect();
     let mut owners: Vec<(Option<&Who>, VecDeque<usize>)> = Vec::new();
     for (age, info) in finished.iter().enumerate() {
         let owner = info.submitted_by.as_ref();
@@ -1093,6 +1093,28 @@ pub(crate) mod tests {
         assert_eq!(ids(&store), ["t-0", "t-4"]);
         let files = [0, 1, 2, 3, 4].map(|i| dir.path().join(format!("t-{i}.json")).exists());
         assert_eq!(files, [true, false, false, false, true]);
+    }
+
+    /// If the clock was ahead for a while, all later tests would seem to be older.
+    #[test]
+    fn a_wrong_clock_does_not_remove_the_latest_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 3).unwrap();
+        for i in 1..=2 {
+            // Older releases did not store in which order they ended.
+            store.save(&finished(i, "ann", 50 + i)).unwrap();
+        }
+        for (i, year) in [(3, 2036), (4, 2036), (5, 2026), (6, 2026)] {
+            let mut entry = finished(i, "ann", 1);
+            entry.info.completed_at = Some(format!("{year}-01-02T03:04:01Z"));
+            entry.ended = Some(store.next_end());
+            store.save(&entry).unwrap();
+            let latest = [i - 2, i - 1, i].map(|i| format!("t-{i}"));
+            assert_eq!(ids(&store), latest);
+        }
+        drop(store);
+        let store = ResultStore::open(dir.path(), 1).unwrap();
+        assert_eq!(ids(&store), ["t-4", "t-5", "t-6"]);
     }
 
     #[test]

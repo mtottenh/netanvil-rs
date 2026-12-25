@@ -505,8 +505,9 @@ pub enum ServerSignal {
     /// The p99 service time exceeds 5 seconds.
     SlowResponses,
     /// Requests waited for a connection, but not much longer than the slowest
-    /// others took to be answered. So these, and not the number of connections
-    /// alone, explain the waits: the server probably paused.
+    /// others took, which was at least ten times as long as usual. So these, and
+    /// not the number of connections alone, explain the waits: the server probably
+    /// paused.
     Pauses,
     /// The in-flight limit was reached: requests were not sent, because too many
     /// others were unanswered.

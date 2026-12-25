@@ -418,7 +418,8 @@ Requests that arrive during a pause wait for a connection until it ends. The lon
 wait is then about as long as the longest service time, of the requests that did have
 a connection. If there are just too few connections for the rate, the queue grows, and
 requests soon wait for much longer than any reply takes. The limit between the two is
-1.5 times the longest service time. In both cases, `client_signals` has
+1.5 times the longest service time. As waits end with the timeout, that time must
+also be ten times the median to count as a pause. In both cases, `client_signals` has
 `TooFewConnections`, because more connections would have helped. In the second case,
 requests that are dropped at the in-flight limit or unfinished at the end do not speak
 against the server: most of them were in that queue.

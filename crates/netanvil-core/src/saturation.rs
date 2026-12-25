@@ -578,9 +578,17 @@ fn waits_dominate(metrics: &AggregateMetrics) -> bool {
 /// too few connections for the rate, the queue grows, and the waits become much
 /// longer than any reply takes. Their maximum is then at least twice their mean,
 /// which is more than a reply takes, so 1.5 is a limit between the two cases.
+///
+/// But no wait is longer than the timeout. If that is short, only the replies tell:
+/// the slowest is far from usual if there was a pause.
 fn waits_for_paused_server(metrics: &AggregateMetrics) -> bool {
     let waits = metrics.connection_waits();
-    waits_dominate(metrics) && waits.max_ns <= waits.service_max_ns.saturating_mul(3) / 2
+    let service = metrics.service_time_histogram();
+    let usual = service.value_at_quantile(0.5);
+    waits_dominate(metrics)
+        && waits.max_ns <= waits.service_max_ns.saturating_mul(3) / 2
+        && !service.is_empty()
+        && waits.service_max_ns >= usual.saturating_mul(10)
 }
 
 /// Whether so many of the requests were delayed that this says something. Among a
@@ -765,6 +773,8 @@ mod tests {
     ) -> (Vec<ClientSignal>, Vec<ServerSignal>) {
         let mut snapshot = snapshot(0, MS, MS, 0);
         for (wait, service) in requests {
+            let histogram = &mut snapshot.service_time_histogram;
+            histogram.record(service * 1000).unwrap();
             snapshot.counts.requests += 1;
             snapshot.counts.connection_wait_ns += wait * 1000;
             snapshot.connection_waits.add(wait * 1000, service * 1000);
@@ -797,6 +807,14 @@ mod tests {
         let few = (0..1000).map(|i| (if i < 90 { 900_000 } else { 0 }, 5_000));
         assert_eq!(signals_of_waits(few), healthy);
         assert_eq!(signals_of_waits([(9000, 10), (9000, 10)]), healthy);
+    }
+
+    #[test]
+    fn waits_that_end_with_the_timeout_do_not_look_like_a_pause() {
+        // There is time for one more reply, and the others are given up.
+        let requests = (0..1000).map(|i| ((i * 1000).min(200_000), 150_000));
+        let expected = (vec![ClientSignal::TooFewConnections], vec![]);
+        assert_eq!(signals_of_waits(requests), expected);
     }
 
     /// They are not sent, or not finished, because of the connections.

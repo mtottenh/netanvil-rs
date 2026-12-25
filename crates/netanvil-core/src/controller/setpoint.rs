@@ -19,6 +19,7 @@
 
 use std::time::{Duration, Instant};
 
+use netanvil_types::old_format::OLD_GAINS;
 use netanvil_types::{
     GainsConfig, SetpointConstraintConfig, SignalDirection, SmootherConfig, POLICY_TICK,
 };
@@ -229,8 +230,13 @@ impl SetpointConstraint {
         now: Instant,
     ) -> Self {
         let (gains, mode, test_limit) = match config.gains {
-            GainsConfig::Manual { kp, ki, kd } => {
-                (Some(Gains { kp, ki, kd }), Mode::Tuned, Duration::ZERO)
+            GainsConfig::Manual { kp, ki_per_s, kd_s } => {
+                let gains = Gains {
+                    kp,
+                    ki: ki_per_s,
+                    kd: kd_s,
+                };
+                (Some(gains), Mode::Tuned, Duration::ZERO)
             }
             GainsConfig::Auto {
                 autotune_duration, ..
@@ -951,8 +957,8 @@ impl Constraint for SetpointConstraint {
         }
         if let Some(gains) = self.gains {
             state.push(("kp".into(), gains.kp));
-            state.push(("ki".into(), gains.ki));
-            state.push(("kd".into(), gains.kd));
+            state.push(("ki_per_s".into(), gains.ki));
+            state.push(("kd_s".into(), gains.kd));
         }
         state
     }
@@ -996,16 +1002,19 @@ impl Constraint for SetpointConstraint {
                 }))
             }
             "set_gains" => {
+                if ["ki", "kd"].iter().any(|name| params.get(name).is_some()) {
+                    return Err(OLD_GAINS.into());
+                }
                 let kp = super::non_negative_number(params, "kp")?;
-                let ki = super::positive_number(params, "ki")?;
-                let kd = super::non_negative_number(params, "kd")?;
+                let ki = super::positive_number(params, "ki_per_s")?;
+                let kd = super::non_negative_number(params, "kd_s")?;
                 self.gains = Some(Gains { kp, ki, kd });
                 self.measured = None;
                 self.mode = Mode::Tuned;
                 self.reset_history();
                 Ok(json!({
                     "ok": true,
-                    "new_gains": { "kp": kp, "ki": ki, "kd": kd },
+                    "new_gains": { "kp": kp, "ki_per_s": ki, "kd_s": kd },
                 }))
             }
             other => Err(format!(

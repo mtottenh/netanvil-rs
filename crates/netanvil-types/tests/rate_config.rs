@@ -5,13 +5,14 @@ use serde_json::{json, Value};
 
 fn adaptive(constraints: Value, extra: Value) -> Value {
     let mut body = json!({
+        "type": "Adaptive",
         "bounds": { "min_rps": 10.0, "max_rps": 1000.0 },
         "constraints": constraints,
     });
     for (key, value) in extra.as_object().unwrap() {
         body[key] = value.clone();
     }
-    json!({ "Adaptive": body })
+    body
 }
 
 fn threshold(extra: Value) -> Value {
@@ -46,11 +47,11 @@ const NO_MORE: fn() -> Value = || json!({});
 fn manual_gains_stay_manual() {
     let manual = GainsConfig::Manual {
         kp: 0.3,
-        ki: 0.02,
-        kd: 0.1,
+        ki_per_s: 0.02,
+        kd_s: 0.1,
     };
     assert_eq!(
-        gains(json!({ "kp": 0.3, "ki": 0.02, "kd": 0.1 })).unwrap(),
+        gains(json!({ "kp": 0.3, "ki_per_s": 0.02, "kd_s": 0.1 })).unwrap(),
         manual
     );
     assert_eq!(
@@ -58,8 +59,8 @@ fn manual_gains_stay_manual() {
         manual
     );
     assert!(matches!(
-        gains(json!({ "kp": 0.3, "ki": 0.02 })).unwrap(),
-        GainsConfig::Manual { kd, .. } if kd == 0.0
+        gains(json!({ "kp": 0.3, "ki_per_s": 0.02 })).unwrap(),
+        GainsConfig::Manual { kd_s, .. } if kd_s == 0.0
     ));
 }
 
@@ -77,10 +78,10 @@ fn automatic_gains_have_defaults_and_round_trip() {
 #[test]
 fn unclear_gains_are_an_error() {
     for (config, message) in [
-        (json!({ "kp": 0.3 }), "`ki`"),
-        (json!({ "ki": 0.3 }), "`kp`"),
+        (json!({ "kp": 0.3 }), "`ki_per_s`"),
+        (json!({ "ki_per_s": 0.3 }), "`kp`"),
         (
-            json!({ "kp": 0.3, "ki": 0.1, "smoothing": 0.3 }),
+            json!({ "kp": 0.3, "ki_per_s": 0.1, "smoothing": 0.3 }),
             "not both",
         ),
         (json!({ "Kp": 0.3 }), "unknown field `Kp`"),
@@ -150,7 +151,7 @@ fn whole_configuration_round_trips() {
     let config = adaptive(
         json!([
             threshold(json!({ "threshold": 5.0, "persistence": 2 })),
-            setpoint(json!({ "gains": { "kp": 0.3, "ki": 0.02, "kd": 0.0 } })),
+            setpoint(json!({ "gains": { "kp": 0.3, "ki_per_s": 0.02, "kd_s": 0.0 } })),
             {
                 "type": "Threshold", "id": "base", "metric": { "name": "free", "direction": "LowerIsWorse" },
                 "threshold": 3.0,
@@ -159,7 +160,7 @@ fn whole_configuration_round_trips() {
         json!({
             "floor": null,
             "initial_rps": 20.0,
-            "cooldown": { "feedback_delay": { "secs": 7, "nanos": 0 } },
+            "cooldown": { "feedback_delay": "7s" },
             "increase": { "type": "Additive", "increment": 5.0 },
         }),
     );
@@ -184,7 +185,7 @@ fn whole_configuration_round_trips() {
 #[test]
 fn invalid_values_are_reported_by_name() {
     let baseline = json!({ "threshold_from_baseline": { "multiplier": 3.0 } });
-    let warmup = json!({ "warmup": { "rps": 100.0, "duration": { "secs": 5, "nanos": 0 } } });
+    let warmup = json!({ "warmup": { "rps": 100.0, "duration": "5s" } });
     let mut errors_from_baseline = threshold(baseline.clone());
     errors_from_baseline["metric"] = json!("ErrorRate");
     let with_metric = |mut c: Value, metric: &str| {
@@ -195,9 +196,9 @@ fn invalid_values_are_reported_by_name() {
     let step = |steps: &[(u64, f64)]| {
         let steps: Vec<_> = steps
             .iter()
-            .map(|(secs, rps)| json!([{ "secs": secs, "nanos": 0 }, rps]))
+            .map(|(secs, rps)| json!([format!("{secs}s"), rps]))
             .collect();
-        json!({ "Step": { "steps": steps } })
+        json!({ "type": "Step", "steps": steps })
     };
     let bounds = |min: f64, max: f64| {
         adaptive(
@@ -206,7 +207,7 @@ fn invalid_values_are_reported_by_name() {
         )
     };
     for (config, message) in [
-        (json!({ "Static": { "rps": -1.0 } }), "rps must be"),
+        (json!({ "type": "Static", "rps": -1.0 }), "rps must be"),
         (step(&[]), "steps must not be empty"),
         (step(&[(5, 1.0), (0, 2.0)]), "steps[1]"),
         (step(&[(5, 1.0), (5, 2.0)]), "steps[1]"),
@@ -248,10 +249,10 @@ fn invalid_values_are_reported_by_name() {
         ),
         (
             adaptive(
-                json!([setpoint(json!({ "gains": { "kp": 1.0, "ki": 0.0 } }))]),
+                json!([setpoint(json!({ "gains": { "kp": 1.0, "ki_per_s": 0.0 } }))]),
                 NO_MORE(),
             ),
-            "gains.ki",
+            "gains.ki_per_s",
         ),
         (
             adaptive(
@@ -299,7 +300,7 @@ fn nan_is_rejected() {
 
 #[test]
 fn every_setting_has_its_own_check() {
-    let secs = |s: u64| json!({ "secs": s, "nanos": 0 });
+    let secs = |s: u64| json!(format!("{s}s"));
     let forever = secs(u64::MAX);
     let warmup = |rps: f64| json!({ "warmup": { "rps": rps, "duration": secs(5) } });
     let t = |extra: Value| {
@@ -343,7 +344,7 @@ fn every_setting_has_its_own_check() {
             "gains.autotune_duration",
         ),
         (
-            json!({ "Step": { "steps": [[secs(0), 1.0], [forever, 2.0]] } }),
+            json!({ "type": "Step", "steps": [[secs(0), 1.0], [forever, 2.0]] }),
             "steps[1] offset",
         ),
         (t(json!({ "persistence": u32::MAX })), "persistence"),
@@ -410,10 +411,13 @@ fn every_setting_has_its_own_check() {
             s(json!({ "gains": { "smoothing": 1e-17 } })),
             "gains.smoothing",
         ),
-        (s(json!({ "gains": { "kp": -1.0, "ki": 0.1 } })), "gains.kp"),
         (
-            s(json!({ "gains": { "kp": 1.0, "ki": 0.1, "kd": -1.0 } })),
-            "gains.kd",
+            s(json!({ "gains": { "kp": -1.0, "ki_per_s": 0.1 } })),
+            "gains.kp",
+        ),
+        (
+            s(json!({ "gains": { "kp": 1.0, "ki_per_s": 0.1, "kd_s": -1.0 } })),
+            "gains.kd_s",
         ),
         (t(json!({ "self_caused_cap": 0.0 })), "self_caused_cap"),
         (t(json!({ "backoff": { "gentle": 1.0 } })), "backoff.gentle"),

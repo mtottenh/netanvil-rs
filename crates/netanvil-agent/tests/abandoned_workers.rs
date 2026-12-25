@@ -44,12 +44,12 @@ fn a_test_abandoned_while_its_workers_load_is_stopped() {
         targets: vec![format!("http://{}", target.addr)],
         duration: Duration::from_secs(1),
         rate: RateConfig::Static { rps: 10.0 },
-        num_cores: 1,
+        cores: 1,
         plugin: Some(PluginConfig {
             plugin_type: PluginType::Lua,
             source: script.into(),
             limits: PluginLimits {
-                load_timeout_ms: 30_000,
+                load_timeout: Duration::from_millis(30_000),
                 ..Default::default()
             },
         }),

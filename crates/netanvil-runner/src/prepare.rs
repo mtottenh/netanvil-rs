@@ -291,7 +291,7 @@ fn no_tcp_replies(tcp: &TcpProtocolConfig) -> Option<String> {
 /// The workers are pinned by the time they create their executors, and cannot
 /// tell any more how many of them share the limits of the process.
 fn workers(config: &TestConfig) -> usize {
-    netanvil_core::placement::worker_count(config.num_cores)
+    netanvil_core::placement::worker_count(config.cores)
 }
 
 /// Connections per core: to each target, and in total.
@@ -391,7 +391,7 @@ fn prepare_http(config: TestConfig) -> Result<Assembled> {
         connection_policy: connections.connection_policy.clone(),
         dns_mode: connections.dns_mode.clone(),
         http_version: config.http_version,
-        bandwidth_bps: config.bandwidth_limit_bps,
+        bandwidth_bps: config.bandwidth,
         tls: tls_settings(&config),
         capture,
     });
@@ -422,7 +422,7 @@ fn capture_for_metrics(config: &TestConfig) -> Capture {
         .chain(tracked)
         .map(|name| name.parse().expect("checked by validate()"))
         .collect();
-    if config.md5_check_enabled {
+    if config.check_md5 {
         names.push(CONTENT_MD5);
     }
     // A header that is asked for twice must not be counted twice.
@@ -434,7 +434,7 @@ fn capture_for_metrics(config: &TestConfig) -> Capture {
         } else {
             CaptureHeaders::Named(names)
         },
-        body: config.md5_check_enabled,
+        body: config.check_md5,
     }
 }
 
@@ -470,7 +470,7 @@ where
         ..
     } = generators;
     let start: Start = Box::new(move |hooks, on_layout| {
-        let threshold = config.error_status_threshold;
+        let threshold = config.error_threshold;
         let log = config.event_log.clone();
         let mut builder = GenericTestBuilder::new(config, executor, generators, transformers)
             .on_layout(on_layout);
@@ -536,11 +536,11 @@ fn prepare_log_dir(dir: &str) -> Result<()> {
 fn event_log(
     log: &EventLogOutput,
     protocol: Protocol,
-    error_status_threshold: u16,
+    error_threshold: u16,
     cores: usize,
 ) -> Result<(EventRecorderFactory, KeepEventRecords)> {
     netanvil_events::EventSchemaBuilder::new(protocol.name())
-        .with_errors(error_status_threshold)
+        .with_errors(error_threshold)
         .with_all()
         .sample_rate(log.sample_rate)
         .build()
@@ -572,7 +572,7 @@ mod tests {
     fn bodies_are_only_kept_for_those_who_need_them() {
         for (md5, asks) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut capture = capture_for_metrics(&TestConfig {
-                md5_check_enabled: md5,
+                check_md5: md5,
                 ..Default::default()
             });
             capture_for_plugin(&mut capture, true, asks);

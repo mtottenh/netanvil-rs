@@ -19,19 +19,19 @@ use netanvil_metrics::histogram::quantile_ns;
 use netanvil_proto::cluster::random_id;
 use netanvil_serve::{Name, Who};
 use netanvil_types::{
-    ClientSignal, Criterion, HeaderCounts, LossRange, Measured, PacketCounterDeltas,
-    SaturationAssessment, Verdict, Waited, WorkerDrops,
+    old_format, ClientSignal, Criterion, HeaderCounts, LossRange, Measured, PacketCounterDeltas,
+    SaturationAssessment, TestConfig, Verdict, Waited, WorkerDrops,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::coordinator::{DistributedTestResult, NodeOutcome, NodeStatus};
-use crate::test_info::{plugin_sha256, TestId, TestInfo, TestSpec, TestStatus};
+use crate::test_info::{plugin_sha256, TestId, TestInfo, TestStatus};
 
 /// A complete test entry stored on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredTestEntry {
     pub info: TestInfo,
-    pub spec: TestSpec,
+    pub config: TestConfig,
     pub result: Option<StoredTestResult>,
     /// Position in the order of submission.
     #[serde(default)]
@@ -364,7 +364,7 @@ impl ResultStore {
                 ),
                 Ok(mut entry) => {
                     // Releases up to 0.1.36 stored them.
-                    if entry.spec.withhold_secrets() {
+                    if entry.config.withhold_secrets() {
                         if let Err(e) = write_entry(&path, &entry) {
                             tracing::error!("cannot remove the password from {path:?}: {e}");
                         }
@@ -428,7 +428,7 @@ impl ResultStore {
         self.index.iter().map(|(n, _)| n + 1).max().unwrap_or(1)
     }
 
-    /// Save a test entry (metadata + spec + optional result) to disk. When this
+    /// Save a test entry (metadata + configuration + optional result) to disk. When this
     /// returns, it survives a crash of the machine.
     pub fn save(&mut self, entry: &StoredTestEntry) -> std::io::Result<()> {
         write_entry(&self.entry_path(&entry.info.id), entry)?;
@@ -576,22 +576,17 @@ fn restrict(path: &Path, allowed: u32) {
 
 fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
     let mut entry: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
-    // Releases up to 0.1.36 stored this option with every setpoint. It is an error in new
-    // tests, since the controller no longer needs it.
-    let constraints = entry.pointer_mut("/spec/rate/constraints");
-    for constraint in constraints
-        .and_then(|c| c.as_array_mut())
-        .into_iter()
-        .flatten()
-    {
-        if let Some(constraint) = constraint.as_object_mut() {
-            constraint.remove("tracking_gain");
-        }
+    // Releases up to 0.1.36 called it `spec`, and had another format.
+    if let Some(old) = entry.get_mut("spec").map(serde_json::Value::take) {
+        // Without the reason, which could repeat a password.
+        let config = old_format::read_test(&old)
+            .map_err(|_| std::io::Error::other("`spec` is not a test of an older release"))?;
+        entry["config"] = serde_json::to_value(config)?;
     }
     let mut entry: StoredTestEntry = serde_json::from_value(entry)?;
     // They did not store this one.
     if entry.info.plugin_sha256.is_none() {
-        entry.info.plugin_sha256 = plugin_sha256(&entry.spec);
+        entry.info.plugin_sha256 = plugin_sha256(&entry.config);
     }
     Ok(entry)
 }
@@ -642,7 +637,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn make_spec() -> TestSpec {
+    fn make_config() -> TestConfig {
         serde_json::from_value(serde_json::json!({
             "targets": ["http://localhost"],
             "duration": "10s",
@@ -654,7 +649,7 @@ pub(crate) mod tests {
     fn entry(number: u64, status: TestStatus) -> StoredTestEntry {
         StoredTestEntry {
             info: make_info(&format!("t-{number}"), status),
-            spec: make_spec(),
+            config: make_config(),
             result: None,
             number,
         }
@@ -903,7 +898,7 @@ pub(crate) mod tests {
         drop(ResultStore::open(dir.path(), 10).unwrap());
         for (number, status) in [(1, TestStatus::Completed), (2, TestStatus::Queued)] {
             let mut entry = entry(number, status);
-            entry.spec.targets = vec!["redis://:c2VjcmV0@a:1".into()];
+            entry.config.targets = vec!["redis://:c2VjcmV0@a:1".into()];
             entry.result = Some(StoredTestResult {
                 total_requests: 5,
                 ..Default::default()
@@ -916,7 +911,7 @@ pub(crate) mod tests {
             let text = fs::read_to_string(dir.path().join(format!("{id}.json"))).unwrap();
             assert!(!text.contains("c2VjcmV0"), "{text}");
             let mut entry = store.load_entry(&TestId(id.into())).unwrap();
-            assert!(entry.spec.lacks_secrets());
+            assert!(entry.config.lacks_secrets());
             assert_eq!(entry.result.unwrap().total_requests, 5);
         }
     }
@@ -1140,29 +1135,101 @@ pub(crate) mod tests {
         assert!(shown["nodes"][0]["workers_behind"].is_null());
     }
 
+    /// As version 0.1.36 has written them.
     #[test]
-    fn a_removed_option_does_not_hide_a_stored_test() {
+    fn tests_of_older_releases_are_read_and_stay_as_they_are() {
+        let written = include_str!("../../netanvil-types/tests/old/0.1.36.json");
+        let written: serde_json::Value = serde_json::from_str(written).unwrap();
+        let stored = written["stored"].as_object().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let mut store = ResultStore::open(dir.path(), 10).unwrap();
-        store.save(&entry(1, TestStatus::Completed)).unwrap();
+        for entry in stored.values() {
+            let id = entry["info"]["id"].as_str().unwrap();
+            fs::write(dir.path().join(format!("{id}.json")), entry.to_string()).unwrap();
+        }
+        let mut store = ResultStore::open(dir.path(), 100).unwrap();
+        assert_eq!(store.list().len(), stored.len());
+        let mut with_secret = 0;
+        for (name, old) in stored {
+            let id = TestId(old["info"]["id"].as_str().unwrap().into());
+            let path = dir.path().join(format!("{id}.json"));
+            let mut entry = store.load_entry(&id).unwrap();
+            let on_disk = fs::read_to_string(&path).unwrap();
+            let config = old_format::read_test(&old["spec"]).unwrap();
+            if config.clone().withhold_secrets() {
+                assert!(on_disk.contains("\"config\""), "{name}: {on_disk}");
+                assert!(entry.config.lacks_secrets(), "{name}");
+                with_secret += 1;
+            } else {
+                assert_eq!(on_disk, old.to_string(), "{name}");
+                let read = serde_json::to_value(&entry.config).unwrap();
+                assert_eq!(read, serde_json::to_value(&config).unwrap(), "{name}");
+            }
+
+            // For example when it ends.
+            store.save(&entry).unwrap();
+            let new: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!((new.get("spec"), new["config"].is_object()), (None, true));
+            let again = store.load_entry(&id).unwrap();
+            let [again, before] =
+                [&again, &entry].map(|entry| serde_json::to_value(entry).unwrap());
+            assert_eq!(again, before, "{name}");
+        }
+        assert!(with_secret > 0);
+    }
+
+    /// The log is no place for the values of a test.
+    #[test]
+    fn the_name_of_the_field_decides_the_format() {
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t-1.json");
-        let mut stored: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        let rate = serde_json::json!({
-            "type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 2.0},
-            "warmup": null, "initial_rps": null,
-            "constraints": [{
-                "type": "Setpoint", "id": "load", "metric": "LatencyP99", "smoother": null,
-                "target": 5.0, "gains": {"kp": 0.1, "ki": 0.1, "kd": 0.0},
-                "tracking_gain": 0.5,
-            }],
+        let old = serde_json::json!({
+            "targets": ["http://a"], "duration": "c2VjcmV0", "rate": {"type": "Static", "rps": 1.0},
         });
-        stored["spec"]["rate"] = rate.clone();
+        let mut stored = serde_json::to_value(entry(1, TestStatus::Completed)).unwrap();
+        stored.as_object_mut().unwrap().remove("config");
+        for field in ["spec", "config"] {
+            let mut stored = stored.clone();
+            stored[field] = old.clone();
+            stored[field]["duration"] = "5s".into();
+            stored[field]["num_cores"] = 3.into();
+            fs::write(&path, stored.to_string()).unwrap();
+            assert_eq!(read_entry(&path).is_ok(), field == "spec", "{field}");
+        }
+        stored["spec"] = old;
         fs::write(&path, stored.to_string()).unwrap();
-        assert_eq!(ids(&ResultStore::open(dir.path(), 10).unwrap()), ["t-1"]);
-        // It is still an error in a new one.
-        stored["spec"]["rate"] = rate;
-        assert!(serde_json::from_value::<TestSpec>(stored["spec"].clone()).is_err());
+        let error = read_entry(&path).unwrap_err().to_string();
+        assert!(!error.contains("c2VjcmV0"), "{error}");
+    }
+
+    /// Those of development versions had the units of today, but not the names.
+    #[test]
+    fn manual_gains_of_a_stored_test_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t-1.json");
+        let mut stored = serde_json::to_value(entry(1, TestStatus::Queued)).unwrap();
+        stored.as_object_mut().unwrap().remove("config");
+        let rate = |gains: serde_json::Value| {
+            serde_json::json!({
+                "type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 9.0},
+                "constraints": [{"type": "Setpoint", "id": "s", "metric": "LatencyP99",
+                    "target": 50.0, "gains": gains}],
+            })
+        };
+        let old = serde_json::json!({"kp": 0.1, "ki": 0.2, "kd": 0.3});
+        stored["spec"] = serde_json::json!({
+            "targets": ["http://a"], "duration": "5s", "rate": rate(old.clone()),
+        });
+        fs::write(&path, stored.to_string()).unwrap();
+        let config = serde_json::to_value(read_entry(&path).unwrap().config).unwrap();
+        let new = serde_json::json!({"kp": 0.1, "ki_per_s": 0.2, "kd_s": 0.3});
+        assert_eq!(config["rate"]["constraints"][0]["gains"], new);
+
+        // In the format of today, nobody has written them.
+        stored["config"] = stored["spec"].take();
+        stored.as_object_mut().unwrap().remove("spec");
+        fs::write(&path, stored.to_string()).unwrap();
+        let error = read_entry(&path).unwrap_err().to_string();
+        assert!(error.contains("unknown field `k"), "{error}");
     }
 
     #[test]

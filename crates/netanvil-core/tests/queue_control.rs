@@ -209,7 +209,7 @@ fn a_test_that_ends_far_from_the_target_says_so() {
             sim.run(900.0, |_, rate, dt| {
                 let mut m = queue.window(rate, dt);
                 let noisy = |ns: u64| (ns as f64 * (0.3 * random.next()).exp()) as u64;
-                m.latency_p99_ns = m.latency_p99_ns.map(noisy);
+                m.latency_of_all.p99_ns = m.latency_of_all.p99_ns.map(noisy);
                 m
             });
             let warnings = sim.controller.warnings();
@@ -245,7 +245,7 @@ fn a_settled_queue_is_not_far_from_the_target() {
                 sim.run(60.0, |_, rate, dt| {
                     let mut m = queue.window(rate, dt);
                     let noisy = |ns: u64| (ns as f64 * (noise * random.next()).exp()) as u64;
-                    m.latency_p99_ns = m.latency_p99_ns.map(noisy);
+                    m.latency_of_all.p99_ns = m.latency_of_all.p99_ns.map(noisy);
                     m
                 });
                 let case = format!("{target} ms, interval {dt} s, seed {seed}, {end} s");
@@ -420,6 +420,36 @@ fn a_queue_stays_under_control_when_the_target_rises() {
     assert_steady("20 to 200 ms", &result, 700.0, 1001.0);
 }
 
+/// Has a p99 of some 50 ms, whatever the rate, but does not answer from `from`
+/// to `to`.
+fn pausing(seed: u64, from: f64, to: f64) -> RequestQueue {
+    let mut queue = RequestQueue::pool(seed);
+    queue.servers = during(from, to, 0.0, 1000.0);
+    queue.slowness = Box::new(|_| 1.3);
+    queue
+}
+
+/// While the target pauses, requests are dropped at the in-flight limit. That is no
+/// reason to call the latency infinite until hundreds of others were answered.
+#[test]
+fn drops_in_a_short_pause_do_not_stop_a_setpoint() {
+    let gains = json!({ "kp": 0.1, "ki": 0.05 });
+    for seed in 1..=5 {
+        for from in [24.0, 24.7, 25.6] {
+            let mut queue = pausing(seed, from, from + 0.5);
+            (queue.limit, queue.timeout_s) = (20, 2.0);
+            let mut config = p99_setpoint(100.0, gains.clone());
+            config["Adaptive"]["warmup"]["rps"] = json!(50.0);
+            config["Adaptive"]["bounds"]["min_rps"] = json!(5.0);
+            let mut sim = Loop::new(config, 3.0, 200.0);
+            let result = run(&mut sim, &mut queue, 200.0);
+            let case = format!("seed {seed}, pause at {from} s: {result:.0?}");
+            assert!(lowest(&result) > 20.0, "{case}");
+            assert!(mean(after(&result, 100.0)) > 60.0, "{case}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Limits
 // ---------------------------------------------------------------------------
@@ -441,9 +471,9 @@ fn grow_into_limit(make: Make, dt: f64, noise: f64) -> (f64, f64) {
         let mut longest: f64 = 0.0;
         let result = sim.run(240.0, |_, rate, dt| {
             let mut m = queue.window(rate, dt);
-            let ns = m.latency_p99_ns.unwrap_or(0) as f64;
+            let ns = m.latency_of_all.p99_ns.unwrap_or(0) as f64;
             longest = longest.max(ns / 1e6);
-            m.latency_p99_ns = Some((ns * (noise * random.next()).exp()) as u64);
+            m.latency_of_all.p99_ns = Some((ns * (noise * random.next()).exp()) as u64);
             m
         });
         worst += longest / SEEDS as f64;

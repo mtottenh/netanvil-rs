@@ -150,17 +150,25 @@ The following rate-mode flags are documented in full in
 	  _dropped-requests_, _abandoned-requests_, _generator-errors_: numbers
 
 	Every request that was due and did not succeed has failed, also if it was
-	never sent. Latencies are those of successful requests. A request that got
-	no answer counts as slower than any of them: with 2% of these, there is no
-	_latency-p99_, and a criterion about it is not met.
+	never sent. Only successful requests have a latency, and a request that got
+	no answer counts as slower than any of them. Percentiles are about both
+	together. If 4% got no answer, _latency-p95_ is at the slow end of those
+	that did: it is higher than the 95th percentile of the report, which is only
+	about successful requests, and the verdict says so. With 6%, there is no
+	_latency-p95_, and a criterion about it is not met.
 
 	These have failed and count as slow:
 
 	- requests without an answer until *--timeout* or the end of the test
+	- requests that were given up because they waited too long for one of
+	  too few connections or sockets
 	- requests not sent at the limit of *--max-in-flight*
 	  (_dropped-requests_)
 
-	These have failed, but do not count as slow:
+	The report has their number as _not included_ in the latencies, JSON as
+	_unanswered_.
+
+	These have failed, but do not count as slow, nor for the percentages above:
 
 	- requests that the target turned down, with an error or by refusing the
 	  connection
@@ -214,7 +222,8 @@ Summary:
 	*TCP and UDP*: *--no-response*
 
 	*TCP*: *--mode*, *--framing*, *--delimiter*, *--request-size*,
-	*--response-size*, *--latency-us*, *--error-rate*
+	*--response-size*, *--max-response-bytes*, *--latency-us*,
+	*--error-rate*
 
 	*UDP*: *--udp-matching*, *--udp-max-sockets*, *--udp-loss-timeout*
 

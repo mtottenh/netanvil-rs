@@ -139,7 +139,8 @@ Protocol-specific flags are documented in *netanvil-protocols*(7). Summary:
 	*TCP and UDP*: *--no-response*
 
 	*TCP*: *--mode*, *--framing*, *--delimiter*, *--request-size*,
-	*--response-size*, *--latency-us*, *--error-rate*
+	*--response-size*, *--max-response-bytes*, *--latency-us*,
+	*--error-rate*
 
 	*UDP*: *--udp-matching*, *--udp-max-sockets*, *--udp-loss-timeout*
 

@@ -420,6 +420,141 @@ async fn never_getting_a_connection_is_a_client_error() {
     assert!(exhausted.timing.total >= Duration::from_millis(50));
 }
 
+/// Answers every request `delay` later, and counts them. The delay can change.
+fn slow_echo(delay: Arc<AtomicUsize>) -> Server {
+    serve(move |s, _| {
+        echo(s, |s, b| {
+            std::thread::sleep(Duration::from_millis(delay.load(SeqCst) as u64));
+            s.write_all(b)
+        })
+    })
+}
+
+/// Send a request every `interval`, for `duration`.
+async fn load(
+    executor: &TcpExecutor,
+    spec: &TcpRequestSpec,
+    interval: Duration,
+    duration: Duration,
+) -> Vec<ExecutionResult> {
+    let n = duration.as_micros() / interval.as_micros();
+    let start = Instant::now();
+    join_all((0..n as u32).map(|i| async move {
+        compio::time::sleep_until(start + i * interval).await;
+        run(executor, spec).await
+    }))
+    .await
+}
+
+fn answered(results: &[ExecutionResult]) -> usize {
+    results.iter().filter(|r| r.error.is_none()).count()
+}
+
+/// Requests that waited too long for a connection must not take it from those
+/// that can still be answered.
+#[compio::test]
+async fn overload_does_not_reduce_what_the_connections_carry() {
+    let server = slow_echo(Arc::new(AtomicUsize::new(50)));
+    let executor = pool_of(4, Duration::from_millis(400));
+    let spec = echo_spec(server.addr, b"ping");
+    // Four times as many as 4 connections can carry, which is 160 in 2 s.
+    let (interval, duration) = (Duration::from_micros(3125), Duration::from_secs(2));
+    let results = load(&executor, &spec, interval, duration).await;
+    let ok = answered(&results);
+    assert!(ok >= 100, "{ok} of {}", results.len());
+    // Without a timeout, no connection has to be replaced.
+    let accepted = server.accepted.load(SeqCst);
+    assert!(accepted <= 10, "{accepted} connections");
+    let given_up = |r: &&ExecutionResult| {
+        matches!(
+            r.error,
+            Some(ExecutionError::Client(ClientError::PoolExhausted {
+                limit: 4
+            }))
+        )
+    };
+    assert_eq!(ok + results.iter().filter(given_up).count(), results.len());
+}
+
+/// All requests have waited, and those before were answered fast. Still, it has
+/// to be noticed that the server needs more time now, and to be its fault if
+/// that is more than the timeout.
+#[compio::test]
+async fn a_server_that_becomes_slow_is_noticed_under_overload() {
+    let delay = Arc::new(AtomicUsize::new(20));
+    let server = slow_echo(delay.clone());
+    let executor = pool_of(4, Duration::from_millis(400));
+    let spec = echo_spec(server.addr, b"ping");
+    let secs = Duration::from_secs;
+    // Up to 200 per second are possible, then 20, and then none.
+    let load = load(&executor, &spec, Duration::from_millis(4), secs(8));
+    let changes = async {
+        for (after, next) in [(2, 200), (3, 1000)] {
+            compio::time::sleep(secs(after)).await;
+            delay.store(next, SeqCst);
+        }
+    };
+    let (results, ()) = futures::join!(load, changes);
+    // It may take some time to notice.
+    let of = |from: usize, to: usize| &results[250 * from..250 * to];
+    let ok = [answered(of(0, 2)), answered(of(4, 5)), answered(of(6, 8))];
+    assert!(ok[0] >= 200 && ok[1] >= 10 && ok[2] == 0, "{ok:?}");
+    let is_blamed = |r: &&ExecutionResult| r.error.as_ref().unwrap().is_timeout();
+    let blamed = of(6, 8).iter().filter(is_blamed).count();
+    // If all of them had the full time, 4 connections could carry 20.
+    assert!(blamed >= 10, "{blamed}");
+}
+
+/// What the server saw of one request, and what the result says.
+#[compio::test]
+async fn everything_written_and_read_is_counted() {
+    let server = echo_server();
+    for (framing, size) in [
+        (TcpFraming::Raw, 4),
+        (TcpFraming::LengthPrefixed { width: 2 }, 6),
+        (TcpFraming::Delimiter(b"\r\n".to_vec()), 6),
+        (TcpFraming::FixedSize(100), 100),
+    ] {
+        let spec = TcpRequestSpec {
+            framing,
+            ..echo_spec(server.addr, b"ping")
+        };
+        let r = run_ok(&pool_of(1, TIMEOUT), &spec).await;
+        assert_eq!((r.bytes_sent, r.response_size), (size, size), "{spec:?}");
+    }
+}
+
+#[compio::test]
+async fn surplus_counts_as_received() {
+    let server = serve(|s, _| echo(s, |s, _| s.write_all(b"ok\nand more")));
+    let spec = TcpRequestSpec {
+        framing: TcpFraming::Delimiter(b"\n".to_vec()),
+        ..echo_spec(server.addr, b"ping")
+    };
+    let r = run(&pool_of(1, TIMEOUT), &spec).await;
+    assert_protocol_error(&r, &["8 bytes received after a complete reply of 3 bytes"]);
+    assert_eq!(r.response_size, 11);
+}
+
+/// The server reads part of a request that is too large for the socket buffers.
+#[compio::test]
+async fn a_write_that_times_out_counts_what_was_written() {
+    const READ: usize = 3_000_000;
+    let server = serve(|mut s, _| {
+        let _ = s.read_exact(&mut vec![0; READ]);
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    let executor = pool_of(1, Duration::from_secs(1));
+    let size = 64 * 1024 * 1024;
+    let r = run(&executor, &echo_spec(server.addr, &vec![7; size])).await;
+    assert!(r.error.as_ref().unwrap().is_timeout(), "{:?}", r.error);
+    assert!(
+        (READ as u64..size as u64).contains(&r.bytes_sent),
+        "{}",
+        r.bytes_sent
+    );
+}
+
 #[compio::test]
 async fn reply_shorter_than_the_request_says_so() {
     // Not an echo server.
@@ -605,17 +740,17 @@ async fn framed_replies_may_be_split_anywhere() {
         })
     });
     let executor = pool_of(1, TIMEOUT);
-    for framing in [
-        TcpFraming::Delimiter(b"\r\n".to_vec()),
-        TcpFraming::LengthPrefixed { width: 2 },
-        TcpFraming::FixedSize(4),
+    for (framing, size) in [
+        (TcpFraming::Delimiter(b"\r\n".to_vec()), 6),
+        (TcpFraming::LengthPrefixed { width: 2 }, 6),
+        (TcpFraming::FixedSize(4), 4),
     ] {
         let spec = TcpRequestSpec {
             framing,
             ..echo_spec(server.addr, b"ping")
         };
         for _ in 0..3 {
-            assert_eq!(run_ok(&executor, &spec).await.response_size, 4);
+            assert_eq!(run_ok(&executor, &spec).await.response_size, size);
         }
     }
     assert_eq!(server.accepted.load(SeqCst), 1);
@@ -711,8 +846,11 @@ async fn rr_sizes_match_on_client_and_server() {
     for batch in specs.chunks(8) {
         let results = join_all(batch.iter().map(|spec| run_ok(&executor, spec))).await;
         for (r, spec) in results.iter().zip(batch) {
-            assert_eq!(r.bytes_sent, u64::from(spec.request_size));
-            assert_eq!(r.response_size, u64::from(spec.response_size));
+            // The sizes themselves take 6 bytes, and once per connection there
+            // are 10 before them, which the server confirms with 4.
+            let sent = r.bytes_sent - u64::from(spec.request_size);
+            let received = r.response_size - u64::from(spec.response_size);
+            assert!([(0, 0), (6, 0), (10, 0), (16, 4)].contains(&(sent, received)));
         }
     }
 
@@ -791,9 +929,10 @@ async fn rr_requests_of_zero_bytes_are_answered() {
         response_size: 7,
         ..echo_spec(server.tcp_addr().unwrap(), b"")
     };
-    for _ in 0..3 {
+    // The sizes, and what a new connection starts with.
+    for expected in [(6 + 10, 7 + 4), (6, 7), (6, 7)] {
         let r = run_ok(&executor, &spec).await;
-        assert_eq!((r.bytes_sent, r.response_size), (0, 7));
+        assert_eq!((r.bytes_sent, r.response_size), expected);
     }
     eventually("server counted every transaction", || {
         server.metrics_snapshot().requests_completed == 3

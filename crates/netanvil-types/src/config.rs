@@ -267,12 +267,30 @@ pub struct TcpProtocolConfig {
     /// Whether echo mode waits for a response after sending.
     #[serde(default = "default_true")]
     pub expect_response: bool,
+    /// Larger responses are an error, for the framings where the server decides
+    /// the size. Responses are not kept, so this is no limit on memory. It finds
+    /// replies that do not have this framing: any text, taken for a length of 4
+    /// bytes, is more than the default.
+    #[serde(
+        default = "default_max_response_bytes",
+        skip_serializing_if = "is_default_max_response_bytes"
+    )]
+    pub max_response_bytes: usize,
     /// Server-side latency injection in microseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_us: Option<u32>,
     /// Server-side error injection rate per 10,000 requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_rate: Option<u32>,
+}
+
+/// Agents of releases without this limit accept tests that do not change it.
+fn is_default_max_response_bytes(max: &usize) -> bool {
+    *max == default_max_response_bytes()
+}
+
+fn default_max_response_bytes() -> usize {
+    128 * 1024 * 1024
 }
 
 impl Default for TcpProtocolConfig {
@@ -284,6 +302,7 @@ impl Default for TcpProtocolConfig {
             request_size: ValueDistribution::Fixed(0),
             response_size: ValueDistribution::Fixed(0),
             expect_response: true,
+            max_response_bytes: default_max_response_bytes(),
             latency_us: None,
             error_rate: None,
         }

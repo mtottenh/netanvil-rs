@@ -18,6 +18,7 @@ use crate::health::{probe_datagram, SocketState};
 use crate::pool::{Checkout, Closing, Lease, Pool, PoolConfig, Reusable};
 use crate::ports::{is_recently_closed, note_closed};
 use crate::reclaim::{Reclaimer, Waiting};
+use crate::wait::Next;
 
 /// Fits the usual limit of 1024 file descriptors on machines with a few cores.
 pub const DEFAULT_MAX_SOCKETS: usize = 128;
@@ -188,11 +189,12 @@ impl UdpSockets {
             return Ok(checkout);
         }
         let limit = self.pool.exhausted_limit(&target);
-        attempt.queued(limit);
         let start = Instant::now();
         let requests = self.reclaimer.waiting(target);
+        let wait = attempt.wait();
+        let next = wait.begins(limit, &requests.replies);
         let mut acquire = pin!(self.pool.acquire(&target));
-        if requests.is_first_try(attempt.timeout(), start) {
+        if next == Next::Newest {
             self.pool.serve_newest_next(&target);
         }
         let mut waiting = self.pool.waiting() + 1;
@@ -202,16 +204,17 @@ impl UdpSockets {
             self.reclaimer.reclaim(waiting);
             let until = start + patience * self.loss_timeout;
             if let Ok(checkout) = timeout_at(until, acquire.as_mut()).await {
-                attempt.dequeued();
-                if attempt.can_be_answered(&requests) && !requests.turns_away(start) {
-                    if requests.selects_sample(attempt.timeout(), Instant::now()) {
+                wait.left();
+                if wait.can_be_answered(&requests.replies) && !requests.turns_away(start) {
+                    if requests
+                        .replies
+                        .selects_sample(wait.timeout(), Instant::now())
+                    {
                         self.pool.serve_newest_next(&target);
                     }
                     return Ok(checkout);
                 }
-                if let Checkout::Reused(lease) = checkout {
-                    lease.release();
-                }
+                checkout.pass_on();
                 break;
             }
             waiting = self.pool.waiting();

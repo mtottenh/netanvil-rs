@@ -96,6 +96,13 @@ to get the old number, which was the number of CPUs minus 2.
   because a connection was refused. So they can be lower or higher than before for
   the same target. Latency fields and `error_rate` in JSON are `null` if there is
   nothing to calculate them from. They used to be 0.
+- **Requests without an answer raise the latency in `--require`.** If 4% of all
+  got none, `latency-p95` is nearly the highest latency of the others, as these are
+  slower than all of them. It used to be the 95th percentile of the others, as in the
+  report, unless more than 5% got no answer. So a test can fail that has passed. The
+  verdict says how many there were, and JSON has them as `unanswered`. Limits and
+  setpoints of an adaptive rate use the same percentile, except that requests not sent
+  at the limit of `--max-in-flight` do not raise it above the slowest answer.
 - **An adaptive rate with a latency limit is also lowered when more than half of all
   requests fail**, however fast the others are.
 - **The rate in `step` mode changes at the times of the steps**, no longer at the end
@@ -182,6 +189,9 @@ These were ignored and are errors now:
   other than with `echo`, sizes with `echo`, `--request-size` with `maerts`,
   `--response-size` with `stream`, `--latency-us` other than with `rr`, `crr` and
   `maerts`, and `--error-rate` other than with `rr` and `crr`.
+- `--connection-policy` other than `keepalive`, and with it `--conn-lifetime`, with
+  `--mode crr`. Every request has a connection of its own there. Leave them out, or
+  use `--mode rr`.
 - `--target-*` without an `https://` target or a plugin.
 - `--ramp-multiplier`, `--baseline-floor` and `--ramp-max-errors` together with a
   limit of one's own that takes their place.
@@ -252,7 +262,8 @@ own still carry it.
   have no effect are refused. That is `tls_client` without an `https://` target or a
   plugin, `control_trace` without an adaptive rate, `method` with a plugin, everything
   that is only for another protocol, such as `method` and `error_status_threshold` for
-  a `udp://` target, and in the section of the protocol:
+  a `udp://` target, a `connection_policy` for TCP in mode `crr`, and in the section
+  of the protocol:
   - TCP: `framing` other than `raw` and `expect_response: false` except in mode
     `echo`, `request_size` in `echo` and `maerts`, `response_size` in `echo` and
     `stream`, `payload_hex` in `maerts`, `latency_us` and `error_rate` as on the

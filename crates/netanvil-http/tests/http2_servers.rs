@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::*;
 use futures_util::future::join_all;
@@ -138,6 +138,33 @@ fn requests_wait_for_streams_across_connections() {
         assert_eq!(server.seen.lock().unwrap().len(), 800);
         assert!(server.accepted() >= 16, "{}", server.accepted());
     }
+}
+
+/// A request that gives up leaves its stream to the next at once, and does not
+/// cost the connection. So unlike the limit of connections, this one needs no
+/// rule about requests that waited for long.
+#[test]
+fn a_stream_limit_that_is_too_low_leaves_the_streams_busy_with_answers() {
+    const REPLY_MS: u64 = 40;
+    let server = Server::new(1, usize::MAX, |_, reply| async {
+        tokio::time::sleep(Duration::from_millis(REPLY_MS)).await;
+        ok(reply).await
+    });
+    block_on(async {
+        let executor = executor(500);
+        let start = Instant::now();
+        let requests = (0..200).map(|i| {
+            let (executor, server) = (&executor, &server);
+            async move {
+                sleep_ms(i * REPLY_MS / 2).await;
+                send(executor, get(server.url())).await
+            }
+        });
+        let results = join_all(requests).await;
+        let possible = start.elapsed().as_millis() as u64 / REPLY_MS;
+        let answered = results.iter().filter(|r| r.error.is_none()).count() as u64;
+        assert!(answered > possible / 2, "{answered} of {possible}");
+    });
 }
 
 /// Sending again adds to the load of a server that has too much of it.

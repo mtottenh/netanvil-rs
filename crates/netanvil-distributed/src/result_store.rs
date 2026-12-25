@@ -20,7 +20,7 @@ use netanvil_proto::cluster::random_id;
 use netanvil_serve::{Name, Who};
 use netanvil_types::{
     ClientSignal, Criterion, HeaderCounts, LossRange, Measured, PacketCounterDeltas,
-    SaturationAssessment, Verdict, WorkerDrops,
+    SaturationAssessment, Verdict, Waited, WorkerDrops,
 };
 use serde::{Deserialize, Serialize};
 
@@ -70,6 +70,10 @@ pub struct StoredTestResult {
     /// Requests without an outcome when the drain timeout expired.
     #[serde(default)]
     pub abandoned_requests: Option<u64>,
+    /// Requests that waited in vain: some of the errors, all `abandoned_requests`
+    /// and all `in_flight_drops`. The latencies do not include them.
+    #[serde(default)]
+    pub unanswered: Option<u64>,
     /// What became of datagrams, in UDP and DNS tests.
     #[serde(default)]
     pub packets: Option<PacketCounterDeltas>,
@@ -196,6 +200,7 @@ impl StoredTestResult {
             generator_errors: Some(r.counts.generator_errors),
             in_flight_drops: Some(r.counts.in_flight_drops),
             abandoned_requests: Some(r.abandoned_requests),
+            unanswered: Some(Waited::new(&r.counts, r.abandoned_requests).unanswered),
             packets: Some(r.packets),
             packet_loss: r.packets.loss(),
             duration_secs: secs,
@@ -793,6 +798,7 @@ pub(crate) mod tests {
             (stored.in_flight_drops, stored.abandoned_requests),
             (Some(11), Some(1))
         );
+        assert_eq!(stored.unanswered, Some(5 + 11 + 1));
         let verdict = stored.verdict.unwrap();
         let actual: Vec<_> = verdict.criteria[1..]
             .iter()
@@ -809,6 +815,22 @@ pub(crate) mod tests {
         let verdict = stored.verdict.unwrap();
         // More than 5% have no answer.
         assert_eq!(verdict.criteria[1].actual, None);
+    }
+
+    /// Those of all agents, whether they timed out, were not sent or were abandoned.
+    #[test]
+    fn requests_without_an_answer_count_as_slower() {
+        let mut result = distributed();
+        let response = &mut result.histograms.response_time;
+        response.reset();
+        response.record_n(20_000_000, 85).unwrap();
+        response.record_n(500_000_000, 5).unwrap();
+        let criteria = ["latency-p80 < 100".parse().unwrap()];
+        let stored = StoredTestResult::from_distributed(&result, &criteria);
+        let judged = &stored.verdict.unwrap().criteria[1];
+        // The 86th of 90 answered and 17 others.
+        assert!((judged.actual.unwrap() - 500.0).abs() < 1.0, "{judged}");
+        assert_eq!((judged.met, judged.unanswered), (false, Some(17)));
     }
 
     #[test]

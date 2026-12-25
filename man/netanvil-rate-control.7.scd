@@ -249,7 +249,12 @@ is conclusive within a window or two.
 
 Only successful requests have a latency. For a latency constraint, requests that
 waited in vain (timeouts, broken connections, no connection to spare) count as
-slower than any limit: if they are more than 1%, the p99 limit is exceeded.
+slower than those: if they are more than 1%, the p99 limit is exceeded, and if
+they are fewer, the p99 is higher than that of the successful requests, which the
+progress shows. Requests not sent at the limit of *--max-in-flight* also raise the
+p99, but not above the slowest successful request, because they have a limit of
+their own, 1%. *--require* follows the same rule, except that these count like all
+others that waited in vain.
 Requests that the target turned down, with an error or by refusing the
 connection, are not counted as long as they are at most half of all requests. How
 many of them are acceptable is up to an error rate constraint, so add one if the

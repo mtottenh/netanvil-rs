@@ -49,6 +49,7 @@ fn make_result(
             tls_handshake: Duration::from_micros(300),
             time_to_first_byte: Duration::from_micros(400),
             content_transfer: Duration::from_micros(500),
+            connection_wait: Duration::from_micros(600),
             total: Duration::from_micros(total_us),
         },
         status,
@@ -177,6 +178,9 @@ fn records_written_with_correct_values() {
     assert_eq!(total.value(0), 1500);
     assert_eq!(total.value(1), 5000);
     assert_eq!(total.value(2), 800);
+
+    let wait = col_u64(batch, "connection_wait_us");
+    assert_eq!(wait.value(0), 600);
 
     let dns = col_u64(batch, "dns_us");
     assert_eq!(dns.value(0), 100);

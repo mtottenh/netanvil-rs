@@ -749,6 +749,51 @@ mod tests {
     }
 
     #[test]
+    fn the_wait_for_a_connection_is_latency_but_not_service_time() {
+        let ms = Duration::from_millis;
+        let collector = HdrMetricsCollector::new(0, vec![], false);
+        let record = |wait, total, error| {
+            let mut result = delayed(ms(50), ms(total));
+            result.timing.connection_wait = ms(wait);
+            result.error = error;
+            collector.record(&result);
+        };
+        record(900, 1000, None);
+        record(0, 100, None);
+        // Given up after it had only waited.
+        let gave_up = ClientError::PoolExhausted { limit: 1 };
+        record(2000, 2000, Some(gave_up.into()));
+
+        let snapshot = collector.snapshot();
+        let max_ms = |h: &Histogram<u64>| (h.max() as f64 / 1e6).round() as i64;
+        assert!((1050..=1060).contains(&max_ms(&snapshot.latency_histogram)));
+        assert!((100..=101).contains(&max_ms(&snapshot.service_time_histogram)));
+        assert_eq!(snapshot.service_time_histogram.len(), 2);
+        assert_eq!(snapshot.counts.connection_wait_ns, 2_900_000_000);
+        let expected = ConnectionWaits {
+            max_ns: 2_000_000_000,
+            longer_than_service: 2,
+            service_sum_ns: 200_000_000,
+            service_max_ns: 100_000_000,
+        };
+        assert_eq!(snapshot.connection_waits, expected);
+
+        // The next window starts from zero, and windows can be merged.
+        record(5, 6, None);
+        let next = collector.snapshot();
+        assert_eq!(next.connection_waits.max_ns, 5_000_000);
+        let mut total = crate::AggregateMetrics::new();
+        total.merge(&next);
+        total.merge(&snapshot);
+        let waits = total.connection_waits();
+        assert_eq!(
+            (waits.max_ns, waits.longer_than_service),
+            (2_000_000_000, 3)
+        );
+        assert_eq!(waits.service_sum_ns, 201_000_000);
+    }
+
+    #[test]
     fn timeouts_count_towards_scheduling_delay_but_not_latency() {
         let collector = HdrMetricsCollector::new(0, vec![], false);
         let mut result = delayed(Duration::from_millis(50), Duration::from_secs(1));

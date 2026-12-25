@@ -114,7 +114,8 @@ impl fmt::Display for Report<'_> {
         )?;
 
         let s = &r.saturation;
-        if s.connection_wait_mean_ns > 1_000_000 || s.connection_wait_ratio > 0.01 {
+        let many_waited = s.connection_wait_ratio > 0.01 && s.connection_wait_max_ns > 1_000_000;
+        if s.connection_wait_mean_ns > 1_000_000 || many_waited {
             writeln!(f)?;
             writeln!(f, "  Wait for a connection (part of the latency):")?;
             writeln!(

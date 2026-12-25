@@ -140,7 +140,8 @@ The following rate-mode flags are documented in full in
 
 	- _latency-pN_ and _service-time-pN_: any percentile, such as
 	  _latency-p99.9_, in milliseconds. The service time does not include the
-	  time that a request waited inside of the client.
+	  time that a request waited inside of the client, neither for its
+	  start nor for a connection.
 	- _error-rate_: failed requests in percent of all that were due
 	- _rps_: completed requests per second
 	- _throughput-send_, _throughput-recv_: in Mbps

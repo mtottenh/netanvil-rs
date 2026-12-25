@@ -379,17 +379,27 @@ Each tick, and once for the whole test, the load is assessed:
 - **Client**: requests are not dispatched at the target rate, are dropped before
   a worker takes them or still wait for one at the end, start late (more than just
   a few), or fail inside the client, for example because a plugin fails. Or there are too
-  few connections for all requests that wait for an answer, which can also be the
-  fault of a server that does not answer. Or a worker does not report any more,
+  few connections for all requests that wait for an answer: more than 5% of the
+  requests are given up, or 10% wait for longer than the server then takes, and so
+  do all together, by a millisecond or more on average. That can also be the fault of
+  a server that is slow or does not answer. Or a worker does not report any more,
   because a plugin call does not return. `client_signals` tells which. Except for
   the last three, more CPUs or nodes help. While a worker
   does not report, and for two ticks after, the server is not judged: requests
   time out and answers look slow because of the worker. For the whole test, only
   what was also seen at other times is held against the server.
-- **Server**: errors, a high service time, drops at the in-flight limit, no
+- **Server**: errors, a high service time, a pause during which requests had to wait
+  for a connection (`Pauses`), drops at the in-flight limit, no
   answers for much longer than usual while requests pile up, or (for the whole
   test) more than 5% of the requests unfinished at the end. `server_signals`
   tells which. More client capacity does not help.
+
+Requests that arrive during a pause wait for a connection until it ends. The longest
+wait is then about as long as the longest service time, of the requests that did have
+a connection. If there are just too few connections for the rate, the queue grows, and
+requests soon wait for much longer than any reply takes. The limit between the two is
+1.5 times the longest service time. In both cases, `client_signals` has
+`TooFewConnections`, because more connections would have helped.
 
 Two of these signals can have a harmless cause. A slow but healthy server
 reaches the in-flight limit if rate × latency exceeds it, so if that is the only
@@ -594,9 +604,16 @@ The two histograms answer different questions:
 - **Response time** runs from the intended send time to completion. This is what
   is reported as "latency". It includes delays inside the client, so it is free
   of coordinated omission.
-- **Service time** runs from the start of execution to completion. It shows the
-  target alone. A large gap between the two means that the client is the
-  bottleneck.
+- **Service time** runs from the start of execution to completion, without the wait
+  for a connection. It shows the target alone, including DNS lookup, connect and TLS
+  handshake. A large gap between the two means that requests start late, or that they
+  wait because all connections are in use.
+
+`connection_wait_*` in the results tells the second case from the first: the mean and
+the maximum over all requests, also those that failed or were given up while they
+waited, and the part of them that waited for longer than the target then took. The
+mean latency is the sum of the mean `scheduling_delay`, `connection_wait` and service
+time of the same requests.
 
 Rate controllers use the response time. If the client cannot keep up, a further
 increase would not reach the target, so backing off is the safe reaction; the

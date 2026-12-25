@@ -550,18 +550,25 @@ fn client_signals(
     ])
 }
 
+/// Mean wait for a connection that is worth telling.
+const NOTICEABLE_WAIT_NS: u64 = 1_000_000;
+
 /// Whether requests spent more time waiting for a connection than the server
 /// took for them.
 ///
-/// There is no fixed limit in milliseconds: a wait of one is long if replies take
-/// a tenth of that, and nothing if they take a second. A few requests with long
-/// waits do not count, nor do many whose waits do not matter for the latency.
+/// How long a wait has to be to matter depends on the server: 100 ms are long if
+/// replies take 10, and little if they take a second. A few requests with long
+/// waits do not count, nor do waits of less than a millisecond, which are normal
+/// if requests happen to come together at a fast server. If the connections are
+/// really too few for the rate, the queue grows, and the waits are soon longer
+/// than that, however fast the server is.
 fn waits_dominate(metrics: &AggregateMetrics) -> bool {
     let waits = metrics.connection_waits();
     let (requests, longer) = (metrics.total_requests(), waits.longer_than_service);
     are_enough(longer, requests)
         && ratio(longer, requests) >= 0.10
         && metrics.counts().connection_wait_ns > waits.service_sum_ns
+        && metrics.counts().connection_wait_mean_ns() >= Some(NOTICEABLE_WAIT_NS)
 }
 
 /// Whether the waits for a connection are due to a pause of the server.
@@ -745,6 +752,63 @@ mod tests {
         for (on_time, late) in [(4, 6), (0, 3), (80, 20), (800, 200)] {
             assert_eq!(signals(on_time, late), [ClientSignal::LateStarts]);
         }
+    }
+
+    /// Signals of requests that waited for a connection, and then took so long,
+    /// both in microseconds.
+    fn signals_of_waits(
+        requests: impl IntoIterator<Item = (u64, u64)>,
+    ) -> (Vec<ClientSignal>, Vec<ServerSignal>) {
+        let mut snapshot = snapshot(0, MS, MS, 0);
+        for (wait, service) in requests {
+            snapshot.counts.requests += 1;
+            snapshot.counts.connection_wait_ns += wait * 1000;
+            snapshot.connection_waits.add(wait * 1000, service * 1000);
+        }
+        let requests = snapshot.counts.requests;
+        let mut aggregate = AggregateMetrics::new();
+        aggregate.merge(&snapshot);
+        let info = assess(&on_schedule(requests), &aggregate);
+        (info.client_signals, info.server_signals)
+    }
+
+    #[test]
+    fn a_growing_queue_for_connections_is_noticed_with_any_server() {
+        // Half as many connections as the rate needs.
+        for service in [100, 5_000, 1_000_000] {
+            let requests = (0..1000).map(|i| (i * service / 2, service));
+            let expected = (vec![ClientSignal::TooFewConnections], vec![]);
+            assert_eq!(signals_of_waits(requests), expected, "{service}");
+        }
+    }
+
+    #[test]
+    fn waits_that_do_not_matter_are_healthy() {
+        let healthy = (vec![], vec![]);
+        // Twice as long as the reply takes, but nobody cares.
+        assert_eq!(signals_of_waits([(200, 100); 1000]), healthy);
+        // Shorter than the reply takes, although others would call it long.
+        assert_eq!(signals_of_waits([(300_000, 1_000_000); 1000]), healthy);
+        // Only a few requests.
+        let few = (0..1000).map(|i| (if i < 90 { 900_000 } else { 0 }, 5_000));
+        assert_eq!(signals_of_waits(few), healthy);
+        assert_eq!(signals_of_waits([(9000, 10), (9000, 10)]), healthy);
+    }
+
+    #[test]
+    fn waits_during_a_pause_are_also_blamed_on_the_server() {
+        // Of 1000 requests, ten have a connection when the server stops for a
+        // second, and 300 arrive meanwhile.
+        let pause = |i| match i {
+            0..10 => (0, 1_000_000),
+            10..310 => ((310 - i) * 3_300, 5_000),
+            _ => (0, 5_000),
+        };
+        let expected = (
+            vec![ClientSignal::TooFewConnections],
+            vec![ServerSignal::Pauses],
+        );
+        assert_eq!(signals_of_waits((0..1000).map(pause)), expected);
     }
 
     #[test]

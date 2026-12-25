@@ -436,7 +436,7 @@ pub enum ClientSignal {
     /// More than 5% of the requests got no connection or socket, or lost it to
     /// another request, because too many others were waiting for an answer. Or
     /// at least 10% waited for one for longer than the server then took, and so
-    /// did all requests together.
+    /// did all requests together, by more than a millisecond on average.
     TooFewConnections,
     /// A worker did not report for a while. Most likely a plugin call did not
     /// return.

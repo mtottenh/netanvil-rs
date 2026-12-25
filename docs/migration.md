@@ -58,6 +58,19 @@ to get the old number, which was the number of CPUs minus 2.
   because a connection was refused. So they can be lower or higher than before for
   the same target. Latency fields and `error_rate` in JSON are `null` if there is
   nothing to calculate them from. They used to be 0.
+- **The service time no longer contains the wait for a connection**, as it was always
+  documented. If requests have to wait because all connections or sockets are in use,
+  it is lower than before, and so `--require service-time-pN` can be met by a test that
+  used to fail. Do not compare it with that of results from earlier releases then. The
+  latency is the same as before. The wait is in the report and in the `saturation` part
+  of JSON results as `connection_wait_mean_ns`, `connection_wait_max_ns` and
+  `connection_wait_ratio`, in results of a leader as `connection_wait_mean_ms`, in the
+  event log as `connection_wait_us`, and in the metrics for Prometheus. `total_us` in
+  the event log still contains it.
+- **A test in which requests wait for a connection for longer than the server takes to
+  answer them counts as limited by the client** (`TooFewConnections`). It used to
+  be healthy, or the server was said to answer slowly. There is a new reason for a
+  saturated server, `Pauses`.
 - **An adaptive rate with a latency limit is also lowered when more than half of all
   requests fail**, however fast the others are.
 - **The rate in `step` mode changes at the times of the steps**, no longer at the end
@@ -290,6 +303,9 @@ These no longer compile:
 - A `HttpRequestSpec { .. }` without `shared_headers` needs `..Default::default()`.
 - `HttpRequestSpec` is not `Send` any more. Send what you need of it to another
   thread, not the whole.
+- `TimingBreakdown` has a new field `connection_wait`. An executor of your own that
+  makes requests wait for a connection should set it. `total` still contains it, and
+  `service_time()` does not.
 - `TestSpec` and the types for its rate are in `netanvil_types::spec`.
 - How threads are assigned to CPUs has moved from `netanvil_core::isolation` to
   `netanvil_core::placement`, and everything about the CPUs themselves to

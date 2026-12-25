@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::reply_times::ReplyTimes;
+use crate::reply_times::{with_margin, ReplyTimes};
 
 /// How many probes count. If this is higher, it takes longer to notice that a
 /// target became slower. If it is lower, a target that is slow for a part of the
@@ -56,9 +56,7 @@ impl Probes {
                 None => return Duration::ZERO,
             },
         };
-        // Never ask for all of the timeout, or nothing would be sent to a target
-        // that is that slow.
-        usual + (usual / 4).min(timeout.saturating_sub(usual) / 2)
+        with_margin(usual, timeout)
     }
 
     /// `None` if too little is known.

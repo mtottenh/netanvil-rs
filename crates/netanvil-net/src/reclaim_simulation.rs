@@ -89,6 +89,7 @@ struct Sent<'a> {
     due: Instant,
     at: Instant,
     had_to_queue: bool,
+    had_enough_time: bool,
     give_up: GiveUp<'a>,
 }
 
@@ -176,6 +177,7 @@ impl<'a> Simulation<'a> {
             due,
             at: now,
             had_to_queue,
+            had_enough_time: self.waiting.replies.longest_wait().is_some(),
             give_up,
         };
         self.in_flight.insert(id, sent);
@@ -231,10 +233,11 @@ impl<'a> Simulation<'a> {
             return self.leave_queue(id);
         };
         debug_assert_eq!(now, sent.due + self.case.timeout);
+        let timeout = self.case.timeout;
         let has_lost = || {
-            self.waiting
-                .replies
-                .has_lost(sent.at, self.case.timeout, now)
+            let replies = &self.waiting.replies;
+            replies.is_dead(timeout, now)
+                || replies.has_lost(sent.at, sent.had_enough_time, timeout, now)
         };
         let is_lost = !sent.had_to_queue || has_lost();
         self.outcome.lost += u64::from(is_lost && self.is_judged(now));
@@ -372,6 +375,40 @@ fn slow_replies_are_noticed_after_an_outage() {
                 let enough = 3 * per_second;
                 assert!(outcome.answered >= enough, "{case:?}: {outcome:?}");
             }
+        }
+    }
+}
+
+/// There are sockets for a part of the requests only, and nothing is known when the
+/// first ones have waited. They are sent too late, and so are all after them, as
+/// each holds its socket until it times out.
+#[test]
+fn a_slow_server_without_enough_sockets_loses_nothing_from_the_start() {
+    let ms = Duration::from_millis;
+    // With 2 sockets, the first ones to wait get about as much time as the replies
+    // before them needed, so some just miss theirs.
+    for (delay, sockets) in [(125, 2), (150, 10), (175, 3), (200, 20)] {
+        for (jitter, seed) in [1, 10]
+            .into_iter()
+            .flat_map(|j| (0..500).map(move |s| (j, s)))
+        {
+            let case = Case {
+                interval: ms(5),
+                sockets,
+                timeout: ms(250),
+                special_delay: Some(ms(delay)),
+                delay: ms(delay),
+                jitter: ms(jitter),
+                changes_at: ms(0),
+                judged_from: ms(0),
+                end: ms(1500),
+                seed,
+                ..CASE
+            };
+            let outcome = simulate(case);
+            assert_eq!(outcome.lost, 0, "{case:?}: {outcome:?}");
+            let possible = 1500 / delay * sockets as u64;
+            assert!(outcome.answered > possible / 2, "{case:?}: {outcome:?}");
         }
     }
 }

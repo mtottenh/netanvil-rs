@@ -190,11 +190,8 @@ impl ReplyTimes {
     /// How much of its `timeout` a request has to have left to be sent. Zero if
     /// too little is known.
     pub(crate) fn time_to_reply(&self, timeout: Duration) -> Duration {
-        self.longest_wait().map_or(Duration::ZERO, |longest| {
-            // Some may take a little longer. But never ask for all of the
-            // timeout, or nothing would be sent to a target that is that slow.
-            longest + (longest / 4).min(timeout.saturating_sub(longest) / 2)
-        })
+        let longest = self.longest_wait();
+        longest.map_or(Duration::ZERO, |longest| with_margin(longest, timeout))
     }
 
     /// How long the slowest of the latest replies took, even if it was the only
@@ -274,9 +271,12 @@ impl ReplyTimes {
     }
 
     /// Whether replies fail to come although the target was so fast before.
+    ///
+    /// If nothing but one accident is known, that has to do. The first replies can
+    /// be slow, and all requests after them be sent too late.
     fn has_fallen_silent(&self, now: Instant) -> bool {
-        let longest = self.longest_wait();
-        longest.is_some_and(|longest| self.silence(now) >= 2 * longest)
+        let longest = self.longest_wait().unwrap_or(self.slowest_reply());
+        !longest.is_zero() && self.silence(now) >= 2 * longest
     }
 
     /// Whether a request that was sent at `sent` and got no reply until `now`
@@ -288,21 +288,39 @@ impl ReplyTimes {
     /// for so long that one with [more time](Self::selects_sample) would have
     /// been answered.
     ///
+    /// Unless it `had_enough_time` by what was known when it was sent, it may have
+    /// got just too little. Then it only takes the little more that others are
+    /// given to be certain.
+    ///
     /// A single answer is not enough. It can be the reply to a request that gave
     /// up, if a later one got a socket with the same port.
-    pub(crate) fn has_lost(&self, sent: Instant, timeout: Duration, now: Instant) -> bool {
+    pub(crate) fn has_lost(
+        &self,
+        sent: Instant,
+        had_enough_time: bool,
+        timeout: Duration,
+        now: Instant,
+    ) -> bool {
         let longest = self.slowest_reply();
         let waited = now.saturating_duration_since(sent);
         if waited < longest {
             return false;
         }
-        if waited >= timeout / 2 {
+        let is_enough = had_enough_time || waited >= with_margin(longest, timeout);
+        if is_enough && waited >= timeout / 2 {
             return true;
         }
         let [_, second] = self.latest_answered.get();
         let is_overtaken = second.is_some_and(|(later, at)| later > sent && at >= sent + longest);
         is_overtaken || self.silence(now) >= timeout.saturating_add(2 * longest)
     }
+}
+
+/// How much time is enough for a reply if others took this long. Some may take a
+/// little longer. But never ask for all of the timeout, or nothing would be sent to
+/// a target that is that slow.
+pub(crate) fn with_margin(longest: Duration, timeout: Duration) -> Duration {
+    longest + (longest / 4).min(timeout.saturating_sub(longest) / 2)
 }
 
 #[cfg(test)]
@@ -376,7 +394,7 @@ mod tests {
     fn a_request_with_little_time_is_only_lost_if_the_target_was_working() {
         let timeout = Duration::from_secs(1);
         let (replies, at) = answered_once();
-        let has_lost = |sent, now| replies.has_lost(at(sent), timeout, at(now));
+        let has_lost = |sent, now| replies.has_lost(at(sent), true, timeout, at(now));
         // It may have become slower. Later, that is no explanation any more.
         assert!(!has_lost(900, 1309));
         assert!(has_lost(900, 1310));
@@ -402,13 +420,47 @@ mod tests {
     fn a_request_that_had_most_of_its_time_is_lost_unless_others_needed_more() {
         let timeout = Duration::from_secs(1);
         let (replies, at) = answered_once();
-        assert!(!replies.has_lost(at(110), timeout, at(609)));
-        assert!(replies.has_lost(at(110), timeout, at(610)));
+        assert!(!replies.has_lost(at(110), true, timeout, at(609)));
+        assert!(replies.has_lost(at(110), true, timeout, at(610)));
         for _ in 0..2 {
             replies.reply_took(Duration::from_millis(700), at(110));
         }
-        assert!(!replies.has_lost(at(110), timeout, at(809)));
-        assert!(replies.has_lost(at(110), timeout, at(810)));
+        assert!(!replies.has_lost(at(110), true, timeout, at(809)));
+        assert!(replies.has_lost(at(110), true, timeout, at(810)));
+    }
+
+    /// It was sent before anything was known, and got just too little time.
+    #[test]
+    fn a_request_sent_without_knowing_needs_more_than_the_slowest_reply() {
+        let timeout = Duration::from_millis(250);
+        let (replies, at) = (ReplyTimes::default(), Instant::now());
+        let ms = Duration::from_millis;
+        replies.reply_took(ms(150), at);
+        for (had_enough_time, waited, is_lost) in [
+            (true, 149, false),
+            (true, 150, true),
+            (false, 187, false),
+            (false, 188, true),
+        ] {
+            assert_eq!(
+                replies.has_lost(at, had_enough_time, timeout, at + ms(waited)),
+                is_lost,
+                "{had_enough_time} {waited}"
+            );
+        }
+    }
+
+    /// The first replies can be slow, so that all requests after them are sent too
+    /// late. One must get more time before the silence is blamed on the target.
+    #[test]
+    fn one_reply_is_enough_to_notice_silence() {
+        let (replies, start) = (ReplyTimes::default(), Instant::now());
+        let ms = Duration::from_millis;
+        replies.answered(start, start + ms(150));
+        replies.sent(start + ms(160));
+        assert_eq!(replies.longest_wait(), None);
+        assert!(!replies.is_first_try(ms(250), start + ms(459)));
+        assert!(replies.is_first_try(ms(250), start + ms(460)));
     }
 
     #[test]
@@ -417,10 +469,10 @@ mod tests {
         let (_, at) = answered_once();
         let replies = ReplyTimes::default();
         replies.sent(at(0));
-        assert!(!replies.has_lost(at(0), timeout, at(499)));
-        assert!(replies.has_lost(at(0), timeout, at(500)));
-        assert!(!replies.has_lost(at(900), timeout, at(999)));
-        assert!(replies.has_lost(at(900), timeout, at(1000)));
+        assert!(!replies.has_lost(at(0), true, timeout, at(499)));
+        assert!(replies.has_lost(at(0), true, timeout, at(500)));
+        assert!(!replies.has_lost(at(900), true, timeout, at(999)));
+        assert!(replies.has_lost(at(900), true, timeout, at(1000)));
         assert!((0..100).all(|_| !replies.selects_sample(timeout, at(1000))));
     }
 
@@ -516,8 +568,8 @@ mod tests {
         let (replies, at) = answered_once();
         replies.reply_took(Duration::from_millis(800), at(100));
         assert_eq!(replies.longest_wait(), Some(Duration::from_millis(100)));
-        assert!(!replies.has_lost(at(110), timeout, at(909)));
-        assert!(replies.has_lost(at(110), timeout, at(910)));
+        assert!(!replies.has_lost(at(110), true, timeout, at(909)));
+        assert!(replies.has_lost(at(110), true, timeout, at(910)));
     }
 
     /// All that are on their way when the target stops for a moment are slow.

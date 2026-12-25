@@ -710,6 +710,13 @@ in a row that the failures cannot have gone on as they were (`Evidence::is_over`
 While the target fails, each window has failures of its own, at the latest after
 the timeout, so the rate goes on falling.
 
+The default smoothing of percentiles is a median, which discards a few extreme
+windows. Those in which too many requests got no answer are not extreme by
+chance, so they bypass it. Otherwise a target that loses everything in every third
+window would look fine. Between such windows the error is positive, so a setpoint
+alone can still settle where far more than 1% get no answer. A threshold for
+`TimeoutFraction` limits that.
+
 Policies are defined in time, not in control ticks, so the control interval does
 not change what a configuration means. Measurements that a window does not
 contain are `None` in `MetricsSummary`: a controller holds the rate through short

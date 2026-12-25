@@ -306,7 +306,13 @@ is longer than. _e_ is then -2, its limit, but only for intervals in which such
 requests ended. After these, the rate is held until so many others were answered
 that this cannot have gone on: 3 requests divided by the fraction that got none, or
 a single one if none was answered before. So a short pause of the target lowers the
-rate once, and one that is really down gets less load with every interval.
+rate once, and a target that is really down gets less load with every interval.
+
+If pauses come again and again, the rate grows between them. A setpoint only
+balances the two, so many more than 1% of the requests can be without an answer. It
+is the limit on timeouts that prevents this. The command line adds it, but a
+configuration file with a setpoint has to contain it: a threshold of 0.01 for
+_TimeoutFraction_, as in the example above.
 
 Without better knowledge, use _kp_ = 0.05 and _ki_ = 0.005. They are steady for
 the latency of an overloaded queue, which is hard to control: at its capacity, a

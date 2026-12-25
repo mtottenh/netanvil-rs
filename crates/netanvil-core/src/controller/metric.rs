@@ -46,16 +46,22 @@ struct Failures {
     evidence: Evidence,
     /// Requests without service, to tell whether they are the majority.
     majority: Evidence,
-    old_news: Option<OldNews>,
+    /// Why the value that was read last is infinite, if it is.
+    unknown: Option<Unknown>,
 }
 
-/// The value that was read last is infinite, but only because of what earlier
-/// windows have shown: too many requests got no answer.
+/// The value of a percentile is not known, only that it is beyond any limit,
+/// because too many requests got no answer.
 #[derive(Clone, Copy)]
-pub struct OldNews {
-    /// The value without them, if so many requests were answered since that this
-    /// cannot have gone on. `None` as long as that is not known.
-    pub without: Option<f64>,
+pub enum Unknown {
+    /// This window has such requests.
+    Now,
+    /// Only earlier windows have, and too few requests have ended since to know
+    /// whether that goes on.
+    Recently,
+    /// Only earlier windows have, and so many requests were answered since that it
+    /// cannot have gone on. This is the value without the earlier windows.
+    Before(Option<f64>),
 }
 
 /// Whether too many requests fail, from the best answer to the worst.
@@ -106,9 +112,9 @@ impl MetricSource {
         self.wrong_way.pause();
     }
 
-    /// Whether the value that was read last only repeats what was known before.
-    pub fn old_news(&self) -> Option<OldNews> {
-        self.failures.old_news
+    /// Why the value that was read last is infinite, if it is.
+    pub fn unknown(&self) -> Option<Unknown> {
+        self.failures.unknown
     }
 
     /// The rate was reduced: failures counted so far belong to the old rate.
@@ -313,14 +319,16 @@ fn latency_ms(
         1.0 - quantile + 1e-12,
     );
     let of_window = of_all_ns.map(|ns| ns as f64 / 1e6);
-    failures.old_news = None;
-    match most.max(tail) {
-        Exceeds::No => return of_window,
-        Exceeds::Before => failures.old_news = Some(OldNews { without: of_window }),
-        Exceeds::Recently => failures.old_news = Some(OldNews { without: None }),
-        Exceeds::Now => {}
+    failures.unknown = match most.max(tail) {
+        Exceeds::No => None,
+        Exceeds::Before => Some(Unknown::Before(of_window)),
+        Exceeds::Recently => Some(Unknown::Recently),
+        Exceeds::Now => Some(Unknown::Now),
+    };
+    match failures.unknown {
+        None => of_window,
+        Some(_) => Some(f64::INFINITY),
     }
-    Some(f64::INFINITY)
 }
 
 #[cfg(test)]

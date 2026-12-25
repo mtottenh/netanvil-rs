@@ -96,7 +96,9 @@ to get the old number, which was the number of CPUs minus 2.
   requests fail**, however fast the others are.
 - **The rate in `step` mode changes at the times of the steps**, no longer at the end
   of the next control interval. Commands for a running test, such as holding the
-  rate or stopping, also take effect at once on a single node.
+  rate, releasing it or stopping, also take effect at once. A leader passes a new rate
+  on to its agents right away. `/metrics` and `/status` show the target rate of the
+  last control interval until the next one.
 - **The duration in a result can be longer than the one that was asked for**, and
   the rates lower, if the load generator was behind at the end. What it sent late
   used to count, but not the time in which it did.

@@ -567,7 +567,13 @@ fn a_cancelled_test_keeps_its_result() {
     assert_eq!((info.status, info.error), (TestStatus::Cancelled, None));
     let sent = server.requests().len() as u64;
     let result = leader.get_result(&id).unwrap();
-    assert_eq!(result.total_requests, sent);
+    // The second request ends the test at once: what the target has seen, but not
+    // answered by then, is abandoned.
+    let (finished, abandoned) = (result.total_requests, result.abandoned_requests.unwrap());
+    assert!(
+        finished <= sent && sent <= finished + abandoned,
+        "{sent} sent, {finished} finished, {abandoned} abandoned"
+    );
     // This was not the test that somebody wanted to know about.
     let verdict = result.verdict.unwrap();
     assert!(verdict.criteria[0].met && !verdict.passed, "{verdict:?}");

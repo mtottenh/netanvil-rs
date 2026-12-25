@@ -857,7 +857,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 tracing::info!("test cancelled");
                 return End::Stop;
             }
-            let change = self.control.next_change().map(Instant::from_std);
+            let change = self.control.until_next_change();
             tokio::select! {
                 biased;
                 Ok(command) = commands.recv_async() => self.obey(command),
@@ -877,7 +877,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                         return End::Stop;
                     }
                 }
-                _ = tokio::time::sleep_until(change.unwrap_or(end)), if change.is_some() => {
+                _ = tokio::time::sleep(change.unwrap_or_default()), if change.is_some() => {
                     let previous = self.control.rate();
                     self.control.update(None);
                     self.send_rates(previous).await;

@@ -97,21 +97,21 @@ fn step_controller_knows_when_its_rate_changes() {
     let steps = vec![(secs(1), 10.0), (secs(2), 20.0), (secs(5), 50.0)];
     let mut ctrl = StepRateController::new(steps, start, clock.clone()).unwrap();
     // The first applies from the start.
-    assert_eq!(ctrl.next_change(), Some(start + secs(2)));
+    assert_eq!(ctrl.until_next_change(), Some(secs(2)));
     clock.advance(secs(1));
     assert_eq!(ctrl.take_change(), None);
     clock.advance(secs(1));
     assert_eq!(ctrl.take_change(), Some(20.0));
     assert_eq!(ctrl.current_rate(), 20.0);
-    assert_eq!(ctrl.next_change(), Some(start + secs(5)));
+    assert_eq!(ctrl.until_next_change(), Some(secs(3)));
 
     // Edits and the end of a hold are due at once.
-    let is_due = |ctrl: &StepRateController| ctrl.next_change().unwrap() <= clock.now();
+    let is_due = |ctrl: &StepRateController| ctrl.until_next_change() == Some(Duration::ZERO);
     ctrl.apply_update("jump_to_step", &json!({ "step_index": 1 }))
         .unwrap();
     assert!(is_due(&ctrl));
     assert_eq!(ctrl.take_change(), Some(20.0));
-    assert_eq!(ctrl.next_change(), Some(clock.now() + secs(3)));
+    assert_eq!(ctrl.until_next_change(), Some(secs(3)));
     ctrl.apply_update("set_step_rps", &json!({ "rps": 25.0 }))
         .unwrap();
     assert!(is_due(&ctrl));
@@ -124,7 +124,7 @@ fn step_controller_knows_when_its_rate_changes() {
     clock.advance(secs(4));
     assert!(is_due(&ctrl));
     assert_eq!(ctrl.update(&MetricsSummary::default()).target_rps, 50.0);
-    assert_eq!((ctrl.next_change(), ctrl.take_change()), (None, None));
+    assert_eq!((ctrl.until_next_change(), ctrl.take_change()), (None, None));
 }
 
 #[test]

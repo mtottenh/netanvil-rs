@@ -275,7 +275,8 @@ pub struct WorkerLink {
 /// before this function returns.
 ///
 /// Requests that are due when `Stop` arrives are still dispatched: that the
-/// timer did not get to them in time must not make them disappear.
+/// timer did not get to them in time must not make them disappear. When `Abort`
+/// arrives, they count as dropped.
 pub fn timer_loop(
     schedulers: Vec<Box<dyn RequestScheduler>>,
     workers: Vec<WorkerLink>,
@@ -439,11 +440,16 @@ impl Timer {
     }
 
     fn expire(&mut self) -> End {
-        // Not what would have been due since.
+        self.drop_unsent();
+        End::Expired
+    }
+
+    /// Count what was due until now, or until the permit expired, and has not been
+    /// sent.
+    fn drop_unsent(&mut self) {
         let end = self.permit.as_ref().map(SendPermit::expires);
         let now = Instant::now();
         self.drop_overdue(end.map_or(now, |end| end.min(now)));
-        End::Expired
     }
 
     fn next_wait(&self, now: Instant) -> Wait {
@@ -557,7 +563,10 @@ impl Timer {
                 self.flush_overdue(at.min(now), now + STOP_FLUSH_TIMEOUT);
                 Some(End::Stopped)
             }
-            TimerCommand::Abort => Some(End::Aborted),
+            TimerCommand::Abort => {
+                self.drop_unsent();
+                Some(End::Aborted)
+            }
         }
     }
 
@@ -578,12 +587,11 @@ impl Timer {
     }
 
     fn drop_overdue(&mut self, now: Instant) {
+        // Also of workers that have ended: they can learn of an abort first.
         let mut skip_until = |time| -> u64 {
             self.schedulers
                 .iter_mut()
-                .zip(&self.workers)
-                .filter(|(_, worker)| worker.is_some())
-                .map(|(scheduler, _)| scheduler.skip_overdue(time))
+                .map(|scheduler| scheduler.skip_overdue(time))
                 .sum()
         };
         let warmup_end = self.stats.measure_from.get().copied();
@@ -670,6 +678,7 @@ impl Timer {
             }
             Err(flume::TrySendError::Disconnected(_)) => {
                 give_back();
+                self.stats.count_drops(1, intended_time);
                 tracing::warn!(worker = id, "worker disconnected, no longer scheduling it");
                 self.workers[id] = None;
             }

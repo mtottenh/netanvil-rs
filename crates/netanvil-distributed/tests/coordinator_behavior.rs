@@ -703,6 +703,87 @@ async fn steps_take_effect_at_their_time() {
     }
 }
 
+/// All commands that change the rate without a look at measurements. The agents
+/// get their shares at once, with the longest control interval that there is.
+#[tokio::test(start_paused = true)]
+async fn commands_change_the_rate_at_once() {
+    use serde_json::{json, Value};
+    let hold = |rps: f64| ("hold", json!(rps));
+    let release = || ("release", json!(null));
+    let adaptive = json!({ "Adaptive": {
+        "bounds": { "min_rps": 20.0, "max_rps": 1000.0 },
+        "constraints": [],
+    }});
+    let steps = vec![(secs(0.0), 20.0), (secs(3000.0), 500.0)];
+    /// A command with its parameters, and the total rate that it leads to.
+    type Case = ((&'static str, Value), f64);
+    let tests: [(RateConfig, Vec<Case>); 3] = [
+        (
+            RateConfig::Static { rps: 20.0 },
+            vec![
+                (hold(500.0), 500.0),
+                (release(), 20.0),
+                (("set_rate", json!({ "rps": 300.0 })), 300.0),
+                (hold(0.0), 0.0),
+                (release(), 300.0),
+            ],
+        ),
+        (
+            RateConfig::Step { steps },
+            vec![
+                (("jump_to_step", json!({ "step_index": 1 })), 500.0),
+                (("set_step_rps", json!({ "rps": 400.0 })), 400.0),
+                (hold(0.0), 0.0),
+                (release(), 400.0),
+            ],
+        ),
+        (
+            serde_json::from_value(adaptive).unwrap(),
+            vec![
+                (("set_min_rps", json!({ "min_rps": 500.0 })), 500.0),
+                (hold(800.0), 800.0),
+                (release(), 800.0),
+                (("set_max_rps", json!({ "max_rps": 600.0 })), 600.0),
+                (hold(0.0), 0.0),
+                (release(), 500.0),
+            ],
+        ),
+    ];
+    let local = tokio::task::LocalSet::new();
+    for (rate, commands) in tests {
+        let cluster = Cluster::of(&[agent("a"), agent("b")]);
+        let config = TestConfig {
+            rate,
+            control_interval: secs(60.0),
+            ..config(30)
+        };
+        let leader = scheduled(&cluster, config);
+        let sender = leader.commands();
+        let agents = cluster.clone();
+        let user = async move {
+            // Between two reports of the agents.
+            tokio::time::sleep(secs(4.3)).await;
+            assert_eq!(agents.rate(), 20.0);
+            for ((name, params), expected) in commands {
+                let command = match name {
+                    "hold" => LeaderCommand::Hold(HoldCommand::Hold(params.as_f64().unwrap())),
+                    "release" => LeaderCommand::Hold(HoldCommand::Release),
+                    _ => LeaderCommand::UpdateController {
+                        action: name.into(),
+                        params,
+                        reply: flume::bounded(1).0,
+                    },
+                };
+                sender.send(command).unwrap();
+                tokio::time::sleep(secs(0.05)).await;
+                assert_eq!(agents.rate(), expected, "{name}");
+            }
+        };
+        let run = async { tokio::join!(run(&cluster, leader), user).0 };
+        local.run_until(run).await.result();
+    }
+}
+
 /// The leader looks after its agents however often the rate changes.
 #[tokio::test(start_paused = true)]
 async fn agents_are_watched_while_the_rate_changes_all_the_time() {

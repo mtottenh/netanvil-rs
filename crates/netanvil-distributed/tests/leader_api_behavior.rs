@@ -612,6 +612,51 @@ fn a_running_test_can_be_controlled_and_cancelled_twice() {
     assert_eq!(delete(&addr, &path).0, 409);
 }
 
+/// Without waiting for the end of a control interval.
+#[test]
+fn a_running_test_changes_its_rate_at_once() {
+    let addr = start_leader_and_agent();
+    let server = recording::http();
+    let spec = format!(
+        r#"{{"targets": ["http://{}/"], "duration": "300s", "num_cores": 1,
+            "control_interval": "60s", "rate": {{"type": "Static", "rps": 2}}}}"#,
+        server.addr
+    );
+    let (_, created) = post(&addr, "/tests", &spec);
+    let id = created["test"]["id"].as_str().unwrap().to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for("no request", &|| !server.requests().is_empty());
+    for (method, path, body, is_fast) in [
+        ("PUT", "hold", r#"{"rps": 200}"#, true),
+        ("DELETE", "hold", "", false),
+        (
+            "PUT",
+            "controller",
+            r#"{"action": "set_rate", "rps": 200}"#,
+            true,
+        ),
+    ] {
+        let path = format!("/tests/{id}/{path}");
+        let body = Some(body).filter(|body| !body.is_empty());
+        let (status, reply) = http_request(&addr, method, &path, body);
+        assert_eq!(status, 200, "{method} {path}: {reply}");
+        wait_for(&format!("{method} {path} did nothing"), &|| {
+            let before = server.requests().len();
+            std::thread::sleep(Duration::from_millis(500));
+            (server.requests().len() - before > 20) == is_fast
+        });
+    }
+    let path = format!("/tests/{id}");
+    assert_eq!(delete(&addr, &path).0, 200);
+    wait_for_status(&addr, &id, "cancelled");
+}
+
 /// As for a test on one node. The load ends by itself, or because the test is
 /// cancelled, and then the agent waits for the last requests.
 #[test]

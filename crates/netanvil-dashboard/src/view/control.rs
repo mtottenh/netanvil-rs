@@ -49,6 +49,11 @@ impl Page<'_> {
         }
     }
 
+    /// Whether the keys that change the rate do that now.
+    fn has_keys(&self) -> bool {
+        self.app.may_change && self.app.sends()
+    }
+
     /// That somebody holds the rate is more important than what the plan is.
     fn held(&self, now: &Snapshot) -> Option<Line<'static>> {
         let look = self.look;
@@ -60,7 +65,7 @@ impl Page<'_> {
             ),
         };
         let mut line = vec![Span::raw(" "), Span::styled(what, look.bold())];
-        if self.app.may_change {
+        if self.has_keys() {
             line.push(Span::raw("  "));
             line.push(Span::styled("r", look.key()));
             line.push(Span::raw(" releases it."));
@@ -78,10 +83,10 @@ impl Page<'_> {
         let look = self.look;
         heading(look, row(area, 0), buf, "Control", Vec::new(), "fixed rate");
         let wants = fmt::chosen_rate(control.wants, 16);
-        let text = format!(" The rate is fixed at {wants}/s. Nothing changes it but you.");
+        let text = format!(" The rate is fixed at {wants}/s. Nothing changes it by itself.");
         let mut lines: Vec<_> = self.held(now).into_iter().collect();
         lines.push(Line::from(text));
-        if self.app.may_change {
+        if self.has_keys() {
             lines.push(Line::from(vec![
                 Span::styled(" h", look.key()),
                 Span::raw(" holds it at another rate, "),
@@ -187,16 +192,16 @@ impl Page<'_> {
 fn what_it_does(control: &Control, before: Option<f64>) -> Vec<String> {
     let rate = |rate| fmt::rate(rate, 9);
     let now = control.wants;
-    // Less than that is not worth a line, and may come from rounding.
+    // Less than that may come from rounding.
     let changed = before.filter(|before| (now - before).abs() > 0.001 * before);
     let fell = changed.is_some_and(|before| now < before);
-    let last = changed.map(|before| {
+    let rose = changed.is_some_and(|before| now > before);
+    let rates = changed.map(|before| (rate(before), rate(now)));
+    // What nobody can see is not worth a line.
+    let rates = rates.filter(|(before, now)| before != now);
+    let last = rates.map(|(before, now)| {
         let what = if fell { "lowered" } else { "raised" };
-        format!(
-            "It has {what} the rate from {} to {}/s.",
-            rate(before),
-            rate(now)
-        )
+        format!("It has {what} the rate from {before} to {now}/s.")
     });
 
     let reason = control.held_back_by.as_deref();
@@ -223,6 +228,7 @@ fn what_it_does(control: &Control, before: Option<f64>) -> Vec<String> {
     } else if let Some(limit) = limit {
         match limit.is_goal {
             true => "The rate follows that goal.".into(),
+            false if rose => "The closer it gets to that limit, the slower it rises.".into(),
             false => "The rate rises again when there is more room under that limit.".into(),
         }
     } else if control.most.is_some_and(|most| now >= most) {

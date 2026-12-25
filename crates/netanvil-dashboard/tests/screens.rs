@@ -465,7 +465,9 @@ fn what_the_controller_does_is_what_it_has_done() {
         let overview = text(&draw(&mut app, 100, 30));
         let load = overview.lines().find(|line| line.starts_with(" Load "));
         let rises = load.expect("the load").contains(", and rising");
-        assert_eq!(rises, wants[1] > wants[0], "{overview}");
+        let held_back = app.now().unwrap().control.clone().unwrap().held_back_by;
+        let expected = wants[1] > wants[0] && held_back.is_none();
+        assert_eq!(rises, expected, "{overview}");
         keys(&mut app, "5");
         let screen = text(&draw(&mut app, 100, 30));
         let rest = screen
@@ -509,6 +511,17 @@ fn what_the_controller_does_is_what_it_has_done() {
     let rose = says(fine.clone(), [119.8, 131.8], &free);
     let expected = "It has raised the rate from 120 to 132/s. There is room under every limit.";
     assert_eq!(rose, expected);
+    // Nobody can see a difference between these two.
+    let as_good_as = says(fine.clone(), [119.8, 120.2], &free);
+    assert_eq!(as_good_as, "There is room under every limit.");
+    // It does not stop as soon as a limit is near.
+    let slows = says(fine.clone(), [151.0, 154.0], &same);
+    let expected = "It has raised the rate from 151 to 154/s. The closer it gets to that limit, \
+                    the slower it rises.";
+    assert_eq!(slows, expected);
+    let stays = says(fine.clone(), [154.0, 154.0], &same);
+    let expected = "The rate rises again when there is more room under that limit.";
+    assert_eq!(stays, expected);
     let silent = |control: &mut Control| {
         control.held_back_by = Some("no request is answered".into());
     };
@@ -536,6 +549,55 @@ fn what_the_controller_does_is_what_it_has_done() {
     let row: Vec<_> = row.unwrap().split_whitespace().collect();
     assert_eq!(row[1..4], ["40", "from", "20"]);
     assert_eq!(row.last(), Some(&"50%"));
+}
+
+/// The rate before was that of whoever held it, and not that of the controller.
+#[test]
+fn what_somebody_did_is_not_told_of_the_controller() {
+    let mut app = with("fine", |now| {
+        now.held = Some(50.0);
+        let control = now.control.as_mut().unwrap();
+        (control.kind, control.wants) = (ControllerType::Arbiter, 50.0);
+        control.held_back_by = None;
+    });
+    let mut push = |held, wants| {
+        let mut now = app.latest().unwrap().clone();
+        (now.number, now.at) = (now.number + 1, now.at + 1.0);
+        now.held = held;
+        now.control.as_mut().unwrap().wants = wants;
+        app.clock += Duration::from_secs(1);
+        app.model.push(now, app.clock);
+        keys(&mut app, "5");
+        let screen = text(&draw(&mut app, 100, 30));
+        screen.contains("It has raised the rate")
+    };
+    assert!(!push(None, 80.0), "that is where it went on");
+    assert!(push(None, 90.0));
+}
+
+/// What a test does not take any more is not offered.
+#[test]
+fn a_test_that_stops_offers_no_keys_for_its_rate() {
+    for kind in [ControllerType::Static, ControllerType::Arbiter] {
+        let screen = |phase, held| {
+            let mut app = with("fine", |now| {
+                (now.phase, now.held) = (phase, held);
+                now.control.as_mut().unwrap().kind = kind;
+            });
+            keys(&mut app, "5");
+            text(&draw(&mut app, 100, 30))
+        };
+        let offers = |phase, held, what| screen(phase, held).contains(what);
+        let holds = "h holds it at another rate, p pauses the test.";
+        let releases = "r releases it.";
+        let is_static = kind == ControllerType::Static;
+        assert_eq!(offers(Phase::Running, None, holds), is_static);
+        assert!(!offers(Phase::Draining, None, holds));
+        assert!(offers(Phase::Running, Some(0.0), releases));
+        assert!(!offers(Phase::Draining, Some(0.0), releases));
+        // It is still worth knowing why nothing was sent.
+        assert!(offers(Phase::Draining, Some(0.0), "The test is paused"));
+    }
 }
 
 /// A target that takes requests and does not answer them has not done them. The chart

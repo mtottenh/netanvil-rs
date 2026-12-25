@@ -7,7 +7,7 @@
 use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
@@ -54,6 +54,11 @@ impl std::fmt::Display for LocalPorts {
     }
 }
 
+/// Whether this error means that the process has as many open files as it may.
+pub fn has_no_file_left(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EMFILE)
+}
+
 /// How often a cgroup used up its CPU quota. Running totals.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Throttling {
@@ -98,10 +103,15 @@ impl Machine {
         self.read(path)?.trim().parse().ok()
     }
 
-    /// Files that this process has open for good, and how many it may have.
+    /// Files that this process has open for good, and how many it may have. If it
+    /// cannot even open one more to find out, it has as many as it may.
     pub(crate) fn open_files(&self) -> Option<(u64, u64)> {
         let limit = self.open_file_limit?;
-        let open = fs::read_dir(self.root.join("proc/self/fd")).ok()?.flatten();
+        let open = match fs::read_dir(self.root.join("proc/self/fd")) {
+            Ok(open) => open.flatten(),
+            Err(e) if has_no_file_left(&e) => return Some((limit, limit)),
+            Err(_) => return None,
+        };
         let lasting = LazyCell::new(|| self.lasting_sockets());
         let stays_open = open.filter(|entry| {
             // The limit is one for their numbers. A file that was opened before the
@@ -112,7 +122,10 @@ impl Machine {
             // A connection to an agent may be closed by the time it matters,
             // and the directory being read here certainly is.
             let stays = match file.strip_prefix("socket:[") {
-                Some(inode) => lasting.contains(inode.trim_end_matches(']')),
+                Some(inode) => {
+                    let inode = inode.trim_end_matches(']');
+                    lasting.as_ref().is_none_or(|all| all.contains(inode))
+                }
                 None => !file.starts_with("/proc"),
             };
             number.is_ok_and(|number| number < limit) && stays
@@ -122,14 +135,17 @@ impl Machine {
 
     /// The inodes of sockets that stay open: those that wait for connections, and
     /// Unix sockets, as the runtime of an agent has some to be told of signals.
-    fn lasting_sockets(&self) -> HashSet<String> {
+    /// `None` if this process cannot open one more file to find out.
+    fn lasting_sockets(&self) -> Option<HashSet<String>> {
         let mut inodes = HashSet::new();
         // The kernel lists the sockets that listen before all others, and only
         // produces as much of a table as is read. Stopping there costs nothing
         // for the connections, of which there can be any number.
         for table in ["proc/net/tcp", "proc/net/tcp6"] {
-            let Ok(file) = fs::File::open(self.root.join(table)) else {
-                continue;
+            let file = match fs::File::open(self.root.join(table)) {
+                Ok(file) => file,
+                Err(e) if has_no_file_left(&e) => return None,
+                Err(_) => continue,
             };
             for line in BufReader::new(file).lines().skip(1) {
                 let Ok(line) = line else { break };
@@ -143,7 +159,7 @@ impl Machine {
         let unix = self.read("proc/net/unix").unwrap_or_default();
         let unix = unix.lines().skip(1);
         inodes.extend(unix.filter_map(|line| line.split_whitespace().nth(6).map(String::from)));
-        inodes
+        Some(inodes)
     }
 
     // --- Ports ---------------------------------------------------------------

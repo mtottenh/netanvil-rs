@@ -335,6 +335,9 @@ where
             tracing::debug!("no room for all sockets, opening them can take longer: {e}");
         }
 
+        #[cfg(target_os = "linux")]
+        learn_io_uring();
+
         let (events_tx, events_rx) = flume::unbounded();
         let (io_workers, links) = spawn_workers(&pipeline, &plan, &events_tx, permit.as_ref())?;
         // With the workers, so that a timer that comes late delays the start
@@ -775,6 +778,21 @@ fn leave_real_time() -> bool {
         tracing::warn!("cannot give up real-time priority: {e}");
     }
     true
+}
+
+/// Have compio ask the kernel which operations io_uring has, while there is still
+/// a file for that. It remembers the answer for the whole process.
+///
+/// It would ask when a worker has its first operation, with an io_uring made for
+/// that. If the process cannot open that file any more, compio takes it that the
+/// kernel has none of the operations, and passes them to its pool of threads,
+/// which cannot do them.
+#[cfg(target_os = "linux")]
+fn learn_io_uring() {
+    // One of the operations. Nothing else depends on it here.
+    if !compio::driver::is_uring_cmd_supported() {
+        tracing::debug!("this kernel has no IORING_OP_URING_CMD, or io_uring cannot be used");
+    }
 }
 
 /// Create a runtime with these options, or without them if the kernel does not

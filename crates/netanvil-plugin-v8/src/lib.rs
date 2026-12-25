@@ -69,6 +69,16 @@ impl<S: PluginSpec> V8Generator<S> {
         Ok(generator)
     }
 
+    /// Returns whether the script has a function for them.
+    fn deliver_targets(&mut self) -> Result<bool> {
+        let targets = self.targets.clone();
+        self.call("update_targets()", |scope, functions, _| {
+            let targets = string_array(scope, &targets)?;
+            let update = &functions.update_targets;
+            Ok(call(scope, update, &[targets], "update_targets()")?.is_true())
+        })
+    }
+
     fn load(&mut self) -> Result<()> {
         let targets = &self.targets;
         let (engine, responses) = Engine::load(&self.script, self.limits, |scope, functions| {
@@ -188,18 +198,12 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for V8Generator<S> {
     fn update_targets(&mut self, targets: netanvil_types::target::Targets) {
         self.specs.update_targets(targets.addrs());
         self.targets = targets.into_names();
-        let targets = self.targets.clone();
-        let update = self.call("update_targets()", |scope, functions, _| {
-            let targets = string_array(scope, &targets)?;
-            call(
-                scope,
-                &functions.update_targets,
-                &[targets],
-                "update_targets()",
-            )?;
-            Ok(())
-        });
-        self.callbacks.record(update);
+        let update = self.deliver_targets();
+        if netanvil_plugin::mentions_update_targets(&self.script) {
+            // One that failed is reported as such.
+            self.specs.note_delivery(*update.as_ref().unwrap_or(&true));
+        }
+        self.callbacks.record(update.map(drop));
     }
 
     fn target_changes(&self) -> netanvil_types::target::TargetChanges {
@@ -641,6 +645,21 @@ mod tests {
         assert!(gen.wants_responses());
         let wanted = gen.responses.unwrap();
         assert!(!wanted.headers && wanted.body);
+    }
+
+    #[test]
+    fn it_is_known_whether_a_script_has_noticed_new_targets() {
+        let generate = "function generate(ctx) { return { url: '' }; }";
+        for (more, expected) in [
+            ("function update_targets(targets) {}", true),
+            ("// update_targets", false),
+            ("(() => { function update_targets(targets) {} })()", false),
+        ] {
+            let script = format!("{generate}\n{more}");
+            let mut gen =
+                V8Generator::<netanvil_types::HttpRequestSpec>::new(&script, &[]).unwrap();
+            assert_eq!(gen.deliver_targets().unwrap(), expected, "{more}");
+        }
     }
 
     #[test]

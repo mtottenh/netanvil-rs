@@ -2011,7 +2011,20 @@ fn new_targets_without_an_effect_are_refused_by_a_test_on_this_machine() {
     );
     std::fs::write(&hybrid, script).unwrap();
     let plugin = format!("--plugin {} --plugin-type hybrid", hybrid.display());
-    for (options, code) in [(plugin.as_str(), 409), ("", 200)] {
+    // Nobody can call it.
+    let local = dir.path().join("local.lua");
+    let script = format!(
+        "local function update_targets(targets) end
+         function generate(ctx) return {{ url = '{url}' }} end"
+    );
+    std::fs::write(&local, script).unwrap();
+    let local = format!("--plugin {}", local.display());
+    let warning = "the plugin did not notice the new targets";
+    for (options, code, warns) in [
+        (plugin.as_str(), 409, false),
+        (&local, 200, true),
+        ("", 200, false),
+    ] {
         let mut child = long_test(server.addr, &format!("--api-port 0 {options}"))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -2019,16 +2032,23 @@ fn new_targets_without_an_effect_are_refused_by_a_test_on_this_machine() {
             .unwrap();
         let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
         let api = url_of_api(&mut log);
-        let log = std::thread::spawn(move || log.map_while(Result::ok).count());
+        let (warned, warning_of) = std::sync::mpsc::channel();
+        let log = std::thread::spawn(move || {
+            let lines = log.map_while(Result::ok);
+            let warnings = lines.filter(|line| line.contains(warning));
+            warnings.for_each(|_| drop(warned.send(())));
+        });
         let client = https(&machine().dir().files(Kind::Operator));
         let request = client.put(format!("{api}/targets"));
         let request = request.header("content-type", "application/json");
         let answer = request.body(format!(r#"{{"targets": ["{url}"]}}"#)).send();
+        let has_warned = warns && warning_of.recv_timeout(SECOND * 10).is_ok();
         child.kill().unwrap();
         child.wait().unwrap();
         log.join().unwrap();
         let answer = answer.unwrap();
         assert_eq!(answer.status(), code, "{options}");
+        assert_eq!(has_warned, warns, "{options}");
         if code == 409 {
             let said = answer.text().unwrap();
             assert!(said.contains("hybrid plugin"), "{said}");

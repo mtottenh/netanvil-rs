@@ -474,6 +474,11 @@ fn new_targets_are_taken_if_the_script_can_see_them() {
                 .into(),
             false,
         ),
+        // The first ones are all that it sees.
+        (
+            format!("let base; {FIXED} fn init(first) {{ base = targets[0]; }}"),
+            false,
+        ),
         // Variables of the same name do not hide it everywhere.
         (
             "fn generate(ctx) { let targets = targets; #{ url: targets[0] } }".into(),

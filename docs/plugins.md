@@ -589,13 +589,17 @@ HTTP plugins always return the full `url`.
 
 ### New targets while a test runs
 
-`PUT /targets` is answered with 409 and the reason if the plugin cannot notice it:
+`PUT /targets` is answered with 409 and the reason if the plugin cannot notice it. The
+answer 200 is no promise that the requests change, as nobody can tell that from a
+script in advance:
 
 - a plugin that mentions `update_targets` gets the new targets. What it does with them
   is up to the plugin. If the function fails, that counts as a
-  [generator error](#errors);
+  [generator error](#errors). If there is no global function of that name when they
+  arrive, for example because it is `local` or only in a comment, the log has a warning;
 - a Rhai script also gets them without that function if one of its functions uses the
-  variable `targets`. What was made from it before stays;
+  variable `targets`. What was made from it before stays, and a variable of its own with
+  that name hides it;
 - other HTTP plugins make their URLs without the new targets, and hybrid plugins always
   do. The answer is 409;
 - for the other protocols, new targets are used by the requests without a `target`. The

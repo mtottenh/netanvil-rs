@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -198,6 +199,8 @@ pub struct PluginSetup<S: PluginSpec> {
     config: S::Config,
     limits: PluginLimits,
     own_targets: Arc<OwnTargets>,
+    /// So that not every core does it.
+    has_warned: Arc<AtomicBool>,
 }
 
 impl<S: PluginSpec> Clone for PluginSetup<S> {
@@ -207,6 +210,7 @@ impl<S: PluginSpec> Clone for PluginSetup<S> {
             config: self.config.clone(),
             limits: self.limits,
             own_targets: self.own_targets.clone(),
+            has_warned: self.has_warned.clone(),
         }
     }
 }
@@ -220,6 +224,7 @@ impl<S: PluginSpec> PluginSetup<S> {
             config,
             limits: PluginLimits::default(),
             own_targets: Arc::default(),
+            has_warned: Arc::default(),
         })
     }
 
@@ -247,6 +252,7 @@ pub struct SpecBuilder<S: PluginSpec> {
     defaults: S::Defaults,
     request_bytes: usize,
     own_targets: Arc<OwnTargets>,
+    has_warned: Arc<AtomicBool>,
 }
 
 impl<S: PluginSpec> SpecBuilder<S> {
@@ -262,6 +268,7 @@ impl<S: PluginSpec> SpecBuilder<S> {
             defaults: S::defaults(setup.config, targets),
             request_bytes: limits.request_bytes(),
             own_targets: setup.own_targets,
+            has_warned: setup.has_warned,
         }
     }
 
@@ -297,6 +304,18 @@ impl<S: PluginSpec> SpecBuilder<S> {
             )));
         }
         Ok(output)
+    }
+
+    /// To be called after new targets were delivered to a script that mentions
+    /// `update_targets`, with whether it had such a function. Whoever sent the
+    /// targets was told that it takes them.
+    pub fn note_delivery(&self, had_function: bool) {
+        if !had_function && !self.has_warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "the plugin did not notice the new targets: it mentions update_targets, but \
+                 has no global function of that name"
+            );
+        }
     }
 
     /// Whether new targets have an effect. `plugin_takes_them` is whether the

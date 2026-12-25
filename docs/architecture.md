@@ -1538,22 +1538,30 @@ A request that waits for a free connection is in flight, and its wait is a part 
 service time. So it looks as if the target were slow, although it may not even know of
 the request. The engine has no figure for this, and `live.rs` derives one: whatever is
 in flight beyond the connections that there can be waits for one (`Connections`). With
-TCP and Redis, the limit on open files can allow fewer than the test does, so an agent
-reports how many that are (`Load::connections`).
+UDP and DNS, each request needs a socket, which is the same. With all protocols but
+HTTP, the limit on open files can allow fewer than the test does, so an agent reports
+how many that are (`Load::connections`).
 
 That is the least that can be true, and some of it stays unknown:
 
 - With several targets, nobody knows for which of them the requests wait. So the view
   does not say how long these need, or how many connections would be enough.
-- With one target, that follows from how many requests all connections take while none is
-  free. A target can answer many at once and then none for a while, so the view waits
+- With one target, that follows from how many requests all connections take while none
+  is free. A target can answer many at once and then none for a while, so the view waits
   until each connection was used five times on average.
 - A request that timed out may have had a connection or not. If some do while others
-  wait, the view says how many were sent at most.
-- Nothing is known for HTTP/2, UDP and DNS, nor with a plugin, which may send its
-  requests to anywhere.
+  wait, the view says how many were sent at most. The same is true for one that was
+  given up while it waited for a socket.
+- With HTTP/2, the server says how many requests share a connection, so nothing is
+  known. A plugin may send its requests to anywhere: with one, it is only known that
+  none waits as long as fewer are in flight than one target may get, and that some do if
+  there are more than the machine allows.
 
 When the engine counts these requests, `Connections` can go.
+
+What helps depends on what a request occupies (`Needs`). That, whether the test waits
+for answers and whether requests are due at random times are in the description of the
+test (`About`), so whoever watches it says the same as whoever runs it.
 
 ### Out of the way of the test
 

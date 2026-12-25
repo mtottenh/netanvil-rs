@@ -41,9 +41,10 @@ says where you are.
 *3* Latency
 	p50, p90 and p99, from the time that requests were due and from their start. The
 	difference is time that they have waited in the client before they started. If they
-	wait for a free connection, too, that is a part of the time from the start, and a
-	line says so. Another one says how many requests got no answer, because the
-	percentiles do not include those.
+	wait for a free connection or socket, too, that is a part of the time from the
+	start, and a line says so. Another one says how many requests got no answer, because
+	the percentiles do not include those. If a test does not wait for answers, such as
+	one with *--no-response*, this is the time until a request was sent.
 
 *4* Failures
 	How many requests failed, for each reason, and which agents see that. Like the
@@ -82,27 +83,32 @@ says where you are.
 	are the requests of 2 seconds before.
 
 *LATE*
-	More than 10% of the requests start more than 1 ms late, or they start more than
-	5 ms late on average, or a busy worker drops more than 1% of them. The timer thread
-	is late if it hands them out more than 1 ms late on average. This side is the
-	reason, not the target. The load is late if far more is sent than asked for: these
-	are requests that should have gone out before.
+	More than 10% of the requests start more than 1 ms late (at least ten, or half of
+	them), or they start more than 5 ms late on average, or a busy worker drops more
+	than 1% of them. The timer thread is late if it hands them out more than 1 ms late
+	on average. This side is the reason, not the target. The load is late if far more is
+	sent than asked for: these are requests that should have gone out before.
 
 *WAITS*
-	More than 10% of the requests in flight wait for a free connection, and more than
-	chance explains. If there is only one target, the view says how long a request needs
-	its connection and how many more connections the rate needs. Whether the target or
-	*--max-connections* should change is for you to say. With TCP and Redis, the limit
-	on open files can allow fewer connections; the log says so at the beginning. This is
-	only known for HTTP/1.1, TCP and Redis, and not with a plugin, which may send its
-	requests to anywhere.
+	More than 10% of the requests in flight wait for a free connection, or for a free
+	socket with UDP and DNS, and more than chance explains. If there is only one target,
+	the view says how long a request needs it and how many more of them the rate needs.
+	Whether the target or *--max-connections* should change is for you to say. For UDP,
+	that option is *--udp-max-sockets*. The limit on open files can allow fewer than
+	such an option does, and then the view says that.
+	With HTTP/2, nobody knows how many requests wait, because the server says how many a
+	connection takes at a time. The same is true for many tests with a plugin, which may
+	send its requests to anywhere.
 
 *LOW*
 	Less than 99% of the rate that was asked for is sent, and none of the above says why.
-	The first line says this in any case. At a low rate, it takes a few intervals to
-	tell it from chance.
+	If something does, only the line about the load says *LOW*. At a low rate, or if
+	requests come at random times, it takes a few intervals to tell it from chance.
 
-A question mark or a dash is something that is not known, which is not the same as 0.
+A question mark or a dash is something that is not known, which is not the same as 0. So
+the load has a question mark if some requests may never have been sent, because they still
+wait or have ended while others waited. And the target has one if the test does not wait
+for its answers.
 
 What is lightly shaded should not be there: in a chart of the rate, requests that were
 asked for and not done, and in one of the latency, time that requests have waited in the

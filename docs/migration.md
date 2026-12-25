@@ -105,6 +105,9 @@ to get the old number, which was the number of CPUs minus 2.
   the bodies are small. The same goes for `throughput-recv` in `--require` and in
   limits and setpoints of an adaptive rate. `--max-bytes` ends a test earlier.
   `response_size` in the event log and in plugins is still the size of the body.
+- **A latency can be slightly longer than the timeout.** A reply that has arrived by
+  the time a request is given up counts, even if the load generator was held up and
+  only gets to it later. Some of these used to be timeouts.
 - **Requests without an answer raise the latency in `--require`.** If 4% of all
   got none, `latency-p95` is nearly the highest latency of the others, as these are
   slower than all of them. It used to be the 95th percentile of the others, as in the

@@ -14,11 +14,11 @@ netanvil-sampling = { workspace = true }
 netanvil-net = { workspace = true }
 libc = { workspace = true }
 compio = { workspace = true }
-futures = { workspace = true }
 tracing = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]
+futures = { workspace = true }
 netanvil-test-servers = { workspace = true }
 netanvil-core = { workspace = true }
 netanvil-types = { workspace = true }

@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use netanvil_net::{take_turn, MAX_TURNS, QUIET_TURNS};
 use slab::Slab;
 
 use crate::tasks::Tasks;
@@ -75,7 +76,16 @@ impl Deadlines {
             };
             compio::time::sleep_until(next).await;
             // By now, that request is usually done and another one the oldest.
-            self.queue.borrow_mut().expire(Instant::now());
+            let now = Instant::now();
+            // The task of a connection may not have got to a reply that is there.
+            for _ in 0..MAX_TURNS {
+                if !self.queue.borrow_mut().has_overdue(now) {
+                    break;
+                }
+                take_turn().await;
+                self.queue.borrow_mut().expire_quiet(now);
+            }
+            self.queue.borrow_mut().expire(now);
         }
         self.is_watched.set(false);
     }
@@ -93,6 +103,7 @@ impl Entry<'_> {
         if slot.is_expired {
             return Poll::Ready(());
         }
+        slot.quiet_turns = 0;
         if !slot.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
             slot.waker = Some(cx.waker().clone());
         }
@@ -120,6 +131,9 @@ struct Slot {
     waker: Option<Waker>,
     /// Not in the list any more.
     is_expired: bool,
+    /// How often others had a turn since this request was last woken. Only counted once
+    /// its time is over.
+    quiet_turns: u32,
     previous: Option<usize>,
     next: Option<usize>,
 }
@@ -131,6 +145,7 @@ impl Queue {
             deadline,
             waker: None,
             is_expired: false,
+            quiet_turns: 0,
             previous: self.last,
             next: None,
         });
@@ -164,15 +179,36 @@ impl Queue {
         self.first.map(|key| self.slots[key].deadline)
     }
 
+    fn has_overdue(&self, now: Instant) -> bool {
+        self.first_deadline().is_some_and(|first| first <= now)
+    }
+
     fn expire(&mut self, now: Instant) {
         while let Some(key) = self.first.filter(|&key| self.slots[key].deadline <= now) {
-            self.unlink(key);
+            self.expire_one(key);
+        }
+    }
+
+    /// Expire requests that got nothing in the last turns.
+    fn expire_quiet(&mut self, now: Instant) {
+        let mut next = self.first;
+        while let Some(key) = next.filter(|&key| self.slots[key].deadline <= now) {
             let slot = &mut self.slots[key];
-            slot.is_expired = true;
-            // Only schedules the task, which looks at the queue later.
-            if let Some(waker) = slot.waker.take() {
-                waker.wake();
+            next = slot.next;
+            slot.quiet_turns += 1;
+            if slot.quiet_turns > QUIET_TURNS {
+                self.expire_one(key);
             }
+        }
+    }
+
+    fn expire_one(&mut self, key: usize) {
+        self.unlink(key);
+        let slot = &mut self.slots[key];
+        slot.is_expired = true;
+        // Only schedules the task, which looks at the queue later.
+        if let Some(waker) = slot.waker.take() {
+            waker.wake();
         }
     }
 }
@@ -180,7 +216,9 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use compio::io::AsyncRead;
     use std::future::pending;
+    use std::io::Write;
     use std::pin::pin;
 
     fn deadlines(queue: &Queue) -> Vec<Instant> {
@@ -267,6 +305,32 @@ mod tests {
         assert!(futures_util::poll!(request.as_mut()).is_pending());
         let deadline = limits.queue.borrow().first_deadline().unwrap();
         assert!(before + LIMIT <= deadline && deadline <= Instant::now() + LIMIT);
+        tasks.close();
+    }
+
+    /// As with the task of a connection, which reads a reply in several parts.
+    #[compio::test]
+    async fn a_reply_in_time_counts_even_if_it_is_noticed_late() {
+        const LIMIT: Duration = Duration::from_millis(5);
+        let tasks = Rc::<Tasks>::default();
+        let limits = Deadlines::new(LIMIT);
+        for _ in 0..30 {
+            let (socket, mut sender) = std::os::unix::net::UnixStream::pair().unwrap();
+            sender.write_all(b"reply").unwrap();
+            let mut socket = compio::net::UnixStream::from_std(socket).unwrap();
+            let connection = compio::runtime::spawn(async move {
+                for _ in 0..2 {
+                    let received = socket.read(Vec::with_capacity(3)).await;
+                    assert!(received.0.unwrap() > 0);
+                }
+            });
+            let mut connection = pin!(connection);
+            let mut request = pin!(limits.limit(&tasks, connection.as_mut()));
+            // Neither the connection nor the timer runs before the limit is over.
+            assert!(futures_util::poll!(request.as_mut()).is_pending());
+            std::thread::sleep(2 * LIMIT);
+            assert!(request.await.is_ok());
+        }
         tasks.close();
     }
 

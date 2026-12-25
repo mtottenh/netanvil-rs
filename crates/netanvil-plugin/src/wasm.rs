@@ -580,6 +580,42 @@ pub fn compile_wasm_module(wasm_bytes: &[u8]) -> Result<(Engine, Module)> {
 mod tests {
     use super::*;
 
+    /// Metrics can need more of a response than the plugin asked for.
+    #[test]
+    fn guests_only_get_what_they_asked_for() {
+        let now = std::time::Instant::now();
+        let result = netanvil_types::ExecutionResult {
+            request_id: 1,
+            intended_time: now,
+            sent_time: now,
+            actual_time: now,
+            dispatch_time: now,
+            timing: Default::default(),
+            status: Some(200),
+            bytes_sent: 0,
+            response_size: 4,
+            error: None,
+            response_headers: Some(vec![("a".into(), "b".into())]),
+            response_body: Some(b"body"[..].into()),
+        };
+        let mut input = Vec::new();
+        for headers in [false, true] {
+            for body in [BodyForm::None, BodyForm::Bytes] {
+                encode_response(&result, ResponseConfig { headers, body }, &mut input).unwrap();
+                let (_, data) = input.split_at(40);
+                let wants_body = body == BodyForm::Bytes;
+                if !headers && !wants_body {
+                    assert!(data.is_empty());
+                    continue;
+                }
+                type Data = (Option<String>, Vec<(String, String)>, Option<Vec<u8>>);
+                let (error, all, bytes): Data = postcard::from_bytes(data).unwrap();
+                assert_eq!((error, all.len()), (None, usize::from(headers)));
+                assert_eq!(bytes.is_some(), wants_body);
+            }
+        }
+    }
+
     #[test]
     fn one_module_is_compiled_at_a_time() {
         let turn = compile_turn(Duration::from_secs(60)).unwrap();

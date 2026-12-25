@@ -442,6 +442,14 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for RhaiGenerator<S> {
             return;
         };
         let call = |script: &mut Script| {
+            let body = result.response_body.as_ref();
+            if let Some(body) = body.filter(|b| b.len() > MAX_ELEMENTS) {
+                if wanted.body == BodyForm::Bytes {
+                    // The interpreter would say so once the script uses it.
+                    let text = "a blob can have at most 10000 bytes, but the body has";
+                    return Err(format!("{text} {}", body.len()).into());
+                }
+            }
             let headers = result.response_headers.as_ref().filter(|_| wanted.headers);
             let headers = optional(headers, |headers| {
                 let pairs = headers.iter().map(|(name, value)| {

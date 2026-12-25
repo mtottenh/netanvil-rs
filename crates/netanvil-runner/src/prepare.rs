@@ -308,7 +308,8 @@ where
             keep_bodies = generators.wants_response_bodies;
             if let (true, Some(why)) = (keep_bodies, no_replies) {
                 return Err(invalid(format!(
-                    "the plugin asks for the bodies of responses, but {why}"
+                    "the plugin asks for the bodies of responses, but {why}; \
+                     remove 'body' from response_config()"
                 )));
             }
             generators.factory
@@ -342,10 +343,11 @@ fn prepare_http(config: TestConfig) -> Result<Start> {
     let generators = match &config.plugin {
         Some(plugin) => {
             let generators = plugin::http_factory(plugin, &config.targets)?;
-            if generators.wants_responses {
-                capture.headers = CaptureHeaders::All;
-            }
-            capture.body |= generators.wants_response_bodies;
+            capture_for_plugin(
+                &mut capture,
+                generators.wants_responses,
+                generators.wants_response_bodies,
+            );
             generators.factory
         }
         None => {
@@ -412,6 +414,14 @@ fn capture_for_metrics(config: &TestConfig) -> Capture {
         },
         body: config.md5_check_enabled,
     }
+}
+
+/// Add what a plugin looks at. Bodies cost a copy, so only if it asks for them.
+fn capture_for_plugin(capture: &mut Capture, wants_responses: bool, wants_bodies: bool) {
+    if wants_responses {
+        capture.headers = CaptureHeaders::All;
+    }
+    capture.body |= wants_bodies;
 }
 
 const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
@@ -496,6 +506,19 @@ fn invalid(message: impl Into<String>) -> NetAnvilError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bodies_are_only_kept_for_those_who_need_them() {
+        for (md5, asks) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut capture = capture_for_metrics(&TestConfig {
+                md5_check_enabled: md5,
+                ..Default::default()
+            });
+            capture_for_plugin(&mut capture, true, asks);
+            assert_eq!(capture.body, md5 || asks);
+            assert!(matches!(capture.headers, CaptureHeaders::All));
+        }
+    }
 
     #[test]
     fn policies_that_open_a_connection_per_request_do_full_handshakes() {

@@ -605,6 +605,18 @@ fn bodies_are_text_or_bytes() {
         "{error}"
     );
 
+    // A blob has the limit of arrays. It can be used up to there.
+    let used = source(r#""bytes""#).replace("r.body.len()", "r.body.extract(1, 9999).len()");
+    let mut generator = load_with(&used, PATIENT).unwrap();
+    generator.on_response(&response(vec![0; 10_000]));
+    assert_eq!(url(&mut generator).unwrap(), "blob9999");
+    generator.on_response(&response(vec![0; 10_001]));
+    let error = url(&mut generator).unwrap_err();
+    assert!(
+        error.contains("at most 10000 bytes, but the body has 10001"),
+        "{error}"
+    );
+
     let dns = |form| RhaiGenerator::<netanvil_types::DnsRequestSpec>::new(&source(form), &[]);
     assert!(dns(r#""bytes""#).is_ok() && dns("false").is_ok());
     let error = dns("true").err().unwrap().to_string();

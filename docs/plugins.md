@@ -1357,7 +1357,7 @@ What `on_response` gets as `status` and `body`:
 |----------|----------|--------|
 | HTTP     | The status code | The body, without transfer encoding |
 | TCP      | nil | The message, without its length prefix or delimiter. With `raw` framing the bytes that came back, with a fixed size all of them, including padding, and in the modes `rr` and `crr` the response |
-| UDP      | nil | The datagram, without the sequence number that `sequenced` matching puts in front |
+| UDP      | nil | The datagram, without the sequence number that `sequenced` matching puts in front. With `raw` matching, a duplicate or late reply can be taken for that of a later request |
 | DNS      | The response code: 0 NOERROR, 2 SERVFAIL, 3 NXDOMAIN, 5 REFUSED | The DNS message, without the length in front of it over TCP |
 | Redis    | 0 a value, 1 null, 2 an error, also one within an array | The reply as it is on the wire, such as `$5\r\nhello\r\n`, `:42\r\n` or `-ERR ...\r\n` |
 
@@ -1365,11 +1365,38 @@ What `on_response` gets as `status` and `body`:
 - A body is complete, or it is nil: it is never cut. It is nil if no complete
   response came. An error that the server reports itself, such as an error of Redis
   or SERVFAIL, comes with its body.
-- Nothing limits the size of a body except what limits the response:
-  `--max-response-bytes` for TCP, 64 MiB for Redis. If it is too large for the
-  plugin, which is its memory limit or the input buffer of a WASM module,
-  `on_response` fails.
-- Up to 1024 responses can wait for the plugin on each core, with their bodies.
+- Use `sequenced` matching for UDP if the body has to belong to the request. That
+  needs a server that returns the first 8 bytes of a datagram, as an echo server
+  does.
+- With `raw` framing for TCP, a reply has to be exactly as long as the payload. A
+  shorter one times out and has no body. Servers with other replies need a framing.
+- Two limits apply to the size of a body: that of the response, which is
+  `--max-response-bytes` for TCP and 64 MiB for Redis, and that of the plugin. If a
+  body is too large for the plugin, `on_response` fails:
+
+  | Runtime    | Largest body |
+  |------------|--------------|
+  | Lua        | What fits into the memory limit |
+  | Rhai       | As a string 1/64 of the memory limit (2 MiB by default), as a blob 10,000 bytes. Longer strings arrive, but adding to them or splitting them fails |
+  | JavaScript | As a string what fits into the memory limit, as bytes 1/4 of it, together with all other `ArrayBuffer`s |
+  | WASM       | The input buffer of the module, see `get_input_buf_len`, less about 60 bytes and the headers |
+
+- **Responses can be dropped before the plugin sees them.** They wait until the next
+  request is due on that core. Up to 1024 can wait, with bodies and headers of up to
+  `--plugin-memory` in all. Whatever arrives when there is no room is dropped: when
+  the plugin is slower than the target, or many responses arrive at once, for
+  example after a pause of the target. One response can always wait, whatever its
+  size. `on_response` is not called for dropped responses, so a plugin must not count
+  on seeing every one. They still count in the results, which do not say that the
+  plugin missed them. A warning in the log does, on each core when it begins, and at
+  the end of the test with the number; with agents, that is the log of the agent.
+- Bodies take memory in addition to that of the plugin. For each core, allow for
+
+  > `--plugin-memory` + requests in flight x size of a body
+
+  The first part is for responses that wait, the second for those that are still being
+  received. 1000 requests in flight with bodies of 1 MiB take about 1 GiB. What limits
+  this is `--max-in-flight`, `--max-connections`, and for TCP `--max-response-bytes`.
 - Where responses never have a body, a plugin that asks for them is refused at the
   start: in the TCP modes `sink`, `source` and `bidir`, with a response size of 0 in
   `rr` and `crr`, and with `--no-response`.

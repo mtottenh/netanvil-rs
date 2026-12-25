@@ -82,9 +82,10 @@ pub trait RequestGenerator {
 
     /// Whether this generator wants response callbacks via `on_response`.
     ///
-    /// When false (default), zero overhead — no channel created, no results cloned.
-    /// When true, the I/O worker channels completed `ExecutionResult`s back to
-    /// the main loop and delivers them before each `generate()` call.
+    /// When false (default), zero overhead — no queue created, no results cloned.
+    /// When true, the I/O worker queues completed `ExecutionResult`s and delivers
+    /// them before each `generate()` call. The queue is limited in number and in
+    /// bytes; what does not fit is dropped.
     fn wants_responses(&self) -> bool {
         false
     }
@@ -424,5 +425,38 @@ pub trait RateController {
             action,
             self.controller_info().controller_type
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HttpRequestSpec;
+
+    struct Asks(bool);
+
+    impl RequestGenerator for Asks {
+        type Spec = HttpRequestSpec;
+        fn generate(&mut self, _context: &RequestContext) -> Result<Self::Spec, GenerateError> {
+            unreachable!()
+        }
+        fn wants_responses(&self) -> bool {
+            true
+        }
+        fn wants_response_bodies(&self) -> bool {
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_boxed_generator_asks_for_the_same() {
+        fn asks(generator: impl RequestGenerator) -> [bool; 2] {
+            let bodies = generator.wants_response_bodies();
+            [generator.wants_responses(), bodies]
+        }
+        for bodies in [false, true] {
+            let boxed: Box<dyn RequestGenerator<Spec = HttpRequestSpec>> = Box::new(Asks(bodies));
+            assert_eq!(asks(boxed), [true, bodies]);
+        }
     }
 }

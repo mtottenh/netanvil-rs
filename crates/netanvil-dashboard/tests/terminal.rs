@@ -147,7 +147,10 @@ fn wait_for_a_key() {
     while waiting == 0 {
         std::thread::sleep(Duration::from_millis(20));
         // SAFETY: there is room for the number.
-        unsafe { libc::ioctl(tty.as_raw_fd(), libc::FIONREAD, &mut waiting) };
+        if unsafe { libc::ioctl(tty.as_raw_fd(), libc::FIONREAD, &mut waiting) } < 0 {
+            // The terminal is gone, as the test has failed.
+            break;
+        }
     }
     // Then the end of the test comes before it looks for keys again.
     std::thread::sleep(Duration::from_millis(200));

@@ -24,12 +24,18 @@ fn written_by_8caa32d() -> Map<String, Value> {
     serde_json::from_str(include_str!("old/8caa32d.json")).unwrap()
 }
 
+/// By name, as a leader daemon has stored them. The last form in which the options of
+/// HTTP and of connections were not in the protocol.
+fn written_by_69ae842() -> Map<String, Value> {
+    serde_json::from_str(include_str!("old/69ae842.json")).unwrap()
+}
+
 /// All of them with their names.
 fn all() -> Vec<(String, Value)> {
     let (stored, start) = written_by_0_1_36();
     let stored = stored.into_iter().map(|(n, e)| (n, e["spec"].clone()));
     let all = stored.chain(start).chain(written_by_8caa32d());
-    all.collect()
+    all.chain(written_by_69ae842()).collect()
 }
 
 fn read(name: &str, old: &Value) -> TestConfig {
@@ -60,28 +66,31 @@ fn every_field_of_0_1_36_keeps_its_value() {
     let (stored, start) = written_by_0_1_36();
     let expected = TestConfig {
         targets: vec!["http://a.example/x?y=1".into(), "https://b.example/".into()],
-        method: "PUT".into(),
         duration: Duration::from_secs(120),
         rate: RateConfig::Static { rps: 500.5 },
-        headers: vec![("X-A".into(), "1".into()), ("X-A".into(), "2".into())],
         cores: 3,
         timeout: Some(Duration::from_millis(1500)),
-        connections: ConnectionConfig {
-            connection_policy: ConnectionPolicy::Mixed {
-                persistent_ratio: 0.5,
-                connection_lifetime: Some(ValueDistribution::Uniform { min: 10, max: 20 }),
-            },
-            ..Default::default()
-        },
-        error_threshold: 500,
         external_metrics: Some(MetricsSource {
             url: "http://m.example/load".into(),
             field: "load".into(),
         }),
-        http_version: HttpVersion::Http2,
         max_requests: Some(1000),
         max_errors: Some(7),
-        health_sample_rate: 0.25,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            method: "PUT".into(),
+            headers: vec![("X-A".into(), "1".into()), ("X-A".into(), "2".into())],
+            connections: ConnectionConfig {
+                connection_policy: ConnectionPolicy::Mixed {
+                    persistent_ratio: 0.5,
+                    connection_lifetime: Some(ValueDistribution::Uniform { min: 10, max: 20 }),
+                },
+                ..Default::default()
+            },
+            error_threshold: 500,
+            http_version: HttpVersion::Http2,
+            health_sample_rate: 0.25,
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let http = read("http", &stored["http"]["spec"]);
@@ -129,38 +138,41 @@ fn every_field_of_0_1_36_keeps_its_value() {
         },
         timeout: Some(Duration::from_secs(3)),
         max_in_flight: InFlightCap::Limit(77.try_into().unwrap()),
-        connections: ConnectionConfig {
-            max_connections: Some(40),
-            connect_timeout: Duration::from_secs(2),
-            connection_policy: ConnectionPolicy::KeepAlive,
-            dns_mode: Some(DnsMode::PreferV6),
-            tcp_fast_open: false,
-        },
         control_interval: Duration::from_secs(5),
-        bandwidth: Some(56_000),
         warmup: Some(Duration::from_secs(6)),
         max_refused: Some(8),
         drain_timeout: Some(Duration::ZERO),
-        tls_client: Some(TlsClientConfig {
-            client_cert: Some("cert".into()),
-            client_key: Some("secret-2".into()),
-            ca_cert: Some("ca".into()),
-            verify_server: false,
-            sni_override: Some("sni.example".into()),
-            cipher_list: Some("TLS13_AES_128_GCM_SHA256".into()),
-            disable_session_resumption: true,
-        }),
         max_bytes: Some(9),
-        tracked_response_headers: vec!["X-Cache".into()],
-        check_md5: true,
-        response_signal_headers: vec![ResponseSignalConfig {
-            header: "X-Load".into(),
-            signal_name: Some("load".into()),
-            aggregation: SignalAggregation::Max,
-        }],
         event_log: Some(EventLogOutput {
             output_dir: "events".into(),
             sample_rate: 0.5,
+        }),
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            connect_timeout: Duration::from_secs(2),
+            dns_mode: Some(DnsMode::PreferV6),
+            connections: ConnectionConfig {
+                max_connections: Some(40),
+                connection_policy: ConnectionPolicy::KeepAlive,
+                tcp_fast_open: false,
+            },
+            bandwidth: Some(56_000),
+            tls_client: Some(TlsClientConfig {
+                client_cert: Some("cert".into()),
+                client_key: Some("secret-2".into()),
+                ca_cert: Some("ca".into()),
+                verify_server: false,
+                sni_override: Some("sni.example".into()),
+                cipher_list: Some("TLS13_AES_128_GCM_SHA256".into()),
+                disable_session_resumption: true,
+            }),
+            tracked_response_headers: vec!["X-Cache".into()],
+            check_md5: true,
+            response_signal_headers: vec![ResponseSignalConfig {
+                header: "X-Load".into(),
+                signal_name: Some("load".into()),
+                aggregation: SignalAggregation::Max,
+            }],
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -177,7 +189,10 @@ fn rates_and_protocols_of_0_1_36_keep_their_values() {
     let steps = json!([["0s", 10.0], ["90s", 20.0]]);
     assert_eq!(tcp["rate"], json!({"type": "Step", "steps": steps}));
     assert_eq!(tcp["scheduler"], json!({"Poisson": {"seed": 42}}));
-    assert_eq!(tcp["connections"]["connection_policy"], "AlwaysNew");
+    assert_eq!(
+        tcp["protocol"]["connections"]["connection_policy"],
+        "AlwaysNew"
+    );
     assert_eq!(tcp["protocol"]["mode"], "rr");
     let sizes = json!({"type": "Normal", "params": {"mean": 100.0, "stddev": 5.0}});
     assert_eq!(tcp["protocol"]["response_size"], sizes);
@@ -237,9 +252,136 @@ fn what_development_versions_have_stored_can_be_read() {
     assert_eq!(udp["criteria"].as_array().unwrap().len(), 1);
     let adaptive = to_json(&read("adaptive", &old["adaptive"]));
     assert_eq!(adaptive["rate"]["floor"]["fraction"], 0.0);
-    assert_eq!(adaptive["body"], json!({"base64": "/w=="}));
-    assert_eq!(adaptive["connections"]["max_connections"], 7);
-    assert_eq!(adaptive["tls_client"]["client_key"], "[not stored]");
+    let http = &adaptive["protocol"];
+    assert_eq!(http["body"], json!({"base64": "/w=="}));
+    assert_eq!(http["connections"]["max_connections"], 7);
+    assert_eq!(http["tls_client"]["client_key"], "[not stored]");
+}
+
+/// Options of HTTP and of its connections, by their names of today.
+const OF_HTTP: [&str; 13] = [
+    "method",
+    "headers",
+    "body",
+    "error_threshold",
+    "http_version",
+    "connect_timeout",
+    "dns_mode",
+    "tls_client",
+    "bandwidth",
+    "tracked_response_headers",
+    "check_md5",
+    "response_signal_headers",
+    "health_sample_rate",
+];
+
+#[test]
+fn options_of_a_protocol_were_beside_it() {
+    let old = written_by_69ae842();
+    assert_eq!(old.len(), 8);
+    for (name, old) in &old {
+        // The same with every value in its place of today.
+        let mut expected = old.clone();
+        let fields = expected.as_object_mut().unwrap();
+        let mut connections = fields.remove("connections").unwrap();
+        let mut take = |field: &str| match field {
+            "connect_timeout" | "dns_mode" => connections[field].take(),
+            _ => fields.remove(field).unwrap(),
+        };
+        let of_http = OF_HTTP.map(|field| (field.to_owned(), take(field)));
+        for moved in ["connect_timeout", "dns_mode"] {
+            connections.as_object_mut().unwrap().remove(moved);
+        }
+        let protocol = &mut expected["protocol"];
+        if protocol.is_null() {
+            *protocol = Map::from_iter(of_http).into();
+            protocol["type"] = "Http".into();
+        }
+        if !["Udp", "Dns"].map(Value::from).contains(&protocol["type"]) {
+            protocol["connections"] = connections;
+        }
+        assert_eq!(to_json(&read(name, old)), expected, "{name}");
+
+        let explanation = explain_test(old).unwrap();
+        let what = "this is the format of versions built from source after release 0.1.36";
+        assert!(explanation.starts_with(what), "{explanation}");
+        // Defaults are no loss.
+        assert!(!explanation.contains("left out"), "{explanation}");
+    }
+}
+
+#[test]
+fn an_explanation_says_which_options_had_no_effect() {
+    let left_out = |old: &Value| {
+        let explanation = explain_test(old).unwrap();
+        let (_, left_out) = explanation.split_once("Without an effect on ").unwrap();
+        let (left_out, _) = left_out.split_once(". The same test").unwrap();
+        left_out.to_owned()
+    };
+    let old = written_by_69ae842();
+    let mut udp = old["udp"].clone();
+    udp["method"] = "PUT".into();
+    udp["connections"]["max_connections"] = 5.into();
+    udp["connections"]["connect_timeout"] = "5000ms".into(); // the default
+    let expected = "udp and left out: connections.max_connections, method";
+    assert_eq!(left_out(&udp), expected);
+    let same = to_json(&read("udp", &old["udp"]));
+    assert_eq!(to_json(&read("udp", &udp)), same);
+
+    // Those of connections have one on Redis.
+    let mut redis = old["redis"].clone();
+    redis["check_md5"] = true.into();
+    redis["connections"]["dns_mode"] = "V4".into();
+    let expected = "redis and left out: check_md5, connections.dns_mode";
+    assert_eq!(left_out(&redis), expected);
+
+    let (stored, _) = written_by_0_1_36();
+    let mut udp = stored["udp"]["spec"].clone();
+    udp["error_status_threshold"] = 0.into();
+    assert_eq!(left_out(&udp), "udp and left out: error_status_threshold");
+}
+
+/// Its values are those of today, unlike those of the releases.
+#[test]
+fn only_places_have_changed_since_versions_after_0_1_36() {
+    let mut old = written_by_69ae842()["http"].clone();
+    old["timeout"] = Value::Null;
+    assert_eq!(read("http", &old).timeout, None);
+    old.as_object_mut().unwrap().remove("timeout");
+    assert_eq!(read("http", &old).timeout, None);
+
+    let of_gains = |gains: Value| {
+        let mut old = old.clone();
+        old["rate"] = with_gains(gains, json!({}))[0].clone();
+        old
+    };
+    let own = json!({"kp": 0.1, "ki_per_s": 0.2, "kd_s": 0.3});
+    let rate = read("gains", &of_gains(own.clone())).rate;
+    assert_eq!(gains_of(&rate), own);
+    // This was a mistake then as well.
+    assert_eq!(explain_test(&of_gains(json!({"kp": 0.1}))), None);
+}
+
+#[test]
+fn a_mixture_of_the_old_and_the_current_form_is_neither() {
+    let old = written_by_69ae842();
+    for (name, protocol) in [
+        ("http", json!({"type": "Http"})),
+        ("http", json!({"type": "Http", "method": "GET"})),
+        (
+            "tcp",
+            json!({"type": "Tcp", "connections": {"max_connections": 1}}),
+        ),
+    ] {
+        let mut mixed = old[name].clone();
+        assert!(explain_test(&mixed).is_some());
+        mixed["protocol"] = protocol;
+        assert_eq!(explain_test(&mixed), None, "{mixed}");
+        assert!(read_test(&mixed).is_err());
+    }
+    let mut mixed = old["http"].clone();
+    mixed["num_cores"] = 1.into();
+    assert_eq!(explain_test(&mixed), None);
 }
 
 /// An `Adaptive` rate with one setpoint, in both old forms.
@@ -396,14 +538,14 @@ fn a_mistake_in_the_current_format_does_not_make_it_old() {
 
     let mut with_null = to_json(&TestConfig::default());
     for (option, null) in [
-        ("method", Value::Null),
-        ("connections", json!({"connect_timeout": null})),
+        ("cores", Value::Null),
+        ("protocol", json!({"type": "Http", "connect_timeout": null})),
     ] {
         with_null[option] = null;
         assert!(serde_json::from_value::<TestConfig>(with_null.clone()).is_err());
         assert_eq!(explain_test(&with_null), None, "{option}");
     }
-    let minimal = json!({"targets": ["http://a/"], "duration": "5s", "method": null,
+    let minimal = json!({"targets": ["http://a/"], "duration": "5s", "cores": null,
         "rate": {"type": "Static", "rps": 1}});
     assert_eq!(explain_test(&minimal), None);
 
@@ -413,7 +555,7 @@ fn a_mistake_in_the_current_format_does_not_make_it_old() {
         json!({"connections": {"request_timeout": null}}),
     ] {
         let mut test = minimal.clone();
-        test.as_object_mut().unwrap().remove("method");
+        test.as_object_mut().unwrap().remove("cores");
         let name = old.as_object().unwrap().keys().next().unwrap().clone();
         test[&name] = old[&name].clone();
         assert!(explain_test(&test).is_some(), "{old}");
@@ -441,44 +583,54 @@ fn every_duration_of_a_rate_is_translated() {
 fn a_test_with_a_placeholder_is_refused() {
     let test = |option: &str, value: &Value| {
         let mut test = to_json(&TestConfig::default());
-        if option == "protocol" {
-            test["targets"] = json!(["redis://a:1"]);
-        }
-        if option == "tls_client" {
-            test["targets"] = json!(["https://a/"]);
-        }
+        test["targets"] = json!([match value.get("type").and_then(Value::as_str) {
+            Some("Redis") => "redis://a:1",
+            _ => "https://a/",
+        }]);
         test[option] = value.clone();
         serde_json::from_value::<TestConfig>(test).unwrap()
+    };
+    let http = |name: &str, value: Value| {
+        let mut http = json!({"type": "Http"});
+        http[name] = value;
+        ("protocol", name.to_owned(), http)
     };
     for mark in ["[fill in]", "[hidden]"] {
         let redis = |name: &str, value: Value| {
             let mut redis = json!({"type": "Redis"});
             redis[name] = value;
-            ("protocol", redis)
+            ("protocol", name.to_owned(), redis)
         };
-        for (option, value) in [
-            ("targets", json!(["http://b/", format!("http://a/{mark}")])),
-            ("targets", json!([format!("http://a/b?{mark}")])),
-            ("headers", json!([["X-A", mark]])),
-            ("body", json!(mark)),
+        let targets = |value| ("targets", String::new(), value);
+        for (option, name, value) in [
+            targets(json!(["http://b/", format!("http://a/{mark}")])),
+            targets(json!([format!("http://a/b?{mark}")])),
+            http("headers", json!([["X-A", mark]])),
+            http("body", json!(mark)),
             (
                 "external_metrics",
+                String::new(),
                 json!({"url": format!("http://a/{mark}"), "field": "x"}),
             ),
             redis("password", json!(mark)),
             redis("command", json!(mark)),
             redis("args", json!(["a", mark])),
-            ("tls_client", json!({"client_cert": mark})),
+            http("tls_client", json!({"client_cert": mark})),
         ] {
             let error = test(option, &value).validate().unwrap_err().to_string();
             assert!(error.contains(option), "{option}: {error}");
+            assert!(error.contains(&name), "{name}: {error}");
             assert!(error.contains("original"), "{option}: {error}");
         }
     }
-    for (option, value) in [
-        ("headers", json!([["X-A", "is [hidden] here"]])),
-        ("body", json!({"base64": "/w=="})),
-        ("targets", json!(["http://a/b?c=[hidden]&d=1"])),
+    for (option, _, value) in [
+        http("headers", json!([["X-A", "is [hidden] here"]])),
+        http("body", json!({"base64": "/w=="})),
+        (
+            "targets",
+            String::new(),
+            json!(["http://a/b?c=[hidden]&d=1"]),
+        ),
     ] {
         test(option, &value).validate().unwrap();
     }
@@ -537,7 +689,8 @@ fn only_a_limit_that_was_chosen_is_kept() {
     ] {
         let mut old = old.clone();
         old[name] = value;
-        let limit = read(name, &old).connections.max_connections;
+        let protocol = read(name, &old).protocol;
+        let limit = protocol.connections().and_then(|c| c.max_connections);
         assert_eq!(limit, expected);
     }
 }
@@ -736,8 +889,11 @@ fn fill_in(shown: &mut Value, original: &Value) {
     }
 }
 
-/// Manual gains cannot be taken over from a request.
-fn automatic_gains(rate: &mut Value) {
+/// Manual gains with their old names cannot be taken over from a request.
+fn automatic_gains(rate: &mut Value, old: &Value) {
+    if old.to_string().contains("ki_per_s") {
+        return;
+    }
     if let Some(constraints) = rate.get_mut("constraints").and_then(Value::as_array_mut) {
         for constraint in constraints {
             if constraint["gains"].get("kp").is_some() {
@@ -754,7 +910,7 @@ fn an_explanation_shows_the_same_test() {
         let (_, shown) = explanation.split_once("current format: ").unwrap();
         let mut shown: Value = serde_json::from_str(shown).unwrap();
         let mut original = to_json(&read(&name, &old));
-        automatic_gains(&mut original["rate"]);
+        automatic_gains(&mut original["rate"], &old["rate"]);
         fill_in(&mut shown, &original);
         let shown: TestConfig = serde_json::from_value(shown).unwrap();
         assert_eq!(to_json(&shown), original, "{name}");
@@ -769,7 +925,7 @@ fn an_explanation_shows_the_same_test() {
         let (_, shown) = explanation.split_once("current format: ").unwrap();
         let shown: RateConfig = serde_json::from_str(shown).unwrap();
         let mut original = to_json(&read_rate(old).unwrap());
-        automatic_gains(&mut original);
+        automatic_gains(&mut original, old);
         assert_eq!(to_json(&shown), original, "{name}");
     }
 }

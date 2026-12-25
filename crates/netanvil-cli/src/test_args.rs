@@ -17,17 +17,18 @@ use netanvil_runner::MAX_SOCKETS;
 use netanvil_types::kinds::{enumerate, is_encrypted, ProtocolFacts};
 use netanvil_types::parse::{format_duration, parse_duration};
 use netanvil_types::{
-    Criterion, DnsProtocolConfig, DnsQueryType, EventLogOutput, MetricsSource, PluginConfig,
-    PluginLimits, PluginType, Protocol, ProtocolConfig, RedisProtocolConfig, RequestBody,
-    ResponseSignalConfig, SchedulerConfig, TcpFraming, TcpProtocolConfig, TcpTestMode, TestConfig,
-    UdpMatching, UdpProtocolConfig, ValueDistribution, CONTROL_INTERVALS,
+    ConnectionConfig, Criterion, DnsProtocolConfig, DnsQueryType, EventLogOutput,
+    HttpProtocolConfig, MetricsSource, PluginConfig, PluginLimits, PluginType, Protocol,
+    ProtocolConfig, RedisProtocolConfig, RequestBody, ResponseSignalConfig, SchedulerConfig,
+    TcpFraming, TcpProtocolConfig, TcpTestMode, TestConfig, UdpMatching, UdpProtocolConfig,
+    ValueDistribution, CONTROL_INTERVALS,
 };
 
 use crate::parsing::{
     detect_plugin_type, distribution, parse_header, parse_response_signal, parse_scheduler,
 };
 use crate::rate_args::{RateArgs, RateMode};
-use crate::target_args::TargetArgs;
+use crate::target_args::{ConnectionArgs, HttpClientArgs, LimitArgs};
 
 const REDIS_PASSWORD: &str = "NETANVIL_REDIS_PASSWORD";
 
@@ -178,7 +179,13 @@ pub struct TestArgs {
     redis: RedisArgs,
 
     #[command(flatten)]
-    target: TargetArgs,
+    limits: LimitArgs,
+
+    #[command(flatten)]
+    connections: ConnectionArgs,
+
+    #[command(flatten)]
+    client: HttpClientArgs,
 
     #[command(flatten)]
     course: CourseArgs,
@@ -216,7 +223,7 @@ struct PluginArgs {
 #[command(next_help_heading = "HTTP requests")]
 struct HttpArgs {
     /// HTTP method, usually in upper case
-    #[arg(long, default_value = defaults().method)]
+    #[arg(long, default_value = HttpProtocolConfig::default().method)]
     method: String,
 
     /// Add a header to every request (format: "Name: Value"). Repeatable.
@@ -224,7 +231,7 @@ struct HttpArgs {
     header: Vec<(String, String)>,
 
     /// HTTP status codes >= this value count as errors (0 = transport errors only)
-    #[arg(long, default_value_t = defaults().error_threshold)]
+    #[arg(long, default_value_t = HttpProtocolConfig::default().error_threshold)]
     error_threshold: u16,
 
     /// Read a number from a response header, for the rate controller to use as
@@ -816,9 +823,9 @@ impl TestArgs {
             .zip(self.records.external_metrics_field)
             .map(|(url, field)| MetricsSource { url, field });
 
-        let mut body = None;
         let options = match protocol {
             Protocol::Http => {
+                let mut body = None;
                 if self.payload.is_given() {
                     ensure!(
                         !has_plugin,
@@ -826,40 +833,50 @@ impl TestArgs {
                     );
                     body = Some(RequestBody(self.payload.read(false)?));
                 }
-                None
+                let mut http = HttpProtocolConfig {
+                    method: self.http.method,
+                    headers: self.http.header,
+                    body,
+                    error_threshold: self.http.error_threshold,
+                    response_signal_headers: self.http.response_signal,
+                    tracked_response_headers: self.http.track_header,
+                    check_md5: self.http.check_md5,
+                    health_sample_rate: self.http.health_sample_rate,
+                    connections: self.connections.build(),
+                    ..Default::default()
+                };
+                self.client.apply(&mut http)?;
+                ProtocolConfig::Http(http)
             }
             Protocol::Tcp => {
                 let mode_name = raw(given, "mode");
-                Some(ProtocolConfig::Tcp(
-                    self.payload.tcp(&mode_name, has_plugin)?,
-                ))
+                let connections = self.connections.build();
+                let tcp = self.payload.tcp(&mode_name, has_plugin, connections)?;
+                ProtocolConfig::Tcp(tcp)
             }
-            Protocol::Udp => Some(ProtocolConfig::Udp(UdpProtocolConfig {
+            Protocol::Udp => ProtocolConfig::Udp(UdpProtocolConfig {
                 payload: self.payload.read(true)?,
                 expect_response: !self.payload.no_response,
                 matching: self.udp.udp_matching,
                 max_sockets: self.udp.udp_max_sockets,
                 loss_timeout: self.udp.udp_loss_timeout,
-            })),
-            Protocol::Dns => Some(ProtocolConfig::Dns(self.dns.build())),
-            Protocol::Redis => Some(ProtocolConfig::Redis(self.redis.build(redis_password)?)),
+            }),
+            Protocol::Dns => ProtocolConfig::Dns(self.dns.build()),
+            Protocol::Redis => {
+                let connections = self.connections.build();
+                ProtocolConfig::Redis(self.redis.build(redis_password, connections)?)
+            }
         };
 
-        let mut config = TestConfig {
+        Ok(TestConfig {
             targets: self.url,
             duration: self.duration,
             cores: self.cores,
             spin: !self.no_spin,
             scheduler: self.scheduler,
             rate: self.rate.build()?,
-            method: self.http.method,
-            headers: self.http.header,
-            body,
-            error_threshold: self.http.error_threshold,
-            response_signal_headers: self.http.response_signal,
-            tracked_response_headers: self.http.track_header,
-            check_md5: self.http.check_md5,
-            health_sample_rate: self.http.health_sample_rate,
+            timeout: self.limits.timeout,
+            max_in_flight: self.limits.max_in_flight,
             protocol: options,
             plugin,
             criteria: self.course.require,
@@ -876,10 +893,7 @@ impl TestArgs {
                 sample_rate: self.records.event_sample_rate,
             }),
             control_trace: self.records.control_trace,
-            ..Default::default()
-        };
-        self.target.apply(&mut config)?;
-        Ok(config)
+        })
     }
 }
 
@@ -935,7 +949,12 @@ impl PayloadArgs {
     }
 
     /// `mode_name` is what the user calls the mode.
-    fn tcp(self, mode_name: &str, has_plugin: bool) -> Result<TcpProtocolConfig> {
+    fn tcp(
+        self,
+        mode_name: &str,
+        has_plugin: bool,
+        connections: ConnectionConfig,
+    ) -> Result<TcpProtocolConfig> {
         let payload = self.read(true)?;
         let mode = self.mode;
         let framing = match self.framing.as_str() {
@@ -985,6 +1004,7 @@ impl PayloadArgs {
             max_response_bytes: self.max_response_bytes,
             latency_us: self.latency_us,
             error_rate: self.error_rate,
+            connections,
         })
     }
 }
@@ -1008,13 +1028,18 @@ impl DnsArgs {
 }
 
 impl RedisArgs {
-    fn build(self, from_environment: Option<OsString>) -> Result<RedisProtocolConfig> {
+    fn build(
+        self,
+        from_environment: Option<OsString>,
+        connections: ConnectionConfig,
+    ) -> Result<RedisProtocolConfig> {
         let default = RedisProtocolConfig::default();
         Ok(RedisProtocolConfig {
             password: password(self.redis_password_file.as_deref(), from_environment)?,
             db: self.redis_db,
             command: self.redis_command.unwrap_or(default.command),
             args: self.redis_arg,
+            connections,
         })
     }
 }
@@ -1090,18 +1115,18 @@ mod tests {
             let expected = TestConfig {
                 targets: vec![target.clone()],
                 protocol: match protocol {
-                    Protocol::Http => None,
-                    Protocol::Tcp => Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+                    Protocol::Http => ProtocolConfig::Http(Default::default()),
+                    Protocol::Tcp => ProtocolConfig::Tcp(TcpProtocolConfig {
                         payload,
                         ..Default::default()
-                    })),
-                    Protocol::Udp => Some(ProtocolConfig::Udp(Default::default())),
+                    }),
+                    Protocol::Udp => ProtocolConfig::Udp(Default::default()),
                     // In a configuration, there have to be some.
-                    Protocol::Dns => Some(ProtocolConfig::Dns(DnsProtocolConfig {
+                    Protocol::Dns => ProtocolConfig::Dns(DnsProtocolConfig {
                         domains: vec![DNS_DOMAIN.into()],
                         ..Default::default()
-                    })),
-                    Protocol::Redis => Some(ProtocolConfig::Redis(Default::default())),
+                    }),
+                    Protocol::Redis => ProtocolConfig::Redis(Default::default()),
                 },
                 ..Default::default()
             };
@@ -1322,8 +1347,20 @@ mod tests {
         ("", "http://a", "http://a --timeout 5s"),
         ("", "http://a", "http://a --connect-timeout 1s"),
         ("", "http://a", "http://a --max-connections 5"),
+        ("", "redis://a:1", "redis://a:1 --max-connections 5"),
+        ("--payload x", "tcp://a:1", "tcp://a:1 --max-connections 5"),
         ("", "http://a", "http://a --max-in-flight 5"),
         ("", "http://a", "http://a --connection-policy always-new"),
+        (
+            "",
+            "redis://a:1",
+            "redis://a:1 --connection-policy always-new",
+        ),
+        (
+            "--payload x",
+            "tcp://a:1",
+            "tcp://a:1 --connection-policy always-new",
+        ),
         (
             "--connection-policy mixed",
             "http://a",
@@ -1337,6 +1374,8 @@ mod tests {
         ("", "http://a", "http://a --bandwidth 56k"),
         ("", "http://a", "http://a --dns-mode v4"),
         ("", "http://a", "http://a --tcp-fast-open"),
+        ("", "redis://a:1", "redis://a:1 --tcp-fast-open"),
+        ("--payload x", "tcp://a:1", "tcp://a:1 --tcp-fast-open"),
         (
             "--target-no-resumption",
             "https://a",
@@ -1410,13 +1449,10 @@ mod tests {
     ];
 
     /// Fields of the configuration that no option sets, with the reason.
-    const WITHOUT_OPTION: &[(&str, &str)] = &[
-        (
-            "response_signal_headers.0.signal_name",
-            "only another name for the signal",
-        ),
-        ("protocol.type", "follows from the target"),
-    ];
+    const WITHOUT_OPTION: &[(&str, &str)] = &[(
+        "protocol.Http.response_signal_headers.0.signal_name",
+        "only another name for the signal",
+    )];
 
     struct Files(tempfile::TempDir);
 
@@ -1458,20 +1494,24 @@ mod tests {
     const VALUES: &[&str] = &[
         "rate",
         "scheduler",
-        "body",
         "duration",
         "warmup",
         "drain_timeout",
         "control_interval",
-        "connections.connect_timeout",
         "timeout",
-        "connections.connection_policy",
-        "protocol.loss_timeout",
-        "protocol.request_size",
-        "protocol.response_size",
+        "protocol.Http.body",
+        "protocol.Http.connect_timeout",
+        "protocol.Http.connections.connection_policy",
+        "protocol.Tcp.connections.connection_policy",
+        "protocol.Tcp.request_size",
+        "protocol.Tcp.response_size",
+        "protocol.Udp.loss_timeout",
+        "protocol.Redis.connections.connection_policy",
     ];
 
-    /// The fields of `value` at `path`, unless it is a single value.
+    /// The fields of `value` at `path`, unless it is a single value. Those of a protocol
+    /// have its name in their path: that an option works for one protocol says nothing
+    /// about the others.
     fn children(value: &Value, path: &str) -> Option<Vec<(String, Value)>> {
         let with_path = |key: &str| match path {
             "" => key.into(),
@@ -1479,6 +1519,13 @@ mod tests {
         };
         match value {
             _ if VALUES.contains(&path) => None,
+            Value::Object(fields) if path == "protocol" => {
+                let mut fields = fields.clone();
+                let Some(Value::String(kind)) = fields.remove("type") else {
+                    panic!("no type in {fields:?}");
+                };
+                Some(vec![(with_path(&kind), fields.into())])
+            }
             Value::Object(fields) => {
                 let fields = fields.iter();
                 Some(fields.map(|(k, v)| (with_path(k), v.clone())).collect())
@@ -1590,7 +1637,8 @@ mod tests {
             fields.keys().cloned().collect()
         };
         let mut others = names(&config);
-        others.extend(names(&config["connections"]));
+        others.extend(names(&config["protocol"]));
+        others.extend(names(&config["protocol"]["connections"]));
         others.retain(|name| !has_option(name));
         others.sort();
         let expected = [
@@ -1601,6 +1649,8 @@ mod tests {
             "protocol",
             "rate",
             "tls_client",
+            // Follows from the target.
+            "type",
             // Options that can be repeated are in the singular.
             "criteria",
             "headers",
@@ -1885,7 +1935,7 @@ mod tests {
             assert!(error.contains("https://, tcp://"), "{error}");
         }
         assert_eq!(
-            config("--url TCP://a:1 --payload x").protocol_kind(),
+            config("--url TCP://a:1 --payload x").protocol.kind(),
             Protocol::Tcp
         );
     }
@@ -2145,7 +2195,7 @@ mod tests {
 
     fn tcp(args: &str) -> TcpProtocolConfig {
         match config(&format!("--url tcp://a:1 {args}")).protocol {
-            Some(ProtocolConfig::Tcp(tcp)) => tcp,
+            ProtocolConfig::Tcp(tcp) => tcp,
             other => panic!("expected TCP, got {other:?}"),
         }
     }
@@ -2233,7 +2283,8 @@ mod tests {
     #[test]
     fn a_body_is_sent_as_it_is() {
         let config = config(r#"--url http://a --method POST --payload {"a":"b\nc"}"#);
-        assert_eq!(config.body.unwrap().0, br#"{"a":"b\nc"}"#);
+        let http = config.protocol.http().unwrap();
+        assert_eq!(http.body.as_ref().unwrap().0, br#"{"a":"b\nc"}"#);
     }
 
     #[test]
@@ -2263,7 +2314,7 @@ mod tests {
         std::fs::write(&path, "c2VjcmV0").unwrap();
         let args = format!("--url redis://a:1 --redis-password-file {}", path.display());
         let config = config(&args);
-        let Some(ProtocolConfig::Redis(redis)) = &config.protocol else {
+        let ProtocolConfig::Redis(redis) = &config.protocol else {
             panic!("not Redis");
         };
         assert_eq!(redis.password.as_deref(), Some("c2VjcmV0"));

@@ -113,16 +113,15 @@ fn make_tcp_config(
         duration: Duration::from_secs(duration_secs),
         rate: RateConfig::Static { rps },
         cores: 1,
-        error_threshold: 0,
         timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
-        protocol: Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+        protocol: ProtocolConfig::Tcp(TcpProtocolConfig {
             mode: mode.parse().unwrap(),
             payload: payload.to_vec(),
             request_size: netanvil_types::ValueDistribution::Fixed(request_size),
             response_size: netanvil_types::ValueDistribution::Fixed(response_size),
             ..Default::default()
-        })),
+        }),
         ..Default::default()
     }
 }
@@ -191,16 +190,15 @@ fn agent_runs_tcp_sink_test() {
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 100.0 },
         cores: 1,
-        error_threshold: 0,
         timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
-        protocol: Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+        protocol: ProtocolConfig::Tcp(TcpProtocolConfig {
             mode: "sink".parse().unwrap(),
             payload: vec![0xAA, 0xBB, 0xCC, 0xDD],
             request_size: netanvil_types::ValueDistribution::Fixed(1024),
             response_size: netanvil_types::ValueDistribution::Fixed(0),
             ..Default::default()
-        })),
+        }),
         ..Default::default()
     };
 
@@ -230,15 +228,14 @@ fn agent_runs_tcp_source_test() {
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 100.0 },
         cores: 1,
-        error_threshold: 0,
         timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
-        protocol: Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+        protocol: ProtocolConfig::Tcp(TcpProtocolConfig {
             mode: "source".parse().unwrap(),
             request_size: netanvil_types::ValueDistribution::Fixed(0),
             response_size: netanvil_types::ValueDistribution::Fixed(1024),
             ..Default::default()
-        })),
+        }),
         ..Default::default()
     };
 
@@ -268,13 +265,12 @@ fn agent_runs_udp_test() {
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 50.0 },
         cores: 1,
-        error_threshold: 0,
         timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
-        protocol: Some(ProtocolConfig::Udp(UdpProtocolConfig {
+        protocol: ProtocolConfig::Udp(UdpProtocolConfig {
             payload: b"HELLO".to_vec(),
             ..Default::default()
-        })),
+        }),
         ..Default::default()
     };
 

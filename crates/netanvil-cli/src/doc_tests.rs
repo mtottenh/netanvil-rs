@@ -882,9 +882,18 @@ fn check_json(kind: &str, json: &str) -> Result<(), String> {
             let policy = SubmissionPolicy::for_leader(None, true);
             policy.check(&config).map_err(|e| text(&e))
         }
+        // One for older releases. It has to be read as such.
+        "OldTestConfig" => {
+            let old = parse(json)?;
+            let config = netanvil_types::old_format::read_test(&old).map_err(|e| text(&e))?;
+            config.validate().map_err(|e| text(&e))?;
+            let explanation = netanvil_types::old_format::explain_test(&old);
+            explanation.map(drop).ok_or("it is not an old test".into())
+        }
         "RateConfig" => parse::<RateConfig>(json)?.validate().map_err(|e| text(&e)),
         _ => Err(format!(
-            "the test does not know the JSON type '{kind}' (TestConfig or RateConfig)"
+            "the test does not know the JSON type '{kind}' (TestConfig, OldTestConfig or \
+             RateConfig)"
         )),
     }
 }

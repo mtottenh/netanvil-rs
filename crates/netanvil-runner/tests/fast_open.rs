@@ -7,15 +7,19 @@ use netanvil_core::TestResult;
 use netanvil_runner::{run, Hooks};
 use netanvil_test_servers::{network, recording};
 use netanvil_types::{
-    ConnectionConfig, ConnectionPolicy, FastOpenCounts, PluginConfig, PluginType, ProtocolConfig,
-    RateConfig, RedisProtocolConfig, TcpProtocolConfig, TestConfig,
+    ConnectionPolicy, FastOpenCounts, PluginConfig, PluginType, ProtocolConfig, RateConfig,
+    RedisProtocolConfig, TcpProtocolConfig, TestConfig,
 };
 
 /// For clients and servers, whether the servers ask for it or not.
 const EVERYWHERE: (&str, &str) = ("tcp_fastopen", "1027");
 
 /// 20 requests, each on a connection of its own.
-fn config(target: String, protocol: Option<ProtocolConfig>) -> TestConfig {
+fn config(target: String, mut protocol: ProtocolConfig) -> TestConfig {
+    if let Some(connections) = protocol.connections_mut() {
+        connections.connection_policy = ConnectionPolicy::AlwaysNew;
+        connections.tcp_fast_open = true;
+    }
     TestConfig {
         targets: vec![target],
         duration: Duration::from_millis(500),
@@ -23,11 +27,6 @@ fn config(target: String, protocol: Option<ProtocolConfig>) -> TestConfig {
         rate: RateConfig::Static { rps: 40.0 },
         cores: 1,
         timeout: Some(Duration::from_secs(5)),
-        connections: ConnectionConfig {
-            connection_policy: ConnectionPolicy::AlwaysNew,
-            tcp_fast_open: true,
-            ..Default::default()
-        },
         control_interval: Duration::from_secs(1),
         protocol,
         ..Default::default()
@@ -66,7 +65,7 @@ fn every_protocol_with_connections_uses_it() {
             payload: b"ping".to_vec(),
             ..Default::default()
         });
-        check("tcp", config(format!("tcp://{}", tcp.addr), Some(ping)));
+        check("tcp", config(format!("tcp://{}", tcp.addr), ping));
         assert_eq!(tcp.distinct(), ["ping"]);
 
         // Then it is AUTH that leaves with the SYN.
@@ -76,10 +75,13 @@ fn every_protocol_with_connections_uses_it() {
             ..Default::default()
         });
         let target = format!("redis://{}", redis.addr);
-        check("redis", config(target, Some(set_up)));
+        check("redis", config(target, set_up));
         assert_eq!(redis.distinct(), ["AUTH secret", "PING"]);
 
-        let result = check("http", config(format!("http://{}/", http.addr), None));
+        let result = check(
+            "http",
+            config(format!("http://{}/", http.addr), ProtocolConfig::default()),
+        );
         assert_eq!(http.distinct(), ["GET / HTTP/1.1"]);
         assert_eq!(http.connections(), 20);
 
@@ -111,7 +113,7 @@ fn plugins_do_not_have_to_know() {
             (PluginType::Hybrid, &*hybrid, "hybrid"),
             (PluginType::Lua, per_request, "lua"),
         ] {
-            let mut config = config(target.clone(), None);
+            let mut config = config(target.clone(), ProtocolConfig::default());
             config.plugin = plugin(kind, source);
             if path == "hybrid" {
                 config.targets.clear();
@@ -123,7 +125,7 @@ fn plugins_do_not_have_to_know() {
 
         let tcp = recording::tcp_echo();
         let options = ProtocolConfig::Tcp(TcpProtocolConfig::default());
-        let mut config = config(format!("tcp://{}", tcp.addr), Some(options));
+        let mut config = config(format!("tcp://{}", tcp.addr), options);
         let source = "function generate(ctx) return { payload = 'from lua' } end";
         config.plugin = plugin(PluginType::Lua, source);
         check("tcp", config);
@@ -135,8 +137,11 @@ fn plugins_do_not_have_to_know() {
 fn nothing_is_said_about_it_without_the_option() {
     network::private(&[EVERYWHERE], || {
         let server = recording::http();
-        let mut config = config(format!("http://{}/", server.addr), None);
-        config.connections.tcp_fast_open = false;
+        let mut config = config(
+            format!("http://{}/", server.addr),
+            ProtocolConfig::default(),
+        );
+        config.protocol.connections_mut().unwrap().tcp_fast_open = false;
         let result = run(config, Hooks::default()).unwrap();
         assert_eq!(result.total_errors, 0);
         assert_eq!(result.counts.fast_open, FastOpenCounts::default());
@@ -148,11 +153,14 @@ fn nothing_is_said_about_it_without_the_option() {
 fn a_machine_that_does_not_allow_it_refuses_the_test() {
     network::private(&[("tcp_fastopen", "2")], || {
         let server = recording::http();
-        let mut config = config(format!("http://{}/", server.addr), None);
+        let mut config = config(
+            format!("http://{}/", server.addr),
+            ProtocolConfig::default(),
+        );
         let error = run(config.clone(), Hooks::default()).err().unwrap();
         let error = error.to_string();
         assert!(error.contains("net.ipv4.tcp_fastopen"), "{error}");
-        config.connections.tcp_fast_open = false;
+        config.protocol.connections_mut().unwrap().tcp_fast_open = false;
         run(config, Hooks::default()).unwrap();
     });
 }

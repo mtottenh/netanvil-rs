@@ -16,10 +16,10 @@ use netanvil_proto::cluster::*;
 use netanvil_proto::LiveView;
 use netanvil_serve::Name;
 use netanvil_types::{
-    ControllerInfo, ControllerType, HoldCommand, MetricsSource, MetricsSummary, NetAnvilError,
-    NodeId, NodeInfo, NodeState, PacketCounterDeltas, Placement, PluginConfig, PluginLimits,
-    PluginType, RateConfig, RateController, RateDecision, ResponseSignalConfig,
-    SaturationAssessment, TestConfig,
+    ControllerInfo, ControllerType, HoldCommand, HttpProtocolConfig, MetricsSource, MetricsSummary,
+    NetAnvilError, NodeId, NodeInfo, NodeState, PacketCounterDeltas, Placement, PluginConfig,
+    PluginLimits, PluginType, ProtocolConfig, RateConfig, RateController, RateDecision,
+    ResponseSignalConfig, SaturationAssessment, TestConfig,
 };
 use serde_json::json;
 use tokio::time::Instant;
@@ -1995,11 +1995,14 @@ async fn the_controller_sees_windows_of_the_live_agents() {
     };
     let cluster = Cluster::of(&[agent("a"), fails]);
     let config = TestConfig {
-        response_signal_headers: vec![ResponseSignalConfig {
-            header: "load".into(),
-            signal_name: None,
-            aggregation: Default::default(),
-        }],
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            response_signal_headers: vec![ResponseSignalConfig {
+                header: "load".into(),
+                signal_name: None,
+                aggregation: Default::default(),
+            }],
+            ..Default::default()
+        }),
         ..config(20)
     };
     let recorded = Arc::new(Mutex::new(Recorded::default()));

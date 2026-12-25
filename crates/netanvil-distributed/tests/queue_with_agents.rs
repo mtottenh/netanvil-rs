@@ -15,8 +15,8 @@ use netanvil_proto::cluster::TestRef;
 use netanvil_serve::{Caller, ClientTls, Kind, Port};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
-    MetricsSource, PluginConfig, PluginType, RateConfig, ResponseSignalConfig, SubmissionPolicy,
-    TestConfig,
+    HttpProtocolConfig, MetricsSource, PluginConfig, PluginType, ProtocolConfig, RateConfig,
+    ResponseSignalConfig, SubmissionPolicy, TestConfig,
 };
 
 /// Every test has a spinning timer thread at real-time priority. If there are few
@@ -750,12 +750,10 @@ fn passwords_are_used_but_not_stored() {
     let dir = tempfile::tempdir().unwrap();
     let with_password = || TestConfig {
         targets: vec![format!("redis://{}", server.addr)],
-        protocol: Some(
-            serde_json::from_value(serde_json::json!({
-                "type": "Redis", "password": "correct-horse", "command": "GET", "args": ["k"],
-            }))
-            .unwrap(),
-        ),
+        protocol: serde_json::from_value(serde_json::json!({
+            "type": "Redis", "password": "correct-horse", "command": "GET", "args": ["k"],
+        }))
+        .unwrap(),
         ..submitted(&server)
     };
     let queue = open_queue(dir.path());
@@ -1014,16 +1012,19 @@ fn response_signals_and_throughput_reach_the_leader() {
     });
     let test = TestConfig {
         targets: vec![url.clone()],
-        response_signal_headers: vec![ResponseSignalConfig {
-            header: "x-load".into(),
-            signal_name: Some("load".into()),
-            aggregation: Default::default(),
-        }],
         plugin: lua(format!(
             "function generate(ctx)
                 return {{ method = 'POST', url = '{url}', body = 'hello' }}
             end"
         )),
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            response_signal_headers: vec![ResponseSignalConfig {
+                header: "x-load".into(),
+                signal_name: Some("load".into()),
+                aggregation: Default::default(),
+            }],
+            ..Default::default()
+        }),
         ..config(&recording::http(), serde_json::from_value(rate).unwrap())
     };
     let id = leader.enqueue_own(test).unwrap();

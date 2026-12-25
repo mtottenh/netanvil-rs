@@ -15,9 +15,16 @@ where
     E: RequestExecutor<Spec = HttpRequestSpec> + 'static,
     F: Fn(Option<HealthCounters>) -> E + Send + Sync + 'static,
 {
-    let method = config.method.parse().expect("valid HTTP method");
+    let method = config
+        .protocol
+        .http()
+        .unwrap()
+        .method
+        .parse()
+        .expect("valid HTTP method");
     let generators = netanvil_http::generator_factory(config.targets.clone(), method, None);
-    let transformers = netanvil_http::transformer_factory(config.headers.clone());
+    let transformers =
+        netanvil_http::transformer_factory(config.protocol.http().unwrap().headers.clone());
     GenericTestBuilder::new(config, executor_factory, generators, transformers)
 }
 

@@ -21,7 +21,7 @@ use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION};
 use netanvil_serve::{unix_seconds, Kind, Usage};
 use netanvil_test_servers::recording;
 use netanvil_types::config::TlsClientConfig;
-use netanvil_types::{EventLogOutput, TestConfig};
+use netanvil_types::{EventLogOutput, HttpProtocolConfig, ProtocolConfig, TestConfig};
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 
@@ -477,7 +477,7 @@ fn a_test_cannot_choose_files_of_an_agent() {
     }
     let mut key = config(None, None);
     key.targets = vec!["https://127.0.0.1:1/".into()];
-    key.tls_client = Some(TlsClientConfig {
+    key.protocol.http_mut().unwrap().tls_client = Some(TlsClientConfig {
         ca_cert: Some(file(dir.path(), "ca.pem", "x")),
         ..Default::default()
     });
@@ -1255,14 +1255,14 @@ fn a_leader_cannot_choose_files_of_an_agent() {
     assert!(!error.contains("no effect"), "{error}");
     request.config.control_trace = None;
     let dir = tempfile::tempdir().unwrap();
-    request.config.tls_client = Some(TlsClientConfig {
+    request.config.protocol.http_mut().unwrap().tls_client = Some(TlsClientConfig {
         ca_cert: Some(file(dir.path(), "ca.pem", "x")),
         ..Default::default()
     });
     let (status, answer) = prepare(&request);
     assert_eq!(status, 400, "{answer}");
     assert!(answer["error"].as_str().unwrap().contains("ca_cert"));
-    request.config.tls_client = None;
+    request.config.protocol.http_mut().unwrap().tls_client = None;
     let (status, answer) = prepare(&request);
     assert_eq!(status, 200, "{answer}");
 }
@@ -1319,7 +1319,10 @@ fn an_agent_uses_the_certificates_in_a_test() {
         duration: Duration::from_secs(1),
         rate: netanvil_types::RateConfig::Static { rps: 50.0 },
         cores: 1,
-        tls_client: Some(tls),
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            tls_client: Some(tls),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let good = TlsClientConfig {
@@ -1415,12 +1418,15 @@ fn a_submitted_test_can_have_certificates_for_its_target() {
         "duration": "1s",
         "rate": {"type": "Static", "rps": 50.0},
         "cores": 1,
-        "tracked_response_headers": ["X-Cache"],
-        "check_md5": true,
-        "tls_client": {
-            "ca_cert": read(&files.trusted),
-            "client_cert": read(&files.certificate),
-            "client_key": key,
+        "protocol": {
+            "type": "Http",
+            "tracked_response_headers": ["X-Cache"],
+            "check_md5": true,
+            "tls_client": {
+                "ca_cert": read(&files.trusted),
+                "client_cert": read(&files.certificate),
+                "client_key": key,
+            },
         },
     });
     let operator = client(Kind::Operator);
@@ -1468,14 +1474,17 @@ fn unknown_options_of_a_test_are_errors() {
     let good = serde_json::to_value(TestConfig {
         targets: vec!["https://127.0.0.1:1/".into()],
         duration: Duration::from_secs(1),
-        tls_client: Some(TlsClientConfig::default()),
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            tls_client: Some(TlsClientConfig::default()),
+            ..Default::default()
+        }),
         ..Default::default()
     })
     .unwrap();
     for (object, field) in [
         ("", "max_request"),
-        ("/tls_client", "client_kex"),
-        ("/connections", "request_time_out"),
+        ("/protocol/tls_client", "client_kex"),
+        ("/protocol/connections", "request_time_out"),
     ] {
         let mut bad = good.clone();
         bad.pointer_mut(object).unwrap()[field] = "example".into();

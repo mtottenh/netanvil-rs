@@ -19,8 +19,8 @@ use netanvil_certs::testing::machine;
 use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
-    ConnectionConfig, ConnectionPolicy, HttpVersion, ProtocolConfig, RateConfig, TestConfig,
-    UdpMatching, UdpProtocolConfig,
+    ConnectionConfig, ConnectionPolicy, HttpProtocolConfig, HttpVersion, ProtocolConfig,
+    RateConfig, TestConfig, UdpMatching, UdpProtocolConfig,
 };
 
 /// Every test has a spinning timer thread at real-time priority. If there are few
@@ -274,7 +274,7 @@ fn udp_options_reach_the_executor_directly_and_on_agents() {
                 duration: Duration::from_secs(1),
                 drain_timeout: Some(Duration::ZERO),
                 cores: 1,
-                protocol: Some(ProtocolConfig::Udp(options)),
+                protocol: ProtocolConfig::Udp(options),
                 ..Default::default()
             },
         );
@@ -363,10 +363,13 @@ fn arguments_mean_the_same_as_the_configuration_of_an_agent() {
         reuses_connections: false,
     };
     let with_policy = |connection_policy| TestConfig {
-        connections: ConnectionConfig {
-            connection_policy,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            connections: ConnectionConfig {
+                connection_policy,
+                ..Default::default()
+            },
             ..Default::default()
-        },
+        }),
         ..Default::default()
     };
     let cases: Vec<(&[&str], TestConfig, Observed)> = vec![
@@ -374,11 +377,14 @@ fn arguments_mean_the_same_as_the_configuration_of_an_agent() {
         (
             &["--method", "PUT", "-H", "X-One: 1", "-H", "X-Two: a: b"],
             TestConfig {
-                method: "PUT".into(),
-                headers: vec![
-                    ("X-One".into(), "1".into()),
-                    ("X-Two".into(), "a: b".into()),
-                ],
+                protocol: ProtocolConfig::Http(HttpProtocolConfig {
+                    method: "PUT".into(),
+                    headers: vec![
+                        ("X-One".into(), "1".into()),
+                        ("X-Two".into(), "a: b".into()),
+                    ],
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             Observed {
@@ -410,7 +416,10 @@ fn arguments_mean_the_same_as_the_configuration_of_an_agent() {
         (
             &["--http-version", "2c"],
             TestConfig {
-                http_version: HttpVersion::Http2c,
+                protocol: ProtocolConfig::Http(HttpProtocolConfig {
+                    http_version: HttpVersion::Http2c,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             Observed {

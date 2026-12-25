@@ -12,8 +12,8 @@ use common::run_test;
 use netanvil_core::{GenericTestBuilder, WorkerCommand};
 use netanvil_http::HttpExecutor;
 use netanvil_types::{
-    GenerateError, HttpRequestSpec, RateConfig, RequestContext, RequestGenerator, SchedulerConfig,
-    TestConfig,
+    GenerateError, HttpProtocolConfig, HttpRequestSpec, ProtocolConfig, RateConfig, RequestContext,
+    RequestGenerator, SchedulerConfig, TestConfig,
 };
 
 // ---------------------------------------------------------------------------
@@ -591,13 +591,16 @@ fn custom_headers_reach_the_server() {
         targets: vec![format!("http://{}/echo-meta", server.addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 50.0 },
-        headers: vec![
-            ("X-Test-Id".into(), "netanvil-123".into()),
-            ("Authorization".into(), "Bearer secret-token".into()),
-        ],
         cores: 1,
         timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            headers: vec![
+                ("X-Test-Id".into(), "netanvil-123".into()),
+                ("Authorization".into(), "Bearer secret-token".into()),
+            ],
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -637,12 +640,15 @@ fn http_method_is_configurable() {
 
     let config = TestConfig {
         targets: vec![format!("http://{}/echo-meta", server.addr)],
-        method: "POST".into(),
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 50.0 },
         cores: 1,
         timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            method: "POST".into(),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -670,10 +676,13 @@ fn error_threshold_zero_ignores_http_errors() {
         targets: vec![format!("http://{}/error", server.addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 100.0 },
-        cores: 1,
-        error_threshold: 0, // only transport errors count
+        cores: 1, // only transport errors count
         timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -700,10 +709,13 @@ fn error_threshold_500_only_counts_server_errors() {
         targets: vec![format!("http://{}/not-found", server.addr)],
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 100.0 },
-        cores: 1,
-        error_threshold: 500, // only 5xx count
+        cores: 1, // only 5xx count
         timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 500,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 

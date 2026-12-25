@@ -12,9 +12,8 @@ use common::{http_test, run_test};
 use netanvil_core::WorkerCommand;
 use netanvil_topology::{affinity, set_affinity, CpuSet, Thread};
 use netanvil_types::{
-    ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HoldCommand, HttpRequestSpec,
-    NetAnvilError, RateConfig, RequestContext, RequestExecutor, RequestGenerator, TestConfig,
-    TimingBreakdown,
+    EventRecorder, ExecutionResult, GenerateError, HoldCommand, HttpRequestSpec, NetAnvilError,
+    RateConfig, RequestContext, RequestExecutor, RequestGenerator, TestConfig, TimingBreakdown,
 };
 
 // ---------------------------------------------------------------------------
@@ -127,7 +126,6 @@ fn engine_runs_constant_rate_test_with_correct_request_count() {
         rate: RateConfig::Static { rps: 200.0 },
         cores: 2,
         control_interval: Duration::from_secs(1),
-        connections: ConnectionConfig::default(),
         ..Default::default()
     };
 
@@ -158,7 +156,6 @@ fn engine_records_latency_percentiles() {
         rate: RateConfig::Static { rps: 100.0 },
         cores: 1,
         control_interval: Duration::from_secs(1),
-        connections: ConnectionConfig::default(),
         ..Default::default()
     };
 
@@ -184,7 +181,6 @@ fn engine_tracks_errors() {
         rate: RateConfig::Static { rps: 100.0 },
         cores: 1,
         control_interval: Duration::from_secs(1),
-        connections: ConnectionConfig::default(),
         ..Default::default()
     };
 
@@ -211,7 +207,6 @@ fn engine_scales_across_cores() {
             rate: RateConfig::Static { rps: 200.0 },
             cores,
             control_interval: Duration::from_secs(1),
-            connections: ConnectionConfig::default(),
             ..Default::default()
         };
 
@@ -242,7 +237,6 @@ fn engine_step_rate_changes_throughput() {
         },
         cores: 2,
         control_interval: Duration::from_secs(1),
-        connections: ConnectionConfig::default(),
         ..Default::default()
     };
 
@@ -1253,7 +1247,6 @@ fn released_controller_continues_from_the_held_rate() {
         rate,
         cores: 1,
         control_interval: Duration::from_secs(1),
-        connections: ConnectionConfig::default(),
         ..Default::default()
     };
 

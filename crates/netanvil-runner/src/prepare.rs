@@ -16,9 +16,9 @@ use netanvil_plugin::PluginSpec;
 use netanvil_types::kinds::is_encrypted;
 use netanvil_types::target::{TargetChanges, Targets};
 use netanvil_types::{
-    ConnectionPolicy, EventLogOutput, NetAnvilError, PlannedLoad, Protocol, ProtocolConfig,
-    RequestExecutor, RequestGenerator, RequestTransformer, Result, TcpProtocolConfig, TcpTestMode,
-    TestConfig, TlsClientConfig, ValueDistribution,
+    ConnectionConfig, ConnectionPolicy, EventLogOutput, HttpProtocolConfig, NetAnvilError,
+    PlannedLoad, Protocol, ProtocolConfig, RequestExecutor, RequestGenerator, RequestTransformer,
+    Result, TcpProtocolConfig, TcpTestMode, TestConfig, TlsClientConfig, ValueDistribution,
 };
 
 use crate::machine::Machine;
@@ -101,9 +101,9 @@ pub fn prepare_on(
         source.url_for_node()?;
     }
     tracing::debug!(
-        protocol = %config.protocol_kind(),
+        protocol = %config.protocol.kind(),
         scheduler = ?config.scheduler,
-        connections = ?config.connections,
+        connections = ?config.protocol.connections(),
         ?load,
         "preparing test"
     );
@@ -133,8 +133,8 @@ fn socket_budget(machine: &Machine, config: &TestConfig) -> usize {
 fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assembled> {
     let timeout = config.request_timeout();
     match config.protocol.clone() {
-        None => prepare_http(config),
-        Some(ProtocolConfig::Tcp(tcp)) => {
+        ProtocolConfig::Http(http) => prepare_http(config, http),
+        ProtocolConfig::Tcp(tcp) => {
             let options = tcp.clone();
             let no_replies = no_tcp_replies(&tcp);
             let native = move |targets| {
@@ -161,8 +161,8 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assemb
                 request_timeout: timeout,
                 max_connections,
                 max_total_connections,
-                policy: config.connections.connection_policy.clone(),
-                connect: connect_options(&config),
+                policy: options.connections.connection_policy.clone(),
+                connect: connect_options(&options.connections),
                 ..Default::default()
             };
             prepare_socket(
@@ -179,7 +179,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assemb
                 },
             )
         }
-        Some(ProtocolConfig::Udp(udp)) => {
+        ProtocolConfig::Udp(udp) => {
             let options = udp.clone();
             let no_replies = (!udp.expect_response).then(|| NO_RESPONSE.to_string());
             let executor_config = netanvil_udp::UdpConfig {
@@ -211,7 +211,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assemb
                 },
             )
         }
-        Some(ProtocolConfig::Dns(dns)) => {
+        ProtocolConfig::Dns(dns) => {
             let options = dns.clone();
             let executor_config = netanvil_dns::DnsConfig {
                 request_timeout: timeout,
@@ -239,7 +239,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assemb
                 },
             )
         }
-        Some(ProtocolConfig::Redis(redis)) => {
+        ProtocolConfig::Redis(redis) => {
             let options = redis.clone();
             let (max_connections, max_total_connections) = connection_limits(&config);
             let executor_config = netanvil_redis::RedisConfig {
@@ -248,8 +248,8 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assemb
                 db: redis.db,
                 max_connections,
                 max_total_connections,
-                policy: config.connections.connection_policy.clone(),
-                connect: connect_options(&config),
+                policy: options.connections.connection_policy.clone(),
+                connect: connect_options(&options.connections),
                 ..Default::default()
             };
             prepare_socket(
@@ -306,9 +306,9 @@ pub(crate) fn connection_limits(config: &TestConfig) -> (usize, usize) {
 }
 
 /// How TCP and Redis connections are opened.
-fn connect_options(config: &TestConfig) -> ConnectOptions {
+fn connect_options(connections: &ConnectionConfig) -> ConnectOptions {
     ConnectOptions {
-        fast_open: config.connections.tcp_fast_open,
+        fast_open: connections.tcp_fast_open,
         ..Default::default()
     }
 }
@@ -359,19 +359,44 @@ where
     )
 }
 
-fn tls_settings(config: &TestConfig) -> TlsClientConfig {
-    let mut tls = config.tls_client.clone().unwrap_or_default();
+/// `policy` is the one of the connections that use these settings.
+fn tls_settings(configured: Option<TlsClientConfig>, policy: &ConnectionPolicy) -> TlsClientConfig {
+    let mut tls = configured.unwrap_or_default();
     // These policies are there to measure what a new client costs the server.
     // Resumed handshakes skip most of that.
     tls.disable_session_resumption |= matches!(
-        config.connections.connection_policy,
+        policy,
         ConnectionPolicy::AlwaysNew | ConnectionPolicy::NoReuse
     );
     tls
 }
 
-fn prepare_http(config: TestConfig) -> Result<Assembled> {
-    let mut capture = capture_for_metrics(&config);
+fn prepare_http(config: TestConfig, options: HttpProtocolConfig) -> Result<Assembled> {
+    let mut capture = capture_for_metrics(&options);
+    // Without `..`, so that a new option cannot be forgotten here.
+    let HttpProtocolConfig {
+        method,
+        headers,
+        body,
+        http_version,
+        connect_timeout,
+        connections,
+        dns_mode,
+        tls_client,
+        bandwidth,
+        health_sample_rate,
+        // These tell the metrics collectors what to look at.
+        error_threshold: _,
+        tracked_response_headers: _,
+        check_md5: _,
+        response_signal_headers: _,
+    } = options;
+    let ConnectionConfig {
+        // With its default, see below.
+        max_connections: _,
+        connection_policy,
+        tcp_fast_open,
+    } = connections;
     let generators = match &config.plugin {
         Some(plugin) => {
             let generators = plugin::http_factory(plugin, &config.targets)?;
@@ -383,43 +408,40 @@ fn prepare_http(config: TestConfig) -> Result<Assembled> {
             generators
         }
         None => {
-            let method = config
-                .method
+            let method = method
                 .parse()
-                .map_err(|_| invalid(format!("invalid HTTP method '{}'", config.method)))?;
-            let body = config.body.as_ref().map(|body| body.0.clone().into());
+                .map_err(|_| invalid(format!("invalid HTTP method '{method}'")))?;
+            let body = body.map(|body| body.0.into());
             let targets = config.targets.clone();
             Generators::native(netanvil_http::generator_factory(targets, method, body))
         }
     };
-    let transformers = netanvil_http::transformer_factory(config.headers.clone());
+    let transformers = netanvil_http::transformer_factory(headers);
 
-    let connections = &config.connections;
-    let executors = HttpExecutorFactory::new(HttpConfig {
-        request_timeout: config.request_timeout(),
-        connect_timeout: connections.connect_timeout,
-        max_connections: config.max_connections(),
-        connection_policy: connections.connection_policy.clone(),
-        dns_mode: connections.dns_mode.clone(),
-        tcp_fast_open: connections.tcp_fast_open,
-        http_version: config.http_version,
-        bandwidth_bps: config.bandwidth,
-        tls: tls_settings(&config),
-        capture,
-    });
     // A plugin may request https:// URLs that are not among the targets. If
     // the system has no trusted roots, only those requests fail.
-    let uses_tls = config.targets.iter().any(|t| is_encrypted(t));
-    if uses_tls || config.tls_client.is_some() {
+    let uses_tls = tls_client.is_some() || config.targets.iter().any(|t| is_encrypted(t));
+    let executors = HttpExecutorFactory::new(HttpConfig {
+        request_timeout: config.request_timeout(),
+        connect_timeout,
+        max_connections: config.max_connections(),
+        tls: tls_settings(tls_client, &connection_policy),
+        connection_policy,
+        dns_mode,
+        tcp_fast_open,
+        http_version,
+        bandwidth_bps: bandwidth,
+        capture,
+    });
+    if uses_tls {
         executors
             .require_tls()
             .map_err(|e| invalid(format!("TLS settings for the target: {e}")))?;
     }
 
-    let sample_rate = config.health_sample_rate;
     let executor = move |health: Option<HealthCounters>| {
         executors.executor(health.map(|counters| ObserveConfig {
-            sample_rate,
+            sample_rate: health_sample_rate,
             counters,
         }))
     };
@@ -427,14 +449,14 @@ fn prepare_http(config: TestConfig) -> Result<Assembled> {
 }
 
 /// The parts of responses that the metrics collectors look at.
-fn capture_for_metrics(config: &TestConfig) -> Capture {
-    let signals = config.response_signal_headers.iter().map(|s| &s.header);
-    let tracked = config.tracked_response_headers.iter();
+fn capture_for_metrics(http: &HttpProtocolConfig) -> Capture {
+    let signals = http.response_signal_headers.iter().map(|s| &s.header);
+    let tracked = http.tracked_response_headers.iter();
     let mut names: Vec<_> = signals
         .chain(tracked)
         .map(|name| name.parse().expect("checked by validate()"))
         .collect();
-    if config.check_md5 {
+    if http.check_md5 {
         names.push(CONTENT_MD5);
     }
     // A header that is asked for twice must not be counted twice.
@@ -446,7 +468,7 @@ fn capture_for_metrics(config: &TestConfig) -> Capture {
         } else {
             CaptureHeaders::Named(names)
         },
-        body: config.check_md5,
+        body: http.check_md5,
     }
 }
 
@@ -471,7 +493,7 @@ where
     E: RequestExecutor + 'static,
     F: Fn(Option<HealthCounters>) -> E + Send + Sync + 'static,
 {
-    let protocol = config.protocol_kind();
+    let protocol = config.protocol.kind();
     if let Some(log) = &config.event_log {
         prepare_log_dir(&log.output_dir)?;
     }
@@ -482,7 +504,11 @@ where
         ..
     } = generators;
     let start: Start = Box::new(move |hooks, on_layout| {
-        let threshold = config.error_threshold;
+        // The other protocols have no status codes.
+        let threshold = config
+            .protocol
+            .http()
+            .map_or(0, |http| http.error_threshold);
         let log = config.event_log.clone();
         let mut builder = GenericTestBuilder::new(config, executor, generators, transformers)
             .on_layout(on_layout);
@@ -583,7 +609,7 @@ mod tests {
     #[test]
     fn bodies_are_only_kept_for_those_who_need_them() {
         for (md5, asks) in [(false, false), (false, true), (true, false), (true, true)] {
-            let mut capture = capture_for_metrics(&TestConfig {
+            let mut capture = capture_for_metrics(&HttpProtocolConfig {
                 check_md5: md5,
                 ..Default::default()
             });
@@ -595,16 +621,12 @@ mod tests {
 
     #[test]
     fn policies_that_open_a_connection_per_request_do_full_handshakes() {
-        let resumes = |connection_policy, disable_session_resumption| {
-            let mut config = TestConfig {
-                tls_client: Some(TlsClientConfig {
-                    disable_session_resumption,
-                    ..Default::default()
-                }),
+        let resumes = |policy: ConnectionPolicy, disable_session_resumption| {
+            let configured = TlsClientConfig {
+                disable_session_resumption,
                 ..Default::default()
             };
-            config.connections.connection_policy = connection_policy;
-            !tls_settings(&config).disable_session_resumption
+            !tls_settings(Some(configured), &policy).disable_session_resumption
         };
         assert!(resumes(ConnectionPolicy::KeepAlive, false));
         assert!(!resumes(ConnectionPolicy::KeepAlive, true));

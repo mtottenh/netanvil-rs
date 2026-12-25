@@ -46,7 +46,8 @@ pub(crate) fn check(
         destinations,
         pool: connection_limits(config),
     };
-    if config.connections.tcp_fast_open && machine.allows_fast_open() == Some(false) {
+    let connections = config.protocol.connections();
+    if connections.is_some_and(|c| c.tcp_fast_open) && machine.allows_fast_open() == Some(false) {
         return Err(NetAnvilError::Config(
             "this machine does not allow TCP Fast Open, so the test could not open any \
              connection. Set the lowest bit of net.ipv4.tcp_fastopen (sysctl \
@@ -65,7 +66,7 @@ pub(crate) fn check(
                  reserve fewer ports"
             )));
         }
-        warnings.extend(match config.protocol_kind() {
+        warnings.extend(match config.protocol.kind() {
             Protocol::Udp | Protocol::Dns => udp_ports(&needs, &ports),
             Protocol::Http | Protocol::Tcp | Protocol::Redis => {
                 tcp_ports(&needs, &ports, machine, Destinations::servers)
@@ -107,28 +108,29 @@ impl Needs<'_> {
     /// Whether every request leaves an open connection behind. The protocols
     /// other than HTTP close it.
     fn abandons_connections(&self) -> bool {
-        self.config.protocol_kind() == Protocol::Http
-            && matches!(
-                self.config.connections.connection_policy,
-                ConnectionPolicy::NoReuse
-            )
+        let http = self.config.protocol.http();
+        http.is_some_and(|http| http.connections.connection_policy == ConnectionPolicy::NoReuse)
     }
 
     /// The most connections that the configuration explicitly allows to so many
     /// targets, which get this share of the requests. 0 if it has no limit: that
     /// is the default, and says nothing about the test.
     fn allowed_connections(&self, targets: usize, share: f64) -> f64 {
-        let limit = self.config.connections.max_connections;
+        let connections = self.config.protocol.connections();
+        let limit = connections.and_then(|c| c.max_connections);
         let workers = self.workers as f64;
         let allowed = limit.unwrap_or(0) as f64 * workers;
-        let allowed = match (self.config.protocol_kind(), self.config.http_version) {
-            // Requests share a few connections.
-            (Protocol::Http, HttpVersion::Http2 | HttpVersion::Http2c) => 0.0,
-            (Protocol::Http, _) => allowed * targets as f64,
+        let allowed = match &self.config.protocol {
+            ProtocolConfig::Http(http) => match http.http_version {
+                // Requests share a few connections.
+                HttpVersion::Http2 | HttpVersion::Http2c => 0.0,
+                HttpVersion::Http1 | HttpVersion::Auto => allowed * targets as f64,
+            },
             // These count by address, and stay below the limit on open files.
-            (Protocol::Tcp | Protocol::Udp | Protocol::Dns | Protocol::Redis, _) => {
+            ProtocolConfig::Tcp(_) | ProtocolConfig::Redis(_) => {
                 allowed.min(self.pool.1 as f64 * workers)
             }
+            ProtocolConfig::Udp(_) | ProtocolConfig::Dns(_) => 0.0,
         };
         allowed.min(self.concurrency() * share)
     }
@@ -136,7 +138,7 @@ impl Needs<'_> {
     /// The same for UDP sockets. `None` if the configuration has no limit: the
     /// default is no more than the open files and local ports allow.
     fn allowed_sockets(&self) -> Option<f64> {
-        let Some(ProtocolConfig::Udp(udp)) = &self.config.protocol else {
+        let ProtocolConfig::Udp(udp) = &self.config.protocol else {
             return None;
         };
         let exclusive = udp.expect_response && udp.matching == UdpMatching::Raw;
@@ -146,12 +148,15 @@ impl Needs<'_> {
 
     /// The fraction of requests after which a connection is closed, at least.
     fn closed_per_request(&self) -> f64 {
-        if let Some(ProtocolConfig::Tcp(tcp)) = &self.config.protocol {
+        if let ProtocolConfig::Tcp(tcp) = &self.config.protocol {
             if tcp.mode == TcpTestMode::CRR {
                 return 1.0;
             }
         }
-        match &self.config.connections.connection_policy {
+        let Some(connections) = self.config.protocol.connections() else {
+            return 0.0;
+        };
+        match &connections.connection_policy {
             ConnectionPolicy::KeepAlive => 0.0,
             ConnectionPolicy::NoReuse if self.abandons_connections() => 0.0,
             ConnectionPolicy::AlwaysNew | ConnectionPolicy::NoReuse => 1.0,
@@ -204,7 +209,7 @@ fn files(needs: &Needs, open: u64, limit: u64) -> Result<Option<String>> {
              {MORE_FILES}, or send fewer requests"
         )));
     }
-    Ok(match needs.config.protocol_kind() {
+    Ok(match needs.config.protocol.kind() {
         Protocol::Udp | Protocol::Dns => {
             let most = needs.allowed_sockets().filter(|most| *most > left);
             most.map(|most| {
@@ -387,7 +392,9 @@ mod tests {
     use super::*;
     use crate::machine::fixture::{Fixture, PORTS};
     use crate::servers::Target;
-    use netanvil_types::{ConnectionConfig, RateConfig, TcpProtocolConfig, UdpProtocolConfig};
+    use netanvil_types::{
+        ConnectionConfig, HttpProtocolConfig, RateConfig, TcpProtocolConfig, UdpProtocolConfig,
+    };
     use std::time::Duration;
 
     /// Two addresses that belong to nobody.
@@ -399,10 +406,13 @@ mod tests {
             targets: vec![target.into()],
             rate: RateConfig::Static { rps },
             duration: Duration::from_secs(secs),
-            connections: ConnectionConfig {
-                connection_policy: policy,
+            protocol: ProtocolConfig::Http(HttpProtocolConfig {
+                connections: ConnectionConfig {
+                    connection_policy: policy,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
+            }),
             ..Default::default()
         }
     }
@@ -474,7 +484,7 @@ mod tests {
         let off = Fixture::new(&[("proc/sys/net/ipv4/tcp_fastopen", "2\n")]);
         let mut config = config(FAR, ConnectionPolicy::KeepAlive, 10.0, 1);
         check_on(&off.machine(), &config, 1).unwrap();
-        config.connections.tcp_fast_open = true;
+        config.protocol.connections_mut().unwrap().tcp_fast_open = true;
         let error = check_on(&off.machine(), &config, 1).unwrap_err();
         assert!(error.to_string().contains("sysctl net.ipv4.tcp_fastopen=1"));
         check_on(&Fixture::new(&[]).machine(), &config, 1).unwrap();
@@ -532,8 +542,8 @@ mod tests {
         let expected = "54000 connections to 192.0.2.1:80 and another target with this address";
         assert!(warning.contains(expected), "{warning}");
         // Each of them has its own limit on connections.
-        config.connections.connection_policy = ConnectionPolicy::KeepAlive;
-        config.connections.max_connections = Some(200);
+        config.protocol.connections_mut().unwrap().connection_policy = ConnectionPolicy::KeepAlive;
+        config.protocol.connections_mut().unwrap().max_connections = Some(200);
         config.rate = RateConfig::Static { rps: 10_000.0 };
         let warning = about_ports(&config, 80).unwrap();
         assert!(warning.contains("may have 32000 connections"), "{warning}");
@@ -547,7 +557,7 @@ mod tests {
         let machine = fixture.machine();
         let looked_up = |policy, limit, rps| {
             let mut config = config(FAR, policy, rps, 60);
-            config.connections.max_connections = limit;
+            config.protocol.connections_mut().unwrap().max_connections = limit;
             let destinations = Destinations::of(&config);
             let mut needs = needs(&config, 100, (0, 0));
             needs.destinations = destinations.as_ref();
@@ -649,11 +659,11 @@ mod tests {
             60,
         );
         let mut mode = |mode| {
-            tcp.protocol = Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+            tcp.protocol = ProtocolConfig::Tcp(TcpProtocolConfig {
                 mode,
                 request_size: ValueDistribution::Fixed(1),
                 ..Default::default()
-            }));
+            });
             check_on(&Fixture::new(PORTS).machine(), &tcp, 2).unwrap()
         };
         assert!(mode(TcpTestMode::RR).is_empty());
@@ -680,7 +690,7 @@ mod tests {
     #[test]
     fn a_limit_on_connections_is_not_a_need() {
         let mut config = config(FAR, ConnectionPolicy::KeepAlive, 10_000.0, 60);
-        config.connections.max_connections = Some(500);
+        config.protocol.connections_mut().unwrap().max_connections = Some(500);
         // It would take a server that needs three seconds for a request.
         let warning = about_ports(&config, 64).unwrap();
         assert!(warning.contains("may have 32000 connections"), "{warning}");
@@ -689,7 +699,7 @@ mod tests {
         config.timeout = Some(Duration::from_secs(2));
         assert!(about_ports(&config, 64).is_none());
         config.timeout = Some(Duration::from_secs(30));
-        config.http_version = HttpVersion::Http2c;
+        config.protocol.http_mut().unwrap().http_version = HttpVersion::Http2c;
         assert!(about_ports(&config, 64).is_none());
     }
 
@@ -703,11 +713,11 @@ mod tests {
                 60,
             );
             config.targets.push("udp://192.0.2.2:9".into());
-            config.protocol = Some(ProtocolConfig::Udp(UdpProtocolConfig {
+            config.protocol = ProtocolConfig::Udp(UdpProtocolConfig {
                 max_sockets,
                 matching,
                 ..Default::default()
-            }));
+            });
             config
         };
         let about = |max_sockets| about_ports(&with(max_sockets, UdpMatching::Raw), 8);
@@ -730,7 +740,7 @@ mod tests {
     #[test]
     fn a_pool_that_cannot_grow_makes_requests_wait() {
         let mut config = config("tcp://192.0.2.1:9", ConnectionPolicy::KeepAlive, 100.0, 60);
-        config.protocol = Some(ProtocolConfig::Tcp(TcpProtocolConfig::default()));
+        config.protocol = ProtocolConfig::Tcp(TcpProtocolConfig::default());
         // 3,000 if none is answered.
         let about = |config: &TestConfig, pool| {
             let needs = needs(config, 2, pool);

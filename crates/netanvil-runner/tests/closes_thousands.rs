@@ -40,7 +40,7 @@ fn config(port: u16, protocol: ProtocolConfig) -> TestConfig {
         timeout: Some(Duration::from_secs(30)),
         drain_timeout: Some(DRAIN),
         control_interval: Duration::from_secs(1),
-        protocol: Some(protocol),
+        protocol,
         ..Default::default()
     }
 }

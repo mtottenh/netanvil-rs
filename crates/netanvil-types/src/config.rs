@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::criteria::Criterion;
 use crate::distribution::{CountDistribution, ValueDistribution};
@@ -41,9 +41,6 @@ pub const POLICY_TICK: Duration = Duration::from_secs(3);
 pub struct TestConfig {
     /// Target URL(s)
     pub targets: Vec<String>,
-    /// HTTP method
-    #[serde(default = "defaults::method")]
-    pub method: String,
     /// Test duration
     #[serde(with = "parse::duration")]
     pub duration: Duration,
@@ -52,12 +49,6 @@ pub struct TestConfig {
     /// Scheduler type
     #[serde(default)]
     pub scheduler: SchedulerConfig,
-    /// Headers to add to every request
-    #[serde(default)]
-    pub headers: Vec<(String, String)>,
-    /// Body of every HTTP request. A plugin makes its own.
-    #[serde(default)]
-    pub body: Option<RequestBody>,
     /// Number of worker cores (0 = auto-detect)
     #[serde(default)]
     pub cores: usize,
@@ -69,30 +60,15 @@ pub struct TestConfig {
     /// new requests are dropped (not queued) and counted as in-flight drops.
     #[serde(default)]
     pub max_in_flight: InFlightCap,
-    /// Connection settings
-    #[serde(default)]
-    pub connections: ConnectionConfig,
     /// How often the coordinator runs its control loop: every 1 to 60 seconds.
     /// Default: 3 seconds ([`POLICY_TICK`]).
     /// `metrics_interval` is derived internally as `control_interval / 2`.
     #[serde(default = "defaults::control_interval", with = "parse::duration")]
     pub control_interval: Duration,
-    /// HTTP status codes >= this threshold count as errors in metrics.
-    /// Set to 0 to disable HTTP error classification (only transport errors count).
-    /// Default: 400 (all 4xx and 5xx are errors). Other protocols have no such
-    /// codes and accept no other value than these two.
-    #[serde(default = "defaults::error_threshold")]
-    pub error_threshold: u16,
     /// Where to ask for a number that the rate can depend on, for example the
     /// load of the target.
     #[serde(default)]
     pub external_metrics: Option<MetricsSource>,
-    /// Optional bandwidth limit in bits per second for modem speed simulation.
-    /// When set, the HTTP executor throttles TCP reads to this rate and tunes
-    /// per-socket receive buffers to create real TCP-level backpressure.
-    /// Example values: 56_000 (56kbps modem), 1_000_000 (1 Mbps), 10_000_000 (10 Mbps).
-    #[serde(default)]
-    pub bandwidth: Option<u64>,
     /// Warmup duration excluded from the results. Workers run normally during
     /// warmup (connections establish, caches warm), but requests that are due
     /// in this period do not count, and neither does the time. Must be shorter
@@ -127,48 +103,17 @@ pub struct TestConfig {
     /// source (script text or WASM bytes) so agents can instantiate generators.
     #[serde(default)]
     pub plugin: Option<PluginConfig>,
-    /// Options for TCP/UDP/DNS/Redis tests. `None` means HTTP.
-    /// Serializable for transmission from leader to agent nodes.
+    /// What is sent and how, with the options of the protocol. HTTP if it is missing.
     #[serde(default)]
-    pub protocol: Option<ProtocolConfig>,
-    /// HTTP version selection for load traffic.
-    /// Controls ALPN negotiation and hyper client HTTP/2 settings.
-    #[serde(default)]
-    pub http_version: HttpVersion,
-    /// TLS configuration for load traffic connections to the target.
-    /// When set, all HTTPS connections use the specified client certs,
-    /// verification settings, SNI, and cipher preferences.
-    #[serde(default, deserialize_with = "without_values::tls_client")]
-    pub tls_client: Option<TlsClientConfig>,
+    pub protocol: ProtocolConfig,
     /// Stop after this many bytes were received, at least 1.
     #[serde(default)]
     pub max_bytes: Option<u64>,
-    /// Response headers to track value distributions for.
-    /// Each header name listed here will have its response values counted
-    /// per-core and aggregated (e.g., `["X-Cache"]` for cache-hit tracking).
-    #[serde(default)]
-    pub tracked_response_headers: Vec<String>,
-    /// Enable MD5 body verification. When true, the metrics collector
-    /// computes MD5 of response bodies and compares with the Content-MD5
-    /// header. Mismatches are counted in MetricsSnapshot::md5_mismatches.
-    #[serde(default)]
-    pub check_md5: bool,
-    /// Response headers to extract as numeric PID signals.
-    /// Each configured header is parsed as f64 per-request, aggregated
-    /// per metrics window, and injected into `MetricsSummary::external_signals`
-    /// for use with `TargetMetric::External { name }`.
-    #[serde(default)]
-    pub response_signal_headers: Vec<ResponseSignalConfig>,
     /// Per-request event log configuration.
     /// When set, each I/O worker core writes an Arrow IPC file with one row
     /// per completed request (timing, status, bytes, errors).
     #[serde(default)]
     pub event_log: Option<EventLogOutput>,
-    /// Fraction of TCP reads to sample for CPU affinity observation (0.0-1.0).
-    /// When > 0.0, uses io_uring linked SQEs to atomically read SO_INCOMING_CPU.
-    /// Default: 0.0 (disabled).
-    #[serde(default)]
-    pub health_sample_rate: f64,
     /// Path for control-plane trace recording. When set, records per-tick
     /// controller decisions to a structured file for post-test analysis.
     /// Extension determines format: `.jsonl` (default), `.arrow` (future).
@@ -248,7 +193,7 @@ fn default_sample_rate() -> f64 {
     1.0
 }
 
-/// Protocol-specific configuration for non-HTTP tests.
+/// The protocol of a test, with all options that only some protocols have.
 ///
 /// Every option is typed: unknown modes, framings, query types and malformed
 /// hex are rejected while deserializing. The JSON form uses the same strings
@@ -256,20 +201,157 @@ fn default_sample_rate() -> f64 {
 /// `{"type": "Tcp", "mode": "rr", "payload_hex": "00ff", "framing": "raw", ...}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
+// There is one of it in a test.
+#[allow(clippy::large_enum_variant)]
 pub enum ProtocolConfig {
+    #[serde(deserialize_with = "with_path")]
+    Http(HttpProtocolConfig),
+    #[serde(deserialize_with = "with_path")]
     Tcp(TcpProtocolConfig),
+    #[serde(deserialize_with = "with_path")]
     Udp(UdpProtocolConfig),
+    #[serde(deserialize_with = "with_path")]
     Dns(DnsProtocolConfig),
+    #[serde(deserialize_with = "with_path")]
     Redis(RedisProtocolConfig),
+}
+
+/// Reads the options of a protocol, with the name of the wrong one in an error. As the
+/// type can come last, serde reads all of them before it, and then does not know any more
+/// where it is.
+fn with_path<'de, D: Deserializer<'de>, T: Deserialize<'de>>(options: D) -> Result<T, D::Error> {
+    serde_path_to_error::deserialize(options).map_err(|e| {
+        let path = e.path().to_string();
+        match (path.as_str(), e.into_inner()) {
+            (".", error) => error,
+            (path, error) => serde::de::Error::custom(format_args!("{path}: {error}")),
+        }
+    })
+}
+
+impl Default for ProtocolConfig {
+    fn default() -> Self {
+        Self::Http(HttpProtocolConfig::default())
+    }
 }
 
 impl ProtocolConfig {
     pub fn kind(&self) -> Protocol {
         match self {
+            Self::Http(_) => Protocol::Http,
             Self::Tcp(_) => Protocol::Tcp,
             Self::Udp(_) => Protocol::Udp,
             Self::Dns(_) => Protocol::Dns,
             Self::Redis(_) => Protocol::Redis,
+        }
+    }
+
+    /// The options of a test over HTTP.
+    pub fn http(&self) -> Option<&HttpProtocolConfig> {
+        match self {
+            Self::Http(http) => Some(http),
+            Self::Tcp(_) | Self::Udp(_) | Self::Dns(_) | Self::Redis(_) => None,
+        }
+    }
+
+    pub fn http_mut(&mut self) -> Option<&mut HttpProtocolConfig> {
+        match self {
+            Self::Http(http) => Some(http),
+            Self::Tcp(_) | Self::Udp(_) | Self::Dns(_) | Self::Redis(_) => None,
+        }
+    }
+
+    /// How connections are used, if the protocol has any.
+    pub fn connections(&self) -> Option<&ConnectionConfig> {
+        match self {
+            Self::Http(http) => Some(&http.connections),
+            Self::Tcp(tcp) => Some(&tcp.connections),
+            Self::Redis(redis) => Some(&redis.connections),
+            Self::Udp(_) | Self::Dns(_) => None,
+        }
+    }
+
+    pub fn connections_mut(&mut self) -> Option<&mut ConnectionConfig> {
+        match self {
+            Self::Http(http) => Some(&mut http.connections),
+            Self::Tcp(tcp) => Some(&mut tcp.connections),
+            Self::Redis(redis) => Some(&mut redis.connections),
+            Self::Udp(_) | Self::Dns(_) => None,
+        }
+    }
+}
+
+/// HTTP test options.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpProtocolConfig {
+    pub method: String,
+    /// Headers to add to every request
+    pub headers: Vec<(String, String)>,
+    /// Body of every request. A plugin makes its own.
+    pub body: Option<RequestBody>,
+    /// Status codes >= this threshold count as errors in metrics.
+    /// Set to 0 to only count transport errors.
+    /// Default: 400 (all 4xx and 5xx are errors).
+    pub error_threshold: u16,
+    /// HTTP version selection for load traffic.
+    /// Controls ALPN negotiation and hyper client HTTP/2 settings.
+    pub http_version: HttpVersion,
+    /// Limit on opening a connection: name resolution, TCP connect and
+    /// TLS handshake together. The request timeout applies as well.
+    #[serde(with = "parse::duration")]
+    pub connect_timeout: Duration,
+    pub connections: ConnectionConfig,
+    /// Which addresses of a target to connect to, and in which order.
+    /// When unset, all of them, in the order of the resolver.
+    #[serde(deserialize_with = "without_values::dns_mode")]
+    pub dns_mode: Option<DnsMode>,
+    /// TLS configuration for load traffic connections to the target.
+    /// When set, all HTTPS connections use the specified client certs,
+    /// verification settings, SNI, and cipher preferences.
+    #[serde(deserialize_with = "without_values::tls_client")]
+    pub tls_client: Option<TlsClientConfig>,
+    /// Bandwidth limit in bits per second for modem speed simulation.
+    /// When set, the HTTP executor throttles TCP reads to this rate and tunes
+    /// per-socket receive buffers to create real TCP-level backpressure.
+    /// Example values: 56_000 (56kbps modem), 1_000_000 (1 Mbps), 10_000_000 (10 Mbps).
+    pub bandwidth: Option<u64>,
+    /// Response headers to track value distributions for.
+    /// Each header name listed here will have its response values counted
+    /// per-core and aggregated (e.g., `["X-Cache"]` for cache-hit tracking).
+    pub tracked_response_headers: Vec<String>,
+    /// Enable MD5 body verification. When true, the metrics collector
+    /// computes MD5 of response bodies and compares with the Content-MD5
+    /// header. Mismatches are counted in MetricsSnapshot::md5_mismatches.
+    pub check_md5: bool,
+    /// Response headers to extract as numeric PID signals.
+    /// Each configured header is parsed as f64 per-request, aggregated
+    /// per metrics window, and injected into `MetricsSummary::external_signals`
+    /// for use with `TargetMetric::External { name }`.
+    pub response_signal_headers: Vec<ResponseSignalConfig>,
+    /// Fraction of TCP reads to sample for CPU affinity observation (0.0-1.0).
+    /// When > 0.0, uses io_uring linked SQEs to atomically read SO_INCOMING_CPU.
+    /// Default: 0.0 (disabled).
+    pub health_sample_rate: f64,
+}
+
+impl Default for HttpProtocolConfig {
+    fn default() -> Self {
+        Self {
+            method: "GET".to_string(),
+            headers: Vec::new(),
+            body: None,
+            error_threshold: 400,
+            http_version: HttpVersion::default(),
+            connect_timeout: Duration::from_secs(5),
+            connections: ConnectionConfig::default(),
+            dns_mode: None,
+            tls_client: None,
+            bandwidth: None,
+            tracked_response_headers: Vec::new(),
+            check_md5: false,
+            response_signal_headers: Vec::new(),
+            health_sample_rate: 0.0,
         }
     }
 }
@@ -304,6 +386,7 @@ pub struct TcpProtocolConfig {
     /// Server-side error injection rate per 10,000 requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_rate: Option<u32>,
+    pub connections: ConnectionConfig,
 }
 
 /// Agents of releases without this limit accept tests that do not change it.
@@ -327,6 +410,7 @@ impl Default for TcpProtocolConfig {
             max_response_bytes: default_max_response_bytes(),
             latency_us: None,
             error_rate: None,
+            connections: ConnectionConfig::default(),
         }
     }
 }
@@ -444,6 +528,7 @@ pub struct RedisProtocolConfig {
     pub command: String,
     /// Arguments sent when no plugin is configured.
     pub args: Vec<String>,
+    pub connections: ConnectionConfig,
 }
 
 impl std::fmt::Debug for RedisProtocolConfig {
@@ -453,12 +538,14 @@ impl std::fmt::Debug for RedisProtocolConfig {
             db,
             command,
             args,
+            connections,
         } = self;
         f.debug_struct("RedisProtocolConfig")
             .field("password", &password.as_ref().map(|_| "[redacted]"))
             .field("db", db)
             .field("command", command)
             .field("args", args)
+            .field("connections", connections)
             .finish()
     }
 }
@@ -470,6 +557,7 @@ impl Default for RedisProtocolConfig {
             db: None,
             command: "PING".into(),
             args: Vec::new(),
+            connections: ConnectionConfig::default(),
         }
     }
 }
@@ -567,13 +655,6 @@ pub enum HttpVersion {
 }
 
 impl TestConfig {
-    /// The protocol this configuration runs, as declared by `protocol`.
-    pub fn protocol_kind(&self) -> Protocol {
-        self.protocol
-            .as_ref()
-            .map_or(Protocol::Http, ProtocolConfig::kind)
-    }
-
     /// Get the initial RPS from the rate config.
     pub fn initial_rps(&self) -> f64 {
         self.rate.initial_rps()
@@ -616,15 +697,16 @@ impl TestConfig {
     /// Limit on a whole request: what was configured, or else the default of the
     /// protocol.
     pub fn request_timeout(&self) -> Duration {
-        let default = || self.protocol_kind().facts().default_request_timeout;
+        let default = || self.protocol.kind().facts().default_request_timeout;
         self.timeout.unwrap_or_else(default)
     }
 
     /// Limit on connections per core and target, 0 if there is none: what was
     /// configured, or else the default of the protocol.
     pub fn max_connections(&self) -> usize {
-        let default = self.protocol_kind().facts().default_max_connections;
-        let configured = self.connections.max_connections;
+        let default = self.protocol.kind().facts().default_max_connections;
+        let connections = self.protocol.connections();
+        let configured = connections.and_then(|c| c.max_connections);
         configured.or(default).unwrap_or(0)
     }
 
@@ -656,16 +738,11 @@ impl TestConfig {
         let Self {
             targets,
             external_metrics,
-            tls_client,
             protocol,
-            connections,
 
             // Often what makes a test understandable later.
-            headers: _,
-            body: _,
             plugin: _,
             // Not for secrets.
-            method: _,
             duration: _,
             rate: _,
             scheduler: _,
@@ -673,48 +750,55 @@ impl TestConfig {
             timeout: _,
             max_in_flight: _,
             control_interval: _,
-            error_threshold: _,
-            bandwidth: _,
             warmup: _,
             max_requests: _,
             max_errors: _,
             max_refused: _,
+            max_bytes: _,
             drain_timeout: _,
             spin: _,
-            http_version: _,
-            max_bytes: _,
-            tracked_response_headers: _,
-            check_md5: _,
-            response_signal_headers: _,
             event_log: _,
-            health_sample_rate: _,
             control_trace: _,
             criteria: _,
         } = self;
         let mut secrets = Vec::new();
-        if let Some(tls) = tls_client {
-            secrets.extend(tls.private_keys(NOT_STORED));
-        }
         match protocol {
-            Some(ProtocolConfig::Redis(redis)) => {
+            ProtocolConfig::Http(http) => {
+                let HttpProtocolConfig {
+                    tls_client,
+
+                    // As above.
+                    headers: _,
+                    body: _,
+                    // Not for secrets.
+                    method: _,
+                    error_threshold: _,
+                    http_version: _,
+                    connect_timeout: _,
+                    connections: _,
+                    dns_mode: _,
+                    bandwidth: _,
+                    tracked_response_headers: _,
+                    check_md5: _,
+                    response_signal_headers: _,
+                    health_sample_rate: _,
+                } = http;
+                if let Some(tls) = tls_client {
+                    secrets.extend(tls.private_keys(NOT_STORED));
+                }
+            }
+            ProtocolConfig::Redis(redis) => {
                 let RedisProtocolConfig {
                     password,
                     db: _,
                     command: _,
                     args: _,
+                    connections: _,
                 } = redis;
                 secrets.extend(password);
             }
-            None
-            | Some(ProtocolConfig::Tcp(_) | ProtocolConfig::Udp(_) | ProtocolConfig::Dns(_)) => {}
+            ProtocolConfig::Tcp(_) | ProtocolConfig::Udp(_) | ProtocolConfig::Dns(_) => {}
         }
-        let ConnectionConfig {
-            max_connections: _,
-            connect_timeout: _,
-            connection_policy: _,
-            dns_mode: _,
-            tcp_fast_open: _,
-        } = connections;
         let metrics_url = external_metrics
             .iter_mut()
             .map(|MetricsSource { url, field: _ }| url);
@@ -769,16 +853,8 @@ impl TestConfig {
 mod defaults {
     use super::{Duration, TestConfig};
 
-    pub fn method() -> String {
-        TestConfig::default().method
-    }
-
     pub fn control_interval() -> Duration {
         TestConfig::default().control_interval
-    }
-
-    pub fn error_threshold() -> u16 {
-        TestConfig::default().error_threshold
     }
 }
 
@@ -786,38 +862,26 @@ impl Default for TestConfig {
     fn default() -> Self {
         Self {
             targets: vec!["http://localhost:8080".to_string()],
-            method: "GET".to_string(),
             duration: Duration::from_secs(10),
             rate: RateConfig::Static {
                 rps: RateConfig::DEFAULT_RPS,
             },
             scheduler: SchedulerConfig::default(),
-            headers: Vec::new(),
-            body: None,
             cores: 0,
             timeout: None,
             max_in_flight: InFlightCap::default(),
-            connections: ConnectionConfig::default(),
             control_interval: POLICY_TICK,
-            error_threshold: 400,
             external_metrics: None,
-            bandwidth: None,
             warmup: None,
             max_requests: None,
             max_errors: None,
             max_refused: None,
+            max_bytes: None,
             drain_timeout: None,
             spin: true,
             plugin: None,
-            protocol: None,
-            http_version: HttpVersion::default(),
-            tls_client: None,
-            max_bytes: None,
-            tracked_response_headers: Vec::new(),
-            check_md5: false,
-            response_signal_headers: Vec::new(),
+            protocol: ProtocolConfig::default(),
             event_log: None,
-            health_sample_rate: 0.0,
             control_trace: None,
             criteria: Vec::new(),
         }
@@ -908,8 +972,8 @@ pub enum TargetMetric {
     },
 }
 
-/// Connection pool settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// How connections are used, for the protocols that have any.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConnectionConfig {
     /// Maximum concurrent connections per core and target. Requests beyond it
@@ -918,16 +982,8 @@ pub struct ConnectionConfig {
     /// [`TestConfig::max_connections`]. For TCP and Redis, all targets together
     /// are also limited to the core's share of half the open files limit.
     pub max_connections: Option<usize>,
-    /// Limit on opening an HTTP connection: name resolution, TCP connect and
-    /// TLS handshake together. The request timeout applies as well.
-    #[serde(with = "parse::duration")]
-    pub connect_timeout: Duration,
     /// Connection lifecycle policy
     pub connection_policy: ConnectionPolicy,
-    /// Which addresses of an HTTP target to connect to, and in which order.
-    /// When unset, all of them, in the order of the resolver.
-    #[serde(deserialize_with = "without_values::dns_mode")]
-    pub dns_mode: Option<DnsMode>,
     /// Open TCP connections with TCP Fast Open (RFC 7413): the first request
     /// leaves together with the SYN, if the server has handed out a cookie
     /// before. Says nothing about connections that are used again.
@@ -1026,16 +1082,14 @@ impl Default for ConnectionConfig {
     fn default() -> Self {
         Self {
             max_connections: None,
-            connect_timeout: Duration::from_secs(5),
             connection_policy: ConnectionPolicy::KeepAlive,
-            dns_mode: None,
             tcp_fast_open: false,
         }
     }
 }
 
 /// DNS resolution preference for target hostname lookup.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DnsMode {
     /// IPv4 only (A records).
     V4,
@@ -1068,7 +1122,7 @@ impl std::str::FromStr for DnsMode {
 /// HTTP/1.1 connections are closed by sending `Connection: close` with the last
 /// request. Over HTTP/2, which has no such header, the client closes the connection itself
 /// once the response is complete.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ConnectionPolicy {
     /// Always reuse connections via HTTP keep-alive.
@@ -1117,7 +1171,7 @@ pub enum ConnectionPolicy {
 /// Certificates and keys are given as the path of a PEM file or as the PEM
 /// text itself. The text travels with the test to agents; a path has to exist
 /// on each of them.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsClientConfig {
     /// Client certificate (leaf + optional chain).
@@ -1316,7 +1370,7 @@ impl std::fmt::Debug for TlsClientConfig {
 /// The value is parsed as f64 per-request and aggregated per metrics window.
 /// The aggregated value is injected into `MetricsSummary::external_signals`
 /// and can be the metric of a constraint through [`ExternalMetricRef`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResponseSignalConfig {
     /// Response header name to extract (case-insensitive match).
@@ -1338,7 +1392,7 @@ impl ResponseSignalConfig {
 }
 
 /// How to aggregate per-request numeric values across a metrics window.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Copy, Default, Serialize, Deserialize)]
 pub enum SignalAggregation {
     /// Arithmetic mean of all values in the window.
     #[default]
@@ -2053,9 +2107,11 @@ mod tests {
     fn errors_about_tls_settings_do_not_repeat_values() {
         let read = |tls: serde_json::Value, dns_mode: serde_json::Value| {
             let mut json = serde_json::to_value(TestConfig::default()).unwrap();
-            json["tls_client"] = tls;
-            json["connections"]["dns_mode"] = dns_mode;
-            serde_json::from_str::<TestConfig>(&json.to_string()).map_err(|e| e.to_string())
+            json["protocol"]["tls_client"] = tls;
+            json["protocol"]["dns_mode"] = dns_mode;
+            let test = serde_json::from_str::<TestConfig>(&json.to_string());
+            test.map(|test| test.protocol.http().unwrap().tls_client.clone())
+                .map_err(|e| e.to_string())
         };
         let null = serde_json::Value::Null;
         let key = "MIIEvQIBADANBgkqhkiG9w0B";
@@ -2086,13 +2142,39 @@ mod tests {
                 "{error}"
             );
         }
-        assert!(read(null.clone(), "V6".into())
-            .unwrap()
-            .tls_client
-            .is_none());
+        assert!(read(null.clone(), "V6".into()).unwrap().is_none());
         let tls = serde_json::json!({"cipher_list": "a", "verify_server": false});
-        let config = read(tls, null).unwrap();
-        assert!(matches!(config.tls_client, Some(tls) if !tls.verify_server));
+        let tls = read(tls, null).unwrap();
+        assert!(matches!(tls, Some(tls) if !tls.verify_server));
+    }
+
+    #[test]
+    fn errors_about_options_of_a_protocol_name_the_option() {
+        for (json, expected) in [
+            (
+                r#"{"headers": [["a", "b"], "c"], "type": "Http"}"#,
+                "headers[1]: invalid type",
+            ),
+            (
+                r#"{"type": "Http", "connections": {"max_connections": -1}}"#,
+                "connections.max_connections: invalid value",
+            ),
+            (
+                r#"{"type": "Udp", "loss_timeout": "soon"}"#,
+                "loss_timeout: ",
+            ),
+            (
+                r#"{"type": "Http", "method": "GET", "method": "PUT"}"#,
+                "duplicate field `method`",
+            ),
+            (
+                r#"{"type": "Udp", "method": "GET"}"#,
+                "method: unknown field",
+            ),
+        ] {
+            let error = serde_json::from_str::<ProtocolConfig>(json).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     #[test]
@@ -2151,20 +2233,20 @@ mod tests {
     /// Also in a configuration that was not made from arguments.
     #[test]
     fn the_default_request_timeout_depends_on_the_protocol() {
-        let timeout = |protocol: Option<ProtocolConfig>, explicit: Option<&str>| {
+        let timeout = |protocol: ProtocolConfig, explicit: Option<&str>| {
             let mut config = serde_json::to_value(TestConfig::default()).unwrap();
             config["protocol"] = serde_json::to_value(protocol).unwrap();
             config["timeout"] = explicit.into();
             let config: TestConfig = serde_json::from_value(config).unwrap();
             config.request_timeout().as_secs()
         };
-        let udp = || Some(ProtocolConfig::Udp(Default::default()));
+        let udp = || ProtocolConfig::Udp(Default::default());
         for (protocol, seconds) in [
-            (None, 30),
-            (Some(ProtocolConfig::Tcp(Default::default())), 30),
-            (Some(ProtocolConfig::Redis(Default::default())), 30),
+            (ProtocolConfig::default(), 30),
+            (ProtocolConfig::Tcp(Default::default()), 30),
+            (ProtocolConfig::Redis(Default::default()), 30),
             (udp(), 5),
-            (Some(ProtocolConfig::Dns(Default::default())), 5),
+            (ProtocolConfig::Dns(Default::default()), 5),
         ] {
             assert_eq!(timeout(protocol, None), seconds);
         }

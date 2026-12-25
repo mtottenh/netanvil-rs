@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{EventLogOutput, TlsClientConfig};
+use crate::config::{EventLogOutput, HttpProtocolConfig, ProtocolConfig, TlsClientConfig};
 use crate::{NetAnvilError, Result, TestConfig};
 
 /// What the operator allows in submitted tests.
@@ -69,22 +69,12 @@ impl SubmissionPolicy {
             external_metrics,
             event_log,
             control_trace,
-            tls_client,
+            protocol,
 
             // Where the requests go is up to the submitter.
             targets: _,
-            // Sent as they are.
-            method: _,
-            headers: _,
-            body: _,
-            // What to send, and numbers and switches for sending it. None is a
-            // name of something on this machine.
-            protocol: _,
             // The code itself. What it may do is up to the plugin runtime.
             plugin: _,
-            // Names that are looked up in responses.
-            tracked_response_headers: _,
-            response_signal_headers: _,
             // Numbers and switches.
             duration: _,
             rate: _,
@@ -92,20 +82,14 @@ impl SubmissionPolicy {
             cores: _,
             timeout: _,
             max_in_flight: _,
-            connections: _,
             control_interval: _,
-            error_threshold: _,
-            bandwidth: _,
             warmup: _,
             max_requests: _,
             max_errors: _,
             max_refused: _,
             drain_timeout: _,
             spin: _,
-            http_version: _,
             max_bytes: _,
-            check_md5: _,
-            health_sample_rate: _,
             criteria,
         } = config;
 
@@ -142,21 +126,15 @@ impl SubmissionPolicy {
                 false => check_name("event_log.output_dir", output_dir)?,
             }
         }
-        if let Some(TlsClientConfig {
-            client_cert,
-            client_key,
-            ca_cert,
-            verify_server: _,
-            sni_override: _,
-            cipher_list: _,
-            disable_session_resumption: _,
-        }) = tls_client
-        {
-            check_pem("tls_client.client_cert", client_cert)?;
-            check_pem("tls_client.client_key", client_key)?;
-            check_pem("tls_client.ca_cert", ca_cert)?;
+        match protocol {
+            ProtocolConfig::Http(http) => check_http(http),
+            // What to send, and numbers and switches for sending it. None is a
+            // name of something on this machine.
+            ProtocolConfig::Tcp(_)
+            | ProtocolConfig::Udp(_)
+            | ProtocolConfig::Dns(_)
+            | ProtocolConfig::Redis(_) => Ok(()),
         }
-        Ok(())
     }
 
     /// Create the files that a checked test is about to write, and put their
@@ -250,6 +228,45 @@ fn created_path(
         )),
         (Err(e), _) => refuse(format!("{field}: cannot create {name:?}: {e}")),
     }
+}
+
+/// The only options of a protocol that can name files.
+fn check_http(http: &HttpProtocolConfig) -> Result<()> {
+    let HttpProtocolConfig {
+        tls_client,
+
+        // Sent as they are.
+        method: _,
+        headers: _,
+        body: _,
+        // Names that are looked up in responses.
+        tracked_response_headers: _,
+        response_signal_headers: _,
+        // Numbers and switches.
+        error_threshold: _,
+        http_version: _,
+        connect_timeout: _,
+        connections: _,
+        dns_mode: _,
+        bandwidth: _,
+        check_md5: _,
+        health_sample_rate: _,
+    } = http;
+    let Some(tls) = tls_client else {
+        return Ok(());
+    };
+    let TlsClientConfig {
+        client_cert,
+        client_key,
+        ca_cert,
+        verify_server: _,
+        sni_override: _,
+        cipher_list: _,
+        disable_session_resumption: _,
+    } = tls;
+    check_pem("tls_client.client_cert", client_cert)?;
+    check_pem("tls_client.client_key", client_key)?;
+    check_pem("tls_client.ca_cert", ca_cert)
 }
 
 /// Certificates and keys have to be part of the test.
@@ -406,7 +423,10 @@ mod tests {
                 let mut tls = TlsClientConfig::default();
                 set(&mut tls, source.into());
                 TestConfig {
-                    tls_client: Some(tls),
+                    protocol: ProtocolConfig::Http(HttpProtocolConfig {
+                        tls_client: Some(tls),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }
             };

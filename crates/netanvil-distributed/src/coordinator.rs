@@ -412,6 +412,8 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             trace_file.start();
             Ok(controller)
         };
+        let http = config.protocol.http();
+        let response_signals = http.map(|http| http.response_signal_headers.clone());
         Self {
             client: Rc::new(client),
             addrs,
@@ -428,7 +430,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             limits: Limits::from_config(&config),
             incomplete_start: false,
             straggler_grace: STRAGGLER_GRACE,
-            windows: NodeWindows::new(config.response_signal_headers.clone()),
+            windows: NodeWindows::new(response_signals.unwrap_or_default()),
             latest_window: None,
             signal_source: None,
             pushed_signals: Default::default(),

@@ -773,7 +773,11 @@ implementations (generator, transformer, executor) in its own crate:
 The protocol is selected by the URL scheme, and a target with an unknown scheme is
 refused. The schemes, the default timeout and whether there are connections are the
 facts of a protocol, `Protocol::facts()` in `netanvil_types::kinds`. The parser,
-validation, help and error messages all use them. `PluginType::facts()` does the
+validation, help and error messages all use them. An option that only has an effect on
+one protocol is in `ProtocolConfig`, in the section of that protocol: `method` in that of
+HTTP, for example, and `connections` in those of HTTP, TCP and Redis. So a test cannot
+even say that a UDP request has a method. `TestConfig` itself has what all protocols
+have in common. `PluginType::facts()` does the
 same for the languages of plugins. `netanvil-runner` is the only place that chooses the
 generator, transformer and executor for a `TestConfig`. The CLI's `test`
 command and the agent both call it, so a configuration runs the same way in
@@ -783,7 +787,7 @@ returned to the caller.
 
 ### TCP Fast Open
 
-`connections.tcp_fast_open` is an option of the connection, not of the request.
+`tcp_fast_open` is an option of the connection, not of the request.
 `ConnectOptions` in `netanvil-net` sets `TCP_FASTOPEN_CONNECT` on the sockets of
 HTTP, TCP and Redis. If the kernel has a cookie of the server, connecting then
 returns at once, and the first write sends the SYN with the data. hyper, rustls and
@@ -1401,10 +1405,10 @@ which does not compile if one is added without a decision.
 |-------|-------------|-------------|
 | `event_log.output_dir` | Name of a new directory in `--artifact-dir`; refused without that flag | Only a name; the agents create it |
 | `control_trace` | Name of a new file in `--artifact-dir`, likewise. Removed at the end if the test made no decision, as one that is shorter than the control interval | The same |
-| `tls_client.client_cert`, `client_key`, `ca_cert` | PEM text only, no paths. Not repeated in answers and logs | The same. Private keys are not stored |
+| `protocol.tls_client`: `client_cert`, `client_key`, `ca_cert` | PEM text only, no paths. Not repeated in answers and logs | The same. Private keys are not stored |
 | `external_metrics` | `http` without a user name, polled by the agent | `http` or `https`, polled by the leader |
 | `plugin.source` | The code itself, never a path | Passed on |
-| `targets`, `method`, `headers`, `body`, `protocol` | Sent to the target, never opened as a file | Passed on |
+| `targets`, `protocol` | Sent to the target, never opened as a file | Passed on |
 | everything else | Numbers, switches and names of headers and signals | Passed on |
 
 Fields that do not exist are errors.
@@ -1709,9 +1713,10 @@ JSON of POST /test/start  ──────────────┘       �
 - `TestConfig::default()` is the only place for defaults. The arguments take theirs
   from there, and so does JSON for fields that are missing. Only `targets`,
   `duration` and `rate` have to be given.
-- `netanvil_types::old_format` reads the tests that releases up to 0.1.36 have stored.
-  Nothing else knows the old names. In a stored file, `spec` means the old format, and `config`
-  the current one. Files are only written again when a test ends, or to remove a secret.
+- `netanvil_types::old_format` reads the tests that releases up to 0.1.36 have stored,
+  and those of versions built from source after them. Nothing else knows the old names and
+  places. In a stored file, `spec` means the format of the releases, and `config` a later
+  one. Files are only written again when a test ends, or to remove a secret.
 - `TestArgs` in the CLI is the only definition of arguments that describe a test.
   Both commands include it. What else they have is about where to run the test
   and how to report it. Files are read here, because neither the leader daemon

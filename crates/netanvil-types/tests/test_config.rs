@@ -45,24 +45,43 @@ fn unknown_fields_are_errors() {
         redis[field] = "example".into();
         redis
     };
+    let http = |field: &str, value: serde_json::Value| {
+        let mut http = serde_json::json!({"type": "Http"});
+        http[field] = value;
+        http
+    };
+    let base46 = http("body", serde_json::json!({"base46": "x"}));
     parse("max_requests", 1.into()).unwrap();
     parse("protocol", redis("password")).unwrap();
     parse("scheduler", serde_json::json!({"Poisson": {"seed": 1}})).unwrap();
     for (field, value) in [
         ("max_request", 1.into()),
-        ("tls_client", serde_json::json!({"client_kye": "x"})),
-        ("body", serde_json::json!({"base46": "x"})),
+        // Once it was there.
+        ("method", "PUT".into()),
+        ("protocol", http("methud", "PUT".into())),
+        (
+            "protocol",
+            http("tls_client", serde_json::json!({"client_kye": "x"})),
+        ),
+        (
+            "protocol",
+            http("connections", serde_json::json!({"max_connection": 1})),
+        ),
+        ("protocol", base46.clone()),
         ("protocol", redis("pasword")),
         ("scheduler", serde_json::json!({"Poisson": {"sed": 1}})),
         (
-            "response_signal_headers",
-            serde_json::json!([{"header": "x", "name": "y"}]),
+            "protocol",
+            http(
+                "response_signal_headers",
+                serde_json::json!([{"header": "x", "name": "y"}]),
+            ),
         ),
     ] {
-        let error = parse(field, value).unwrap_err();
-        let expected = match field {
-            "body" => "expected a string, or an object with only `base64`",
-            _ => "unknown field",
+        let error = parse(field, value.clone()).unwrap_err();
+        let expected = match value == base46 {
+            true => "expected a string, or an object with only `base64`",
+            false => "unknown field",
         };
         assert!(error.contains(expected), "{field}: {error}");
     }
@@ -77,11 +96,12 @@ fn stored_tests_have_no_secrets() {
         }
         serde_json::from_value::<TestConfig>(config).unwrap()
     };
+    let http = |tls_client: Value| json!({"protocol": {"type": "Http", "tls_client": tls_client}});
     let key = "-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n";
     for extra in [
-        serde_json::json!({"tls_client": {"client_cert": "public", "client_key": key}}),
-        serde_json::json!({"tls_client": {"client_cert": format!("public\n{key}")}}),
-        serde_json::json!({"tls_client": {"ca_cert": key}}),
+        http(serde_json::json!({"client_cert": "public", "client_key": key})),
+        http(serde_json::json!({"client_cert": format!("public\n{key}")})),
+        http(serde_json::json!({"ca_cert": key})),
         serde_json::json!({"protocol": {"type": "Redis", "password": "c2VjcmV0"}}),
         serde_json::json!({"external_metrics": {"url": "http://me:c2VjcmV0@a/", "field": "x"}}),
         serde_json::json!({"targets": ["redis://a:1", "redis://:c2VjcmV0@b:1"]}),
@@ -103,7 +123,7 @@ fn stored_tests_have_no_secrets() {
     }
 
     for extra in [
-        serde_json::json!({"tls_client": {"ca_cert": "public"}}),
+        http(serde_json::json!({"ca_cert": "public"})),
         serde_json::json!({"protocol": {"type": "Redis"}}),
         serde_json::json!({"external_metrics": {"url": "http://a/", "field": "x"}}),
         serde_json::json!({"targets": ["http://a/@me", "http://a?to=me@b"]}),
@@ -134,7 +154,8 @@ fn missing_fields_have_the_defaults_of_the_configuration() {
 
     // Also inside of the parts.
     for (part, given) in [
-        ("connections", json!({})),
+        ("protocol", json!({"type": "Http"})),
+        ("protocol", json!({"type": "Http", "connections": {}})),
         ("protocol", json!({"type": "Tcp"})),
         ("protocol", json!({"type": "Udp"})),
         ("protocol", json!({"type": "Dns"})),
@@ -143,15 +164,12 @@ fn missing_fields_have_the_defaults_of_the_configuration() {
         read(json!({ part: given })).unwrap_or_else(|e| panic!("{part} {given}: {e}"));
     }
     let protocol = read(json!({"protocol": {"type": "Udp"}})).unwrap().protocol;
-    assert_eq!(protocol, Some(ProtocolConfig::Udp(Default::default())));
-    let connections = read(json!({"connections": {"max_connections": 3}}))
-        .unwrap()
-        .connections;
-    assert_eq!(connections.max_connections, Some(3));
-    assert_eq!(
-        connections.connect_timeout,
-        TestConfig::default().connections.connect_timeout
-    );
+    assert_eq!(protocol, ProtocolConfig::Udp(Default::default()));
+    let http = json!({"type": "Http", "connections": {"max_connections": 3}});
+    let protocol = read(json!({ "protocol": http })).unwrap().protocol;
+    let mut expected = ProtocolConfig::default();
+    expected.connections_mut().unwrap().max_connections = Some(3);
+    assert_eq!(protocol, expected);
 }
 
 /// In both directions, and nowhere as a number or an object.
@@ -159,8 +177,7 @@ fn missing_fields_have_the_defaults_of_the_configuration() {
 fn durations_are_text_everywhere() {
     let test = json!({
         "duration": "90s", "control_interval": "1.5s", "warmup": "5s", "drain_timeout": "0s",
-        "timeout": "0.25s", "connections": {"connect_timeout": "7s"},
-        "protocol": {"type": "Udp", "loss_timeout": "3s"},
+        "timeout": "0.25s", "protocol": {"type": "Http", "connect_timeout": "7s"},
         "plugin": {"plugin_type": "Lua", "source": "",
                    "limits": {"load_timeout": "2s", "call_timeout": "0.02s", "memory_mb": 64}},
         "rate": {
@@ -188,6 +205,11 @@ fn durations_are_text_everywhere() {
         }
     }
     compare(&test, &written);
+    let udp = json!({"protocol": {"type": "Udp", "loss_timeout": "3s"}});
+    compare(
+        &udp,
+        &serde_json::to_value(read(udp.clone()).unwrap()).unwrap(),
+    );
 
     let steps = json!({"type": "Step", "steps": [["0s", 5.0], ["9.000000001s", 6.0]]});
     let config = read(json!({"rate": steps})).unwrap();

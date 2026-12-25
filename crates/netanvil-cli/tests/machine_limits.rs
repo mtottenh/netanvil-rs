@@ -13,7 +13,9 @@ use clients::https;
 use netanvil_certs::testing::machine;
 use netanvil_serve::Kind;
 use netanvil_test_servers::recording;
-use netanvil_types::{ConnectionConfig, ConnectionPolicy, RateConfig, TestConfig};
+use netanvil_types::{
+    ConnectionConfig, ConnectionPolicy, HttpProtocolConfig, ProtocolConfig, RateConfig, TestConfig,
+};
 use serde_json::Value;
 
 /// Every test has a spinning timer thread at real-time priority. If there are few
@@ -237,10 +239,13 @@ fn an_agent_tells_whoever_starts_a_test_by_hand() {
             drain_timeout: Some(Duration::from_secs(1)),
             rate: RateConfig::Static { rps: 200.0 },
             cores: workers,
-            connections: ConnectionConfig {
-                connection_policy: ConnectionPolicy::NoReuse,
+            protocol: ProtocolConfig::Http(HttpProtocolConfig {
+                connections: ConnectionConfig {
+                    connection_policy: ConnectionPolicy::NoReuse,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
+            }),
             ..Default::default()
         };
         let url = format!("https://{}/test/start", agent.addr);

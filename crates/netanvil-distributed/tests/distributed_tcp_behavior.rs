@@ -53,16 +53,15 @@ fn make_tcp_test_config(
         duration: Duration::from_secs(duration_secs),
         rate: RateConfig::Static { rps },
         cores: 1,
-        error_threshold: 0,
         timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
-        protocol: Some(ProtocolConfig::Tcp(TcpProtocolConfig {
+        protocol: ProtocolConfig::Tcp(TcpProtocolConfig {
             mode: TcpTestMode::RR,
             payload: b"PING".to_vec(),
             request_size: netanvil_types::ValueDistribution::Fixed(4),
             response_size: netanvil_types::ValueDistribution::Fixed(4),
             ..Default::default()
-        })),
+        }),
         ..Default::default()
     }
 }
@@ -128,13 +127,12 @@ fn distributed_udp_test_with_two_agents() {
         duration: Duration::from_secs(8),
         rate: RateConfig::Static { rps: 80.0 },
         cores: 1,
-        error_threshold: 0,
         timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
-        protocol: Some(ProtocolConfig::Udp(UdpProtocolConfig {
+        protocol: ProtocolConfig::Udp(UdpProtocolConfig {
             payload: b"HELLO".to_vec(),
             ..Default::default()
-        })),
+        }),
         ..Default::default()
     };
 

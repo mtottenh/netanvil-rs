@@ -4,7 +4,10 @@ use netanvil_core::GenericTestBuilder;
 use netanvil_dns::{
     DnsExecutor, DnsNoopTransformer, DnsQueryType, DnsRequestSpec, SimpleDnsGenerator,
 };
-use netanvil_types::{RateConfig, RequestGenerator, RequestTransformer, TestConfig};
+use netanvil_types::{
+    HttpProtocolConfig, ProtocolConfig, RateConfig, RequestGenerator, RequestTransformer,
+    TestConfig,
+};
 
 #[test]
 fn test_dns_query_a_record() {
@@ -17,7 +20,10 @@ fn test_dns_query_a_record() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
         cores: 1,
-        error_threshold: 0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -62,7 +68,10 @@ fn test_dns_multiple_domains() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 100.0 },
         cores: 1,
-        error_threshold: 0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -99,7 +108,10 @@ fn test_dns_no_server_timeout() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 10.0 },
         cores: 1,
-        error_threshold: 0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -151,7 +163,10 @@ fn test_dns_lua_plugin() {
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
         cores: 1,
-        error_threshold: 0,
+        protocol: ProtocolConfig::Http(HttpProtocolConfig {
+            error_threshold: 0,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 

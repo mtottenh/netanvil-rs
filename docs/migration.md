@@ -349,24 +349,51 @@ thing. Now a field has the name of its option everywhere, and durations are text
 | `POST /tests` before | `POST /test/start` before | Now, in both |
 |---|---|---|
 | `num_cores` | `num_cores` | `cores` |
-| `error_status_threshold` | `error_status_threshold` | `error_threshold` |
+| `error_status_threshold` | `error_status_threshold` | `protocol.error_threshold` |
 | `autostop_threshold` | `autostop_threshold` | `max_errors` |
 | | `refusestop_threshold` | `max_refused` |
 | | `target_bytes` | `max_bytes` |
 | | `warmup_duration` | `warmup` |
-| | `bandwidth_limit_bps` | `bandwidth` |
-| | `md5_check_enabled` | `check_md5` |
+| | `bandwidth_limit_bps` | `protocol.bandwidth` |
+| | `md5_check_enabled` | `protocol.check_md5` |
 | | `"graceful_shutdown": false` | `"drain_timeout": "0s"` |
 | `timeout` | `connections.request_timeout` | `timeout` |
 | | `connections.max_in_flight_per_core` | `max_in_flight` |
-| | `connections.max_connections_per_core` | `connections.max_connections` |
-| `connection_policy` | `connections.connection_policy` | `connections.connection_policy` |
+| | `connections.max_connections_per_core` | `protocol.connections.max_connections` |
+| `connection_policy` | `connections.connection_policy` | `protocol.connections.connection_policy` |
+| | `connections.connect_timeout`, `connections.dns_mode` | `protocol.connect_timeout`, `protocol.dns_mode` |
+| `method`, `headers`, `http_version` | the same, and `tls_client`, `tracked_response_headers`, `response_signal_headers`, `health_sample_rate` | the same names in `protocol` |
+| `"protocol": null` for HTTP | the same | `"protocol": {"type": "Http"}`, or leave it out |
 | `"external_metrics_url": "http://a/load", "external_metrics_field": "cpu"` | the same | `"external_metrics": {"url": "http://a/load", "field": "cpu"}` |
 | `"duration": "30s"` | `"duration": {"secs": 30, "nanos": 0}` | `"duration": "30s"`, and so for all durations |
 | `"gains": {"kp": 1, "ki": 1, "kd": 0}` | the same | `"gains": {"kp": 1, "ki_per_s": 1, "kd_s": 0}`, with values in [other units](#gains-of-a-setpoint) |
 | `"tracking_gain": 0.5` | the same | Leave it out. There is no such setting any more |
 | `"rate": {"type": "Static", "rps": 5}` | `"rate": {"Static": {"rps": 5}}` | `"rate": {"type": "Static", "rps": 5}`, also in a file for `--rate-config` |
 
+Options that only have an effect on some protocols are in the section of the protocol,
+`protocol`. This test in the format of `POST /tests` before
+
+```json OldTestConfig
+{"targets": ["http://a/"], "duration": "30s", "rate": {"type": "Static", "rps": 5},
+ "num_cores": 2, "method": "PUT", "connection_policy": "AlwaysNew"}
+```
+
+is now
+
+```json TestConfig
+{"targets": ["http://a/"], "duration": "30s", "rate": {"type": "Static", "rps": 5},
+ "cores": 2,
+ "protocol": {"type": "Http", "method": "PUT",
+              "connections": {"connection_policy": "AlwaysNew"}}}
+```
+
+- The sections of `Http`, `Tcp` and `Redis` have `connections`, with `max_connections`,
+  `connection_policy` and `tcp_fast_open`. UDP and DNS have none.
+- Options that have no effect on the protocol of an old test, such as `method` for
+  `udp://`, are left out of the new one. The error names them if they were not the
+  default.
+- Programs built from source after 0.1.36 already had the names of today, but the
+  options of HTTP and `connections` beside `protocol`. This is refused in the same way.
 - The old format is refused. The error shows the same test in the new one, without what
   may be secret, and `--rate-config` does so too. Where the default has changed, it has
   the old one: `"timeout": "30s"`, which is shorter for UDP and DNS now, and
@@ -375,7 +402,7 @@ thing. Now a field has the name of its option everywhere, and durations are text
 - For an agent, all fields but `targets`, `duration` and `rate` can now be left out.
 - `config` in the answer to `GET /tests/{id}` has the new names as well, and durations
   in their usual form: a test with `"5m"` has `"300s"` there.
-- A leader daemon reads the tests that older releases have stored. It writes a file
+- A leader daemon reads the tests that older versions have stored. It writes a file
   again when its test ends, or to remove a password from it. After that, an older
   release does not find this test any more. Keep a copy of the directory if you may have
   to go back.
@@ -385,7 +412,7 @@ Apart from the names:
 - The errors above also apply to JSON: options that have no effect are refused. That is `tls_client` without an `https://` target or a
   plugin, `control_trace` without an adaptive rate, `method` with a plugin, everything
   that is only for another protocol, such as `method` and `error_threshold` for
-  a `udp://` target, a `connection_policy` for TCP in mode `crr`, and in the section
+  a `udp://` target, for which there is no place any more, a `connection_policy` for TCP in mode `crr`, and in the section
   of the protocol:
   - TCP: `framing` other than `raw` and `expect_response: false` except in mode
     `echo`, `request_size` in `echo` and `maerts`, `response_size` in `echo` and
@@ -499,6 +526,11 @@ These no longer compile:
   of `external_metrics_url` and `external_metrics_field`. `HttpSignalPoller::new` takes
   a `MetricsSource`, in both crates that have one, `HttpSignalPoller::from_config` is
   gone, and `MetricsSource::check_url` replaces `check_metrics_url`.
+- The fields of `TestConfig` that are only for HTTP are in
+  `ProtocolConfig::Http(HttpProtocolConfig { .. })`, and `connections` is in that of
+  each protocol that has some. `TestConfig::protocol` is no `Option` any more, and HTTP is
+  its default. `TestConfig::protocol_kind()` is `protocol.kind()`, and
+  `protocol.http()` has the options of HTTP, if it is one.
 - `HttpRequestSpec::body` is an `Option<Bytes>` instead of an `Option<Vec<u8>>`. Add
   `.into()` to the vector. `SimpleGenerator::with_body` takes the same, and so does
   `generator_factory`, which has the body as a third argument.

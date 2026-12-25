@@ -743,7 +743,7 @@ fn a_test_that_cannot_run_says_why() {
     );
     let unknown_host = TestConfig {
         targets: vec!["udp://no-such-host.invalid:80".into()],
-        protocol: Some(netanvil_types::ProtocolConfig::Udp(Default::default())),
+        protocol: netanvil_types::ProtocolConfig::Udp(Default::default()),
         ..config(&server, 5)
     };
     // Found out while preparing, which the leader does not wait for.

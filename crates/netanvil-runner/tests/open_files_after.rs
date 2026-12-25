@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use netanvil_runner::{run, Hooks};
 use netanvil_test_servers::recording;
-use netanvil_types::{ConnectionConfig, ConnectionPolicy, RateConfig, TestConfig};
+use netanvil_types::{
+    ConnectionConfig, ConnectionPolicy, HttpProtocolConfig, ProtocolConfig, RateConfig, TestConfig,
+};
 
 fn open_files() -> usize {
     std::fs::read_dir("/proc/self/fd").unwrap().count()
@@ -24,10 +26,13 @@ fn finished_http_tests_leave_no_open_files() {
             rate: RateConfig::Static { rps: 100.0 },
             cores: 2,
             control_interval: Duration::from_secs(1),
-            connections: ConnectionConfig {
-                connection_policy,
+            protocol: ProtocolConfig::Http(HttpProtocolConfig {
+                connections: ConnectionConfig {
+                    connection_policy,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
+            }),
             ..Default::default()
         };
         let result = run(config, Hooks::default()).unwrap();

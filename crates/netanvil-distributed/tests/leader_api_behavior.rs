@@ -245,25 +245,34 @@ fn an_error_about_a_submitted_test_names_the_field_and_not_its_value() {
     let (addr, _) = start_server();
     let url = "http://me:c2VjcmV0@a/";
     let source = |url: &str| serde_json::json!({"url": url, "field": "load"});
-    for (field, value) in [
-        (
+    let http = |field: &'static str, value: serde_json::Value| {
+        let protocol = serde_json::json!({"type": "Http", field: value});
+        (field, serde_json::json!({ "protocol": protocol }))
+    };
+    let of_test = |field: &'static str, value: serde_json::Value| {
+        (field, serde_json::json!({ field: value }))
+    };
+    for (field, options) in [
+        http(
             "headers",
             serde_json::json!(["Authorization: \"c2VjcmV0\""]),
         ),
-        ("external_metrics", serde_json::json!([url])),
-        ("body", serde_json::json!({"base46": "c2VjcmV0"})),
-        (
+        of_test("external_metrics", serde_json::json!([url])),
+        http("body", serde_json::json!({"base46": "c2VjcmV0"})),
+        http(
             "headers",
             serde_json::json!([["Authorization: c2VjcmV0", ""]]),
         ),
-        ("targets", serde_json::json!(["htps://a/?key=c2VjcmV0"])),
-        ("response_signal_headers", url.into()),
-        ("external_metrics", serde_json::json!({"url": url})),
-        ("external_metrics", source("file:/me:c2VjcmV0@a/")),
-        ("external_metrics", source("me:c2VjcmV0@a/")),
+        of_test("targets", serde_json::json!(["htps://a/?key=c2VjcmV0"])),
+        http("response_signal_headers", url.into()),
+        of_test("external_metrics", serde_json::json!({"url": url})),
+        of_test("external_metrics", source("file:/me:c2VjcmV0@a/")),
+        of_test("external_metrics", source("me:c2VjcmV0@a/")),
     ] {
         let mut spec: serde_json::Value = serde_json::from_str(&valid_spec_json()).unwrap();
-        spec[field] = value;
+        spec.as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
         let (status, answer) = post(&addr, "/tests", &spec.to_string());
         assert_eq!(status, 400, "{answer}");
         let error = answer["error"].as_str().unwrap();
@@ -294,7 +303,7 @@ fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
     assert!(reason.contains("release 0.1.36 and older"), "{error}");
     let mut new: serde_json::Value = serde_json::from_str(new).unwrap();
     assert_eq!(
-        (&new["cores"], &new["error_threshold"]),
+        (&new["cores"], &new["protocol"]["error_threshold"]),
         (&3.into(), &500.into())
     );
     // What was left out has to be filled in, or it would be sent like this.
@@ -303,7 +312,7 @@ fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
     let error = answer["error"].as_str().unwrap();
     assert!(error.contains("headers has"), "{error}");
     assert!(state.queue.list().is_empty());
-    new["headers"][0][1] = "c2VjcmV0".into();
+    new["protocol"]["headers"][0][1] = "c2VjcmV0".into();
     let (status, answer) = post(&addr, "/tests", &new.to_string());
     assert_eq!(status, 200, "{answer}");
 

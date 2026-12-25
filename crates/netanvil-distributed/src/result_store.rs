@@ -427,6 +427,15 @@ fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
         let config = old_format::read_test(&old)
             .map_err(|_| std::io::Error::other("`spec` is not a test of an older release"))?;
         entry["config"] = serde_json::to_value(config)?;
+    } else if let Some(old) = entry
+        .get("config")
+        .filter(|config| TestConfig::deserialize(*config).is_err())
+    {
+        // The name of today, but written between two releases. If it is not, serde says
+        // what is wrong with it.
+        if let Ok(config) = old_format::read_between_releases(old) {
+            entry["config"] = serde_json::to_value(config)?;
+        }
     }
     let result = entry.get_mut("result").map(Value::take);
     let mut entry: StoredTestEntry = serde_json::from_value(entry)?;
@@ -1251,6 +1260,28 @@ pub(crate) mod tests {
             assert_eq!(again, before, "{name}");
         }
         assert!(with_secret > 0);
+    }
+
+    /// As the code before the options of HTTP were in its section has written them.
+    #[test]
+    fn tests_of_versions_between_releases_are_read() {
+        let written = include_str!("../../netanvil-types/tests/old/69ae842.json");
+        let written: serde_json::Value = serde_json::from_str(written).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t-1.json");
+        let mut stored = serde_json::to_value(entry(1, TestStatus::Completed)).unwrap();
+        for (name, old) in written.as_object().unwrap() {
+            stored["config"] = old.clone();
+            fs::write(&path, stored.to_string()).unwrap();
+            let read = ResultStore::open(dir.path(), 9)
+                .unwrap()
+                .load_entry(&TestId("t-1".into()));
+            let config = old_format::read_test(old).unwrap();
+            let [read, config] =
+                [read.unwrap().config, config].map(|c| serde_json::to_value(c).unwrap());
+            assert_eq!(read, config, "{name}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), stored.to_string());
+        }
     }
 
     /// The log is no place for the values of a test.

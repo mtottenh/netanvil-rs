@@ -173,8 +173,8 @@ agents, a rate that is held applies to them within 3 seconds.
 It never asks. The first one stops the test, waits for the requests in flight, and
 writes the result. The second one does not wait for them any more. The third one ends the
 program without a result. That holds in the view and after *q*. In the view, whoever
-holds the key down has pressed it once. A result of a test that was stopped is incomplete
-and says so, and the exit status is 1.
+holds the key down has pressed it once, but once more after every 2 seconds. A result of a
+test that was stopped is incomplete and says so, and the exit status is 1.
 
 Without *--dashboard*, *test* ends at the first Ctrl-C and writes nothing. *watch* only
 shows a test: there, Ctrl-C leaves the view as *q* does, and the test goes on.

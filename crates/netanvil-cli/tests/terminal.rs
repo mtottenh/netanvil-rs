@@ -129,7 +129,7 @@ fn assert_in_order(text: &str, expected: &[&str]) {
     }
 }
 
-/// Another press of Ctrl-C, after one that was seen. Earlier than this, it would be the
+/// Another press of Ctrl-C, after one that was seen. Earlier than this, it could be the
 /// same one, by somebody who holds the key down.
 fn interrupt_again(terminal: &mut Terminal) {
     std::thread::sleep(Duration::from_millis(800));
@@ -241,6 +241,25 @@ fn ctrl_c_waits_for_the_last_requests_and_again_it_does_not() {
         &terminal.screen.normal(),
         &["interrupted: stopping", "interrupted again", "outstanding"],
     );
+}
+
+/// In an emergency, nobody looks at what the screen says after the first press.
+#[test]
+fn quick_presses_of_ctrl_c_end_a_test_that_would_wait_for_an_hour() {
+    let _alone = alone();
+    let server = recording::http_after(Duration::from_secs(3600));
+    let mut command = view(&server, "--rps 20 --duration 10m --timeout 1h");
+    let mut terminal = Terminal::run(&mut command, SIZE, None, None);
+    terminal.wait_for_text("of 20 requests/s");
+    let begin = Instant::now();
+    while !terminal.has_ended() {
+        assert!(begin.elapsed() < LIMIT, "it goes on");
+        terminal.send(CTRL_C);
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert!(!terminal.end().success());
+    assert!(terminal.is_restored());
+    assert!(terminal.screen.normal().contains("interrupted again"));
 }
 
 /// Whoever leaves the view then must not think that the load goes on.

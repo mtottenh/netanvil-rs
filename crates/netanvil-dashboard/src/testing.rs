@@ -408,7 +408,7 @@ impl Terminal {
         self.child.id() as i32
     }
 
-    fn has_ended(&mut self) -> bool {
+    pub fn has_ended(&mut self) -> bool {
         self.child.try_wait().unwrap().is_some()
     }
 

@@ -86,17 +86,59 @@ pub struct Dashboard {
 const TICK: Duration = Duration::from_millis(250);
 /// Keys that come faster share a picture.
 const BETWEEN_KEYS: Duration = Duration::from_millis(30);
-/// A key that is held down comes again after up to about this time, and then faster.
-const ONE_PRESS: Duration = Duration::from_millis(700);
+/// A key that is held down comes again after up to about this time,
+const FIRST_REPEAT: Duration = Duration::from_millis(700);
+/// and from then on more often than that. Nobody presses a key much faster.
+const REPEAT: Duration = Duration::from_millis(150);
+/// Whoever still holds it down after that long, or hammers on it, means it again.
+const LONG_PRESS: Duration = Duration::from_secs(2);
 
-/// Presses of a key. Whoever holds it down has pressed it once.
+/// Tells apart whether somebody presses a key again or still holds it down. A terminal
+/// sends the same for both.
 #[derive(Default)]
-struct Presses(Option<Instant>);
+struct Presses {
+    /// When it came the last time, whatever that was.
+    last: Option<Instant>,
+    /// When it counted the last time.
+    counted: Option<Instant>,
+    /// It came again after so long that this can be either. If the key is held down, the
+    /// next one follows soon.
+    is_open: bool,
+}
 
 impl Presses {
-    fn is_new(&mut self, now: Instant) -> bool {
-        let last = self.0.replace(now);
-        last.is_none_or(|last| now.saturating_duration_since(last) >= ONE_PRESS)
+    /// The key came. Returns how often that counts, together with [`settle`](Self::settle).
+    fn press(&mut self, now: Instant) -> u32 {
+        let settled = u32::from(self.settle(now));
+        self.is_open = false;
+        let since = |time: Instant| now.saturating_duration_since(time);
+        let counts = match self.last.replace(now).map(since) {
+            Some(gap) if gap < REPEAT => self.counted.is_none_or(|t| since(t) >= LONG_PRESS),
+            Some(gap) if gap < FIRST_REPEAT => {
+                self.is_open = true;
+                false
+            }
+            _ => true,
+        };
+        if counts {
+            self.counted = Some(now);
+        }
+        settled + u32::from(counts)
+    }
+
+    /// When it is known that the last one was a press of its own.
+    fn settles_at(&self) -> Option<Instant> {
+        self.last.filter(|_| self.is_open).map(|last| last + REPEAT)
+    }
+
+    /// Whether that is so by now, and was not before.
+    fn settle(&mut self, now: Instant) -> bool {
+        let is_settled = self.settles_at().is_some_and(|at| at <= now);
+        if is_settled {
+            self.is_open = false;
+            self.counted = self.last;
+        }
+        is_settled
     }
 }
 
@@ -298,8 +340,8 @@ impl<S: Source> View<S> {
                     false => 0,
                 };
                 wanted.push(fd(self.terminal.fd(), libc::POLLIN | more));
-                let settles_at = self.parser.settles_at();
-                Some(self.next_tick.min(settles_at.unwrap_or(self.next_tick)))
+                let settle = [self.parser.settles_at(), self.presses.settles_at()];
+                settle.into_iter().flatten().chain([self.next_tick]).min()
             }
         };
         let now = Instant::now();
@@ -399,11 +441,18 @@ impl<S: Source> View<S> {
             read => self.parser.feed(read, self.app.clock),
         };
         inputs.extend(self.parser.settle(self.app.clock));
+        if self.presses.settle(self.app.clock) {
+            self.ctrl_c();
+        }
         for input in inputs {
             self.is_new = true;
             match input {
                 Input::Paste(text) => self.app.paste(&text),
-                Input::Key(Key::Ctrl('c')) => self.ctrl_c(),
+                Input::Key(Key::Ctrl('c')) => {
+                    for _ in 0..self.presses.press(self.app.clock) {
+                        self.ctrl_c();
+                    }
+                }
                 Input::Key(Key::Ctrl('l')) => self.terminal.forget(),
                 Input::Key(Key::Ctrl('z')) => self.stop(true),
                 Input::Key(Key::Ctrl('\\')) => signals::send(libc::SIGQUIT),
@@ -425,9 +474,6 @@ impl<S: Source> View<S> {
     }
 
     fn ctrl_c(&mut self) {
-        if !self.presses.is_new(self.app.clock) {
-            return;
-        }
         match self.ctrl_c {
             CtrlC::Leave => self.close(),
             // The handler counts, so it can end the process if all else fails.
@@ -468,20 +514,76 @@ impl<S: Source> View<S> {
 mod tests {
     use super::*;
 
+    /// When a key counts that comes at these times, in milliseconds, for somebody who
+    /// waits as [`View::wait`] does.
+    fn counted(times: impl IntoIterator<Item = u64>) -> Vec<u64> {
+        let begin = Instant::now();
+        let (mut presses, mut counted) = (Presses::default(), Vec::new());
+        let ms = |time: Instant| time.duration_since(begin).as_millis() as u64;
+        let settle = |presses: &mut Presses| {
+            let at = presses.settles_at()?;
+            assert!(presses.settle(at) && !presses.settle(at));
+            Some(ms(at))
+        };
+        for time in times {
+            let time = begin + Duration::from_millis(time);
+            if presses.settles_at().is_some_and(|at| at < time) {
+                counted.extend(settle(&mut presses));
+            }
+            counted.extend((0..presses.press(time)).map(|_| ms(time)));
+        }
+        counted.extend(settle(&mut presses));
+        counted
+    }
+
+    /// The usual settings are 0.25 to 0.66 s until it comes again, and then 11 to 33
+    /// times a second.
     #[test]
     fn a_key_that_is_held_down_is_pressed_once() {
+        for first in [250, 375, 500, 660] {
+            for pace in [30, 33, 40, 92] {
+                let held = |time| {
+                    let more = (first..time).step_by(pace);
+                    counted([0].into_iter().chain(more))
+                };
+                for time in [1, first + 100, 1_200, 1_950] {
+                    assert_eq!(held(time), [0], "{first} {pace} {time}");
+                }
+                // Nobody can tell this from two presses.
+                assert_eq!(held(first + 1).len(), 2);
+                // Somebody who does not let go.
+                let long = held(4_200);
+                assert_eq!(long.len(), 3, "{first} {pace}: {long:?}");
+                assert!((2_000..2_100).contains(&long[1]), "{long:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_press_counts_however_fast_they_come() {
+        for pace in [150, 200, 350, 500, 650, 750, 3_000] {
+            let presses = |count: u64| counted((0..count).map(|i| i * pace));
+            for count in 1..5 {
+                let counted = presses(count);
+                assert_eq!(counted.len() as u64, count, "every {pace} ms");
+                // Whoever waits for an answer does not wait for long.
+                let last = counted.last().unwrap();
+                assert!(last - (count - 1) * pace <= 150, "{counted:?}");
+            }
+        }
+        // Nor this from a key that is held down.
+        assert_eq!(counted((0..40).map(|i| i * 100)), [0, 2_000]);
+        // After that one was let go, it counts at once.
+        let again = [0, 500, 530, 560, 1_400, 1_700];
+        assert_eq!(counted(again), [0, 1_400, 1_850]);
+    }
+
+    /// The thread of the view has the lowest priority.
+    #[test]
+    fn presses_count_for_somebody_who_comes_late() {
         let begin = Instant::now();
         let mut presses = Presses::default();
-        let mut new_at = |times: &[u64]| -> Vec<u64> {
-            let is_new = |ms: &&u64| presses.is_new(begin + Duration::from_millis(**ms));
-            times.iter().filter(is_new).copied().collect()
-        };
-        // It comes again after half a second, and then 30 times a second.
-        let held: Vec<_> = [0, 660]
-            .into_iter()
-            .chain((690..3_000).step_by(33))
-            .collect();
-        assert_eq!(new_at(&held), [0]);
-        assert_eq!(new_at(&[3_800, 4_600, 4_700]), [3_800, 4_600]);
+        let mut press = |ms| presses.press(begin + Duration::from_millis(ms));
+        assert_eq!([press(0), press(300), press(1_300)], [1, 0, 2]);
     }
 }

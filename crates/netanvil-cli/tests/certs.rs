@@ -717,7 +717,10 @@ fn an_agent_looks_for_other_keys_in_the_usual_places() {
     };
     let (code, stderr) = run();
     assert_eq!(code, 0, "{stderr}");
-    for name in [".config/netanvil/operator.key"] {
+    for name in [
+        ".config/netanvil/operator.key",
+        ".config/netanvil/old/ca.key",
+    ] {
         let key = machine.path(name);
         fs::create_dir_all(key.parent().unwrap()).unwrap();
         fs::write(&key, "-----BEGIN PRIVATE KEY-----\n").unwrap();

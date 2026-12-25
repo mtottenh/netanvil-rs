@@ -489,7 +489,7 @@ fn more_certificates_do_not_hide_what_is_revoked() {
     let ended: Vec<_> = (2001..2005).map(with_same_key).collect();
     let good: Vec<_> = (3000..3020).map(with_same_key).collect();
     let foreign = CertificateDer::from(ca_below(&root, "foreign", |_| {}).0);
-    let between_too = CertificateDer::from(between.der().clone());
+    let between_too = between.der().clone();
     let agent = cluster.agent();
     let shown = [
         [
@@ -548,10 +548,7 @@ fn cas_with_the_same_name_do_not_revoke_for_each_other() {
     let [first, second] = [(); 2].map(|()| {
         let (ca, key) = ca_below(&root, "same", |_| {});
         cluster.replace_certificates(&ca, &key, &ca.pem());
-        let shown = vec![
-            cluster.machine.own(Kind::Leader),
-            CertificateDer::from(ca.der().clone()),
-        ];
+        let shown = vec![cluster.machine.own(Kind::Leader), ca.der().clone()];
         let lists = [None, Some(2)].map(|revoked| list(&ca, &key, (1, now()), revoked));
         (shown, lists)
     });

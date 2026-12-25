@@ -148,7 +148,7 @@ mod tests {
 
     /// What an agent with the files in the first directory finds.
     fn found(own: &Dir, others: &[&Dir]) -> Option<PathBuf> {
-        let others: Vec<_> = others.iter().map(|dir| Dir::clone(dir)).collect();
+        let others: Vec<_> = others.iter().copied().cloned().collect();
         key_to_other_machines(&own.files(Kind::Agent), &others).unwrap()
     }
 
@@ -316,7 +316,7 @@ mod tests {
         // The same directory again takes nothing from the limit.
         assert_eq!(found(&own, &[&more, &more]), None);
         fs::write(more.path().join("last"), "").unwrap();
-        let error = key_to_other_machines(&own.files(Kind::Agent), &[more.clone()]);
+        let error = key_to_other_machines(&own.files(Kind::Agent), std::slice::from_ref(&more));
         let error = error.unwrap_err().to_string();
         assert!(error.contains(more.path().to_str().unwrap()), "{error}");
         assert!(error.contains("more than 1000 files"), "{error}");

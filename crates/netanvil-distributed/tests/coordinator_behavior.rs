@@ -2785,8 +2785,8 @@ async fn a_leader_that_stores_nothing_only_knows_its_address() {
         let used = used_by("leader1", "1", "t", address);
         for meanwhile in [false, true] {
             let cluster = Cluster::of(&[Fake {
-                last_uses: [used.clone()].into_iter().filter(|_| !meanwhile).collect(),
-                used_meanwhile: Some(used.clone()).filter(|_| meanwhile),
+                last_uses: (!meanwhile).then(|| used.clone()).into_iter().collect(),
+                used_meanwhile: meanwhile.then(|| used.clone()),
                 ..agent("a")
             }]);
             let seen = run(&cluster, coordinator(&cluster, config(5))).await;

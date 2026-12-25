@@ -297,7 +297,7 @@ fn a_leader_brings_the_list_of_the_ca_between_too() {
     assert_eq!(new[1], of_between(None));
     first.prepare("t", &config("127.0.0.1:1")).unwrap();
 
-    let list = ca.list(7, &[first.serial.clone()]);
+    let list = ca.list(7, std::slice::from_ref(&first.serial));
     let newest = numbers(second.revoked(&list).unwrap());
     assert_eq!(newest, [new[0].clone(), of_between(Some("7"))]);
     let error = first.report("t", 0).unwrap_err();

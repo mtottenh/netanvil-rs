@@ -429,10 +429,22 @@ fn pasted_text_is_text() {
     assert_eq!(app.filter, "lg-01");
     // Enter is not part of it, whatever it contains.
     press(&mut app, "enter h");
-    app.paste("1.5k\ny");
+    app.paste("1.5ky\n");
     assert_eq!(app.question, Some(Question::Hold("1.5ky".into())));
     let pressed = press(&mut app, "backspace enter");
     assert_eq!(pressed, [Action::Tell(vec![Command::Hold(1500.0)])]);
+    // Two lines are not one rate, and blanks take no room.
+    for text in [
+        "150\r170\r",
+        "150\n170",
+        "\r\n   150\t\r\n",
+        "              150",
+    ] {
+        press(&mut app, "h");
+        app.paste(text);
+        assert_eq!(app.question, Some(Question::Hold("150".into())), "{text:?}");
+        press(&mut app, "esc");
+    }
 }
 
 #[test]

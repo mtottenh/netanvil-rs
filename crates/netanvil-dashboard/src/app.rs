@@ -651,10 +651,12 @@ impl App {
         None
     }
 
-    /// Text that was pasted. It is no answer to anything, and no key, but it is typed
-    /// where something can be typed.
+    /// Text that was pasted. It is no answer to anything, and no key, but its first line
+    /// is typed where something can be typed. Several would make one that nobody meant.
     pub fn paste(&mut self, text: &str) {
-        let text = text.chars().filter(|c| !c.is_control());
+        let mut lines = text.split(['\r', '\n']).map(str::trim);
+        let line = lines.find(|line| !line.is_empty()).unwrap_or_default();
+        let text = line.chars().filter(|c| !c.is_control());
         if let Some(Question::Hold(typed)) = &mut self.question {
             typed.extend(text.take(MAX_RATE.saturating_sub(typed.len())));
         } else if self.typing {

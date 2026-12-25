@@ -428,9 +428,9 @@ struct RecordArgs {
     #[arg(long, value_name = "FIELD", requires = "external_metrics_url")]
     external_metrics_field: Option<String>,
 
-    /// Directory for a log of all requests (Arrow IPC, one file per core). For
-    /// a distributed test, the name of a new directory in the --artifact-dir of
-    /// each agent
+    /// Directory for a log of all requests (Arrow IPC, one file per core), which
+    /// must not have one yet. For a distributed test, the name of a new
+    /// directory in the --artifact-dir of each agent
     #[arg(long)]
     event_log_dir: Option<String>,
 
@@ -787,6 +787,7 @@ impl TestArgs {
             None => Protocol::Http,
         };
         check_effects(&self, given, protocol)?;
+        crate::check_metrics_url(self.records.external_metrics_url.as_ref())?;
         let plugin = self.plugin.load()?;
         let has_plugin = plugin.is_some();
         // Others may leave out the payload, and then get this one.
@@ -1823,7 +1824,7 @@ mod tests {
     fn a_target_needs_a_known_scheme() {
         for target in ["a:1", "ftp://a", "tpc://a:1"] {
             let error = error(&format!("--url {target} --mode echo"));
-            assert!(error.contains(&format!("'{target}'")), "{error}");
+            assert!(error.contains("invalid target"), "{error}");
             assert!(error.contains("https://, tcp://"), "{error}");
         }
         assert_eq!(

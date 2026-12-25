@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use netanvil_types::{InternalMetric, MetricRef, MissingSignalBehavior, SignalDirection};
+use netanvil_types::{InternalMetric, MetricRef, MissingSignalBehavior, SignalDirection, Waited};
 
 use super::constraint::EvalContext;
 use super::evidence::Evidence;
@@ -212,9 +212,9 @@ fn internal(
         Some(value * unit)
     };
     match metric {
-        InternalMetric::LatencyP50 => latency_ms(ctx, s.latency_p50_ns, 0.50, failures),
-        InternalMetric::LatencyP90 => latency_ms(ctx, s.latency_p90_ns, 0.90, failures),
-        InternalMetric::LatencyP99 => latency_ms(ctx, s.latency_p99_ns, 0.99, failures),
+        InternalMetric::LatencyP50 => latency_ms(ctx, s.latency_of_all.p50_ns, 0.50, failures),
+        InternalMetric::LatencyP90 => latency_ms(ctx, s.latency_of_all.p90_ns, 0.90, failures),
+        InternalMetric::LatencyP99 => latency_ms(ctx, s.latency_of_all.p99_ns, 0.99, failures),
         InternalMetric::ErrorRate => {
             // A request that could not be generated was due and failed.
             let ungenerated = s.generator_errors as f64;
@@ -234,9 +234,11 @@ fn internal(
     }
 }
 
-/// Requests that got no answer have no recorded latency. When they are more than
-/// the part of the distribution above the percentile, the percentile itself lies
-/// among them: it is longer than any limit, not what the survivors show.
+/// Requests that got no answer, and those not sent at the in-flight limit, have no
+/// recorded latency, but are slower than the others. So they move the percentile
+/// up, see [`Waited`]. When they are more than the part of the distribution above
+/// it, the percentile itself lies among them: it is longer than any limit, not what
+/// the survivors show.
 ///
 /// Requests that the target turned down, with an error or by refusing the
 /// connection, are left out, because a test can allow for some of them with an
@@ -247,31 +249,44 @@ fn internal(
 /// the target do not count at all.
 fn latency_ms(
     ctx: &EvalContext,
-    recorded_ns: Option<u64>,
+    of_all_ns: Option<u64>,
     quantile: f64,
     failures: &mut Failures,
 ) -> Option<f64> {
     let s = ctx.summary;
-    let total = s.total_requests.saturating_sub(s.not_issued_count);
-    if total > 0 {
-        let tail = 1.0 - quantile;
-        let without_service = s.total_errors.saturating_sub(s.not_issued_count);
-        let exceeds = |evidence: &mut Evidence, failed: u64, limit: f64| {
-            evidence.judge(ctx.now, failed as f64, total as f64, limit) > limit
-        };
-        // Both keep their history up to date.
-        let most = exceeds(&mut failures.majority, without_service, MAJORITY);
-        let tail = exceeds(&mut failures.evidence, s.unanswered_count, tail);
-        if most || tail {
-            return Some(f64::INFINITY);
-        }
+    let waited = Waited::from(s);
+    // Of those that were due and involve the target.
+    let and_dropped = |requests: u64| {
+        let issued = requests.saturating_sub(s.not_issued_count);
+        issued.saturating_add(s.in_flight_drops)
+    };
+    let (due, without_service) = (and_dropped(s.total_requests), and_dropped(s.total_errors));
+    let exceeds = |evidence: &mut Evidence, failed: u64, total: u64, limit: f64| {
+        total > 0 && evidence.judge(ctx.now, failed as f64, total as f64, limit) > limit
+    };
+    // Both keep their history up to date.
+    let most = exceeds(&mut failures.majority, without_service, due, MAJORITY);
+    let tail = exceeds(
+        &mut failures.evidence,
+        waited.unanswered,
+        waited.total(),
+        // Exactly as many as this are allowed, however it is rounded.
+        1.0 - quantile + 1e-12,
+    );
+    if most || tail {
+        return Some(f64::INFINITY);
     }
-    recorded_ns.map(|ns| ns as f64 / 1e6)
+    of_all_ns.map(|ns| ns as f64 / 1e6)
 }
 
 #[cfg(test)]
 mod tests {
-    use netanvil_types::{ExternalMetricRef, MetricsSummary, POLICY_TICK};
+    use netanvil_metrics::histogram::quantile_ns;
+    use netanvil_metrics::{summarize, LatencyHistograms};
+    use netanvil_types::{
+        Counts, ExternalMetricRef, LatencyPercentiles, Measured, MetricsSummary, Verdict,
+        POLICY_TICK,
+    };
 
     use super::super::history::RateHistory;
     use super::*;
@@ -290,6 +305,13 @@ mod tests {
             },
             limit,
         )
+    }
+
+    fn p99_ns(p99_ns: Option<u64>) -> LatencyPercentiles {
+        LatencyPercentiles {
+            p99_ns,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -350,7 +372,7 @@ mod tests {
                 total_requests: 10_000,
                 total_errors,
                 unanswered_count,
-                latency_p99_ns: latency_ms.map(|ms| ms * 1_000_000),
+                latency_of_all: p99_ns(latency_ms.map(|ms| ms * 1_000_000)),
                 ..Default::default()
             };
             let metric = MetricRef::Internal(InternalMetric::LatencyP99);
@@ -367,6 +389,69 @@ mod tests {
         assert_eq!(p99(10_000, 0, None), Reading::Value(f64::INFINITY));
     }
 
+    /// Both are about the same percentile, or a rate that a controller holds would
+    /// not meet the criterion that belongs to it.
+    #[test]
+    fn a_criterion_and_a_controller_see_the_same_latency() {
+        const DUE: u64 = 100_000;
+        let judge = |metric, name: &str, unanswered: u64, dropped: u64, rejected: u64| {
+            let answered = DUE - unanswered;
+            let mut histograms = LatencyHistograms::default();
+            for ns in (1..=answered).map(|n| n * 1000) {
+                histograms.response_time.record(ns).unwrap();
+            }
+            let counts = Counts {
+                requests: DUE - dropped + rejected,
+                errors: unanswered - dropped + rejected,
+                unanswered: unanswered - dropped,
+                in_flight_drops: dropped,
+                rejected,
+                ..Default::default()
+            };
+            let window = summarize(&counts, &histograms, Duration::from_secs(1));
+            let seen = read(MetricRef::Internal(metric), window, Some(50.0));
+            let quantile = |q| quantile_ns(&histograms.response_time, q);
+            let measured = Measured {
+                duration: Duration::from_secs(1),
+                counts,
+                abandoned_requests: 0,
+                backpressure_drops: 0,
+                response_time: &quantile,
+                service_time: &quantile,
+            };
+            let criterion = format!("latency-{name} < 50").parse().unwrap();
+            let actual = Verdict::new(&[criterion], &measured).criteria[1].actual;
+            assert_eq!(seen, Reading::Value(actual.unwrap_or(f64::INFINITY)));
+            actual
+        };
+        for (metric, name, percent) in [
+            (InternalMetric::LatencyP50, "p50", 50),
+            (InternalMetric::LatencyP90, "p90", 90),
+            (InternalMetric::LatencyP99, "p99", 99),
+        ] {
+            let allowed = DUE / 100 * (100 - percent);
+            for rejected in [0, 20_000] {
+                for unanswered in [0, 1, allowed / 2, allowed, allowed + 1] {
+                    for dropped in [0, unanswered / 3, unanswered] {
+                        let judge = judge(metric.clone(), name, unanswered, dropped, rejected);
+                        // Each took a microsecond longer than the one before.
+                        let expected = percent as f64 / 100.0 * (DUE / 1000) as f64;
+                        match judge {
+                            Some(ms) => {
+                                assert!(unanswered <= allowed);
+                                assert!((ms - expected).abs() < 0.1, "{ms} {expected}");
+                            }
+                            None => {
+                                let most_failed = unanswered + rejected > (DUE + rejected) / 2;
+                                assert!(unanswered > allowed || most_failed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// What the target did at the old rate says nothing about the new one.
     #[test]
     fn failures_before_a_cut_are_forgotten() {
@@ -377,7 +462,7 @@ mod tests {
             let summary = MetricsSummary {
                 total_requests,
                 total_errors,
-                latency_p99_ns: Some(1_000_000),
+                latency_of_all: p99_ns(Some(1_000_000)),
                 ..Default::default()
             };
             let ctx = EvalContext {
@@ -411,7 +496,7 @@ mod tests {
             let summary = MetricsSummary {
                 total_requests,
                 total_errors,
-                latency_p99_ns: Some(10_000_000),
+                latency_of_all: p99_ns(Some(10_000_000)),
                 ..Default::default()
             };
             let ctx = EvalContext {
@@ -435,14 +520,14 @@ mod tests {
 
     #[test]
     fn requests_that_were_not_issued_say_nothing_about_the_latency() {
-        let p99 = |total_requests, unanswered_count, latency_p99_ns| {
+        let p99 = |total_requests, unanswered_count, latency_ns| {
             let not_issued_count = 5_000;
             let summary = MetricsSummary {
                 total_requests,
                 total_errors: not_issued_count + unanswered_count,
                 unanswered_count,
                 not_issued_count,
-                latency_p99_ns,
+                latency_of_all: p99_ns(latency_ns),
                 ..Default::default()
             };
             let metric = MetricRef::Internal(InternalMetric::LatencyP99);

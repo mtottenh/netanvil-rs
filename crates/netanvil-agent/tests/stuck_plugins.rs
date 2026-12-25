@@ -4,24 +4,50 @@
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION, RELEASE};
+use netanvil_serve::Kind;
 use netanvil_types::{PluginConfig, PluginLimits, PluginType, RateConfig, TestConfig};
 use serde_json::Value;
 
 struct Agent {
     url: String,
     client: reqwest::blocking::Client,
+    /// For everybody.
+    health: String,
 }
 
 impl Agent {
     fn start() -> Self {
-        let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+        let access = testing::access(Kind::Agent);
+        let mut server = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
         server.set_start_timeout(Duration::from_millis(1500));
-        let url = format!("http://{}", server.local_addr().unwrap());
+        let url = format!("https://{}", server.local_addr().unwrap());
+        let health = server.serve_health("127.0.0.1:0".parse().unwrap());
+        let health = format!("http://{}/health", health.unwrap());
         std::thread::spawn(move || server.run());
-        let client = reqwest::blocking::Client::builder().no_proxy();
-        let client = client.timeout(Duration::from_secs(60)).build().unwrap();
-        Self { url, client }
+        let certificate = testing::client(Kind::Leader, Kind::Agent);
+        let client = reqwest::blocking::Client::builder()
+            .use_preconfigured_tls((*certificate.tls).clone())
+            .no_proxy()
+            .timeout(Duration::from_secs(60));
+        let client = client.build().unwrap();
+        Self {
+            url,
+            client,
+            health,
+        }
+    }
+
+    /// Whether Kubernetes would let it live.
+    fn is_healthy(&self) -> bool {
+        let reply = self.client.get(&self.health).send().unwrap();
+        let status = reply.status().as_u16();
+        match (status, &*reply.text().unwrap()) {
+            (200, "ok") => true,
+            (503, "failed") => false,
+            other => panic!("{other:?}"),
+        }
     }
 
     fn get(&self, path: &str) -> Value {
@@ -129,6 +155,7 @@ fn stopping_twice_leaves_a_stuck_thread_behind() {
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(agent.state(), "running");
     assert_eq!(agent.start_test(GOOD).0, 409);
+    assert!(agent.is_healthy(), "it still has a test");
 
     let stopped = Instant::now();
     agent.stop();
@@ -149,10 +176,12 @@ fn stopping_twice_leaves_a_stuck_thread_behind() {
     assert_eq!(status, 409, "{error}");
     assert!(error.contains("1 threads of earlier tests"), "{error}");
     assert_eq!(agent.get("/status")["state"], "stuck");
+    assert!(!agent.is_healthy());
 
     // Now the thread ends.
     netanvil_plugin::watchdog::set_interrupting(true);
     agent.wait_for_state("idle");
+    assert!(agent.is_healthy());
     assert_eq!(agent.start_test(GOOD), (200, String::new()));
     agent.wait_for_state("idle");
 }

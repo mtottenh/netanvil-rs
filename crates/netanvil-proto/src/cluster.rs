@@ -31,7 +31,7 @@ pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
 const MIN_LEASE: Duration = Duration::from_secs(5);
 
 /// The longest time between two requests to an agent.
-const MAX_HEARTBEAT: Duration = Duration::from_secs(3);
+pub const MAX_HEARTBEAT: Duration = Duration::from_secs(3);
 
 /// How often the leader asks its agents for reports: once per control interval,
 /// or several times if that is long.

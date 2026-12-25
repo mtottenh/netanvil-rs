@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -811,14 +811,19 @@ fn the_first_window_does_not_include_the_setup_time() {
 }
 
 /// A generator that needs a while keeps the queue full.
-struct SlowGenerator(SimpleGenerator);
+struct SlowGenerator {
+    inner: SimpleGenerator,
+    /// Told about each call, before it takes its time.
+    called: flume::Sender<()>,
+}
 
 impl RequestGenerator for SlowGenerator {
     type Spec = HttpRequestSpec;
 
     fn generate(&mut self, ctx: &RequestContext) -> Result<HttpRequestSpec, GenerateError> {
+        let _ = self.called.send(());
         std::thread::sleep(Duration::from_millis(100));
-        self.0.generate(ctx)
+        self.inner.generate(ctx)
     }
 }
 
@@ -843,7 +848,10 @@ fn queued_requests_are_abandoned_when_somebody_stops_the_test() {
     warmup.unwrap();
     (0..300).for_each(|_| fire(start));
     (0..200).for_each(|_| fire(measure_from));
+    let (called_tx, called_rx) = flume::unbounded();
     let stopping = std::thread::spawn(move || {
+        // From the first call: the worker may be late.
+        called_rx.recv().unwrap();
         std::thread::sleep(Duration::from_millis(250));
         control_tx.send(WorkerControl::AbandonLate).unwrap();
         std::thread::sleep(Duration::from_millis(250));
@@ -865,7 +873,10 @@ fn queued_requests_are_abandoned_when_somebody_stops_the_test() {
     let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
     rt.block_on(io_worker_loop(
         config,
-        SlowGenerator(SimpleGenerator::get(vec!["http://mock.test/".into()])),
+        SlowGenerator {
+            inner: SimpleGenerator::get(vec!["http://mock.test/".into()]),
+            called: called_tx,
+        },
         Rc::new(NoopTransformer),
         Rc::new(MockExecutor::new()),
         metrics,
@@ -887,8 +898,65 @@ fn queued_requests_are_abandoned_when_somebody_stops_the_test() {
     assert_eq!([finished[0] + abandoned[0], abandoned[1]], [300, 207]);
 }
 
-/// While its first call lasts, the timer thread ends the test.
+/// On the first flush, a late request arrives together with the stop. The end of
+/// the warmup makes the worker flush between the abandoning of late requests and
+/// the next batch.
+struct ArrivesLate(RefCell<Option<Box<dyn FnOnce()>>>);
+
+impl EventRecorder for ArrivesLate {
+    fn record(&self, _result: &ExecutionResult, _warmup: bool) {}
+    fn flush(&self) {
+        if let Some(arrive) = self.0.borrow_mut().take() {
+            arrive();
+        }
+    }
+}
+
+#[test]
+fn a_late_request_that_arrives_after_the_others_were_abandoned_is_not_started() {
+    let (fire_tx, fire_rx) = flume::unbounded();
+    let (control_tx, control_rx) = flume::unbounded();
+    let (metrics_tx, metrics_rx) = flume::unbounded();
+    let start = Instant::now() - Duration::from_secs(1);
+    let begin = WorkerControl::Start {
+        at: start,
+        measure_from: start,
+    };
+    control_tx.send(begin).unwrap();
+    control_tx.send(WorkerControl::AbandonLate).unwrap();
+    let arrive = move || {
+        let due = Instant::now() - HANDOUT_LEAD * 2;
+        let request = ScheduledRequest {
+            intended_time: due,
+            sent_time: due,
+        };
+        fire_tx.send(request).unwrap();
+        let stop = WorkerControl::Stop { at: Instant::now() };
+        control_tx.send(stop).unwrap();
+    };
+
+    let mut config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(60));
+    config.control_rx = control_rx;
+    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
+    rt.block_on(io_worker_loop(
+        config,
+        SimpleGenerator::get(vec!["http://mock.test/".into()]),
+        Rc::new(NoopTransformer),
+        Rc::new(MockExecutor::new()),
+        WorkerMetrics {
+            measured: Rc::new(HdrMetricsCollector::new(0, vec![], false)),
+            warmup: Some(Rc::new(HdrMetricsCollector::new(0, vec![], false))),
+        },
+        Rc::new(ArrivesLate(RefCell::new(Some(Box::new(arrive))))) as Rc<dyn EventRecorder>,
+        Rc::new(InFlightLimit::new(None)),
+    ));
+    let snapshots: Vec<_> = metrics_rx.drain().collect();
+    assert_eq!(outcomes(&snapshots), (0, 0, 0, 1));
+}
+
+/// During each of its calls, which take a while, the timer thread ends the test.
 struct StoppedMeanwhile {
+    call_takes: Duration,
     control_tx: flume::Sender<WorkerControl>,
     calls: Rc<std::cell::Cell<u32>>,
 }
@@ -900,21 +968,32 @@ impl RequestGenerator for StoppedMeanwhile {
         self.calls.set(self.calls.get() + 1);
         let stop = WorkerControl::Stop { at: Instant::now() };
         self.control_tx.send(stop).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(self.call_takes);
         SimpleGenerator::get(vec!["http://mock.test/".into()]).generate(ctx)
     }
 }
 
-/// Another call could take as long as the first one.
-#[test]
-fn a_worker_that_learns_late_of_the_end_starts_nothing_more() {
+/// Run a worker with such a generator. Returns the number of calls, and of
+/// requests that were completed and abandoned.
+fn stopped_during_a_call(
+    call_takes: Duration,
+    drain_timeout: Duration,
+    requests: usize,
+    request_takes: Duration,
+) -> (u32, u64, u64) {
     let (control_tx, control_rx) = flume::unbounded();
     let (metrics_tx, metrics_rx) = flume::unbounded();
-    let mut config = common::worker_config(queued(5), metrics_tx, 0, Duration::from_secs(60));
+    // The channel stays open: only the message says that there are no more.
+    let (fire_tx, fire_rx) = flume::unbounded();
+    for _ in 0..requests {
+        fire_tx.send(due_now()).unwrap();
+    }
+    let mut config = common::worker_config(fire_rx, metrics_tx, 0, Duration::from_secs(60));
     config.control_rx = control_rx;
-    config.drain_timeout = Duration::ZERO;
+    config.drain_timeout = drain_timeout;
     let calls = Rc::new(std::cell::Cell::new(0));
     let generator = StoppedMeanwhile {
+        call_takes,
         control_tx,
         calls: calls.clone(),
     };
@@ -923,15 +1002,31 @@ fn a_worker_that_learns_late_of_the_end_starts_nothing_more() {
         config,
         generator,
         Rc::new(NoopTransformer),
-        Rc::new(MockExecutor::new()),
+        Rc::new(FnExecutor(move |_, _| compio::time::sleep(request_takes))),
         WorkerMetrics::without_warmup(HdrMetricsCollector::new(0, vec![], false)),
         Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
         Rc::new(InFlightLimit::new(None)),
     ));
-    assert_eq!(calls.get(), 1);
     let snapshots: Vec<_> = metrics_rx.drain().collect();
     let (completed, _, _, abandoned) = outcomes(&snapshots);
+    (calls.get(), completed, abandoned)
+}
+
+/// Another call could take as long as the first one.
+#[test]
+fn a_worker_that_learns_late_of_the_end_starts_nothing_more() {
+    let ms = Duration::from_millis;
+    let (calls, completed, abandoned) = stopped_during_a_call(ms(50), ms(0), 5, ms(0));
+    assert_eq!(calls, 1);
     assert_eq!(completed + abandoned, 5);
+}
+
+/// The time for that begins when the worker can use it.
+#[test]
+fn a_worker_that_learns_late_of_the_end_still_waits_for_its_requests() {
+    let ms = Duration::from_millis;
+    let outcome = stopped_during_a_call(ms(1000), ms(900), 1, ms(10));
+    assert_eq!(outcome, (1, 1, 0));
 }
 
 /// What was handed out early counts, also if the test is stopped then. Not all of
@@ -985,6 +1080,7 @@ fn a_worker_that_comes_late_loses_nothing() {
     let mut config = common::worker_config(fire_rx, metrics_tx, 0, ms(200));
     config.control_rx = control_rx;
     let collector = || Rc::new(HdrMetricsCollector::new(0, vec![], false));
+    let logged = Rc::new(RefCell::new(Vec::new()));
     let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
     rt.block_on(io_worker_loop(
         config,
@@ -995,12 +1091,29 @@ fn a_worker_that_comes_late_loses_nothing() {
             measured: collector(),
             warmup: Some(collector()),
         },
-        Rc::new(NoopEventRecorder) as Rc<dyn EventRecorder>,
+        Rc::new(PhaseRecorder(logged.clone())),
         Rc::new(InFlightLimit::new(None)),
     ));
     let (warmup, measured): (Vec<_>, Vec<_>) = metrics_rx.drain().partition(|s| s.warmup);
     assert_eq!(outcomes(&warmup), (30, 0, 0, 0));
     assert_eq!(outcomes(&measured), (70, 0, 0, 0));
+    // The recorder is told the same about each request, also about the one
+    // that is due just when the warmup ends.
+    let logged = logged.borrow();
+    assert_eq!(logged.len(), 100);
+    for (intended, warmup) in logged.iter() {
+        assert_eq!(*warmup, *intended < measure_from, "{:?}", *intended - start);
+    }
+}
+
+/// Keeps when each request was due, and whether it is part of the warmup.
+struct PhaseRecorder(Rc<RefCell<Vec<(Instant, bool)>>>);
+
+impl EventRecorder for PhaseRecorder {
+    fn record(&self, result: &ExecutionResult, warmup: bool) {
+        self.0.borrow_mut().push((result.intended_time, warmup));
+    }
+    fn flush(&self) {}
 }
 
 /// Sends an update of the targets whenever a request was made.
@@ -1145,70 +1258,97 @@ fn completions_are_handled_while_the_next_request_waits_for_its_time() {
     assert!(ends.borrow()[0] < due[1]);
 }
 
-/// The time from the last step of another task to each due time, and how long the
-/// worker polled. That task only makes steps while the worker gives way.
+/// When another task made a step, and how long this thread had been ready to run
+/// without a CPU by then.
 #[cfg(target_os = "linux")]
-fn steps_while_polling(due_in_ms: &[u64]) -> (Vec<Duration>, Duration) {
+type Step = (Instant, u64);
+
+/// Run a worker that polls before each due time. Returns those, the steps of
+/// another task, and for how long the worker polled. That task only makes steps
+/// while the worker gives way.
+#[cfg(target_os = "linux")]
+fn steps_while_polling(due_in_ms: &[u64]) -> (Vec<Instant>, Vec<Step>, Duration) {
     use compio::driver::op::{Interest, PollOnce};
+    use std::os::unix::fs::FileExt;
 
     let mut all = vec![0];
     all.extend(due_in_ms);
     let (fire_rx, due) = queued_early(&all);
-    let end = *due.last().unwrap();
+    // The last step is after the last due time.
+    let end = *due.last().unwrap() + Duration::from_micros(200);
     let steps = Rc::new(std::cell::RefCell::new(Vec::new()));
     let log = steps.clone();
     // Always writable, so that each step takes one turn of the runtime and no more.
     let socket = Rc::new(std::os::unix::net::UnixDatagram::unbound().unwrap());
+    let schedstat = Rc::new(std::fs::File::open("/proc/thread-self/schedstat").unwrap());
     let snapshots = run_worker(
         |config| config.spin = true,
         fire_rx,
         None,
         move |_, id| {
-            let (log, socket) = (log.clone(), socket.clone());
+            let (log, socket, schedstat) = (log.clone(), socket.clone(), schedstat.clone());
             async move {
                 while id == 0 && Instant::now() < end {
                     let step = PollOnce::new(socket.clone(), Interest::Writable);
                     compio::runtime::submit(step).await.0.unwrap();
-                    log.borrow_mut().push(Instant::now());
+                    let mut text = [0; 96];
+                    let length = schedstat.read_at(&mut text, 0).unwrap();
+                    let text = std::str::from_utf8(&text[..length]).unwrap();
+                    let waited = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+                    log.borrow_mut().push((Instant::now(), waited));
                 }
             }
         },
     );
-    let steps = steps.borrow();
-    let last_before = |due: &Instant| steps.iter().rev().find(|step| *step < due).copied();
-    let waits = due[1..]
-        .iter()
-        .map(|due| last_before(due).map_or(Duration::from_secs(1), |step| *due - step))
-        .collect();
     let polled = snapshots.iter().map(|s| s.spin_ns).sum();
-    (waits, Duration::from_nanos(polled))
+    let steps = steps.take();
+    (due[1..].to_vec(), steps, Duration::from_nanos(polled))
 }
 
 /// A worker polls before a request is due, for as long as is left after it woke up.
-/// That must not keep responses waiting. If it did, the other task could make its
-/// last step only before the polling, so each wait would be as long as that. With
-/// shorter ones, some steps came in between, however fast the machine is.
+/// That must not keep responses waiting, except for the last 5 us, in which it
+/// cannot do anything else. If it did, the other task could not make a step then.
 ///
-/// If the thread loses its CPU, either can be longer by chance. So there are up to
-/// 200 runs, and a few of them have to be good: a worker that blocks had one at
-/// most, and one that does not had more than 40.
+/// A due time only counts if the thread had a CPU all the time around it, which is
+/// often enough on a busy machine, too. The usual time between two steps shows how
+/// fast the machine is.
 #[test]
 #[cfg(target_os = "linux")]
 fn completions_are_handled_while_the_worker_polls_for_a_due_time() {
+    let us = Duration::from_micros;
     // So soon that no shortage of CPUs can have stopped it from polling.
     let due_in_ms = [2, 3, 4, 5, 6, 7, 8];
-    let mut good = 0;
-    let mut seen = Vec::new();
-    for _ in 0..200 {
-        let (waits, polled) = steps_while_polling(&due_in_ms);
-        let waited: Duration = waits.iter().sum();
-        good += u32::from(waited < polled * 2 / 3);
-        if good == 8 {
-            return;
+    let started = Instant::now();
+    let (mut waits, mut usual) = (Vec::new(), Vec::new());
+    while waits.len() < 50 {
+        let (due, steps, polled) = steps_while_polling(&due_in_ms);
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(40),
+            "this machine is too busy to tell: {waits:?}"
+        );
+        // Woken up too late to poll.
+        if polled < us(10) * due.len() as u32 {
+            continue;
         }
-        seen.push((polled, waited));
+        for due in due {
+            let from = steps.partition_point(|(at, _)| *at < due - us(100));
+            let to = steps.partition_point(|(at, _)| *at < due);
+            if from == 0 || to == steps.len() || steps[from - 1].1 != steps[to].1 {
+                continue;
+            }
+            waits.push(due - steps[to - 1].0);
+            let before = steps[from - 1..to].windows(2);
+            usual.extend(before.map(|pair| pair[1].0 - pair[0].0));
+        }
     }
-    panic!("other tasks waited, or this machine is too busy to tell: {seen:?}");
+    waits.sort();
+    usual.sort();
+    let (typical, usual) = (waits[waits.len() / 2], usual[usual.len() / 2]);
+    assert!(
+        typical < us(5) + 2 * usual,
+        "others waited for {typical:?}, but usually {usual:?}: {waits:?}"
+    );
 }
 
 #[test]

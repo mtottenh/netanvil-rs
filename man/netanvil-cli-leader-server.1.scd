@@ -29,17 +29,14 @@ workload) where an external scheduler or UI drives test execution.
 
 *--listen* _ADDR_
 	Listen address of the HTTP API: a bare port (_8080_) or _addr:port_. When
-	only a port is given, it binds to all interfaces if a token or
-	certificates for the API are configured, and to _127.0.0.1_ otherwise.
-	Another address than a loopback one is an error without them. Default:
-	_8080_.
+	only a port is given, it binds to all interfaces. Default: _8080_.
 
 *--results-dir* _DIR_
 	Directory where tests and their results are stored, each as one JSON
 	file, which only the user who runs the daemon can read, as tests can
 	contain credentials. After a restart, the daemon runs the tests that were still queued
-	and marks one that was running as failed. The file _leader-id_ lets it
-	recognize and end that test on the agents, so two daemons must not share
+	and marks one that was running as failed. The files _leader-id_ and
+	_unwanted_ let it recognize and end earlier tests on the agents, so two daemons must not share
 	a directory. If a test cannot be stored, for example because the disk is
 	full, it is not accepted or not started. The result of one that was
 	already running is only kept until the daemon ends, and _not_stored_ in
@@ -70,78 +67,71 @@ is gone.
 
 systemd kills a service that takes longer to stop than _TimeoutStopSec=_, 90 seconds
 by default. The running test then counts as failed, and its result is lost. Make it
-at least 15 seconds longer than the longest drain timeout of your tests.
+at least 16 seconds longer than the longest drain timeout of your tests, and with
+plugins by their time to load and three calls as well.
 
-# ACCESS TO THE API
+# CERTIFICATES
 
-Whoever can use the API can run plugins and generate load on all agents. With a
-token, clients have to send _Authorization: Bearer <token>_, unencrypted. With
-certificates (mTLS), they need one with a name in *--api-trusted-san*. If both are
-configured, they need both. For HTTPS with a token only, use a reverse proxy.
-Without a token or certificates, requests that came through a proxy are refused.
+All connections use certificates (mTLS), those to the agents as well as those to the
+API. *netanvil-cli-certs*(1) makes them. The daemon needs two and does not start
+without them:
 
-*--api-token-file* _PATH_
-	File with the token, which has at least 16 characters. Without this
-	option, the environment variable _NETANVIL_API_TOKEN_ is used if it is
-	set.
+- _leader.crt_ with the key _leader.key_, to use the agents. Each of them needs one
+  that is signed by the CA in _ca.crt_ and valid for its address in *--workers*.
+- _server.crt_ with the key _server.key_ for the API and the metrics.
+
+A client of the API needs a certificate of the CA in _ca.crt_ as well. What it can do
+depends on what this says:
+
+- An _operator_ can do everything. That includes plugins and any load on all agents.
+- With one for a _signal_, a program can use *PUT /tests/{id}/signal*, and nothing
+  else.
+- With one for _metrics_, a program can read _/metrics/prometheus_ and _/health_, and
+  nothing else.
+
+Everybody else is refused, also with a certificate of the same CA. The files are read
+at the start. Restart the daemon for new ones.
+
+*--certs* _DIR_
+	Directory with these files. The default is the one in the variable
+	_NETANVIL_CERTS_, or else the first of these that exists:
+	_~/.config/netanvil_ and _/etc/netanvil_.
+
+*--tls-ca* _PATH_, *--tls-cert* _PATH_, *--tls-key* _PATH_
+	CA, certificate and key (PEM) for the agents, if they have other names or
+	are somewhere else. It is an error if only some of the three are given.
 
 *--api-tls-ca* _PATH_, *--api-tls-cert* _PATH_, *--api-tls-key* _PATH_
-	CA certificate for clients, and certificate and key of the API.
-
-*--api-trusted-san* _NAMES_
-	Comma-separated list of host names and IP addresses, one of which has to
-	be in the certificate of a client. The case does not matter, there are no
-	wildcards, and names of other kinds do not count. Needed together with the
-	three options above.
-
-*--allow-unauthenticated-remote-control*
-	Accept anybody who can reach the listen address. Only for networks where
-	you trust everybody.
+	The same for the API and the metrics.
 
 *--allowed-host* _NAMES_
-	Comma-separated list of names by which clients address the API. As a
-	protection against web pages, an API without credentials refuses requests
-	to other names than _localhost_ and that of the machine. IP addresses are
-	always accepted. Web pages from these hosts may use the API.
+	Comma-separated list of host names. Web pages from these hosts may use the
+	API from the browser of somebody with a certificate for it. All others are
+	refused.
 
-Everybody can read _GET /health_ and the documentation at _/docs_.
+A proxy in front of the API has to pass on the connections as they are. If it ends
+TLS itself, the API only sees the certificate of the proxy, so all its users can do
+the same.
 
 # METRICS OPTIONS
 
 *--metrics-port* _PORT_
-	Port for the Prometheus metrics endpoint. Exposes the same aggregated
+	Another port for Prometheus, on all interfaces. Exposes the same aggregated
 	metrics as one-shot mode, so Prometheus scrape configuration is
-	identical regardless of which leader variant is running. Accepts
-	everybody unless there is a metrics token. The metrics contain the IDs of
-	the agents, and thereby usually their host names. Omit to disable.
+	identical regardless of which leader variant is running. Clients need a
+	certificate for _metrics_ or an _operator_ here as well. Omit to disable.
 
-*--metrics-token-file* _PATH_
-	File with a token that is only good for reading metrics, on both ports.
-	Without this option, the environment variable _NETANVIL_METRICS_TOKEN_ is
-	used if it is set. It must differ from all other tokens.
+# HEALTH OPTIONS
 
-# ACCESS TO THE AGENTS
+*--health-listen* _IP:PORT_
+	Another port, for Kubernetes and load balancers, which have no certificate.
+	Everybody who can reach it can ask with *GET /health*, over plain HTTP,
+	whether a restart would help, and nothing else. Omit to disable.
 
-*--agent-token-file* _PATH_
-	File with the token that the agents require. Without this option, the
-	environment variable _NETANVIL_AGENT_TOKEN_ is used if it is set. The
-	token is sent unencrypted unless mTLS is used, too. Each agent learns it,
-	and could use it to control the others.
-
-Without mTLS, tests are sent to the agents unencrypted, including _Authorization_
-headers and Redis passwords for the target.
-
-mTLS needs all three of *--tls-ca*, *--tls-cert*, and *--tls-key*. It is an error
-if only some of them are given.
-
-*--tls-ca* _PATH_
-	CA certificate PEM used to verify agent certificates.
-
-*--tls-cert* _PATH_
-	Leader's certificate PEM, presented to agents.
-
-*--tls-key* _PATH_
-	Leader's private key PEM.
+	The status is always 200: if the daemon hangs, there is no answer, and a
+	restart would not help against anything else, such as agents that cannot be
+	reached. The address has to be complete: _0.0.0.0:8081_ stands for all
+	interfaces. For the settings of a probe, see *netanvil-cli-agent*(1).
 
 # EXTERNAL METRICS
 
@@ -167,11 +157,11 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
 - *GET /tests/{id}* -- fetch the status and metrics of a specific test. For a
   test that failed, _error_ says why, for example which agent rejected it.
 - *DELETE /tests/{id}* -- cancel a queued test or abort a running one, which then
-  waits for its requests in flight. A second one ends that wait. Agents
-  that do not confirm it within 4 seconds count as lost. If the load has already ended by itself, or the test has
-  failed, the first one has no effect, and the _action_ in the answer is
-  _waiting_. An error means that a cancelled test may run when the daemon
-  is started again.
+  waits for its requests in flight. A second one ends that wait. Agents that do
+  not confirm it within 4 seconds count as lost. If the load has already ended by
+  itself, or the test has failed, the first one has no effect, and the _action_
+  in the answer is _waiting_. An error means that a cancelled test may run when
+  the daemon is started again.
 - *GET /tests/{id}/result* -- fetch the result, also that of a test which was
   cancelled or during which an agent failed. It has the state of each agent
   with _warnings_ about the limits of its machine (see *netanvil-cli*(1)), and in
@@ -231,32 +221,30 @@ Passwords for Redis, private keys in _tls_client_, and an
 _external_metrics_url_ with a password are only kept in memory. What is stored and
 returned has _[not stored]_ in their place. If the daemon is restarted while such
 a test is queued, the test fails and has to be submitted again. _headers_ and
-_body_ are stored as they are, even if they contain credentials. A test with a
-private key only runs if the daemon has certificates for the agents.
+_body_ are stored as they are, even if they contain credentials.
 
 # ENVIRONMENT
 
-*NETANVIL_AGENT_TOKEN*, *NETANVIL_API_TOKEN*, *NETANVIL_METRICS_TOKEN*
-	Tokens, if the options for their files are not used.
-	Prefer the file: all child processes inherit the variable, and
-	service managers and crash reports show it.
+*NETANVIL_CERTS*
+	Directory with the certificates if there is no *--certs*.
 
 *RUST_LOG*
 	Log verbosity. See *netanvil-cli*(1).
 
 # EXAMPLES
 
-Minimal deployment with two agents and a results directory:
+Minimal deployment with two agents and a results directory, and certificates from
+one of the usual directories:
 
-	netanvil-cli leader-server --workers agent1:9090,agent2:9090 --agent-token-file agent.token --api-token-file api.token --results-dir /var/lib/netanvil/results
+	netanvil-cli leader-server --workers agent1:9090,agent2:9090 --results-dir /var/lib/netanvil/results
 
-Production deployment with mTLS to agents and dedicated metrics port:
+With a port of its own for Prometheus:
 
-	netanvil-cli leader-server --workers agent1:9090,agent2:9090 --listen 127.0.0.1:8080 --results-dir /var/lib/netanvil/results --max-results 500 --metrics-port 9500 --tls-ca /etc/netanvil/ca.pem --tls-cert /etc/netanvil/leader.pem --tls-key /etc/netanvil/leader.key
+	netanvil-cli leader-server --workers agent1:9090,agent2:9090 --certs /etc/netanvil --results-dir /var/lib/netanvil/results --max-results 500 --metrics-port 9500
 
-Submit a test via curl:
+Submit a test via curl, with the certificate of an operator:
 
-	curl -X POST http://localhost:8080/tests -H "Authorization: Bearer $(cat api.token)" -H 'Content-Type: application/json' -d '{"targets": ["http://target:8080/"], "duration": "5m", "rate": {"type": "Static", "rps": 1000}, "criteria": ["latency-p99 < 200"]}'
+	curl --cacert ca.crt --cert operator.crt --key operator.key -X POST https://leader:8080/tests -H 'Content-Type: application/json' -d '{"targets": ["http://target:8080/"], "duration": "5m", "rate": {"type": "Static", "rps": 1000}, "criteria": ["latency-p99 < 200"]}'
 
 # SEE ALSO
 

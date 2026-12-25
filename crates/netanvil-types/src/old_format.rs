@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use crate::config::{RateConfig, TestConfig};
 use crate::error::{NetAnvilError, Result};
 use crate::parse::parse_duration;
-use crate::target::has_credentials;
+use crate::target::public_part;
 
 /// Every field of the two forms, and where it is now.
 const FIELDS: &[(&str, &str)] = &[
@@ -263,6 +263,7 @@ fn withhold(test: &mut Value) -> Vec<String> {
         "/plugin/source",
         "/protocol/payload_hex",
         "/protocol/password",
+        "/protocol/command",
         "/protocol/args",
         "/tls_client/client_cert",
         "/tls_client/client_key",
@@ -270,18 +271,44 @@ fn withhold(test: &mut Value) -> Vec<String> {
     ] {
         replace(&path[1..].replace('/', "."), test.pointer_mut(path));
     }
+    // The whole header may be where only its name belongs.
+    let is_odd = |name: &&mut Value| name.as_str().is_some_and(|name| !is_token(name));
     for header in list(test, "headers") {
         replace("headers", header.get_mut(1));
+        replace("headers", header.get_mut(0).filter(is_odd));
     }
-    // A query can have a key as well.
-    let is_private = |url: &str| has_credentials(url) || url.contains(['?', '#']);
-    let is_private = |url: &&mut Value| url.as_str().is_some_and(is_private);
+    for name in list(test, "tracked_response_headers") {
+        replace("tracked_response_headers", Some(name).filter(is_odd));
+    }
+    for signal in list(test, "response_signal_headers") {
+        let name = signal.get_mut("header").filter(is_odd);
+        replace("response_signal_headers.header", name);
+    }
+    let mut replace_url = |name: &str, url: Option<&mut Value>| {
+        let shown = match url.as_ref().and_then(|url| public_part(url.as_str()?)) {
+            Some((_, true)) => return,
+            Some((host, false)) => format!("{host}/{PLACEHOLDER}"),
+            None => PLACEHOLDER.into(),
+        };
+        if let Some(url) = url {
+            replace(name, Some(&mut *url));
+            *url = shown.into();
+        }
+    };
     for target in list(test, "targets") {
-        replace("targets", Some(target).filter(is_private));
+        replace_url("targets", Some(target));
     }
-    let url = test.pointer_mut("/external_metrics/url");
-    replace("external_metrics.url", url.filter(is_private));
+    replace_url(
+        "external_metrics.url",
+        test.pointer_mut("/external_metrics/url"),
+    );
     withheld
+}
+
+/// Whether this can be the name of a header.
+fn is_token(name: &str) -> bool {
+    let is_allowed = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
+    !name.is_empty() && name.chars().all(is_allowed)
 }
 
 /// The value at a path, in objects that are made if they are missing.

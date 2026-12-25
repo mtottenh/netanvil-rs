@@ -111,8 +111,8 @@ give a *--url* for each. For *http* and *https*, see *--dns-mode*.
 
 *--dns-mode* _MODE_
 	Which addresses of the target to connect to: _v4_ or _v6_ only, or
-	_prefer-v4_ or _prefer-v6_ to try those first. Default: as resolved
-	(all, in the order of the resolver).
+	_prefer-v4_ or _prefer-v6_ to try those first. Default: as resolved.
+	That is all of them, in the order of the resolver.
 
 *--target-ca* _PATH_
 	PEM file with the CA certificates to trust for https:// targets, instead
@@ -296,6 +296,14 @@ single one that took longer than all others, or several if a pause of the target
 delayed them together. A request is only sent if it has that much time and a little
 more. As long as too few replies are known, it is sent in any case.
 
+This has two limits. If the target pauses again and again and gets few requests in
+between, its pauses count as the usual reply time, and requests that waited for the
+end of one are given up: with 100 requests per second, 10 sockets and a pause of
+1.2 s every 3 s, about a sixth of them. The report says how many are missing in the
+latencies. And if a target is slow and overloaded from the start, the first
+requests that waited are sent with too little time for the reply. They count as
+given up, so *Packet loss* shows a range although nothing was lost.
+
 While lost requests hold all sockets, many others can queue up. To send all of
 them once there is room could be more than the server can take, even if the rate
 of the test is not. So if at some time far more requests in a row were lost than
@@ -408,8 +416,8 @@ from the test.
 *--udp-max-sockets* _N_
 	Maximum number of sockets per core with _raw_ matching. Default: the
 	core's share of half the open files limit or of nine tenths of the local
-	ports, at most _4096_ (see *ulimit -n* and
-	_net.ipv4.ip\_local\_port\_range_). Whichever is less counts.
+	ports, at most _4096_. Whichever is less counts. See *ulimit -n* and
+	_net.ipv4.ip\_local\_port\_range_.
 
 *--udp-loss-timeout* _DURATION_
 	How long a request can count on getting its reply when there is no room
@@ -506,8 +514,8 @@ TCP targets support pluggable framing:
 
 *--max-response-bytes* _N_
 	For *length-prefix* and *delimiter*: a longer response is an error.
-	Default: _134217728_ (128 MiB). Responses are discarded while they arrive,
-	so long ones take no memory. The limit finds servers that use another
+	Default: _134217728_. That is 128 MiB. Responses are discarded while they
+	arrive, so long ones take no memory. The limit finds servers that use another
 	framing: text taken for a 4-byte length is longer than the default.
 
 # BYTES SENT AND RECEIVED

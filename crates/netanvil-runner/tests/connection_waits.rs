@@ -6,7 +6,7 @@ use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use netanvil_core::TestResult;
+use netanvil_core::{Report, TestResult};
 use netanvil_runner::{run, Hooks};
 use netanvil_types::{
     ClientSignal, ConnectionConfig, InFlightCap, Protocol, ProtocolConfig, RateConfig,
@@ -155,7 +155,7 @@ fn too_few_connections_do_not_make_the_server_look_slow() {
         );
         assert!(s.connection_wait_ratio > 0.5, "{protocol} {s:?}");
         assert!(s.connection_wait_max_ns > 1_000_000_000, "{protocol} {s:?}");
-        let report = result.to_string();
+        let report = Report { result: &result }.to_string();
         assert!(report.contains("Wait for a connection"), "{report}");
     }
 }

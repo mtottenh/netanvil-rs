@@ -1,13 +1,18 @@
 //! Runs the real binary the way a script does: what is on stdout, and what the
 //! exit code says.
 
+mod clients;
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::ops::RangeInclusive;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use clients::https;
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing::machine;
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 use serde_json::Value;
 
@@ -18,15 +23,16 @@ fn alone() -> MutexGuard<'static, ()> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `args` are separated by spaces. The log is as verbose as possible, so that
-/// everything shows that goes to the wrong place.
+/// `args` are separated by spaces. The certificates are those of the running test.
+/// The log is as verbose as possible, so that everything shows that goes to the
+/// wrong place.
 fn cli(args: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_netanvil-cli"));
     command
         .args(args.split_whitespace())
         .env("RUST_LOG", "debug,wasmtime=off,cranelift=off")
-        .env_remove("NETANVIL_REDIS_PASSWORD")
-        .env_remove("NETANVIL_AGENT_TOKEN");
+        .env("NETANVIL_CERTS", machine().dir().path())
+        .env_remove("NETANVIL_REDIS_PASSWORD");
     command
 }
 
@@ -56,7 +62,8 @@ fn run(args: &str) -> Ended {
 }
 
 fn start_agent(artifacts: Option<&std::path::Path>) -> String {
-    let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let access = machine().access(Kind::Agent);
+    let mut server = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
     if let Some(dir) = artifacts {
         server.set_artifact_dir(dir.into());
     }
@@ -267,27 +274,16 @@ fn a_broken_plugin_is_a_wrong_argument() {
 #[test]
 fn arguments_that_would_be_ignored_or_cannot_work_are_wrong() {
     let server = recording::http();
-    let dir = tempfile::tempdir().unwrap();
-    let token = dir.path().join("token");
-    std::fs::write(&token, "0123456789abcdef0123456789abcdef").unwrap();
-    let token = token.display();
     let field = "--external-metrics-field load";
     for (command, expected) in [
-        (
-            format!("test --api-token-file {token}"),
-            "--api-token-file has no effect without --api-port",
-        ),
-        (
-            format!("leader --workers 127.0.0.1:1 --metrics-token-file {token}"),
-            "--metrics-token-file has no effect without --metrics-port",
-        ),
+        ("test --certs certificates".into(), "--api-port <"),
         (
             format!("test --external-metrics-url http://me:c2VjcmV0@127.0.0.1:1/ {field}"),
-            "--external-metrics-url): a user name or password is not supported",
+            "--external-metrics-url: a user name or password is not supported",
         ),
         (
             format!("test --external-metrics-url https://127.0.0.1:1/ {field}"),
-            "only http:// is supported",
+            "--external-metrics-url: only http:// is supported",
         ),
         (
             "test --control-interval 999ms".into(),
@@ -537,18 +533,13 @@ fn a_test_that_is_stopped_does_not_pass() {
         .spawn()
         .unwrap();
     let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
-    let addr = log.find_map(|line| {
-        let line = line.unwrap();
-        let (_, addr) = line.split_once("control API listening addr=")?;
-        Some(addr.trim().to_owned())
-    });
-    let addr = addr.expect("the address of the API");
+    let api = url_of_api(&mut log);
     // Until a request has succeeded, that would be a reason not to pass.
     let progress = log.find(|line| line.as_ref().unwrap().contains(" req/s "));
     assert!(progress.is_some());
     let rest = std::thread::spawn(move || log.map_while(Result::ok).collect::<Vec<_>>());
-    let client = reqwest::blocking::Client::builder().no_proxy().build();
-    let answer = client.unwrap().post(format!("http://{addr}/stop")).send();
+    let client = https(&machine().dir().files(Kind::Operator));
+    let answer = client.post(format!("{api}/stop")).send();
     assert!(answer.unwrap().status().is_success());
     let ended = Ended::new(child.wait_with_output().unwrap());
     let log = rest.join().unwrap().join("\n");
@@ -557,6 +548,17 @@ fn a_test_that_is_stopped_does_not_pass() {
     assert!(result["total_requests"].as_u64().unwrap() > 0);
     assert!(result["error"].as_str().unwrap().contains("stopped"));
     assert_eq!(result["verdict"]["passed"], false);
+}
+
+/// The control API of a test that has just been started, once its log says where
+/// it is. It listens on all interfaces, but the certificate is for this machine.
+fn url_of_api(log: &mut impl Iterator<Item = std::io::Result<String>>) -> String {
+    let port = log.find_map(|line| {
+        let line = line.unwrap();
+        let (_, addr) = line.split_once("control API listening addr=")?;
+        Some(addr.trim().rsplit(':').next()?.to_owned())
+    });
+    format!("https://localhost:{}", port.expect("the port of the API"))
 }
 
 /// A test that has sent all its requests and waits for the answers.
@@ -580,17 +582,11 @@ impl Waiting {
             .spawn()
             .unwrap();
         let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
-        let addr = log.find_map(|line| {
-            let line = line.unwrap();
-            let (_, addr) = line.split_once("control API listening addr=")?;
-            Some(addr.trim().to_owned())
-        });
-        let addr = addr.expect("the address of the API");
+        let api = url_of_api(&mut log);
         let log = std::thread::spawn(move || log.map_while(Result::ok).collect());
-        let client = reqwest::blocking::Client::builder().no_proxy().build();
-        let client = client.unwrap();
+        let client = https(&machine().dir().files(Kind::Operator));
         let hold = || {
-            let request = client.put(format!("http://{addr}/hold"));
+            let request = client.put(format!("{api}/hold"));
             let request = request.header("content-type", "application/json");
             request.body(r#"{"rps": 50}"#).send().unwrap().status()
         };
@@ -602,7 +598,7 @@ impl Waiting {
         Self {
             child,
             log,
-            stop: format!("http://{addr}/stop"),
+            stop: format!("{api}/stop"),
             client,
         }
     }
@@ -698,8 +694,8 @@ fn interrupt_leader_at(
 }
 
 fn state_of(agent: &str) -> String {
-    let client = reqwest::blocking::Client::builder().no_proxy().build();
-    let answer = client.unwrap().get(format!("http://{agent}/info")).send();
+    let client = https(&machine().dir().files(Kind::Leader));
+    let answer = client.get(format!("https://{agent}/info")).send();
     let info: Value = answer.unwrap().json().unwrap();
     info["state"].as_str().unwrap().into()
 }
@@ -882,8 +878,7 @@ fn end_daemon(
         .nth(1)
         .unwrap_or_else(|| panic!("{line}"));
     let addr = addr.split_whitespace().next().unwrap().to_owned();
-    let client = reqwest::blocking::Client::builder().no_proxy().build();
-    let client = client.unwrap();
+    let client = https(&machine().dir().files(Kind::Operator));
     let test = serde_json::json!({
         "targets": [format!("http://{target}/")],
         "rate": { "type": "Static", "rps": 50.0 },
@@ -891,7 +886,7 @@ fn end_daemon(
         "num_cores": 1,
     });
     let submit = || -> Value {
-        let answer = client.post(format!("http://{addr}/tests")).json(&test);
+        let answer = client.post(format!("https://{addr}/tests")).json(&test);
         answer.send().unwrap().json().unwrap()
     };
     let (first, _second) = (submit(), submit());
@@ -903,7 +898,7 @@ fn end_daemon(
         find("the load has ended");
     } else {
         loop {
-            let answer = client.get(format!("http://{addr}/tests/{id}")).send();
+            let answer = client.get(format!("https://{addr}/tests/{id}")).send();
             let info: Value = answer.unwrap().json().unwrap();
             if info["progress"]["total_requests"].as_u64() > Some(0) {
                 break;
@@ -1422,6 +1417,58 @@ fn redis_connections_follow_the_policy() {
     assert!(shared < requests, "{shared} connections for {requests}");
 }
 
+/// Its files would be mixed with those of the test before, or replace them.
+#[test]
+fn a_directory_with_an_event_log_is_not_used_again() {
+    let _alone = alone();
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let test = |cores| {
+        run(&format!(
+            "test --url http://{}/ --rps 50 --duration 1s --cores {cores} --event-log-dir {}",
+            server.addr,
+            dir.path().display()
+        ))
+    };
+    let log = || {
+        let files = std::fs::read_dir(dir.path()).unwrap().map(|file| {
+            let file = file.unwrap();
+            (file.file_name(), std::fs::read(file.path()).unwrap())
+        });
+        files.collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let first = test(2);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    let (kept, sent) = (log(), server.requests().len());
+
+    let second = test(1);
+    assert_eq!(second.code, 2, "{}", second.stderr);
+    for expected in [
+        dir.path().to_str().unwrap(),
+        "events_core_0.arrow",
+        "use another directory",
+    ] {
+        assert!(second.stderr.contains(expected), "{}", second.stderr);
+    }
+    assert_eq!(server.requests().len(), sent, "load was sent");
+    assert_eq!(log(), kept);
+}
+
+/// Not even root can create a file there.
+#[test]
+fn an_event_log_that_cannot_be_created_is_a_wrong_configuration() {
+    let _alone = alone();
+    let server = recording::http();
+    let ended = run(&format!(
+        "test --url http://{}/ --rps 50 --duration 1s --cores 1 --event-log-dir /proc/self",
+        server.addr
+    ));
+    assert_eq!(ended.code, 2, "{}", ended.stderr);
+    let expected = "cannot create the event log: /proc/self/events_core_0.arrow";
+    assert!(ended.stderr.contains(expected), "{}", ended.stderr);
+    assert!(server.requests().is_empty());
+}
+
 /// Each agent has its own log.
 #[test]
 fn agents_write_event_logs_for_the_leader() {
@@ -1442,10 +1489,72 @@ fn agents_write_event_logs_for_the_leader() {
             .collect();
         assert!(!sizes.is_empty() && sizes.iter().all(|size| *size > 0));
     }
+    let sent = server.requests().len();
+    let again = run(&format!("leader --workers {} {test}", agents.join(",")));
+    assert_eq!(again.code, 2, "{}", again.stderr);
+    assert!(again.stderr.contains("exists already"), "{}", again.stderr);
+    assert_eq!(server.requests().len(), sent, "load was sent");
 
     let ended = run(&format!("leader --workers {} {test}", start_agent(None)));
     assert_eq!(ended.code, 2);
     assert!(ended.stderr.contains("--artifact-dir"), "{}", ended.stderr);
+}
+
+/// Errors end up in logs.
+#[test]
+fn a_wrong_value_is_only_repeated_if_it_cannot_be_secret() {
+    let secret = "c2VjcmV0";
+    let test = "test --url http://127.0.0.1:1/";
+    for (command, expected) in [
+        (format!("{test} --header X={secret}"), "'...' for '--header"),
+        (format!("{test} --header=X={secret}"), "'...' for '--header"),
+        (format!("{test} -H X={secret}"), "'...' for '--header"),
+        (
+            format!("leader --url http://a/ --workers a:1,me:{secret}@a:1"),
+            "'...' for '--workers",
+        ),
+        (
+            format!("leader-server --workers me:{secret}@a:1"),
+            "'...' for '--workers",
+        ),
+        // Without the quotes that these need.
+        (format!("{test} --header X: {secret}"), "needs quotes"),
+        (
+            format!("leader --url http://a/ --workers a:1, me:{secret}@b:1"),
+            "needs quotes",
+        ),
+        (format!("{test} --urk {secret}"), "'--urk'"),
+        (format!("{test} --payload-hex {secret}"), "invalid hex"),
+        (
+            format!("test --url htps://a/?key={secret}"),
+            "invalid target: ",
+        ),
+        (
+            format!("test --url http://[{secret}]/"),
+            "invalid http target",
+        ),
+        (
+            format!("test --url http://a:x/?key={secret}"),
+            "invalid http target: ",
+        ),
+        (format!("{test} --header X:{secret}:\u{1}"), "header 'x'"),
+        (format!("{test} --header X\u{1}{secret}:1"), "(header 1)"),
+        (format!("{test} --rps abc"), "'abc' for '--rps"),
+        (format!("{test} --duration abc"), "'abc' for '--duration"),
+    ] {
+        let is_test = !command.starts_with("leader-server");
+        let output = if is_test { " --output json" } else { "" };
+        let ended = run(&format!("{command}{output}"));
+        assert_eq!(ended.code, 2, "{command}: {}", ended.stderr);
+        assert!(
+            ended.stderr.contains(expected),
+            "{command}: {}",
+            ended.stderr
+        );
+        assert!(!ended.stderr.contains(secret), "{}", ended.stderr);
+        assert!(!ended.stdout.contains(secret), "{}", ended.stdout);
+        assert_eq!(ended.stdout.contains(expected), is_test, "{}", ended.stdout);
+    }
 }
 
 #[test]
@@ -1460,7 +1569,15 @@ fn a_leader_daemon_does_not_ignore_half_of_the_external_metrics() {
         ("--external-metrics-field load", "--external-metrics-url"),
         (
             "--external-metrics-url file:///load --external-metrics-field load",
-            "http or https",
+            "--external-metrics-url: must be an http or https URL",
+        ),
+        (
+            "--external-metrics-url me:c2VjcmV0@a/ --external-metrics-field load",
+            "--external-metrics-url: must be an http or https URL",
+        ),
+        (
+            "--external-metrics-url http://me:c2VjcmV0@a:x/ --external-metrics-field load",
+            "--external-metrics-url: invalid port",
         ),
     ] {
         // The address is taken, so that it ends even if it accepts the options.
@@ -1471,5 +1588,6 @@ fn a_leader_daemon_does_not_ignore_half_of_the_external_metrics() {
         ));
         assert_eq!(ended.code, 2, "{}", ended.stderr);
         assert!(ended.stderr.contains(expected), "{}", ended.stderr);
+        assert!(!ended.stderr.contains("c2VjcmV0"), "{}", ended.stderr);
     }
 }

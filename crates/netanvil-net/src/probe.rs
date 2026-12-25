@@ -35,6 +35,9 @@ const VALID_FOR: Duration = Duration::from_secs(10);
 pub(crate) struct Probes {
     /// How long the replies took, and when they arrived.
     latest: RefCell<VecDeque<(Duration, Instant)>>,
+    /// How long they usually took, and until when that is so without another. Every
+    /// request asks for it, but few change it.
+    usual: Cell<Option<(Duration, Instant)>>,
     /// Whether one is on its way.
     is_running: Cell<bool>,
     /// Whether one ended without a reply since the last that had one.
@@ -46,21 +49,38 @@ impl Probes {
     /// least half of the probes needed, and a little more. Zero if too little is
     /// known.
     pub(crate) fn time_to_reply(&self, timeout: Duration, now: Instant) -> Duration {
-        let mut times = [Duration::ZERO; KEPT];
-        let mut n = 0;
-        for (took, at) in &*self.latest.borrow() {
-            if now.saturating_duration_since(*at) < VALID_FOR {
-                times[n] = *took;
-                n += 1;
-            }
-        }
-        if n < NEEDED {
-            return Duration::ZERO;
-        }
-        let usual = *times[..n].select_nth_unstable((n - 1) / 2).1;
+        let usual = match self.usual.get() {
+            Some((usual, until)) if now < until => usual,
+            _ => match self.calculate_usual(now) {
+                Some(usual) => usual,
+                None => return Duration::ZERO,
+            },
+        };
         // Never ask for all of the timeout, or nothing would be sent to a target
         // that is that slow.
         usual + (usual / 4).min(timeout.saturating_sub(usual) / 2)
+    }
+
+    /// `None` if too little is known.
+    fn calculate_usual(&self, now: Instant) -> Option<Duration> {
+        // In nanoseconds, which are quicker to sort.
+        let mut times = [0; KEPT];
+        let mut n = 0;
+        let mut first = now;
+        for (took, at) in &*self.latest.borrow() {
+            if now.saturating_duration_since(*at) < VALID_FOR {
+                times[n] = took.as_nanos() as u64;
+                n += 1;
+                first = first.min(*at);
+            }
+        }
+        if n < NEEDED {
+            return None;
+        }
+        times[..n].sort_unstable();
+        let usual = Duration::from_nanos(times[(n - 1) / 2]);
+        self.usual.set(Some((usual, first + VALID_FOR)));
+        Some(usual)
     }
 
     /// A request that is no probe was sent at `since` and is answered `now`.
@@ -82,6 +102,7 @@ impl Probes {
             latest.pop_front();
         }
         latest.push_back((took, now));
+        self.usual.set(None);
     }
 }
 
@@ -122,6 +143,9 @@ impl Drop for Probe {
 
 #[cfg(test)]
 mod tests {
+    use rand::rngs::SmallRng;
+    use rand::{Rng, SeedableRng};
+
     use super::*;
 
     const TIMEOUT: Duration = Duration::from_secs(1);
@@ -183,6 +207,22 @@ mod tests {
         }
     }
 
+    /// The other requests can still be answered in time. This is what so many
+    /// probes are for: with 5, it would look slow for a tenth of the time.
+    #[test]
+    fn a_target_that_is_slow_for_some_requests_does_not_look_slow() {
+        let mut random = SmallRng::seed_from_u64(0);
+        let (replies, start) = (Rc::<ReplyTimes>::default(), Instant::now());
+        let mut looked_slow = 0;
+        for i in 0..10_000 {
+            let now = start + ms(i);
+            let took = ms(if random.gen_bool(0.25) { 500 } else { 5 });
+            Probe::start(&replies, now - took).unwrap().answered(now);
+            looked_slow += u32::from(replies.probes.time_to_reply(TIMEOUT, now) > ms(100));
+        }
+        assert!(looked_slow < 400, "{looked_slow} of 10000");
+    }
+
     #[test]
     fn in_doubt_there_is_enough_time() {
         let (replies, now) = (Rc::<ReplyTimes>::default(), Instant::now());
@@ -192,7 +232,8 @@ mod tests {
             Probe::start(&replies, now - ms(700)).unwrap().answered(now);
             assert_eq!(needed(now), ms(expected));
         }
-        // That is too long ago.
+        // What was calculated is not used for longer than what it is based on.
+        assert_eq!(needed(now + VALID_FOR - ms(1)), ms(850));
         assert_eq!(needed(now + VALID_FOR), ms(0));
     }
 

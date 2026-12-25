@@ -95,7 +95,7 @@ impl ConnectionWait {
     /// All `limit` connections to the target are taken, so the request waits.
     /// [`Next::Newest`] applies to the queue with this request.
     pub fn begins(&self, limit: usize, replies: &Rc<ReplyTimes>) -> Next {
-        self.replies.replace(Some(replies.clone()));
+        self.is_for(replies);
         let now = Instant::now();
         self.queue.set(Some(Queue {
             limit,
@@ -116,26 +116,42 @@ impl ConnectionWait {
     /// that waited longest would have had the highest latency. So a target must
     /// not look fast because they are missing, after it was slow for a moment.
     pub fn ends(&self, replies: &Rc<ReplyTimes>) -> Result<Next, ExecutionError> {
-        self.left();
-        self.replies.replace(Some(replies.clone()));
+        let now = Instant::now();
+        self.left_at(now);
         let timeout = self.timeout.get();
-        let left = timeout.saturating_sub(self.start.elapsed());
-        if left < replies.probes.time_to_reply(timeout, Instant::now()) {
+        let waited = now - self.start;
+        if timeout.saturating_sub(waited) < replies.probes.time_to_reply(timeout, now) {
+            self.is_for(replies);
             return Err(self.timed_out().unwrap_or(ExecutionError::Timeout));
         }
         // As long as nobody waits for long, each request has enough time to
         // find out that replies take longer, and all can keep their turn.
-        let has_waited_long = self.start.elapsed() > timeout / 8;
-        Ok((has_waited_long && replies.selects_sample(timeout, Instant::now())).into())
+        let has_waited_long = waited > timeout / 8;
+        Ok((has_waited_long && replies.selects_sample(timeout, now)).into())
     }
 
     /// The wait is over.
     pub(crate) fn left(&self) {
+        self.left_at(Instant::now());
+    }
+
+    fn left_at(&self, now: Instant) {
         if let Some(queue) = self.queue.get() {
             self.queue.set(Some(Queue {
-                left: Some(Instant::now()),
+                left: Some(now),
                 ..queue
             }));
+        }
+    }
+
+    /// The request goes to the target with these replies.
+    fn is_for(&self, replies: &Rc<ReplyTimes>) {
+        let mut known = self.replies.borrow_mut();
+        if !known
+            .as_ref()
+            .is_some_and(|known| Rc::ptr_eq(known, replies))
+        {
+            *known = Some(replies.clone());
         }
     }
 
@@ -143,7 +159,7 @@ impl ConnectionWait {
     /// by its latest replies. If not, sending the request would only make the
     /// target look bad.
     pub(crate) fn can_be_answered(&self, replies: &Rc<ReplyTimes>) -> bool {
-        self.replies.replace(Some(replies.clone()));
+        self.is_for(replies);
         let timeout = self.timeout.get();
         self.start.elapsed() + replies.time_to_reply(timeout) <= timeout
     }
@@ -153,7 +169,7 @@ impl ConnectionWait {
     pub fn has_connection(&self, replies: &Rc<ReplyTimes>) {
         let since = self.served_at();
         replies.sent(since);
-        self.replies.replace(Some(replies.clone()));
+        self.is_for(replies);
         self.probe.replace(Probe::start(replies, since));
         self.has_connection.set(true);
     }

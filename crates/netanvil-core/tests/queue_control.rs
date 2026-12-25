@@ -209,7 +209,7 @@ fn a_test_that_ends_far_from_the_target_says_so() {
             sim.run(900.0, |_, rate, dt| {
                 let mut m = queue.window(rate, dt);
                 let noisy = |ns: u64| (ns as f64 * (0.3 * random.next()).exp()) as u64;
-                m.latency_p99_ns = m.latency_p99_ns.map(noisy);
+                m.latency_of_all.p99_ns = m.latency_of_all.p99_ns.map(noisy);
                 m
             });
             let warnings = sim.controller.warnings();
@@ -245,7 +245,7 @@ fn a_settled_queue_is_not_far_from_the_target() {
                 sim.run(60.0, |_, rate, dt| {
                     let mut m = queue.window(rate, dt);
                     let noisy = |ns: u64| (ns as f64 * (noise * random.next()).exp()) as u64;
-                    m.latency_p99_ns = m.latency_p99_ns.map(noisy);
+                    m.latency_of_all.p99_ns = m.latency_of_all.p99_ns.map(noisy);
                     m
                 });
                 let case = format!("{target} ms, interval {dt} s, seed {seed}, {end} s");
@@ -304,13 +304,13 @@ fn only_what_is_known_about_the_end_is_said_about_a_setpoint() {
     assert_eq!(proportional(&mut sim, 6.0), "", "only the warmup");
     assert!(proportional(&mut sim, 30.0).contains("still being tuned"));
     // Somebody else decides on the rate.
-    sim.controller.pause();
+    sim.controller.pause(1600.0);
     assert_eq!(sim.controller.warnings(), Vec::<String>::new());
 
     let slow = || Loop::new(load_setpoint(0.001), 3.0, 1200.0);
     let mut sim = slow();
     assert!(too_low(&proportional(&mut sim, 300.0)));
-    sim.controller.pause();
+    sim.controller.pause(1600.0);
     assert_eq!(sim.controller.warnings(), Vec::<String>::new());
     sim.controller.resume_from(1600.0);
     assert_eq!(proportional(&mut sim, 60.0), "", "right since then");
@@ -441,9 +441,9 @@ fn grow_into_limit(make: Make, dt: f64, noise: f64) -> (f64, f64) {
         let mut longest: f64 = 0.0;
         let result = sim.run(240.0, |_, rate, dt| {
             let mut m = queue.window(rate, dt);
-            let ns = m.latency_p99_ns.unwrap_or(0) as f64;
+            let ns = m.latency_of_all.p99_ns.unwrap_or(0) as f64;
             longest = longest.max(ns / 1e6);
-            m.latency_p99_ns = Some((ns * (noise * random.next()).exp()) as u64);
+            m.latency_of_all.p99_ns = Some((ns * (noise * random.next()).exp()) as u64);
             m
         });
         worst += longest / SEEDS as f64;
@@ -598,7 +598,7 @@ fn the_rate_goes_down_from_the_one_that_was_too_high_when_the_signal_is_lost() {
             m
         });
         if let Some(rate) = hold {
-            sim.controller.pause();
+            sim.controller.pause(rate);
             sim.controller.resume_from(rate);
         }
         let before = sim.rate();

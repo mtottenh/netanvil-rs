@@ -6,9 +6,11 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing;
 use netanvil_proto::cluster::*;
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
-use netanvil_types::{Placement, RateConfig, TestConfig};
+use netanvil_types::{EventLogOutput, Placement, RateConfig, TestConfig};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -20,21 +22,38 @@ fn alone() -> MutexGuard<'static, ()> {
 
 struct Agent {
     url: String,
-    client: reqwest::blocking::Client,
+    leader: reqwest::blocking::Client,
+    monitoring: reqwest::blocking::Client,
     /// `at_ms` of the latest report, which every request confirms.
     heard: Cell<u64>,
 }
 
 fn start_agent() -> Agent {
-    let server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
-    let url = format!("http://{}", server.local_addr().unwrap());
+    start_agent_in(None)
+}
+
+fn start_agent_in(artifacts: Option<&std::path::Path>) -> Agent {
+    let access = testing::access(Kind::Agent);
+    let mut server = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
+    if let Some(dir) = artifacts {
+        server.set_artifact_dir(dir.into());
+    }
+    let url = format!("https://{}", server.local_addr().unwrap());
     std::thread::spawn(move || server.run());
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap();
-    let heard = Cell::new(0);
-    Agent { url, client, heard }
+    let client = |kind| {
+        let certificate = testing::client(kind, Kind::Agent);
+        reqwest::blocking::Client::builder()
+            .use_preconfigured_tls((*certificate.tls).clone())
+            .no_proxy()
+            .build()
+            .unwrap()
+    };
+    Agent {
+        url,
+        leader: client(Kind::Leader),
+        monitoring: client(Kind::Metrics),
+        heard: Cell::new(0),
+    }
 }
 
 fn test_ref(id: &str) -> TestRef {
@@ -47,7 +66,7 @@ fn test_ref(id: &str) -> TestRef {
 impl Agent {
     fn send(&self, method: &str, path: &str, body: &impl Serialize) -> (u16, Value) {
         let reply = self
-            .client
+            .leader
             .request(method.parse().unwrap(), format!("{}{path}", self.url))
             .json(body)
             .send()
@@ -156,7 +175,7 @@ impl Agent {
     /// Every counter that Prometheus sees, histograms included.
     fn counters(&self) -> BTreeMap<String, f64> {
         let url = format!("{}/metrics/prometheus", self.url);
-        let text = self.client.get(url).send().unwrap().text().unwrap();
+        let text = self.monitoring.get(url).send().unwrap().text().unwrap();
         let samples = text.lines().filter(|line| !line.starts_with('#'));
         samples
             .map(|line| line.rsplit_once(' ').unwrap())
@@ -166,7 +185,7 @@ impl Agent {
     }
 
     fn is_idle(&self) -> bool {
-        let info = self.client.get(format!("{}/info", self.url)).send();
+        let info = self.leader.get(format!("{}/info", self.url)).send();
         let info: Value = info.unwrap().json().unwrap();
         info["state"] == "Idle"
     }
@@ -419,6 +438,55 @@ fn late_rate_commands_are_refused() {
     assert!(outcome.result.unwrap().counts.requests > 0);
 }
 
+/// The agent is ready, but the leader never says to start.
+#[test]
+fn a_test_that_was_never_started_leaves_no_files() {
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    let agent = start_agent_in(Some(dir.path()));
+    let server = recording::http();
+    let test = TestConfig {
+        event_log: Some(EventLogOutput {
+            output_dir: "events".into(),
+            sample_rate: 1.0,
+        }),
+        control_trace: Some("trace".into()),
+        rate: serde_json::from_str(
+            r#"{"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 10.0}, "constraints": []}}"#,
+        )
+        .unwrap(),
+        ..config(&server, 1)
+    };
+    let left = || std::fs::read_dir(dir.path()).unwrap().count();
+
+    // Long enough to look at the files before it runs out.
+    let lease = Duration::from_secs(5);
+    assert_eq!(agent.prepare("lapsed", lease, &test), None);
+    agent.await_phase("lapsed", TestPhase::Ready);
+    assert_eq!(left(), 2);
+    // Asking for a report would renew the lease.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !agent.is_idle() {
+        assert!(Instant::now() < deadline, "a ready test waits for ever");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(left(), 0);
+
+    let lease = Duration::from_secs(30);
+    assert_eq!(agent.prepare("stopped", lease, &test), None);
+    agent.await_phase("stopped", TestPhase::Ready);
+    assert_eq!(agent.about("stop", "stopped"), None);
+    agent.await_phase("stopped", TestPhase::Finished);
+    assert_eq!(left(), 0);
+
+    // The same names again.
+    assert_eq!(agent.prepare("run", lease, &test), None);
+    agent.await_phase("run", TestPhase::Ready);
+    assert_eq!(agent.rate("start", "run", 1, 20.0), None);
+    agent.await_phase("run", TestPhase::Finished);
+    assert!(dir.path().join("events/events_core_0.arrow").is_file());
+}
+
 #[test]
 fn a_test_ends_when_its_leader_is_gone() {
     let _alone = alone();
@@ -579,8 +647,13 @@ fn whoever_waits_for_the_end_finds_the_result() {
     agent.await_phase("t", TestPhase::Ready);
     assert_eq!(state(), "starting");
     assert_eq!(get("/test/result").0, 404);
+    let answered = server.requests().len();
     assert_eq!(agent.rate("start", "t", 1, 20.0), None);
     assert_eq!(state(), "running");
+    // With a request in flight, the first one does not end the test.
+    while server.requests().len() == answered {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     // The agent is free for the next one.
     for _ in 0..2 {
         assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
@@ -643,7 +716,7 @@ fn a_leader_of_another_version_is_told() {
         error.contains("9.9.9") && error.contains(RELEASE),
         "{error}"
     );
-    let info = agent.client.get(format!("{}/info", agent.url)).send();
+    let info = agent.leader.get(format!("{}/info", agent.url)).send();
     let info: NodeDescription = info.unwrap().json().unwrap();
     assert_eq!(info.protocol_version, PROTOCOL_VERSION);
     assert!(!info.instance.is_empty());
@@ -808,7 +881,7 @@ fn an_agent_says_whose_test_it_is_busy_with() {
     let _alone = alone();
     let (agent, server) = (start_agent(), recording::http());
     let busy_with = || {
-        let info = agent.client.get(format!("{}/info", agent.url)).send();
+        let info = agent.leader.get(format!("{}/info", agent.url)).send();
         let info: NodeDescription = info.unwrap().json().unwrap();
         info.busy_with
     };

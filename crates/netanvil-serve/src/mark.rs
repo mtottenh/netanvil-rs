@@ -2,8 +2,7 @@
 //!
 //! A certificate has one mark, `netanvil:KIND:NAME`, which is a URI among its
 //! alternative names. A CA has signed it, so nobody can give himself another
-//! one. `netanvil-certs` makes such certificates; the services do not look at
-//! the mark yet.
+//! one. `netanvil-certs` makes such certificates.
 
 use std::fmt;
 use std::str::FromStr;
@@ -12,9 +11,6 @@ use x509_parser::prelude::*;
 
 /// Whatever is a URI with this scheme is meant to be a mark.
 const SCHEME: &str = "netanvil";
-
-/// How long a name can be.
-const MAX_NAME: usize = 64;
 
 macro_rules! kinds {
     ($($(#[$meaning:meta])* $kind:ident = $word:literal,)*) => {
@@ -102,6 +98,9 @@ impl FromStr for Kind {
 pub struct Name(String);
 
 impl Name {
+    /// In characters.
+    pub const MAX_LENGTH: usize = 64;
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -114,15 +113,16 @@ impl FromStr for Name {
     /// read.
     fn from_str(name: &str) -> Result<Self, String> {
         let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-        let good = name.len() <= MAX_NAME
+        let good = name.len() <= Self::MAX_LENGTH
             && name.bytes().next().is_some_and(plain)
             && name.bytes().all(|b| plain(b) || b"._-".contains(&b));
         match good {
             true => Ok(Self(name.into())),
             false => Err(format!(
-                "{} is not a name: it needs 1 to {MAX_NAME} characters out of a-z, 0-9, '.', \
-                 '_' and '-', the first of them a letter or a digit",
-                quoted(name)
+                "{} is not a name: it needs 1 to {} characters out of a-z, 0-9, '.', '_' and '-', \
+                 the first of them a letter or a digit",
+                quoted(name),
+                Self::MAX_LENGTH
             )),
         }
     }
@@ -159,6 +159,26 @@ impl Mark {
             (None, _) => Ok(None),
             (Some(mark), None) => mark.parse().map(Some),
             (Some(_), Some(_)) => Err("the certificate has more than one mark".into()),
+        }
+    }
+
+    /// Who a client is that has this certificate. It has to say that it is for a
+    /// client, as `webpki` also accepts one that does not say what it is for.
+    pub fn of_client(certificate: &[u8]) -> Result<Self, String> {
+        let without = |what| {
+            format!(
+                "the certificate does not say {what}. One from 'netanvil-cli certs' does, and \
+                 'certs init --ca' can go on with the same CA"
+            )
+        };
+        let mark = Self::read(certificate)?.ok_or_else(|| without("who has it"))?;
+        let certificate = parse(certificate)?;
+        let usage = certificate
+            .extended_key_usage()
+            .map_err(|e| format!("the extended key usage of the certificate: {e}"))?;
+        match usage.is_some_and(|usage| usage.value.client_auth) {
+            true => Ok(mark),
+            false => Err(without("that it is for a client")),
         }
     }
 }
@@ -227,7 +247,7 @@ fn parse(certificate: &[u8]) -> Result<X509Certificate<'_>, String> {
 
 /// Text that somebody else has chosen, for an error message.
 fn quoted(text: &str) -> String {
-    let start: String = text.chars().take(MAX_NAME * 2).collect();
+    let start: String = text.chars().take(Name::MAX_LENGTH * 2).collect();
     match start.len() < text.len() {
         true => format!("{start:?}..."),
         false => format!("{text:?}"),
@@ -359,6 +379,29 @@ mod tests {
         ] {
             assert!(read(bad.clone()).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_client_needs_a_mark_and_the_right_usage() {
+        use rcgen::ExtendedKeyUsagePurpose::{Any, ClientAuth, ServerAuth};
+        let read = |names: &[&str], usages: &[rcgen::ExtendedKeyUsagePurpose]| {
+            let mut params = CertificateParams::default();
+            params.subject_alt_names = names.iter().copied().map(uri).collect();
+            params.extended_key_usages = usages.to_vec();
+            Mark::of_client(&signed(params))
+        };
+        let ann = "netanvil:operator:ann";
+        for usages in [&[ClientAuth][..], &[ServerAuth, ClientAuth]] {
+            assert_eq!(read(&[ann], usages), Ok(ann.parse().unwrap()));
+        }
+        // `webpki` accepts the first of these.
+        for usages in [&[][..], &[ServerAuth], &[Any]] {
+            let error = read(&[ann], usages).unwrap_err();
+            assert!(error.contains("for a client"), "{error}");
+        }
+        let error = read(&["spiffe://example/ann"], &[ClientAuth]).unwrap_err();
+        assert!(error.contains("netanvil-cli certs"), "{error}");
+        assert!(read(&[ann, ann], &[ClientAuth]).is_err());
     }
 
     #[test]

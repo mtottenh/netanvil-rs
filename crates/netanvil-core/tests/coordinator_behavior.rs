@@ -253,6 +253,19 @@ fn a_thread_that_does_not_stop_costs_one_grace_period_but_not_the_result() {
     assert!(fake.control_rx.drain().any(aborted));
 }
 
+/// A worker that is told to end at once can do so before the timer thread sends
+/// its last requests.
+#[test]
+fn requests_that_no_worker_has_seen_are_abandoned() {
+    let mut fake = fake(Duration::from_millis(10));
+    fake.metrics_tx.send(snapshot(5)).unwrap();
+    fake.timer_stats.dispatched.store(14, Relaxed);
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    let result = fake.coordinator.run().unwrap();
+    assert_eq!((result.total_requests, result.abandoned_requests), (5, 9));
+}
+
 #[test]
 fn a_stop_command_reaches_busy_workers_directly() {
     let mut fake = fake(Duration::from_secs(3600));
@@ -525,17 +538,25 @@ fn summary_of(report: MetricsSnapshot) -> String {
 #[test]
 fn the_summary_says_how_many_requests_the_latencies_do_not_include() {
     let mut report = snapshot(1000);
-    let not_included = |summary: &str| {
-        let line = summary.lines().find(|line| line.contains("not included:"));
-        line.map(|line| line.split_whitespace().nth(2).unwrap().to_string())
+    let not_included = |summary: &str| -> Vec<u64> {
+        let lines = summary
+            .lines()
+            .filter(|line| line.contains("not included:"));
+        lines
+            .map(|line| line.split_whitespace().nth(2).unwrap().parse().unwrap())
+            .collect()
     };
-    assert_eq!(not_included(&summary_of(report.clone())), None);
+    assert_eq!(not_included(&summary_of(report.clone())), [0; 0]);
     report.counts.errors = 40;
     report.counts.client_errors = 30;
     report.counts.unanswered = 25;
     report.counts.in_flight_drops = 3;
-    let summary = summary_of(report);
-    assert_eq!(not_included(&summary).unwrap(), "28", "{summary}");
+    report.abandoned_requests = 2;
+    let summary = summary_of(report.clone());
+    // Neither do the service times.
+    assert_eq!(not_included(&summary), [30, 30], "{summary}");
+    let json = serde_json::to_value(result_of(report)).unwrap();
+    assert_eq!(json["unanswered"], 30, "{json}");
 }
 
 #[test]

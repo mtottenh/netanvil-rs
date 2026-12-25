@@ -6,15 +6,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing;
 use netanvil_distributed::{
     CancelResult, LeaderMetricsState, NotSent, QueueConfig, ResultStore, TestId, TestInfo,
     TestQueue, TestSpec, TestStatus,
 };
-use netanvil_serve::Token;
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
     PluginConfig, PluginType, RateConfig, ResponseSignalConfig, SubmissionPolicy, TestConfig,
-    TlsClientConfig,
 };
 
 /// Every test has a spinning timer thread at real-time priority. If there are few
@@ -26,7 +26,8 @@ fn alone() -> MutexGuard<'static, ()> {
 
 /// Start an agent that says it has `cores` cores and return its address.
 fn start_agent(cores: usize) -> String {
-    let server = AgentServer::new("127.0.0.1:0", cores, None).unwrap();
+    let access = testing::access(Kind::Agent);
+    let server = AgentServer::new("127.0.0.1:0", cores, None, access).unwrap();
     let addr = server.local_addr().unwrap().to_string();
     std::thread::spawn(move || server.run());
     addr
@@ -52,6 +53,16 @@ fn run_scheduler(queue: &TestQueue, agents: &[&str]) {
     std::mem::forget(kill);
 }
 
+fn queue_config(agents: &[&str]) -> QueueConfig {
+    QueueConfig {
+        workers: agents.iter().map(|a| a.to_string()).collect(),
+        credentials: testing::client(Kind::Leader, Kind::Agent),
+        external_metrics: None,
+        agents: Arc::new(Mutex::new(Vec::new())),
+        leader_metrics: LeaderMetricsState::new(),
+    }
+}
+
 /// The scheduler ends like a process that is killed as soon as something is
 /// sent: whatever it was doing is not finished.
 fn run_until_killed(
@@ -61,28 +72,7 @@ fn run_until_killed(
     tokio::sync::oneshot::Sender<()>,
     std::thread::JoinHandle<()>,
 ) {
-    run_with(queue, queue_config(agents))
-}
-
-fn queue_config(agents: &[&str]) -> QueueConfig {
-    QueueConfig {
-        workers: agents.iter().map(|a| a.to_string()).collect(),
-        tls: None,
-        token: None,
-        allow_unencrypted_target_key: false,
-        external_metrics: None,
-        agents: Arc::new(Mutex::new(Vec::new())),
-        leader_metrics: LeaderMetricsState::new(),
-    }
-}
-
-fn run_with(
-    queue: &TestQueue,
-    config: QueueConfig,
-) -> (
-    tokio::sync::oneshot::Sender<()>,
-    std::thread::JoinHandle<()>,
-) {
+    let config = queue_config(agents);
     let (kill, killed) = tokio::sync::oneshot::channel();
     let scheduler = queue.clone();
     let thread = std::thread::spawn(move || {
@@ -132,11 +122,18 @@ fn steps(steps: &[(u64, f64)]) -> RateConfig {
     }
 }
 
+/// Somebody else with the certificate of a leader.
+fn another_client() -> reqwest::Client {
+    let certificate = testing::client(Kind::Leader, Kind::Agent);
+    let client = reqwest::Client::builder().use_preconfigured_tls((*certificate.tls).clone());
+    client.no_proxy().build().unwrap()
+}
+
 fn state_of(agent: &str) -> String {
-    let url = format!("http://{agent}/info");
+    let request = another_client().get(format!("https://{agent}/info"));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let info: serde_json::Value = rt
-        .block_on(async { reqwest::get(url).await?.json().await })
+        .block_on(async { request.send().await?.json().await })
         .unwrap();
     info["state"].as_str().unwrap().to_lowercase()
 }
@@ -216,8 +213,8 @@ fn a_test_that_one_agent_rejects_is_stopped_on_the_others() {
         ..config(&recording::http(), RateConfig::Static { rps: 1.0 })
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let start = reqwest::Client::new()
-        .post(format!("http://{busy}/test/start"))
+    let start = another_client()
+        .post(format!("https://{busy}/test/start"))
         .json(&own_test);
     assert!(rt.block_on(start.send()).unwrap().status().is_success());
 
@@ -305,15 +302,24 @@ fn queued_tests_run_one_after_another() {
     }
 }
 
-/// Passes everything on, except that it closes connections with a command to stop
-/// at once, as long as `is_broken` says so of the time since the first.
-fn proxy(agent: &str, is_broken: fn(usize, Duration) -> bool) -> (String, Arc<Mutex<usize>>) {
+/// Passes everything on between the leader and an agent, or breaks connections.
+struct Proxy {
+    /// Whether the connection breaks on which something comes from the leader, if
+    /// that has already happened so many times. What comes is encrypted.
+    is_broken: Box<dyn Fn(usize) -> bool + Send>,
+    broken: usize,
+}
+
+fn proxy(agent: &str) -> (String, Arc<Mutex<Proxy>>) {
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let (agent, closed) = (agent.to_string(), Arc::new(Mutex::new(0)));
-    let (count, first) = (closed.clone(), Arc::new(Mutex::new(None)));
+    let proxy = Arc::new(Mutex::new(Proxy {
+        is_broken: Box::new(|_| false),
+        broken: 0,
+    }));
+    let (agent, state) = (agent.to_string(), proxy.clone());
     std::thread::spawn(move || {
         for client in listener.incoming() {
             let (mut client, mut server) = (client.unwrap(), TcpStream::connect(&agent).unwrap());
@@ -323,19 +329,17 @@ fn proxy(agent: &str, is_broken: fn(usize, Duration) -> bool) -> (String, Arc<Mu
                 let _ = std::io::copy(&mut answers, &mut to_client);
                 let _ = to_client.shutdown(Shutdown::Both);
             });
-            let (count, first) = (count.clone(), first.clone());
+            let state = state.clone();
             std::thread::spawn(move || {
                 let mut buffer = vec![0; 1 << 16];
                 while let Ok(n @ 1..) = client.read(&mut buffer) {
-                    if String::from_utf8_lossy(&buffer[..n]).contains(r#""now":true"#) {
-                        let since = *first.lock().unwrap().get_or_insert_with(Instant::now);
-                        let mut count = count.lock().unwrap();
-                        if is_broken(*count, since.elapsed()) {
-                            *count += 1;
-                            break;
-                        }
-                    }
-                    if server.write_all(&buffer[..n]).is_err() {
+                    let is_broken = {
+                        let mut proxy = state.lock().unwrap();
+                        let is_broken = (proxy.is_broken)(proxy.broken);
+                        proxy.broken += usize::from(is_broken);
+                        is_broken
+                    };
+                    if is_broken || server.write_all(&buffer[..n]).is_err() {
                         break;
                     }
                 }
@@ -344,7 +348,7 @@ fn proxy(agent: &str, is_broken: fn(usize, Duration) -> bool) -> (String, Arc<Mu
             });
         }
     });
-    (addr, closed)
+    (addr, proxy)
 }
 
 /// Otherwise the next test would find it busy with requests that nobody waits for.
@@ -352,12 +356,15 @@ fn proxy(agent: &str, is_broken: fn(usize, Duration) -> bool) -> (String, Arc<Mu
 fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
     let _alone = alone();
     let silent = silent_server();
-    type IsBroken = fn(usize, Duration) -> bool;
-    let once: IsBroken = |closed, _| closed == 0;
-    let longer_than_the_leader_waits: IsBroken = |_, since| since < Duration::from_secs(5);
-    for (is_broken, is_lost) in [(once, false), (longer_than_the_leader_waits, true)] {
-        let (agent, closed) = proxy(&start_agent(1), is_broken);
-        let leader = start_leader(&[&agent]);
+    for (is_lost, restarts) in [(false, false), (true, false), (true, true)] {
+        let (agent, proxy) = proxy(&start_agent(1));
+        let dir = tempfile::tempdir().unwrap();
+        let mut leader = open_queue(dir.path());
+        let (kill, thread) = run_until_killed(&leader, &[&agent]);
+        let unwanted = || {
+            let store = ResultStore::open(dir.path(), 10).unwrap();
+            store.unwanted().to_vec()
+        };
         let server = recording::http();
         let next = config(&server, RateConfig::Static { rps: 20.0 });
         let first = TestConfig {
@@ -371,7 +378,8 @@ fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
             ..next.clone()
         };
         let first = leader.enqueue_config(first, "first".into()).unwrap();
-        let next = leader.enqueue_config(next, "next".into()).unwrap();
+        let later = next.clone();
+        let mut next = leader.enqueue_config(next, "next".into()).unwrap();
         let has_sent = |id| {
             let progress = leader.get_progress(id);
             progress.is_some_and(|p| p.counts.requests + p.window.in_flight.unwrap_or(0) > 0)
@@ -381,12 +389,26 @@ fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
             std::thread::sleep(Duration::from_millis(50));
         }
         leader.cancel(&first);
-        leader.cancel(&first);
+        assert!(unwanted().is_empty());
+        {
+            // Nothing gets through in between.
+            let mut proxy = proxy.lock().unwrap();
+            leader.cancel(&first);
+            assert_eq!(unwanted(), std::slice::from_ref(&first.0));
+            let (queue, id) = (leader.clone(), first.clone());
+            proxy.is_broken = match is_lost {
+                // At most two other requests can come before the one to end the test at
+                // once: one that was on its way, and one that the leader did not hold back.
+                false => Box::new(|broken| broken < 3),
+                // Until the leader gives up.
+                true => Box::new(move |_| !queue.get_info(&id).unwrap().status.is_final()),
+            };
+        }
         let cancelled = Instant::now();
 
         let info = wait_for(&leader, &first);
         assert_eq!(info.status, TestStatus::Cancelled);
-        assert!(*closed.lock().unwrap() > 0);
+        assert!(proxy.lock().unwrap().broken >= 3);
         let result = leader.get_result(&first).unwrap();
         let status = if is_lost { "lost" } else { "completed" };
         assert_eq!(result.nodes[0].status, status, "{:?}", info.error);
@@ -395,8 +417,20 @@ fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
             assert!(result.abandoned_requests.unwrap() > 0, "{result:?}");
         }
 
+        assert_eq!(!unwanted().is_empty(), is_lost);
+
+        let mut kill = Some(kill);
+        if restarts {
+            kill.take().unwrap().send(()).unwrap();
+            thread.join().unwrap();
+            leader = open_queue(dir.path());
+            kill = Some(run_until_killed(&leader, &[&agent]).0);
+            next = leader.enqueue_config(later, "next".into()).unwrap();
+        }
         let info = wait_for(&leader, &next);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+        assert!(unwanted().is_empty());
+        drop(kill);
         // It is 5 seconds long.
         let took = cancelled.elapsed();
         assert!(took < Duration::from_secs(30), "{took:?}");
@@ -539,7 +573,13 @@ fn a_cancelled_test_keeps_its_result() {
     assert_eq!((info.status, info.error), (TestStatus::Cancelled, None));
     let sent = server.requests().len() as u64;
     let result = leader.get_result(&id).unwrap();
-    assert_eq!(result.total_requests, sent);
+    // The second request ends the test at once: what the target has seen, but not
+    // answered by then, is abandoned.
+    let (finished, abandoned) = (result.total_requests, result.abandoned_requests.unwrap());
+    assert!(
+        finished <= sent && sent <= finished + abandoned,
+        "{sent} sent, {finished} finished, {abandoned} abandoned"
+    );
     // This was not the test that somebody wanted to know about.
     let verdict = result.verdict.unwrap();
     assert!(verdict.criteria[0].met && !verdict.passed, "{verdict:?}");
@@ -719,40 +759,6 @@ fn the_leader_judges_the_result_of_all_agents() {
         let actual = verdict.criteria[1].actual;
         assert_eq!(actual, Some(result.total_requests as f64));
     }
-}
-
-#[test]
-fn a_leader_does_not_send_private_keys_unencrypted() {
-    let agent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    agent.set_nonblocking(true).unwrap();
-    let addr = agent.local_addr().unwrap().to_string();
-    let dir = tempfile::tempdir().unwrap();
-    let leader = open_queue(dir.path());
-    let mut test = config(&recording::http(), RateConfig::Static { rps: 1.0 });
-    test.targets = vec!["https://127.0.0.1:1/".into()];
-    let key = "-----BEGIN PRIVATE KEY-----\nexample";
-    let cert = "-----BEGIN CERTIFICATE-----\nexample";
-    test.tls_client = Some(TlsClientConfig {
-        client_cert: Some(cert.into()),
-        client_key: Some(key.into()),
-        ..Default::default()
-    });
-    let id = leader.enqueue_config(test, "key".into()).unwrap();
-    // A token does not hide anything.
-    let token = Token::new("example-for-agents").unwrap();
-    let queue_config = QueueConfig {
-        token: Some(token),
-        ..queue_config(&[&addr])
-    };
-    std::mem::forget(run_with(&leader, queue_config).0);
-    let info = wait_for(&leader, &id);
-    assert_eq!(info.status, TestStatus::Failed);
-    let error = info.error.unwrap();
-    assert!(
-        error.contains("unencrypted") && !error.contains("example"),
-        "{error}"
-    );
-    assert!(agent.accept().is_err(), "the agent was contacted");
 }
 
 #[test]

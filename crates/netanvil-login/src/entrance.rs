@@ -238,6 +238,10 @@ impl ServerTls for Entrance {
         self.0.tls.config()
     }
 
+    fn needs_restart(&self) -> bool {
+        self.0.still_looks().is_err() || self.0.looks.have_failed()
+    }
+
     fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), Refused> {
         let Inner { tls, list, .. } = &*self.0;
         self.0.is_kept_fresh().map_err(Refused::unavailable)?;
@@ -485,6 +489,7 @@ mod tests {
             let entrance = entrance(&machine, tmp.path());
             // Whoever has no certificate is refused as well, but in another way.
             assert_eq!(entrance.check(&[]).unwrap_err().status, 403);
+            assert!(!entrance.needs_restart());
             let looked = std::thread::scope(|threads| {
                 let look = threads.spawn(|| look(&machine, &entrance.0));
                 look.join()
@@ -494,6 +499,7 @@ mod tests {
             assert_eq!(refused.status, 503, "{refused:?}");
             let expected = format!("this leader cannot look at its {what} any more");
             assert!(refused.error.starts_with(&expected), "{refused:?}");
+            assert!(entrance.needs_restart());
             // Another login would be of no use.
             let refused = say(&entrance, start()).await.unwrap_err();
             assert_eq!(refused.status, 503, "{refused:?}");
@@ -517,8 +523,14 @@ mod tests {
         let error = entrance.check(&[]).unwrap_err().error;
         let expected = "this leader has not been able to look at its files for ";
         assert!(error.starts_with(expected), "{error}");
+        // That does not repair a disk.
+        assert!(!entrance.needs_restart());
         entrance.0.looks.end_look();
         assert_eq!(entrance.check(&[]).unwrap_err(), is_good);
+        // An error in the program does, wherever it has ended the looks.
+        entrance.0.looks.fail();
+        assert_eq!(entrance.check(&[]).unwrap_err().status, 503);
+        assert!(entrance.needs_restart());
     }
 
     #[tokio::test]

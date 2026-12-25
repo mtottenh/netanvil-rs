@@ -262,9 +262,14 @@ impl Looks {
         Some(now.saturating_duration_since(began))
     }
 
-    /// Nobody looks any more.
-    fn fail(&self) {
+    /// Nobody looks any more. Then only a restart helps.
+    pub fn fail(&self) {
         *self.looking() = Looking::Failed;
+    }
+
+    /// Whether an error in the program has ended the looks.
+    pub fn have_failed(&self) -> bool {
+        *self.looking() == Looking::Failed
     }
 
     /// Whether a look has not ended for too long `now`, or nobody looks any more.
@@ -889,6 +894,10 @@ impl ServerTls for ServerFiles {
         self.live.side().config.clone()
     }
 
+    fn needs_restart(&self) -> bool {
+        still_looks(&self.live.read).is_err() || self.live.looks.have_failed()
+    }
+
     fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), Refused> {
         let is_fresh = self.live.is_kept_fresh();
         is_fresh.map_err(|why| Refused::unavailable(format!("this {} {why}", self.kind())))?;
@@ -1034,6 +1043,10 @@ impl ClientTls for ClientFiles {
             *side = Arc::new(ClientSide::new(trust, servers, &side.own, clock));
         }
         side.config.clone()
+    }
+
+    fn needs_restart(&self) -> bool {
+        still_looks(&self.0.read).is_err() || self.0.looks.have_failed()
     }
 
     fn until(&self) -> SystemTime {
@@ -1316,10 +1329,17 @@ mod tests {
             let longest = Files::LONGEST_LOOK.as_secs();
             assert!(seconds.is_some_and(|seconds| seconds > longest), "{error}");
         }
+        // That does not repair a disk.
+        assert!(!agent.needs_restart() && !leader.needs_restart());
         for looks in looks {
             assert!(looks.end(Instant::now()).unwrap() > Files::LONGEST_LOOK);
         }
         assert_eq!(both(), [Ok(()), Ok(())]);
+        // An error in the program does, wherever it has ended the looks.
+        for looks in looks {
+            looks.fail();
+        }
+        assert!(agent.needs_restart() && leader.needs_restart());
     }
 
     /// A pause of the whole program comes almost always between two looks. Only one that

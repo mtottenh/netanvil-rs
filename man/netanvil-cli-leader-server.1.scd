@@ -226,10 +226,14 @@ test, and shows the first 100 changes, at most 20 of them signals.
 	Everybody who can reach it can ask with *GET /health*, over plain HTTP,
 	whether a restart would help, and nothing else. Omit to disable.
 
-	The status is always 200: if the daemon hangs, there is no answer, and a
-	restart would not help against anything else, such as agents that cannot be
-	reached. The address has to be complete: _0.0.0.0:8081_ stands for all
-	interfaces. For the settings of a probe, see *netanvil-cli-agent*(1).
+	The status is 200 if the daemon works. It is 503 if an error in the program
+	keeps it from looking at its certificates or its list of users: until it is
+	started again, it refuses everybody then, or starts no test. If Kubernetes
+	does that, a running test ends, as whenever the daemon is stopped. If the
+	daemon hangs, there is no answer. A restart would not help against anything
+	else, such as agents that cannot be reached, or a disk that does not answer.
+	The address has to be complete: _0.0.0.0:8081_ stands for all interfaces.
+	For the settings of a probe, see *netanvil-cli-agent*(1).
 
 # EXTERNAL METRICS
 

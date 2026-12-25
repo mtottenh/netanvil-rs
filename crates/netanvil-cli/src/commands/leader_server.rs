@@ -7,7 +7,7 @@ use netanvil_certs::files;
 use netanvil_distributed::{
     LeaderApiState, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue,
 };
-use netanvil_serve::{Access, Audit, HealthPort, Port, Service};
+use netanvil_serve::{Access, Audit, ClientTls, HealthPort, Port, ServerTls, Service};
 use netanvil_types::{MetricsSource, SubmissionPolicy};
 
 use crate::access::{self, ApiFiles, Certificates, ClusterFiles, DaemonFiles, Exposure};
@@ -59,6 +59,10 @@ pub fn run(
         .with_context(|| format!("cannot write the audit log {}", audit_log.display()))?;
     let entrance = daemon.entrance(&api_files, audit.clone());
     let entrance = entrance.map_err(Failure::usage)?;
+    let needs_restart = {
+        let (entrance, tls) = (entrance.clone(), tls.clone());
+        move || needs_restart(&*entrance, &*tls)
+    };
     let health_listen = exposure.health_listen;
     let access = Access {
         tls: entrance.clone(),
@@ -152,9 +156,7 @@ pub fn run(
         };
         let health = async {
             match health {
-                // If it hangs, there is no answer. A restart would not help against
-                // anything else, such as agents that cannot be reached.
-                Some(port) => port.serve(|| true).await,
+                Some(port) => port.serve(move || !needs_restart()).await,
                 None => std::future::pending().await,
             }
         };
@@ -177,4 +179,45 @@ pub fn run(
         }
     });
     Ok(ended?)
+}
+
+/// Whether nothing else helps. If the daemon hangs, it cannot say so. A restart is of no use
+/// against anything else, such as agents that cannot be reached, or a disk that does not
+/// answer.
+fn needs_restart(api: &dyn ServerTls, leader: &dyn ClientTls) -> bool {
+    api.needs_restart() || leader.needs_restart()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use netanvil_certs::testing::Machine;
+    use netanvil_serve::Kind;
+
+    use super::*;
+
+    #[test]
+    fn a_leader_needs_a_restart_if_nobody_looks_at_its_certificates_any_more() {
+        let machine = Machine::new();
+        let api = || machine.server(Kind::Server);
+        let leader = || machine.client(Kind::Leader, Kind::Agent);
+        let ((good_api, bad_api), (good_leader, bad_leader)) =
+            ((api(), api()), (leader(), leader()));
+        assert!(!needs_restart(&*bad_api, &*bad_leader));
+        // There is no such time, so whoever asks for it panics.
+        machine.wait(Duration::MAX);
+        std::thread::scope(|threads| {
+            let looks = [
+                threads.spawn(|| bad_api.refresh()),
+                threads.spawn(|| bad_leader.refresh()),
+            ];
+            for look in looks {
+                look.join().unwrap_err();
+            }
+        });
+        assert!(!needs_restart(&*good_api, &*good_leader));
+        assert!(needs_restart(&*bad_api, &*good_leader));
+        assert!(needs_restart(&*good_api, &*bad_leader));
+    }
 }

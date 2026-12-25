@@ -1354,8 +1354,13 @@ anything to it: it answers `GET /health` with 200 or 503, and everything else wi
 404. It has limits of its own: 16 connections, of which a random one is closed for a
 new one, with 2 seconds and 4 KiB each. The answer is no if only a restart would help.
 That is the case for an agent with threads of earlier tests that do not end, as it
-takes no other test. It is not the case for an agent that is busy, nor for a leader
-as long as that can answer.
+takes no other test. It is also the case for both services if an error in the program has
+ended the thread that looks at their files, as they refuse everybody then, or start no
+test. Kubernetes starts them again after that, which ends a test that is running. Nothing is
+lost with it on an agent, as such an agent refuses its leader anyway. It is not the case for
+an agent that is busy, nor for a leader that cannot reach its agents, nor if the disk with
+the files does not answer: everybody is refused then as well, but a restart does not repair
+the disk. A service that hangs does not answer.
 
 ### Where services listen
 

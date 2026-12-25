@@ -107,6 +107,10 @@ pub trait ServerTls: Send + Sync {
     /// in it.
     fn config(&self) -> Arc<rustls::ServerConfig>;
 
+    /// Whether nobody looks at the files of the service any more because of an error in the
+    /// program. Then it refuses everybody until it is started again.
+    fn needs_restart(&self) -> bool;
+
     /// Whether the certificates that a client has shown at the beginning of its
     /// connection are still good, or the answer that says why not. This is asked for each
     /// request.
@@ -160,6 +164,10 @@ pub trait ClientTls: Send + Sync {
     /// not good any more or has been replaced. Connections with the one before must
     /// not be used then.
     fn config(&self) -> Arc<rustls::ClientConfig>;
+
+    /// Whether nobody looks at the files of the client any more because of an error in the
+    /// program. Then it can start nothing until it is started again.
+    fn needs_restart(&self) -> bool;
 
     /// When the certificate of the client ends.
     fn until(&self) -> SystemTime;

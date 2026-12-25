@@ -197,6 +197,10 @@ impl ServerTls for Tls {
         self.config.lock().unwrap().clone()
     }
 
+    fn needs_restart(&self) -> bool {
+        false
+    }
+
     fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), Refused> {
         assert_eq!(certificates.len(), 1);
         match *self.wrong.lock().unwrap() {

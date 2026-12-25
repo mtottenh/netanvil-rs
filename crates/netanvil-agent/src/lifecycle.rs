@@ -456,6 +456,11 @@ impl Agent {
         self.node.lock().unwrap()
     }
 
+    /// Whether nothing else helps. A node that is busy with a test does not need one.
+    pub fn needs_restart(&self) -> bool {
+        self.lock().is_blocked() || self.tls.needs_restart()
+    }
+
     /// Whether this node can run such a test at all.
     fn check(&self, config: &TestConfig) -> Result<(), StartError> {
         config.validate()?;
@@ -902,8 +907,11 @@ mod tests {
     }
 
     fn agent() -> Agent {
+        agent_with(testing::access(Kind::Agent).tls)
+    }
+
+    fn agent_with(tls: Arc<dyn ServerTls>) -> Agent {
         let start_timeout = Duration::from_secs(1);
-        let tls = testing::access(Kind::Agent).tls;
         Agent::new(
             NodeId("a".into()),
             "127.0.0.1:1".into(),
@@ -926,6 +934,20 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// It refuses everybody then.
+    #[test]
+    fn an_agent_needs_a_restart_if_nobody_looks_at_its_certificates_any_more() {
+        let machine = testing::Machine::new();
+        let files = machine.server(Kind::Agent);
+        let agent = agent_with(files.clone());
+        assert!(!agent.needs_restart());
+        // There is no such time, so whoever asks for it panics.
+        machine.wait(Duration::MAX);
+        let look = std::thread::spawn(move || files.refresh());
+        look.join().unwrap_err();
+        assert!(agent.needs_restart());
     }
 
     #[test]

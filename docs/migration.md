@@ -134,7 +134,8 @@ to get the old number, which was the number of CPUs minus 2.
 - **TLS handshakes can be shorter than with a program that was built from source in
   between**, with rustls 0.23.48 or later. It offered the key exchange P-384 first,
   which costs many servers more CPU time than X25519. Now X25519 is first again, as
-  in release 0.1.36.
+  in release 0.1.36. With a server that insists on P-384, they can take a round trip
+  longer instead, see netanvil-protocols(7).
 
 ### Names of delays
 

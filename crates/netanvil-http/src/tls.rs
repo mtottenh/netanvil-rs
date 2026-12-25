@@ -82,10 +82,9 @@ pub fn build_tls_config(
     Ok(client_config)
 }
 
-/// Offers key exchanges in the order that most clients use, because most servers
-/// take the first one. That of rustls starts with P-384, with which a server on
-/// OpenSSL 3.0 needs three times the CPU time per connection, so it would look
-/// slower than it is.
+/// Offers the key exchange X25519 first, because most servers take the first one.
+/// rustls starts with P-384, with which a server on OpenSSL 3.0 needs three times
+/// the CPU time per connection, so it would look slower than it is.
 fn crypto_provider() -> CryptoProvider {
     CryptoProvider {
         kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],

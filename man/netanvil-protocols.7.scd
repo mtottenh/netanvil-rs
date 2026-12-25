@@ -139,10 +139,16 @@ The *--target-* files are read by the command that starts the test and sent to
 the agents with it. Those connections are always encrypted.
 
 TLS connections to targets use TLS 1.2 or 1.3 with ECDHE key exchange and
-AES-GCM or ChaCha20-Poly1305. For the key exchange, they offer X25519 first, then
-P-256 and P-384, like most clients. Targets that only offer TLS 1.0 or 1.1, CBC
+AES-GCM or ChaCha20-Poly1305. Targets that only offer TLS 1.0 or 1.1, CBC
 cipher suites, or key exchange without ECDHE (RSA or DHE) cannot be tested: the
 handshake fails.
+
+For the key exchange, these connections offer X25519 first, then P-256 and P-384.
+Current browsers begin with the post-quantum X25519MLKEM768, which is not offered
+here. A server that insists on P-384, as rustls does since version 0.23.49, has to
+ask for it, so that a TLS 1.3 handshake takes another round trip. With
+*--target-no-resumption* and the policies _always-new_ and _no-reuse_, that is the
+case for every connection, otherwise only for the first ones of each core to a host.
 
 *--error-threshold* _CODE_
 	HTTP status codes >= this value count as errors. _0_ = transport errors

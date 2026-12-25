@@ -1,6 +1,6 @@
 # Simulated clients with sessions
 
-**Status:** design for decision, based on `main` at `49d4756`. Nothing of it is built. *Measured*
+**Status:** design for decision, based on `main` at `86ee826`. Nothing of it is built. *Measured*
 figures come from a prototype outside the repository, *simulated* ones from small models. A second
 design, made without sight of this one, came to the same clock, queue and first language. It
 differs mainly in decisions 2 and 6.
@@ -73,12 +73,12 @@ than the p90 of the durations: the load had not settled then.
 **Sessions without an end** are no failures, but they do not vanish from the percentiles either. A
 session counts as longer than all others if it was cut off, if it gave up because an answer never
 came, or if there was no place for it (section 2). The tool cannot know whether the server was too
-slow then or the limit too low, so it assumes the worse, as criteria do with requests today.
-Unlike today, the percentiles below rise, too. A percentile that falls among them is shown as `>
-41 s`, the least that it can be, and a limit on it is not met. One exception: who was cut off in a
-pause was not waiting, and counts with the *wait* so far. Sessions that gave up after an error
-response are left out, as failed requests are, and have their own line. So are starts dropped
-because the worker was behind. If more than half gave up, no limit is met.
+slow then or the limit too low, so it assumes the worse, as criteria do with requests today:
+percentiles are about all of them together. One that falls among those without an end is shown as
+`> 41 s`, the least that it can be, and a limit on it is not met. One exception: who was cut off
+in a pause was not waiting, and counts with the *wait* so far. Sessions that gave up after an
+error response are left out, as failed requests are, and have their own line. So are starts
+dropped because the worker was behind. If more than half gave up, no limit is met.
 
 **A step that fails** ends the session, as nobody buys without a login. It counts as "gave up at"
 this step. A request can say `on_failure = "continue"` or `retry = 2`; each attempt is a request
@@ -232,7 +232,7 @@ else here needs a new one.
 | Users from a file | Worker *i* of *n* has the rows *i*, *i + n*, … A session takes one at its start and gives it back at its end, so no user is active twice (an option allows it). Without a free one, the session is not started. So the file needs more rows than active sessions: *simulated*, 1,200 for 800 on 64 workers |
 | A lost agent | Without a lease it starts no steps, so it has stopped before the leader gives it up. If it cannot be reached again by the end, only its last report is known. Either way, the sessions that were active are counted as lost, and left out of the percentiles. One request timeout later, the other agents get its users |
 | Secrets | A value of that file is an object that prints as `[hidden]`, and that a request can use. Only `reveal()` gives its text. Results and the event log name the session and the row. The users, the file with steps and the script are hidden from everybody who may only look at a test, the names of steps are not. An agent gets only its own rows. A leader-server does not store them, like private keys today: after a restart, the test has to be submitted again |
-| Cookies | A small jar of our own per session, on by default: domain, path, `Secure`, expiry (RFC 6265). `cookie_store` needs three maps for each. Of two `Set-Cookie` headers, Lua and Rhai get only the last today; sessions get both |
+| Cookies | A small jar of our own per session, on by default: domain, path, `Secure`, expiry (RFC 6265). `cookie_store` needs three maps for each. Of two `Set-Cookie` headers, scripts got only the last. That is fixed (section 8) |
 | Targets | Sessions take several `--url` in turns and stay with theirs. Paths such as `/login` belong to it |
 | Protocols | HTTP first. The engine knows nothing of it, so Redis and TCP can follow. UDP and DNS are refused |
 | Addresses | Last stage: a range per agent, one address per session. The connection layer can already bind to one |
@@ -244,17 +244,16 @@ works inside the session, and `--max-connections` is refused.
 
 - *Memory:* 39 KB per connection with a request under way (*measured* without TLS), so 4 GB for
   100,000.
-- *TLS:* clients share no tickets, so each makes a full handshake: 0.9 ms of the tool's CPU time
-  today, and 0.4 ms if it offers X25519 first, as from stage 2 on (*measured*; section 8).
+- *TLS:* clients share no tickets, so each makes a full handshake: 0.4 ms of the tool's CPU time
+  (*measured*, with X25519).
 - *Ports:* 28,232 for each pair of a source address and an address of the target. If the kernel
-  picks them, each rests for 60 s after use, so only 297 visits of 35 s can start per second. And
-  once half of them are in use, each search stops the worker for about 1 ms. **So the tool picks
-  them itself** (`bind` with `SO_REUSEADDR`). It can then use its resting ports again if the
-  server has TCP timestamps, as Linux does; the first connection shows that. Otherwise about 270
-  such visits can start per second. As other programs cannot use these ports, a tenth stays free,
-  which leaves about 25,000 visits at once (calculated). *Measured* on one worker: 540 visits per
-  second, 18,900 at once, no errors, 1 % of the requests over 1 ms late. More takes targets,
-  agents, source addresses (stage 4), or the shared pool.
+  picks them, each rests for 60 s after use, so only 297 visits of 35 s can start per second. **So
+  the tool picks them itself** (`bind` with `SO_REUSEADDR`). It can then use its resting ports
+  again if the server has TCP timestamps, as Linux does; the first connection shows that.
+  Otherwise about 270 such visits can start per second. As other programs cannot use these ports,
+  a tenth stays free, which leaves about 25,000 visits at once (calculated). *Measured* on one
+  worker: 540 visits per second, 18,900 at once, no errors, 1 % of the requests over 1 ms late.
+  More takes targets, agents, source addresses (stage 4), or the shared pool.
 
 ## 6. Fast, slow and distant clients
 
@@ -364,21 +363,22 @@ per second). TLS is with X25519 first. Plain requests at 20,000: < 1 % (0/5).
 - With a stall of 2 s, all sessions started: 1,693 active at most, 1,271 at the end (calculated:
   1,670 and 1,270).
 
-**Found in today's code.** Whoever works on these files can cure it, or I do:
+**Found in today's code, and fixed on this branch**, each in a commit of its own:
 
-- `HttpExecutor` empties its cache of 1,024 parsed URLs at once. With many different URLs this
-  stops a worker for 1.4 ms every 1,024 requests; the p99 of delays is 1.1 instead of 0.3 ms.
-- With `https`, the tool offers the key exchange P-384 first, and browsers X25519. So a server
-  with OpenSSL 3.0 needs 3.4 instead of 1.1 ms of CPU time per connection, and looks slower than
-  it is.
-- Many new connections make response times look longer: with 400 per second to one target, the p50
-  is 8.9 ms, and 6.4 ms if the tool picks the ports itself (section 5).
+- The cache of 1,024 parsed URLs was emptied at once. With many different URLs, this stopped a
+  worker for 1.4 ms; the p99 of delays was 1.1 instead of 0.3 ms.
+- Of several response headers with one name, scripts got only the last. Now one string has them
+  all.
+- With `https`, the tool offered P-384 first, and browsers X25519. So a server with OpenSSL 3.0
+  needed 3.4 instead of 1.1 ms of CPU time per connection, and looked slower than it is.
+- With half of the local ports in use for a target, the kernel searched 1 ms for each new
+  connection: at 400 per second, the p50 was 7.4 instead of 6.4 ms.
 
 ## 9. Stages and proof
 
-As in the brief, but cookies and own connections come in stage 2, with the choice of ports and
-X25519 first, and kinds of clients in stage 3. In stage 2, leader and agents refuse sessions with
-a reason. Stage 3 changes the messages, so we have to agree on a protocol number.
+As in the brief, but cookies and own connections come in stage 2, kinds of clients in stage 3. In
+stage 2, leader and agents refuse sessions with a reason. Stage 3 changes the messages, so we have
+to agree on a protocol number.
 
 Stage 2 brings proofs 1 to 7 of the brief: 2 also as a closed loop, 3 within 5 %, 4 with drops,
 errors and both kinds of stop, 5 against the first steps of the same test. Stage 3 adds a lost

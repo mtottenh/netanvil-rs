@@ -484,6 +484,17 @@ const RULES: &[(For, &[&str])] = &[
             "target_no_resumption",
         ],
     ),
+    // Whether the connection was refused shows in the reply.
+    (
+        For::TcpModes(&[
+            TcpTestMode::Echo,
+            TcpTestMode::RR,
+            TcpTestMode::CRR,
+            TcpTestMode::Source,
+        ]),
+        &["tcp_fast_open"],
+    ),
+    (For::Without("no_response"), &["tcp_fast_open"]),
     (
         For::TcpModes(&[TcpTestMode::Echo]),
         &["framing", "delimiter", "no_response"],
@@ -557,6 +568,7 @@ const RULES: &[(For, &[&str])] = &[
             "connection_policy",
             "persistent_ratio",
             "conn_lifetime",
+            "tcp_fast_open",
         ],
     ),
     (
@@ -1299,6 +1311,7 @@ mod tests {
         ),
         ("", "http://a", "http://a --bandwidth 56k"),
         ("", "http://a", "http://a --dns-mode v4"),
+        ("", "http://a", "http://a --tcp-fast-open"),
         (
             "--target-no-resumption",
             "https://a",
@@ -1628,6 +1641,7 @@ mod tests {
         ("--redis-password-file @file", "", "redis"),
         ("--max-connections 5", "", "http tcp redis"),
         ("--connection-policy always-new", "", "http tcp redis"),
+        ("--tcp-fast-open", "", "http tcp redis"),
         (
             "--persistent-ratio 0.1",
             "--connection-policy mixed",
@@ -1682,6 +1696,7 @@ mod tests {
         ("--latency-us 5", "rr crr maerts"),
         ("--error-rate 5", "rr crr"),
         ("--timeout 5s", "echo rr crr stream maerts bidir"),
+        ("--tcp-fast-open", "echo rr crr maerts"),
     ];
 
     fn id(option: &str) -> String {

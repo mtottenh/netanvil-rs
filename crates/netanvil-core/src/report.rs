@@ -153,6 +153,16 @@ impl fmt::Display for Report<'_> {
             writeln!(f, "  Packet loss:     {:indent$}{loss}", "")?;
         }
 
+        if let Some(fast_open) = r.tcp_fast_open {
+            writeln!(f)?;
+            writeln!(
+                f,
+                "  TCP Fast Open:   {:>10} {}",
+                fast_open.accepted,
+                fast_open.describe()
+            )?;
+        }
+
         // Show throughput if any bytes were transferred
         if r.total_bytes_sent > 0 || r.total_bytes_received > 0 {
             writeln!(f)?;

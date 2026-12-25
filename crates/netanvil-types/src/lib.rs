@@ -42,7 +42,7 @@ pub use config::{
     UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
 pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
-pub use counts::{Counts, HeaderCounts, HeaderValues, SignalValues};
+pub use counts::{Counts, FastOpenCounts, HeaderCounts, HeaderValues, SignalValues};
 pub use criteria::{Criterion, Judgement, Measured, Verdict};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
@@ -58,8 +58,8 @@ pub use parse::ParseError;
 pub use placement::Placement;
 pub use redis_spec::RedisRequestSpec;
 pub use request::{
-    ClientError, Delays, ExecutionError, ExecutionResult, HttpRequestSpec, LatencyEvidence,
-    Outcome, ProtocolSpec, RequestContext, TimingBreakdown,
+    ClientError, Delays, ExecutionError, ExecutionResult, FastOpen, HttpRequestSpec,
+    LatencyEvidence, Outcome, ProtocolSpec, RequestContext, TimingBreakdown,
 };
 pub use signal::{read_answer, MetricsSource, SignalStore, MAX_SIGNAL_BYTES, SIGNAL_LIFETIME};
 pub use spec::{RateSpecConfig, SpecError, TestSpec};

@@ -288,6 +288,26 @@ fn extend_backlog(listener: &compio::net::TcpListener) {
     }
 }
 
+/// Accept connections with TCP Fast Open from clients that ask for it, if the
+/// machine allows that. Nothing changes for others.
+fn allow_fast_open(listener: &compio::net::TcpListener) {
+    // SAFETY: the descriptor is open for as long as the listener is borrowed, and
+    // the pointer is to an integer of the given size.
+    let result = unsafe {
+        libc::setsockopt(
+            listener.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_FASTOPEN,
+            std::ptr::from_ref(&ACCEPT_BACKLOG).cast(),
+            size_of_val(&ACCEPT_BACKLOG) as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        let e = std::io::Error::last_os_error();
+        tracing::debug!("no TCP Fast Open: {e}");
+    }
+}
+
 /// The tasks that serve the open connections, one entry each.
 ///
 /// They are told to stop through their handles and not by a flag they look at:
@@ -368,6 +388,7 @@ pub(crate) async fn tcp_accept_loop(
         .send_buffer_size(config.send_buf_size);
 
     extend_backlog(&listener);
+    allow_fast_open(&listener);
 
     let connections = Rc::new(Connections::default());
     let max_connections = config.max_connections;

@@ -247,7 +247,7 @@ of options:
 :  the options for TCP, UDP, DNS and Redis. Required for these targets
 |  _http_version_, _connection_policy_, _bandwidth_limit_bps_
 :  *--http-version*, *--connection-policy*, *--bandwidth*
-|  _timeout_, _connect_timeout_, _max_connections_, _max_in_flight_, _dns_mode_
+|  _timeout_, _connect_timeout_, _max_connections_, _max_in_flight_, _dns_mode_, _tcp_fast_open_
 :  the same
 |  _tls_client_
 :  *--target-\**. Certificates and keys are PEM text, not paths

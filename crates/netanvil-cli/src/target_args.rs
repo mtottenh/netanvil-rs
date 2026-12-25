@@ -102,6 +102,12 @@ pub struct TargetArgs {
     #[arg(long)]
     dns_mode: Option<DnsMode>,
 
+    /// Open connections with TCP Fast Open: the first request, or with TLS the
+    /// start of the handshake, leaves together with the SYN if the target has
+    /// handed out a cookie before
+    #[arg(long)]
+    tcp_fast_open: bool,
+
     /// PEM file with the CA certificates to trust for https:// targets instead
     /// of the system's
     #[arg(long, conflicts_with = "target_insecure")]
@@ -143,6 +149,7 @@ impl TargetArgs {
         spec.max_in_flight = self.max_in_flight;
         spec.bandwidth_limit_bps = self.bandwidth;
         spec.dns_mode = self.dns_mode;
+        spec.tcp_fast_open = self.tcp_fast_open;
         spec.connection_policy = match self.connection_policy {
             ConnectionPolicyName::KeepAlive => None,
             ConnectionPolicyName::AlwaysNew => Some(ConnectionPolicy::AlwaysNew),
@@ -216,6 +223,9 @@ mod tests {
             config.connections.dns_mode,
             Some(DnsMode::PreferV6)
         ));
+        assert!(!config.connections.tcp_fast_open);
+        let config = apply(&["--tcp-fast-open"]).unwrap();
+        assert!(config.connections.tcp_fast_open);
         assert!(apply(&["--dns-mode", "v5"]).is_err());
         assert!(apply(&["--connect-timeout", "soon"]).is_err());
     }

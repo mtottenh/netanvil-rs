@@ -10,9 +10,9 @@ use compio::buf::BufResult;
 use compio::io::AsyncRead;
 use compio::net::TcpStream;
 use netanvil_net::{
-    classify_connect, classify_io, close_socket, connect, probe, Attempt, BufferCache, Checkout,
-    Closing, ConnectOptions, Lease, Message, Pool, PoolConfig, Reusable, ReusePolicy, SocketState,
-    StreamReader, Uses,
+    classify_connect, classify_fast_open, classify_io, close_socket, connect, fast_open_outcome,
+    probe, Attempt, BufferCache, Checkout, Closing, ConnectOptions, Lease, Message, Pool,
+    PoolConfig, Reusable, ReusePolicy, SocketState, StreamReader, Uses,
 };
 use netanvil_types::redis_spec::RedisRequestSpec;
 use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext};
@@ -183,9 +183,18 @@ impl RedisExecutor {
         attempt: &Attempt,
     ) -> Result<(), ExecutionError> {
         let mut lease = self.checkout(spec.target, attempt).await?;
+        let conn = lease.conn();
+        let fast_open = self.config.connect.fast_open && conn.uses.completed == 0;
         let reply = self
-            .exchange(lease.conn(), &spec.command, &spec.args, Some(attempt))
-            .await?;
+            .exchange(conn, &spec.command, &spec.args, Some(attempt))
+            .await;
+        let reply = match reply {
+            Err(e) if fast_open => return Err(classify_fast_open(&conn.stream, e)),
+            reply => reply?,
+        };
+        if fast_open {
+            attempt.fast_open(fast_open_outcome(&conn.stream));
+        }
         // The reply was read completely, so the connection can be used again
         // even if it is an error.
         if self.reuse.completed(&mut lease.conn().uses) {

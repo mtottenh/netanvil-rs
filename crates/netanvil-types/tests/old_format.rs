@@ -133,6 +133,7 @@ fn every_field_of_0_1_36_keeps_its_value() {
             request_timeout: Some(Duration::from_secs(3)),
             connection_policy: ConnectionPolicy::KeepAlive,
             dns_mode: Some(DnsMode::PreferV6),
+            tcp_fast_open: false,
             max_in_flight_per_core: InFlightCap::Limit(77.try_into().unwrap()),
         },
         control_interval: Duration::from_secs(5),

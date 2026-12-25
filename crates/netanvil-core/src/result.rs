@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use netanvil_metrics::histogram::quantile_ns;
 use netanvil_metrics::{AggregateMetrics, LatencyHistograms};
-use netanvil_types::{Counts, HeaderCounts, LossRange, PacketCounterDeltas, SaturationInfo};
+use netanvil_types::{
+    Counts, FastOpenCounts, HeaderCounts, LossRange, PacketCounterDeltas, SaturationInfo,
+};
 use serde::Serialize;
 
 /// Final test results returned after a load test completes.
@@ -84,6 +86,10 @@ pub struct TestResult {
     /// answered, lost or given up. `None` if there are none, as in tests of
     /// other protocols.
     pub packet_loss: Option<LossRange>,
+    /// What came of opening connections with TCP Fast Open. `None` if the test
+    /// does not do that, or if no request on a new connection was answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_fast_open: Option<FastOpenCounts>,
     pub request_rate: f64,
     /// `None` if no request has completed.
     pub error_rate: Option<f64>,
@@ -181,6 +187,7 @@ impl TestResult {
             packets_given_up: packets.given_up,
             packets_surplus: packets.surplus,
             packet_loss: packets.loss(),
+            tcp_fast_open: counts.fast_open.any(),
             request_rate: counts.requests as f64 / secs,
             error_rate: counts.error_rate(),
             total_bytes_sent: counts.bytes_sent,

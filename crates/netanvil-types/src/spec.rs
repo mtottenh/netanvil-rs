@@ -164,6 +164,10 @@ pub struct TestSpec {
     )]
     pub dns_mode: Option<DnsMode>,
 
+    /// Whether to open connections with TCP Fast Open. Default: false.
+    #[serde(default)]
+    pub tcp_fast_open: bool,
+
     /// Limit on receiving from HTTP targets, in bits per second.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bandwidth_limit_bps: Option<u64>,
@@ -232,6 +236,7 @@ impl Default for TestSpec {
             max_connections: None,
             connect_timeout: None,
             dns_mode: None,
+            tcp_fast_open: false,
             bandwidth_limit_bps: None,
             tls_client: None,
             tracked_response_headers: Vec::new(),
@@ -467,6 +472,7 @@ const OPEN: &[&str] = &[
     "max_connections",
     "connect_timeout",
     "dns_mode",
+    "tcp_fast_open",
     "bandwidth_limit_bps",
     "tracked_response_headers",
     "md5_check_enabled",
@@ -560,6 +566,7 @@ impl TestSpec {
             max_connections,
             connect_timeout,
             dns_mode,
+            tcp_fast_open,
             bandwidth_limit_bps,
             tls_client,
             tracked_response_headers,
@@ -594,6 +601,7 @@ impl TestSpec {
                 request_timeout: optional("timeout", timeout)?,
                 connection_policy: connection_policy.unwrap_or(default.connection_policy),
                 dns_mode,
+                tcp_fast_open,
                 max_in_flight_per_core: max_in_flight,
             },
             control_interval: parse("control_interval", control_interval)?,

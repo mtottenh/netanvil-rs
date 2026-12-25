@@ -9,6 +9,7 @@ use compio::driver::ToSharedFd;
 use compio::net::{TcpStream, UdpSocket};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
+use crate::fast_open;
 use crate::pool::Closing;
 
 /// Requested UDP socket buffer size. The kernel caps it at `net.core.*mem_max`.
@@ -39,6 +40,14 @@ pub struct ConnectOptions {
     /// `TCP_MAXSEG`, the largest segment to agree to. `None` leaves it to the
     /// kernel.
     pub max_segment: Option<u32>,
+    /// Open connections for requests and replies with TCP Fast Open. Others are
+    /// opened as usual: without a reply, nobody would learn that the server
+    /// refused.
+    ///
+    /// Whoever uses such a connection has to know what
+    /// [`classify_fast_open`](crate::classify_fast_open) and
+    /// [`write_opening`](crate::write_opening) are for.
+    pub fast_open: bool,
 }
 
 /// Close a socket for [`Reusable::close`](crate::Reusable::close).
@@ -70,16 +79,21 @@ pub async fn connect(socket: &TcpStream, target: SocketAddr) -> io::Result<()> {
 impl ConnectOptions {
     /// A socket to [`connect`] to `target`, for requests and replies.
     pub fn tcp_socket(&self, target: SocketAddr) -> io::Result<TcpStream> {
-        self.tcp_with_nodelay(target, self.nodelay.unwrap_or(true))
+        let socket = self.tcp_with_nodelay(target, self.nodelay.unwrap_or(true))?;
+        if self.fast_open {
+            fast_open::enable(&socket)?;
+        }
+        TcpStream::from_std(socket.into())
     }
 
     /// A socket to [`connect`] to `target`, for a stream of data that nothing
     /// on this side waits for the effect of.
     pub fn tcp_stream_socket(&self, target: SocketAddr) -> io::Result<TcpStream> {
-        self.tcp_with_nodelay(target, self.nodelay.unwrap_or(false))
+        let socket = self.tcp_with_nodelay(target, self.nodelay.unwrap_or(false))?;
+        TcpStream::from_std(socket.into())
     }
 
-    fn tcp_with_nodelay(&self, target: SocketAddr, nodelay: bool) -> io::Result<TcpStream> {
+    fn tcp_with_nodelay(&self, target: SocketAddr, nodelay: bool) -> io::Result<Socket> {
         let source = self.source_for(target)?;
         let socket = Socket::new(
             Domain::for_address(target),
@@ -99,7 +113,7 @@ impl ConnectOptions {
             // Before connecting, as the server is told then.
             socket.set_tcp_mss(max_segment)?;
         }
-        TcpStream::from_std(socket.into())
+        Ok(socket)
     }
 
     /// A UDP socket connected to `target`.
@@ -256,6 +270,7 @@ mod tests {
             linger: Some(Duration::ZERO),
             source_addr: Some("127.0.0.2".parse().unwrap()),
             max_segment: Some(700),
+            fast_open: false,
         };
         let stream = opts.tcp_socket(target).unwrap();
         connect(&stream, target).await.unwrap();

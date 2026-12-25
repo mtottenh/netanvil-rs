@@ -266,6 +266,14 @@ impl Printable for StoredTestResult {
         if let Some(loss) = result.packets.and_then(|p| p.describe_loss()) {
             writeln!(out, "  Packet loss:    {loss}")?;
         }
+        if let Some(fast_open) = result.tcp_fast_open {
+            writeln!(
+                out,
+                "  TCP Fast Open:  {} {}",
+                fast_open.accepted,
+                fast_open.describe()
+            )?;
+        }
         writeln!(out, "  Avg RPS:        {:.1}", result.request_rate)?;
         if let Some(error_rate) = result.error_rate {
             writeln!(
@@ -407,6 +415,26 @@ mod tests {
         assert!(both.contains("(75.0%), and 2 more\n"), "{both}");
         assert!(both.contains("add more cores or nodes"), "{both}");
         assert_eq!(both.matches("behind others").count(), 1, "{both}");
+    }
+
+    #[test]
+    fn a_report_says_what_came_of_fast_open_if_it_was_used() {
+        let report = |tcp_fast_open| {
+            let result = StoredTestResult {
+                tcp_fast_open,
+                ..Default::default()
+            };
+            result.report().unwrap()
+        };
+        let used = report(Some(netanvil_types::FastOpenCounts {
+            accepted: 7,
+            no_cookie: 1,
+            ..Default::default()
+        }));
+        let line = "  TCP Fast Open:  7 of 8 connections (1 had no cookie)\n";
+        assert!(used.contains(line), "{used}");
+        let unused = report(None);
+        assert!(!unused.contains("Fast Open"), "{unused}");
     }
 
     #[test]

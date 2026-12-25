@@ -290,6 +290,17 @@ impl Default for TcpProtocolConfig {
     }
 }
 
+impl TcpProtocolConfig {
+    /// Whether requests end with a reply, rather than when they are sent.
+    pub fn awaits_replies(&self) -> bool {
+        match self.mode {
+            TcpTestMode::Echo => self.expect_response,
+            TcpTestMode::RR | TcpTestMode::CRR | TcpTestMode::Source => true,
+            TcpTestMode::Sink | TcpTestMode::Bidir => false,
+        }
+    }
+}
+
 /// UDP test options.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -757,6 +768,11 @@ pub struct ConnectionConfig {
     /// When unset, all of them, in the order of the resolver.
     #[serde(default, deserialize_with = "without_values::dns_mode")]
     pub dns_mode: Option<DnsMode>,
+    /// Open TCP connections with TCP Fast Open (RFC 7413): the first request
+    /// leaves together with the SYN, if the server has handed out a cookie
+    /// before. Says nothing about connections that are used again.
+    #[serde(default)]
+    pub tcp_fast_open: bool,
     /// Maximum concurrent in-flight requests per I/O core. When at capacity,
     /// new requests are dropped (not queued) and counted as in-flight drops.
     #[serde(default)]
@@ -859,6 +875,7 @@ impl Default for ConnectionConfig {
             request_timeout: None,
             connection_policy: ConnectionPolicy::KeepAlive,
             dns_mode: None,
+            tcp_fast_open: false,
             max_in_flight_per_core: InFlightCap::Auto,
         }
     }

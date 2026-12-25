@@ -206,7 +206,7 @@ Summary:
 	*--target-ciphers*, *--target-no-resumption*
 
 	*HTTP, TCP and Redis*: *--max-connections*, *--connection-policy*,
-	*--persistent-ratio*, *--conn-lifetime*
+	*--persistent-ratio*, *--conn-lifetime*, *--tcp-fast-open*
 
 	*HTTP, TCP and UDP*: *--payload*, *--payload-hex*, *--payload-file*
 

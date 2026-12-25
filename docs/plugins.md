@@ -563,6 +563,12 @@ return {
 Everything else, such as the framing, mode and response settings, comes from the
 test configuration (`--url` and CLI flags).
 
+So do connections. A plugin describes a request, and whether that needs a new
+connection is only decided when it is sent. Options such as `--connection-policy`
+and `--tcp-fast-open` therefore work the same with all plugins, and `ctx` has nothing
+about them. With `--tcp-fast-open`, a request can in rare cases reach the target twice
+(see `netanvil-protocols(7)`), which matters if yours change something.
+
 ### Targets
 
 Requests of all protocols but HTTP go to the `--url` targets in turn. A plugin can

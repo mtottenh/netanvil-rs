@@ -11,6 +11,7 @@ use netanvil_core::{
     HealthCounters, KeepEventRecords, LayoutCallback, TestResult,
 };
 use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutorFactory, ObserveConfig};
+use netanvil_net::ConnectOptions;
 use netanvil_plugin::PluginSpec;
 use netanvil_types::kinds::is_encrypted;
 use netanvil_types::target::Targets;
@@ -140,6 +141,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start>
                 max_connections,
                 max_total_connections,
                 policy: config.connections.connection_policy.clone(),
+                connect: connect_options(&config),
                 ..Default::default()
             };
             prepare_socket(
@@ -207,6 +209,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start>
                 max_connections,
                 max_total_connections,
                 policy: config.connections.connection_policy.clone(),
+                connect: connect_options(&config),
                 ..Default::default()
             };
             prepare_socket(
@@ -238,6 +241,14 @@ pub(crate) fn connection_limits(config: &TestConfig) -> (usize, usize) {
         config.max_connections(),
         netanvil_net::connection_budget(workers(config)),
     )
+}
+
+/// How TCP and Redis connections are opened.
+fn connect_options(config: &TestConfig) -> ConnectOptions {
+    ConnectOptions {
+        fast_open: config.connections.tcp_fast_open,
+        ..Default::default()
+    }
 }
 
 /// Assemble a TCP, UDP, DNS or Redis test. `options` are the defaults for
@@ -312,6 +323,7 @@ fn prepare_http(config: TestConfig) -> Result<Start> {
         max_connections: config.max_connections(),
         connection_policy: connections.connection_policy.clone(),
         dns_mode: connections.dns_mode.clone(),
+        tcp_fast_open: connections.tcp_fast_open,
         http_version: config.http_version,
         bandwidth_bps: config.bandwidth_limit_bps,
         tls: tls_settings(&config),

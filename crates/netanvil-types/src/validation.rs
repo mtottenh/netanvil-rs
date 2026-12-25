@@ -409,6 +409,7 @@ impl TestConfig {
                     "max_connections_per_core",
                     connections.max_connections_per_core.is_some(),
                 ),
+                ("tcp_fast_open", connections.tcp_fast_open),
             ];
             if let Some((name, _)) = unused.iter().find(|(_, is_set)| *is_set) {
                 return fail(format!(
@@ -420,6 +421,12 @@ impl TestConfig {
         // that request are only required without one.
         let has_plugin = self.plugin.is_some();
         match options {
+            // Nothing would notice a refusal: the kernel takes the data before
+            // the server has answered at all.
+            ProtocolConfig::Tcp(tcp) if connections.tcp_fast_open && !tcp.awaits_replies() => fail(
+                "connections.tcp_fast_open needs requests that wait for a reply: it does not \
+                     work in the modes sink and bidir, or without expect_response",
+            ),
             ProtocolConfig::Tcp(tcp) => validate_tcp(tcp, has_plugin),
             ProtocolConfig::Udp(udp) if udp.payload.len() > MAX_UDP_PAYLOAD => fail(format!(
                 "udp: payload is {} bytes, the maximum is {MAX_UDP_PAYLOAD}",
@@ -752,6 +759,7 @@ mod tests {
         ];
         let no_reuse: Edit = |c| c.connections.connection_policy = ConnectionPolicy::AlwaysNew;
         let limited: Edit = |c| c.connections.max_connections_per_core = Some(1);
+        let fast_open: Edit = |c| c.connections.tcp_fast_open = true;
         let protocols = [
             (
                 ProtocolConfig::Tcp(TcpProtocolConfig {
@@ -789,7 +797,13 @@ mod tests {
             for (name, edit) in http_only {
                 rejects(edited(edit), &format!("{name} is only supported for HTTP"));
             }
-            for (edit, error) in [(no_reuse, policy_error), (limited, limit_error)] {
+            // Not for the protocols without connections either.
+            let fast_open_error = policy_error.map(|_| "tcp_fast_open");
+            for (edit, error) in [
+                (no_reuse, policy_error),
+                (limited, limit_error),
+                (fast_open, fast_open_error),
+            ] {
                 match error {
                     Some(error) => rejects(edited(edit), error),
                     None => edited(edit).unwrap(),
@@ -1160,6 +1174,40 @@ mod tests {
             }],
         }});
         traced(serde_json::from_value(adaptive).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn fast_open_needs_replies() {
+        for (mode, expect_response, is_valid) in [
+            ("echo", true, true),
+            ("echo", false, false),
+            ("rr", true, true),
+            ("crr", true, true),
+            ("stream", true, false),
+            ("maerts", true, true),
+            ("bidir", true, false),
+        ] {
+            let options = TcpProtocolConfig {
+                mode: mode.parse().unwrap(),
+                expect_response,
+                response_size: ValueDistribution::Fixed(if mode == "echo" { 0 } else { 5 }),
+                payload: if mode == "maerts" { vec![] } else { vec![1] },
+                request_size: match mode {
+                    "echo" | "maerts" => ValueDistribution::Fixed(0),
+                    _ => ValueDistribution::Fixed(1),
+                },
+                ..Default::default()
+            };
+            let result = with(|c| {
+                c.targets = vec!["tcp://127.0.0.1:9".into()];
+                c.protocol = Some(ProtocolConfig::Tcp(options));
+                c.connections.tcp_fast_open = true;
+            });
+            match is_valid {
+                true => result.unwrap(),
+                false => rejects(result, "tcp_fast_open needs requests that wait for a reply"),
+            }
+        }
     }
 
     /// Accepting an option means that it has an effect.

@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use clap::builder::NonEmptyStringValueParser;
 use clap::{CommandFactory, FromArgMatches, Parser};
 
 mod access;
@@ -235,7 +236,7 @@ enum Commands {
         leader: String,
 
         /// ID of the test [default: the one that runs, or else the next one]
-        #[arg(long, value_name = "ID")]
+        #[arg(long, value_name = "ID", value_parser = NonEmptyStringValueParser::new())]
         test: Option<String>,
 
         #[arg(long, value_name = "DIR", help = access::help_on_places())]

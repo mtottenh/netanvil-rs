@@ -998,6 +998,8 @@ fn whoever_cannot_watch_is_told_why() {
     terminal.send("q");
     assert!(terminal.end().success());
 
+    let (code, said) = refusal(leader.watch("--test").arg(""));
+    assert_eq!(code, Some(2), "{said}");
     let (code, said) = refusal(&mut leader.watch("--test nonsense"));
     let expected = format!("the leader at {} knows no test nonsense", leader.addr);
     assert!(said.contains(&expected), "{said}");

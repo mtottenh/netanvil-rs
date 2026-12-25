@@ -1344,6 +1344,46 @@ fn hostile_text_stays_text() {
     assert!(seen.contains("北 京 北 京"), "{seen}");
 }
 
+/// Both can have trouble with a certificate, and not on the same machine.
+#[test]
+fn the_log_tells_whoever_watches_from_the_leader() {
+    let now = Instant::now();
+    let about = About {
+        on_agents: true,
+        ..Default::default()
+    };
+    let mut app = App::new(about, now);
+    let line = || Line {
+        number: 1,
+        age_ms: 0,
+        level: Level::Warn,
+        node: None,
+        thread: None,
+        text: "the certificate ends soon".into(),
+    };
+    app.model.write(line(), now);
+    app.model.write_of_watch(line(), now);
+    keys(&mut app, "6");
+    let said = |app: &mut App| -> Vec<String> {
+        let screen = text(&draw(app, 100, 30));
+        let lines = screen.lines().filter(|line| line.contains("0:00 "));
+        let words = |line: &str| {
+            line.split_whitespace()
+                .take(4)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        lines.map(words).collect()
+    };
+    let both = ["0:00 WARN leader the", "0:00 WARN watch the"];
+    assert_eq!(said(&mut app), both);
+    keys(&mut app, "/ w a t c h enter");
+    assert_eq!(said(&mut app), both[1..]);
+    // And below the others, in full.
+    keys(&mut app, "k");
+    assert_eq!(said(&mut app), [both[1], "─ 0:00 WARN watch"]);
+}
+
 #[test]
 fn colour_only_repeats_what_is_there_without_it() {
     for (which, ..) in TESTS {

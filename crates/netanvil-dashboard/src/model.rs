@@ -186,6 +186,8 @@ pub struct Entry {
     pub level: Level,
     /// `None` = the leader, or the view if it is `noticed`.
     pub node: Option<String>,
+    /// The program with the view has written it, and only watches.
+    pub is_watch: bool,
     /// The thread that has written it.
     pub thread: Option<Role>,
     pub text: String,
@@ -199,6 +201,15 @@ impl Entry {
     /// The thread that it is about.
     pub fn of_thread(&self) -> Option<Role> {
         self.about.or(self.thread)
+    }
+
+    /// The program that has written it: an agent, or the name of a command.
+    pub fn writer(&self) -> &str {
+        match &self.node {
+            Some(node) => node,
+            None if self.is_watch => "watch",
+            None => "leader",
+        }
     }
 }
 
@@ -477,6 +488,7 @@ impl Model {
                 at,
                 level,
                 node: place.node().map(String::from),
+                is_watch: false,
                 thread: place.thread(),
                 text,
                 noticed: Some(word),
@@ -487,6 +499,15 @@ impl Model {
 
     /// Add a line that somebody has written.
     pub fn write(&mut self, line: Line, arrived: Instant) {
+        self.add(line, arrived, false);
+    }
+
+    /// Add one of the program with the view, if the leader is another one.
+    pub fn write_of_watch(&mut self, line: Line, now: Instant) {
+        self.add(line, now, true);
+    }
+
+    fn add(&mut self, line: Line, arrived: Instant, is_watch: bool) {
         let age = (line.age_ms as f64 / 1_000.0).min(OLDEST);
         let at = seconds(self.zero, arrived) - age;
         let node = line.node.map(|node| printable(&node).into_owned());
@@ -499,6 +520,7 @@ impl Model {
             at,
             level: line.level,
             node: node.or_else(own),
+            is_watch,
             thread: line.thread,
             about: worker_in(&text),
             text,

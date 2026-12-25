@@ -277,7 +277,7 @@ fn connect(room: usize, log: Arc<Log>, is_elsewhere: bool) -> (Remote, Teller) {
     let (sender, news) = sync_channel(room);
     let (wishes, receiver) = flume::unbounded();
     let output = Output {
-        sign: if is_elsewhere { "here: " } else { "" },
+        only_watches: is_elsewhere,
         ..Output::new(log)
     };
     let teller = Teller {
@@ -540,6 +540,7 @@ pub mod tests {
     use netanvil_certs::testing::machine;
     use netanvil_distributed::{News, TestInfo, TestStatus};
     use netanvil_proto::live::{Node, Snapshot};
+    use netanvil_proto::log::Level;
     use netanvil_serve::{Kind, Port};
 
     /// How a leader describes a test about which there is nothing more to say.
@@ -874,6 +875,21 @@ pub mod tests {
         over.info.not_stored = Some("the disk is full".into());
         let words = after(&[over], false);
         assert!(words.contains("lost when the leader ends: the disk is full\nFor"));
+    }
+
+    /// What `watch` says is not about the machine of the leader.
+    #[test]
+    fn the_log_tells_whoever_watches_from_the_leader() {
+        for (is_elsewhere, writer) in [(false, "leader"), (true, "watch")] {
+            let log = Arc::new(Log::new(10));
+            log.write(Level::Warn, None, "cannot read it".into());
+            let (mut view, _teller) = connect(64, log, is_elsewhere);
+            let mut app = app(Instant::now());
+            assert!(view.update(&mut app));
+            let lines = app.model.log.iter();
+            let lines: Vec<_> = lines.map(|line| (line.writer(), &*line.text)).collect();
+            assert_eq!(lines, [(writer, "cannot read it")]);
+        }
     }
 
     /// Whoever leaves the view of a test elsewhere is done with this program, but not

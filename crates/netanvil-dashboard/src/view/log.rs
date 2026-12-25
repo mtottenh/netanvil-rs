@@ -60,7 +60,7 @@ impl Page<'_> {
         if app.place == Place::Test {
             let node = match (&row.nodes[..], line.noticed) {
                 ([], Some(_)) => "all".into(),
-                ([], None) => "leader".into(),
+                ([], None) => line.writer().into(),
                 ([one], _) => one.clone(),
                 (several, _) => format!("{} agents", several.len()),
             };
@@ -172,7 +172,7 @@ impl Page<'_> {
                 format!("{node} › {role}")
             }
             Some(place) => place.name(),
-            None => "leader".into(),
+            None => line.writer().into(),
         };
         let (name, end) = match chosen.lines {
             1 if place.is_some_and(|place| place != app.place) => {

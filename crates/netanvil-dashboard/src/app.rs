@@ -955,6 +955,7 @@ pub struct Row {
     /// The agents and threads that say it, as far as they are known.
     pub nodes: Vec<String>,
     pub threads: Vec<Role>,
+    is_watch: bool,
     level: Level,
     noticed: Option<Word>,
     says: String,
@@ -977,6 +978,7 @@ impl Row {
             lines: 1,
             nodes: line.node.iter().cloned().collect(),
             threads: line.thread.into_iter().collect(),
+            is_watch: line.is_watch,
             level: line.level,
             noticed: line.noticed,
             says,
@@ -985,7 +987,8 @@ impl Row {
     }
 
     fn is_like(&self, other: &Self) -> bool {
-        self.level == other.level && self.noticed == other.noticed && self.says == other.says
+        let of = |row: &Self| (row.is_watch, row.level, row.noticed);
+        of(self) == of(other) && self.says == other.says
     }
 }
 
@@ -1020,13 +1023,13 @@ pub fn fold<'a>(lines: impl Iterator<Item = &'a Entry>) -> Vec<Row> {
 
 /// A line as it is searched.
 fn whole(line: &Entry) -> String {
-    let node = line.node.as_deref().unwrap_or("leader");
+    let writer = line.writer();
     let thread = line
         .of_thread()
         .map_or(String::new(), |role| role.to_string());
     let word = line.noticed.map_or("", Word::text);
     let (at, level) = (fmt::clock(line.at), name_of_level(line.level));
-    format!("{at} {node} {thread} {level} {word} {}", line.text)
+    format!("{at} {writer} {thread} {level} {word} {}", line.text)
 }
 
 pub fn name_of_level(level: Level) -> &'static str {

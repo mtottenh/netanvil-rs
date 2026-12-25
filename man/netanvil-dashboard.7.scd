@@ -54,7 +54,8 @@ says where you are.
 	The rate and its limits. In adaptive mode, which limit holds the rate back.
 
 *6* Log
-	What the program has to say, with the thread that said it. */* searches: each word
+	What the program has to say, with the agent and the thread that said it. _watch_ is
+	the program in front of you, if the leader is another one. */* searches: each word
 	has to occur in a line, and *!word* must not. *e*, *w*, *i* and *d* choose the
 	least level. Lines that come at the same time and differ only in their numbers
 	are in one, until *f* unfolds them.

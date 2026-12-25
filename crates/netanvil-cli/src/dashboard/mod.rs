@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::error::{ContextKind, ErrorKind};
+use netanvil_dashboard::model::Model;
 use netanvil_dashboard::{is_gone, App, Command, CtrlC, Dashboard, Look, Setup, Source, PATIENCE};
 use netanvil_proto::live::{About, Phase};
 use netanvil_proto::log::{missing, Level, Line, Log};
@@ -84,8 +85,8 @@ fn without_view(why: &str) {
 /// What this program says while the view is there.
 struct Output {
     log: Arc<Log>,
-    /// What each line begins with, if the test is not in this program.
-    sign: &'static str,
+    /// The leader is another program.
+    only_watches: bool,
     /// Number of the latest line that the view has.
     last: u64,
     is_open: IsOpen,
@@ -100,7 +101,7 @@ impl Output {
             // the reason for what the view shows, such as too few open files.
             last: 0,
             log,
-            sign: "",
+            only_watches: false,
             is_open: Arc::new(AtomicBool::new(true)),
             is_ending: false,
         }
@@ -122,13 +123,16 @@ impl Output {
             return false;
         };
         self.last = last.number;
+        let write = match self.only_watches {
+            true => Model::write_of_watch,
+            false => Model::write,
+        };
         if missing > 0 {
-            app.model
-                .write(note(format!("({missing} lines are missing here)")), now);
+            let text = format!("({missing} lines are missing here)");
+            write(&mut app.model, note(text), now);
         }
-        for mut line in lines {
-            line.text.insert_str(0, self.sign);
-            app.model.write(line, now);
+        for line in lines {
+            write(&mut app.model, line, now);
         }
         true
     }

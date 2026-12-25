@@ -89,11 +89,14 @@ impl Connector {
         let addrs = self.resolve(endpoint, progress).await?;
         phase.set("TCP connect");
         let tcp = timed(&progress.tcp, self.connect_any(&addrs)).await?;
-        let io = self.wrap(tcp);
+        let mut io = self.wrap(tcp);
 
         let version = self.config.http_version;
         let wants_h2 = matches!(version, HttpVersion::Http2 | HttpVersion::Http2c);
         if !endpoint.https {
+            if wants_h2 && self.config.tcp_fast_open {
+                io.await_request();
+            }
             return Ok((HttpStream::plain(io), wants_h2));
         }
 
@@ -103,10 +106,12 @@ impl Connector {
         let name = name.unwrap_or(&endpoint.host).to_owned();
         let name = ServerName::try_from(name.clone())
             .map_err(|e| ExecutionError::Tls(format!("server name '{name}': {e}")))?;
+        let opening = io.fast_opening();
         let handshake = connector.connect(name, io);
-        let stream = timed(&progress.tls, handshake)
-            .await
-            .map_err(|e| error::handshake(&e))?;
+        let stream = timed(&progress.tls, handshake).await.map_err(|e| {
+            let never_open = opening.and_then(|o| o.failure());
+            never_open.unwrap_or_else(|| error::handshake(&e))
+        })?;
         let is_h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
         if wants_h2 && !is_h2 {
             return Err(ExecutionError::Tls(
@@ -149,10 +154,12 @@ impl Connector {
         Ok(addrs)
     }
 
-    /// Connect to the first address that accepts.
+    /// Connect to the first address that accepts. With Fast Open, one of which
+    /// there is a cookie is taken without asking: it has accepted before.
     async fn connect_any(&self, addrs: &[SocketAddr]) -> Result<TcpStream, ExecutionError> {
         let options = ConnectOptions {
             max_segment: self.config.bandwidth_bps.map(|_| throttle::MAX_SEGMENT),
+            fast_open: self.config.tcp_fast_open,
             ..Default::default()
         };
         let mut last = None;
@@ -188,8 +195,12 @@ impl Connector {
             None => MaybeThrottled::Direct(tcp),
         };
         let observer = self.observe.clone().map(Observer::new);
+        let mut reader = SocketReader::new(stream, observer);
+        if self.config.tcp_fast_open {
+            reader = reader.with_fast_open();
+        }
         SocketIo::new(
-            SocketReader::new(stream, observer),
+            reader,
             writer,
             self.sockets.clone(),
             self.write_buffers.clone(),

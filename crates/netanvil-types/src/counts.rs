@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config::SignalAggregation;
-use crate::request::{LatencyEvidence, Outcome};
+use crate::request::{FastOpen, LatencyEvidence, Outcome};
 use crate::text::printable;
 
 /// Counters of what became of the requests of a test, or of a part of it.
@@ -39,6 +39,68 @@ pub struct Counts {
     /// Requests missing in the event log because it could not be written fast
     /// enough, or at all.
     pub event_log_drops: u64,
+    pub fast_open: FastOpenCounts,
+}
+
+/// Connections opened with TCP Fast Open on which a request was answered, by
+/// what became of the data in their SYN. All 0 if it was not asked for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastOpenCounts {
+    /// The server took the data.
+    pub accepted: u64,
+    /// The SYN had no data: there was no cookie of the server.
+    pub no_cookie: u64,
+    /// The server ignored the data.
+    pub ignored: u64,
+    /// The SYN with the data got no answer.
+    pub lost: u64,
+}
+
+impl FastOpenCounts {
+    pub fn add(&mut self, outcome: FastOpen) {
+        *match outcome {
+            FastOpen::Accepted => &mut self.accepted,
+            FastOpen::NoCookie => &mut self.no_cookie,
+            FastOpen::Ignored => &mut self.ignored,
+            FastOpen::Lost => &mut self.lost,
+        } += 1;
+    }
+
+    pub fn connections(&self) -> u64 {
+        self.accepted + self.no_cookie + self.ignored + self.lost
+    }
+
+    /// `None` if there are none, as in tests without Fast Open.
+    pub fn any(self) -> Option<Self> {
+        (self.connections() > 0).then_some(self)
+    }
+
+    /// For people, to follow the number of those that were accepted.
+    pub fn describe(&self) -> String {
+        let others: Vec<_> = [
+            (self.no_cookie, "had no cookie"),
+            (self.ignored, "ignored by the server"),
+            (self.lost, "lost on the way"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, why)| format!("{count} {why}"))
+        .collect();
+        let accepted = format!("of {} connections", self.connections());
+        match others.is_empty() {
+            true => accepted,
+            false => format!("{accepted} ({})", others.join(", ")),
+        }
+    }
+
+    fn combine(self, other: Self, f: impl Fn(u64, u64) -> Option<u64>) -> Option<Self> {
+        Some(Self {
+            accepted: f(self.accepted, other.accepted)?,
+            no_cookie: f(self.no_cookie, other.no_cookie)?,
+            ignored: f(self.ignored, other.ignored)?,
+            lost: f(self.lost, other.lost)?,
+        })
+    }
 }
 
 impl Counts {
@@ -86,6 +148,7 @@ impl Counts {
             bytes_received: f(self.bytes_received, other.bytes_received)?,
             md5_mismatches: f(self.md5_mismatches, other.md5_mismatches)?,
             event_log_drops: f(self.event_log_drops, other.event_log_drops)?,
+            fast_open: self.fast_open.combine(other.fast_open, &f)?,
         })
     }
 
@@ -237,6 +300,29 @@ mod tests {
         let mut sum = counts(1, 2);
         sum += counts(10, 20);
         assert_eq!(sum, counts(11, 22));
+    }
+
+    #[test]
+    fn fast_open_is_counted_by_connection() {
+        let mut counts = FastOpenCounts::default();
+        assert_eq!(counts.any(), None);
+        (0..3).for_each(|_| counts.add(FastOpen::Accepted));
+        assert_eq!(counts.describe(), "of 3 connections");
+        for outcome in [FastOpen::NoCookie, FastOpen::Lost, FastOpen::Lost] {
+            counts.add(outcome);
+        }
+        let expected = "of 6 connections (1 had no cookie, 2 lost on the way)";
+        assert_eq!(counts.any().unwrap().describe(), expected);
+
+        let of = |fast_open| Counts {
+            fast_open,
+            ..Default::default()
+        };
+        let mut sum = of(counts);
+        sum += of(counts);
+        assert_eq!(sum.fast_open.connections(), 12);
+        assert_eq!(sum.since(of(counts)), Some(of(counts)));
+        assert_eq!(of(counts).since(sum), None);
     }
 
     /// Merges all parts in every rotation, forwards and backwards.

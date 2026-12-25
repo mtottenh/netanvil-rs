@@ -198,6 +198,12 @@ impl Machine {
         Some(TIME_WAIT)
     }
 
+    /// Whether connections may be opened with TCP Fast Open.
+    pub(crate) fn allows_fast_open(&self) -> Option<bool> {
+        let bits: u32 = self.number("proc/sys/net/ipv4/tcp_fastopen")?;
+        Some(bits & 1 != 0)
+    }
+
     // --- CPU quota -----------------------------------------------------------
 
     /// The control groups that this process belongs to and that can have a CPU
@@ -631,6 +637,16 @@ mod tests {
         set("tcp_tw_reuse", "0\n");
         assert_eq!(rest("127.0.0.1"), Some(TIME_WAIT));
         assert_eq!(fixture.machine().most_resting_ports(), Some(65_536));
+    }
+
+    #[test]
+    fn fast_open_has_a_bit_for_clients() {
+        let fixture = Fixture::new(&[]);
+        assert_eq!(fixture.machine().allows_fast_open(), None);
+        for (value, expected) in [("0", false), ("1", true), ("2", false), ("1027", true)] {
+            fixture.write("proc/sys/net/ipv4/tcp_fastopen", &format!("{value}\n"));
+            assert_eq!(fixture.machine().allows_fast_open(), Some(expected));
+        }
     }
 
     #[test]

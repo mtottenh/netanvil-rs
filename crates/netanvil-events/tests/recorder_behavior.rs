@@ -58,6 +58,7 @@ fn make_result(
         timing: TimingBreakdown {
             dns_lookup: Duration::from_micros(100),
             tcp_connect: Duration::from_micros(200),
+            fast_open: None,
             tls_handshake: Duration::from_micros(300),
             time_to_first_byte: Duration::from_micros(400),
             content_transfer: Duration::from_micros(500),

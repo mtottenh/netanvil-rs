@@ -2224,7 +2224,9 @@ fn new_targets_without_an_effect_are_refused_by_a_test_on_this_machine() {
         let log = std::thread::spawn(move || {
             let lines = log.map_while(Result::ok);
             let warnings = lines.filter(|line| line.contains(warning));
-            warnings.for_each(|_| drop(warned.send(())));
+            for _ in warnings {
+                let _ = warned.send(());
+            }
         });
         let client = https(&machine().dir().files(Kind::Operator));
         let request = client.put(format!("{api}/targets"));

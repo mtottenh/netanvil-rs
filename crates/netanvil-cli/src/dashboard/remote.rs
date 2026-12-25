@@ -3,9 +3,9 @@
 //! Their leader, which is this program or one elsewhere, is asked what is new and told
 //! what somebody wants, by a task of its own: the thread of the view waits for neither.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::future::pending;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use netanvil_distributed::{
     Answer, CancelResult, LeaderClient, LeaderError, Question, TestId, TestInfo, TestQueue,
     TestStatus,
 };
-use netanvil_proto::live::About;
+use netanvil_proto::live::{About, Phase};
 use netanvil_proto::log::Log;
 use netanvil_types::HoldCommand;
 use tokio::sync::Notify;
@@ -96,64 +96,99 @@ impl Leader for Here {
 /// The leader is another program, and mostly on another machine.
 pub struct Elsewhere {
     leader: LeaderClient,
-    /// What is known of the test.
-    info: RefCell<TestInfo>,
-    was_told_to_end: Cell<bool>,
-    /// There was no answer to the last question.
-    is_silent: Cell<bool>,
+    known: RefCell<Known>,
 }
 
 impl Elsewhere {
     pub fn new(leader: LeaderClient, info: TestInfo) -> Self {
+        let known = Known {
+            info,
+            is_ending: false,
+            is_silent: false,
+        };
         Self {
             leader,
-            info: RefCell::new(info),
-            was_told_to_end: Cell::new(false),
-            is_silent: Cell::new(false),
+            known: RefCell::new(known),
         }
     }
 
     /// What became of the test, for somebody who does not look any more.
     pub fn last_words(&self) -> String {
-        let info = self.info.borrow();
-        let id = &info.id;
-        match how_it_ended(&info) {
-            Some(end) => format!(
-                "{id}: {end}. Its result, for those with a certificate:\n{}",
-                self.leader.url(id, "result")
-            ),
-            None if self.is_silent.get() => {
-                format!("{id}: the leader does not answer, so nobody knows how the test goes on.")
+        let known = self.known.borrow();
+        known.last_words(&self.leader.url(&known.info.id, "result"))
+    }
+}
+
+/// What the leader has said about a test.
+struct Known {
+    info: TestInfo,
+    /// Somebody has told the test to end, or it sends nothing any more.
+    is_ending: bool,
+    /// There was no answer to the last question.
+    is_silent: bool,
+}
+
+impl Known {
+    fn take_in(&mut self, answer: &Answer) {
+        let last = answer.news.snapshots.last();
+        self.is_ending |= answer.info.stopped_by.is_some()
+            || last.is_some_and(|last| last.phase == Phase::Draining);
+        self.info = answer.info.clone();
+    }
+
+    fn last_words(&self, result: &str) -> String {
+        let end = how_it_ended(&self.info);
+        let end = end.map(|end| with_its_result(&end, &self.info, result));
+        let words = end.as_deref().unwrap_or(match self.is_ending {
+            _ if self.is_silent => {
+                "the leader does not answer, so nobody knows how the test goes on."
             }
-            None if self.was_told_to_end.get() => format!("{id}: the test comes to its end."),
-            None => format!("{id}: the test goes on."),
-        }
+            true => "the test comes to its end.",
+            false => "the test goes on.",
+        });
+        format!("{}: {words}", self.info.id)
+    }
+}
+
+/// How a test has ended, and where its result is.
+fn with_its_result(end: &str, info: &TestInfo, url: &str) -> String {
+    match &info.not_stored {
+        None => format!("{end}. Its result, for those with a certificate:\n{url}"),
+        Some(why) => format!(
+            "{end}. Its result could not be stored, so it is lost when the leader ends: {why}\n\
+             For those with a certificate:\n{url}"
+        ),
     }
 }
 
 impl Leader for Elsewhere {
     async fn look(&self, question: &Question) -> Result<Answer, String> {
-        let id = self.info.borrow().id.clone();
+        let id = self.known.borrow().info.id.clone();
         let answer = self.leader.look(&id, question).await;
-        self.is_silent.set(answer.is_err());
+        let mut known = self.known.borrow_mut();
+        known.is_silent = answer.is_err();
         let answer = answer.map_err(|e| e.to_string())?;
-        *self.info.borrow_mut() = answer.info.clone();
+        known.take_in(&answer);
         Ok(answer)
     }
 
     async fn tell(&self, command: Command) -> Result<(), NotDone> {
-        let (leader, id) = (&self.leader, self.info.borrow().id.clone());
+        let (leader, id) = (&self.leader, self.known.borrow().info.id.clone());
         let done = match command {
             Command::Hold(rate) => leader.hold(&id, rate).await,
             Command::Release => leader.release(&id).await,
             Command::Stop => leader.stop(&id, false).await,
             Command::StopNow => leader.stop(&id, true).await,
         };
-        if done.is_ok() && matches!(command, Command::Stop | Command::StopNow) {
-            self.was_told_to_end.set(true);
+        let no_answer = matches!(done, Err(LeaderError::NoAnswer(_)));
+        let mut known = self.known.borrow_mut();
+        if done.is_ok() {
+            known.is_silent = false;
+            known.is_ending |= matches!(command, Command::Stop | Command::StopNow);
         }
+        known.is_silent |= no_answer;
         done.map_err(|e| NotDone {
-            is_sure: !matches!(e, LeaderError::NoAnswer(_)),
+            is_sure: !no_answer,
             why: e.to_string(),
         })
     }
@@ -289,6 +324,7 @@ impl Teller {
     pub async fn serve(mut self, leader: &impl Leader, every: Duration) {
         let (sight, at_once) = (RefCell::new(Sight::default()), Notify::new());
         let (wishes, news) = (self.wishes.clone(), self.news.clone());
+        let is_open = self.is_open.clone();
         let ask = async {
             while self.is_open.load(Relaxed) {
                 look_at(&mut self.question, &sight.borrow());
@@ -316,7 +352,11 @@ impl Teller {
                 match wish {
                     Wish::LookAt(what) => *sight.borrow_mut() = what,
                     Wish::Tell(command) => {
-                        if let Err(not_done) = leader.tell(command).await {
+                        let told = tokio::select! {
+                            told = leader.tell(command) => told,
+                            never = say_what_this_waits_for(&is_open, command) => never,
+                        };
+                        if let Err(not_done) = told {
                             tracing::warn!("{}: {not_done}", in_words(command));
                             let _ = news.try_send(Message::NotDone(command, not_done));
                         }
@@ -351,6 +391,20 @@ impl Teller {
         self.question = question;
         next
     }
+}
+
+/// A leader that is slow gets the last wishes, too, but whoever has left the view has to
+/// know why this program is still there.
+async fn say_what_this_waits_for<T>(is_open: &AtomicBool, command: Command) -> T {
+    while is_open.load(Relaxed) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    tracing::warn!(
+        "waiting until the leader knows this wish: {}. To leave without that: Ctrl-C",
+        in_words(command)
+    );
+    pending().await
 }
 
 /// Ask for what somebody looks at. That is also needed of the snapshot that is known.
@@ -477,11 +531,14 @@ fn take_in(app: &mut App, answer: Answer, arrived: Instant) {
 
 #[cfg(test)]
 pub mod tests {
+    use std::cell::Cell;
     use std::future::Future;
 
     use super::*;
+    use netanvil_certs::testing::machine;
     use netanvil_distributed::{News, TestInfo, TestStatus};
-    use netanvil_proto::live::{Node, Phase, Snapshot};
+    use netanvil_proto::live::{Node, Snapshot};
+    use netanvil_serve::{Kind, Port};
 
     /// How a leader describes a test about which there is nothing more to say.
     pub fn test(id: &str, status: TestStatus) -> TestInfo {
@@ -732,6 +789,53 @@ pub mod tests {
         ] {
             assert_eq!(how_it_ended(&info(status, error)).as_deref(), expected);
         }
+    }
+
+    /// Whoever leaves gets to know what has become of the test, as far as that is known.
+    #[test]
+    fn last_words_say_no_more_than_what_is_known() {
+        let answer = |status, phase| Answer {
+            release: String::new(),
+            info: test("t-1", status),
+            may_change: false,
+            news: News {
+                snapshots: vec![Snapshot {
+                    phase,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        };
+        let running = || answer(TestStatus::Running, Phase::Running);
+        let after = |answers: &[Answer], is_silent| {
+            let mut known = Known {
+                info: test("t-1", TestStatus::Starting),
+                is_ending: false,
+                is_silent,
+            };
+            answers.iter().for_each(|answer| known.take_in(answer));
+            known.last_words("https://url/")
+        };
+        assert_eq!(after(&[running()], false), "t-1: the test goes on.");
+        let silent = "t-1: the leader does not answer, so nobody knows how the test goes on.";
+        assert_eq!(after(&[running()], true), silent);
+
+        // Whoever has stopped it.
+        let ends = "t-1: the test comes to its end.";
+        let draining = answer(TestStatus::Running, Phase::Draining);
+        assert_eq!(after(&[draining, running()], false), ends);
+        let mut stopped = running();
+        let somebody = machine().caller(Port::LeaderServer, Kind::Operator, "olga");
+        stopped.info.stopped_by = Some(somebody.who().clone());
+        assert_eq!(after(&[stopped], false), ends);
+
+        let mut over = answer(TestStatus::Completed, Phase::Finished);
+        let expected = "t-1: the test is completed. Its result, for those with a certificate:\n\
+                        https://url/";
+        assert_eq!(after(&[over.clone()], true), expected);
+        over.info.not_stored = Some("the disk is full".into());
+        let words = after(&[over], false);
+        assert!(words.contains("lost when the leader ends: the disk is full\nFor"));
     }
 
     /// Whoever leaves the view of a test elsewhere is done with this program, but not

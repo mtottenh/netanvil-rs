@@ -866,6 +866,56 @@ fn whoever_watches_waits_for_the_next_test_and_stays_until_they_leave() {
     assert!(terminal.is_restored());
 }
 
+/// Whoever sends it: the test belongs to somebody else.
+#[test]
+fn a_signal_ends_the_view_and_not_the_test() {
+    let _alone = alone();
+    let server = recording::http();
+    let (_agents, places) = agents(&["lg-one"]);
+    let leader = Daemon::start(&places);
+    let id = leader.submit(&server, "10m");
+    let watch = || {
+        // Wide enough for the longest line.
+        let mut terminal = Terminal::run(&mut leader.watch(""), (200, 30), None, None);
+        terminal.wait_for_text("of 100 requests/s");
+        terminal
+    };
+    for signal in [libc::SIGINT, libc::SIGQUIT] {
+        let mut terminal = watch();
+        terminal.signal(signal);
+        assert_eq!(terminal.end().signal(), Some(signal));
+        assert!(terminal.is_restored());
+        let text = terminal.screen.normal();
+        assert!(!text.contains("stop"), "{text}");
+    }
+    assert_eq!(leader.get(&id, "")["status"], "running");
+
+    // Nor does it wait for a leader that does not answer.
+    let (mut patient, mut impatient) = (watch(), watch());
+    let of_leader = |signal| {
+        let process = leader.running.process.id() as i32;
+        // SAFETY: this only sends a signal.
+        assert_eq!(unsafe { libc::kill(process, signal) }, 0);
+    };
+    of_leader(libc::SIGSTOP);
+    for terminal in [&mut patient, &mut impatient] {
+        answer(terminal, "p", "Pause the test?");
+        terminal.send("q");
+    }
+    let waits = "waiting until the leader knows this wish: pause. To leave without that: Ctrl-C";
+    impatient.wait_for("the reason", |screen| screen.normal().contains(waits));
+    impatient.send(CTRL_C);
+    assert_eq!(impatient.end().signal(), Some(libc::SIGINT));
+    assert!(impatient.is_restored());
+    let begin = Instant::now();
+    assert!(patient.end().success());
+    assert!(begin.elapsed() < Duration::from_secs(10));
+    let last_words = format!("{id}: the leader does not answer, so nobody knows how");
+    let unknown = "pause: It is not known whether this had an effect: ";
+    assert_in_order(&patient.screen.normal(), &[waits, unknown, &last_words]);
+    of_leader(libc::SIGCONT);
+}
+
 #[test]
 fn a_leader_that_is_gone_does_not_end_the_view() {
     let _alone = alone();

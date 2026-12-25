@@ -14,9 +14,9 @@ use crate::terminal::{self, poll};
 /// What the thread of the view is woken up for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wake {
-    /// SIGINT, unless there were too many of them.
+    /// SIGINT, if the view cares about it, and unless there were too many of them.
     Interrupt,
-    /// A signal whose default action ends the process.
+    /// A signal whose default action ends the process. Also SIGINT, if nobody else cares.
     End(c_int),
     /// SIGTSTP.
     Stop,
@@ -81,7 +81,7 @@ impl Wakes {
         let read = unsafe { libc::read(self.0, buf.as_mut_ptr().cast(), buf.len()) };
         let read = &buf[..usize::try_from(read).unwrap_or(0)];
         let wakes = read.iter().map(|byte| match c_int::from(*byte) {
-            libc::SIGINT => Wake::Interrupt,
+            libc::SIGINT if WANTED_INTERRUPTS.load(SeqCst) > 0 => Wake::Interrupt,
             libc::SIGTSTP => Wake::Stop,
             libc::SIGCONT => Wake::GoesOn,
             0 => Wake::Look,
@@ -187,8 +187,8 @@ impl Handlers {
             this.add(*signal, end);
         }
         this.add(libc::SIGABRT, end_at_once);
-        if let Some(wanted) = interrupts {
-            WANTED_INTERRUPTS.store(wanted, SeqCst);
+        WANTED_INTERRUPTS.store(interrupts.unwrap_or(0), SeqCst);
+        if interrupts.is_some() {
             this.add(libc::SIGINT, interrupt);
         }
         this
@@ -286,6 +286,7 @@ mod tests {
     fn signals_that_come_together_are_told_apart() {
         let _alone = ALONE.lock();
         let wakes = Wakes::new().unwrap();
+        WANTED_INTERRUPTS.store(1, SeqCst);
         assert_eq!(wakes.read(), []);
         for signal in [libc::SIGTERM, libc::SIGCONT, libc::SIGINT] {
             tell(signal);
@@ -299,6 +300,10 @@ mod tests {
         ];
         assert_eq!(wakes.read(), expected);
         assert_eq!(wakes.read(), []);
+        // Without anybody who counts it, it is a signal like the others.
+        WANTED_INTERRUPTS.store(0, SeqCst);
+        end(libc::SIGINT);
+        assert_eq!(wakes.read(), [Wake::End(libc::SIGINT)]);
     }
 
     /// They may come between a call that fails and the look at its error.

@@ -101,14 +101,16 @@ give a *--url* for each. For *http* and *https*, see *--dns-mode*.
 *--max-connections* _N_
 	Connections per core and target, for HTTP, TCP and Redis. A request that
 	finds all of them busy waits for one, and the wait is part of its
-	latency. If most of the request timeout is spent waiting, the request fails with a
-	client-side error rather than as a timeout of the target. _0_ =
-	unlimited. Default: unlimited for HTTP, _100_ for TCP and Redis.
+	latency. If it waits for most of the request timeout, it may fail with a
+	client-side error rather than as a timeout of the target. The streams of
+	an HTTP/2 connection are limited by the server instead, so waiting for one
+	counts as time that the server took. _0_ = unlimited. Default: unlimited
+	for HTTP, _100_ for TCP and Redis.
 
 *--dns-mode* _MODE_
 	Which addresses of the target to connect to: _v4_ or _v6_ only, or
-	_prefer-v4_ or _prefer-v6_ to try those first. Default: as resolved
-	(all, in the order of the resolver).
+	_prefer-v4_ or _prefer-v6_ to try those first. Default: as resolved.
+	That is all of them, in the order of the resolver.
 
 *--target-ca* _PATH_
 	PEM file with the CA certificates to trust for https:// targets, instead
@@ -169,20 +171,27 @@ The connection limit applies per core and target. All targets together are
 limited to the core's share of half the open files limit (*ulimit -n*), whose
 soft limit is raised to the hard limit at startup. A request that finds all
 connections busy waits for one, and the wait is part of its latency. If it gets
-one so late that a reply is not to be expected within *--timeout*, it is not sent
-and fails with a client-side error. Sent all the same, it would time out and cost
-the connection, and with more requests than the connections can carry, hardly any
-would be answered. How long a reply takes is judged by some hundred of the latest
-ones from the same target: as long as the slowest of them, except for a single one
-that took longer than all others. A request needs that much time and a little
-more, or half of *--timeout* before the first reply. To notice when a server
-becomes slower, a request that has only just begun to wait gets the next free
-connection now and then, when others got no reply.
+one so late that the reply would probably not arrive within *--timeout*, it is not
+sent and fails with a client-side error. Sent all the same, it would time out and
+cost the connection, and with more requests than the connections can carry, hardly
+any would be answered. Like a timeout, it counts as slower than all requests that
+were answered.
+
+How long a reply takes is judged by the last 15 of a sample from the same target,
+if there were at least three within 10 seconds: half of them took no longer. The
+sample is one request at a time, so a pause of the target, which delays all
+requests at once, hardly counts. A request needs that much time and a little more.
+In doubt it is sent. To notice when a server becomes slower, a request that has
+only just begun to wait gets the next free connection now and then, when others
+got no reply.
 
 A request that was sent after a wait and timed out counts as a timeout of the
 target if it had at least half of *--timeout* and as much as other requests
-needed, or if the target answers nothing at all or has answered later requests.
-Otherwise it counts as a client-side error. All of this also applies to Redis.
+needed, or if the target has answered later requests. Otherwise it counts as a
+client-side error. If the target has answered nothing for one and a half times
+*--timeout*, or longer if its replies take more than a quarter of *--timeout*, all
+requests that waited count as timeouts of the target, whether they got a connection
+or not. All of this also applies to Redis and HTTP.
 
 Running out of local
 ports or file descriptors is reported as a client-side error as well.
@@ -268,8 +277,9 @@ The number of requests that can wait for a reply is limited by the number of
 sockets (see *--udp-max-sockets*) and by *--max-in-flight*. To make room for
 others when there are too many, a request may be given up once a request sent
 *--udp-loss-timeout* later has been answered, and it has waited well beyond the
-usual time, because its own reply is then unlikely to come. This is a client-side
-error. Whether such a datagram was lost is not known, so packet loss is shown as a
+usual time, because its own reply is then unlikely to come. After a pause of the
+target, the later request must have been sent when the target was back. This is a
+client-side error. Whether such a datagram was lost is not known, so packet loss is shown as a
 range: from none of them to all of them. A server that is slow but answers in
 order is not cut off. While a server does not answer at all, a request is given up
 now and then to notice when it comes back: one per *--udp-loss-timeout*, or up to
@@ -280,8 +290,17 @@ of their latency. They fail with a client-side error after twice the
 *--udp-loss-timeout*, or when they get a socket so late that a reply is not to be
 expected within *--timeout*. How long it may take is judged by some hundred of the
 latest replies from the same target: as long as the slowest of them, except for a
-single one that took longer than all others. A request is only sent if it has
-that much time and a little more, or half of *--timeout* before the first reply.
+single one that took longer than all others, or several if a pause of the target
+delayed them together. A request is only sent if it has that much time and a little
+more. As long as too few replies are known, it is sent in any case.
+
+This has two limits. If the target pauses again and again and gets few requests in
+between, its pauses count as the usual reply time, and requests that waited for the
+end of one are given up: with 100 requests per second, 10 sockets and a pause of
+1.2 s every 3 s, about a sixth of them. The report says how many are missing in the
+latencies. And if a target is slow and overloaded from the start, the first
+requests that waited are sent with too little time for the reply. They count as
+given up, so *Packet loss* shows a range although nothing was lost.
 
 While lost requests hold all sockets, many others can queue up. To send all of
 them once there is room could be more than the server can take, even if the rate
@@ -290,7 +309,9 @@ the server usually loses, only as many of the queue are sent as were answered in
 that time. The others fail at once with the same client-side error, as if they had
 waited too long. That is also so if the server could have taken them all, which
 cannot be known. They count neither as errors of the server nor as lost, and if
-they are many, the test reports that it had too few connections.
+they are many, the test reports that it had too few connections. Their latency
+would have been high, but the percentiles do not contain it: the report says how
+many are missing. In *--require*, they count as slower than all others.
 
 This does not happen if each request is lost at random with the same probability,
 unless that is about 30 % or more: then the start of a test can look like an
@@ -393,8 +414,8 @@ from the test.
 *--udp-max-sockets* _N_
 	Maximum number of sockets per core with _raw_ matching. Default: the
 	core's share of half the open files limit or of nine tenths of the local
-	ports, at most _4096_ (see *ulimit -n* and
-	_net.ipv4.ip\_local\_port\_range_). Whichever is less counts.
+	ports, at most _4096_. Whichever is less counts. See *ulimit -n* and
+	_net.ipv4.ip\_local\_port\_range_.
 
 *--udp-loss-timeout* _DURATION_
 	How long a request can count on getting its reply when there is no room
@@ -491,10 +512,10 @@ TCP targets support pluggable framing:
 
 *--max-response-bytes* _N_
 	For *length-prefix* and *delimiter*: a longer response is an error.
-	Default: _134217728_ (128 MiB). Responses are discarded while they arrive,
-	so long ones take no memory, unless a plugin asks for their bodies. The
-	limit finds servers that use another framing: text taken for a 4-byte length
-	is longer than the default.
+	Default: _134217728_. That is 128 MiB. Responses are discarded while they
+	arrive, so long ones take no memory, unless a plugin asks for their bodies.
+	The limit finds servers that use another framing: text taken for a 4-byte
+	length is longer than the default.
 
 # BYTES SENT AND RECEIVED
 

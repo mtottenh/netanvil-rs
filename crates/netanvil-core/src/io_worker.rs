@@ -328,6 +328,8 @@ struct Request<S, E, M> {
     metrics: Rc<M>,
     /// The count of its phase.
     outstanding: Rc<Cell<u64>>,
+    /// Whether that phase is the warmup.
+    warmup: bool,
     event_recorder: Rc<dyn EventRecorder>,
     responses: Option<Rc<Responses>>,
     /// Its place in the in-flight limit.
@@ -354,7 +356,7 @@ where
             // Unwind safety: a failure here ends the worker.
             catch_unwind(AssertUnwindSafe(|| {
                 self.metrics.record(&result);
-                self.event_recorder.record(&result);
+                self.event_recorder.record(&result, self.warmup);
             }))?;
             self.outstanding.set(self.outstanding.get() - 1);
             if let Some(responses) = &self.responses {
@@ -494,6 +496,12 @@ where
                 }
                 let mut clock = now;
                 for _ in 0..MAX_BATCH {
+                    // It may have arrived since the late ones were abandoned.
+                    let late = || Instant::now() - HANDOUT_LEAD;
+                    if abandon_late && inbox.next_due().is_some_and(|due| due < late()) {
+                        self.abandon_next(&mut inbox, &mut unstarted);
+                        continue;
+                    }
                     let Some(request) = inbox.try_due(&mut clock) else {
                         break;
                     };
@@ -641,6 +649,7 @@ where
             executor: self.executor.clone(),
             metrics,
             outstanding,
+            warmup: is_warmup,
             event_recorder: self.event_recorder.clone(),
             responses: self.responses.clone(),
             permit,

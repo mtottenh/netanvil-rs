@@ -658,6 +658,42 @@ fn requests_overdue_at_the_stop_are_dispatched_or_counted() {
 }
 
 #[test]
+fn requests_overdue_at_an_abort_are_dropped() {
+    let abort = vec![TimerCommand::Abort];
+    let outcome = run_overdue(100.0, Duration::from_secs(1), abort, 1000);
+    assert_eq!(outcome, (0, 100));
+}
+
+/// Workers get the abort directly, so they can be gone before the timer hears of it.
+#[test]
+fn requests_for_a_worker_that_has_ended_are_dropped() {
+    let second = Duration::from_secs(1);
+    let start = Instant::now() - second;
+    let (fire_tx, fire_rx) = flume::bounded(1000);
+    let (control_tx, _control_rx) = flume::unbounded();
+    let (cmd_tx, cmd_rx) = flume::unbounded();
+    drop(fire_rx);
+    // The timer finds out while it catches up.
+    cmd_tx.send(rate_now(50.0)).unwrap();
+    cmd_tx.send(TimerCommand::Abort).unwrap();
+    let scheduler = ConstantRateScheduler::new(100.0, start, Some(second));
+    let stats = TimerStats::new();
+    timer_thread::timer_loop(
+        vec![Box::new(scheduler)],
+        vec![WorkerLink {
+            fire_tx,
+            control_tx,
+        }],
+        cmd_rx,
+        stats.clone(),
+    );
+    assert_eq!(
+        stats.dropped.load(std::sync::atomic::Ordering::Relaxed),
+        100
+    );
+}
+
+#[test]
 fn pausing_does_not_forget_overdue_requests() {
     let commands = vec![rate_now(0.0), stop_now()];
     let outcome = run_overdue(100.0, Duration::from_secs(1), commands, 1000);

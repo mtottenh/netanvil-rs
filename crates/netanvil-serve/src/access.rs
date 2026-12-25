@@ -1,165 +1,182 @@
-//! Who may use a service, and from where.
+//! Who may use a service, and where it listens.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use crate::identity::San;
-use crate::{Kind, Permission, Token};
+use crate::{Kind, Mark, Permission};
 
 /// What a service is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Port {
     /// An agent.
     Agent,
-    /// The API of a test, or of a leader with all its tests.
-    Api,
-    /// Nothing but metrics.
-    Metrics,
+    /// A test that somebody runs and waits for.
+    Test,
+    /// A leader with a list of tests.
+    LeaderServer,
 }
 
 impl Port {
-    /// Whom the credentials for control stand for.
-    const fn control(self) -> Caller {
-        Caller::of(match self {
-            // They are good for its metrics as well.
+    /// Whose certificates count here. All others are of no use, even if the same
+    /// CA has signed them.
+    const fn kinds(self) -> &'static [Kind] {
+        match self {
+            // Everybody else goes through a leader.
             Self::Agent => &[Kind::Leader, Kind::Metrics],
-            Self::Api => &[Kind::Operator],
-            Self::Metrics => &[Kind::Metrics],
-        })
+            // A viewer would see the credentials in a test, and a submitter could
+            // stop the tests of others. So neither of them counts.
+            Self::Test | Self::LeaderServer => &[Kind::Metrics, Kind::Signal, Kind::Operator],
+        }
+    }
+
+    /// What the owner of a certificate of this kind may do here.
+    pub fn permissions(self, kind: Kind) -> &'static [Permission] {
+        match self.kinds().contains(&kind) {
+            true => kind.permissions(),
+            false => &[],
+        }
     }
 }
 
-/// Who has sent a request, as far as its credentials tell. By default nobody.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Caller(&'static [Kind]);
+/// What a service needs to know its clients. There is none without certificates.
+#[derive(Clone)]
+pub struct Access {
+    /// Asks each client for a certificate of a CA that the service trusts. What the
+    /// client may do then depends on the mark in it.
+    pub tls: Arc<rustls::ServerConfig>,
+    /// Host names of web sites whose pages may use the service.
+    pub allowed_hosts: Vec<String>,
+}
+
+/// What a client needs to use a service.
+#[derive(Clone)]
+pub struct Credentials {
+    /// Shows the certificate of the client, and knows who is such a service.
+    pub tls: Arc<rustls::ClientConfig>,
+    /// When that certificate ends.
+    pub until: SystemTime,
+}
+
+/// What clients can do at a service.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Rules {
+    pub port: Port,
+    /// If this is there, nobody can do anything else.
+    pub only: Option<Permission>,
+}
+
+impl Rules {
+    fn permissions(self, kind: Kind) -> impl Iterator<Item = Permission> {
+        let all = self.port.permissions(kind).iter().copied();
+        all.filter(move |p| self.only.is_none_or(|only| *p == only))
+    }
+
+    /// Who a client with this certificate is. A CA that the service trusts has
+    /// signed it.
+    pub fn caller(self, certificate: Option<&[u8]>) -> Caller {
+        let certificate = certificate.ok_or_else(|| "a client certificate is required".into());
+        let who = certificate.and_then(Mark::of_client);
+        let permissions = who.iter().flat_map(|mark| self.permissions(mark.kind));
+        Caller {
+            permissions: permissions.collect(),
+            who,
+        }
+    }
+
+    /// Why a client may not do something. What it `needed` is unknown if nothing is
+    /// there.
+    pub fn refusal(self, caller: &Caller, needed: Option<Permission>) -> String {
+        let mark = match &caller.who {
+            Ok(mark) => mark,
+            Err(why) => return why.clone(),
+        };
+        let may = |kind: &&Kind| {
+            let mut permissions = self.permissions(**kind);
+            permissions.any(|p| needed.is_none_or(|needed| p == needed))
+        };
+        let kinds = self.port.kinds().iter().filter(may);
+        let kinds: Vec<_> = kinds.map(|kind| kind.as_str()).collect();
+        let advice = match kinds[..] {
+            // Nobody should ask for the certificate of a leader to do its work by hand.
+            _ if kinds.contains(&Kind::Leader.as_str()) => {
+                "People use agents through a leader".into()
+            }
+            [one] => format!("To ask for one: netanvil-cli certs request --as {one}"),
+            _ => "To ask for one: netanvil-cli certs request --as KIND".into(),
+        };
+        let what = match needed {
+            Some(needed) => format!("to {} you need", needed.what_for()),
+            None => "this needs".into(),
+        };
+        format!(
+            "{what} a certificate of kind {}, and yours is of kind {} ({}). {advice}",
+            kinds.join(" or "),
+            mark.kind,
+            mark.name
+        )
+    }
+}
+
+/// Who has sent a request, and what it may do here.
+#[derive(Debug)]
+pub(crate) struct Caller {
+    /// Or why nobody knows.
+    who: Result<Mark, String>,
+    permissions: Vec<Permission>,
+}
+
+impl Default for Caller {
+    fn default() -> Self {
+        Self {
+            who: Err("nobody has looked at the certificate".into()),
+            permissions: Vec::new(),
+        }
+    }
+}
 
 impl Caller {
-    pub const fn of(kinds: &'static [Kind]) -> Self {
-        Self(kinds)
-    }
-
-    fn permissions(self) -> impl Iterator<Item = Permission> {
-        self.0.iter().flat_map(|kind| kind.permissions()).copied()
-    }
-
-    pub fn may(self, permission: Permission) -> bool {
-        self.permissions().any(|p| p == permission)
+    pub fn may(&self, permission: Permission) -> bool {
+        self.permissions.contains(&permission)
     }
 
     /// Whether it may do nothing at all.
-    pub fn is_nobody(self) -> bool {
-        self.permissions().next().is_none()
+    pub fn is_nobody(&self) -> bool {
+        self.permissions.is_empty()
     }
 
     /// Whether it may do more than look at something.
-    pub fn can_change(self) -> bool {
-        self.permissions().any(|p| !p.only_reads())
+    pub fn can_change(&self) -> bool {
+        self.permissions.iter().any(|p| !p.only_reads())
+    }
+
+    /// Whether others have to make room for it.
+    pub fn comes_first(&self) -> bool {
+        self.permissions.iter().any(|p| p.controls_everything())
     }
 }
 
-/// Who may use a service. By default everybody who can reach it, which is only
-/// possible on loopback.
-#[derive(Clone, Default)]
-pub struct Access {
-    /// Requires clients to have a certificate of a certain CA.
-    pub tls: Option<Arc<rustls::ServerConfig>>,
-    /// Host names and IP addresses, one of which has to be in the certificate of
-    /// whoever may control the service. Empty: every certificate will do.
-    pub trusted_sans: Vec<String>,
-    /// Required for control, in addition to a certificate if both are set.
-    pub token: Option<Token>,
-    /// Enough to read metrics.
-    pub metrics_token: Option<Token>,
-    /// More names by which clients may address the service.
-    pub allowed_hosts: Vec<String>,
-    /// Let anybody on the network control the service.
-    pub allow_unauthenticated_remote_control: bool,
-}
-
-impl Access {
-    /// Whether controlling the service takes credentials.
-    pub fn is_protected(&self) -> bool {
-        self.tls.is_some() || self.token.is_some()
-    }
-
-    /// Whom a client with this certificate and token stands for at a port.
-    pub(crate) fn caller(&self, port: Port, sans: &[San], token: Option<&str>) -> Caller {
-        let is = |secret: &Token| token.is_some_and(|given| secret.matches(given));
-        let trusted = self.tls.is_none()
-            || self.trusted_sans.is_empty()
-            || self
-                .trusted_sans
-                .iter()
-                .any(|name| sans.contains(&San::parse(name)));
-        if trusted && self.token.as_ref().is_none_or(is) {
-            port.control()
-        } else if self.metrics_token.as_ref().is_some_and(is) {
-            Caller::of(&[Kind::Metrics])
-        } else {
-            Caller::default()
-        }
-    }
-
-    /// Listen on an address, given as `port` or `address:port`. A port alone
-    /// means all interfaces if that is safe or explicitly allowed, and loopback
-    /// otherwise.
-    ///
-    /// Fails with [`io::ErrorKind::PermissionDenied`] if somebody else could
-    /// control the service then.
-    pub fn listen(&self, address: &str) -> io::Result<TcpListener> {
-        if let (Some(control), Some(metrics)) = (&self.token, &self.metrics_token) {
-            // Whoever reads metrics could control the service.
-            if control.matches(metrics.reveal()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "the token for metrics must not be the same as the one for control",
-                ));
-            }
-        }
-        let may_be_remote = self.is_protected() || self.allow_unauthenticated_remote_control;
-        let any = match may_be_remote {
-            true => Ipv4Addr::UNSPECIFIED,
-            false => Ipv4Addr::LOCALHOST,
-        };
-        let addrs = resolve(address, any)?;
-        if !may_be_remote {
-            if let Some(open) = addrs.iter().find(|a| !is_loopback(a.ip())) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("refusing to listen on {open} without authentication"),
-                ));
-            }
-        }
-        listen(&addrs)
-    }
-}
-
-/// Listen for clients that may only read metrics. A port alone means all
+/// Listen on an address, given as `port` or `address:port`. A port alone means all
 /// interfaces.
-pub fn listen_for_metrics(address: &str) -> io::Result<TcpListener> {
-    listen(&resolve(address, Ipv4Addr::UNSPECIFIED)?)
+pub(crate) fn listen(address: &str) -> io::Result<TcpListener> {
+    let addrs = match address.parse::<u16>() {
+        Ok(port) => vec![(Ipv4Addr::UNSPECIFIED, port).into()],
+        Err(_) => resolve(address)?,
+    };
+    let listener = TcpListener::bind(&addrs[..])?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
 }
 
-fn resolve(address: &str, any: Ipv4Addr) -> io::Result<Vec<SocketAddr>> {
-    if let Ok(port) = address.parse::<u16>() {
-        return Ok(vec![(any, port).into()]);
-    }
+fn resolve(address: &str) -> io::Result<Vec<SocketAddr>> {
     let error = |e: String| io::Error::new(io::ErrorKind::InvalidInput, format!("{address}: {e}"));
-    let addrs: Vec<_> = address
-        .to_socket_addrs()
-        .map_err(|e| error(e.to_string()))?
-        .collect();
+    let addrs = address.to_socket_addrs();
+    let addrs: Vec<_> = addrs.map_err(|e| error(e.to_string()))?.collect();
     match addrs.is_empty() {
         true => Err(error("no such address".into())),
         false => Ok(addrs),
     }
-}
-
-fn listen(addrs: &[SocketAddr]) -> io::Result<TcpListener> {
-    let listener = TcpListener::bind(addrs)?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
 }
 
 /// Whether only this machine can use the address.
@@ -170,109 +187,127 @@ pub fn is_loopback(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::Ca;
 
-    fn token(secret: &str) -> Option<Token> {
-        Some(Token::new(secret).unwrap())
+    #[test]
+    fn a_port_alone_is_for_everybody() {
+        let ip = |address| listen(address).unwrap().local_addr().unwrap().ip();
+        assert!(ip("0").is_unspecified());
+        for local in ["127.0.0.1:0", "localhost:0"] {
+            assert!(is_loopback(ip(local)), "{local}");
+        }
+        for wrong in ["", "x", "70000", "127.0.0.1", ":0"] {
+            assert!(listen(wrong).is_err(), "{wrong}");
+        }
     }
 
-    fn with_token() -> Access {
-        Access {
-            token: token("example-for-control"),
-            metrics_token: token("example-for-metrics"),
-            ..Default::default()
+    const PORTS: [Port; 3] = [Port::Agent, Port::Test, Port::LeaderServer];
+
+    /// What somebody may do at each of `PORTS`.
+    fn at_each_port(kind: &str) -> [Vec<Permission>; 3] {
+        let ca = Ca::new();
+        let mark = format!("netanvil:{kind}:x");
+        let certificate = ca.client(&[&mark]).0;
+        PORTS.map(|port| {
+            let rules = Rules { port, only: None };
+            rules.caller(Some(certificate.as_ref())).permissions
+        })
+    }
+
+    /// Written down once more: only these count, and only there.
+    #[test]
+    fn each_port_has_its_own_clients() {
+        use Permission::*;
+        let everything = || {
+            vec![
+                ReadMetrics,
+                ReadTests,
+                PushSignal,
+                SubmitTest,
+                ControlAnyTest,
+            ]
+        };
+        for (kind, expected) in [
+            ("agent", [vec![], vec![], vec![]]),
+            ("server", [vec![], vec![], vec![]]),
+            ("leader", [vec![DriveAgent], vec![], vec![]]),
+            ("metrics", PORTS.map(|_| vec![ReadMetrics])),
+            ("signal", [vec![], vec![PushSignal], vec![PushSignal]]),
+            ("operator", [vec![], everything(), everything()]),
+            // Not yet.
+            ("viewer", [vec![], vec![], vec![]]),
+            ("submitter", [vec![], vec![], vec![]]),
+        ] {
+            assert_eq!(at_each_port(kind), expected, "{kind}");
         }
     }
 
     #[test]
-    fn open_services_are_only_for_this_machine() {
-        let open = Access::default();
-        for address in ["0", "127.0.0.1:0", "localhost:0", "[::1]:0"] {
-            // There may be no IPv6.
-            match open.listen(address) {
-                Ok(listener) => assert!(is_loopback(listener.local_addr().unwrap().ip())),
-                Err(e) => assert_ne!(e.kind(), io::ErrorKind::PermissionDenied, "{address}"),
+    fn a_service_for_metrics_has_nothing_else_for_anybody() {
+        let ca = Ca::new();
+        for port in PORTS {
+            for kind in Kind::ALL {
+                let rules = Rules {
+                    port,
+                    only: Some(Permission::ReadMetrics),
+                };
+                let certificate = ca.client(&[&format!("netanvil:{kind}:x")]).0;
+                let caller = rules.caller(Some(certificate.as_ref()));
+                let reads = caller.may(Permission::ReadMetrics);
+                assert_eq!(caller.is_nobody(), !reads, "{port:?} {kind}");
+                assert!(!caller.can_change() && !caller.comes_first());
+                let expected = match kind {
+                    Kind::Metrics => true,
+                    Kind::Operator => port != Port::Agent,
+                    _ => false,
+                };
+                assert_eq!(reads, expected, "{port:?} {kind}");
             }
         }
-        for address in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0", "[::ffff:192.0.2.1]:0"] {
-            let error = open.listen(address).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{address}");
-        }
-        for address in ["", "x", "70000", "127.0.0.1"] {
-            assert!(open.listen(address).is_err(), "{address}");
-        }
     }
 
     #[test]
-    fn protected_and_explicitly_open_services_are_for_everybody() {
-        let everybody = |access: Access, address| {
-            let addr = access.listen(address).unwrap().local_addr().unwrap();
-            addr.ip().is_unspecified()
+    fn a_refusal_says_whose_certificate_would_do() {
+        let ca = Ca::new();
+        let refusal = |port, only, mark: &str, needed| {
+            let rules = Rules { port, only };
+            let certificate = ca.client(&[mark]).0;
+            rules.refusal(&rules.caller(Some(certificate.as_ref())), needed)
         };
-        assert!(everybody(with_token(), "0"));
-        assert!(everybody(with_token(), "0.0.0.0:0"));
-        let forced = Access {
-            allow_unauthenticated_remote_control: true,
-            ..Default::default()
-        };
-        assert!(everybody(forced.clone(), "0.0.0.0:0"));
-        assert!(everybody(forced, "0"));
-        // Enough for metrics is not enough for control.
-        let metrics_only = Access {
-            token: None,
-            ..with_token()
-        };
-        assert!(metrics_only.listen("0.0.0.0:0").is_err());
-    }
-
-    #[test]
-    fn one_token_cannot_be_for_both() {
-        let same = Access {
-            metrics_token: token("example-for-control"),
-            ..with_token()
-        };
-        let error = same.listen("127.0.0.1:0").unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn each_token_stands_for_somebody() {
-        let access = with_token();
-        for (port, control) in [
-            (Port::Agent, &[Kind::Leader, Kind::Metrics][..]),
-            (Port::Api, &[Kind::Operator]),
-            (Port::Metrics, &[Kind::Metrics]),
+        let see = Some(Permission::ReadMetrics);
+        for (said, expected) in [
+            (
+                refusal(Port::Agent, None, "netanvil:operator:ann", None),
+                "this needs a certificate of kind leader or metrics, and yours is of kind operator \
+                 (ann). People use agents through a leader",
+            ),
+            (
+                refusal(Port::Agent, None, "netanvil:leader:l1", see),
+                "to read metrics you need a certificate of kind metrics, and yours is of kind \
+                 leader (l1). To ask for one: netanvil-cli certs request --as metrics",
+            ),
+            (
+                refusal(Port::Agent, see, "netanvil:leader:l1", None),
+                "this needs a certificate of kind metrics, and yours is of kind leader (l1). To \
+                 ask for one: netanvil-cli certs request --as metrics",
+            ),
+            (
+                refusal(Port::Test, None, "netanvil:leader:l1", None),
+                "this needs a certificate of kind metrics or signal or operator, and yours is of \
+                 kind leader (l1). To ask for one: netanvil-cli certs request --as KIND",
+            ),
+            (
+                refusal(
+                    Port::LeaderServer,
+                    None,
+                    "netanvil:metrics:p1",
+                    Some(Permission::SubmitTest),
+                ),
+                "to submit tests and plugins you need a certificate of kind operator, and yours is \
+                 of kind metrics (p1). To ask for one: netanvil-cli certs request --as operator",
+            ),
         ] {
-            let caller = |token| access.caller(port, &[], token);
-            assert_eq!(caller(Some("example-for-control")), Caller::of(control));
-            let metrics = Caller::of(&[Kind::Metrics]);
-            assert_eq!(caller(Some("example-for-metrics")), metrics);
-            for wrong in [None, Some("example-for-nothing")] {
-                assert!(caller(wrong).is_nobody());
-            }
-            let open = Access::default().caller(port, &[], None);
-            assert_eq!(open, Caller::of(control));
+            assert_eq!(said, expected);
         }
-    }
-
-    /// Whoever controls one of them cannot do the same with the other.
-    #[test]
-    fn a_caller_has_the_permissions_of_its_kinds() {
-        let (agent, api) = (Port::Agent.control(), Port::Api.control());
-        for (permission, by_agent, by_api) in [
-            (Permission::ReadMetrics, true, true),
-            (Permission::ReadTests, false, true),
-            (Permission::PushSignal, false, true),
-            (Permission::SubmitTest, false, true),
-            (Permission::ControlAnyTest, false, true),
-            (Permission::DriveAgent, true, false),
-        ] {
-            assert_eq!(agent.may(permission), by_agent, "{permission:?}");
-            assert_eq!(api.may(permission), by_api, "{permission:?}");
-            assert!(!Caller::default().may(permission));
-        }
-        // The certificate of a server is good for no request.
-        assert!(Caller::of(&[Kind::Agent, Kind::Server]).is_nobody());
-        assert!(agent.can_change() && api.can_change());
-        assert!(!Caller::of(&[Kind::Metrics, Kind::Viewer]).can_change());
     }
 }

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use control_sim::Noise;
 use netanvil_core::{build_rate_controller, Clock, ControlTiming, TestClock};
-use netanvil_types::{MetricsSummary, RateConfig};
+use netanvil_types::{LatencyPercentiles, MetricsSummary, RateConfig};
 use serde_json::{json, Map, Value};
 
 /// Random choices, biased towards extreme values.
@@ -210,6 +210,11 @@ impl Dice {
             latency_p50_ns: latency(self),
             latency_p90_ns: latency(self),
             latency_p99_ns: latency(self),
+            latency_of_all: LatencyPercentiles {
+                p50_ns: latency(self),
+                p90_ns: latency(self),
+                p99_ns: latency(self),
+            },
             throughput_send_bps: None,
             throughput_recv_bps: Some(self.value()),
             window_duration: self.pick(&[interval, interval, Duration::ZERO, Duration::MAX]),

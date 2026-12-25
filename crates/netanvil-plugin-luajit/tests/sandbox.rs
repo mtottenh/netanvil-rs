@@ -1323,7 +1323,7 @@ fn a_url_without_a_scheme_is_an_error() {
 fn a_map_counts_towards_the_limits() {
     let small = PluginLimits {
         memory_mb: 16,
-        ..LIMITS
+        ..PATIENT
     };
     let script = "local many = {} for i = 1, 70000 do many['h' .. i] = '' end
         function generate() return { url = 'http://a/', headers = many } end";

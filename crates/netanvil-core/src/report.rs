@@ -54,6 +54,14 @@ impl fmt::Display for Report<'_> {
         };
         writeln!(f, "  Error rate:      {error_rate}")?;
         writeln!(f)?;
+        // The same that count as slower than all others in pass/fail criteria.
+        let not_included = |f: &mut std::fmt::Formatter<'_>| match r.unanswered {
+            0 => Ok(()),
+            n => writeln!(
+                f,
+                "    not included:  {n:>10} (waited in vain, slower than those above)"
+            ),
+        };
         writeln!(f, "  Latency of successful requests:")?;
         writeln!(
             f,
@@ -82,6 +90,7 @@ impl fmt::Display for Report<'_> {
                 r.latency_overflow_count
             )?;
         }
+        not_included(f)?;
         writeln!(f)?;
         writeln!(f, "  Service time (without client-side delay):")?;
         writeln!(
@@ -104,6 +113,7 @@ impl fmt::Display for Report<'_> {
             "    max:           {:>10}",
             format_latency(r.service_time_max)
         )?;
+        not_included(f)?;
 
         let in_flight_drops = r.saturation.in_flight_drops;
         if in_flight_drops > 0 || r.abandoned_requests > 0 {

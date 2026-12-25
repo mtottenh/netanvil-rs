@@ -4,12 +4,15 @@
 //! Common columns (timing, bytes, errors) are opt-in via builder methods.
 //! Protocol-specific columns (response headers, constants) are added explicitly.
 
-use std::sync::Arc;
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use arrow_schema::{DataType, Field, Schema};
 
 use crate::anchor::TimeAnchor;
-use crate::recorder::ArrowEventRecorder;
+use crate::recorder::{file_name, ArrowEventRecorder};
 use crate::writer::EventWriter;
 
 /// Factory that creates per-core event recorders.
@@ -59,19 +62,88 @@ pub struct EventSchema {
 }
 
 impl EventSchema {
-    /// Create a factory that produces per-core `ArrowEventRecorder` instances,
-    /// which share one writer thread.
-    pub fn into_factory(self, output_dir: String, anchor: TimeAnchor) -> EventRecorderFactory {
+    /// Create the files of `cores` workers in `output_dir`, none of which may
+    /// exist yet, and a factory for their recorders, which share one writer
+    /// thread.
+    ///
+    /// All files are created here, so that a test that cannot have them all
+    /// ends before it starts and leaves none behind. The same holds for one
+    /// that does not start for another reason: the files are removed again
+    /// unless [`LogFiles::keep`] is called.
+    pub fn into_factory(
+        self,
+        output_dir: String,
+        anchor: TimeAnchor,
+        cores: usize,
+    ) -> std::io::Result<(EventRecorderFactory, LogFiles)> {
         let schema = Arc::new(self);
+        let dir = Path::new(&output_dir);
+        std::fs::create_dir_all(dir)?;
+        let mut created = LogFiles(Vec::new());
+        let mut files = Vec::new();
+        for core_id in 0..cores {
+            let path = dir.join(file_name(core_id));
+            let file = File::create_new(&path)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+            let metadata = file.metadata()?;
+            created.0.push(CreatedFile {
+                path,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            });
+            files.push(Some(file));
+        }
         // Not in the workers, whose CPU and priority it would inherit.
-        let writer = EventWriter::spawn();
-        Box::new(move |core_id| {
-            let writer = writer.as_ref().expect("start the event log thread");
+        let writer = EventWriter::spawn()?;
+        let files = Mutex::new(files);
+        let factory = Box::new(move |core_id: usize| {
+            let file = files.lock().unwrap()[core_id].take();
+            let file = file.expect("one recorder for each core");
             Box::new(
-                ArrowEventRecorder::new(core_id, &schema, &output_dir, anchor, writer)
+                ArrowEventRecorder::with_disk(core_id, &schema, Box::new(file), anchor, &writer)
                     .unwrap_or_else(|e| panic!("create event recorder for core {core_id}: {e}")),
             ) as Box<dyn netanvil_types::EventRecorder>
-        })
+        });
+        Ok((factory, created))
+    }
+}
+
+/// The files that were created for a log. Dropping this removes them.
+#[must_use = "the files are removed when this is dropped"]
+pub struct LogFiles(Vec<CreatedFile>);
+
+/// A file, and what tells it apart from another one at the same path.
+struct CreatedFile {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl LogFiles {
+    /// The test has started: the files stay, whatever becomes of it.
+    pub fn keep(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for LogFiles {
+    fn drop(&mut self) {
+        for CreatedFile {
+            path,
+            device,
+            inode,
+        } in &self.0
+        {
+            // The directory may have been replaced meanwhile, for example by a
+            // link to another log.
+            let ours = std::fs::symlink_metadata(path)
+                .is_ok_and(|m| (m.dev(), m.ino()) == (*device, *inode));
+            if !ours {
+                tracing::warn!("not removing {}: it is not ours", path.display());
+            } else if let Err(e) = std::fs::remove_file(path) {
+                tracing::warn!("cannot remove the unused {}: {e}", path.display());
+            }
+        }
     }
 }
 
@@ -214,12 +286,13 @@ impl EventSchemaBuilder {
     fn build_arrow_schema(&self) -> Schema {
         let mut fields = Vec::new();
 
-        // Always present: identity + timestamp + status + protocol
+        // Always present: identity, timestamp, status, protocol and phase
         fields.push(Field::new("request_id", DataType::UInt64, false));
         fields.push(Field::new("core_id", DataType::UInt16, false));
         fields.push(Field::new("timestamp_us", DataType::UInt64, false));
         fields.push(Field::new("status", DataType::UInt16, false));
         fields.push(Field::new("protocol", DataType::Utf8, false));
+        fields.push(Field::new("warmup", DataType::Boolean, false));
 
         // Coordinated omission
         if self.include_co {
@@ -290,6 +363,7 @@ mod tests {
         assert!(fields.contains(&"timestamp_us"));
         assert!(fields.contains(&"status"));
         assert!(fields.contains(&"protocol"));
+        assert!(fields.contains(&"warmup"));
         // Timing/bytes/errors not included by default
         assert!(!fields.contains(&"total_us"));
         assert!(!fields.contains(&"bytes_sent"));

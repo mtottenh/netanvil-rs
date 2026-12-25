@@ -220,9 +220,14 @@ pub fn contents(dir: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
 
 /// What `openssl` thinks of a certificate, at the time of the tests.
 pub fn openssl_verify(ca: &Path, certificate: &Path, more: &[&str]) -> Result<(), String> {
+    openssl_verify_loosely(ca, certificate, &[&["-x509_strict"], more].concat())
+}
+
+/// The same for a CA that does not say what its key is for.
+pub fn openssl_verify_loosely(ca: &Path, certificate: &Path, more: &[&str]) -> Result<(), String> {
     let time = verified_at().as_secs().to_string();
     let (ca, certificate) = (ca.to_str().unwrap(), certificate.to_str().unwrap());
-    let args = ["verify", "-x509_strict", "-attime", &time, "-CAfile", ca];
+    let args = ["verify", "-attime", &time, "-CAfile", ca];
     let output = openssl(&[&args, more, &[certificate]].concat());
     match output.status.success() {
         true => Ok(()),

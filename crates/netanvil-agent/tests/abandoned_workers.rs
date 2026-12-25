@@ -5,6 +5,8 @@
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing;
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording;
 use netanvil_types::{PluginConfig, PluginLimits, PluginType, RateConfig, TestConfig};
 use serde_json::Value;
@@ -12,13 +14,16 @@ use serde_json::Value;
 /// The configuration is loaded once, and then each I/O worker loads it.
 #[test]
 fn a_test_abandoned_while_its_workers_load_is_stopped() {
-    let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let mut server =
+        AgentServer::new("127.0.0.1:0", 1, None, testing::access(Kind::Agent)).unwrap();
     // The first load ends after 14 to 15 seconds, that of the only worker after
     // 28 to 30.
     server.set_start_timeout(Duration::from_secs(22));
-    let url = format!("http://{}", server.local_addr().unwrap());
+    let url = format!("https://{}", server.local_addr().unwrap());
     std::thread::spawn(move || server.run());
+    let certificate = testing::client(Kind::Leader, Kind::Agent);
     let client = reqwest::blocking::Client::builder()
+        .use_preconfigured_tls((*certificate.tls).clone())
         .no_proxy()
         .timeout(Duration::from_secs(60))
         .build()

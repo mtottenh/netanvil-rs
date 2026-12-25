@@ -14,7 +14,6 @@ path = "src/main.rs"
 netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
 netanvil-api = { workspace = true }
-netanvil-proto = { workspace = true }
 netanvil-serve = { workspace = true }
 netanvil-certs = { workspace = true }
 netanvil-distributed = { workspace = true }
@@ -47,7 +46,9 @@ name = "wasm_examples"
 required-features = ["wasm-examples"]
 
 [dev-dependencies]
+netanvil-certs = { workspace = true, features = ["testing"] }
 netanvil-plugin = { workspace = true }
+netanvil-proto = { workspace = true }
 netanvil-test-servers = { workspace = true }
 netanvil-topology = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }

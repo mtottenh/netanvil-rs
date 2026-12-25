@@ -33,11 +33,11 @@ pub const MIN_INTERVALS: u32 = 12;
 pub const MIN_LIMIT: Duration = POLICY_TICK.saturating_mul(MIN_INTERVALS);
 /// ... and at least this many feedback delays, because it has to be seen to have
 /// ended.
-const MIN_DELAYS: u32 = 3;
+pub const MIN_DELAYS: u32 = 3;
 /// A response that has begun is followed for up to this many times the limit. An
 /// incomplete one hides both how strong and how slow the target reacts, and
 /// gains derived from it can be unstable.
-const MAX_EXTENSION: u32 = 4;
+pub const MAX_EXTENSION: u32 = 4;
 /// Uncertainty of the response, relative to its size, that is good enough.
 const ACCURACY: f64 = 0.15;
 /// Limit of the change in ln(rate) that is derived from the fitted model alone.

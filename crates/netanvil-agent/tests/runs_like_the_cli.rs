@@ -4,8 +4,10 @@
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
+use netanvil_certs::testing;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION, RELEASE};
 use netanvil_runner::Hooks;
+use netanvil_serve::Kind;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::config::FloorPolicyConfig;
 use netanvil_types::{
@@ -16,6 +18,10 @@ use netanvil_types::{
 };
 use serde_json::{json, Value};
 
+fn new_server(cores: usize) -> AgentServer {
+    AgentServer::new("127.0.0.1:0", cores, None, testing::access(Kind::Agent)).unwrap()
+}
+
 struct Agent {
     url: String,
     client: reqwest::blocking::Client,
@@ -23,13 +29,23 @@ struct Agent {
 
 impl Agent {
     fn start() -> Self {
-        Self::serve(AgentServer::new("127.0.0.1:0", 1, None).unwrap())
+        Self::serve(new_server(1))
     }
 
     fn serve(server: AgentServer) -> Self {
-        let url = format!("http://{}", server.local_addr().unwrap());
-        std::thread::spawn(move || server.run());
+        Self::serve_after(|| (), server)
+    }
+
+    /// Call `first` on the thread of the agent.
+    fn serve_after(first: impl FnOnce() + Send + 'static, server: AgentServer) -> Self {
+        let url = format!("https://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            first();
+            server.run()
+        });
+        let certificate = testing::client(Kind::Leader, Kind::Agent);
         let client = reqwest::blocking::Client::builder()
+            .use_preconfigured_tls((*certificate.tls).clone())
             .no_proxy()
             .timeout(Duration::from_secs(60))
             .build()
@@ -271,7 +287,7 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
 
 #[test]
 fn the_operator_limits_what_plugins_may_use() {
-    let mut server = AgentServer::new("127.0.0.1:0", 2, None).unwrap();
+    let mut server = new_server(2);
     let default = server.max_plugin_limits();
     assert!((128..=2048).contains(&default.memory_mb), "{default:?}");
     assert_eq!(default.load_timeout_ms, 30_000);
@@ -395,7 +411,7 @@ fn the_submission_policy_applies_to_every_plugin_type() {
 #[test]
 fn a_test_refused_for_its_plugin_leaves_no_files() {
     let dir = tempfile::tempdir().unwrap();
-    let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let mut server = new_server(1);
     server.set_artifact_dir(dir.path().into());
     let max = server.max_plugin_limits();
     let agent = Agent::serve(server);
@@ -487,7 +503,7 @@ fn slow_to_load(server: &Recording, seconds: u64) -> TestConfig {
 
 #[test]
 fn a_test_that_takes_too_long_to_start_is_abandoned() {
-    let mut server = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let mut server = new_server(1);
     // Also the limit for the second test, which needs a fraction of a second on
     // an idle machine. The first one takes far longer to load.
     server.set_start_timeout(Duration::from_secs(15));
@@ -510,6 +526,53 @@ fn a_test_that_takes_too_long_to_start_is_abandoned() {
     std::thread::sleep(Duration::from_secs(27).saturating_sub(started.elapsed()));
     assert!(!next.requests().is_empty());
     assert!(target.requests().is_empty());
+}
+
+/// The agent has to answer its leader whatever the plugins do.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_agent_has_more_priority_than_a_plugin_that_loads() {
+    // The nice value of a thread of this process.
+    let nice = |stat: &std::path::Path| -> Option<i32> {
+        let stat = std::fs::read_to_string(stat).ok()?;
+        stat.rsplit_once(") ")?.1.split(' ').nth(16)?.parse().ok()
+    };
+    let ordinary = nice("/proc/thread-self/stat".as_ref()).unwrap();
+    let (task_tx, task_rx) = flume::bounded(1);
+    let tell_task = move || {
+        let task = std::fs::read_link("/proc/thread-self").unwrap();
+        task_tx.send(task).unwrap();
+    };
+    let agent = Agent::serve_after(tell_task, new_server(1));
+    let target = recording::http();
+    std::thread::scope(|scope| {
+        scope.spawn(|| agent.start_test(&slow_to_load(&target, 4)));
+        wait_until("the test is loading", || !agent.is_idle());
+        // Several tests of this process may load a plugin at the same time.
+        let mut loading = Vec::new();
+        wait_until("the plugin is loading", || {
+            loading.clear();
+            for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+                let name = std::fs::read_to_string(task.path().join("comm"));
+                if name.is_ok_and(|name| "netanvil-agent-test".starts_with(name.trim())) {
+                    loading.extend(nice(&task.path().join("stat")));
+                }
+            }
+            loading.contains(&ordinary)
+        });
+        let task = std::path::Path::new("/proc").join(task_rx.recv().unwrap());
+        let of_agent = nice(&task.join("stat")).unwrap();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let rights = status.lines().find_map(|l| l.strip_prefix("CapEff:"));
+        let rights = u64::from_str_radix(rights.unwrap().trim(), 16).unwrap();
+        const CAP_SYS_NICE: u64 = 1 << 23;
+        if rights & CAP_SYS_NICE != 0 {
+            assert!(of_agent < ordinary, "{of_agent}, {ordinary}");
+        } else {
+            eprintln!("no right to raise the priority");
+        }
+        assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+    });
 }
 
 /// One thread that is still loading for an abandoned test is tolerated. With
@@ -579,7 +642,7 @@ fn unusable_headers_are_refused() {
         ..config("udp", &udp, Some(ProtocolConfig::Udp(Default::default())))
     };
     for (test, name, expected) in [
-        (http_test, "bad name", "bad name"),
+        (http_test, "bad name", "invalid header name (header 1)"),
         (udp_test, "x-fine", "only supported for HTTP"),
     ] {
         assert_eq!(agent.start_test(&test).0, 200);
@@ -635,6 +698,47 @@ fn control_requests_reach_the_running_test() {
         for (rps, expected) in [(-1.0, 400), (1e300, 400), (0.0, 200), (20.0, 200)] {
             let (status, error) = agent.send("PUT", path, &json!({ "rps": rps }));
             assert_eq!(status, expected, "{path} {rps}: {error}");
+        }
+    }
+    assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
+    agent.finish();
+}
+
+/// Without waiting for the end of a control interval.
+#[test]
+fn a_running_test_changes_its_rate_at_once() {
+    let agent = Agent::start();
+    let target = recording::http();
+    let test = TestConfig {
+        duration: Duration::from_secs(300),
+        control_interval: Duration::from_secs(60),
+        rate: RateConfig::Static { rps: 2.0 },
+        ..config("http", &target, None)
+    };
+    assert_eq!(agent.start_test(&test).0, 200);
+    let fast = json!({ "rps": 200.0 });
+    let set_rate = json!({ "action": "set_rate", "rps": 200.0 });
+    let started = Instant::now();
+    for (method, path, body, is_fast) in [
+        ("PUT", "/hold", &fast, true),
+        ("DELETE", "/hold", &json!({}), false),
+        ("PUT", "/rate", &fast, true),
+        ("DELETE", "/hold", &json!({}), false),
+        ("PUT", "/controller", &set_rate, true),
+    ] {
+        let (status, error) = agent.send(method, path, body);
+        assert_eq!(status, 200, "{method} {path}: {error}");
+        loop {
+            let before = target.requests().len();
+            std::thread::sleep(Duration::from_millis(500));
+            if (target.requests().len() - before > 20) == is_fast {
+                break;
+            }
+            let waited = started.elapsed();
+            assert!(
+                waited < Duration::from_secs(50),
+                "{method} {path} did nothing"
+            );
         }
     }
     assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
@@ -726,7 +830,7 @@ fn pushed_signals_reach_the_rate_controller() {
 #[test]
 fn the_event_log_is_written_by_an_agent() {
     let dir = tempfile::tempdir().unwrap();
-    let mut agent = AgentServer::new("127.0.0.1:0", 1, None).unwrap();
+    let mut agent = new_server(1);
     agent.set_artifact_dir(dir.path().into());
     let agent = Agent::serve(agent);
     let server = recording::http();
@@ -747,4 +851,35 @@ fn the_event_log_is_written_by_an_agent() {
     agent.finish();
     let log = dir.path().join("events/events_core_0.arrow");
     assert!(std::fs::metadata(log).unwrap().len() > 0);
+}
+
+/// It may be a password or a key in the wrong place.
+#[test]
+fn an_error_about_a_test_names_the_field_and_not_its_value() {
+    let agent = Agent::start();
+    let url = "http://me:c2VjcmV0@a/";
+    let source = |url| serde_json::json!({"url": url, "field": "load"});
+    for (field, value) in [
+        ("external_metrics", url.into()),
+        ("external_metrics", source(url)),
+        ("external_metrics", source("http://me:c2VjcmV0@a:x/")),
+        ("headers", serde_json::json!(["Authorization: c2VjcmV0"])),
+        ("headers", serde_json::json!([["X-Api-Key", 8675309]])),
+        (
+            "header",
+            serde_json::json!([["Authorization: c2VjcmV0", ""]]),
+        ),
+    ] {
+        let mut test = serde_json::to_value(TestConfig::default()).unwrap();
+        test["targets"] = serde_json::json!(["http://127.0.0.1:1/"]);
+        test[if field == "header" { "headers" } else { field }] = value;
+        let (status, error) = agent.send("POST", "/test/start", &test);
+        assert_eq!(status, 400, "{error}");
+        assert!(error.replace(' ', "_").contains(field), "{error}");
+        assert!(
+            !error.contains("c2VjcmV0") && !error.contains("8675309"),
+            "{error}"
+        );
+        assert!(!error.contains("--"), "{error}");
+    }
 }

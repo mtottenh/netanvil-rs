@@ -8,6 +8,7 @@
 //! An operator starts a test with `POST /test/start`. A leader uses the commands
 //! under `/cluster` instead, which name the test that they are about.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -23,7 +24,7 @@ use netanvil_api::SharedState;
 use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::*;
 use netanvil_serve::{
-    Access, ApiResponse, JsonBody, Permission, Port, Refused, Route, Routes, Service, Token,
+    Access, ApiResponse, HealthPort, JsonBody, Permission, Port, Refused, Route, Routes, Service,
 };
 
 use crate::cluster;
@@ -31,26 +32,22 @@ use crate::lifecycle::{Agent, Outcome, StartError};
 
 /// Agent server: long-lived HTTP server that accepts tests on demand.
 ///
-/// It runs whatever its clients send, so by default it only listens on loopback.
-/// Use [`with_access`](Self::with_access) for others.
+/// It runs whatever a leader sends.
 pub struct AgentServer {
     service: Service,
     /// Optional second listener for metrics only.
     metrics: Option<Service>,
+    /// Optional listener for those without a certificate.
+    health: Option<HealthPort>,
     agent: Agent,
 }
 
 impl AgentServer {
-    /// Create an agent that needs no authentication, on a loopback address.
-    pub fn new(bind_addr: &str, cores: usize, node_id: Option<String>) -> std::io::Result<Self> {
-        Self::with_access(bind_addr, cores, node_id, Access::default())
-    }
-
     /// Create an agent for clients that `access` lets in.
     ///
-    /// `bind_addr` is a port, or an address and a port, see [`Access::listen`].
+    /// `bind_addr` is a port, or an address and a port, see [`Service::bind`].
     /// `node_id` is an optional human-readable identifier for metrics/logging.
-    pub fn with_access(
+    pub fn new(
         bind_addr: &str,
         cores: usize,
         node_id: Option<String>,
@@ -65,6 +62,7 @@ impl AgentServer {
         Ok(Self {
             service,
             metrics: None,
+            health: None,
             agent,
         })
     }
@@ -74,16 +72,25 @@ impl AgentServer {
         self.service.local_addr()
     }
 
-    /// Also serve metrics, and nothing else, over plain HTTP. Clients need the
-    /// token if there is one. Returns the address.
+    /// Also serve metrics, and nothing else, on another port. Returns the address.
     pub fn serve_metrics(
         &mut self,
         bind_addr: &str,
-        token: Option<Token>,
+        access: Access,
     ) -> std::io::Result<SocketAddr> {
-        let service = Service::bind_metrics(bind_addr, token)?;
+        let service = Service::bind_metrics(Port::Agent, bind_addr, access)?;
         let addr = service.local_addr()?;
         self.metrics = Some(service);
+        Ok(addr)
+    }
+
+    /// Also tell everybody who can reach this address whether a restart would help:
+    /// that is so if threads of an earlier test are in the way of every other one.
+    /// An agent that is busy with a test is healthy. Returns the address.
+    pub fn serve_health(&mut self, addr: SocketAddr) -> std::io::Result<SocketAddr> {
+        let port = HealthPort::bind(addr)?;
+        let addr = port.local_addr()?;
+        self.health = Some(port);
         Ok(addr)
     }
 
@@ -113,28 +120,37 @@ impl AgentServer {
     /// A single tokio `current_thread` runtime does all control-plane HTTP
     /// serving.
     pub fn run(self) -> std::io::Result<()> {
+        // A leader that gets no answer takes this agent for lost.
+        let _responsive = netanvil_core::priority::stay_responsive();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let Self {
             service,
             metrics,
+            health,
             agent,
         } = self;
         rt.block_on(async move {
             let metrics = metrics.map(|service| service.serve(routes().with_state(agent.clone())));
-            let metrics = async {
-                match metrics {
-                    Some(serving) => serving.await,
-                    None => std::future::pending().await,
-                }
-            };
-            let main = service.serve(routes().with_state(agent));
+            let health = health.map(|port| {
+                let agent = agent.clone();
+                port.serve(move || !agent.lock().is_blocked())
+            });
             tokio::select! {
-                ended = main => ended,
-                ended = metrics => ended,
+                ended = service.serve(routes().with_state(agent)) => ended,
+                ended = if_any(metrics) => ended,
+                ended = if_any(health) => ended,
             }
         })
+    }
+}
+
+/// Wait for a service that there may be. Otherwise, nothing ends.
+async fn if_any<T>(service: Option<impl Future<Output = T>>) -> T {
+    match service {
+        Some(serving) => serving.await,
+        None => std::future::pending().await,
     }
 }
 

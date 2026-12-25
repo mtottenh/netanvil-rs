@@ -165,39 +165,22 @@ the target and feed a JSON field into the controller as a constraint input.
 	JSON field to extract from the response, for example for
 	*--limit* _"external:FIELD < 80"_.
 
-# AUTHENTICATION OPTIONS
+# CERTIFICATES
 
-Agents on other machines require a token or certificates, see
-*netanvil-cli-agent*(1). For https:// targets, see the *--target-* options in
-*netanvil-protocols*(7).
+Agents only obey clients with a certificate for a leader, and all connections to
+them are encrypted (mTLS). *netanvil-cli-certs*(1) makes certificates. The leader
+shows _leader.crt_ with the key _leader.key_. Each agent needs one that is signed by
+the CA in _ca.crt_ and valid for its address in *--workers*. For the target of a
+test, see the *--target-* options in *netanvil-protocols*(7).
 
-*--agent-token-file* _PATH_
-	File with the token that the agents require. Without this option, the
-	environment variable _NETANVIL_AGENT_TOKEN_ is used if it is set. The
-	token is sent unencrypted unless mTLS is used, too. Each agent learns it,
-	and could use it to control the others.
+*--certs* _DIR_
+	Directory with these files. The default is the one in the variable
+	_NETANVIL_CERTS_, or else the first of these that exists:
+	_~/.config/netanvil_ and _/etc/netanvil_.
 
-Without mTLS, tests are sent to the agents unencrypted, including _Authorization_
-headers and Redis passwords for the target.
-
-mTLS needs all three of *--tls-ca*, *--tls-cert*, and *--tls-key*. It is an error
-if only some of them are given. The certificate of an agent has to be valid for
-the address in *--workers*.
-
-*--allow-unencrypted-target-key*
-	Send the private key given with *--target-key* to the agents even though
-	mTLS is not enabled. Anyone who can read the traffic then has the key.
-	Without this option, the command fails before it contacts any agent, also
-	if the agents run on this machine. A token does not encrypt anything.
-
-*--tls-ca* _PATH_
-	CA certificate PEM used to verify agent certificates.
-
-*--tls-cert* _PATH_
-	Leader's certificate PEM.
-
-*--tls-key* _PATH_
-	Leader's private key PEM.
+*--tls-ca* _PATH_, *--tls-cert* _PATH_, *--tls-key* _PATH_
+	CA, certificate and key (PEM) if they have other names or are somewhere
+	else. It is an error if only some of the three are given.
 
 # OBSERVABILITY OPTIONS
 
@@ -207,23 +190,20 @@ the address in *--workers*.
 *--event-log-dir* _NAME_
 	Log every request (Arrow IPC) on the agents. This is the name of a new
 	directory, which each agent creates in its *--artifact-dir*. An agent
-	without that option refuses the test.
+	without that option refuses the test, and so does one whose directory
+	already has this name. Use another name for each test. Agents on one
+	machine need an *--artifact-dir* each.
 
 *--event-sample-rate* _FRACTION_
 	Fraction (0.0-1.0) of requests to include in the event log. Default:
 	_1.0_.
 
 *--metrics-port* _PORT_
-	Port for the leader's aggregated Prometheus metrics endpoint. Serves
-	_/metrics/prometheus_ with cluster-level aggregates so a single scrape
-	target covers the whole test. Accepts everybody unless there is a metrics
-	token. The metrics contain the IDs of the agents, and thereby usually
-	their host names.
-
-*--metrics-token-file* _PATH_
-	File with the token for *--metrics-port*. Without this option, the
-	environment variable _NETANVIL_METRICS_TOKEN_ is used if it is set. It must
-	differ from the token of the agents.
+	Port for the leader's aggregated Prometheus metrics endpoint, on all
+	interfaces. Serves _/metrics/prometheus_ with cluster-level aggregates so a
+	single scrape target covers the whole test. This is a service, so it needs
+	_server.crt_ and _server.key_ in the directory of *--certs*, and its clients
+	need a certificate for _metrics_ or an _operator_.
 
 *--health-sample-rate* _FRACTION_
 	Fraction (0.0-1.0) of HTTP socket reads after which to look at the
@@ -244,11 +224,11 @@ rejects a test for which its machine has too few open files or local ports; see
 
 An agent that fails during the test is replaced by the others, which take over
 its load. So is one that does not answer for 10.5 seconds, at the next attempt to
-reach it, up to 4 seconds later. With a *--control-interval* other than the default of
-3 seconds, the time without an answer is between 5 and 10.5 seconds: 5 with an
-interval of 1 second. Agents may be far away: an answer can take almost a
-second, whatever the interval. The test then counts as failed: the command prints the result,
-with the state of each agent, and exits with status 1.
+reach it. With another *--control-interval* than the default of 3 seconds, the
+time without an answer is between 5 and 10.5 seconds: 5 with an interval of 1
+second. Agents may be far away: an answer can take almost 1 second, whatever the
+interval. The test then counts as failed: the command prints the result, with the
+state of each agent, and exits with status 1.
 
 When it is interrupted with Ctrl-C or SIGTERM, *leader* stops the agents, waits for
 outstanding requests until *--drain-timeout*, prints the result and exits with
@@ -258,25 +238,35 @@ agents still wait for these requests. *POST /stop* on an agent frees it earlier,
 only the second one if the agent is waiting already, see *netanvil-cli-agent*(1).
 
 Agents stop by themselves if the leader disappears: after the same time
-without contact (10.5 seconds by default), and then they wait for outstanding requests as well.
+without contact (10.5 seconds by default), and then they wait for outstanding
+requests as well.
+
+# ENVIRONMENT
+
+*NETANVIL_CERTS*
+	Directory with the certificates if there is no *--certs*.
+
+*RUST_LOG*
+	Log verbosity. See *netanvil-cli*(1).
 
 # EXAMPLES
 
 Distributed static test across three agents:
 
-	netanvil-cli leader --workers agent1:9090,agent2:9090,agent3:9090 --agent-token-file netanvil.token --url http://target:8080/ --rps 15000 --duration 5m
+	netanvil-cli leader --workers agent1:9090,agent2:9090,agent3:9090 --url http://target:8080/ --rps 15000 --duration 5m
 
-Distributed adaptive test with latency ceiling, TLS enabled:
+Distributed adaptive test with latency ceiling, and certificates that are somewhere
+else:
 
-	netanvil-cli leader --workers agent1:9090,agent2:9090 --url http://target:8080/ --rate-mode adaptive --latency-limit 300 --tls-ca /etc/netanvil/ca.pem --tls-cert /etc/netanvil/leader.pem --tls-key /etc/netanvil/leader.key --duration 10m
+	netanvil-cli leader --workers agent1:9090,agent2:9090 --certs /srv/netanvil --url http://target:8080/ --rate-mode adaptive --latency-limit 300 --duration 10m
 
 Constraint on an external signal exposed by the target:
 
-	netanvil-cli leader --workers agent1:9090,agent2:9090 --agent-token-file netanvil.token --url http://target:8080/ --rate-mode adaptive --limit 'external:cpu < 80' --external-metrics-url http://target:9090/load.json --external-metrics-field cpu --duration 5m
+	netanvil-cli leader --workers agent1:9090,agent2:9090 --url http://target:8080/ --rate-mode adaptive --limit 'external:cpu < 80' --external-metrics-url http://target:9090/load.json --external-metrics-field cpu --duration 5m
 
 Leader aggregated metrics for Prometheus:
 
-	netanvil-cli leader --workers agent1:9090,agent2:9090 --agent-token-file netanvil.token --url http://target:8080/ --metrics-port 9500 --duration 1h
+	netanvil-cli leader --workers agent1:9090,agent2:9090 --url http://target:8080/ --metrics-port 9500 --duration 1h
 
 # SEE ALSO
 

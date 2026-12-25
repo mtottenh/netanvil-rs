@@ -31,6 +31,7 @@ mod metered;
 mod oneshot;
 mod pool;
 mod ports;
+mod probe;
 mod reader;
 mod reclaim;
 mod reply_times;

@@ -1,0 +1,26 @@
+# Metrics of a leader and its agents.
+#
+# They need a certificate that is for metrics and good for nothing else. On the machine
+# with Prometheus, as the user who runs it, because nobody else can read the key:
+#
+#   sudo install -d -o prometheus -g prometheus -m 700 /etc/prometheus/netanvil
+#   sudo -u prometheus netanvil-cli certs request --as metrics --certs /etc/prometheus/netanvil
+#
+# This says how to have it signed. The last command that it shows is for the same user,
+# who has to be able to read the files that it names. Then there are three files, which
+# Prometheus reads again for each request, so it does not have to be restarted for the next
+# certificate. That is 30 days later:
+#
+#   sudo -u prometheus netanvil-cli certs renew metrics --certs /etc/prometheus/netanvil
+
+scrape_configs:
+  - job_name: netanvil
+    scheme: https
+    metrics_path: /metrics/prometheus
+    tls_config:
+      ca_file: /etc/prometheus/netanvil/ca.crt
+      cert_file: /etc/prometheus/netanvil/metrics.crt
+      key_file: /etc/prometheus/netanvil/metrics.key
+    static_configs:
+      # By names or addresses that are in their certificates.
+      - targets: ["leader1.example.com:8080", "10.0.0.2:9090", "10.0.0.3:9090"]

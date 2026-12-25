@@ -87,6 +87,8 @@ pub struct Waiting {
     /// The latest replies that overtook others.
     evidence: RefCell<VecDeque<Evidence>>,
     answered_at: Cell<Option<Instant>>,
+    /// When the first reply after the last silence arrived.
+    resumed_at: Cell<Option<Instant>>,
     pub(crate) replies: Rc<ReplyTimes>,
     /// When a request last had to give up without evidence.
     probed_at: Cell<Option<Instant>>,
@@ -367,9 +369,20 @@ impl Waiting {
     /// The reply to a request sent at `since` arrived. Returns whether earlier
     /// ones may give up because of that.
     fn answered(&self, since: Instant, margin: Duration, now: Instant) -> bool {
+        let usual = self.replies.usual_wait.get();
+        let was_silent =
+            self.replies.silence(now) >= usual.map_or(margin, |usual| 2 * usual).max(margin / 2);
+        if was_silent || self.resumed_at.get().is_none() {
+            self.resumed_at.set(Some(now));
+        }
         self.replies.answered(since, now);
         self.answered_at.set(Some(now));
-        let has_overtaken = self.oldest().is_some_and(|oldest| since >= oldest + margin);
+        // If the target had only stopped, it now answers all that arrived meanwhile,
+        // and maybe not quite in order. So none of these is lost because another
+        // one was a little faster. One that was sent since then is evidence.
+        let was_working = self.resumed_at.get().is_some_and(|at| since >= at);
+        let has_overtaken =
+            was_working && self.oldest().is_some_and(|oldest| since >= oldest + margin);
         if has_overtaken {
             let is_recent = |at| now.saturating_duration_since(at) < margin / 2;
             if !self.overtaken_at.replace(Some(now)).is_some_and(is_recent) {
@@ -596,6 +609,31 @@ mod tests {
         assert!(waiting.oldest().is_some());
     }
 
+    /// The target answers a request, so it is not silent any more.
+    fn is_working(reclaimer: &Reclaimer, waiting: &Rc<Waiting>) {
+        reclaimer.sent(waiting).answered();
+    }
+
+    /// It answers all of them now, but the last one a little before the others.
+    #[test]
+    fn requests_are_not_lost_because_the_target_stopped_for_a_moment() {
+        let (reclaimer, waiting) = setup();
+        waiting.usual_loss.set(losing(0.0).usual_loss.get());
+        is_working(&reclaimer, &waiting);
+        let early: Vec<_> = (0..100).map(|_| reclaimer.sent(&waiting)).collect();
+        std::thread::sleep(MARGIN);
+        let late: Vec<_> = (0..3).map(|_| reclaimer.sent(&waiting)).collect();
+        late.into_iter().for_each(GiveUp::answered);
+        reclaimer.reclaim(100);
+        assert!(waiting.backlog.get().is_none());
+        assert_eq!(told(&early), [false; 100]);
+        // They would have been answered before this one.
+        is_working(&reclaimer, &waiting);
+        reclaimer.reclaim(100);
+        assert!(waiting.backlog.get().is_some());
+        assert!(told(&early)[0]);
+    }
+
     #[test]
     fn only_requests_overtaken_by_others_are_given_up() {
         let (reclaimer, waiting) = setup();
@@ -630,6 +668,7 @@ mod tests {
         waiting.replies.usual_wait.set(Some(MARGIN * 100));
         let _in_time = reclaimer.sent(&waiting);
         std::thread::sleep(MARGIN);
+        is_working(&reclaimer, &waiting);
         reclaimer.sent(&waiting).answered();
         let usual = waiting.replies.usual_wait.get().unwrap();
         let hopeless_after = |wait| waiting.is_oldest_hopeless(MARGIN, start + wait);
@@ -788,6 +827,7 @@ mod tests {
         waiting.usual_loss.set(losing(0.0).usual_loss.get());
         let _lost: Vec<_> = (0..100).map(|_| reclaimer.sent(&waiting)).collect();
         std::thread::sleep(MARGIN);
+        is_working(&reclaimer, &waiting);
         reclaimer.sent(&waiting).answered();
         assert!(waiting.backlog.take().is_some());
         // Unless this thread was just held up.
@@ -795,6 +835,7 @@ mod tests {
         reclaimer.sent(&waiting).answered();
         assert!(waiting.backlog.take().is_none() || at.elapsed() > MARGIN / 4);
         std::thread::sleep(MARGIN / 2);
+        is_working(&reclaimer, &waiting);
         reclaimer.sent(&waiting).answered();
         assert!(waiting.backlog.take().is_some());
     }
@@ -811,6 +852,7 @@ mod tests {
         }
         let later: Vec<_> = (0..100).map(|_| reclaimer.sent(&waiting)).collect();
         std::thread::sleep(MARGIN);
+        is_working(&reclaimer, &waiting);
         reclaimer.sent(&waiting).answered();
         reclaimer.reclaim(100);
         assert!(!lost.told.is_pending());
@@ -826,6 +868,7 @@ mod tests {
             let (reclaimer, waiting) = setup();
             let early: Vec<_> = (0..3000).map(|_| reclaimer.sent(&waiting)).collect();
             std::thread::sleep(MARGIN);
+            is_working(&reclaimer, &waiting);
             for _ in 0..replies {
                 reclaimer.sent(&waiting).answered();
             }
@@ -845,6 +888,7 @@ mod tests {
         reclaimer.set_in_flight_limit(Some(4)); // so 3 may wait
         let mut early: Vec<_> = (0..2).map(|_| reclaimer.sent(&waiting)).collect();
         std::thread::sleep(MARGIN);
+        is_working(&reclaimer, &waiting);
         reclaimer.sent(&waiting).answered();
         // There is evidence, but no need.
         early.push(reclaimer.sent(&waiting));
@@ -908,6 +952,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         std::thread::sleep(MARGIN);
+        is_working(&reclaimer, &targets[2]);
         reclaimer.sent(&targets[2]).answered();
         // Although a search has just taken place, this leads to another one.
         let long_after = Instant::now() + Duration::from_secs(60);
@@ -953,7 +998,7 @@ mod tests {
         let (reclaimer, waiting) = setup();
         let early = reclaimer.sent(&waiting);
         std::thread::sleep(MARGIN);
-        waiting.answered_at.set(Some(Instant::now()));
+        is_working(&reclaimer, &waiting);
         let late = reclaimer.sent(&waiting);
         reclaimer.reclaim(1);
         let long_after = Instant::now() + Duration::from_secs(60);

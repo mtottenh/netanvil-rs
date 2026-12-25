@@ -1552,12 +1552,17 @@ connects it with the three uses (`trait Source`).
 
 What counts as trouble is decided as in [saturation detection](#saturation-detection),
 but for each node and thread. Three rules are only here: a rate is low below 99%, a
-target that has answered less than it got for three intervals is slow, and requests
-can wait for a [connection](#too-few-connections). Trouble that most workers of a node
-have in common is one problem of that node, and trouble of most nodes is one of the
-test: if all of them get rejected requests, that is the target, and if one of them
-gets no connections, that is this node. The first lines of the view show the worst
-that there is to say about the load, the target and the client.
+target that answers less than 90% of what it gets is slow, also if nothing has failed
+yet, and requests can wait for a [connection](#too-few-connections). Trouble that most
+workers of a node have in common is one problem of that node, and trouble of most nodes
+is one of the test: if all of them get rejected requests, that is the target, and if one
+of them gets no connections, that is this node. The first lines of the view show the
+worst that there is to say about the load, the target and the client.
+
+Whether too little is answered is hard to tell from chance at a low rate, because the
+number of requests in flight goes up and down by itself. So more of them must be missing
+than chance explains within the last 30 intervals, and some of the latest ones. Requests
+that are never answered are in flight for ever, and must not count as the usual number.
 
 ### Why a thread is late
 

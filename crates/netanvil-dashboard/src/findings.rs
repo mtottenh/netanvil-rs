@@ -7,13 +7,14 @@
 //! The limits are those of the engine, which says in `signals` what it counts as
 //! saturation, but they apply to each interval, agent and thread. So there can be
 //! trouble here that is too short or too small for the result. Three rules are only here:
-//! a rate is low below 99% and not only below 90%, a target that has answered less than it
-//! got for several intervals is slow, and requests can wait for a connection, of which the
+//! a rate is low below 99% and not only below 90%, a target that answers less than it gets is
+//! slow, also if nothing has failed yet, and requests can wait for a connection, of which the
 //! engine does not know.
 
 use netanvil_proto::history::History;
 use netanvil_proto::live::{
-    About, By, Cause, Figures, Kind, Needs, Node, Role, Secs, Snapshot, State, Thread, Time,
+    About, By, Cause, Figures, Kind, Needs, Node, Quantiles, Role, Secs, Snapshot, State, Thread,
+    Time,
 };
 use netanvil_types::{ClientSignal, ServerSignal};
 
@@ -137,6 +138,8 @@ const WAITS: f64 = 0.05;
 /// interval with fewer answers says little.
 const ANSWERED: f64 = 0.90;
 const BEHIND_FOR: usize = 3;
+/// A target copes if all of the latest intervals were fine in which it got so many requests.
+const ENOUGH: f64 = 100.0;
 /// If more requests can be in flight than there are connections, some wait for one at the end
 /// of at least one of so many intervals.
 const LATELY: usize = 5;
@@ -630,8 +633,9 @@ struct Seen<'a> {
     interval: Secs,
     target: &'a [ServerSignal],
     client: &'a [ClientSignal],
-    /// Whether the target answers too little, and has done so for long enough.
-    is_behind: bool,
+    /// The part of the requests that the target answers, if that is too little and has been so
+    /// for long enough.
+    answers_only: Option<f64>,
     is_low: bool,
     /// So many waited for a connection that the time from their start is not the target's.
     have_waited: bool,
@@ -859,9 +863,8 @@ impl Seen<'_> {
                     ),
                 },
             )
-        } else if self.is_behind {
-            let part = f.done.zip(f.sent).map(|(done, sent)| done / sent);
-            let part = fmt::known(part, fmt::part);
+        } else if let Some(part) = self.answers_only {
+            let part = fmt::part(part);
             let much =
                 format!("More and more requests wait: the target gets more than it can {answer}");
             (
@@ -978,7 +981,7 @@ fn of_node(node: &Node, now: &Snapshot, history: &History<Moment>, about: &About
         interval: now.interval,
         target: &node.signals.target,
         client: &node.signals.client,
-        is_behind: stays_behind(about, now, history, &here),
+        answers_only: answers_only(about, now, history, &here),
         is_low: is_low(about, back_from(now, history), &here),
         have_waited: have_waited(back_from(now, history), &here),
         some_waited: some_waited(back_from(now, history), &here),
@@ -1006,38 +1009,144 @@ fn of_node(node: &Node, now: &Snapshot, history: &History<Moment>, about: &About
     problems
 }
 
-/// Whether the target has answered too little for some intervals, and more requests wait for
-/// that than chance explains: if not all answers take the same time, some late ones say
-/// little.
-fn stays_behind(about: &About, now: &Snapshot, history: &History<Moment>, place: &Place) -> bool {
-    let intervals = |ms: f64| (ms / 1e3 / now.interval.max(1e-3)).ceil() as usize;
-    let latest = back_from(now, history).take(TO_BE_CERTAIN + intervals(SLOW_ANSWERS));
-    let latest: Vec<&Snapshot> = latest.collect();
-    let figures = |i: usize| figures_of(latest.get(i)?, place);
-    // What it got in one of these intervals and answered in it. It answers what it got as long
-    // before as answers take, so while the rate rises, it is always behind.
-    let got_and_done = |i: usize| {
-        // If nothing was answered, what is known from before.
-        let mut times = (i..latest.len()).filter_map(|i| figures(i)?.service.p90);
-        let time = times.next().unwrap_or(SLOW_ANSWERS).min(SLOW_ANSWERS);
-        // Before the first of them, nothing was sent.
-        let got = (i..=i + intervals(time)).map(|i| figures(i)?.sent);
-        let got = got.reduce(|least, got| Some(least?.min(got?))).flatten()?;
-        Some((got, figures(i)?.done?))
-    };
-    let is_behind = |(got, done): (f64, f64)| done < ANSWERED * got;
-    if !(0..BEHIND_FOR).all(|i| got_and_done(i).is_some_and(is_behind)) {
-        return false;
+/// What the target got and answered in one interval.
+struct Interval<'a> {
+    figures: &'a Figures,
+    sent: f64,
+    done: f64,
+}
+
+impl Interval<'_> {
+    fn is_fine(&self) -> bool {
+        self.done >= ANSWERED * self.sent
     }
-    let in_flight = |i: usize| figures(i).and_then(|f| f.in_flight).unwrap_or(0) as f64;
-    let mut more = 0.0;
-    (0..TO_BE_CERTAIN)
-        .map_while(|i| Some((i, got_and_done(i)?)))
-        .any(|(i, (got, done))| {
-            more += (got - done) * latest[i].interval;
-            // Both numbers of requests in flight can be off by chance.
-            more > by_chance(about, in_flight(0) + in_flight(i + 1))
+}
+
+/// The same for some of the latest intervals.
+struct Stretch {
+    got: f64,
+    done: f64,
+    /// So many more requests wait for it than before.
+    missing: f64,
+    /// So many of the intervals were not fine.
+    behind_in: usize,
+    /// So many can be missing by chance.
+    by_chance: f64,
+    /// The same without those in flight that may never be answered.
+    late_by_chance: f64,
+}
+
+impl Stretch {
+    /// The latest intervals come first. `secs` is how long each of them is.
+    fn of(about: &About, latest: &[Interval], length: usize, secs: Secs) -> Option<Self> {
+        let these = latest.get(..length)?;
+        // Those sent at the end of an interval are always answered in the next one.
+        let intervals = |ms: f64| (ms.min(SLOW_ANSWERS) / 1e3 / secs).ceil().max(1.0) as usize;
+        let too_long = intervals(SLOW_ANSWERS);
+        // If it has not answered anything, what is known from before.
+        let time_in = |of: &Interval| of.figures.service.p90;
+        let time = these.iter().filter_map(time_in).reduce(f64::max);
+        let time = time.or_else(|| latest[length..].iter().find_map(time_in));
+        let mut time = time.map_or(too_long, intervals);
+        // It answers what was sent as long before as answers take. So it is always behind at the
+        // start of a test, and while the rate rises. But if the rate is steady, answers have
+        // come, and it is still far behind in each of the latest intervals, that is not why.
+        let asked = latest[0].figures.asked;
+        let is_steady = latest.iter().all(|now| now.figures.asked == asked);
+        let is_behind = |now: &Interval| {
+            let is_chance = now.sent - now.done <= by_chance(about, now.sent + now.done);
+            !now.is_fine() && !is_chance
+        };
+        if is_steady && time < too_long && latest.iter().take(BEHIND_FOR).all(is_behind) {
+            time = time.min(latest.len() - length).max(1);
+        }
+        let sent = |of: &[Interval]| of.iter().map(|now| now.sent).sum::<f64>();
+        let got = (0..=time).map(|i| Some(sent(latest.get(i..i + length)?)));
+        let got = got.reduce(|least, got| Some(least?.min(got?))).flatten()?;
+        let done = these.iter().map(|now| now.done).sum::<f64>();
+        // While the rate rises, less than was sent in the same interval says nothing.
+        let is_behind_in = |n: &usize| {
+            let from = &latest[*n..];
+            let time = || from.iter().find_map(time_in).map_or(too_long, intervals);
+            let time = if is_steady { 0 } else { time() };
+            let sent = from.iter().take(time + 1).map(|now| now.sent);
+            from[0].done < ANSWERED * sent.fold(f64::INFINITY, f64::min)
+        };
+        let behind_in = (0..length).filter(is_behind_in).count();
+        // If not all answers take the same time, some late ones say little. Before and after.
+        let in_flight = |i: usize| Some(latest.get(i)?.figures.in_flight? as f64);
+        let (after, before) = (in_flight(0), in_flight(length));
+        let in_flight = after.unwrap_or(0.0) + before.unwrap_or(0.0);
+        // Those that are never answered are always in flight.
+        let answered = these.iter().filter_map(|now| {
+            let Quantiles { p50, p90, p99 } = now.figures.service;
+            Some(now.figures.sent? * (0.5 * p50? + 0.4 * p90? + 0.1 * p99?) / 1e3)
+        });
+        let answered = answered.reduce(f64::max).map(|answered| 2.0 * answered);
+        let answered = answered.unwrap_or(in_flight).min(in_flight);
+        // Which ones these are is not known before all others have had their time.
+        let is_known = behind_in > too_long;
+        // The figures of an agent can be about a shorter time than the interval.
+        let more = after.zip(before).map(|(after, before)| after - before);
+        Some(Self {
+            got,
+            done,
+            missing: (got - done).min(more.unwrap_or(f64::INFINITY)),
+            behind_in,
+            by_chance: by_chance(about, if is_known { answered } else { in_flight }),
+            late_by_chance: by_chance(about, answered),
         })
+    }
+
+    fn too_many(&self) -> f64 {
+        (1.0 - ANSWERED) * self.got
+    }
+
+    fn is_behind(&self) -> bool {
+        let is_too_little = self.got - self.done > self.too_many();
+        self.behind_in >= BEHIND_FOR && is_too_little && self.missing > self.by_chance
+    }
+}
+
+/// The part of the requests that the target has answered lately, if that is too little.
+fn answers_only(
+    about: &About,
+    now: &Snapshot,
+    history: &History<Moment>,
+    place: &Place,
+) -> Option<f64> {
+    let secs = now.interval.max(1e-3);
+    let too_long = (SLOW_ANSWERS / 1e3 / secs).ceil() as usize;
+    let latest = back_from(now, history).take(TO_BE_CERTAIN + too_long);
+    let latest = latest.map_while(|now| {
+        let figures = figures_of(now, place)?;
+        let (sent, done) = (figures.sent? * now.interval, figures.done? * now.interval);
+        Some(Interval {
+            figures,
+            sent,
+            done,
+        })
+    });
+    let latest: Vec<_> = latest.collect();
+    let fine = latest.iter().take_while(|now| now.is_fine());
+    let (fine_for, fine) = fine.fold((0, 0.0), |(n, sent), now| (n + 1, sent + now.sent));
+    if fine_for >= BEHIND_FOR && fine >= ENOUGH {
+        return None;
+    }
+    // Whether it could cope with far more is another question.
+    let asked = latest.first()?.figures.asked;
+    let is_far_more = |then: f64| asked.is_some_and(|now| then > 1.5 * now);
+    let same = latest.iter();
+    let same = same.take_while(|then| !then.figures.asked.is_some_and(is_far_more));
+    let lengths = BEHIND_FOR..=same.count().min(TO_BE_CERTAIN);
+    let all: Vec<_> = lengths
+        .map_while(|length| Stretch::of(about, &latest, length, secs))
+        .collect();
+    let behind = all.iter().find(|stretch| stretch.is_behind())?;
+    // It may cope again by now. The shortest one that can tell.
+    let can_tell = |stretch: &&Stretch| stretch.too_many() >= stretch.late_by_chance;
+    let lately = all.iter().find(can_tell).or(all.last())?;
+    (lately.missing > 0.5 * lately.too_many()).then(|| behind.done / behind.got)
 }
 
 /// What is wrong now, worst first, and how each node is. Without the times.
@@ -1084,7 +1193,7 @@ fn join(about: &About, now: &Snapshot, history: &History<Moment>, problems: &mut
         interval: now.interval,
         target: &now.signals.target,
         client: &now.signals.client,
-        is_behind: stays_behind(about, now, history, &Place::Test),
+        answers_only: answers_only(about, now, history, &Place::Test),
         is_low: is_low(about, back_from(now, history), &Place::Test),
         have_waited: have_waited(back_from(now, history), &Place::Test),
         some_waited: some_waited(back_from(now, history), &Place::Test),
@@ -1215,17 +1324,24 @@ mod tests {
     /// How much was sent and answered in a second, and how long most answers took.
     type Second = (f64, f64, Option<f64>);
 
-    /// After how many of these seconds the target is called slow, because it answers too
-    /// little.
-    fn slow_after(seconds: impl IntoIterator<Item = Second>) -> Option<usize> {
+    /// In which of these seconds the target is called slow, because it answers too little. The
+    /// leader can say that some were longer than what the agent has reported about.
+    fn slow_in(
+        seconds: impl IntoIterator<Item = Second>,
+        interval: impl Fn(usize) -> Secs,
+    ) -> Vec<bool> {
         let mut history = History::new(200);
         let mut in_flight = 0.0;
-        let mut seconds = seconds.into_iter().map(|(sent, done, p90)| {
+        let seconds = seconds.into_iter().zip(1..);
+        let seconds = seconds.map(|((sent, done, time), n)| {
             in_flight += sent - done;
             let mut now = snapshot(vec![node("a", &[None])]);
+            now.interval = interval(n);
             let figures = &mut now.nodes[0].figures;
             (figures.asked, figures.sent) = (Some(sent), Some(sent));
-            (figures.done, figures.service.p90) = (Some(done), p90);
+            figures.done = Some(done);
+            let (p50, p90, p99) = (time, time, time);
+            figures.service = Quantiles { p50, p90, p99 };
             figures.in_flight = Some(in_flight as u64);
             let (problems, words) = find(&About::default(), &now, &history);
             let first = problems.first().map(|p| (p.word(), p.text.clone()));
@@ -1243,7 +1359,14 @@ mod tests {
                 true
             })
         });
-        seconds.position(|is_slow| is_slow).map(|at| at + 1)
+        seconds.collect()
+    }
+
+    /// After how many of these seconds the target is called slow, because it answers too
+    /// little.
+    fn slow_after(seconds: impl IntoIterator<Item = Second>) -> Option<usize> {
+        let seconds = slow_in(seconds, |_| 1.0);
+        seconds.iter().position(|is_slow| *is_slow).map(|at| at + 1)
     }
 
     /// Place, word and text of all problems, and the words of the nodes.
@@ -1467,7 +1590,7 @@ mod tests {
         let falls_behind = |waiting| {
             let (about, figures) = (About::default(), figures(waiting));
             let seen = Seen {
-                is_behind: true,
+                answers_only: Some(0.8),
                 ..seen(&about, &figures)
             };
             seen.slow().unwrap().advice
@@ -1508,7 +1631,7 @@ mod tests {
             interval: 1.0,
             target: &[],
             client: &[],
-            is_behind: false,
+            answers_only: None,
             is_low: false,
             have_waited: false,
             some_waited: false,
@@ -1757,7 +1880,7 @@ mod tests {
         let slow = |target: &[ServerSignal]| {
             let seen = Seen {
                 target,
-                is_behind: true,
+                answers_only: Some(0.25),
                 ..seen(&about, &figures)
             };
             let problem = seen.slow().unwrap();
@@ -2089,13 +2212,75 @@ mod tests {
     fn a_target_is_not_slow_by_chance() {
         for (secs, rate) in [(0.5, 5.0), (1.0, 5.0), (1.0, 10.0), (2.0, 20.0)] {
             let copes = answers_of(200, secs, rate, 3_000);
-            assert_eq!(slow_after(copes), None, "{secs} s, {rate}/s");
+            assert_eq!(slow_after(copes.clone()), None, "{secs} s, {rate}/s");
+            // Now and then the report of another agent is late, so the interval is longer than
+            // what this one has reported about.
+            let slow = slow_in(copes, |n| if n % 6 == 0 { 2.0 } else { 1.0 });
+            assert!(!slow.contains(&true), "late, {secs} s, {rate}/s");
         }
         // Each of these can do four fifths of the rate.
         for (secs, rate) in [(1.0, 5.0), (0.5, 10.0), (0.1, 50.0)] {
             let after = slow_after(answers_of(4, secs, rate, 60)).unwrap_or(60);
             assert!(after < 30, "{secs} s, {rate}/s: after {after} s");
         }
+    }
+
+    /// It gets far more than it can do from the start, and what waits takes longer and longer.
+    #[test]
+    fn far_too_much_from_the_start_is_noticed_at_once() {
+        let of = |t: u32| (1_000.0, 200.0, Some(800.0 * f64::from(t)));
+        assert_eq!(slow_after((1..10).map(of)), Some(4));
+    }
+
+    /// If nothing ends the requests that are never answered, they are in flight for ever. That
+    /// there are always more is no chance.
+    #[test]
+    fn a_target_that_never_answers_some_stays_slow() {
+        for rate in [5.0, 10.0, 50.0] {
+            let slow = slow_in([(rate, 0.8 * rate, Some(50.0)); 600], |_| 1.0);
+            let fine = slow.iter().take_while(|is_slow| !**is_slow).count();
+            assert!(fine < 10, "{rate}/s: after {fine} s");
+            let later = slow[fine..].iter().position(|is_slow| !is_slow);
+            assert_eq!(later, None, "{rate}/s, after {fine} s");
+        }
+    }
+
+    /// A target that copes again is no longer slow, also if those that it has not answered are
+    /// still in flight.
+    #[test]
+    fn it_is_over_if_the_target_answers_all_again() {
+        let ends_after = |rate: f64, then: f64| {
+            let time = Some(50.0);
+            let slow = [(rate, 0.8 * rate, time); 40].into_iter();
+            let seconds = slow_in(slow.chain([(then, then, time); 40]), |_| 1.0);
+            assert!(seconds[39] && !seconds[79]);
+            seconds[40..].iter().position(|is_slow| !is_slow)
+        };
+        assert_eq!(ends_after(50.0, 50.0), Some(2));
+        // A few answers say less.
+        assert_eq!(ends_after(5.0, 5.0), Some(5));
+        // It gets far less, or nothing.
+        assert_eq!(ends_after(50.0, 5.0), Some(0));
+        assert_eq!(ends_after(50.0, 0.0), Some(0));
+        // It takes longer, but answers all.
+        let fine = [(30.0, 30.0, Some(50.0)); 9].into_iter();
+        let longer = fine.chain([(30.0, 0.0, None); 3]);
+        let longer = longer.chain([(30.0, 30.0, Some(3_000.0)); 20]);
+        let slow = slow_in(longer, |_| 1.0);
+        let slow: Vec<_> = (1..).zip(slow).filter(|(_, slow)| *slow).collect();
+        assert_eq!(
+            slow.first().zip(slow.last()),
+            Some((&(12, true), &(15, true)))
+        );
+    }
+
+    /// Two fifths take 4 s, and until then, nobody knows whether they are answered.
+    #[test]
+    fn that_some_answers_take_longer_is_known_when_they_come() {
+        let first = [(30.0, 18.0, Some(50.0)); 4].into_iter();
+        let slow = slow_in(first.chain([(30.0, 30.0, Some(4_000.0)); 40]), |_| 1.0);
+        let slow: Vec<_> = (1..).zip(slow).filter(|(_, slow)| *slow).collect();
+        assert_eq!(slow, [(4, true)]);
     }
 
     /// If its answers take 2 s, it answers what was sent 2 s before.

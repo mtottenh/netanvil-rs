@@ -11,6 +11,7 @@ description = "Lua plugin runtime for netanvil-rs, with LuaJIT or Lua 5.4"
 netanvil-types = { workspace = true }
 netanvil-plugin = { workspace = true }
 memchr = "2"
+serde_json = { workspace = true }
 mlua = { version = "0.10", features = ["vendored"] }
 rand = { workspace = true }
 tracing = { workspace = true }

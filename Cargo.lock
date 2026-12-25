@@ -2457,6 +2457,7 @@ dependencies = [
  "netanvil-test-servers",
  "netanvil-topology",
  "netanvil-types",
+ "rcgen",
  "reqwest",
  "ring",
  "rustls",
@@ -2464,6 +2465,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2683,6 +2685,7 @@ dependencies = [
  "netanvil-plugin",
  "netanvil-types",
  "rand 0.8.8",
+ "serde_json",
  "tracing",
 ]
 

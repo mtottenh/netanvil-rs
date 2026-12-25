@@ -173,6 +173,11 @@ pub(crate) struct SocketIo {
 
 impl Drop for SocketIo {
     fn drop(&mut self) {
+        if crate::ports::are_chosen() {
+            if let Ok(addr) = self.socket.local_addr() {
+                crate::ports::give_back(addr.port(), false);
+            }
+        }
         self.sockets.release(&self.socket);
     }
 }

@@ -13,6 +13,33 @@ pub struct SimpleGenerator {
     method: http::Method,
     body: Option<Bytes>,
     index: usize,
+    native: Option<Visits>,
+}
+
+/// PROTOTYPE: the visit of visit.lua without Lua.
+struct Visits {
+    think: f64,
+    random: u64,
+    visits: Vec<Visit>,
+}
+
+#[derive(Default)]
+struct Visit {
+    id: u64,
+    step: u32,
+    token: String,
+}
+
+type Next = netanvil_types::SessionNext<HttpRequestSpec>;
+
+impl Visits {
+    fn pause(&mut self) -> std::time::Duration {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        let random = (self.random >> 11) as f64 / (1u64 << 53) as f64;
+        std::time::Duration::from_secs_f64(self.think * (0.5 + random))
+    }
 }
 
 impl SimpleGenerator {
@@ -23,6 +50,11 @@ impl SimpleGenerator {
             method,
             body: None,
             index: 0,
+            native: std::env::var("NATIVE_SESSIONS").ok().map(|think| Visits {
+                think: think.parse().unwrap(),
+                random: 0x9E37_79B9_7F4A_7C15,
+                visits: Vec::new(),
+            }),
         }
     }
 
@@ -48,6 +80,78 @@ impl RequestGenerator for SimpleGenerator {
             url,
             body: self.body.clone(),
             ..Default::default()
+        })
+    }
+
+    fn has_sessions(&self) -> bool {
+        self.native.is_some()
+    }
+
+    fn session_start(&mut self, slot: u32, id: u64) -> Result<Next, GenerateError> {
+        let base = &self.targets[id as usize % self.targets.len()];
+        let base = base.trim_end_matches('/').to_owned();
+        let native = self.native.as_mut().unwrap();
+        let slot = slot as usize;
+        if native.visits.len() <= slot {
+            native.visits.resize_with(slot + 1, Visit::default);
+        }
+        native.visits[slot] = Visit {
+            id,
+            ..Default::default()
+        };
+        Ok(Next::Request(
+            HttpRequestSpec {
+                method: http::Method::POST,
+                url: format!("{base}/login"),
+                body: Some(format!("user=user{id}&password=secret").into()),
+                ..Default::default()
+            },
+            std::time::Duration::ZERO,
+        ))
+    }
+
+    fn session_respond(
+        &mut self,
+        slot: u32,
+        result: &netanvil_types::ExecutionResult,
+    ) -> Result<Next, GenerateError> {
+        let native = self.native.as_mut().unwrap();
+        let pause = native.pause();
+        let visit = &mut native.visits[slot as usize];
+        // Each session stays with one of the targets.
+        let base = &self.targets[visit.id as usize % self.targets.len()];
+        let base = base.trim_end_matches('/').to_owned();
+        if result.status != Some(200) {
+            return Ok(Next::Done(std::time::Duration::ZERO));
+        }
+        if visit.step == 0 {
+            let headers = result.response_headers.iter().flatten();
+            let token = headers.into_iter().find(|(name, _)| name == "x-token").unwrap();
+            visit.token = format!("Bearer {}", token.1);
+        }
+        visit.step += 1;
+        let headers = vec![("Authorization".into(), visit.token.clone())];
+        Ok(match visit.step {
+            step @ 1..=5 => Next::Request(
+                HttpRequestSpec {
+                    method: http::Method::GET,
+                    url: format!("{base}/products?page={step}&user=user{}", visit.id),
+                    headers,
+                    ..Default::default()
+                },
+                pause,
+            ),
+            6 => Next::Request(
+                HttpRequestSpec {
+                    method: http::Method::POST,
+                    url: format!("{base}/cart?user=user{}", visit.id),
+                    headers,
+                    body: Some("product=17".into()),
+                    ..Default::default()
+                },
+                pause,
+            ),
+            _ => Next::Done(std::time::Duration::ZERO),
         })
     }
 

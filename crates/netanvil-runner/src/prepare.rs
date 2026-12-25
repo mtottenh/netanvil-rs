@@ -303,6 +303,19 @@ fn prepare_http(config: TestConfig) -> Result<Start> {
         }
     };
     let transformers = netanvil_http::transformer_factory(config.headers.clone());
+    if std::env::var_os("NATIVE_SESSIONS").is_some() {
+        capture = Capture {
+            headers: CaptureHeaders::All,
+            body: true,
+        };
+    }
+    // PROTOTYPE: as if the script had said which headers it wants.
+    if std::env::var_os("CAPTURE_LITTLE").is_some() {
+        capture = Capture {
+            headers: CaptureHeaders::Named(vec![http::HeaderName::from_static("x-token")]),
+            body: std::env::var_os("CAPTURE_BODY").is_some(),
+        };
+    }
 
     let connections = &config.connections;
     let executors = HttpExecutorFactory::new(HttpConfig {

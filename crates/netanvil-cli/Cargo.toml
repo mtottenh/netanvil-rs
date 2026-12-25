@@ -47,6 +47,8 @@ required-features = ["wasm-examples"]
 
 [dev-dependencies]
 netanvil-certs = { workspace = true, features = ["testing"] }
+rcgen = "0.13"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 netanvil-plugin = { workspace = true }
 netanvil-proto = { workspace = true }
 netanvil-test-servers = { workspace = true }

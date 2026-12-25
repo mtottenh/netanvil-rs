@@ -31,7 +31,13 @@ pub fn build_tls_config(
         provider.cipher_suites = filter_cipher_suites(&provider.cipher_suites, cipher_str)?;
         Arc::new(provider)
     } else {
-        Arc::new(default_provider())
+        let mut provider = default_provider();
+        // PROTOTYPE: the order of browsers, without post-quantum key exchange.
+        if std::env::var_os("X25519_FIRST").is_some() {
+            use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+            provider.kx_groups = vec![X25519, SECP256R1, SECP384R1];
+        }
+        Arc::new(provider)
     };
 
     // --- ClientConfig with verification ---

@@ -36,6 +36,7 @@ use crate::handle::ThreadEvent;
 use crate::in_flight::{InFlightLimit, OwnedPermit};
 use crate::poller::Poller;
 use crate::request_tasks::{Panic, RequestTasks};
+use crate::sessions::{Completed, Sessions};
 use crate::spin::Spin;
 use crate::timer_thread::{SendPermit, HANDOUT_LEAD};
 
@@ -44,6 +45,9 @@ use crate::timer_thread::{SendPermit, HANDOUT_LEAD};
 /// compio runs between polls for I/O, which gives the best peak throughput.
 const MAX_BATCH: usize = 61;
 const MAX_BATCH_TIME: Duration = Duration::from_micros(50);
+
+/// PROTOTYPE: a gap that is long enough for one step of the garbage collector.
+const IDLE_GAP: Duration = Duration::from_micros(200);
 
 /// Results waiting for a generator that wants responses. More are dropped, to
 /// bound memory if the generator is slower than the target.
@@ -138,7 +142,11 @@ pub async fn io_worker_loop<G, T, E, M>(
         .wants_responses()
         .then(|| flume::bounded(RESPONSE_CHANNEL_CAPACITY));
     let tasks = Rc::new(RequestTasks::default());
+    let sessions = generator.has_sessions().then(Sessions::new);
     let worker = Worker {
+        sessions,
+        delays: crate::sessions::new_delays(),
+        parts: crate::sessions::Parts::new(),
         core_id,
         num_workers: config.num_workers,
         generator,
@@ -269,6 +277,7 @@ impl<'a> Inbox<'a> {
         until: Instant,
         limit: Option<&InFlightLimit>,
         tasks: &RequestTasks<R>,
+        completed: Option<&Completed>,
     ) -> bool {
         let mut request = pin!(self.request_rx.recv_async());
         let mut control = pin!(self.control_rx.recv_async());
@@ -291,6 +300,9 @@ impl<'a> Inbox<'a> {
             }
             if tasks.poll_failed(cx).is_ready() || limit.is_some_and(|l| l.poll_idle(cx).is_ready())
             {
+                return Poll::Ready(false);
+            }
+            if completed.is_some_and(|c| c.poll_any(cx).is_ready()) {
                 return Poll::Ready(false);
             }
             timer.as_mut().poll(cx).map(|()| true)
@@ -331,6 +343,8 @@ struct Request<S, E, M> {
     outstanding: Rc<Cell<u64>>,
     event_recorder: Rc<dyn EventRecorder>,
     response_tx: Option<flume::Sender<ExecutionResult>>,
+    session: Option<(u32, Rc<Completed>)>,
+    delays: Option<Rc<std::cell::RefCell<hdrhistogram::Histogram<u64>>>>,
     /// Its place in the in-flight limit.
     permit: OwnedPermit,
 }
@@ -358,7 +372,13 @@ where
                 self.event_recorder.record(&result);
             }))?;
             self.outstanding.set(self.outstanding.get() - 1);
-            if let Some(tx) = &self.response_tx {
+            if let Some(delays) = &self.delays {
+                let delay = result.dispatch_time - result.intended_time;
+                delays.borrow_mut().saturating_record(delay.as_nanos() as u64);
+            }
+            if let Some((slot, completed)) = &self.session {
+                completed.push(*slot, result);
+            } else if let Some(tx) = &self.response_tx {
                 let _ = tx.try_send(result); // drop on backpressure
             }
             drop(self.permit);
@@ -391,6 +411,9 @@ struct Worker<G: RequestGenerator, T, E, M> {
     request_seq: u64,
     spin: Spin,
     poller: Poller,
+    sessions: Option<Sessions<G::Spec>>,
+    delays: Option<Rc<std::cell::RefCell<hdrhistogram::Histogram<u64>>>>,
+    parts: crate::sessions::Parts,
 }
 
 impl<G, T, E, M> Worker<G, T, E, M>
@@ -445,6 +468,10 @@ where
                         // have to be sent, however short the timeout is.
                         let last_due = Instant::now().max(at + HANDOUT_LEAD);
                         drain_deadline.get_or_insert(last_due + config.drain_timeout);
+                        // Prototype: sessions that pause are cut off.
+                        if let Some(sessions) = &mut self.sessions {
+                            sessions.stop();
+                        }
                     }
                     WorkerControl::Abort => {
                         drain_deadline = Some(Instant::now());
@@ -498,24 +525,81 @@ where
                 }
                 let mut clock = now;
                 for _ in 0..MAX_BATCH {
+                    if let Some(sessions) = &mut self.sessions {
+                        // The oldest first, whatever it is: a response, whose
+                        // next step can be due from its completion on, a later
+                        // step, or a new session.
+                        let step = sessions.next_due();
+                        let start = inbox.next_due();
+                        let earliest = step.into_iter().chain(start).min();
+                        if let Some(completed) = sessions.completed.oldest() {
+                            if earliest.is_none_or(|due| completed <= due) {
+                                let t = self.parts.begin();
+                                self.continue_session(drain_deadline.is_some());
+                                self.parts.end("resume", t);
+                                if now.elapsed() > MAX_BATCH_TIME {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(due) = step.filter(|s| start.is_none_or(|start| *s <= start)) {
+                            if due > clock {
+                                clock = Instant::now();
+                            }
+                            if due > clock {
+                                break;
+                            }
+                            let (due, slot) = sessions.take_next().unwrap();
+                            let t = self.parts.begin();
+                            self.start_step(slot, due);
+                            self.parts.end("start step", t);
+                            if now.elapsed() > MAX_BATCH_TIME {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                     let Some(request) = inbox.try_due(&mut clock) else {
                         break;
                     };
-                    self.start_request(request);
+                    let t = self.parts.begin();
+                    if self.sessions.is_some() {
+                        self.start_session(request);
+                        self.parts.end("start session", t);
+                    } else {
+                        self.start_request(request);
+                        self.parts.end("start request", t);
+                    }
                     if now.elapsed() > MAX_BATCH_TIME {
                         break;
                     }
                 }
             }
 
-            let next_due = inbox.next_due();
+            let mut next_due = inbox.next_due();
             let now = Instant::now();
+            if let Some(sessions) = &self.sessions {
+                next_due = next_due.into_iter().chain(sessions.next_due()).min();
+                // Work that can wait, in a gap that is long enough.
+                let free = next_due.is_none_or(|due| due > now + IDLE_GAP);
+                let t = self.parts.begin();
+                if free && self.generator.idle() {
+                    self.parts.end("collect in gap", t);
+                    self.poller.poll().await;
+                    continue;
+                }
+            }
             let get_ready_at = next_due.map(|due| self.spin.wake_for(due, now));
             if new_targets.is_some() || next_due.is_some_and(|due| due <= now) {
+                let t = self.parts.begin();
                 self.poller.poll().await;
+                self.parts.end("poll when late", t);
             } else if let Some(due) = next_due.filter(|_| get_ready_at <= Some(now)) {
                 let poll = self.poller.poll();
+                let t = self.parts.begin();
                 self.spin.turn(due, now, poll).await;
+                self.parts.end("poll while spinning", t);
             } else {
                 let warmup_end = self.measure_from.filter(|_| self.warming_up);
                 let wake_at = [drain_deadline, warmup_end, get_ready_at]
@@ -524,8 +608,13 @@ where
                     .fold(next_report, Instant::min);
                 // Once no more requests can arrive, the last completion matters too.
                 let limit = inbox.is_finished().then_some(&*self.limit);
-                if inbox.wait(wake_at, limit, &self.tasks).await {
+                let completed = self.sessions.as_ref().map(|s| s.completed.clone());
+                if inbox
+                    .wait(wake_at, limit, &self.tasks, completed.as_deref())
+                    .await
+                {
                     self.spin.woke_up(wake_at, Instant::now());
+                    self.parts.end("woke up late by", Some(wake_at));
                 }
             }
             if inbox.is_finished() {
@@ -533,6 +622,14 @@ where
             }
         }
 
+        if let Some(sessions) = &self.sessions {
+            sessions.print(self.core_id);
+        }
+        self.parts.print(self.core_id);
+        self.parts.print_trace(self.core_id);
+        if let Some(delays) = &self.delays {
+            crate::sessions::print_delays(self.core_id, "all requests", &delays.borrow());
+        }
         // Last chance for the generator to see the results of the final requests.
         self.deliver_responses();
         // Nothing else has to run on this thread any more, so it may wait.
@@ -580,6 +677,120 @@ where
     /// the results nor moved into them.
     fn is_warmup(&self, request: &ScheduledRequest) -> bool {
         self.warmup.is_some() && self.measure_from.is_some_and(|t| request.intended_time < t)
+    }
+
+    /// PROTOTYPE: ask the session with the oldest response for its next step.
+    fn continue_session(&mut self, stopped: bool) {
+        let Some(sessions) = &mut self.sessions else {
+            return;
+        };
+        let Some((slot, result)) = sessions.completed.pop() else {
+            return;
+        };
+        let begin = Instant::now();
+        let completed_at = result.dispatch_time + result.timing.total;
+        let first = sessions.session(slot).steps == 1;
+        let delay = result.dispatch_time - result.intended_time;
+        // Only of requests that were due after the warm-up.
+        let measured = self.measure_from.is_none_or(|t| result.intended_time >= t);
+        if measured {
+            sessions.delays[usize::from(!first)].saturating_record(delay.as_nanos() as u64);
+        }
+        sessions.note_delay(result.dispatch_time, delay);
+        if stopped {
+            return;
+        }
+        match self.generator.session_respond(slot, &result) {
+            Ok(next) => sessions.plan(slot, completed_at, next),
+            Err(error) => {
+                self.measured.metrics.record_generator_error(&error);
+                self.generator.session_end(slot);
+                self.executor.session_ended(sessions.session(slot).id);
+                sessions.end(slot, completed_at, false);
+            }
+        }
+        let time = begin.elapsed();
+        if measured {
+            sessions.resumed.0 += 1;
+            sessions.resumed.1 += time;
+            sessions.longest_resume = sessions.longest_resume.max(time);
+        }
+    }
+
+    fn start_session(&mut self, request: ScheduledRequest) {
+        let id = self.request_seq * self.num_workers as u64 + self.core_id as u64;
+        self.request_seq += 1;
+        let sessions = self.sessions.as_mut().unwrap();
+        let slot = sessions.add(id, request.intended_time);
+        match self.generator.session_start(slot, id) {
+            Ok(next) => sessions.plan(slot, request.intended_time, next),
+            Err(error) => {
+                self.measured.metrics.record_generator_error(&error);
+                self.generator.session_end(slot);
+                sessions.end(slot, request.intended_time, false);
+            }
+        }
+    }
+
+    fn start_step(&mut self, slot: u32, due: Instant) {
+        let request = ScheduledRequest {
+            intended_time: due,
+            sent_time: due,
+        };
+        let is_warmup = self.is_warmup(&request);
+        let sessions = self.sessions.as_mut().unwrap();
+        let session = sessions.session(slot);
+        let id = session.id;
+        let Some(spec) = session.next.take() else {
+            self.generator.session_end(slot);
+            self.executor.session_ended(id);
+            sessions.end(slot, due, true);
+            return;
+        };
+        session.steps += 1;
+        let phase = match &mut self.warmup {
+            Some(warmup) if is_warmup => warmup,
+            _ => &mut self.measured,
+        };
+        let Some(permit) = self.limit.try_acquire() else {
+            phase.drops += 1;
+            self.executor.in_flight_limit_reached();
+            self.generator.session_end(slot);
+            self.executor.session_ended(id);
+            sessions.end(slot, due, false);
+            return;
+        };
+        let metrics = phase.metrics.clone();
+        let outstanding = phase.outstanding.clone();
+        let dequeued = Instant::now();
+        let context = RequestContext {
+            request_id: self.request_seq * self.num_workers as u64 + self.core_id as u64,
+            intended_time: due,
+            sent_time: due,
+            actual_time: dequeued,
+            dispatch_time: dequeued,
+            core_id: self.core_id,
+            is_sampled: false,
+            session_id: Some(id),
+        };
+        self.request_seq += 1;
+        phase.last_start = Some(dequeued);
+        outstanding.set(outstanding.get() + 1);
+        let spec = self.transformer.transform(spec, &context);
+        let completed = sessions.completed.clone();
+        let request = Request {
+            spec,
+            context,
+            executor: self.executor.clone(),
+            metrics,
+            outstanding,
+            event_recorder: self.event_recorder.clone(),
+            response_tx: None,
+            session: Some((slot, completed)),
+            delays: self.delays.clone().filter(|_| !is_warmup),
+            permit,
+        };
+        self.tasks.start(request, Request::run);
     }
 
     /// Generate a request and spawn a task that executes and records it.
@@ -639,6 +850,8 @@ where
             outstanding,
             event_recorder: self.event_recorder.clone(),
             response_tx: self.responses.as_ref().map(|(tx, _)| tx.clone()),
+            session: None,
+            delays: self.delays.clone().filter(|_| !is_warmup),
             permit,
         };
         self.tasks.start(request, Request::run);

@@ -33,6 +33,17 @@ use crate::tasks::Tasks;
 
 /// Parsed URLs to remember. Tests usually cycle through a few.
 const MAX_PARSED_URLS: usize = 1024;
+thread_local! {
+    static CLEARED: std::cell::Cell<(u32, std::time::Duration)> = const { std::cell::Cell::new((0, std::time::Duration::ZERO)) };
+}
+struct PrintCleared;
+impl Drop for PrintCleared {
+    fn drop(&mut self) {
+        let (n, time) = CLEARED.get();
+        eprintln!("cleared the URLs {n} times, {:?} each", time.checked_div(n).unwrap_or_default());
+    }
+}
+
 
 /// How often to send a request again because its HTTP/2 connection ended before
 /// the server processed it. Requests that wait for one of a server's few
@@ -64,11 +75,14 @@ pub struct HttpExecutor {
     reuse: Rc<ReusePolicy>,
     origins: RefCell<HashMap<OriginKey, Rc<Origin>>>,
     urls: RefCell<HashMap<String, Rc<Target>>>,
+    _print: PrintCleared,
     deadlines: Rc<Deadlines>,
     tasks: Rc<Tasks>,
     /// Emptied, for the next requests. hyper stores the headers of an HTTP/1
     /// response in the map that those of its request came in.
     header_maps: RefCell<Vec<HeaderMap>>,
+    /// PROTOTYPE: the connection of each session, while none of its requests is under way.
+    own: Option<RefCell<HashMap<u64, Conn>>>,
 }
 
 /// Scheme and authority. Targets that differ in either share no connections.
@@ -123,8 +137,10 @@ impl HttpExecutor {
             config,
             origins: RefCell::default(),
             urls: RefCell::default(),
+            _print: PrintCleared,
             tasks,
             header_maps: RefCell::default(),
+            own: std::env::var_os("OWN_CONNECTIONS").map(|_| RefCell::default()),
         }
     }
 
@@ -134,8 +150,27 @@ impl HttpExecutor {
         }
         let target = Rc::new(self.parse(url)?);
         let mut urls = self.urls.borrow_mut();
+        // PROTOTYPE: ways to make room.
+        static HOW: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let how = *HOW.get_or_init(|| match std::env::var("URLS").as_deref() {
+            Ok("keep") => 1,
+            Ok("one") => 2,
+            _ => 0,
+        });
+        if urls.len() >= MAX_PARSED_URLS && how == 1 {
+            return Ok(target);
+        }
+        if urls.len() >= MAX_PARSED_URLS && how == 2 {
+            // Any one.
+            let any = urls.extract_if(|_, _| true).next();
+            drop(any);
+        }
         if urls.len() >= MAX_PARSED_URLS {
+            let begin = std::time::Instant::now();
             urls.clear();
+            if std::env::var_os("PRINT_DELAYS").is_some() {
+                CLEARED.with(|c| c.set((c.get().0 + 1, c.get().1 + begin.elapsed())));
+            }
         }
         urls.insert(url.to_owned(), target.clone());
         Ok(target)
@@ -225,11 +260,22 @@ impl HttpExecutor {
         })
     }
 
-    async fn run(&self, spec: &HttpRequestSpec, progress: &Progress) -> Result<(), ExecutionError> {
+    async fn run(
+        &self,
+        spec: &HttpRequestSpec,
+        progress: &Progress,
+        session: Option<u64>,
+    ) -> Result<(), ExecutionError> {
         let target = self.target(&spec.url)?;
         let is_head = spec.method == Method::HEAD;
-        let (response, conn) = self.exchange(&target, spec, progress).await?;
+        let own = self.own.as_ref().zip(session);
+        let (response, conn) = self.exchange(&target, spec, progress, own).await?;
         self.receive(response, is_head, progress).await?;
+        if let Some((own, id)) = own {
+            conn.complete();
+            own.borrow_mut().insert(id, conn);
+            return Ok(());
+        }
         if self.leaves_connections_open() {
             target.origin.abandon(conn);
         } else {
@@ -249,6 +295,7 @@ impl HttpExecutor {
         target: &Target,
         spec: &HttpRequestSpec,
         progress: &Progress,
+        own: Option<(&RefCell<HashMap<u64, Conn>>, u64)>,
     ) -> Result<(Response<Incoming>, Conn), ExecutionError> {
         let mut request = self.build_request(spec)?;
         let origin = &target.origin;
@@ -256,7 +303,17 @@ impl HttpExecutor {
         let mut declined = 0;
         let mut backoff = REFUSED_BACKOFF.iter();
         loop {
-            let (mut conn, is_reused) = match origin.acquire(progress, asks_to_close).await? {
+            let checkout = match own {
+                Some((own, id)) => {
+                    let its = own.borrow_mut().remove(&id);
+                    match its.filter(Conn::is_reusable) {
+                        Some(conn) => Checkout::Reused(conn),
+                        None => origin.fresh(progress).await,
+                    }
+                }
+                None => origin.acquire(progress, asks_to_close).await?,
+            };
+            let (mut conn, is_reused) = match checkout {
                 Checkout::Reused(conn) => (conn, true),
                 Checkout::Open(permit) => {
                     let connect = self.connector.connect(&origin.endpoint, progress);
@@ -397,7 +454,7 @@ impl RequestExecutor for HttpExecutor {
     async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
         let progress = Progress::new();
         let result = {
-            let run = pin!(self.run(spec, &progress));
+            let run = pin!(self.run(spec, &progress, context.session_id));
             self.deadlines.limit(&self.tasks, run).await
         };
         let error = match result {
@@ -405,6 +462,13 @@ impl RequestExecutor for HttpExecutor {
             Err(_elapsed) => Some(progress.timed_out(self.config.request_timeout)),
         };
         progress.into_result(context, error)
+    }
+
+    fn session_ended(&self, id: u64) {
+        if let Some(own) = &self.own {
+            let conn = own.borrow_mut().remove(&id);
+            drop(conn);
+        }
     }
 
     fn update_targets(&self, targets: &Targets) {

@@ -14,6 +14,7 @@
 mod backend;
 mod pattern;
 mod sandbox;
+pub mod session;
 
 use mlua::prelude::*;
 
@@ -47,6 +48,9 @@ pub struct LuaJitGenerator<S: PluginSpec> {
     callbacks: Callbacks,
     specs: SpecBuilder<S>,
     keys: Keys,
+    /// PROTOTYPE: several states, each with some of the sessions.
+    sessions: Vec<session::LuaSessions<S>>,
+    collecting: usize,
 }
 
 impl<S: PluginSpec> LuaJitGenerator<S> {
@@ -57,8 +61,10 @@ impl<S: PluginSpec> LuaJitGenerator<S> {
 
     /// Create a new LuaJitGenerator from Lua source code.
     pub fn with_setup(script: &str, setup: PluginSetup<S>) -> Result<Self> {
+        let mut has_sessions = false;
         let (sandbox, responses) = Sandbox::load(script, setup.limits(), |lua| {
-            if function(lua, "generate")?.is_none() {
+            has_sessions = function(lua, "session")?.is_some();
+            if function(lua, "generate")?.is_none() && !has_sessions {
                 return Err(PluginError::Lua("script must define generate(ctx)".into()));
             }
             if let Some(init) = function(lua, "init")? {
@@ -66,7 +72,22 @@ impl<S: PluginSpec> LuaJitGenerator<S> {
             }
             read_response_config(lua)
         })?;
+        let mut sessions = Vec::new();
+        if has_sessions {
+            let states = std::env::var("SESSION_STATES").map_or(25, |n| n.parse().unwrap());
+            for _ in 0..states {
+                let state = session::LuaSessions::new(script, setup.clone())?;
+                state.collect_in_gaps();
+                sessions.push(state);
+            }
+        }
+        let responses = responses.or(has_sessions.then_some(ResponseConfig {
+            headers: true,
+            body: false,
+        }));
         Ok(Self {
+            sessions,
+            collecting: 0,
             sandbox,
             responses,
             callbacks: Callbacks::default(),
@@ -169,6 +190,48 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
 
     fn wants_responses(&self) -> bool {
         self.responses.is_some()
+    }
+
+    fn has_sessions(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
+    fn session_start(
+        &mut self,
+        slot: u32,
+        id: u64,
+    ) -> std::result::Result<netanvil_types::SessionNext<S>, netanvil_types::GenerateError> {
+        let states = self.sessions.len();
+        let state = &mut self.sessions[slot as usize % states];
+        next(state.start(slot, id)?)
+    }
+
+    fn session_respond(
+        &mut self,
+        slot: u32,
+        result: &netanvil_types::ExecutionResult,
+    ) -> std::result::Result<netanvil_types::SessionNext<S>, netanvil_types::GenerateError> {
+        let states = self.sessions.len();
+        let state = &mut self.sessions[slot as usize % states];
+        let headers = result.response_headers.as_deref().unwrap_or_default();
+        let token = headers.iter().find(|(name, _)| name == "x-token");
+        let token = token.map(|(_, value)| value.as_str());
+        next(state.respond_one(slot, result.status, token, result.response_body.as_deref())?)
+    }
+
+    fn session_end(&mut self, slot: u32) {
+        let states = self.sessions.len();
+        self.sessions[slot as usize % states].give_up(slot);
+    }
+
+    fn idle(&mut self) -> bool {
+        for _ in 0..self.sessions.len() {
+            if self.sessions[self.collecting].collect_a_little() {
+                return true;
+            }
+            self.collecting = (self.collecting + 1) % self.sessions.len();
+        }
+        false
     }
 
     fn update_targets(&mut self, targets: netanvil_types::target::Targets) {
@@ -525,4 +588,14 @@ pub fn config_from_lua(script: &str, limits: PluginLimits) -> Result<GeneratorCo
         })
     })?;
     Ok(config)
+}
+
+fn next<S>(
+    next: session::Next<S>,
+) -> std::result::Result<netanvil_types::SessionNext<S>, netanvil_types::GenerateError> {
+    match next {
+        session::Next::Request(spec, pause) => Ok(netanvil_types::SessionNext::Request(spec, pause)),
+        session::Next::Done(pause) => Ok(netanvil_types::SessionNext::Done(pause)),
+        session::Next::Think(_) => Err(netanvil_types::GenerateError("use later()".into())),
+    }
 }

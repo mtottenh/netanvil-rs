@@ -41,6 +41,7 @@ pub(crate) struct Sandbox {
     limits: PluginLimits,
     generate: LuaFunction,
     on_response: LuaFunction,
+    pub(crate) sessions: LuaTable,
 }
 
 impl Sandbox {
@@ -53,7 +54,8 @@ impl Sandbox {
         let lua = Lua::new_with(libraries(), LuaOptions::default()).map_err(lua_error("setup"))?;
         let memory = MemoryLimit::new(&lua, limits.memory_bytes()).map_err(lua_error("setup"))?;
         let (watch, interrupts) = Interrupts::new(&lua).map_err(lua_error("setup"))?;
-        let (generate, on_response) = prepare(&lua, watch.expired()).map_err(lua_error("setup"))?;
+        let (generate, on_response, sessions) =
+            prepare(&lua, watch.expired()).map_err(lua_error("setup"))?;
         let sandbox = Self {
             lua,
             interrupts,
@@ -62,6 +64,7 @@ impl Sandbox {
             limits,
             generate,
             on_response,
+            sessions,
         };
 
         let limit = limits.load_timeout();
@@ -120,6 +123,10 @@ impl Sandbox {
         result
     }
 
+    pub(crate) fn lua(&self) -> &Lua {
+        &self.lua
+    }
+
     pub(crate) fn limits(&self) -> PluginLimits {
         self.limits
     }
@@ -145,7 +152,7 @@ pub(crate) fn lua_error(what: &'static str) -> impl Fn(LuaError) -> PluginError 
 }
 
 /// Run `sandbox.lua`. Returns the functions that call the script.
-fn prepare(lua: &Lua, expired: Expired) -> LuaResult<(LuaFunction, LuaFunction)> {
+fn prepare(lua: &Lua, expired: Expired) -> LuaResult<(LuaFunction, LuaFunction, LuaTable)> {
     // LuaJIT starts every state with the same seed. All cores would send the
     // same "random" requests.
     let seed = rand::thread_rng().gen_range(0..1u64 << 52);

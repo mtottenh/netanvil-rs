@@ -21,7 +21,7 @@ use crate::resolve::Resolver;
 use crate::stream::{HttpStream, SocketIo, SocketReader};
 use crate::tasks::{Sockets, Tasks};
 use crate::throttle::{self, MaybeThrottled, ThrottledStream};
-use crate::{error, tls};
+use crate::{error, ports, tls};
 
 /// Where a connection leads.
 #[derive(Debug)]
@@ -159,9 +159,29 @@ impl Connector {
         let mut last = None;
         for addr in addrs {
             let connect = async {
-                let tcp = options.tcp_socket(*addr)?;
-                netanvil_net::connect(&tcp, *addr).await?;
-                Ok(tcp)
+                loop {
+                    let tcp = options.tcp_socket(*addr)?;
+                    if !ports::are_chosen() {
+                        netanvil_net::connect(&tcp, *addr).await?;
+                        return Ok(tcp);
+                    }
+                    let unavailable = std::io::Error::from_raw_os_error(libc::EADDRNOTAVAIL);
+                    let port = ports::take().ok_or(unavailable)?;
+                    if ports::set(&tcp, port).is_err() {
+                        ports::give_back(port, true);
+                        continue;
+                    }
+                    match netanvil_net::connect(&tcp, *addr).await {
+                        Ok(()) => return Ok(tcp),
+                        Err(e) => {
+                            let is_held = e.raw_os_error() == Some(libc::EADDRNOTAVAIL);
+                            ports::give_back(port, is_held);
+                            if !is_held {
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
             };
             match connect.await {
                 Ok(tcp) => return Ok(tcp),

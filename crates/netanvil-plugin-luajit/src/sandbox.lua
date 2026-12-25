@@ -576,4 +576,79 @@ end, function(request_id, status, latency_ms, bytes_sent, response_size, err, he
     result.headers = headers
     result.body = body
     globals.on_response(result)
-end
+end,
+-- PROTOTYPE: sessions as coroutines ------------------------------------------
+(function()
+    local yield = coroutine.yield
+    local DONE, REQUEST, THINK = 0, 1, 2
+
+    local Session = {}
+    Session.__index = Session
+    function Session:request(spec) return yield(REQUEST, spec) end
+    function Session:think(seconds) yield(THINK, seconds) end
+    -- The other way: no switch to the host. Only one session runs at a time, so
+    -- one variable is enough. The host sends the next request that much later.
+    local pause = 0
+    function Session:later(seconds) pause = pause + seconds end
+
+    -- By slot, so that the host needs no reference for each session.
+    local threads = {}
+    -- Coroutines that have finished a session and wait for the next one.
+    local spare, spares = {}, 0
+
+    local function body(session)
+        while true do
+            globals.session(session)
+            session = yield(DONE)
+        end
+    end
+
+    local function outcome(slot, ok, kind, value)
+        if not ok then
+            threads[slot] = nil
+            error(kind, 0)
+        end
+        if kind == DONE then
+            spares = spares + 1
+            spare[spares] = threads[slot]
+            threads[slot] = nil
+        end
+        return kind, value, pause
+    end
+
+    local function start(slot, id)
+        pause = 0
+        local thread
+        if spares > 0 then
+            thread = spare[spares]
+            spare[spares] = nil
+            spares = spares - 1
+        else
+            thread = create(body)
+        end
+        threads[slot] = thread
+        return outcome(slot, native_resume(thread, setmetatable({ id = id }, Session)))
+    end
+
+    local function resume(slot)
+        pause = 0
+        return outcome(slot, native_resume(threads[slot]))
+    end
+
+    local function respond(slot, status, headers, body, err)
+        pause = 0
+        return outcome(slot, native_resume(threads[slot],
+            { status = status, headers = headers, body = body, error = err }))
+    end
+
+    -- With the headers that the script asked for, here one.
+    local function respond_one(slot, status, token, body, err)
+        pause = 0
+        return outcome(slot, native_resume(threads[slot],
+            { status = status, headers = { ["x-token"] = token }, body = body, error = err }))
+    end
+
+    local function give_up(slot) threads[slot] = nil end
+
+    return { start = start, resume = resume, respond = respond, respond_one = respond_one, give_up = give_up }
+end)()

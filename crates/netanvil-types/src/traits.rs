@@ -61,6 +61,12 @@ pub enum NextRequest {
 #[error("{0}")]
 pub struct GenerateError(pub String);
 
+/// PROTOTYPE: what a session does next, counted from its clock.
+pub enum SessionNext<S> {
+    Request(S, std::time::Duration),
+    Done(std::time::Duration),
+}
+
 /// Creates protocol-specific request specifications from context.
 ///
 /// Implementations: SimpleGenerator, HybridGenerator, WasmGenerator, LuaJitGenerator
@@ -91,6 +97,30 @@ pub trait RequestGenerator {
 
     /// Replace the targets mid-test. Default: no-op.
     fn update_targets(&mut self, _targets: Targets) {}
+
+    // PROTOTYPE
+    fn has_sessions(&self) -> bool {
+        false
+    }
+    fn session_start(
+        &mut self,
+        _slot: u32,
+        _id: u64,
+    ) -> Result<SessionNext<Self::Spec>, GenerateError> {
+        Err(GenerateError("no sessions".into()))
+    }
+    fn session_respond(
+        &mut self,
+        _slot: u32,
+        _result: &ExecutionResult,
+    ) -> Result<SessionNext<Self::Spec>, GenerateError> {
+        Err(GenerateError("no sessions".into()))
+    }
+    fn session_end(&mut self, _slot: u32) {}
+    /// Do some work that can wait. Returns whether there was any.
+    fn idle(&mut self) -> bool {
+        false
+    }
 }
 
 /// Modifies requests before execution.
@@ -179,6 +209,9 @@ pub trait RequestExecutor {
     /// dropped request.
     fn in_flight_limit_reached(&self) {}
 
+    /// PROTOTYPE: a session has ended. Its connection can be closed.
+    fn session_ended(&self, _id: u64) {}
+
     /// Return the packet counter source shared with this executor.
     /// Called once per I/O worker at setup time, not on the hot path.
     fn packet_counter_source(&self) -> Option<Self::PacketSource> {
@@ -246,6 +279,29 @@ impl<G: RequestGenerator + ?Sized> RequestGenerator for Box<G> {
     }
     fn update_targets(&mut self, targets: Targets) {
         (**self).update_targets(targets)
+    }
+    fn has_sessions(&self) -> bool {
+        (**self).has_sessions()
+    }
+    fn session_start(
+        &mut self,
+        slot: u32,
+        id: u64,
+    ) -> Result<SessionNext<Self::Spec>, GenerateError> {
+        (**self).session_start(slot, id)
+    }
+    fn session_respond(
+        &mut self,
+        slot: u32,
+        result: &ExecutionResult,
+    ) -> Result<SessionNext<Self::Spec>, GenerateError> {
+        (**self).session_respond(slot, result)
+    }
+    fn session_end(&mut self, slot: u32) {
+        (**self).session_end(slot)
+    }
+    fn idle(&mut self) -> bool {
+        (**self).idle()
     }
 }
 

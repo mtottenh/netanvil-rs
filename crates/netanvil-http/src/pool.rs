@@ -240,7 +240,7 @@ impl Conn {
     /// time ago the last response was processed: the connection task knows only
     /// what the runtime has collected, and a busy worker processes a response
     /// long after it arrived.
-    fn is_reusable(&self) -> bool {
+    pub(crate) fn is_reusable(&self) -> bool {
         if !self.is_ready() {
             return false;
         }
@@ -313,7 +313,7 @@ impl Conn {
     }
 
     /// The response has arrived completely.
-    fn complete(&self) {
+    pub(crate) fn complete(&self) {
         self.is_busy.set(false);
         self.idle_since.set(Instant::now());
     }
@@ -514,6 +514,12 @@ impl Origin {
                 Grant::Conn(_) | Grant::Failed(_) | Grant::Retry => continue,
             }
         }
+    }
+
+    /// PROTOTYPE: a new connection for one session.
+    pub(crate) async fn fresh(self: &Rc<Self>, progress: &Progress) -> Checkout {
+        let slot = self.slot(progress).await;
+        self.permit(slot, false)
     }
 
     /// Get permission to open a connection, whatever is in the pool.

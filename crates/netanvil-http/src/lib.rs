@@ -9,6 +9,7 @@ pub mod generator;
 mod lifetime;
 mod observed;
 mod pool;
+mod ports;
 mod progress;
 mod resolve;
 mod stream;

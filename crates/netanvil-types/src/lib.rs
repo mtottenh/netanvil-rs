@@ -68,7 +68,7 @@ pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
     EventRecorder, GenerateError, HttpGenerator, HttpTransformer, MetricsCollector, NextRequest,
     NoopEventRecorder, NoopPacketSource, PacketCounterSource, RateController, RequestExecutor,
-    RequestGenerator, RequestScheduler, RequestTransformer,
+    RequestGenerator, RequestScheduler, RequestTransformer, SessionNext,
 };
 pub use udp_spec::UdpRequestSpec;
 pub use validation::{
@@ -185,5 +185,13 @@ mod tests {
         let json = serde_json::to_string(&metric).unwrap();
         let parsed: TargetMetric = serde_json::from_str(&json).unwrap();
         assert!(matches!(parsed, TargetMetric::External { name } if name == "load"));
+    }
+}
+
+/// PROTOTYPE: time that the collector took inside of calls, on this thread.
+pub mod proto_trace {
+    use std::cell::Cell;
+    thread_local! {
+        pub static GC_IN_CALLS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     }
 }

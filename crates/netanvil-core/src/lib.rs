@@ -19,6 +19,7 @@ mod poller;
 pub mod progress;
 pub mod report;
 mod request_tasks;
+mod sessions;
 pub mod result;
 mod saturation;
 pub mod scheduler;

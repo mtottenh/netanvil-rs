@@ -123,6 +123,15 @@ to get the old number, which was the number of CPUs minus 2.
   gauge `netanvil_too_few_connections` is 1. New in the `saturation` part are
   `service_time_usual_ns` and `service_time_mean_ns`. If the mean is much higher, look
   for pauses and slow requests of the server.
+- **Received bytes of HTTP include the status line, headers and framing**, as those sent
+  always did. They used to be the bodies alone, and 0 for answers without one. So
+  `total_bytes_received` and `throughput_recv_mbps` are higher than before, by far if
+  the bodies are small. The same goes for `throughput-recv` in `--require` and in
+  limits and setpoints of an adaptive rate. `--max-bytes` ends a test earlier.
+  `response_size` in the event log and in plugins is still the size of the body.
+- **A latency can be slightly longer than the timeout.** A reply that has arrived by
+  the time a request is given up counts, even if the load generator was held up and
+  only gets to it later. Some of these used to be timeouts.
 - **Requests without an answer raise the latency in `--require`.** If 4% of all
   got none, `latency-p95` is nearly the highest latency of the others, as these are
   slower than all of them. It used to be the 95th percentile of the others, as in the

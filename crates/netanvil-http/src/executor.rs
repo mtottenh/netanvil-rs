@@ -270,7 +270,7 @@ impl HttpExecutor {
                 request.headers_mut().append(CONNECTION, close);
             }
             address(&mut request, target, conn.is_h2())?;
-            progress.sending(conn.written());
+            progress.sending(conn.traffic());
             let SendFailure { error, retry } = match conn.send(request, spec.body.as_ref()).await {
                 Ok(response) => {
                     progress.fast_open.set(conn.take_fast_open());

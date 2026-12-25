@@ -181,6 +181,67 @@ async fn overlapping_requests_get_their_own_replies() {
     }
 }
 
+/// The worker gets no processor until all requests have timed out, and all replies
+/// have arrived. More than it takes from the socket in one go.
+#[compio::test]
+async fn replies_in_the_socket_count_if_the_worker_was_held_up() {
+    const REQUESTS: usize = 200;
+    let timeout = Duration::from_millis(500);
+    for matching in BOTH {
+        let server = echo_server();
+        let executor = UdpExecutor::with_config(UdpConfig {
+            request_timeout: timeout,
+            matching,
+            max_sockets: REQUESTS,
+            ..Default::default()
+        });
+        let spec = spec(server.addr, b"ping");
+        let hold_up = async {
+            while server.datagrams() < REQUESTS {
+                compio::time::sleep(Duration::from_millis(1)).await;
+            }
+            std::thread::sleep(timeout + Duration::from_millis(50));
+        };
+        let requests = join_all((0..REQUESTS).map(|_| run(&executor, &spec)));
+        let (results, ()) = futures::join!(requests, hold_up);
+        let failed = results.iter().filter(|r| r.error.is_some()).count();
+        assert_eq!(failed, 0, "{matching:?}");
+        let all = REQUESTS as u64;
+        assert_eq!(counts(&executor), (all, all, 0), "{matching:?}");
+    }
+}
+
+/// The worker is held up, and then told to make room before it gets to the reply.
+#[compio::test]
+async fn a_reply_in_the_socket_counts_before_its_request_gives_up() {
+    for matching in BOTH {
+        let (answer, may_answer) = std::sync::mpsc::channel::<()>();
+        let server = serve(move |s, peer, data, _| {
+            may_answer.recv().unwrap();
+            s.send_to(data, peer).unwrap();
+        });
+        let executor = UdpExecutor::with_config(UdpConfig {
+            request_timeout: Duration::from_secs(60),
+            loss_timeout: Duration::from_millis(50),
+            matching,
+            ..Default::default()
+        });
+        executor.set_in_flight_limit(Some(1));
+        let spec = spec(server.addr, b"ping");
+        let mut request = pin!(run_ok(&executor, &spec));
+        while server.datagrams() == 0 {
+            assert!(futures::poll!(request.as_mut()).is_pending());
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Now it knows that it was sent.
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        answer.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        executor.in_flight_limit_reached();
+        request.await;
+    }
+}
+
 #[compio::test]
 async fn payload_is_sent_as_is_unless_sequenced() {
     let server = echo_server();

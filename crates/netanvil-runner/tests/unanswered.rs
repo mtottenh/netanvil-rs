@@ -3,10 +3,10 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use netanvil_core::{Report, TestResult, WorkerCommand};
 use netanvil_runner::{run, Hooks};
@@ -539,14 +539,60 @@ fn udp_server(behaviour: impl Fn(Duration) -> Option<Duration> + Send + 'static)
     punctual_udp_server(behaviour, Duration::MAX).0
 }
 
+/// Receive a datagram. Returns its length, its sender, and for how long it has
+/// been in the socket by the clock of the kernel.
+fn receive_with_age(socket: &UdpSocket, buf: &mut [u8]) -> (usize, SocketAddr, Duration) {
+    let mut data = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    // SAFETY: All of them are plain data. `message` refers to the others, which
+    // outlive its use, and `control` is aligned for the headers in it.
+    unsafe {
+        let mut peer: libc::sockaddr_in = std::mem::zeroed();
+        let mut control = [0u64; 16];
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_name = std::ptr::addr_of_mut!(peer).cast();
+        message.msg_namelen = std::mem::size_of_val(&peer) as _;
+        message.msg_iov = &mut data;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = std::mem::size_of_val(&control) as _;
+        let len = libc::recvmsg(socket.as_raw_fd(), &mut message, 0);
+        assert!(len >= 0, "{}", std::io::Error::last_os_error());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+
+        let header = libc::CMSG_FIRSTHDR(&message);
+        assert!(!header.is_null());
+        assert_eq!((*header).cmsg_type, libc::SCM_TIMESTAMPNS);
+        let at: libc::timespec = std::ptr::read_unaligned(libc::CMSG_DATA(header).cast());
+        let at = Duration::new(at.tv_sec as u64, at.tv_nsec as u32);
+        let ip = Ipv4Addr::from(u32::from_be(peer.sin_addr.s_addr));
+        let peer = SocketAddr::from((ip, u16::from_be(peer.sin_port)));
+        (len as usize, peer, now.saturating_sub(at))
+    }
+}
+
 /// The same, and how many replies it sent this much later than it was told to,
-/// because it got no processor.
+/// because it got no processor. The time counts from when the datagram arrived.
 fn punctual_udp_server(
     behaviour: impl Fn(Duration) -> Option<Duration> + Send + 'static,
     tolerance: Duration,
 ) -> (SocketAddr, Arc<AtomicU64>) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
+    let on: libc::c_int = 1;
+    // SAFETY: The option takes an int.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TIMESTAMPNS,
+            std::ptr::addr_of!(on).cast(),
+            std::mem::size_of_val(&on) as _,
+        )
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
     let replies = socket.try_clone().unwrap();
     let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>, SocketAddr)>();
     let late = Arc::new(AtomicU64::new(0));
@@ -562,8 +608,8 @@ fn punctual_udp_server(
         let mut buf = [0; 2048];
         let mut start = None;
         loop {
-            let (len, peer) = socket.recv_from(&mut buf).unwrap();
-            let now = Instant::now();
+            let (len, peer, age) = receive_with_age(&socket, &mut buf);
+            let now = Instant::now() - age;
             let Some(delay) = behaviour(now - *start.get_or_insert(now)) else {
                 continue;
             };
@@ -700,13 +746,16 @@ fn a_lack_of_sockets_is_not_blamed_on_the_server() {
     let late = late.load(SeqCst);
     assert!(blamed <= late, "{blamed} timeouts, {late} late replies");
     assert_eq!(result.packets_lost, blamed);
-    let s = &result.saturation;
-    // Requests may also start late if the machine is busy.
-    let expected = match s.client_signals[..] {
-        [ClientSignal::TooFewConnections] => SaturationAssessment::WaitedForConnections,
-        _ => SaturationAssessment::ClientSaturated,
-    };
-    assert_eq!(s.assessment, expected, "{s:?}");
+    // Otherwise the server may be saturated as well.
+    if blamed == 0 {
+        let s = &result.saturation;
+        // Requests may also start late if the machine is busy.
+        let expected = match s.client_signals[..] {
+            [ClientSignal::TooFewConnections] => SaturationAssessment::WaitedForConnections,
+            _ => SaturationAssessment::ClientSaturated,
+        };
+        assert_eq!(s.assessment, expected, "{s:?}");
+    }
     // 200 are possible.
     let answered = result.total_requests - result.total_errors;
     assert!(answered > 120, "only {answered}");

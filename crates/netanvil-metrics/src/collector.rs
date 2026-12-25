@@ -342,7 +342,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             // Traffic counts whatever came of the request, e.g. the part of a
             // response that arrived before a timeout.
             counts.bytes_sent += result.bytes_sent;
-            counts.bytes_received += result.response_size;
+            counts.bytes_received += result.bytes_received;
             if let Some(outcome) = result.timing.fast_open {
                 counts.fast_open.add(outcome);
             }
@@ -525,6 +525,7 @@ mod tests {
                 Some(500)
             },
             bytes_sent: 0,
+            bytes_received: 1500,
             response_size: 1024,
             error,
             response_headers: None,
@@ -544,7 +545,7 @@ mod tests {
         let snapshot = collector.snapshot();
         assert_eq!(snapshot.counts.requests, 100);
         assert_eq!(snapshot.counts.errors, 0);
-        assert_eq!(snapshot.counts.bytes_received, 100 * 1024);
+        assert_eq!(snapshot.counts.bytes_received, 100 * 1500);
 
         // After snapshot, counters are reset
         let snapshot2 = collector.snapshot();
@@ -570,7 +571,7 @@ mod tests {
         assert!(snapshot.latency_histogram.is_empty());
         assert!(snapshot.service_time_histogram.is_empty());
         // Bytes that did arrive are traffic all the same.
-        assert_eq!(snapshot.counts.bytes_received, 4 * 1024);
+        assert_eq!(snapshot.counts.bytes_received, 4 * 1500);
 
         // Nor does it have one if it was sent, but the response was broken.
         let broken = ExecutionError::Protocol("not a response".into());
@@ -695,7 +696,7 @@ mod tests {
         assert_eq!(snapshot.service_time_histogram.len(), 1);
         assert_close(snapshot.latency_histogram.min(), Duration::from_millis(100));
         // What arrived is traffic all the same.
-        assert_eq!(counts.bytes_received, 5 * 1024);
+        assert_eq!(counts.bytes_received, 5 * 1500);
     }
 
     #[test]

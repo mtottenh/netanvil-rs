@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use netanvil_proto::live::Role;
 use netanvil_proto::log::{Level, Log};
+use tracing::field::{Field, Visit};
 use tracing::{Event, Metadata, Subscriber};
 use tracing_subscriber::fmt::format::{DefaultFields, FormatFields, Writer};
 use tracing_subscriber::fmt::MakeWriter;
@@ -111,6 +112,12 @@ impl<S: Subscriber> Layer<S> for Capture {
         if fields.format_fields(Writer::new(&mut text), event).is_err() {
             return;
         }
+        let mut about = AboutNode::default();
+        event.record(&mut about);
+        if let Some(node) = about.0 {
+            let rest = text.strip_suffix(&format!(" node={node}"));
+            text = format!("{node}: {}", rest.unwrap_or(&text));
+        }
         let level = match *event.metadata().level() {
             tracing::Level::ERROR => Level::Error,
             tracing::Level::WARN => Level::Warn,
@@ -121,6 +128,19 @@ impl<S: Subscriber> Layer<S> for Capture {
         let thread = std::thread::current();
         let role = thread.name().and_then(Role::of_thread);
         self.log.write(level, role, text);
+    }
+}
+
+/// The agent that a leader talks about. In the log on stderr, it is behind the text, where
+/// a view may have no room for it.
+#[derive(Default)]
+struct AboutNode(Option<String>);
+
+impl Visit for AboutNode {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "node" {
+            self.0 = Some(format!("{value:?}"));
+        }
     }
 }
 
@@ -186,13 +206,17 @@ mod tests {
             });
             worker.unwrap().join().unwrap();
             tracing::debug!(error = %"no route", "trying again");
+            // It is about that one, which the end of a long line cannot say.
+            tracing::error!(node = %"lg-1", "does not have the test any more");
         });
         let expected = "cannot keep up dropped=7 what=\"a b\"";
+        let gone = "lg-1: does not have the test any more";
         assert_eq!(
             lines,
             [
                 (Level::Warn, Some(Role::Worker(3)), expected.into()),
-                (Level::Debug, None, "trying again error=no route".into())
+                (Level::Debug, None, "trying again error=no route".into()),
+                (Level::Error, None, gone.into())
             ]
         );
     }

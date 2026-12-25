@@ -212,7 +212,8 @@ fn a_new_list_is_installed_like_a_certificate() {
         (old, "has a newer one with the number"),
         (
             other.dir.revoked(),
-            "no CA that this machine trusts has signed",
+            "has signed this list. If it is that of a CA between one of them and the \
+             certificates, add it to",
         ),
     ] {
         let error = install(&machine, &[path]).unwrap_err();

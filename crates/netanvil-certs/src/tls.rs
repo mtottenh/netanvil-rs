@@ -409,8 +409,9 @@ impl Trust {
         List::to_pem(lists)
     }
 
-    /// The same for one that somebody has brought, where anything else is a mistake.
-    pub fn take_new(&mut self, list: &List) -> Result<(), String> {
+    /// The same for one that somebody wants to have here, where an older one is a mistake.
+    /// Returns whether one of these CAs has signed it.
+    pub fn take_new(&mut self, list: &List) -> Result<bool, String> {
         let mut is_genuine = false;
         for ca in &mut self.cas {
             if !ca.take(list)? {
@@ -426,10 +427,7 @@ impl Trust {
                 ));
             }
         }
-        match is_genuine {
-            true => Ok(()),
-            false => Err("no CA that this machine trusts has signed this list".into()),
-        }
+        Ok(is_genuine)
     }
 
     /// Go on with the lists of before where these are older or missing. Returns the CAs

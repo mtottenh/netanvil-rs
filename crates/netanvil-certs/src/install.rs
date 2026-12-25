@@ -129,7 +129,17 @@ impl Dir {
             }
         }
         for (path, list) in lists {
-            trust.take_new(&list).map_err(Error::file(path))?;
+            if !trust.take_new(&list).map_err(Error::file(path))? {
+                let lists = self.revoked();
+                return Err(Error::file(path)(format!(
+                    "no CA in {} has signed this list. If it is that of a CA between one of them \
+                     and the certificates, add it to {} yourself: cat {} >> {}",
+                    from.display(),
+                    lists.display(),
+                    path.display(),
+                    lists.display()
+                )));
+            }
         }
 
         // Where each of them is now, as errors name it.

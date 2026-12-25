@@ -5,13 +5,14 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use netanvil_net::ConnectionWait;
 use netanvil_types::{ExecutionError, ExecutionResult, FastOpen, RequestContext, TimingBreakdown};
 
 /// Filled in while the request runs, so that one which times out or fails
 /// halfway still reports how far it got.
 pub(crate) struct Progress {
-    start: Instant,
-    queue: Cell<Queue>,
+    /// For a connection of its own.
+    pub(crate) wait: ConnectionWait,
     pub(crate) dns: Cell<Duration>,
     pub(crate) tcp: Cell<Duration>,
     pub(crate) fast_open: Cell<Option<FastOpen>>,
@@ -34,25 +35,10 @@ struct Head {
     at: Instant,
 }
 
-/// Time spent waiting for one of a limited number of connections.
-#[derive(Clone, Copy, Default)]
-struct Queue {
-    limit: usize,
-    since: Option<Instant>,
-    waited: Duration,
-}
-
-impl Queue {
-    fn total(&self) -> Duration {
-        self.waited + self.since.map_or(Duration::ZERO, |at| at.elapsed())
-    }
-}
-
 impl Progress {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(timeout: Duration) -> Self {
         Self {
-            start: Instant::now(),
-            queue: Cell::default(),
+            wait: ConnectionWait::new(timeout),
             dns: Cell::default(),
             tcp: Cell::default(),
             fast_open: Cell::default(),
@@ -65,23 +51,6 @@ impl Progress {
             headers: RefCell::default(),
             body: RefCell::default(),
         }
-    }
-
-    pub(crate) fn queued(&self, limit: usize) {
-        self.queue.set(Queue {
-            limit,
-            since: Some(Instant::now()),
-            ..self.queue.get()
-        });
-    }
-
-    pub(crate) fn dequeued(&self) {
-        let queue = self.queue.get();
-        self.queue.set(Queue {
-            since: None,
-            waited: queue.total(),
-            ..queue
-        });
     }
 
     /// The request is given to an established connection, which counts what it
@@ -120,14 +89,10 @@ impl Progress {
         self.body.replace(Some(body));
     }
 
-    /// The request did not finish within `timeout`. If it spent most of that
-    /// waiting for a connection of its own, the target is not to blame.
-    pub(crate) fn timed_out(&self, timeout: Duration) -> ExecutionError {
-        let queue = self.queue.get();
-        if queue.total() > timeout / 2 {
-            return crate::error::pool_exhausted(queue.limit);
-        }
-        ExecutionError::Timeout
+    /// The request did not finish within its timeout. If it spent too much of
+    /// that waiting for a connection of its own, the target is not to blame.
+    pub(crate) fn timed_out(&self) -> ExecutionError {
+        self.wait.timed_out().unwrap_or(ExecutionError::Timeout)
     }
 
     pub(crate) fn into_result(
@@ -136,9 +101,11 @@ impl Progress {
         error: Option<ExecutionError>,
     ) -> ExecutionResult {
         let end = Instant::now();
+        self.wait.is_over(error.as_ref(), end);
+        let start = self.wait.start();
         self.credit_written();
         let head = self.head.get();
-        let first_byte = |head: Head| head.at - self.sent_at.get().unwrap_or(self.start);
+        let first_byte = |head: Head| head.at - self.sent_at.get().unwrap_or(start);
         ExecutionResult {
             request_id: context.request_id,
             intended_time: context.intended_time,
@@ -152,7 +119,7 @@ impl Progress {
                 tls_handshake: self.tls.get(),
                 time_to_first_byte: head.map_or(Duration::ZERO, first_byte),
                 content_transfer: head.map_or(Duration::ZERO, |head| end - head.at),
-                total: end - self.start,
+                total: end - start,
             },
             status: head.map(|head| head.status),
             bytes_sent: self.bytes_sent.get(),

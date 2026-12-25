@@ -208,6 +208,15 @@ pub struct TcpHealthSnapshot {
     pub retransmits: u64,
 }
 
+/// Percentiles in nanoseconds. If one is a request without an answer, it is the
+/// slowest that has one, as a lower bound. `None` if nothing was answered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LatencyPercentiles {
+    pub p50_ns: Option<u64>,
+    pub p90_ns: Option<u64>,
+    pub p99_ns: Option<u64>,
+}
+
 /// Derived metrics summary for the RateController, for one control window.
 ///
 /// Values that a window may not contain are `Option`s: `None` means "not
@@ -234,11 +243,15 @@ pub struct MetricsSummary {
     pub error_rate: Option<f64>,
     pub request_rate: f64,
     /// Latency percentiles of the successful requests. `None` if there were
-    /// none in the window. Requests that were not answered would have to be
-    /// counted as slower than any other, see `unanswered_count`.
+    /// none in the window. This is what a test reports. Do not compare it with a
+    /// limit, for which there is `latency_of_all`.
     pub latency_p50_ns: Option<u64>,
     pub latency_p90_ns: Option<u64>,
     pub latency_p99_ns: Option<u64>,
+    /// Latency percentiles of all requests that were answered or waited in vain,
+    /// see [`Waited`](crate::Waited). If one lies among the latter, it is the
+    /// slowest answer.
+    pub latency_of_all: LatencyPercentiles,
     /// Service time percentiles: latency without client-side delay.
     pub service_time_p50_ns: Option<u64>,
     pub service_time_p90_ns: Option<u64>,

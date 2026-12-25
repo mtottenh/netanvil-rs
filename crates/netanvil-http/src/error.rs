@@ -12,11 +12,6 @@ pub(crate) fn invalid_request(why: impl std::fmt::Display) -> ExecutionError {
     ClientError::InvalidRequest(why.to_string()).into()
 }
 
-/// Every connection the limit allows was busy.
-pub(crate) fn pool_exhausted(limit: usize) -> ExecutionError {
-    ClientError::PoolExhausted { limit }.into()
-}
-
 /// Opening a socket or connecting it failed.
 pub(crate) fn connect(e: io::Error) -> ExecutionError {
     // This machine may have run out of ports or file descriptors.

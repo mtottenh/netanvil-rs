@@ -14,7 +14,7 @@ use netanvil_types::{
     ConnectionConfig, ConnectionPolicy, DnsProtocolConfig, DnsQueryType, EventLogOutput,
     NetAnvilError, Placement, PluginConfig, PluginType, ProtocolConfig, RateConfig,
     RedisProtocolConfig, Result, SaturationAssessment, TcpFraming, TcpProtocolConfig, TcpTestMode,
-    TestConfig, UdpProtocolConfig, ValueDistribution,
+    TestConfig, UdpMatching, UdpProtocolConfig, ValueDistribution,
 };
 
 /// Tests that generate load run one at a time: they expect every request to be
@@ -142,6 +142,38 @@ fn tcp_native_and_plugin() {
     assert_eq!(server.distinct(), ["\0\u{8}from lua"]);
 }
 
+/// The server decides how long a reply is. Here it returns what it got.
+#[test]
+fn tcp_replies_may_be_large_unless_there_is_a_limit() {
+    let _alone = alone();
+    let server = netanvil_test_servers::tcp::start_tcp_echo();
+    let target = format!("tcp://{}", server.addr);
+    let base = |framing: &str| TcpProtocolConfig {
+        payload: vec![b'x'; 200_000],
+        framing: framing.parse().unwrap(),
+        ..Default::default()
+    };
+    for (framing, size) in [("length-prefix:4", 200_004), ("delimiter", 200_002)] {
+        for plugin in [None, lua("{ payload = string.rep('x', 200000) }")] {
+            let run = |options| {
+                let protocol = Some(ProtocolConfig::Tcp(options));
+                let mut config = config(std::slice::from_ref(&target), protocol);
+                config.plugin = plugin.clone();
+                run(config, Hooks::default()).unwrap()
+            };
+            let result = run(base(framing));
+            assert_eq!(result.total_errors, 0, "{framing}: {:?}", result.counts);
+            let received = result.total_bytes_received;
+            assert_eq!(received, result.total_requests * size);
+            let limited = run(TcpProtocolConfig {
+                max_response_bytes: 199_999,
+                ..base(framing)
+            });
+            assert_eq!(limited.total_errors, limited.total_requests, "{framing}");
+        }
+    }
+}
+
 #[test]
 fn tcp_plugin_uses_the_configured_mode() {
     let _alone = alone();
@@ -258,6 +290,236 @@ fn connection_policy_applies_to_redis() {
             _ => result.total_requests as usize,
         };
         assert_eq!(server.connections(), expected, "{policy:?}");
+    }
+}
+
+/// Every runtime gets the body of a response of every protocol: `on_response`
+/// puts five bytes of it into the next request.
+#[test]
+fn plugins_get_the_bodies_of_responses() {
+    let _alone = alone();
+    #[cfg(feature = "v8")]
+    allow_js_plugins().unwrap();
+    let tcp = ProtocolConfig::Tcp(TcpProtocolConfig {
+        framing: TcpFraming::LengthPrefixed { width: 2 },
+        ..Default::default()
+    });
+    let udp = |matching| {
+        ProtocolConfig::Udp(UdpProtocolConfig {
+            matching,
+            ..Default::default()
+        })
+    };
+    // The servers for TCP and UDP return the request. The one for DNS returns
+    // the question, which follows 12 bytes and the length of the name.
+    type Case = (
+        ProtocolConfig,
+        fn() -> Recording,
+        &'static str,
+        Relay,
+        [&'static str; 2],
+    );
+    let echo = |request| Relay {
+        request,
+        length: 5,
+        at: 0,
+        status: "none",
+    };
+    let cases: [Case; 5] = [
+        (
+            tcp,
+            recording::tcp_echo,
+            "tcp",
+            echo("payload = X"),
+            ["\0\u{5}first", "\0\r<first>none 5"],
+        ),
+        (
+            udp(UdpMatching::Raw),
+            recording::udp_echo,
+            "udp",
+            echo("payload = X"),
+            ["first", "<first>none 5"],
+        ),
+        (
+            udp(UdpMatching::Sequenced),
+            recording::udp_echo,
+            "udp",
+            echo("payload = X"),
+            ["first", "<first>none 5"],
+        ),
+        (
+            ProtocolConfig::Dns(Default::default()),
+            recording::dns,
+            "dns",
+            Relay {
+                request: "query_name = X",
+                length: 23,
+                at: 13,
+                status: "0",
+            },
+            ["first 1 true", "<first>0 23 1 true"],
+        ),
+        (
+            ProtocolConfig::Redis(Default::default()),
+            recording::redis,
+            "redis",
+            Relay {
+                request: "command = X",
+                length: 5,
+                at: 0,
+                status: "0",
+            },
+            ["first", "<+OK\r\n>0 5"],
+        ),
+    ];
+    for (protocol, serve, scheme, relay, expected) in cases {
+        for plugin in relay.plugins() {
+            let server = serve();
+            let runtime = plugin.plugin_type;
+            run_clean(TestConfig {
+                plugin: Some(plugin),
+                ..config(&[url(&server, scheme)], Some(protocol.clone()))
+            });
+            let seen = server.distinct().concat();
+            let [first, second] = expected;
+            assert!(seen.contains(first), "{scheme} {runtime:?}: {seen:?}");
+            // The module for WASM only does the simplest thing.
+            let second = match runtime {
+                PluginType::Wasm => &second[second.find('<').unwrap()..second.find('>').unwrap()],
+                _ => second,
+            };
+            assert!(seen.contains(second), "{scheme} {runtime:?}: {seen:?}");
+        }
+    }
+}
+
+/// A plugin whose first request is `first`. Later ones have `<`, five bytes of the
+/// last response from `at` on, `>`, the status, and the length of the body.
+struct Relay {
+    /// With `X` in place of the text.
+    request: &'static str,
+    length: usize,
+    at: usize,
+    /// As a script sees it.
+    status: &'static str,
+}
+
+impl Relay {
+    fn plugins(&self) -> Vec<PluginConfig> {
+        let (from, to) = (self.at, self.at + 5);
+        let request = |text| self.request.replace("X", text);
+        let colons = |text| request(text).replace(" =", ":");
+        let lua = format!(
+            "local text = 'first'
+            function generate() return {{ {} }} end
+            function response_config() return {{ body = true }} end
+            function on_response(r)
+                text = '<' .. r.body:sub({from} + 1, {to}) .. '>' .. (r.status or 'none') .. ' ' .. #r.body
+            end",
+            request("text")
+        );
+        let rhai = format!(
+            "let text = \"first\";
+            fn generate(ctx) {{ #{{ {} }} }}
+            fn response_config() {{ #{{ body: \"bytes\" }} }}
+            fn on_response(r) {{
+                let status = if r.status == () {{ \"none\" }} else {{ r.status }};
+                text = \"<\" + r.body.extract({from}, 5).as_string() + \">\" + status + \" \" + r.body.len();
+            }}",
+            colons("text")
+        );
+        let mut plugins = vec![
+            plugin(PluginType::Lua, lua),
+            plugin(PluginType::Rhai, rhai),
+            plugin(PluginType::Wasm, self.wasm()),
+        ];
+        if cfg!(feature = "v8") {
+            let js = format!(
+                "let text = 'first';
+                function generate() {{ return {{ {} }}; }}
+                function response_config() {{ return {{ body: 'bytes' }}; }}
+                function on_response(r) {{
+                    const part = String.fromCharCode(...r.body.slice({from}, {to}));
+                    text = `<${{part}}>${{r.status ?? 'none'}} ${{r.body.length}}`;
+                }}",
+                colons("text")
+            );
+            plugins.push(plugin(PluginType::Js, js));
+        }
+        plugins.into_iter().flatten().collect()
+    }
+
+    /// The encoding of a response that is not an error: 40 bytes, no error, no
+    /// headers, a body, its length, and the body itself. That of a request
+    /// begins with the length of the text.
+    fn wasm(&self) -> String {
+        let (length, from) = (self.length, 4096 + 44 + self.at);
+        let status = self.status.parse().unwrap_or(0);
+        let last = from + 4;
+        format!(
+            r#"(module
+                (memory (export "memory") 2)
+                (data (i32.const 1024) "\05first")
+                (func (export "get_input_buf_ptr") (result i32) i32.const 4096)
+                (func (export "get_output_buf_ptr") (result i32) i32.const 1024)
+                (func (export "init") (param i32) (result i32) i32.const 0)
+                (func (export "update_targets") (param i32) (result i32) i32.const 0)
+                (func (export "generate") (param i32) (result i32)
+                    (i32.add (i32.const 1) (i32.load8_u (i32.const 1024))))
+                (func (export "response_config") (result i32) i32.const 2)
+                (func (export "on_response") (param i32) (result i32)
+                    (if (i32.ne (i32.load8_u (i32.const 4138)) (i32.const 1)) (then unreachable))
+                    (if (i32.ne (i32.load8_u (i32.const 4139)) (i32.const {length})) (then unreachable))
+                    (if (i32.ne (i32.load16_u (i32.const 4104)) (i32.const {status})) (then unreachable))
+                    (i32.store8 (i32.const 1024) (i32.const 6))
+                    (i32.store8 (i32.const 1025) (i32.const 60))
+                    (i32.store (i32.const 1026) (i32.load (i32.const {from})))
+                    (i32.store8 (i32.const 1030) (i32.load8_u (i32.const {last})))
+                    i32.const 0))"#
+        )
+    }
+}
+
+/// Otherwise a plugin would wait for them in vain.
+#[test]
+fn bodies_that_never_come_are_refused() {
+    let tcp = |mode, expect_response, size| {
+        ProtocolConfig::Tcp(TcpProtocolConfig {
+            mode,
+            expect_response,
+            response_size: ValueDistribution::Fixed(size),
+            ..Default::default()
+        })
+    };
+    let udp = ProtocolConfig::Udp(UdpProtocolConfig {
+        expect_response: false,
+        ..Default::default()
+    });
+    for (protocol, expected) in [
+        (tcp(TcpTestMode::Echo, false, 0), "nothing waits for them"),
+        (tcp(TcpTestMode::Sink, true, 0), "in sink mode"),
+        (tcp(TcpTestMode::Source, true, 100), "in source mode"),
+        (tcp(TcpTestMode::Bidir, true, 100), "in bidir mode"),
+        (tcp(TcpTestMode::RR, true, 0), "response size of 0"),
+        (udp, "nothing waits for them"),
+    ] {
+        let scheme = match protocol {
+            ProtocolConfig::Udp(_) => "udp",
+            _ => "tcp",
+        };
+        let asking = |what: &str| TestConfig {
+            plugin: plugin(
+                PluginType::Lua,
+                format!(
+                    "function generate() return {{ payload = 'x' }} end
+                    function on_response() end
+                    function response_config() return {{ {what} }} end"
+                ),
+            ),
+            ..config(&[format!("{scheme}://127.0.0.1:9")], Some(protocol.clone()))
+        };
+        rejects(asking("body = true"), expected);
+        prepare(asking("headers = true")).map(drop).unwrap();
     }
 }
 

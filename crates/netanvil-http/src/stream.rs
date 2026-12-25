@@ -20,7 +20,7 @@ use compio::buf::{BufResult, IoVectoredBuf};
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use compio::net::TcpStream;
 use futures_rustls::client::TlsStream;
-use netanvil_net::{fast_open_outcome, was_never_open, write_opening};
+use netanvil_net::{fast_open_outcome, was_never_open, write_opening, BufferCache};
 use netanvil_types::{ExecutionError, FastOpen};
 
 use crate::error;
@@ -33,7 +33,7 @@ const MIN_READ: usize = 8 * 1024;
 /// The read buffer doubles up to this size while reads fill it.
 const MAX_READ: usize = 64 * 1024;
 /// Bytes accepted from hyper before it has to wait for the socket.
-const MAX_PENDING_WRITE: usize = 64 * 1024;
+pub(crate) const MAX_PENDING_WRITE: usize = 64 * 1024;
 /// Request bodies are shared with the kernel from this size on. Below it, a copy
 /// costs no more than handing over a second buffer.
 const SHARE_FROM: usize = 16 * 1024;
@@ -308,6 +308,8 @@ pub(crate) struct SocketIo {
     /// Takes the place of the buffer in `pending` while that is with the kernel.
     /// Only allocated for more than fits into one of them.
     spare: Vec<u8>,
+    /// Where large ones are while the connection has nothing to send.
+    spares: Rc<BufferCache>,
     writes: Series<Outgoing, BufResult<(), Vec<u8>>>,
 
     shutdown_op: Option<Op<io::Result<()>>>,
@@ -322,7 +324,13 @@ impl Drop for SocketIo {
 }
 
 impl SocketIo {
-    pub(crate) fn new(mut reader: SocketReader, socket: TcpStream, sockets: Rc<Sockets>) -> Self {
+    /// `spares` has buffers of [`MAX_PENDING_WRITE`].
+    pub(crate) fn new(
+        mut reader: SocketReader,
+        socket: TcpStream,
+        sockets: Rc<Sockets>,
+        spares: Rc<BufferCache>,
+    ) -> Self {
         let mut writer = socket.clone();
         let fast_opening = reader.fast_opening.clone();
         let opening = fast_opening.clone();
@@ -345,6 +353,7 @@ impl SocketIo {
             socket,
             pending: Outgoing::default(),
             spare: Vec::new(),
+            spares,
             writes: Series::new(write),
             shutdown_op: None,
             is_shut_down: false,
@@ -423,6 +432,11 @@ impl SocketIo {
     fn poll_room(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         if self.pending.is_full() {
             ready!(self.poll_write_op(cx))?;
+            // Not needed after a shared part, which the kernel takes from where
+            // it is.
+            if self.pending.shared.is_none() && self.spare.capacity() < MAX_PENDING_WRITE {
+                self.spare = self.spares.take();
+            }
             self.start_write();
             // An operation is only submitted once it is polled.
             if let Poll::Ready(result) = self.poll_write_op(cx) {
@@ -441,6 +455,9 @@ impl SocketIo {
         loop {
             ready!(self.poll_write_op(cx))?;
             if self.pending.is_empty() {
+                if self.spare.capacity() >= SHARE_FROM {
+                    self.spares.give(std::mem::take(&mut self.spare));
+                }
                 return Poll::Ready(Ok(()));
             }
             self.start_write();
@@ -707,7 +724,9 @@ mod tests {
         });
         let tcp = TcpStream::from_std(client).unwrap();
         let reader = SocketReader::new(MaybeThrottled::Direct(tcp.clone()), None);
-        (SocketIo::new(reader, tcp, Rc::default()), received)
+        let spares = Rc::new(BufferCache::new(MAX_PENDING_WRITE));
+        let io = SocketIo::new(reader, tcp, Rc::default(), spares);
+        (io, received)
     }
 
     /// The kernel may take less than it is offered.
@@ -719,6 +738,21 @@ mod tests {
         io.close().await.unwrap();
         drop(io);
         assert!(received.join().unwrap() == data);
+    }
+
+    /// There can be thousands of idle connections.
+    #[compio::test]
+    async fn an_idle_connection_keeps_only_one_buffer() {
+        let (mut io, received) = narrow_socket();
+        let data = vec![b'x'; 5 * MAX_PENDING_WRITE / 2];
+        for _ in 0..3 {
+            io.write_all(&data).await.unwrap();
+            io.flush().await.unwrap();
+            assert_eq!(io.spare.capacity(), 0);
+            assert!(io.pending.copied.capacity() <= 2 * MAX_PENDING_WRITE);
+        }
+        drop(io);
+        assert_eq!(received.join().unwrap().len(), 3 * data.len());
     }
 
     /// The parts of a body that hyper asks for go out in order, whether they

@@ -407,19 +407,25 @@ fn refused_connections_have_no_latency() {
     }
 }
 
+/// The setting of a network with only 16 local ports.
+const FEW_PORTS: (&str, &str) = ("ip_local_port_range", "40000 40015");
+
 /// Far more requests wait for a reply than there are local ports. The target has
 /// nothing to do with that.
 #[test]
 fn a_lack_of_local_ports_is_an_error_of_the_client() {
-    let few_ports = ("ip_local_port_range", "40000 40015");
-    network::private(&[few_ports], || {
+    network::private(&[FEW_PORTS], || {
         // With another port for each, as closed TCP connections keep theirs.
         for (port, protocol) in (9000..).zip([udp(), dns(), tcp(), redis()]) {
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             let _udp = UdpSocket::bind(addr).unwrap();
             let _tcp = TcpListener::bind(addr).unwrap();
             let name = format!("{protocol:?}");
-            let result = result_of(with_timeout(config(&[addr], protocol)));
+            let mut config = with_timeout(config(&[addr], protocol));
+            // All that end after one and a half times this are the fault of the
+            // target, as it never answered. Before, there have to be enough others.
+            config.connections.request_timeout = Some(Duration::from_millis(400));
+            let result = result_of(config);
             assert_eq!(result.total_errors, 100, "{name}");
             assert_eq!(result.not_connected, 0, "{name}");
             let (timeouts, limited) = (result.timeouts, result.client_errors);
@@ -429,6 +435,40 @@ fn a_lack_of_local_ports_is_an_error_of_the_client() {
             );
             assert_eq!(timeouts + limited, 100, "{name}");
         }
+    });
+}
+
+/// The same for the connections over which a truncated answer is requested again.
+#[test]
+fn a_lack_of_local_ports_for_dns_over_tcp_is_an_error_of_the_client() {
+    network::private(&[FEW_PORTS], || {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9000));
+        let udp = UdpSocket::bind(addr).unwrap();
+        let listener = TcpListener::bind(addr).unwrap();
+        std::thread::spawn(move || {
+            let mut query = [0; 512];
+            while let Ok((len, peer)) = udp.recv_from(&mut query) {
+                // A response, and truncated.
+                query[2] |= 0x82;
+                let _ = udp.send_to(&query[..len], peer);
+            }
+        });
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut query = [0; 512];
+                if let Ok(len @ 3..) = stream.read(&mut query) {
+                    query[4] |= 0x80;
+                    let _ = stream.write_all(&query[..len]);
+                }
+                // The client closes first, and its port rests.
+                let _ = stream.read(&mut query);
+            }
+        });
+        let result = result_of(with_timeout(config(&[addr], dns())));
+        let (failed, limited) = (result.total_errors, result.client_errors);
+        assert_eq!(result.total_requests, 100);
+        assert!((16..100).contains(&failed), "{failed} {limited}");
+        assert_eq!(limited, failed);
     });
 }
 
@@ -502,14 +542,26 @@ fn ipv6_targets_are_reached() {
 /// Handles datagrams by `behaviour`: `None` drops one, otherwise the answer is
 /// sent after that time. All have to take equally long.
 fn udp_server(behaviour: impl Fn(Duration) -> Option<Duration> + Send + 'static) -> SocketAddr {
+    punctual_udp_server(behaviour, Duration::MAX).0
+}
+
+/// The same, and how many replies it sent this much later than it was told to,
+/// because it got no processor.
+fn punctual_udp_server(
+    behaviour: impl Fn(Duration) -> Option<Duration> + Send + 'static,
+    tolerance: Duration,
+) -> (SocketAddr, Arc<AtomicU64>) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap();
     let replies = socket.try_clone().unwrap();
     let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>, SocketAddr)>();
+    let late = Arc::new(AtomicU64::new(0));
+    let count = late.clone();
     std::thread::spawn(move || {
         for (due, reply, peer) in rx {
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
             let _ = replies.send_to(&reply, peer);
+            count.fetch_add((due.elapsed() >= tolerance).into(), SeqCst);
         }
     });
     std::thread::spawn(move || {
@@ -528,7 +580,7 @@ fn udp_server(behaviour: impl Fn(Duration) -> Option<Duration> + Send + 'static)
             tx.send((now + delay, buf[..len].to_vec(), peer)).unwrap();
         }
     });
-    addr
+    (addr, late)
 }
 
 /// Everything in flight is lost, up to the limit. The requests that wait for
@@ -635,7 +687,10 @@ fn a_backlog_that_is_not_sent_is_not_blamed_on_the_server() {
 /// sockets for a third of the requests only.
 #[test]
 fn a_lack_of_sockets_is_not_blamed_on_the_server() {
-    let addr = udp_server(|_| Some(Duration::from_millis(150)));
+    // A request that is sent has more than 175 ms left for the reply. If it got
+    // none, the server was held up for longer than the difference.
+    let delay = Duration::from_millis(150);
+    let (addr, late) = punctual_udp_server(move |_| Some(delay), Duration::from_millis(25));
     let result = result_of(TestConfig {
         duration: Duration::from_secs(3),
         rate: RateConfig::Static { rps: 200.0 },
@@ -653,8 +708,11 @@ fn a_lack_of_sockets_is_not_blamed_on_the_server() {
         )
     });
     assert!(result.total_errors > 200, "{}", result.total_errors);
-    assert_eq!(result.client_errors, result.total_errors);
-    assert_eq!(result.packets_lost, 0);
+    // None, unless the machine is so busy that the server really was too late.
+    let blamed = result.total_errors - result.client_errors;
+    let late = late.load(SeqCst);
+    assert!(blamed <= late, "{blamed} timeouts, {late} late replies");
+    assert_eq!(result.packets_lost, blamed);
     assert_eq!(
         result.saturation.assessment,
         SaturationAssessment::ClientSaturated,

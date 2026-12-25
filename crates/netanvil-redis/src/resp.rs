@@ -129,17 +129,19 @@ pub async fn read_response<S: AsyncRead>(
     reader: &mut StreamReader,
     max_bytes: usize,
 ) -> io::Result<(RespValue, usize)> {
-    read_value(stream, reader, max_bytes, true).await
+    read_value(stream, reader, max_bytes, true, |_| ()).await
 }
 
 /// Like [`read_response`], but discards the content of bulk strings: those in
-/// the value are empty.
+/// the value are empty. `raw` gets to see the whole reply in parts, as it is on
+/// the wire.
 pub(crate) async fn read_outcome<S: AsyncRead>(
     stream: &mut S,
     reader: &mut StreamReader,
     max_bytes: usize,
+    raw: impl FnMut(&[u8]),
 ) -> io::Result<(RespValue, usize)> {
-    read_value(stream, reader, max_bytes, false).await
+    read_value(stream, reader, max_bytes, false, raw).await
 }
 
 async fn read_value<S: AsyncRead>(
@@ -147,6 +149,7 @@ async fn read_value<S: AsyncRead>(
     reader: &mut StreamReader,
     max_bytes: usize,
     keep: bool,
+    mut raw: impl FnMut(&[u8]),
 ) -> io::Result<(RespValue, usize)> {
     let mut used = 0;
     // Arrays being read, outermost first, with the number of missing elements.
@@ -155,6 +158,7 @@ async fn read_value<S: AsyncRead>(
     loop {
         let line_len = reader.fill_until(stream, b"\r\n", MAX_LINE).await?;
         let header = parse_line(&reader.buffered()[..line_len]);
+        raw(&reader.buffered()[..line_len + 2]);
         reader.consume(line_len + 2);
         used += line_len + 2;
         let left = max_bytes
@@ -167,15 +171,18 @@ async fn read_value<S: AsyncRead>(
                 if len.saturating_add(2) > left {
                     return Err(invalid(format!("reply exceeds {max_bytes} bytes")));
                 }
-                let data = if keep {
-                    reader.take(stream, len).await?
-                } else {
-                    reader.skip(stream, len, |_| ()).await?;
-                    Vec::new()
-                };
+                let mut data = Vec::new();
+                let content = reader.skip(stream, len, |part| {
+                    raw(part);
+                    if keep {
+                        data.extend_from_slice(part);
+                    }
+                });
+                content.await?;
                 if reader.take(stream, 2).await? != b"\r\n" {
                     return Err(invalid("bulk string is longer than announced"));
                 }
+                raw(b"\r\n");
                 used += len + 2;
                 RespValue::BulkString(Some(data))
             }
@@ -289,6 +296,30 @@ mod tests {
     fn encode_empty_arg() {
         let encoded = encode_command("SET", &["key".into(), "".into()]);
         assert_eq!(encoded, b"*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$0\r\n\r\n");
+    }
+
+    #[compio::test]
+    async fn a_reply_can_be_kept_as_it_is_on_the_wire() {
+        for reply in [
+            "+OK\r\n",
+            "-ERR no\r\n",
+            ":-42\r\n",
+            "$-1\r\n",
+            "$0\r\n\r\n",
+            "$4\r\n\r\n\r\n\r\n",
+            "*3\r\n$2\r\nhi\r\n*2\r\n:1\r\n*0\r\n*-1\r\n",
+        ] {
+            let stream = [reply, "+NEXT\r\n"].concat();
+            let mut reader = StreamReader::new();
+            let mut raw = Vec::new();
+            let read = read_outcome(&mut stream.as_bytes(), &mut reader, 1024, |part| {
+                raw.extend(part)
+            })
+            .await;
+            assert_eq!(read.unwrap().1, reply.len());
+            assert_eq!(String::from_utf8(raw).unwrap(), reply);
+            assert_eq!(reader.buffered(), b"+NEXT\r\n");
+        }
     }
 
     // Async tests using compio runtime.

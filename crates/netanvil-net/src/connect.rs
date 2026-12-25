@@ -2,7 +2,6 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
 
 use compio::driver::op::Connect;
 use compio::driver::ToSharedFd;
@@ -25,15 +24,6 @@ const UDP_SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 /// it. Like this, the socket has an owner from the start.
 #[derive(Debug, Clone, Default)]
 pub struct ConnectOptions {
-    /// `TCP_NODELAY`. `None` chooses by the kind of traffic: on where requests
-    /// wait for replies, since Nagle's algorithm combined with delayed ACKs
-    /// adds up to 40 ms that the server did not cause; off for one-way
-    /// streams, where a packet per write would only cost throughput.
-    pub nodelay: Option<bool>,
-    /// `SO_LINGER` for TCP. `Some(Duration::ZERO)` resets connections on
-    /// close, which avoids `TIME_WAIT` and so stretches the local port range
-    /// in connect-per-request tests. `None` leaves the kernel default.
-    pub linger: Option<Duration>,
     /// Local address to send from. `None` lets the kernel choose. Must be of
     /// the same family as the target.
     pub source_addr: Option<IpAddr>,
@@ -78,8 +68,12 @@ pub async fn connect(socket: &TcpStream, target: SocketAddr) -> io::Result<()> {
 
 impl ConnectOptions {
     /// A socket to [`connect`] to `target`, for requests and replies.
+    ///
+    /// It always has `TCP_NODELAY`. With Nagle's algorithm, the end of a request
+    /// could wait up to 40 ms for the server to acknowledge the part before it.
+    /// That would be measured as latency that the server did not cause.
     pub fn tcp_socket(&self, target: SocketAddr) -> io::Result<TcpStream> {
-        let socket = self.tcp_with_nodelay(target, self.nodelay.unwrap_or(true))?;
+        let socket = self.tcp_with_nodelay(target, true)?;
         if self.fast_open {
             fast_open::enable(&socket)?;
         }
@@ -87,9 +81,10 @@ impl ConnectOptions {
     }
 
     /// A socket to [`connect`] to `target`, for a stream of data that nothing
-    /// on this side waits for the effect of.
+    /// on this side waits for the effect of. Without `TCP_NODELAY`, as a packet
+    /// per write would only cost throughput.
     pub fn tcp_stream_socket(&self, target: SocketAddr) -> io::Result<TcpStream> {
-        let socket = self.tcp_with_nodelay(target, self.nodelay.unwrap_or(false))?;
+        let socket = self.tcp_with_nodelay(target, false)?;
         TcpStream::from_std(socket.into())
     }
 
@@ -106,9 +101,6 @@ impl ConnectOptions {
             socket.bind(&SocketAddr::new(source, 0).into())?;
         }
         socket.set_tcp_nodelay(nodelay)?;
-        if self.linger.is_some() {
-            socket.set_linger(self.linger)?;
-        }
         if let Some(max_segment) = self.max_segment {
             // Before connecting, as the server is told then.
             socket.set_tcp_mss(max_segment)?;
@@ -266,20 +258,13 @@ mod tests {
         assert!(!stream.nodelay().unwrap());
 
         let opts = ConnectOptions {
-            nodelay: Some(false),
-            linger: Some(Duration::ZERO),
             source_addr: Some("127.0.0.2".parse().unwrap()),
             max_segment: Some(700),
             fast_open: false,
         };
         let stream = opts.tcp_socket(target).unwrap();
         connect(&stream, target).await.unwrap();
-        assert!(!stream.nodelay().unwrap());
         assert_eq!(stream.local_addr().unwrap().ip().to_string(), "127.0.0.2");
-        assert_eq!(
-            socket2::SockRef::from(&stream).linger().unwrap(),
-            Some(Duration::ZERO)
-        );
         // The server learned of it. A few bytes of each segment go to options.
         let (accepted, _) = listener.accept().unwrap();
         let mss = socket2::SockRef::from(&accepted).tcp_mss().unwrap();

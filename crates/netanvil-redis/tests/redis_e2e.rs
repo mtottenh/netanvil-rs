@@ -212,6 +212,20 @@ async fn response_size_is_the_whole_reply() {
 }
 
 #[compio::test]
+async fn failed_requests_count_what_was_written_and_read() {
+    let server = start();
+    let executor = RedisExecutor::new(Duration::from_secs(1));
+    for reply in ["$9\r\npart", "garbage\r\n", "*2\r\n+OK\r\n"] {
+        let command = ["RAW", reply];
+        let r = run(&executor, &server, &command).await;
+        assert!(r.error.is_some());
+        assert_eq!(r.response_size, reply.len() as u64, "{reply:?}");
+        let request = encode_command(command[0], &args(&command));
+        assert_eq!(r.bytes_sent, request.len() as u64);
+    }
+}
+
+#[compio::test]
 async fn new_connections_authenticate_and_select() {
     let server = start();
     let executor = RedisExecutor::with_auth(TIMEOUT, Some("secret".into()), Some(3));
@@ -355,12 +369,38 @@ async fn connection_limit_is_respected() {
     let executor = limited(Duration::from_millis(50));
     let requests = (0..3).map(|_| run(&executor, &server, &["SLEEP", "200"]));
     let results = join_all(requests).await;
-    assert!(matches!(
-        results[2].error,
-        Some(ExecutionError::Client(ClientError::PoolExhausted {
-            limit: 2
-        }))
-    ));
+    let error = &results[2].error;
+    let exhausted = ClientError::PoolExhausted { limit: 2 };
+    assert!(
+        matches!(error, Some(ExecutionError::Client(e)) if *e == exhausted),
+        "{error:?}"
+    );
+}
+
+/// Requests that waited too long for a connection must not take it from those
+/// that can still be answered.
+#[compio::test]
+async fn overload_does_not_reduce_what_the_connections_carry() {
+    let server = start();
+    let executor = RedisExecutor::with_config(RedisConfig {
+        request_timeout: Duration::from_millis(400),
+        max_connections: 4,
+        ..Default::default()
+    });
+    // In 2 s, 4 connections can carry 160 of these 640.
+    let start = Instant::now();
+    let results = join_all((0..640).map(|i| {
+        let (executor, server) = (&executor, &server);
+        async move {
+            compio::time::sleep_until(start + i * Duration::from_micros(3125)).await;
+            run(executor, server, &["SLEEP", "50"]).await
+        }
+    }))
+    .await;
+    let ok = results.iter().filter(|r| r.error.is_none()).count();
+    assert!(ok >= 100, "{ok}");
+    // Without a timeout, no connection has to be replaced.
+    assert!(server.connections() <= 10, "{}", server.connections());
 }
 
 #[compio::test]
@@ -403,4 +443,42 @@ async fn connections_to_removed_targets_are_not_reused() {
         assert!(run(&executor, server, &["PING"]).await.error.is_none());
     }
     assert_eq!((removed.connections(), kept.connections()), (2, 1));
+}
+
+#[compio::test]
+async fn bodies_are_replies_as_they_are_on_the_wire() {
+    let server = start();
+    let keeping = RedisExecutor::with_config(RedisConfig {
+        // Their replies belong to no request.
+        password: Some("secret".into()),
+        db: Some(3),
+        keep_response_bodies: true,
+        ..Default::default()
+    });
+    let long = format!("$100000\r\n{}\r\n", "x".repeat(100_000));
+    for (command, args, reply, status) in [
+        ("PING", vec![], "+PONG\r\n", 0),
+        ("GET", vec!["none"], "$-1\r\n", 1),
+        ("BLPOP", vec!["list", "1"], "*-1\r\n", 1),
+        ("LARGE", vec!["100000"], &long, 0),
+        ("SPLIT", vec![], "*2\r\n$5\r\nhello\r\n:42\r\n", 0),
+        // Errors are replies as well.
+        ("WHAT", vec![], "-ERR unknown command\r\n", 2),
+        ("EXEC", vec![], "*2\r\n+OK\r\n-WRONGTYPE bad value\r\n", 2),
+    ] {
+        let spec = RedisRequestSpec {
+            target: server.addr,
+            command: command.into(),
+            args: args.into_iter().map(Into::into).collect(),
+        };
+        let r = keeping.execute(&spec, &context()).await;
+        assert!(
+            r.response_body.as_deref() == Some(reply.as_bytes()),
+            "{command}"
+        );
+        assert_eq!(r.status, Some(status));
+        assert_eq!(r.error.is_some(), status == 2);
+        let r = RedisExecutor::new(TIMEOUT).execute(&spec, &context()).await;
+        assert!(r.response_body.is_none());
+    }
 }

@@ -513,16 +513,24 @@ and needs no timer.
 
 With one socket per request, the sockets can run out as well. Requests then wait
 for one, and have less time left for the reply. How long that takes is judged by
-the latest replies from the same target (`Waiting::longest_wait()`). This one
+the latest replies from the same target (`ReplyTimes::longest_wait()`). This one
 estimate decides whether the request is still sent and, if it gets no reply,
 whether that says anything about the target. If requests were sent with less time
 than some replies take, those replies would never be seen. The estimate would then
 forget them, and they would look like losses.
 
+A target that stops for a moment delays all requests on their way at once. That is
+one event, not many slow replies: a slow reply only counts beside another one if
+its request was sent after that had arrived, and a single one is ignored.
+Otherwise, the requests that waited meanwhile would be given up although the target
+is fast again, and the highest latencies of the test would be missing. For the same
+reason, after a silence only the reply to a request that was sent later shows that
+others are lost: what piled up may be answered in any order.
+
 For the same reason, the estimate cannot notice by itself that a target suddenly
 needs much longer. So while a target answers nothing, one request at a time does
 not have to wait in line: the newest one gets the next socket, and has nearly all
-of its timeout left (`Waiting::selects_sample()`). Until that is answered or has
+of its timeout left (`ReplyTimes::selects_sample()`). Until that is answered or has
 failed, requests without a reply are not counted as lost.
 
 A target can also become slower for some requests only. Then others are answered,
@@ -534,7 +542,20 @@ one of five servers behind an address is slow and four unanswered requests led t
 one with more time, all of these might get to the same fast server. The simulation
 in `reclaim_simulation.rs` tests this with many intervals and timings. A request
 only counts as lost if it had as much time as the slowest of the latest replies
-took. As long as every request is answered, none of this has an effect.
+took, and a little more if it was sent before enough of them were known: at the
+start, every request that had to wait may get just too little. As long as every
+request is answered, none of this has an effect.
+
+For connections, there is another rule, the same for TCP, Redis and HTTP, as no loss
+has to be told from slow replies: a request is only given up if the reply would
+probably be too late (`probe.rs`). Replies come
+in groups: a target that stops for a moment delays as many as there are
+connections. If they made the target look slow, all that waited meanwhile would be
+given up although it is fast again, and with them, the highest latencies of the
+test would be missing. The longer the pause, the better the result. So one request
+at a time is a probe, and the median of the last probes counts. `ConnectionWait`
+(`wait.rs`) holds the decisions for one request, also about who is to blame for a
+timeout, and does not depend on the pool of `netanvil-net`, which HTTP does not use.
 
 Lost requests can hold all sockets for the whole loss timeout, and others queue up
 behind them. Sent in one burst, those can overload a target that easily handles
@@ -596,7 +617,9 @@ which `ExecutionResult::outcome()` derives in one place:
 
 All but `Success` are errors, and the last two are client errors.
 Each has a counter in `Counts`, which is what workers, nodes and results add up.
-`status` in an `ExecutionResult` is only passed on to scripts and the event log.
+`status` in an `ExecutionResult` is only passed on to scripts and the event log. What
+it is for each protocol is in [plugins.md](plugins.md#responses-of-each-protocol);
+TCP and UDP have none.
 
 ### Latency
 
@@ -608,15 +631,21 @@ faster. So:
 - **Reports** show the percentiles of the *successful* requests, next to the
   number of failures of each kind. They are missing, not 0, if none succeeded.
 - **Rate controllers** treat every request that waited or was sent and got no
-  answer (`TimedOut`, `Broken`, `GaveUp`) as slower than any limit. When more
-  than 1% are like that, the p99 lies among them, and a p99 constraint is
-  violated however fast the others are. Requests that were turned down
-  (`Rejected`, `NotConnected`) make the percentiles neither better nor worse.
-  How many are acceptable is up to error rate constraints. But when more than
-  half of all requests fail (judged from several windows if they are few), no
-  latency limit is met: otherwise the few that are served quickly would let the
-  rate grow without end. `NotIssued` says nothing about the target.
-  `Outcome::latency_evidence()` decides this for each outcome.
+  answer (`TimedOut`, `Broken`, `GaveUp`) as slower than all that were answered.
+  When more than 1% are like that, the p99 lies among them, and a p99 constraint
+  is violated however fast the others are. When 0.9% are, the p99 of all is
+  nearly the slowest of the others, not their p99. `Waited` calculates that
+  rank, for the verdict as well, and `MetricsSummary` has both kinds of
+  percentiles. Requests not sent at the in-flight limit raise the percentile,
+  too, but for a controller not above the slowest answer. A short pause of the
+  target causes many of them, and there is a constraint of its own for them.
+  Requests that were turned down (`Rejected`, `NotConnected`) make the
+  percentiles neither better nor worse. How many are acceptable is up to error
+  rate constraints. But when more than half of all requests fail (judged from
+  several windows if they are few), no latency limit is met: otherwise the few
+  that are served quickly would let the rate grow without end. `NotIssued` says
+  nothing about the target. `Outcome::latency_evidence()` decides this for each
+  outcome.
 
 The two histograms answer different questions:
 
@@ -832,7 +861,8 @@ Readers then return all batches before that and report an error at the end.
 
 ## Control API
 
-There are two axum-based HTTP servers:
+There are three HTTP servers (axum) with an API. They and the ports below are run by
+`netanvil-serve`, and all clients but those of the health port need a certificate:
 
 **Standalone control server** (`netanvil-api`) — started with `--api-port`
 during a local test. Exposes live metrics, mid-test rate changes, target/header updates, and signal
@@ -851,16 +881,29 @@ abandoned: it generates no load and the node is free for the next one. A panic
 ends the test, not the agent. After a failure `GET /test/result` returns 404 with
 the reason.
 
+**Leader daemon** (`netanvil-distributed`) — started with `netanvil-cli leader-server`.
+Queues tests, runs them on agents and stores the results. Its API is about many
+tests, so its paths have the ID of one (`/tests/{id}/hold`), and there are no
+endpoints for targets and headers.
+
+Besides, there can be ports with less on them:
+
+- *metrics* (`--metrics-port` of `agent`, `leader` and `leader-server`): only
+  `GET /metrics/prometheus` and the like, so that whoever scrapes them needs no
+  access to the API. `leader` has no other port.
+- *health* (`--health-listen` of `agent` and `leader-server`): only `GET /health`, over
+  plain HTTP and for everybody, for load balancers and Kubernetes.
+
 The endpoints for a running test are written once, in `netanvil_api::control`. Each
-server only says which test they are about (`trait Controls`), so they behave the
-same in both:
+server of a single test only says which one they are about (`trait Controls`), so they
+behave the same at a local test and at an agent:
 
 | Endpoint | Effect |
 |----------|--------|
 | `GET /metrics`, `GET /metrics/prometheus`, `GET /status` | The latest numbers, also when no test runs. The state of a test is `running` from the start, `draining` while it waits for its last requests, then `completed`. An agent that prepares a test shows `starting`, and one without a test an empty state |
 | `PUT /hold`, `DELETE /hold` | Hold the rate, and return to the controller. 0 pauses the load. `PUT /rate` is an older name of `PUT /hold` |
 | `GET /controller`, `PUT /controller` | Look at the rate controller, or change its parameters |
-| `PUT /targets`, `PUT /headers` | Replace all of them |
+| `PUT /targets`, `PUT /headers` | Replace all of them. 409 if the generators of the test would ignore new targets, which `RequestGenerator::target_changes` says before the test starts; 400 for headers if the protocol has none |
 | `PUT /signal` | Give the controller an external signal |
 | `POST /stop` | End the test |
 
@@ -1287,7 +1330,10 @@ This is also how long an agent goes on if its leader is gone: 10.5 seconds with 
 default interval, and after that it waits for outstanding requests until the drain
 timeout. A leader therefore does not leave at once when it is interrupted. It
 cancels the test, waits for the agents and prints the result, or stores it if it is
-a daemon. A second signal ends it without waiting, and the agents by their lease. A
+a daemon. A second signal ends the daemon without waiting, and the agents by their
+lease. `leader` first tells the agents not to wait for requests in flight any longer,
+and leaves 2 seconds later. Then it ends itself with the same signal, as `test` does,
+for the shell to see it. Nothing on that way waits for a reader of the log. A
 daemon that was killed also stops them when it is back, before its next test.
 
 **Changes of the rate.** A rate controller with a schedule says in how much time its
@@ -1502,9 +1548,11 @@ criterion that at least one request succeeded.
 
 A target that hangs must not pass for a fast one. So requests without an answer
 are failures, whether they timed out, were given up, or were still waiting when
-the drain timeout expired. They are also slower than any percentile. This is the
-rule that the rate controller uses, `Outcome::latency_evidence`: a percentile that
-lies among them has no value, and a criterion without a value is not met.
+the drain timeout expired. They are also slower than any that was answered. This is
+the rule that the rate controller uses, `Outcome::latency_evidence` and `Waited`:
+percentiles are about both together, so a criterion can see a higher one than the
+report shows. One that lies among the unanswered has no value, and a criterion
+without a value is not met.
 Requests that the target turned down only matter if more than half of all requests
 failed, as no latency limit is met then, and those that the client did not issue
 never do.

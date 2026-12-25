@@ -124,6 +124,7 @@ The following rate-mode flags are documented in full in
 
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core: _auto_, _unlimited_ or a number.
+	_0_ is the same as _auto_.
 	Requests beyond the limit are not sent. They count as failed and as slow
 	for *--require*, as earlier requests had no answer in time.
 	_auto_ allows for as many as the rate and *--timeout* can produce, between
@@ -149,17 +150,25 @@ The following rate-mode flags are documented in full in
 	  _dropped-requests_, _abandoned-requests_, _generator-errors_: numbers
 
 	Every request that was due and did not succeed has failed, also if it was
-	never sent. Latencies are those of successful requests. A request that got
-	no answer counts as slower than any of them: with 2% of these, there is no
-	_latency-p99_, and a criterion about it is not met.
+	never sent. Only successful requests have a latency, and a request that got
+	no answer counts as slower than any of them. Percentiles are about both
+	together. If 4% got no answer, _latency-p95_ is at the slow end of those
+	that did: it is higher than the 95th percentile of the report, which is only
+	about successful requests, and the verdict says so. With 6%, there is no
+	_latency-p95_, and a criterion about it is not met.
 
 	These have failed and count as slow:
 
 	- requests without an answer until *--timeout* or the end of the test
+	- requests that were given up because they waited too long for one of
+	  too few connections or sockets
 	- requests not sent at the limit of *--max-in-flight*
 	  (_dropped-requests_)
 
-	These have failed, but do not count as slow:
+	The report has their number as _not included_ in the latencies, JSON as
+	_unanswered_.
+
+	These have failed, but do not count as slow, nor for the percentages above:
 
 	- requests that the target turned down, with an error or by refusing the
 	  connection
@@ -213,7 +222,8 @@ Summary:
 	*TCP and UDP*: *--no-response*
 
 	*TCP*: *--mode*, *--framing*, *--delimiter*, *--request-size*,
-	*--response-size*, *--latency-us*, *--error-rate*
+	*--response-size*, *--max-response-bytes*, *--latency-us*,
+	*--error-rate*
 
 	*UDP*: *--udp-matching*, *--udp-max-sockets*, *--udp-loss-timeout*
 
@@ -244,6 +254,9 @@ protocol than that of the target, unless it is given with its default value.
 	until the drain timeout. A second *POST /stop* ends it at once. If the
 	test has already come to its end by itself, the first one has no effect.
 	While the test waits, all changes are refused with status 409.
+
+	*PUT /targets* is refused with status 409 as well if a plugin would ignore
+	new targets. The guide to plugins says when.
 
 *--certs* _DIR_
 	Directory with the certificates for the control API. The default is the one
@@ -284,6 +297,16 @@ protocol than that of the target, unless it is given with its default value.
 	Record per-tick controller decisions to a JSONL file (adaptive mode
 	only). See *netanvil-rate-control*(7). If it cannot be written
 	completely, the command ends with status 1.
+
+# SIGNALS
+
+When it is interrupted with Ctrl-C or SIGTERM, *test* sends no more requests, waits
+for outstanding ones until *--drain-timeout* and prints the result. If the load has
+already ended by itself, it only goes on waiting, and the result is as if it had not
+been interrupted. A second time, it stops waiting and prints the result. A third time,
+or 2 seconds after the second one, it exits at once and without a result. It also does
+so the first time if it has not started to send requests yet. A shell sees status 130 or
+143, see *netanvil-cli*(1).
 
 # EXIT STATUS
 

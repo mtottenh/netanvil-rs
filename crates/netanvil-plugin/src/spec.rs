@@ -11,13 +11,15 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::str::FromStr;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use netanvil_sampling::Sampler;
 use netanvil_types::{
-    target::{check_target, resolve_target, Targets},
+    kinds::TargetForm,
+    target::{check_target, resolve_target, OwnTargets, TargetChanges, Targets},
     DnsProtocolConfig, DnsQueryType, DnsRequestSpec, HttpRequestSpec, PluginLimits, Protocol,
     ProtocolSpec, RedisProtocolConfig, RedisRequestSpec, TcpProtocolConfig, TcpRequestSpec,
     UdpProtocolConfig, UdpRequestSpec, ValueDistribution,
@@ -29,7 +31,8 @@ use serde::de::DeserializeOwned;
 use crate::error::{PluginError, Result};
 use crate::types::PluginHttpRequestSpec;
 
-const RESPONSE_MAX_BYTES: usize = 65536;
+/// Larger than any datagram.
+const UDP_RESPONSE_MAX_BYTES: usize = 65536;
 
 /// Upper bound on remembered plugin-supplied host names, so that a script
 /// generating names cannot grow the cache without limit.
@@ -184,12 +187,21 @@ pub trait PluginSpec: ProtocolSpec + Sized + 'static {
     fn build(output: Self::Output, defaults: &mut Self::Defaults) -> Result<Self>;
 }
 
+/// Whether a script may define `update_targets`, also while it runs. If it does not
+/// even mention that name, it does not.
+pub fn mentions_update_targets(script: &str) -> bool {
+    script.contains("update_targets")
+}
+
 /// Everything a plugin generator needs besides its code. Cheap to clone, one
 /// clone per core.
 pub struct PluginSetup<S: PluginSpec> {
     targets: Targets,
     config: S::Config,
     limits: PluginLimits,
+    own_targets: Arc<OwnTargets>,
+    /// So that not every core does it.
+    has_warned: Arc<AtomicBool>,
 }
 
 impl<S: PluginSpec> Clone for PluginSetup<S> {
@@ -198,6 +210,8 @@ impl<S: PluginSpec> Clone for PluginSetup<S> {
             targets: self.targets.clone(),
             config: self.config.clone(),
             limits: self.limits,
+            own_targets: self.own_targets.clone(),
+            has_warned: self.has_warned.clone(),
         }
     }
 }
@@ -210,6 +224,8 @@ impl<S: PluginSpec> PluginSetup<S> {
                 .map_err(|e| PluginError::Init(e.to_string()))?,
             config,
             limits: PluginLimits::default(),
+            own_targets: Arc::default(),
+            has_warned: Arc::default(),
         })
     }
 
@@ -236,6 +252,8 @@ impl<S: PluginSpec> PluginSetup<S> {
 pub struct SpecBuilder<S: PluginSpec> {
     defaults: S::Defaults,
     request_bytes: usize,
+    own_targets: Arc<OwnTargets>,
+    has_warned: Arc<AtomicBool>,
 }
 
 impl<S: PluginSpec> SpecBuilder<S> {
@@ -245,10 +263,13 @@ impl<S: PluginSpec> SpecBuilder<S> {
             S::PROTOCOL,
             setup.targets.addrs().to_vec(),
             limits.call_timeout(),
+            setup.own_targets.clone(),
         );
         Self {
             defaults: S::defaults(setup.config, targets),
             request_bytes: limits.request_bytes(),
+            own_targets: setup.own_targets,
+            has_warned: setup.has_warned,
         }
     }
 
@@ -286,6 +307,33 @@ impl<S: PluginSpec> SpecBuilder<S> {
         Ok(output)
     }
 
+    /// To be called after new targets were delivered to a script that mentions
+    /// `update_targets`, with whether it had such a function. Whoever sent the
+    /// targets was told that it takes them.
+    pub fn note_delivery(&self, had_function: bool) {
+        if !had_function && !self.has_warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "the plugin did not notice the new targets: it mentions update_targets, but \
+                 has no global function of that name"
+            );
+        }
+    }
+
+    /// Whether new targets have an effect. `plugin_takes_them` is whether the
+    /// plugin may learn about them.
+    pub fn target_changes(&self, plugin_takes_them: bool) -> TargetChanges {
+        if plugin_takes_them {
+            return TargetChanges::Taken;
+        }
+        match S::PROTOCOL.facts().target_form {
+            TargetForm::Url => TargetChanges::Refused(
+                "new targets would have no effect: the plugin makes the URLs itself and has no \
+                 update_targets(targets)",
+            ),
+            TargetForm::Address => TargetChanges::ForRequestsWithout(self.own_targets.clone()),
+        }
+    }
+
     /// Switch to new targets. An empty list changes nothing.
     pub fn update_targets(&mut self, targets: &[SocketAddr]) {
         if !targets.is_empty() {
@@ -300,14 +348,21 @@ pub struct TargetPicker {
     targets: Vec<SocketAddr>,
     next: usize,
     names: NameCache,
+    own_targets: Arc<OwnTargets>,
 }
 
 impl TargetPicker {
-    fn new(protocol: Protocol, targets: Vec<SocketAddr>, lookup_timeout: Duration) -> Self {
+    fn new(
+        protocol: Protocol,
+        targets: Vec<SocketAddr>,
+        lookup_timeout: Duration,
+        own_targets: Arc<OwnTargets>,
+    ) -> Self {
         Self {
             targets,
             next: 0,
             names: NameCache::new(protocol, lookup_timeout, resolve_target),
+            own_targets,
         }
     }
 
@@ -317,6 +372,7 @@ impl TargetPicker {
     }
 
     fn pick(&mut self, own: Option<String>) -> Result<SocketAddr> {
+        self.own_targets.note(own.is_some());
         if let Some(own) = own {
             return match SocketAddr::from_str(&own) {
                 Ok(addr) if addr.port() != 0 => Ok(addr),
@@ -614,7 +670,7 @@ impl PluginSpec for TcpRequestSpec {
             payload,
             framing: config.framing.clone(),
             expect_response: config.expect_response,
-            response_max_bytes: RESPONSE_MAX_BYTES,
+            response_max_bytes: config.max_response_bytes,
             mode: config.mode,
             request_size,
             response_size: defaults.response_size.sample(&mut defaults.rng),
@@ -664,7 +720,7 @@ impl PluginSpec for UdpRequestSpec {
                 .payload
                 .map_or_else(|| defaults.payload.clone(), Bytes::from),
             expect_response: defaults.expect_response,
-            response_max_bytes: RESPONSE_MAX_BYTES,
+            response_max_bytes: UDP_RESPONSE_MAX_BYTES,
         })
     }
 }
@@ -844,6 +900,22 @@ mod tests {
     }
 
     #[test]
+    fn new_targets_have_an_effect_if_a_request_had_none_of_its_own() {
+        let check = |b: &SpecBuilder<UdpRequestSpec>| b.target_changes(false).check();
+        let mut b = builder::<UdpRequestSpec>(&["127.0.0.1:1"], Default::default());
+        assert!(check(&b).is_ok(), "nothing is known yet");
+        let own = encode(&(udp(b"x", None), Some("127.0.0.9:9")));
+        b.postcard(&own).unwrap();
+        assert!(check(&b).unwrap_err().contains("a target of their own"));
+        b.postcard(&encode(&udp(b"x", None))).unwrap();
+        assert!(check(&b).is_ok());
+
+        // It can change its own.
+        let b = builder::<UdpRequestSpec>(&["127.0.0.1:1"], Default::default());
+        assert!(b.target_changes(true).check().is_ok());
+    }
+
+    #[test]
     fn trailing_postcard_target_overrides_the_configured_ones() {
         let mut b = builder::<UdpRequestSpec>(&["127.0.0.1:1"], Default::default());
         let own = |t: Option<&str>| encode(&(udp(b"x", None), t));
@@ -888,6 +960,7 @@ mod tests {
             framing: netanvil_types::TcpFraming::LengthPrefixed { width: 2 },
             response_size: ValueDistribution::Fixed(77),
             expect_response: false,
+            max_response_bytes: 78,
             latency_us: Some(5),
             error_rate: Some(6),
             ..Default::default()
@@ -899,6 +972,7 @@ mod tests {
         assert_eq!(spec.framing, config.framing);
         assert_eq!((spec.request_size, spec.response_size), (9, 77));
         assert!(!spec.expect_response);
+        assert_eq!(spec.response_max_bytes, 78);
         assert_eq!((spec.latency_us, spec.error_rate), (Some(5), Some(6)));
         assert!(b.postcard(&tcp(70_000)).is_err());
 

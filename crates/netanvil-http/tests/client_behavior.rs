@@ -21,8 +21,8 @@ use netanvil_metrics::{CpuAffinityCounters, HealthCounters, TcpHealthCounters};
 use netanvil_topology::{affinity, pin_current_thread, Thread};
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ClientError, ConnectionPolicy, DnsMode, ExecutionError, HttpRequestSpec, HttpVersion, Protocol,
-    RequestExecutor, RequestTransformer,
+    ClientError, ConnectionPolicy, DnsMode, ExecutionError, ExecutionResult, HttpRequestSpec,
+    HttpVersion, Protocol, RequestExecutor, RequestTransformer,
 };
 
 fn capture_all(config: HttpConfig) -> HttpConfig {
@@ -671,8 +671,38 @@ fn connection_limit_survives_failures() {
     });
 }
 
+/// The second request gets the connection when it has a fifth of its time left,
+/// and all before needed far more.
 #[test]
 fn waiting_in_vain_for_a_connection_is_not_blamed_on_the_target() {
+    let server = slow_server(Arc::new(AtomicUsize::new(800)));
+    block_on(async {
+        let executor = HttpExecutor::with_config(HttpConfig {
+            max_connections: 1,
+            ..timeout(1000)
+        });
+        // It takes a few replies to know that they are slow.
+        for _ in 0..3 {
+            assert_ok(&send(&executor, get(server.url())).await);
+        }
+        let results = join_all((0..2).map(|_| send(&executor, get(server.url())))).await;
+        assert_ok(&results[0]);
+        assert!(matches!(
+            results[1].error,
+            Some(ExecutionError::Client(ClientError::PoolExhausted {
+                limit: 1
+            }))
+        ));
+        assert_eq!(results[1].bytes_sent, 0);
+        // It gave up at once and left the connection to others.
+        assert!(results[1].timing.total < Duration::from_millis(950));
+        assert_ok(&send(&executor, get(server.url())).await);
+    });
+    assert_eq!(server.accepted(), 1);
+}
+
+#[test]
+fn a_silent_server_is_only_to_blame_for_the_request_that_had_a_connection() {
     let server = hyper_server(None, |_| async {
         std::future::pending::<()>().await;
         unreachable!()
@@ -685,13 +715,109 @@ fn waiting_in_vain_for_a_connection_is_not_blamed_on_the_target() {
         let url = server.url("http");
         let results = join_all((0..2).map(|_| send(&executor, get(&url)))).await;
         assert!(matches!(results[0].error, Some(ExecutionError::Timeout)));
+        // The other may get the connection in its last moment.
         assert!(matches!(
             results[1].error,
             Some(ExecutionError::Client(ClientError::PoolExhausted {
                 limit: 1
             }))
         ));
-        assert_eq!(results[1].bytes_sent, 0);
+    });
+}
+
+/// Takes so many milliseconds for each answer.
+fn slow_server(delay: Arc<AtomicUsize>) -> RawServer {
+    raw_server(move |_, mut stream| {
+        while read_request(&stream).is_some() {
+            let delay = delay.load(Ordering::SeqCst) as u64;
+            std::thread::sleep(Duration::from_millis(delay));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        }
+    })
+}
+
+/// Everybody has waited, and the answers so far were fast. Still, it has to be
+/// noticed that the server needs more time now, and to be its fault if that is
+/// more than the timeout.
+#[test]
+fn a_server_that_becomes_slow_is_noticed_under_overload() {
+    let delay = Arc::new(AtomicUsize::new(20));
+    let server = slow_server(delay.clone());
+    block_on(async {
+        let executor = HttpExecutor::with_config(HttpConfig {
+            max_connections: 4,
+            ..timeout(400)
+        });
+        // 250 per second, for 8 seconds.
+        let requests = (0..2000).map(|i| {
+            let (executor, server) = (&executor, &server);
+            async move {
+                sleep_ms(i * 4).await;
+                send(executor, get(server.url())).await
+            }
+        });
+        // Up to 200 per second are possible, then 20, and then none.
+        let changes = async {
+            for (after, next) in [(2000, 200), (3000, 1000)] {
+                sleep_ms(after).await;
+                delay.store(next, Ordering::SeqCst);
+            }
+        };
+        let (results, ()) = futures_util::future::join(join_all(requests), changes).await;
+        // It may take some time to notice.
+        let answered = |from: usize, to: usize| {
+            let some = &results[250 * from..250 * to];
+            some.iter().filter(|r| r.error.is_none()).count()
+        };
+        let ok = [answered(0, 2), answered(4, 5), answered(6, 8)];
+        assert!(ok[0] >= 200 && ok[1] >= 10 && ok[2] == 0, "{ok:?}");
+        let last = results[1500..].iter();
+        let is_blamed = |r: &&ExecutionResult| r.error.as_ref().unwrap().is_timeout();
+        let blamed = last.filter(is_blamed).count();
+        // If all of them had the full time, 4 connections could carry 20.
+        assert!(blamed >= 10, "{blamed}");
+    });
+}
+
+/// More requests arrive than one connection can carry, so all of them have to
+/// wait. One that gets it too late for a reply must not use it up.
+#[test]
+fn a_connection_limit_that_is_too_low_leaves_the_connection_busy_with_answers() {
+    const REPLY_MS: u64 = 40;
+    const REQUESTS: u64 = 200;
+    let server = slow_server(Arc::new(AtomicUsize::new(REPLY_MS as usize)));
+    block_on(async {
+        let executor = HttpExecutor::with_config(HttpConfig {
+            max_connections: 1,
+            ..timeout(500)
+        });
+        let start = Instant::now();
+        let requests = (0..REQUESTS).map(|i| {
+            let (executor, server) = (&executor, &server);
+            async move {
+                sleep_ms(i * REPLY_MS / 2).await;
+                send(executor, get(server.url())).await
+            }
+        });
+        let results = join_all(requests).await;
+        let possible = start.elapsed().as_millis() as u64 / REPLY_MS;
+        let answered = results.iter().filter(|r| r.error.is_none()).count() as u64;
+        println!(
+            "{answered} of {possible}, {} connections",
+            server.accepted()
+        );
+        assert!(
+            answered > possible * 3 / 4,
+            "{answered} of {possible} possible replies"
+        );
+        // None of the others is blamed on the server, except for those that try
+        // whether it became slower.
+        let late = results.iter().filter(|r| {
+            let error = r.error.as_ref();
+            error.is_some_and(|e| !matches!(e, ExecutionError::Client(_)))
+        });
+        assert!(late.count() < 10);
+        assert!(server.accepted() < 10, "{}", server.accepted());
     });
 }
 

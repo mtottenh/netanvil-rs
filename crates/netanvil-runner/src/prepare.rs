@@ -14,14 +14,15 @@ use netanvil_http::{Capture, CaptureHeaders, HttpConfig, HttpExecutorFactory, Ob
 use netanvil_net::ConnectOptions;
 use netanvil_plugin::PluginSpec;
 use netanvil_types::kinds::is_encrypted;
-use netanvil_types::target::Targets;
+use netanvil_types::target::{TargetChanges, Targets};
 use netanvil_types::{
     ConnectionPolicy, EventLogOutput, NetAnvilError, PlannedLoad, Protocol, ProtocolConfig,
-    RequestExecutor, RequestGenerator, RequestTransformer, Result, TestConfig, TlsClientConfig,
+    RequestExecutor, RequestGenerator, RequestTransformer, Result, TcpProtocolConfig, TcpTestMode,
+    TestConfig, TlsClientConfig, ValueDistribution,
 };
 
 use crate::machine::Machine;
-use crate::plugin;
+use crate::plugin::{self, Generators};
 use crate::preflight;
 use crate::servers::Destinations;
 use crate::watch::Watch;
@@ -29,9 +30,16 @@ use crate::Hooks;
 
 type Start = Box<dyn FnOnce(Hooks, LayoutCallback) -> Result<TestResult> + Send>;
 
+/// The components of a test, whatever its protocol is.
+struct Assembled {
+    start: Start,
+    target_changes: TargetChanges,
+}
+
 /// A test that is ready to run.
 pub struct PreparedTest {
     start: Start,
+    target_changes: TargetChanges,
     /// What the machine may not be able to do.
     warnings: Vec<String>,
     machine: Machine,
@@ -44,6 +52,12 @@ impl PreparedTest {
     /// and will be part of the result.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    /// Whether the command to change the targets has an effect on this test. To be
+    /// checked before it is sent, because nobody answers it.
+    pub fn target_changes(&self) -> TargetChanges {
+        self.target_changes.clone()
     }
 
     /// Run the test, blocking until it completes.
@@ -97,8 +111,13 @@ pub fn prepare_on(
     let workers = workers(&config);
     let warnings = preflight::check(&config, workers, load, destinations.as_ref(), machine)?;
     warnings.iter().for_each(|w| tracing::warn!("{w}"));
+    let Assembled {
+        start,
+        target_changes,
+    } = assemble_for_protocol(machine, config)?;
     Ok(PreparedTest {
-        start: assemble_for_protocol(machine, config)?,
+        start,
+        target_changes,
         warnings,
         machine: machine.clone(),
         destinations,
@@ -111,12 +130,13 @@ fn socket_budget(machine: &Machine, config: &TestConfig) -> usize {
     netanvil_net::socket_budget(workers(config), ports)
 }
 
-fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start> {
+fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assembled> {
     let timeout = config.request_timeout();
     match config.protocol.clone() {
         None => prepare_http(config),
         Some(ProtocolConfig::Tcp(tcp)) => {
             let options = tcp.clone();
+            let no_replies = no_tcp_replies(&tcp);
             let native = move |targets| {
                 let mut generator = netanvil_tcp::SimpleTcpGenerator::new(
                     targets,
@@ -124,6 +144,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start>
                     tcp.framing.clone(),
                     tcp.expect_response,
                 )
+                .with_response_max_bytes(tcp.max_response_bytes)
                 .with_mode(tcp.mode)
                 .with_request_size_dist(tcp.request_size.clone())
                 .with_response_size_dist(tcp.response_size.clone());
@@ -147,13 +168,20 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start>
             prepare_socket(
                 config,
                 options,
+                no_replies,
                 native,
                 || netanvil_tcp::TcpNoopTransformer,
-                move || netanvil_tcp::TcpExecutor::with_config(executor_config.clone()),
+                move |keep_response_bodies| {
+                    netanvil_tcp::TcpExecutor::with_config(netanvil_tcp::TcpConfig {
+                        keep_response_bodies,
+                        ..executor_config.clone()
+                    })
+                },
             )
         }
         Some(ProtocolConfig::Udp(udp)) => {
             let options = udp.clone();
+            let no_replies = (!udp.expect_response).then(|| NO_RESPONSE.to_string());
             let executor_config = netanvil_udp::UdpConfig {
                 request_timeout: timeout,
                 matching: udp.matching,
@@ -166,6 +194,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start>
             prepare_socket(
                 config,
                 options,
+                no_replies,
                 move |targets| {
                     netanvil_udp::SimpleUdpGenerator::new(
                         targets,
@@ -174,7 +203,12 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start>
                     )
                 },
                 || netanvil_udp::UdpNoopTransformer,
-                move || netanvil_udp::UdpExecutor::with_config(executor_config.clone()),
+                move |keep_response_bodies| {
+                    netanvil_udp::UdpExecutor::with_config(netanvil_udp::UdpConfig {
+                        keep_response_bodies,
+                        ..executor_config.clone()
+                    })
+                },
             )
         }
         Some(ProtocolConfig::Dns(dns)) => {
@@ -187,6 +221,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start>
             prepare_socket(
                 config,
                 options,
+                None,
                 move |targets| {
                     netanvil_dns::SimpleDnsGenerator::new(
                         targets,
@@ -196,7 +231,12 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start>
                     )
                 },
                 || netanvil_dns::DnsNoopTransformer,
-                move || netanvil_dns::DnsExecutor::with_config(executor_config.clone()),
+                move |keep_response_bodies| {
+                    netanvil_dns::DnsExecutor::with_config(netanvil_dns::DnsConfig {
+                        keep_response_bodies,
+                        ..executor_config.clone()
+                    })
+                },
             )
         }
         Some(ProtocolConfig::Redis(redis)) => {
@@ -215,6 +255,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start>
             prepare_socket(
                 config,
                 options,
+                None,
                 move |targets| {
                     netanvil_redis::SimpleRedisGenerator::new(
                         targets,
@@ -223,8 +264,29 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Start>
                     )
                 },
                 || netanvil_redis::RedisNoopTransformer,
-                move || netanvil_redis::RedisExecutor::with_config(executor_config.clone()),
+                move |keep_response_bodies| {
+                    netanvil_redis::RedisExecutor::with_config(netanvil_redis::RedisConfig {
+                        keep_response_bodies,
+                        ..executor_config.clone()
+                    })
+                },
             )
+        }
+    }
+}
+
+const NO_RESPONSE: &str = "nothing waits for them (--no-response)";
+
+/// Why a TCP test never gets a reply as a whole.
+fn no_tcp_replies(tcp: &TcpProtocolConfig) -> Option<String> {
+    match tcp.mode {
+        TcpTestMode::Echo => (!tcp.expect_response).then(|| NO_RESPONSE.into()),
+        TcpTestMode::RR | TcpTestMode::CRR => {
+            let empty = matches!(tcp.response_size, ValueDistribution::Fixed(0));
+            empty.then(|| "they have none with a response size of 0".into())
+        }
+        mode @ (TcpTestMode::Sink | TcpTestMode::Source | TcpTestMode::Bidir) => {
+            Some(format!("there are no single responses in {mode} mode"))
         }
     }
 }
@@ -253,29 +315,45 @@ fn connect_options(config: &TestConfig) -> ConnectOptions {
 
 /// Assemble a TCP, UDP, DNS or Redis test. `options` are the defaults for
 /// what a plugin leaves out; without a plugin, `native` makes the generator.
+/// The argument of `executor` is whether a plugin needs the bodies of responses.
+/// `no_replies` is the reason if there can never be any.
 fn prepare_socket<S, G, T, E>(
     config: TestConfig,
     options: S::Config,
+    no_replies: Option<String>,
     native: impl Fn(Vec<std::net::SocketAddr>) -> G + Send + Sync + 'static,
     transformer: impl Fn() -> T + Send + Sync + 'static,
-    executor: impl Fn() -> E + Send + Sync + 'static,
-) -> Result<Start>
+    executor: impl Fn(bool) -> E + Send + Sync + 'static,
+) -> Result<Assembled>
 where
     S: PluginSpec,
     G: RequestGenerator<Spec = S> + 'static,
     T: RequestTransformer<Spec = S> + 'static,
     E: RequestExecutor<Spec = S> + 'static,
 {
-    let generators: GenericGeneratorFactory<S> = match &config.plugin {
-        Some(plugin) => plugin::factory::<S>(plugin, &config.targets, options)?.factory,
+    let mut keep_bodies = false;
+    let generators = match &config.plugin {
+        Some(plugin) => {
+            let generators = plugin::factory::<S>(plugin, &config.targets, options)?;
+            keep_bodies = generators.wants_response_bodies;
+            if let (true, Some(why)) = (keep_bodies, no_replies) {
+                return Err(invalid(format!(
+                    "the plugin asks for the bodies of responses, but {why}; \
+                     remove 'body' from response_config()"
+                )));
+            }
+            generators
+        }
         None => {
             let targets = Targets::resolve(config.targets.clone(), S::PROTOCOL)?;
-            Box::new(move |_| Box::new(native(targets.addrs().to_vec())))
+            Generators::native(Box::new(move |_| {
+                Box::new(native(targets.addrs().to_vec()))
+            }))
         }
     };
     assemble(
         config,
-        move |_| executor(),
+        move |_| executor(keep_bodies),
         generators,
         Box::new(move |_| Box::new(transformer())),
     )
@@ -292,18 +370,17 @@ fn tls_settings(config: &TestConfig) -> TlsClientConfig {
     tls
 }
 
-fn prepare_http(config: TestConfig) -> Result<Start> {
+fn prepare_http(config: TestConfig) -> Result<Assembled> {
     let mut capture = capture_for_metrics(&config);
     let generators = match &config.plugin {
         Some(plugin) => {
             let generators = plugin::http_factory(plugin, &config.targets)?;
-            if generators.wants_responses {
-                capture = Capture {
-                    headers: CaptureHeaders::All,
-                    body: true,
-                };
-            }
-            generators.factory
+            capture_for_plugin(
+                &mut capture,
+                generators.wants_responses,
+                generators.wants_response_bodies,
+            );
+            generators
         }
         None => {
             let method = config
@@ -311,7 +388,8 @@ fn prepare_http(config: TestConfig) -> Result<Start> {
                 .parse()
                 .map_err(|_| invalid(format!("invalid HTTP method '{}'", config.method)))?;
             let body = config.body.as_ref().map(|body| body.0.clone().into());
-            netanvil_http::generator_factory(config.targets.clone(), method, body)
+            let targets = config.targets.clone();
+            Generators::native(netanvil_http::generator_factory(targets, method, body))
         }
     };
     let transformers = netanvil_http::transformer_factory(config.headers.clone());
@@ -372,15 +450,23 @@ fn capture_for_metrics(config: &TestConfig) -> Capture {
     }
 }
 
+/// Add what a plugin looks at. Bodies cost a copy, so only if it asks for them.
+fn capture_for_plugin(capture: &mut Capture, wants_responses: bool, wants_bodies: bool) {
+    if wants_responses {
+        capture.headers = CaptureHeaders::All;
+    }
+    capture.body |= wants_bodies;
+}
+
 const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
 
 /// The last step, common to every protocol.
 fn assemble<E, F>(
     config: TestConfig,
     executor: F,
-    generators: GenericGeneratorFactory<E::Spec>,
+    generators: Generators<GenericGeneratorFactory<E::Spec>>,
     transformers: GenericTransformerFactory<E::Spec>,
-) -> Result<Start>
+) -> Result<Assembled>
 where
     E: RequestExecutor + 'static,
     F: Fn(Option<HealthCounters>) -> E + Send + Sync + 'static,
@@ -390,7 +476,12 @@ where
         prepare_log_dir(&log.output_dir)?;
     }
 
-    Ok(Box::new(move |hooks, on_layout| {
+    let Generators {
+        factory: generators,
+        target_changes,
+        ..
+    } = generators;
+    let start: Start = Box::new(move |hooks, on_layout| {
         let threshold = config.error_status_threshold;
         let log = config.event_log.clone();
         let mut builder = GenericTestBuilder::new(config, executor, generators, transformers)
@@ -399,7 +490,10 @@ where
             builder = builder.on_progress(callback);
         }
         if let Some(commands) = hooks.commands {
-            builder = builder.external_commands(commands);
+            builder = match hooks.only_stops {
+                true => builder.stop_commands(commands),
+                false => builder.external_commands(commands),
+            };
         }
         if let Some(source) = hooks.pushed_signals {
             builder = builder.pushed_signal_source(source);
@@ -427,7 +521,11 @@ where
             builder = builder.on_drain(callback);
         }
         builder.run()
-    }))
+    });
+    Ok(Assembled {
+        start,
+        target_changes,
+    })
 }
 
 /// Create the directory of the event log, which must not have one yet.
@@ -481,6 +579,19 @@ fn invalid(message: impl Into<String>) -> NetAnvilError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bodies_are_only_kept_for_those_who_need_them() {
+        for (md5, asks) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut capture = capture_for_metrics(&TestConfig {
+                md5_check_enabled: md5,
+                ..Default::default()
+            });
+            capture_for_plugin(&mut capture, true, asks);
+            assert_eq!(capture.body, md5 || asks);
+            assert!(matches!(capture.headers, CaptureHeaders::All));
+        }
+    }
 
     #[test]
     fn policies_that_open_a_connection_per_request_do_full_handshakes() {

@@ -8,6 +8,8 @@
 //! A test can contain credentials for its target, in headers for example. So the
 //! files are only for the user who runs the leader.
 
+use std::cmp::Reverse;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -15,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use netanvil_metrics::histogram::quantile_ns;
 use netanvil_proto::cluster::random_id;
+use netanvil_serve::{Name, Who};
 use netanvil_types::{
     ClientSignal, Criterion, HeaderCounts, LossRange, Measured, PacketCounterDeltas,
     SaturationAssessment, Verdict,
@@ -22,7 +25,7 @@ use netanvil_types::{
 use serde::{Deserialize, Serialize};
 
 use crate::coordinator::{DistributedTestResult, NodeOutcome, NodeStatus};
-use crate::test_info::{TestId, TestInfo, TestSpec, TestStatus};
+use crate::test_info::{plugin_sha256, TestId, TestInfo, TestSpec, TestStatus};
 
 /// A complete test entry stored on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,7 +120,14 @@ pub struct StoredTestResult {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StoredNodeResult {
+    /// What the agent calls itself.
     pub node_id: String,
+    /// Where the leader has reached it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
+    /// The name in the certificate that it has shown there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<Name>,
     /// `completed`, `failed` or `lost`.
     #[serde(default)]
     pub status: String,
@@ -228,6 +238,8 @@ impl StoredNodeResult {
         let response = |q| ms(quantile_ns(&r.histograms.response_time, q));
         Self {
             node_id: node.id.0.clone(),
+            addr: Some(node.addr.clone()),
+            certificate: node.certificate.clone(),
             status: match node.status {
                 NodeStatus::Completed => "completed",
                 NodeStatus::Failed => "failed",
@@ -387,6 +399,11 @@ impl ResultStore {
         self.index.iter().map(|(_, info)| info.clone()).collect()
     }
 
+    pub fn info(&self, id: &TestId) -> Option<&TestInfo> {
+        let mut all = self.index.iter().map(|(_, info)| info);
+        all.find(|i| i.id == *id)
+    }
+
     /// A number for the next test.
     pub fn next_number(&self) -> u64 {
         self.index.iter().map(|(n, _)| n + 1).max().unwrap_or(1)
@@ -424,7 +441,7 @@ impl ResultStore {
     /// Load a single test entry by ID.
     pub fn load_entry(&self, id: &TestId) -> Option<StoredTestEntry> {
         // An ID comes from a client. Only a known one may become a path.
-        self.index.iter().find(|(_, i)| i.id == *id)?;
+        self.info(id)?;
         read_entry(&self.entry_path(id))
             .map_err(|e| tracing::error!("cannot read the stored test {id}: {e}"))
             .ok()
@@ -434,24 +451,50 @@ impl ResultStore {
         self.dir.join(format!("{}.json", id.0))
     }
 
-    /// Remove the oldest finished tests in excess of the maximum.
+    /// Remove the finished tests in excess of the maximum.
     fn prune(&mut self) {
-        let finished = self.index.iter().filter(|(_, i)| i.status.is_final());
-        let excess = finished.count().saturating_sub(self.max_results);
-        let old: Vec<TestId> = self
-            .index
-            .iter()
-            .filter(|(_, i)| i.status.is_final())
-            .take(excess)
-            .map(|(_, i)| i.id.clone())
-            .collect();
-        for id in old {
-            if let Err(e) = fs::remove_file(self.entry_path(&id)) {
+        let finished = self.index.iter().map(|(_, info)| info);
+        let old = in_excess(finished.filter(|i| i.status.is_final()), self.max_results);
+        for id in &old {
+            if let Err(e) = fs::remove_file(self.entry_path(id)) {
                 tracing::warn!("cannot remove the old test {id}: {e}");
             }
-            self.index.retain(|(_, i)| i.id != id);
+        }
+        self.index.retain(|(_, info)| !old.contains(&info.id));
+    }
+}
+
+/// Which of these finished tests, in the order of submission, have to go so that `max`
+/// are left. It is always the oldest one of whoever has the most, so many tests of one
+/// person do not push out the results of those who have fewer. Those without an owner
+/// count as those of one more person.
+pub(crate) fn in_excess<'a>(
+    finished: impl Iterator<Item = &'a TestInfo>,
+    max: usize,
+) -> HashSet<TestId> {
+    let mut finished: Vec<_> = finished.collect();
+    // One that has run for a day was submitted long before those that were cancelled
+    // meanwhile, but its result is the latest.
+    finished.sort_by(|a, b| a.completed_at.cmp(&b.completed_at));
+    let mut owners: Vec<(Option<&Who>, VecDeque<usize>)> = Vec::new();
+    for (age, info) in finished.iter().enumerate() {
+        let owner = info.submitted_by.as_ref();
+        let is_theirs = |other: Option<&Who>| match (owner, other) {
+            (Some(owner), Some(other)) => owner.is(other),
+            (owner, other) => owner.is_none() && other.is_none(),
+        };
+        match owners.iter_mut().find(|(other, _)| is_theirs(*other)) {
+            Some((_, tests)) => tests.push_back(age),
+            None => owners.push((owner, [age].into())),
         }
     }
+    let next = |_| {
+        let all = owners.iter_mut().map(|(_, tests)| tests);
+        // Of two with the same number, the one with the older test.
+        let most = all.max_by_key(|tests| (tests.len(), Reverse(tests.front().copied())))?;
+        Some(finished[most.pop_front()?].id.clone())
+    };
+    (max..finished.len()).filter_map(next).collect()
 }
 
 /// Read the leader's ID, or make one up when the directory is new.
@@ -526,7 +569,12 @@ fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
             constraint.remove("tracking_gain");
         }
     }
-    Ok(serde_json::from_value(entry)?)
+    let mut entry: StoredTestEntry = serde_json::from_value(entry)?;
+    // They did not store this one.
+    if entry.info.plugin_sha256.is_none() {
+        entry.info.plugin_sha256 = plugin_sha256(&entry.spec);
+    }
+    Ok(entry)
 }
 
 fn write_entry(path: &Path, entry: &StoredTestEntry) -> std::io::Result<()> {
@@ -563,21 +611,15 @@ fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn make_info(id: &str, status: TestStatus) -> TestInfo {
         TestInfo {
-            id: TestId(id.into()),
             status,
             // For all from the same second.
             created_at: "2026-01-02T03:04:05Z".into(),
-            started_at: None,
-            completed_at: None,
-            config_summary: "test".into(),
-            error: None,
-            invalid: false,
-            not_stored: None,
+            ..TestInfo::queued(TestId(id.into()), "test".into())
         }
     }
 
@@ -624,6 +666,7 @@ mod tests {
         NodeOutcome {
             id: netanvil_types::NodeId("a".into()),
             addr: String::new(),
+            certificate: None,
             status: NodeStatus::Completed,
             error: None,
             warnings: Vec::new(),
@@ -638,7 +681,8 @@ mod tests {
         }
     }
 
-    fn distributed() -> DistributedTestResult {
+    /// Some result of a test.
+    pub fn distributed() -> DistributedTestResult {
         let mut histograms = netanvil_metrics::LatencyHistograms::default();
         let (response, service) = (&mut histograms.response_time, &mut histograms.service_time);
         response.record_n(20_000_000, 90).unwrap();
@@ -822,6 +866,76 @@ mod tests {
         assert_eq!(ids(&store), ["t-0", "t-3", "t-4"]);
         assert!(!dir.path().join("t-1.json").exists());
         assert_eq!(ids(&ResultStore::open(dir.path(), 2).unwrap()), ids(&store));
+    }
+
+    fn who(name: &str) -> Who {
+        Who {
+            name: name.parse().unwrap(),
+            serial: "01".parse().unwrap(),
+        }
+    }
+
+    /// A test of somebody, or of nobody (`-`), that has ended at this second.
+    fn finished(number: usize, owner: &str, second: usize) -> StoredTestEntry {
+        let mut entry = entry(number as u64, TestStatus::Cancelled);
+        entry.info.submitted_by = (owner != "-").then(|| who(owner));
+        entry.info.completed_at = Some(format!("2026-01-02T03:04:{second:02}Z"));
+        entry
+    }
+
+    #[test]
+    fn whoever_has_the_most_results_loses_the_oldest_one() {
+        for (owners, max, expected) in [
+            ("ann ann ann", 3, ""),
+            ("ann ann ann", 0, "t-0 t-1 t-2"),
+            ("", 1, ""),
+            // Many of one do nothing to others, whenever they come.
+            ("olga ci ci ci ci ci", 3, "t-1 t-2 t-3"),
+            ("ci ci ci ci olga ci", 3, "t-0 t-1 t-2"),
+            // With the same number, the oldest one of all.
+            ("ann bob ann bob", 3, "t-0"),
+            ("ann bob ann bob", 2, "t-0 t-1"),
+            ("ann bob bob ann", 3, "t-0"),
+            ("ann bob bob ann", 1, "t-0 t-1 t-2"),
+            // Nobody is somebody, too.
+            ("- - - ann", 3, "t-0"),
+            ("ann - - -", 3, "t-1"),
+            ("- ann ann ann", 2, "t-1 t-2"),
+            ("ann - bob", 2, "t-0"),
+        ] {
+            let all = owners.split_whitespace().enumerate();
+            let all: Vec<_> = all.map(|(i, owner)| finished(i, owner, i).info).collect();
+            let gone = in_excess(all.iter(), max);
+            let mut gone: Vec<_> = gone.iter().map(|id| id.0.as_str()).collect();
+            gone.sort();
+            assert_eq!(gone.join(" "), expected, "{owners}, {max}");
+        }
+    }
+
+    /// A new certificate makes no new person.
+    #[test]
+    fn the_name_says_whose_results_they_are() {
+        let mut all = [0, 1, 2].map(|i| finished(i, "ann", i).info);
+        all[0].submitted_by = Some(who("olga"));
+        all[2].submitted_by.as_mut().unwrap().serial = "02".parse().unwrap();
+        assert_eq!(in_excess(all.iter(), 2), [all[1].id.clone()].into());
+    }
+
+    /// Whoever cancels others while it runs does not lose what it has found.
+    #[test]
+    fn the_latest_result_is_that_of_the_test_that_ended_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 2).unwrap();
+        let mut long = finished(0, "ann", 0);
+        long.info.status = TestStatus::Running;
+        store.save(&long).unwrap();
+        for i in 1..5 {
+            store.save(&finished(i, "ann", i)).unwrap();
+        }
+        store.save(&finished(0, "ann", 5)).unwrap();
+        assert_eq!(ids(&store), ["t-0", "t-4"]);
+        let files = [0, 1, 2, 3, 4].map(|i| dir.path().join(format!("t-{i}.json")).exists());
+        assert_eq!(files, [true, false, false, false, true]);
     }
 
     #[test]

@@ -1459,34 +1459,26 @@ fn a_ca_is_only_trusted_after_a_clear_yes() {
     assert!(trusts("two"));
 }
 
-/// No service would accept the others.
 #[test]
-fn only_those_whom_services_know_get_certificates() {
+fn everybody_can_get_a_certificate() {
     use Kind::*;
     let user = User::new();
     user.succeed("init --cluster --certs cluster");
-    let before = user.contents();
     for kind in Kind::ALL {
-        let is_known = !matches!(kind, Viewer | Submitter);
         let (address, name) = match kind {
             Agent | Server => ("a.example", ""),
             _ => ("", "--name a"),
         };
-        for args in [
-            format!("request {address} --as {kind} --certs {kind}"),
-            format!("sign {kind}/{kind}.csr --as {kind} {name} --yes --certs cluster"),
-        ] {
-            if is_known {
-                user.succeed(&args);
-                continue;
-            }
-            let error = user.fail(&args, 2);
-            let known = "agent, server, leader, operator, signal, metrics";
-            assert!(error.contains(known), "{error}");
-        }
-        assert_eq!(user.path(kind.as_str()).exists(), is_known, "{kind}");
+        user.succeed(&format!("request {address} --as {kind} --certs {kind}"));
+        user.succeed(&format!(
+            "sign {kind}/{kind}.csr --as {kind} {name} --yes --certs cluster"
+        ));
     }
-    assert!(user.contents().len() > before.len());
+    let error = user.fail("request --as admin --certs admin", 2);
+    let known: Vec<_> = Kind::ALL.iter().map(|kind| kind.as_str()).collect();
+    assert!(error.contains(&known.join(", ")), "{error}");
+    assert!(!user.path("admin").exists());
+    // Whoever tries everything on one machine needs no others.
     user.succeed("init");
     for kind in Kind::ALL {
         let made = user.path(&format!(".config/netanvil/{kind}.crt")).exists();

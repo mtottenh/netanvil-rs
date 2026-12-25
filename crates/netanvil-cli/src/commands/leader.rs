@@ -83,7 +83,7 @@ pub fn run(
     interrupts.test_starts(move |_: Nth| {
         // It counts itself how often it is called.
         !matches!(
-            cancelled_queue.cancel(&cancelled_id),
+            cancelled_queue.cancel_own(&cancelled_id),
             CancelResult::OnlyWaiting
         )
     });

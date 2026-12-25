@@ -1,23 +1,24 @@
 //! How the leader reaches its agents.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::future::Future;
 use std::io;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use netanvil_proto::cluster::{
     NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest,
     StartRequest, StopRequest, TestOutcome, TestReport, TestRequest,
 };
-use netanvil_serve::{Credentials, MAX_BODY_BYTES};
+use netanvil_serve::{timestamp, Credentials, Mark, Name, MAX_BODY_BYTES};
 use netanvil_types::text::printable;
 use reqwest::header::CONTENT_TYPE;
+use reqwest::tls::TlsInfo;
 use rustls::pki_types::UnixTime;
 use rustls::{AlertDescription, CertificateError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-
-use crate::test_info::format_timestamp;
 
 /// Largest accepted answer. The longest are reports, usually with less than
 /// 100 KB.
@@ -42,6 +43,13 @@ pub enum NodeError {
 /// Implementations need no timeouts: the caller drops a future that takes too
 /// long.
 pub trait NodeClient {
+    /// The name in the certificate of the agent there, once it has answered. All
+    /// later answers come from the same one. The certificate can have none, see
+    /// `netanvil-cli-certs(1)`.
+    fn certificate(&self, _addr: &str) -> Option<Name> {
+        None
+    }
+
     fn describe(&self, addr: &str) -> impl Future<Output = Result<NodeDescription, NodeError>>;
     fn prepare(
         &self,
@@ -75,11 +83,14 @@ pub trait NodeClient {
     ) -> impl Future<Output = Result<TestOutcome, NodeError>>;
 }
 
-/// Agents reached over HTTPS, with certificates on both sides.
+/// Agents reached over HTTPS, with certificates on both sides. Made for one test:
+/// an answer from another agent than the first one at an address is an error.
 pub struct HttpNodeClient {
     client: reqwest::Client,
     /// When the certificate of the leader ends.
     until: SystemTime,
+    /// The name in the certificate that each address has shown.
+    names: Mutex<HashMap<String, Option<Name>>>,
 }
 
 impl HttpNodeClient {
@@ -92,11 +103,13 @@ impl HttpNodeClient {
             .no_proxy()
             // Nor do they send the leader anywhere else.
             .redirect(reqwest::redirect::Policy::none())
+            .tls_info(true)
             .build()
             .map_err(|e| format!("cannot set up the client for agents: {}", chain(&e)))?;
         Ok(Self {
             client,
             until: credentials.until,
+            names: Mutex::default(),
         })
     }
 
@@ -107,7 +120,8 @@ impl HttpNodeClient {
         request: &impl Serialize,
     ) -> Result<T, NodeError> {
         let url = format!("https://{addr}/cluster/{command}");
-        self.answer(self.client.post(url).json(request)).await
+        let request = self.client.post(url).json(request);
+        self.answer(addr, request).await
     }
 
     async fn order(
@@ -122,19 +136,25 @@ impl HttpNodeClient {
 
     async fn answer<T: DeserializeOwned>(
         &self,
+        addr: &str,
         request: reqwest::RequestBuilder,
     ) -> Result<T, NodeError> {
-        serde_json::from_slice(&self.body(request).await?)
+        serde_json::from_slice(&self.body(addr, request).await?)
             .map_err(|e| NodeError::NoAnswer(format!("cannot understand the answer: {e}")))
     }
 
-    /// The body of a successful answer.
-    async fn body(&self, request: reqwest::RequestBuilder) -> Result<Vec<u8>, NodeError> {
+    /// The body of a successful answer from the agent there.
+    async fn body(
+        &self,
+        addr: &str,
+        request: reqwest::RequestBuilder,
+    ) -> Result<Vec<u8>, NodeError> {
         let send = async || {
             let request = request.try_clone().expect("its body is not a stream");
             request.send().await
         };
         let mut response = until_sent(send).await.map_err(|e| self.no_answer(&e))?;
+        self.check_name(addr, &response)?;
         let status = response.status();
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| self.no_answer(&e))? {
@@ -159,6 +179,33 @@ impl HttpNodeClient {
                     Err(_) => format!("HTTP status {status}"),
                 },
             )),
+        }
+    }
+
+    /// Whether this comes from the agent that has answered first. What an agent says
+    /// about itself proves nothing, but its certificate was checked.
+    fn check_name(&self, addr: &str, answer: &reqwest::Response) -> Result<(), NodeError> {
+        let info = answer.extensions().get::<TlsInfo>();
+        let certificate = info.and_then(TlsInfo::peer_certificate);
+        let Some(Ok(mark)) = certificate.map(Mark::read) else {
+            let why = "nobody can read its certificate";
+            return Err(NodeError::NoAnswer(why.into()));
+        };
+        let name = mark.map(|mark| mark.name);
+        let mut names = self.names.lock().unwrap();
+        let known = names.entry(addr.into()).or_default();
+        match &known {
+            Some(first) if name.as_ref() != Some(first) => {
+                let other = name.map_or("nobody".into(), |name| name.to_string());
+                Err(NodeError::NoAnswer(format!(
+                    "this answer comes from an agent with the certificate of {other}, but the \
+                     test has begun with the one of {first}"
+                )))
+            }
+            _ => {
+                *known = name;
+                Ok(())
+            }
         }
     }
 
@@ -255,7 +302,7 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
                            On each of the two machines, 'netanvil-cli certs list' shows which CA \
                            that is, and names what it has not signed";
     const RENEW: &str = "for the next one, on its machine: netanvil-cli certs renew";
-    let utc = |time: UnixTime| format_timestamp(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
+    let utc = |time: UnixTime| timestamp(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
     Some(match error {
         InvalidMessage(rustls::InvalidMessage::InvalidContentType) => {
             "it does not use TLS, so it is something else, or an agent of an older release".into()
@@ -282,13 +329,13 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
         // Whatever is wrong with the dates.
         AlertReceived(AlertDescription::CertificateExpired) if now >= until => format!(
             "the certificate of this leader was valid until {}: {RENEW} leader",
-            format_timestamp(until)
+            timestamp(until)
         ),
         AlertReceived(AlertDescription::CertificateExpired) => format!(
             "by its clock, the certificate of this leader is not valid now. Here it is {}, and \
              the certificate is valid until {}: check the clock of that machine",
-            format_timestamp(now),
-            format_timestamp(until)
+            timestamp(now),
+            timestamp(until)
         ),
         // From `netanvil-certs`, about the address and the kind.
         Other(why) => why.to_string(),
@@ -297,9 +344,13 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
 }
 
 impl NodeClient for HttpNodeClient {
+    fn certificate(&self, addr: &str) -> Option<Name> {
+        self.names.lock().unwrap().get(addr).cloned()?
+    }
+
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
         let url = format!("https://{addr}/info");
-        let body = self.body(self.client.get(url)).await?;
+        let body = self.body(addr, self.client.get(url)).await?;
         NodeDescription::read(&body).map_err(NodeError::NoAnswer)
     }
 
@@ -319,7 +370,7 @@ impl NodeClient for HttpNodeClient {
         let url = format!("https://{addr}/cluster/prepare");
         let request = self.client.post(url);
         let request = request.header(CONTENT_TYPE, "application/json");
-        let _: serde_json::Value = self.answer(request.body(body)).await?;
+        let _: serde_json::Value = self.answer(addr, request.body(body)).await?;
         Ok(())
     }
 

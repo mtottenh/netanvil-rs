@@ -44,17 +44,22 @@ fn short(name: &str) -> String {
     name.strip_prefix(PREFIX).unwrap_or(name).into()
 }
 
+/// What cargo knows about the workspace.
+fn metadata() -> serde_json::Value {
+    let cargo = std::env::var_os("CARGO").unwrap_or("cargo".into());
+    let output = Command::new(cargo)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(root())
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "cargo metadata: {error}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
 impl Workspace {
     fn load() -> Self {
-        let cargo = std::env::var_os("CARGO").unwrap_or("cargo".into());
-        let output = Command::new(cargo)
-            .args(["metadata", "--no-deps", "--format-version", "1"])
-            .current_dir(root())
-            .output()
-            .unwrap();
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "cargo metadata: {error}");
-        Self::from_metadata(&serde_json::from_slice(&output.stdout).unwrap())
+        Self::from_metadata(&metadata())
     }
 
     fn from_metadata(metadata: &serde_json::Value) -> Self {
@@ -325,6 +330,72 @@ fn claude_md_names_all_crates_and_no_others() {
     let members = Workspace::load().members();
     let found = compare_members(&members, &named, "the list of crates");
     assert_none(&found, "CLAUDE.md");
+}
+
+/// Every place that builds helpers for tests into something else than tests.
+fn testing_outside_of_tests(metadata: &serde_json::Value) -> Vec<String> {
+    let is_testing = |feature: &&serde_json::Value| {
+        let feature = feature.as_str().unwrap();
+        feature.rsplit('/').next() == Some("testing")
+    };
+    let mut found = Vec::new();
+    for package in metadata["packages"].as_array().unwrap() {
+        let of = package["name"].as_str().unwrap();
+        for dependency in package["dependencies"].as_array().unwrap() {
+            let mut features = dependency["features"].as_array().unwrap().iter();
+            if dependency["kind"] != "dev" && features.any(|f| is_testing(&f)) {
+                let name = dependency["name"].as_str().unwrap();
+                found.push(format!("{of} always uses `testing` of {name}"));
+            }
+        }
+        for (name, features) in package["features"].as_object().unwrap() {
+            let mut features = features.as_array().unwrap().iter();
+            if name != "testing" && features.any(|f| is_testing(&f)) {
+                found.push(format!("the feature `{name}` of {of} includes `testing`"));
+            }
+        }
+    }
+    found
+}
+
+/// With the feature `testing`, a crate has helpers that nobody else may have: such as
+/// one that makes somebody up who has shown no certificate.
+#[test]
+fn only_tests_have_the_helpers_for_tests() {
+    let found = testing_outside_of_tests(&metadata());
+    assert_none(&found, "`testing`");
+
+    let workspace = |kind: serde_json::Value, dependency: &str, features: serde_json::Value| {
+        let dependency = serde_json::json!({
+            "name": "b", "kind": kind, "features": [dependency],
+        });
+        serde_json::json!({ "packages": [
+            { "name": "a", "dependencies": [dependency], "features": features },
+        ]})
+    };
+    let (none, null) = (serde_json::json!({}), serde_json::json!(null));
+    let of_tests = serde_json::json!({ "testing": ["b/testing"] });
+    let of_all = |feature: &str| serde_json::json!({ "default": [feature] });
+    let by_default = ["the feature `default` of a includes `testing`"];
+    for (metadata, expected) in [
+        (workspace("dev".into(), "testing", of_tests), &[][..]),
+        (workspace(null.clone(), "client", none.clone()), &[]),
+        (
+            workspace(null.clone(), "testing", none.clone()),
+            &["a always uses `testing` of b"],
+        ),
+        (
+            workspace("build".into(), "testing", none),
+            &["a always uses `testing` of b"],
+        ),
+        (
+            workspace(null.clone(), "client", of_all("testing")),
+            &by_default,
+        ),
+        (workspace(null, "client", of_all("b?/testing")), &by_default),
+    ] {
+        assert_eq!(testing_outside_of_tests(&metadata), expected);
+    }
 }
 
 /// The comparison itself, with a workspace of two crates.

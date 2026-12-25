@@ -33,6 +33,9 @@ pub struct ConnectionWait {
     /// Those of the target, once they are of interest.
     replies: RefCell<Option<Rc<ReplyTimes>>>,
     has_connection: Cell<bool>,
+    /// Whether it was sent after a wait because the time that was left should be
+    /// enough for a reply, and not because too little was known.
+    had_enough_time: Cell<bool>,
     probe: RefCell<Option<Probe>>,
 }
 
@@ -75,6 +78,7 @@ impl ConnectionWait {
             queue: Cell::new(None),
             replies: RefCell::default(),
             has_connection: Cell::new(false),
+            had_enough_time: Cell::new(false),
             probe: RefCell::default(),
         }
     }
@@ -120,7 +124,9 @@ impl ConnectionWait {
         self.left_at(now);
         let timeout = self.timeout.get();
         let waited = now - self.start;
-        if timeout.saturating_sub(waited) < replies.probes.time_to_reply(timeout, now) {
+        let needed = replies.probes.time_to_reply(timeout, now);
+        self.had_enough_time.set(!needed.is_zero());
+        if timeout.saturating_sub(waited) < needed {
             self.is_for(replies);
             return Err(self.timed_out().unwrap_or(ExecutionError::Timeout));
         }
@@ -161,7 +167,9 @@ impl ConnectionWait {
     pub(crate) fn can_be_answered(&self, replies: &Rc<ReplyTimes>) -> bool {
         self.is_for(replies);
         let timeout = self.timeout.get();
-        self.start.elapsed() + replies.time_to_reply(timeout) <= timeout
+        let needed = replies.time_to_reply(timeout);
+        self.had_enough_time.set(!needed.is_zero());
+        self.start.elapsed() + needed <= timeout
     }
 
     /// The request uses a connection from now on, or opens one. Others can
@@ -231,12 +239,15 @@ impl ConnectionWait {
         let Some(sent) = queue.left else {
             return true;
         };
+        // The timeout may be noticed late. That is no time to count on.
+        let end = self.start.checked_add(timeout);
+        let now = end.map_or(now, |end| now.min(end));
         match &*replies {
             Some(replies) if !replies.slowest_reply().is_zero() => {
-                !replies.has_lost(sent, timeout, now)
+                !replies.has_lost(sent, self.had_enough_time.get(), timeout, now)
             }
             // With less than that, the timeout says nothing.
-            _ => sent.elapsed() < timeout / 2,
+            _ => now.saturating_duration_since(sent) < timeout / 2,
         }
     }
 
@@ -323,6 +334,20 @@ mod tests {
         }
         assert!(!was_cut_short(200));
         assert!(was_cut_short(50));
+    }
+
+    /// If this thread was busy when the time was over, it notices that late.
+    #[test]
+    fn a_late_look_at_the_clock_gives_no_request_more_time() {
+        for (queued, is_blamed) in [(300, true), (450, false)] {
+            let target = Rc::<ReplyTimes>::default();
+            target.reply_took(600 * MS, Instant::now());
+            // Of the timeout of 1000 ms, 700 or 550 were left.
+            let wait = wait(queued * MS, 800 * MS);
+            wait.had_enough_time.set(true);
+            wait.replies.replace(Some(target));
+            assert_eq!(!wait.was_cut_short(), is_blamed, "{queued}");
+        }
     }
 
     /// Before others that had the whole timeout could have been answered, the

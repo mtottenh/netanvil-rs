@@ -541,7 +541,9 @@ one of five servers behind an address is slow and four unanswered requests led t
 one with more time, all of these might get to the same fast server. The simulation
 in `reclaim_simulation.rs` tests this with many intervals and timings. A request
 only counts as lost if it had as much time as the slowest of the latest replies
-took. As long as every request is answered, none of this has an effect.
+took, and a little more if it was sent before enough of them were known: at the
+start, every request that had to wait may get just too little. As long as every
+request is answered, none of this has an effect.
 
 For connections, there is another rule, the same for TCP, Redis and HTTP, as no loss
 has to be told from slow replies: a request is only given up if the reply would

@@ -720,6 +720,13 @@ fn a_running_test_changes_its_rate_at_once() {
     }
     assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
     agent.finish();
+    // It is not only about the rate that was asked for.
+    let notes = &agent.get("/test/result")["notes"];
+    let held = "somebody held the rate at 200 requests/s";
+    assert!(
+        notes[0].as_str().unwrap_or_default().starts_with(held),
+        "{notes}"
+    );
 }
 
 #[test]

@@ -19,6 +19,7 @@ use axum::http::{Method, StatusCode};
 use axum::Json;
 use netanvil_core::TestResult;
 use netanvil_types::{NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig};
+use serde::Serialize;
 
 use netanvil_api::control::{self, Controls, Needed, Purpose, RunningTest};
 use netanvil_api::SharedState;
@@ -280,16 +281,32 @@ async fn post_test_start(
     refused.map(|()| Json(ApiResponse::success()))
 }
 
-async fn get_test_result(State(state): State<Agent>) -> Result<Json<TestResult>, Refused> {
+/// A result without a verdict, whose notes would say this.
+#[derive(Serialize)]
+struct OwnResult {
+    #[serde(flatten)]
+    result: TestResult,
+    /// What went wrong with the control of the rate, and whether somebody held it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+}
+
+async fn get_test_result(State(state): State<Agent>) -> Result<Json<OwnResult>, Refused> {
     let node = state.lock();
     let outcome = node.test.as_ref().and_then(|t| t.outcome.as_ref());
     let Outcome { result, error, .. } =
         outcome.ok_or_else(|| Refused::not_found("no test result available"))?;
+    let own = |result: &TestResult| {
+        Ok(Json(OwnResult {
+            notes: result.rate_warnings.clone(),
+            result: result.clone(),
+        }))
+    };
     match (result, error) {
         // The test failed, but what is known of it may still help.
-        (Some(r), _) if r.stuck_threads > 0 => Ok(Json(r.clone())),
+        (Some(r), _) if r.stuck_threads > 0 => own(r),
         (_, Some(e)) => Err(Refused::not_found(format!("the last test failed: {e}"))),
-        (Some(r), None) => Ok(Json(r.clone())),
+        (Some(r), None) => own(r),
         (None, None) => Err(Refused::not_found("no test result available")),
     }
 }

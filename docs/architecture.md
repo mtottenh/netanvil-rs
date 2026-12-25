@@ -819,7 +819,8 @@ have not stopped after another 5 seconds. In the latter case `/info` reports the
 state `Failed` and `/status` the state `stuck`. A test that is not running after 30 seconds, or whose client goes away before that, is
 abandoned: it generates no load and the node is free for the next one. A panic
 ends the test, not the agent. After a failure `GET /test/result` returns 404 with
-the reason.
+the reason. An agent gives no verdict, so the `notes` of one, such as that somebody
+held the rate, are part of the result there.
 
 The endpoints for a running test are written once, in `netanvil_api::control`. Each
 server only says which test they are about (`trait Controls`), so they behave the

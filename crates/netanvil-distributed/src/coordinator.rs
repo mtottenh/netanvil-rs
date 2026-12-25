@@ -1126,7 +1126,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             node.limit = match is_overloaded(&report.saturation) {
                 true => {
                     // Never so low that it could not show an improvement.
-                    let achieved = window.issued_rate.max(node.rps / 10.0).max(MIN_RPS);
+                    let achieved = window.started_rate.max(node.rps / 10.0).max(MIN_RPS);
                     Some(node.limit.unwrap_or(f64::MAX).min(achieved))
                 }
                 // Until it does not matter any more or the agent falls behind.

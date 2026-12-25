@@ -1573,6 +1573,43 @@ async fn an_agent_whose_requests_wait_for_connections_keeps_its_share() {
     }
 }
 
+/// It has half of the connections that it needs, so more and more requests wait for one,
+/// and some start a bit late. But it starts as many as it should.
+#[tokio::test(start_paused = true)]
+async fn an_agent_with_a_growing_queue_is_not_limited_to_what_completes() {
+    let queues = |w: &mut WindowReport| {
+        w.saturation.assessment = SaturationAssessment::ClientSaturated;
+        w.saturation.client_signals =
+            vec![ClientSignal::LateStarts, ClientSignal::TooFewConnections];
+        let sent = w.totals.requests + w.in_flight;
+        w.totals.requests /= 2;
+        w.in_flight = sent - w.totals.requests;
+    };
+    let short_of_connections = Fake {
+        lies: Some(queues),
+        latency: 0.5,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), short_of_connections]);
+    run(&cluster, coordinator(&cluster, config(30))).await;
+    for id in ["a", "b"] {
+        let rates = cluster.get(id).rates;
+        assert!(rates.iter().all(|(_, rps)| *rps == 50.0), "{id} {rates:?}");
+    }
+    // This one does not start as many either.
+    let weak = Fake {
+        lies: Some(queues),
+        latency: 0.5,
+        capacity: 20.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), weak]);
+    run(&cluster, coordinator(&cluster, config(30))).await;
+    let rates = cluster.get("b").rates;
+    let limited = |rps| (15.0..=25.0).contains(rps);
+    assert!(rates[2..].iter().all(|(_, rps)| limited(rps)), "{rates:?}");
+}
+
 /// It has no local ports for half of its requests. They count as completed, but it
 /// did not send them.
 #[tokio::test(start_paused = true)]

@@ -28,9 +28,11 @@ pub struct NodeWindow {
     pub request_rate: f64,
     pub send_bps: f64,
     pub recv_bps: f64,
-    /// Of these, the requests that did not fail inside the client. Those that fail
-    /// there for a lack of local ports, for example, are not load.
-    pub issued_rate: f64,
+    /// Requests that were started, whether they are complete or not. If they pile up
+    /// because of the server or the connections, that is not what the node can do.
+    /// Those that failed inside the client, for example without local ports, are left
+    /// out, as they are not load.
+    pub started_rate: f64,
     pub histograms: LatencyHistograms,
 }
 
@@ -99,11 +101,13 @@ impl NodeWindows {
             }
             counts += added;
             histograms.merge(&new_samples);
+            // Requests that were outstanding before are part of those with an outcome.
+            let started = (added.requests + report.in_flight).saturating_sub(last.in_flight);
             let latest = NodeWindow {
                 request_rate: added.requests as f64 / secs,
                 send_bps: added.bytes_sent as f64 / secs,
                 recv_bps: added.bytes_received as f64 / secs,
-                issued_rate: added.requests.saturating_sub(added.not_issued) as f64 / secs,
+                started_rate: started.saturating_sub(added.not_issued) as f64 / secs,
                 histograms: new_samples,
             };
             let last = report.clone();
@@ -189,6 +193,24 @@ mod tests {
             let sum = advance(&mut windows, &[("a", &a), ("b", &b)]).unwrap();
             assert_eq!(sum.window_duration, Duration::from_secs(5));
         }
+    }
+
+    #[test]
+    fn requests_count_when_they_start() {
+        let mut windows = windows();
+        let mut started = |seq, requests, in_flight, not_issued| {
+            let mut report = report(seq, requests, 0, 20);
+            report.in_flight = in_flight;
+            report.totals.not_issued = not_issued;
+            advance(&mut windows, &[("a", &report)]).unwrap();
+            windows.of(&id("a")).unwrap().started_rate
+        };
+        assert_eq!(started(1, 60, 40, 0), 100.0);
+        // The queue grows, and then it is worked off.
+        assert_eq!(started(2, 120, 80, 0), 100.0);
+        assert_eq!(started(3, 300, 0, 0), 100.0);
+        // Those in the queue may also fail without ever being sent.
+        assert_eq!(started(5, 500, 0, 60), 70.0);
     }
 
     #[test]

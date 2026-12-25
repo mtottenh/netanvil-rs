@@ -426,10 +426,11 @@ Each tick, and once for the whole test, the load is assessed:
   does not report, and for two ticks after, the server is not judged: requests
   time out and answers look slow because of the worker. For the whole test, only
   what was also seen at other times is held against the server.
-- **Server**: errors, a high service time, drops at the in-flight limit, no
-  answers for much longer than usual while requests pile up, or (for the whole
-  test) more than 5% of the requests unfinished at the end. `server_signals`
-  tells which. More client capacity does not help.
+- **Server**: errors (as part of the requests that did not fail inside the client,
+  since the server may never have got those), a high service time, drops at the
+  in-flight limit, no answers for much longer than usual while requests pile up, or
+  (for the whole test) more than 5% of the requests unfinished at the end.
+  `server_signals` tells which. More client capacity does not help.
 
 Waits for connections do not say whose fault they are: more connections would have
 ended them, but so would a faster server. No figure of the client tells the two
@@ -438,14 +439,15 @@ those of a cache do, and one that was slow from the start looks like one that ne
 more connections. So `client_signals` has `TooFewConnections`, which is the only
 signal that does not make the client count as saturated: without others, the
 assessment is `WaitedForConnections`. If the client or the server also has a real
-signal, the assessment is about that alone, and the same goes for the agents of a
-leader taken together. The text names both remedies, and nothing is held against the
-server just because of the waits. That includes requests that are dropped at the
-in-flight limit or unfinished at the end, as most of them were in the queue, unless
-the server was silent until the end. The report shows how long requests waited, and
-the usual and the mean service time: the usual one is the lowest median of any 100
-successive requests or more, so it does not change when a server stays slow. A mean
-that is much higher is a reason to look at the server.
+signal, the assessment is about that alone, and the report has a line for the waits.
+The same goes for the agents of a leader taken together. The text names both
+remedies, and nothing is held against the server just because of the waits. That
+includes requests that are dropped at the in-flight limit or unfinished at the end,
+as most of them were in the queue, unless the server was silent until the end. The
+report shows how long requests waited, and the usual and the mean service time: the
+usual one is the lowest median of any 100 successive requests or more, so it does not
+change when a server stays slow. A mean that is much higher is a reason to look at
+the server.
 
 If a few workers drop much more of their requests than the others (more than 1%,
 at least 30 requests, and more than twice as large a part as the median worker), `workers_behind` says how many, and `worst_workers` names up to three
@@ -1639,14 +1641,16 @@ on one node. The same goes for an agent that goes on after the end of the durati
 
 ### Sharing the load
 
-An agent's weight is the number of I/O workers it runs. An agent that reports
-itself saturated gets what it has shown it can do, and the others take the rest
-as long as they are not saturated themselves. An agent whose requests only wait for
-connections keeps its share, even if some are given up: the others have as many per
-worker, and the results would depend on the way to the target if they took over. An agent
-that fails requests itself, for example without local ports, gets the rate of those that
-it did send. A share that is too small to
-schedule is a rate of 0.
+An agent's weight is the number of I/O workers it runs. An agent that reports itself
+saturated gets what it has shown it can do, which is the rate at which it starts
+requests, and the others take the rest as long as they are not saturated themselves.
+The rate at which requests complete says less: it is lower while a queue grows at the
+server or for connections, and an agent that gets less because of that would get less
+and less. An agent whose requests only wait for connections keeps its share, even if
+some are given up: the others have as many per worker, and the results would depend
+on the way to the target if they took over. An agent that fails requests itself, for
+example without local ports, gets the rate of those that it did send. A share that is
+too small to schedule is a rate of 0.
 
 `start` tells an agent which place its workers have among those of all agents. So
 as long as the shares follow the number of workers, a cluster sends the same

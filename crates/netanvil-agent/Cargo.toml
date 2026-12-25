@@ -20,6 +20,7 @@ serde_json = { workspace = true }
 flume = { workspace = true }
 tracing = { workspace = true }
 hostname = "0.4"
+utoipa = { workspace = true }
 
 [features]
 # The Lua interpreter: exactly one of them.

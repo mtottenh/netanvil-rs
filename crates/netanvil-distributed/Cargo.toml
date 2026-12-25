@@ -17,7 +17,6 @@ tracing = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 utoipa = { workspace = true }
-utoipa-scalar = { workspace = true }
 hyper = { workspace = true, features = ["client"] }
 reqwest = { workspace = true }
 ring = "0.17"

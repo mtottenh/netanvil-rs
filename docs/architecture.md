@@ -1728,9 +1728,12 @@ of them gets no connections, that is this node. The first lines of the view show
 worst that there is to say about the load, the target and the client.
 
 Whether too little is answered is hard to tell from chance at a low rate, because the
-number of requests in flight goes up and down by itself. So more of them must be missing
-than chance explains within the last 30 intervals, and some of the latest ones. Requests
-that are never answered are in flight for ever, and must not count as the usual number.
+number of requests in flight goes up and down by itself. So the rule (`answers_only`)
+looks at the latest 3 intervals, at the latest 4, and so on up to 60, and compares what
+was answered in them with what was sent as long before as answers take. The target
+falls behind if less than 90% was answered in one of these times, and more is missing
+than chance explains. It copes again as soon as a shorter one shows that. What it did
+at quite another rate does not count, unless the rate has changed all the time.
 
 ### Why a thread is late
 

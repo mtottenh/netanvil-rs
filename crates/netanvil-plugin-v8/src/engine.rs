@@ -29,6 +29,9 @@ use netanvil_types::PluginLimits;
 
 pub(crate) type Scope<'s, 'i> = v8::PinScope<'s, 'i>;
 
+/// The part of the memory limit that array buffers can take.
+pub(crate) const BUFFERS_IN_MEMORY: usize = 4;
+
 fn initialize_v8() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
@@ -44,6 +47,8 @@ pub(crate) struct Functions {
     pub generate: v8::Global<v8::Function>,
     pub on_response: v8::Global<v8::Function>,
     pub update_targets: v8::Global<v8::Function>,
+    /// Makes a `Uint8Array` of a length for the body of the next result.
+    pub new_bytes: v8::Global<v8::Function>,
     pub cache: Cache,
 }
 
@@ -82,7 +87,7 @@ impl Engine {
         init: impl FnOnce(&mut Scope, &Functions) -> Result<R>,
     ) -> Result<(Self, R)> {
         initialize_v8();
-        let buffer_bytes = limits.memory_bytes() / 4;
+        let buffer_bytes = limits.memory_bytes() / BUFFERS_IN_MEMORY;
         let heap_bytes = limits.memory_bytes() - buffer_bytes;
         let params = v8::CreateParams::default()
             .heap_limits(0, heap_bytes)
@@ -260,11 +265,11 @@ fn run_prelude(scope: &mut Scope) -> Result<Functions> {
     let functions = run_script(scope, source)?;
     let functions = v8::Local::<v8::Array>::try_from(functions).expect("an array");
     let function = |i| {
-        let function = functions.get_index(scope, i).expect("four elements");
+        let function = functions.get_index(scope, i).expect("five elements");
         let function = v8::Local::<v8::Function>::try_from(function).expect("a function");
         v8::Global::new(scope, function)
     };
-    let [load, generate, on_response, update_targets] = [0, 1, 2, 3].map(function);
+    let [load, generate, on_response, update_targets, new_bytes] = [0, 1, 2, 3, 4].map(function);
     let prototype = v8::Object::new(scope).get_prototype(scope);
     let cache = Cache {
         names: RefCell::default(),
@@ -275,6 +280,7 @@ fn run_prelude(scope: &mut Scope) -> Result<Functions> {
         generate,
         on_response,
         update_targets,
+        new_bytes,
         cache,
     })
 }

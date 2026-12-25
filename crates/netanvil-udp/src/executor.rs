@@ -55,6 +55,8 @@ pub struct UdpConfig {
     pub loss_timeout: Duration,
     /// Local address to send from.
     pub source_addr: Option<IpAddr>,
+    /// Put the content of responses into the results. Costs a copy of each.
+    pub keep_response_bodies: bool,
 }
 
 impl Default for UdpConfig {
@@ -65,6 +67,7 @@ impl Default for UdpConfig {
             max_sockets: DEFAULT_MAX_SOCKETS,
             loss_timeout: UdpProtocolConfig::default().loss_timeout,
             source_addr: None,
+            keep_response_bodies: false,
         }
     }
 }
@@ -290,6 +293,9 @@ impl UdpExecutor {
             }
         };
         let BufResult(result, buf) = received;
+        if let (Ok(len), true) = (&result, self.config.keep_response_bodies) {
+            attempt.body(Bytes::copy_from_slice(&buf[..*len]));
+        }
         self.receive_buffers.give(buf);
         let len = result.map_err(|e| {
             datagram.lost();
@@ -337,7 +343,8 @@ impl UdpExecutor {
     ) -> Result<(), ExecutionError> {
         let open = || {
             let socket = self.open(spec.target)?;
-            Ok(Channel::open(socket, self.tracker.clone()))
+            let keep_bodies = self.config.keep_response_bodies;
+            Ok(Channel::open(socket, self.tracker.clone(), keep_bodies))
         };
         let usable = |channel: &Channel| !channel.is_closed();
         let channel = self.channels.get_or_open(spec.target, usable, open)?;
@@ -381,7 +388,10 @@ impl UdpExecutor {
             }
         };
         match reply {
-            Reply::Received(len) => {
+            Reply::Received(len, body) => {
+                if let Some(body) = body {
+                    attempt.body(body);
+                }
                 give_up.answered();
                 attempt.first_byte();
                 attempt.received(len.min(spec.response_max_bytes) as u64);

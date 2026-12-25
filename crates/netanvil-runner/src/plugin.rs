@@ -21,8 +21,10 @@ use netanvil_types::{
 /// The generators of a plugin.
 pub(crate) struct Generators<F> {
     pub(crate) factory: F,
-    /// The plugin handles responses, so it needs their headers and bodies.
+    /// The plugin handles responses, so it may need their headers.
     pub(crate) wants_responses: bool,
+    /// It needs their bodies as well.
+    pub(crate) wants_response_bodies: bool,
     pub(crate) target_changes: TargetChanges,
 }
 
@@ -32,6 +34,7 @@ impl<S: ProtocolSpec + 'static> Generators<GenericGeneratorFactory<S>> {
         Self {
             target_changes: factory(0).target_changes(),
             wants_responses: false,
+            wants_response_bodies: false,
             factory,
         }
     }
@@ -137,6 +140,7 @@ fn per_core<G: RequestGenerator + 'static>(
 ) -> netanvil_plugin::Result<Generators<GenericGeneratorFactory<G::Spec>>> {
     let first = create()?;
     let (wants_responses, target_changes) = (first.wants_responses(), first.target_changes());
+    let wants_response_bodies = first.wants_response_bodies();
     drop(first);
     let factory: GenericGeneratorFactory<G::Spec> = Box::new(move |core_id| match create() {
         Ok(generator) => Box::new(generator),
@@ -148,6 +152,7 @@ fn per_core<G: RequestGenerator + 'static>(
     Ok(Generators {
         factory,
         wants_responses,
+        wants_response_bodies,
         target_changes,
     })
 }

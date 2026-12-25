@@ -821,7 +821,7 @@ fn responses_arrive_as_the_script_asked() {
         "function generate() end function on_response() end
         function response_config() return { body = 'yes' } end"
     )
-    .contains("'body' must be a boolean"));
+    .contains("'body' must be a boolean or \"bytes\""));
 }
 
 /// The functions that the sandbox replaces work like the originals.

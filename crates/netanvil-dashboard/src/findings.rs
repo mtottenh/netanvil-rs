@@ -1083,8 +1083,8 @@ impl Stretch {
         // never answered are always in flight, but which ones these are is not known before all
         // others have had their time.
         let late = these.iter().filter_map(|now| {
-            let Quantiles { p50, p90, p99 } = now.figures.service;
-            Some(now.figures.sent? * (0.5 * p50? + 0.4 * p90? + 0.1 * p99?) / 1e3)
+            let time = mean_at_most(&now.figures.service)?;
+            Some(now.figures.sent? * time / 1e3)
         });
         let late = 2.0 * late.fold(f64::NAN, f64::max);
         let late = late.min(both);
@@ -1124,6 +1124,12 @@ impl Stretch {
         let by_chance = 0.7 * by_chance(about, self.late + answered * as_before);
         as_before - self.missing > by_chance
     }
+}
+
+/// The mean time is at most this, apart from the slowest hundredth: half of the answers take p50
+/// at most, and so on. With p90 alone, it would be far more if most of them come soon.
+fn mean_at_most(times: &Quantiles) -> Option<f64> {
+    Some(0.5 * times.p50? + 0.4 * times.p90? + 0.1 * times.p99?)
 }
 
 /// The part of the requests that the target has answered lately, if that is too little.
@@ -2266,9 +2272,11 @@ mod tests {
         let twice = [(200.0, 200.0, Some(1_500.0)); 10].into_iter().chain(twice);
         assert_eq!(slow_after(twice), None);
         // In each second, 10 more are asked for, and answers take 0.2 s longer.
-        let rises = [35.0, 43.0, 50.0, 57.0, 63.0, 72.0, 80.0, 88.0, 97.0];
-        let rises = (5..).map(f64::from).zip(rises);
-        let rises = rises.map(|(t, done)| (10.0 * t + 5.0, done, Some(200.0 * t + 100.0)));
+        let rises = [8, 17, 23, 28, 37, 43, 49, 57, 63, 64, 79, 86, 89];
+        let rises = (1..).zip(rises).map(|(t, done)| {
+            let sent = f64::from(10 * t + 5);
+            (sent, f64::from(done), Some(20.0 * sent))
+        });
         assert_eq!(slow_after(rises), None);
     }
 
@@ -2345,11 +2353,42 @@ mod tests {
             let later = slow[fine..].iter().position(|is_slow| !is_slow);
             assert_eq!(later, None, "{rate}/s, after {fine} s");
         }
-        // With few requests that take long, it takes a while to be certain.
-        let slow = slow_in([(2.0, 1.6, Some(4_000.0)); 600], |_| 1.0);
+        // With few requests that take long, it takes a while to be certain. After that, some
+        // seconds in which all are answered do not say that it is over.
+        let done = [2.0, 2.0, 2.0, 1.0, 1.0].into_iter().cycle().take(600);
+        let slow = slow_in(done.map(|done| (2.0, done, Some(4_000.0))), |_| 1.0);
         let fine = slow.iter().position(|is_slow| *is_slow);
-        assert_eq!(fine, Some(42));
-        assert!(slow[42..].iter().all(|is_slow| *is_slow));
+        assert_eq!(fine, Some(43));
+        assert!(slow[43..].iter().all(|is_slow| *is_slow));
+    }
+
+    /// The numbers of requests in flight before and now can both be a bit off.
+    #[test]
+    fn many_in_flight_can_become_some_more_by_chance() {
+        let time = Some(2_000.0);
+        let seconds = [(100.0, 0.0, None); 2].into_iter();
+        let seconds = seconds.chain([(100.0, 100.0, time); 20]);
+        let more = |done: f64| {
+            let seconds = seconds.clone().chain([(100.0, done, time); 3]);
+            slow_after(seconds.chain([(100.0, 100.0, time); 20]))
+        };
+        // They were 200, and are 254, 257 and 260 now.
+        assert_eq!([82.0, 81.0, 80.0].map(more), [None; 3]);
+        assert_eq!(more(70.0), Some(25));
+    }
+
+    #[test]
+    fn the_mean_is_not_much_less_than_its_limit() {
+        let of = |[p50, p90, p99]: [f64; 3]| {
+            let [p50, p90, p99] = [p50, p90, p99].map(Some);
+            mean_at_most(&Quantiles { p50, p90, p99 }).unwrap()
+        };
+        assert_eq!(of([50.0; 3]), 50.0);
+        // Exponential, with a mean of 1 s.
+        let part = |p: f64| -1_000.0 * (1.0 - p).ln();
+        let most = of([0.5, 0.9, 0.99].map(part));
+        assert!((1_000.0..2_000.0).contains(&most), "{most}");
+        assert_eq!(mean_at_most(&Quantiles::default()), None);
     }
 
     /// It has not answered anything, and now it answers all but some.

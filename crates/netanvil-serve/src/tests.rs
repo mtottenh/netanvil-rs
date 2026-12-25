@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
+use axum::extract::FromRequestParts;
 use axum::http::{Method, Request};
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
@@ -20,8 +21,8 @@ use crate::access::Rules;
 use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{
-    About, Access, Audit, Caller, Kind, OwnCertificate, Permission, Port, RevocationList, Routes,
-    ServerTls, Service, MAX_BODY_BYTES,
+    About, Access, Audit, Caller, ClientAddress, Kind, OwnCertificate, Permission, Port,
+    RevocationList, Routes, ServerTls, Service, MAX_BODY_BYTES,
 };
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -398,6 +399,41 @@ fn a_handler_can_ask_who_that_is() {
         answer.contains(" 200 ") && answer.ends_with("\r\n\r\nx"),
         "{answer}"
     );
+}
+
+#[test]
+fn a_handler_can_ask_from_where_a_request_comes() {
+    let from = |ClientAddress(address): ClientAddress| async move { address.to_string() };
+    let routes = Routes::default().add(Permission::ReadMetrics, Method::GET, "/metrics", from);
+    let addr = serve(bind(Port::LeaderServer), routes);
+    let answer = exchange(addr, METRICS, "GET /metrics HTTP/1.0\r\nHost: x\r\n\r\n");
+    assert!(answer.ends_with("\r\n\r\n127.0.0.1"), "{answer}");
+}
+
+/// A service on `[::]` sees clients with IPv4 like this. Not every machine has IPv6, so there
+/// is no connection here.
+#[test]
+fn an_ipv4_address_looks_like_one_on_every_service() {
+    let address: SocketAddr = "[::ffff:192.0.2.1]:4000".parse().unwrap();
+    let limits = Limits::default();
+    let rules = Rules {
+        port: Port::Agent,
+        only: None,
+    };
+    let peer = Peer {
+        client: rules.client(address, Vec::new()).into(),
+        place: Connections::default()
+            .admit(address.ip(), &limits)
+            .place
+            .clone(),
+        service: Tls::new(),
+    };
+    let request = Request::builder().extension(peer).body(()).unwrap();
+    let mut parts = request.into_parts().0;
+    let runtime = tokio::runtime::Builder::new_current_thread().build();
+    let found = ClientAddress::from_request_parts(&mut parts, &());
+    let ClientAddress(found) = runtime.unwrap().block_on(found).unwrap();
+    assert_eq!(found.to_string(), "192.0.2.1");
 }
 
 /// Others can warn people then, before nobody can reach the service any more.

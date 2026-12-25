@@ -24,12 +24,12 @@ use netanvil_api::SharedState;
 use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::*;
 use netanvil_serve::{
-    Access, ApiResponse, Caller, HealthPort, JsonBody, Permission, Port, Refused, Route, Routes,
-    Service,
+    Access, ApiResponse, Caller, ClientAddress, HealthPort, JsonBody, Permission, Port, Refused,
+    Route, Routes, Service,
 };
 
 use crate::cluster;
-use crate::lifecycle::{Agent, Outcome, StartError};
+use crate::lifecycle::{Agent, Outcome, StartError, Use};
 
 /// Agent server: long-lived HTTP server that accepts tests on demand.
 ///
@@ -229,7 +229,10 @@ fn no_test() -> Refused {
 
 // --- Handlers ---------------------------------------------------------------
 
-async fn get_info(State(state): State<Agent>) -> Json<NodeDescription> {
+async fn get_info(
+    State(state): State<Agent>,
+    ClientAddress(address): ClientAddress,
+) -> Json<NodeDescription> {
     let revocation_lists = cluster::revocation_lists(&state);
     let node = state.lock();
     Json(NodeDescription {
@@ -245,6 +248,7 @@ async fn get_info(State(state): State<Agent>) -> Json<NodeDescription> {
         busy_with: node
             .active_test()
             .and_then(|t| Some(t.owner.as_ref()?.test.clone())),
+        last_use: node.last_use.as_ref().map(|last| last.describe(address)),
         revocation_lists,
     })
 }
@@ -252,15 +256,18 @@ async fn get_info(State(state): State<Agent>) -> Json<NodeDescription> {
 async fn post_test_start(
     State(state): State<Agent>,
     caller: Caller,
+    ClientAddress(address): ClientAddress,
     JsonBody(config): JsonBody<TestConfig>,
 ) -> Result<Json<ApiResponse>, Refused> {
     let leader = caller.who();
     tracing::info!(
         leader = %leader.name,
         serial = %leader.serial,
+        %address,
         "starting a test without a leader's control"
     );
-    let started = state.start(config).await;
+    let by = Use::new(leader.clone(), address, None);
+    let started = state.start(config, by).await;
     let refused = started.map_err(|e| match e {
         StartError::Busy(with) => Refused::conflict(format!("test already running: {with}")),
         StartError::Blocked(e) => Refused::conflict(e),

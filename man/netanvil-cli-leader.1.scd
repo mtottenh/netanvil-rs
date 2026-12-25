@@ -178,6 +178,12 @@ seconds, also during a test, so a new certificate or list of revoked ones (_crl.
 needs no restart. See *RENEWAL* in *netanvil-cli-certs*(1). An agent with an older list
 gets that of the leader.
 
+Before the test starts, a line in the log says for each agent who has brought the last test
+to it: the name in the certificate of the leader, its serial number, from where, when, and
+which test that was. It is a warning if it was the name of this leader, but from another
+address than now. If nobody has done that on purpose, somebody else has a copy of the
+key, see *REVOKING* in *netanvil-cli-certs*(1).
+
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable
 	_NETANVIL_CERTS_, or else the first of these that exists:

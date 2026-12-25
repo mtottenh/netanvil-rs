@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use netanvil_proto::cluster::{
-    NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest,
-    RevocationList, RevocationLists, RevokedAnswer, RevokedRequest, StartRequest, StopRequest,
-    TestOutcome, TestReport, TestRequest,
+    NodeDescription, PrepareAnswer, PrepareRequest, RateRequest, Refusal, RefusalCode,
+    ReportRequest, RevocationList, RevocationLists, RevokedAnswer, RevokedRequest, StartRequest,
+    StopRequest, TestOutcome, TestReport, TestRequest,
 };
 use netanvil_serve::{timestamp, ClientTls, Kind, Mark, Name, MAX_BODY_BYTES};
 use netanvil_types::text::printable;
@@ -63,6 +63,9 @@ pub trait NodeClient {
     /// The same about the certificate of the leader.
     fn leader_lasts(&self, time: Duration) -> Result<Option<String>, String>;
 
+    /// The name in the certificate of the leader.
+    fn name(&self) -> Name;
+
     /// The newest list of revoked certificates of each CA that the leader trusts, and all
     /// of them in PEM form.
     fn revocation_lists(&self) -> (RevocationLists, String);
@@ -72,7 +75,7 @@ pub trait NodeClient {
         &self,
         addr: &str,
         request: &PrepareRequest,
-    ) -> impl Future<Output = Result<(), NodeError>>;
+    ) -> impl Future<Output = Result<PrepareAnswer, NodeError>>;
     fn start(
         &self,
         addr: &str,
@@ -422,6 +425,10 @@ impl NodeClient for HttpNodeClient {
         self.tls.lasts(time)
     }
 
+    fn name(&self) -> Name {
+        self.tls.name()
+    }
+
     fn revocation_lists(&self) -> (RevocationLists, String) {
         let (lists, pem) = self.tls.revocation_lists();
         let lists = lists.into_iter().map(|list| RevocationList {
@@ -438,7 +445,11 @@ impl NodeClient for HttpNodeClient {
         NodeDescription::read(&body).map_err(NodeError::NoAnswer)
     }
 
-    async fn prepare(&self, addr: &str, request: &PrepareRequest) -> Result<(), NodeError> {
+    async fn prepare(
+        &self,
+        addr: &str,
+        request: &PrepareRequest,
+    ) -> Result<PrepareAnswer, NodeError> {
         let body = serde_json::to_vec(request).map_err(|e| NodeError::NoAnswer(e.to_string()))?;
         if body.len() > MAX_BODY_BYTES {
             // The agent would close the connection before it is sent.
@@ -454,8 +465,7 @@ impl NodeClient for HttpNodeClient {
         let url = format!("https://{addr}/cluster/prepare");
         let request = self.client()?.post(url);
         let request = request.header(CONTENT_TYPE, "application/json");
-        let _: serde_json::Value = self.answer(addr, request.body(body)).await?;
-        Ok(())
+        self.answer(addr, request.body(body)).await
     }
 
     async fn start(&self, addr: &str, request: &StartRequest) -> Result<(), NodeError> {

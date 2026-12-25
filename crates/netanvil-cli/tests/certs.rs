@@ -610,7 +610,8 @@ fn a_revoked_leader_is_refused_by_each_agent_that_has_the_list() {
     assert_eq!(code, 0, "{stderr}");
 }
 
-/// The administrator only has to reach the machine of one leader. Then each agent knows it.
+/// The administrator only has to reach the machine of one leader. Then each agent knows
+/// it, and everybody can see that somebody has used the lost certificate.
 #[test]
 fn the_next_leader_tells_agents_what_has_been_revoked() {
     let user = User::new();
@@ -634,6 +635,7 @@ fn the_next_leader_tells_agents_what_has_been_revoked() {
     let run = |name: &str| leader(&user, &format!("--certs {name}"), &agent, &target);
     let (code, stderr) = run("lost");
     assert_eq!(code, 0, "{stderr}");
+    assert!(!stderr.contains("last used"), "{stderr}");
 
     user.succeed("revoke lost --yes --certs cluster");
     let list = fs::read(user.path("cluster/crl.pem")).unwrap();
@@ -641,6 +643,13 @@ fn the_next_leader_tells_agents_what_has_been_revoked() {
     user.succeed("install cluster/crl.pem --certs good");
     let (code, stderr) = run("good");
     assert_eq!(code, 0, "{stderr}");
+    let serial = fs::read(user.path("lost/leader.crt")).unwrap();
+    let serial = Serial::read(&CertificateDer::from_pem_slice(&serial).unwrap()).unwrap();
+    let mut lines = stderr.lines().filter(|line| line.contains("last used at"));
+    let line = lines.next().unwrap_or_else(|| panic!("{stderr}"));
+    let who = format!("by leader \"lost\" (serial {serial}) from 127.0.0.1, test ");
+    assert!(line.contains(&who) && line.contains(" INFO "), "{line}");
+    assert_eq!(lines.next(), None, "{stderr}");
     assert!(stderr.contains("has got the list of revoked"), "{stderr}");
     assert_eq!(fs::read(user.path("a/crl.pem")).unwrap(), list);
 

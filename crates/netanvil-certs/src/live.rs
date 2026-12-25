@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
-use netanvil_serve::{ClientTls, Kind, RevocationList, Serial, ServerTls};
+use netanvil_serve::{ClientTls, Kind, Name, RevocationList, Serial, ServerTls};
 use rustls::client::Resumption;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::ClientCertVerifier;
@@ -781,6 +781,11 @@ impl ClientTls for ClientFiles {
 
     fn server_until(&self, certificate: &[u8]) -> Result<SystemTime, String> {
         Validity::of(&certificate.into()).map(|validity| validity.until)
+    }
+
+    fn name(&self) -> Name {
+        let mark = self.0.side().own.mark.clone();
+        mark.expect("no client starts without one").name
     }
 
     fn revocation_lists(&self) -> (Vec<RevocationList>, String) {

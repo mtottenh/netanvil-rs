@@ -1,5 +1,6 @@
 //! The commands of a leader. See `netanvil_proto::cluster`.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -9,12 +10,12 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_proto::cluster::*;
-use netanvil_serve::{without_values, Caller, Permission, Routes};
+use netanvil_serve::{without_values, Caller, ClientAddress, Permission, Routes};
 use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
-use crate::lifecycle::{Agent, Node, StartError, Test};
+use crate::lifecycle::{Agent, Node, StartError, Test, Use};
 
 /// Longest lease that is granted. Far beyond three control intervals.
 const MAX_LEASE: Duration = Duration::from_secs(3600);
@@ -77,11 +78,20 @@ fn addressed<'a>(node: &'a mut Node, test: &TestRef) -> Result<&'a mut Test, Ref
     }
 }
 
+/// `prepare` was carried out, now or before.
+fn prepared(test: &Test, your_address: IpAddr) -> Json<PrepareAnswer> {
+    let last_use = test.used_before.as_ref();
+    Json(PrepareAnswer {
+        last_use: last_use.map(|last| last.describe(your_address)),
+    })
+}
+
 async fn prepare(
     State(agent): State<Agent>,
     caller: Caller,
+    ClientAddress(address): ClientAddress,
     body: Bytes,
-) -> Answer<serde_json::Value> {
+) -> Answer<PrepareAnswer> {
     // Another version may not have the same fields, so this comes first.
     #[derive(Deserialize)]
     struct Version {
@@ -100,6 +110,8 @@ async fn prepare(
         ));
     }
     let request: PrepareRequest = parse(&body)?;
+    let checked = request.test.check();
+    checked.map_err(|e| Refused(RefusalCode::Invalid, e))?;
     agent.wait_until_free().await;
     {
         // The leader may repeat a request to which it got no answer.
@@ -109,7 +121,7 @@ async fn prepare(
                 let message = format!("{} has already finished", request.test);
                 return Err(Refused(RefusalCode::WrongPhase, message));
             }
-            return Ok(done());
+            return Ok(prepared(test, address));
         }
     }
     // Who has submitted it is in the records of that leader.
@@ -118,18 +130,23 @@ async fn prepare(
         test = %request.test,
         leader = %leader.name,
         serial = %leader.serial,
+        %address,
         "preparing a test for a leader"
     );
     let lease = Duration::from_millis(request.lease_ms).min(MAX_LEASE);
+    let (load, test) = (request.planned_load, request.test);
+    let by = Use::new(leader.clone(), address, Some(test.clone()));
     agent
-        .prepare(request.config, request.planned_load, request.test, lease)
+        .prepare(request.config, load, test.clone(), lease, by)
         .map_err(|e| match e {
             StartError::Busy(with) => Refused(RefusalCode::Busy, format!("busy with {with}")),
             StartError::Blocked(e) => Refused(RefusalCode::Busy, e),
             StartError::Rejected(e) => Refused(RefusalCode::Invalid, e),
             StartError::Failed(e) => Refused(RefusalCode::Other, e),
         })?;
-    Ok(done())
+    let mut node = agent.lock();
+    let test = addressed(&mut node, &test)?;
+    Ok(prepared(test, address))
 }
 
 /// What this agent goes by.

@@ -129,6 +129,7 @@ impl Files {
         let certificate = Error::file(&self.certificate);
         let chain = certificates(&content.certificate).map_err(&certificate)?;
         let validity = check_own(&chain[0], kind, dir, now).map_err(&certificate)?;
+        let mark = Mark::read(&chain[0]).map_err(&certificate)?;
         let serial = Serial::read(&chain[0]).map_err(&certificate)?;
         let key = PrivateKeyDer::from_pem_slice(&content.key).map_err(|_| {
             Error::file(&self.key)(match has_passphrase(&content.key) {
@@ -156,6 +157,7 @@ impl Files {
         })?;
         Ok(Own {
             certificate: Arc::new(certificate),
+            mark,
             validity,
             serial,
         })
@@ -181,6 +183,8 @@ pub(crate) struct OwnContent {
 pub(crate) struct Own {
     /// The certificate, with the key.
     pub certificate: Arc<CertifiedKey>,
+    /// Only an agent can be there without one.
+    pub mark: Option<Mark>,
     pub validity: Validity,
     pub serial: Serial,
 }

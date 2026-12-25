@@ -806,6 +806,7 @@ build without it.
 | Somebody on the network without a certificate | Connect to every open port | There is no answer without one, except from a health port, which only says whether a restart would help. Limits apply before that |
 | Somebody with a certificate for something else from the same CA | Get through the TLS handshake | Services look for a mark in the certificate that says what kind of client it is, and refuse all others |
 | Somebody whose certificate has ended or was revoked | Keep a connection open from before | Each request is checked again. A machine only knows what was revoked if it has the new list, which leaders give to their agents |
+| Somebody with a copy of a leader's key | Everything on every agent, until that certificate is revoked | Agents tell each leader who has used them last. A leader knows its own tests, and warns about others in its name |
 | A web site that somebody visits with a certificate in the browser | Make the browser send requests, to which it adds the certificate | `Origin` and content type are checked. No CORS headers are sent |
 | Somebody who may read metrics or send signals | Hold a certificate for that | It is not accepted for anything else |
 | Somebody who may only look at tests (`viewer`) | See who tests what, and the results | What a test sends is hidden from them, and they can change nothing |
@@ -987,6 +988,19 @@ neither undo a list nor make one up. The agent goes by it at once and then write
 file, unless that is impossible. If the agent's list is newer than the leader's, the leader says
 that its own file is old.
 
+**Who has used an agent.** With a copy of a leader's key, somebody is this leader for every
+agent. Only the leader itself can notice that, so agents help it: `GET /info` and the answer
+to `prepare` have the last use of the agent before, with the name and serial number in the
+certificate, the address, the test and how long ago that was. The answer to `prepare`
+covers the time between the two. Each use has an ID, so nobody is warned twice.
+
+A daemon compares that with the tests that it has stored: if the name is its own, it has to
+know the test, and that must not have ended before. It knows all tests that have ended after
+the last one whose results it has removed (`complete-since` in its directory). For the time
+before, like `netanvil-cli leader`, which stores nothing, it can only say that the address is
+another one than its own now. This finds somebody who does not hide, and proves nothing: an
+agent only knows its last use, and only since it was started.
+
 **Making certificates.** `netanvil-cli certs` (crate `netanvil-certs`) keeps a CA on
 one machine. Every other machine makes its own key and sends a request, so that no
 key has to be copied. Only the public key and the addresses come from the request,
@@ -1040,7 +1054,8 @@ API at all. What it shows are numbers and the IDs of agents, which contain their
 names unless `--node-id` is used. It accepts only `GET` and `HEAD`, and reads no bodies.
 `netanvil_certificate_end_timestamp_seconds` says for each service and leader when its
 certificate ends, and `netanvil_node_certificate_end_timestamp_seconds` the same for the
-agents of a leader.
+agents of a leader. `netanvil_node_unknown_uses_total` counts for each agent how often
+somebody else has used it in the name of the leader.
 
 **Health.** Kubernetes and load balancers have no certificate. For them, `agent` and
 `leader-server` can open a port of its own with `--health-listen`, which is the only

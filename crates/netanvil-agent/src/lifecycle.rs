@@ -4,15 +4,16 @@
 //! thread of its own. The latest test is kept after it has finished, so that its
 //! outcome can be fetched, and is replaced by the next one.
 
+use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
-use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
+use netanvil_proto::cluster::{random_id, LastUse, TestPhase, TestRef};
 use netanvil_runner::{Hooks, Machine};
-use netanvil_serve::ServerTls;
+use netanvil_serve::{ServerTls, Who};
 use netanvil_types::{
     NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, PluginLimits, SubmissionPolicy,
     TestConfig,
@@ -45,6 +46,8 @@ pub(crate) struct Node {
     pub instance: String,
     pub shared_state: SharedState,
     pub test: Option<Test>,
+    /// Who has brought the latest one.
+    pub last_use: Option<Use>,
     /// How many tests were started, which numbers them.
     tests_started: u64,
     /// The most that a test may ask for.
@@ -53,11 +56,54 @@ pub(crate) struct Node {
     abandoned: Vec<LoadingThread>,
 }
 
+/// Somebody with the certificate of a leader has brought a test.
+#[derive(Debug, Clone)]
+pub(crate) struct Use {
+    id: String,
+    leader: Who,
+    address: IpAddr,
+    /// `None` for one that was started by hand.
+    test: Option<TestRef>,
+    at: (Instant, SystemTime),
+}
+
+impl Use {
+    /// It happens now.
+    pub fn new(leader: Who, address: IpAddr, test: Option<TestRef>) -> Self {
+        Self {
+            id: random_id(),
+            leader,
+            address,
+            test,
+            at: (Instant::now(), SystemTime::now()),
+        }
+    }
+
+    /// For somebody who asks from this address.
+    pub fn describe(&self, your_address: IpAddr) -> LastUse {
+        let (at, by_the_clock) = self.at;
+        // One of them stands still while the machine is suspended, and somebody can set
+        // the other one back.
+        let ago = at.elapsed().max(by_the_clock.elapsed().unwrap_or_default());
+        LastUse {
+            id: self.id.clone(),
+            leader: self.leader.name.to_string(),
+            serial: self.leader.serial.to_string(),
+            address: self.address,
+            test: self.test.clone(),
+            ago_ms: ago.as_millis() as u64,
+            your_address,
+        }
+    }
+}
+
 /// The latest test.
 pub(crate) struct Test {
     number: u64,
     /// `None` for a test that was started by hand.
     pub owner: Option<Owner>,
+    /// The last use of this node before this test.
+    pub used_before: Option<Use>,
     pub phase: TestPhase,
     /// The configuration is still being prepared, and the thread cannot be told
     /// to stop: a plugin may take long to load.
@@ -344,6 +390,7 @@ impl Agent {
                 instance: random_id(),
                 shared_state,
                 test: None,
+                last_use: None,
                 tests_started: 0,
                 max_plugin_limits: capacity::default_plugin_limits(cores),
                 abandoned: Vec::new(),
@@ -371,11 +418,11 @@ impl Agent {
     /// When the wait ends early, because of the timeout or because the client
     /// went away and this future was dropped, nobody knows about the test any
     /// more, so it must not generate load.
-    pub async fn start(&self, config: TestConfig) -> Result<(), StartError> {
+    pub async fn start(&self, config: TestConfig, by: Use) -> Result<(), StartError> {
         self.check(&config)?;
         self.wait_until_free().await;
         let load = config.planned_load();
-        let launched = self.launch(config, load, None)?;
+        let launched = self.launch(config, load, None, by)?;
         let mut guard = AbandonOnDrop {
             agent: self,
             number: Some(launched.number),
@@ -393,9 +440,10 @@ impl Agent {
         load: PlannedLoad,
         test: TestRef,
         lease: Duration,
+        by: Use,
     ) -> Result<(), StartError> {
         self.check(&config)?;
-        let launched = self.launch(config, load, Some(Owner::new(test, lease)))?;
+        let launched = self.launch(config, load, Some(Owner::new(test, lease)), by)?;
         let number = launched.number;
         let agent = self.clone();
         tokio::spawn(async move {
@@ -474,6 +522,7 @@ impl Agent {
         mut config: TestConfig,
         load: PlannedLoad,
         owner: Option<Owner>,
+        by: Use,
     ) -> Result<Launched, StartError> {
         let (command_tx, command_rx) = flume::unbounded();
         let (ready_tx, ready_rx) = flume::bounded(1);
@@ -516,9 +565,11 @@ impl Agent {
             node.shared_state = SharedState::new();
             node.shared_state.set_node_id(node.id.0.clone());
             node.shared_state.set_test(&config);
+            let used_before = node.last_use.replace(by);
             node.test = Some(Test {
                 number: node.tests_started,
                 owner,
+                used_before,
                 phase: TestPhase::Preparing,
                 loading: true,
                 thread: None,
@@ -761,6 +812,14 @@ mod tests {
         )
     }
 
+    fn by_somebody() -> Use {
+        let who = Who {
+            name: "leader1".parse().unwrap(),
+            serial: "4f2a".parse().unwrap(),
+        };
+        Use::new(who, "127.0.0.1".parse().unwrap(), None)
+    }
+
     fn await_end(agent: &Agent) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while agent.lock().active_test().is_some() {
@@ -789,7 +848,7 @@ mod tests {
             ..Default::default()
         };
         let load = config.planned_load();
-        let Ok(test) = agent.launch(config, load, None) else {
+        let Ok(test) = agent.launch(config, load, None, by_somebody()) else {
             panic!("not started")
         };
         let warnings = || agent.lock().test.as_ref().unwrap().warnings.clone();
@@ -813,7 +872,7 @@ mod tests {
         };
         let load = config.planned_load();
         assert!(matches!(
-            agent.launch(config, load, None),
+            agent.launch(config, load, None, by_somebody()),
             Ok(Launched { number: 1, .. })
         ));
         assert!(agent.lock().unfinished(2).is_none());

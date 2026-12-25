@@ -4,6 +4,7 @@
 //! `docs/architecture.md` describes how they work together.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use netanvil_metrics::LatencyHistograms;
@@ -65,6 +66,26 @@ pub struct TestRef {
     pub leader_id: String,
 }
 
+impl TestRef {
+    const MAX_ID_BYTES: usize = 128;
+
+    /// Whether these are short words. An agent tells all of its leaders which test it was
+    /// used for last, and must not become useless for them by the one before.
+    pub fn check(&self) -> Result<(), String> {
+        let is_id = |id: &String| {
+            (1..=Self::MAX_ID_BYTES).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
+        };
+        match [&self.test_id, &self.leader_id].into_iter().all(is_id) {
+            true => Ok(()),
+            false => Err(format!(
+                "the ID of a test and that of a leader have 1 to {} ASCII characters and no \
+                 spaces",
+                Self::MAX_ID_BYTES
+            )),
+        }
+    }
+}
+
 impl std::fmt::Display for TestRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (test, leader) = (printable(&self.test_id), printable(&self.leader_id));
@@ -88,9 +109,35 @@ pub struct NodeDescription {
     /// The leader's test that occupies the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy_with: Option<TestRef>,
+    /// Who has brought the latest test, if there was one since the start of the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_use: Option<LastUse>,
     /// What it knows about certificates that have been revoked.
     #[serde(default)]
     pub revocation_lists: RevocationLists,
+}
+
+/// A leader has brought a test to an agent.
+///
+/// Somebody with a copy of a leader's key looks like this leader. So agents tell each
+/// leader what happened before, for people to compare that with what they know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastUse {
+    /// Another one for each use.
+    pub id: String,
+    /// The name in the certificate of the leader.
+    pub leader: String,
+    /// The number of that certificate.
+    pub serial: String,
+    /// From where, as the agent sees it.
+    pub address: IpAddr,
+    /// `None` for one that was started by hand, which no leader controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<TestRef>,
+    /// How long ago that was, by the clock of the agent.
+    pub ago_ms: u64,
+    /// From where the leader has just asked that gets to know this.
+    pub your_address: IpAddr,
 }
 
 /// One for each CA that somebody trusts.
@@ -185,6 +232,14 @@ pub struct PrepareRequest {
     /// What this agent is probably going to have to do, for it to compare with
     /// its machine. The configuration has no rate.
     pub planned_load: PlannedLoad,
+}
+
+/// Answer to `prepare`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrepareAnswer {
+    /// The last use before this one, if there was one since the start of the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_use: Option<LastUse>,
 }
 
 /// `start`: begin to generate load.

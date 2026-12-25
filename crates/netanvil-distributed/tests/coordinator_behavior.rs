@@ -14,6 +14,7 @@ use netanvil_distributed::{
     DistributedTestResult, LeaderCommand, NodeClient, NodeError, NodeStatus,
 };
 use netanvil_proto::cluster::*;
+use netanvil_serve::Name;
 use netanvil_types::{
     ControllerInfo, ControllerType, HoldCommand, MetricsSource, MetricsSummary, NetAnvilError,
     NodeId, NodeInfo, NodeState, PacketCounterDeltas, Placement, PluginConfig, PluginLimits,
@@ -86,6 +87,10 @@ struct Fake {
     confused_at: Option<f64>,
     /// What it says about its machine at a time of the test.
     warns: fn(f64) -> Vec<String>,
+    /// Who has used it before.
+    last_use: Option<LastUse>,
+    /// The same if somebody comes between the first look and the test.
+    used_meanwhile: Option<LastUse>,
     lists: RevocationLists,
     refuses_lists: bool,
 
@@ -142,6 +147,8 @@ fn agent(id: &str) -> Fake {
         latency: 0.0,
         confused_at: None,
         warns: |_| Vec::new(),
+        last_use: None,
+        used_meanwhile: None,
         lists: Vec::new(),
         refuses_lists: false,
         config: None,
@@ -425,6 +432,10 @@ impl NodeClient for Cluster {
         Ok(None)
     }
 
+    fn name(&self) -> Name {
+        "leader1".parse().unwrap()
+    }
+
     fn revocation_lists(&self) -> (RevocationLists, String) {
         let lists = self.1.borrow();
         (lists.clone(), json!(*lists).to_string())
@@ -467,13 +478,18 @@ impl NodeClient for Cluster {
                 release: "1.2.3".into(),
                 instance: a.instance.clone(),
                 busy_with: a.busy_with.as_ref().map(|(test, _)| test.clone()),
+                last_use: a.last_use.clone(),
                 revocation_lists: a.lists.clone(),
             })
         })
         .await
     }
 
-    async fn prepare(&self, addr: &str, request: &PrepareRequest) -> Result<(), NodeError> {
+    async fn prepare(
+        &self,
+        addr: &str,
+        request: &PrepareRequest,
+    ) -> Result<PrepareAnswer, NodeError> {
         let mut upload = self.0.borrow()[addr].uploads_for;
         if self.0.borrow()[addr].far_from == request.test.leader_id {
             upload += 1.0;
@@ -492,7 +508,9 @@ impl NodeClient for Cluster {
             }
             a.config = Some(request.clone());
             a.prepared = Some(Instant::now());
-            Ok(())
+            Ok(PrepareAnswer {
+                last_use: a.used_meanwhile.clone().or(a.last_use.clone()),
+            })
         });
         let answer = answer.await;
         if self.loses(addr, |a| &mut a.lost_prepare_answers) {
@@ -2474,4 +2492,82 @@ async fn agents_get_the_lists_of_their_leader() {
     };
     let (seen, ()) = tokio::join!(run(&cluster, leader), meanwhile);
     assert_eq!(seen.result().error, None);
+}
+
+fn used_by(leader: &str, id: &str, address: &str) -> Option<LastUse> {
+    Some(LastUse {
+        id: id.into(),
+        leader: leader.into(),
+        serial: "4f2a".into(),
+        address: address.parse().unwrap(),
+        test: Some(TestRef {
+            test_id: id.into(),
+            leader_id: "l".into(),
+        }),
+        ago_ms: 60_000,
+        your_address: "10.0.0.1".parse().unwrap(),
+    })
+}
+
+/// The result of a test says that somebody else has used an agent before, and the same is
+/// not counted again with each test.
+#[tokio::test(start_paused = true)]
+async fn a_result_says_who_else_uses_the_name_of_the_leader() {
+    let thief = used_by("leader1", "unknown", "10.0.0.9");
+    let agents: Arc<Mutex<Vec<AgentStatus>>> = Arc::default();
+    // In the first test, the thief comes to one of them after the leader has asked who it
+    // is.
+    for asked_before in [used_by("leader1", "known", "10.0.0.1"), thief.clone()] {
+        let cluster = Cluster::of(&[
+            Fake {
+                last_use: thief.clone(),
+                ..agent("a")
+            },
+            Fake {
+                last_use: asked_before,
+                used_meanwhile: thief.clone(),
+                ..agent("b")
+            },
+            Fake {
+                last_use: used_by("leader1", "known", "10.0.0.9"),
+                ..agent("c")
+            },
+            Fake {
+                last_use: used_by("leader2", "unknown", "10.0.0.9"),
+                ..agent("d")
+            },
+            agent("e"),
+        ]);
+        let mut leader = coordinator(&cluster, config(5));
+        leader.set_agents(agents.clone());
+        leader.set_memory(Rc::new(|test, _| Some(test.unwrap().test_id == "known")));
+        let seen = run(&cluster, leader).await;
+        let warnings = |i: usize| &seen.result().nodes[i].warnings;
+        for i in [0, 1] {
+            let [warning] = &warnings(i)[..] else {
+                panic!("{:?}", warnings(i));
+            };
+            for part in [
+                "by leader \"leader1\" (serial 4f2a) from 10.0.0.9, test unknown",
+                "which did not start that test at that time",
+                "this leader has the address 10.0.0.1",
+                "see REVOKING in netanvil-cli-certs(1)",
+            ] {
+                assert!(warning.contains(part), "{part}: {warning}");
+            }
+        }
+        for i in [2, 3, 4] {
+            assert_eq!(warnings(i), &Vec::<String>::new());
+        }
+        let agents = agents.lock().unwrap();
+        let uses: Vec<_> = agents.iter().map(|agent| agent.unknown_uses).collect();
+        assert_eq!(uses, [1, 1, 0, 0, 0]);
+        let tests = agents.iter().map(|agent| {
+            let test = agent.last_use.as_ref()?.said.test.as_ref()?;
+            Some(test.test_id.as_str())
+        });
+        let tests: Vec<_> = tests.collect();
+        let [known, unknown] = [Some("known"), Some("unknown")];
+        assert_eq!(tests, [unknown, unknown, known, unknown, None]);
+    }
 }

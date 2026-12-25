@@ -18,7 +18,7 @@ use netanvil_core::control_loop::{override_signals, ControlLoop};
 use netanvil_core::Limits;
 use netanvil_metrics::LatencyHistograms;
 use netanvil_proto::cluster::{
-    heartbeats_per_interval, lease_for, Counts, NodeResult, PrepareRequest, RateRequest,
+    heartbeats_per_interval, lease_for, Counts, LastUse, NodeResult, PrepareRequest, RateRequest,
     RefusalCode, ReportRequest, StartRequest, StopRequest, TestPhase, TestRef, TestReport,
     TestRequest, WindowReport, PROTOCOL_VERSION, RELEASE,
 };
@@ -35,7 +35,7 @@ use netanvil_types::{
 use tokio::time::Instant;
 
 use crate::agents::{
-    look_at, share_lists, update, within, AgentStatus, LOOK_AGAIN, REQUEST_TIMEOUT,
+    look_at, share_lists, update, within, AgentStatus, Memory, LOOK_AGAIN, REQUEST_TIMEOUT,
 };
 use crate::allocation::{allocate, divide, Capacity};
 use crate::client::{AgentCertificate, NodeClient, NodeError};
@@ -158,7 +158,8 @@ pub struct NodeOutcome {
     pub certificate: Option<Name>,
     pub status: NodeStatus,
     pub error: Option<String>,
-    /// Limits of its machine that may have influenced the test.
+    /// Limits of its machine that may have influenced the test, and whether somebody else
+    /// has used it in the name of this leader before.
     pub warnings: Vec<String>,
     pub target_rps: f64,
     /// From the agent's last report if it could not deliver its result.
@@ -193,7 +194,7 @@ struct Node {
     error: Option<String>,
     /// The error is one of the configuration.
     invalid: bool,
-    /// What it said about its machine. Logged already.
+    /// See [`NodeOutcome::warnings`]. Logged already.
     warnings: Vec<String>,
     /// When the latest report arrived. No earlier than the moment from which
     /// the agent's lease can run.
@@ -311,6 +312,7 @@ pub struct DistributedCoordinator<C> {
     nodes: Vec<Node>,
     /// What is known about each of them. In the same order while the test runs.
     agents: Arc<Mutex<Vec<AgentStatus>>>,
+    memory: Memory,
     /// When all of them were asked for more than a test needs.
     looked: Instant,
     /// Sequence number of the last rate that was sent.
@@ -360,6 +362,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             lease: lease_for(config.control_interval),
             nodes: Vec::new(),
             agents: Arc::default(),
+            memory: Rc::new(|_, _| None),
             looked: Instant::now(),
             seq: 0,
             new_controller: Some(Box::new(new_controller)),
@@ -416,6 +419,12 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     /// Where to keep the state of the agents up to date.
     pub fn set_agents(&mut self, agents: Arc<Mutex<Vec<AgentStatus>>>) {
         self.agents = agents;
+    }
+
+    /// What this leader knows of its earlier tests. Without that, only another address
+    /// can show that somebody else uses its name.
+    pub fn set_memory(&mut self, memory: Memory) {
+        self.memory = memory;
     }
 
     /// Controls the test while [`run`](Self::run) is running.
@@ -484,7 +493,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         let (client, addrs) = (self.client.clone(), self.addrs.clone());
         let looks = self.while_obeying(look_at(&*client, &addrs)).await;
         self.looked = Instant::now();
-        update(&self.agents, &*client, &addrs, &looks);
+        update(&self.agents, &*client, &addrs, &looks, &self.memory);
 
         let mut problems = Vec::new();
         let mut instances: Vec<(String, String)> = Vec::new();
@@ -778,7 +787,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             // Until it has refused, an agent may have got the request, and has
             // to be stopped if the test does not start.
             node.phase = Some(TestPhase::Preparing);
-            async move { (i, within(limit, client.prepare(&addr, &request)).await) }
+            async move {
+                let asked = SystemTime::now();
+                let answer = within(limit, client.prepare(&addr, &request)).await;
+                (i, answer.map(|answer| (answer.last_use, asked)))
+            }
         };
         // Leaders that want the same agents ask the same one first. Whoever gets
         // it gets the others as well, instead of each getting some of them.
@@ -808,9 +821,10 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     }
                     let node = &mut self.nodes[i];
                     match answer {
-                        Ok(()) => {
+                        Ok((last_use, asked)) => {
                             node.accepted = true;
                             node.reported = Instant::now();
+                            self.note_last_use(i, last_use, asked);
                         }
                         Err(e) => {
                             if let NodeError::Refused { code, .. } = &e {
@@ -837,6 +851,17 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             }
         }
         self.check_everyone_takes_part()
+    }
+
+    /// Now it is certain who has used an agent before this test. If that seems to have
+    /// been somebody else in the name of this leader, the result says so.
+    fn note_last_use(&mut self, i: usize, last_use: Option<LastUse>, asked: SystemTime) {
+        let (own_name, node) = (self.client.name(), &mut self.nodes[i]);
+        let agent = &mut self.agents.lock().unwrap()[i];
+        agent.set_last_use(last_use, asked, own_name.as_str(), &self.memory);
+        let last_use = agent.last_use.as_ref();
+        let warning = last_use.and_then(|last_use| last_use.warning.clone());
+        node.warnings.extend(warning);
     }
 
     /// The configuration without what the leader takes care of for all agents

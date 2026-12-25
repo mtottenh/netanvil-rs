@@ -24,7 +24,7 @@ use netanvil_types::ControllerView;
 use utoipa::OpenApi;
 use utoipa_scalar::Scalar;
 
-use crate::agents::AgentStatus;
+use crate::agents::{AgentStatus, PastUse};
 use crate::coordinator::DistributedProgressUpdate;
 use crate::leader_server;
 use crate::result_store::StoredTestResult;
@@ -377,6 +377,15 @@ async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<Value> {
 
 fn describe_agent(agent: &AgentStatus) -> Value {
     let certificate = agent.certificate.as_ref();
+    let last_use = |PastUse { said, at, .. }: &PastUse| {
+        json!({
+            "leader": said.leader,
+            "serial": said.serial,
+            "address": said.address,
+            "test": said.test,
+            "at": timestamp(*at),
+        })
+    };
     json!({
         "id": agent.id.0,
         "addr": agent.addr,
@@ -389,7 +398,96 @@ fn describe_agent(agent: &AgentStatus) -> Value {
         },
         "last_seen": agent.last_seen.map(timestamp),
         "error": agent.error,
+        "last_use": agent.last_use.as_ref().map(last_use),
         "revocation_lists": agent.revocation_lists,
         "warnings": agent.warnings().collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use netanvil_proto::cluster::{LastUse, RevocationList, TestRef};
+    use netanvil_types::{NodeId, NodeState};
+
+    use super::*;
+    use crate::client::AgentCertificate;
+
+    /// The manual has these names.
+    #[test]
+    fn an_agent_is_shown_with_all_that_is_known_about_it() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + secs);
+        let said = LastUse {
+            id: "1".into(),
+            leader: "leader1".into(),
+            serial: "4f2a".into(),
+            address: "10.0.0.9".parse().unwrap(),
+            test: Some(TestRef {
+                test_id: "t".into(),
+                leader_id: "l".into(),
+            }),
+            ago_ms: 5,
+            your_address: "10.0.0.1".parse().unwrap(),
+        };
+        let agent = AgentStatus {
+            id: NodeId("a".into()),
+            addr: "a.example:9090".into(),
+            certificate: Some(AgentCertificate {
+                name: Some("a.example".parse().unwrap()),
+                until: at(3),
+            }),
+            cores: 2,
+            state: Some(NodeState::Idle),
+            last_seen: Some(at(2)),
+            error: Some("another version".into()),
+            last_use: Some(PastUse {
+                said,
+                at: at(1),
+                warning: Some("used by somebody else".into()),
+            }),
+            unknown_uses: 1,
+            revocation_lists: vec![RevocationList {
+                ca: "CA 1".into(),
+                number: Some("7".into()),
+                issued: None,
+            }],
+            about_lists: Some("has another list".into()),
+        };
+        let expected = json!({
+            "id": "a",
+            "addr": "a.example:9090",
+            "certificate": "a.example",
+            "certificate_until": "2027-01-15T08:00:03Z",
+            "cores": 2,
+            "state": "Idle",
+            "last_seen": "2027-01-15T08:00:02Z",
+            "error": "another version",
+            "last_use": {
+                "leader": "leader1",
+                "serial": "4f2a",
+                "address": "10.0.0.9",
+                "test": { "test_id": "t", "leader_id": "l" },
+                "at": "2027-01-15T08:00:01Z",
+            },
+            "revocation_lists": [{ "ca": "CA 1", "number": "7", "issued": null }],
+            "warnings": ["used by somebody else", "has another list"],
+        });
+        assert_eq!(describe_agent(&agent), expected);
+
+        let unknown = json!({
+            "id": "b:1",
+            "addr": "b:1",
+            "certificate": null,
+            "certificate_until": null,
+            "cores": 0,
+            "state": "Unreachable",
+            "last_seen": null,
+            "error": null,
+            "last_use": null,
+            "revocation_lists": [],
+            "warnings": [],
+        });
+        assert_eq!(describe_agent(&AgentStatus::unknown("b:1")), unknown);
+    }
 }

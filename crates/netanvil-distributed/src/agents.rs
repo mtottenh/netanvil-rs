@@ -1,14 +1,19 @@
 //! The agents as a leader sees them, during its tests and between them.
 //!
-//! They get the list of revoked certificates from their leaders. So whoever has a copy of
-//! the key of a leader cannot use them any more once its certificate has been revoked.
+//! Whoever has a copy of the key of a leader looks like that leader. So an agent tells
+//! who has used it last, which can show that there is such a copy, and it gets the list
+//! of revoked certificates from its leaders, which makes the copy useless.
 
 use std::future::Future;
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use futures::future::join_all;
-use netanvil_proto::cluster::{NodeDescription, RevocationList, RevocationLists, RevokedRequest};
+use netanvil_proto::cluster::{
+    LastUse, NodeDescription, RevocationList, RevocationLists, RevokedRequest, TestRef,
+};
+use netanvil_serve::timestamp;
 use netanvil_types::text::printable;
 use netanvil_types::{NodeId, NodeState};
 
@@ -37,22 +42,44 @@ pub struct AgentStatus {
     pub last_seen: Option<SystemTime>,
     /// Why this leader cannot use it.
     pub error: Option<String>,
+    /// Who has brought the latest test to it, as far as it has said so.
+    pub last_use: Option<PastUse>,
+    /// How often this leader has noticed that somebody else uses its name there.
+    pub unknown_uses: u64,
     /// What the agent knows about certificates that have been revoked.
     pub revocation_lists: RevocationLists,
     /// What people have to know about these lists.
     pub about_lists: Option<String>,
 }
 
+/// How an agent was used.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PastUse {
+    pub said: LastUse,
+    /// When that was, by the clock of this leader. It was not earlier.
+    pub at: SystemTime,
+    /// If somebody else seems to use the name of this leader.
+    pub warning: Option<String>,
+}
+
+/// Whether this leader can have brought a test to an agent at a time, which is a little
+/// too early rather than too late. `None` if it does not know. A test that somebody has
+/// started by hand has no name.
+pub type Memory = Rc<dyn Fn(Option<&TestRef>, SystemTime) -> Option<bool>>;
+
 /// What an agent has said about itself.
 #[derive(Debug)]
 pub(crate) struct Look {
     pub description: NodeDescription,
+    /// By the clock of this leader, before the agent was asked.
+    asked: SystemTime,
     about_lists: Option<String>,
 }
 
 /// Ask an agent who it is. It then also refuses the certificates that this leader
 /// refuses.
 pub(crate) async fn look(client: &impl NodeClient, addr: &str) -> Result<Look, NodeError> {
+    let asked = SystemTime::now();
     let mut description = within(REQUEST_TIMEOUT, client.describe(addr)).await?;
     let about_lists = match description.check_version() {
         Ok(()) => {
@@ -64,6 +91,7 @@ pub(crate) async fn look(client: &impl NodeClient, addr: &str) -> Result<Look, N
     };
     Ok(Look {
         description,
+        asked,
         about_lists,
     })
 }
@@ -128,7 +156,7 @@ fn differing<'a>(
 
 impl AgentStatus {
     /// Before an agent has answered for the first time.
-    fn unknown(addr: &str) -> Self {
+    pub(crate) fn unknown(addr: &str) -> Self {
         Self {
             id: NodeId(addr.into()),
             addr: addr.into(),
@@ -137,6 +165,8 @@ impl AgentStatus {
             state: None,
             last_seen: None,
             error: None,
+            last_use: None,
+            unknown_uses: 0,
             revocation_lists: Vec::new(),
             about_lists: None,
         }
@@ -144,12 +174,20 @@ impl AgentStatus {
 
     /// What people have to know about it, beside why it cannot be used.
     pub fn warnings(&self) -> impl Iterator<Item = &String> {
-        self.about_lists.iter()
+        let last_use = self.last_use.as_ref();
+        let about_use = last_use.and_then(|last_use| last_use.warning.as_ref());
+        about_use.into_iter().chain(&self.about_lists)
     }
 
     /// Take over what the agent has said now. What it does not say any more is still
     /// known.
-    fn update(&mut self, look: &Result<Look, NodeError>, certificate: Option<AgentCertificate>) {
+    fn update(
+        &mut self,
+        look: &Result<Look, NodeError>,
+        certificate: Option<AgentCertificate>,
+        own_name: &str,
+        memory: &Memory,
+    ) {
         self.certificate = certificate.or(self.certificate.take());
         let look = match look {
             Ok(look) => look,
@@ -169,6 +207,7 @@ impl AgentStatus {
             description.revocation_lists.clone(),
             look.about_lists.clone(),
         );
+        self.set_last_use(description.last_use.clone(), look.asked, own_name, memory);
     }
 
     pub(crate) fn set_lists(&mut self, lists: RevocationLists, about_lists: Option<String>) {
@@ -181,11 +220,85 @@ impl AgentStatus {
         }
         self.about_lists = about_lists;
     }
+
+    /// `asked` is when the agent was asked for that.
+    pub(crate) fn set_last_use(
+        &mut self,
+        said: Option<LastUse>,
+        asked: SystemTime,
+        own_name: &str,
+        memory: &Memory,
+    ) {
+        let known = self.last_use.as_ref().map(|last_use| &last_use.said.id);
+        let Some(said) = said.filter(|said| Some(&said.id) != known) else {
+            return;
+        };
+        // An agent has its own clock, but counts as fast as this one.
+        let ago = Duration::from_millis(said.ago_ms);
+        let at = asked.checked_sub(ago).unwrap_or(SystemTime::UNIX_EPOCH);
+        let was_here = memory(said.test.as_ref(), at);
+        let text = describe(&said, at);
+        let warning = is_somebody_else(&said, own_name, was_here)
+            .map(|why| format!("{text}. {why}. {IF_THAT_IS_WRONG}"));
+        match &warning {
+            Some(warning) => {
+                self.unknown_uses += 1;
+                tracing::warn!("{self}: {warning}");
+            }
+            // Whoever wants to know what this leader does finds it elsewhere.
+            None if was_here == Some(true) => {}
+            None => tracing::info!("{self}: {text}"),
+        }
+        self.last_use = Some(PastUse { said, at, warning });
+    }
 }
 
 impl std::fmt::Display for AgentStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "agent {} ({})", self.id, self.addr)
+    }
+}
+
+const IF_THAT_IS_WRONG: &str = "If nobody has done that on purpose, somebody else has a copy of \
+                                the key of this leader: see REVOKING in netanvil-cli-certs(1)";
+
+fn describe(said: &LastUse, at: SystemTime) -> String {
+    let test = match &said.test {
+        Some(test) => test.to_string(),
+        None => "a test that was started by hand".into(),
+    };
+    format!(
+        "last used at {} by leader \"{}\" (serial {}) from {}, {test}",
+        timestamp(at),
+        printable(&said.leader),
+        printable(&said.serial),
+        said.address
+    )
+}
+
+/// Why that seems to have been somebody else than this leader, but with its name.
+/// `was_here` is what this leader remembers.
+fn is_somebody_else(said: &LastUse, own_name: &str, was_here: Option<bool>) -> Option<String> {
+    if said.leader != own_name {
+        return None;
+    }
+    let is_same_address = said.address == said.your_address;
+    let has_other_address = format!("this leader has the address {}", said.your_address);
+    match was_here {
+        Some(true) => None,
+        Some(false) if is_same_address => Some(
+            "That is the name of this leader, which did not start that test at that time. \
+             'netanvil-cli leader' on the same machine has the same name"
+                .into(),
+        ),
+        Some(false) => Some(format!(
+            "That is the name of this leader, which did not start that test at that time, and \
+             {has_other_address}"
+        )),
+        None if is_same_address => None,
+        None => Some(format!(
+            "That is the name of this leader, but {has_other_address}"
+        )),
     }
 }
 
@@ -195,7 +308,9 @@ pub(crate) fn update(
     client: &impl NodeClient,
     addrs: &[String],
     looks: &[Result<Look, NodeError>],
+    memory: &Memory,
 ) {
+    let own_name = client.name().to_string();
     let mut agents = agents.lock().unwrap();
     let mut before = std::mem::take(&mut *agents);
     for (addr, look) in addrs.iter().zip(looks) {
@@ -204,7 +319,7 @@ pub(crate) fn update(
             Some(i) => before.swap_remove(i),
             None => AgentStatus::unknown(addr),
         };
-        agent.update(look, client.certificate(addr));
+        agent.update(look, client.certificate(addr), &own_name, memory);
         agents.push(agent);
     }
 }
@@ -214,6 +329,7 @@ pub(crate) async fn look_after(
     agents: &Mutex<Vec<AgentStatus>>,
     client: &impl NodeClient,
     addrs: &[String],
+    memory: &Memory,
 ) {
     let looks = look_at(client, addrs).await;
     let errors = |agents: &Mutex<Vec<AgentStatus>>| {
@@ -224,7 +340,7 @@ pub(crate) async fn look_after(
         errors.collect::<Vec<_>>()
     };
     let before = errors(agents);
-    update(agents, client, addrs, &looks);
+    update(agents, client, addrs, &looks, memory);
     for (addr, error) in errors(agents) {
         let before = before.iter().find(|(a, _)| *a == addr);
         let before = before.and_then(|(_, error)| error.as_ref());
@@ -251,22 +367,93 @@ pub(crate) async fn within<T>(
 mod tests {
     use super::*;
 
+    fn last_use(leader: &str, address: &str, test: Option<&str>) -> LastUse {
+        LastUse {
+            id: "1".into(),
+            leader: leader.into(),
+            serial: "4f2a".into(),
+            address: address.parse().unwrap(),
+            test: test.map(|test| TestRef {
+                test_id: test.into(),
+                leader_id: "l".into(),
+            }),
+            ago_ms: 0,
+            your_address: "10.0.0.1".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn whoever_has_the_name_of_this_leader_should_be_this_leader() {
+        const HERE: &str = "10.0.0.1";
+        const ELSEWHERE: &str = "10.0.0.9";
+        for (address, was_here, expected) in [
+            (HERE, Some(true), &[][..]),
+            // The address can change.
+            (ELSEWHERE, Some(true), &[]),
+            (HERE, None, &[]),
+            (ELSEWHERE, None, &["has the address 10.0.0.1"]),
+            (HERE, Some(false), &["did not start", "netanvil-cli leader"]),
+            (
+                ELSEWHERE,
+                Some(false),
+                &["did not start", "the address 10.0.0.1"],
+            ),
+        ] {
+            let why = is_somebody_else(&last_use("a", address, Some("t")), "a", was_here);
+            assert_eq!(
+                why.is_some(),
+                !expected.is_empty(),
+                "{address} {was_here:?}"
+            );
+            for part in expected {
+                assert!(why.as_ref().unwrap().contains(part), "{why:?}");
+            }
+            let other = is_somebody_else(&last_use("b", address, Some("t")), "a", was_here);
+            assert_eq!(other, None);
+        }
+    }
+
+    #[test]
+    fn a_use_is_described_with_all_that_is_known() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert_eq!(
+            describe(&last_use("a", "10.0.0.9", Some("17")), at),
+            "last used at 2027-01-15T08:00:00Z by leader \"a\" (serial 4f2a) from 10.0.0.9, \
+             test 17 of leader l"
+        );
+        // An agent could say anything.
+        let odd = describe(&last_use("a\n\x1b[2J", "fd00::9", None), at);
+        assert!(odd.contains("leader \"a\\n\\u{1b}[2J\" (serial"), "{odd}");
+        assert!(
+            odd.ends_with("from fd00::9, a test that was started by hand"),
+            "{odd}"
+        );
+    }
+
     /// Only what it says about the past is kept: a new process does not know it.
     #[test]
     fn an_agent_that_does_not_answer_is_still_known() {
+        let memory: Memory = Rc::new(|_, _| None);
         let mut agent = AgentStatus::unknown("10.0.0.2:7070");
         let refused = || Err(NodeError::NoAnswer("connection refused".into()));
-        agent.update(&refused(), None);
+        agent.update(&refused(), None, "a", &memory);
         assert_eq!((agent.state, agent.last_seen), (None, None));
         assert_eq!(agent.error.as_deref(), Some("connection refused"));
         assert_eq!(agent.id.0, "10.0.0.2:7070");
 
         agent.last_seen = Some(SystemTime::UNIX_EPOCH);
+        agent.set_last_use(
+            Some(last_use("a", "10.0.0.9", Some("t"))),
+            SystemTime::now(),
+            "a",
+            &memory,
+        );
         agent.set_lists(Vec::new(), Some("has another list".into()));
         let before = agent.clone();
-        agent.update(&refused(), None);
+        agent.update(&refused(), None, "a", &memory);
+        agent.set_last_use(None, SystemTime::now(), "a", &memory);
         assert_eq!(agent, before);
         let warnings: Vec<_> = agent.warnings().collect();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
     }
 }

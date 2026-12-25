@@ -77,7 +77,16 @@ fn run_until_killed(
     tokio::sync::oneshot::Sender<()>,
     std::thread::JoinHandle<()>,
 ) {
-    let config = queue_config(agents);
+    run_config_until_killed(queue, queue_config(agents))
+}
+
+fn run_config_until_killed(
+    queue: &TestQueue,
+    config: QueueConfig,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
     let (kill, killed) = tokio::sync::oneshot::channel();
     let scheduler = queue.clone();
     let thread = std::thread::spawn(move || {
@@ -1008,4 +1017,89 @@ fn a_cancelled_test_takes_no_changes_from_then_on() {
             done = tokio::time::timeout(Duration::from_secs(20), client) => done.unwrap(),
         }
     });
+}
+
+/// Somebody has a copy of the key of this leader. To the agent they are the same, but not
+/// to the leader. Whether it runs at that time or not makes no difference.
+#[test]
+fn a_leader_notices_that_somebody_else_uses_its_certificate() {
+    let _alone = alone();
+    let server = recording::http();
+    let (agent, dir) = (start_agent(1), tempfile::tempdir().unwrap());
+    let thief = open_queue(&dir.path().join("thief"));
+    run_scheduler(&thief, &[&agent]);
+    let run = |queue: &TestQueue| {
+        let id = queue.enqueue(spec(&server), &operator()).unwrap();
+        let info = wait_for(queue, &id);
+        assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
+        let mut result = queue.get_result(&id).unwrap();
+        // Others are about the limits of the machine.
+        let mut warnings = result.nodes.remove(0).warnings;
+        warnings.retain(|warning| warning.contains("last used"));
+        (id, warnings)
+    };
+    let open = || {
+        let config = queue_config(&[&agent]);
+        (
+            open_queue(dir.path()),
+            config.leader_metrics.clone(),
+            config,
+        )
+    };
+    let assert_about = |warnings: &[String], test: &TestId| {
+        let [warning] = warnings else {
+            panic!("{warnings:?}");
+        };
+        for part in [
+            "from 127.0.0.1",
+            &format!("test {test} of leader"),
+            "which did not start that test at that time",
+        ] {
+            assert!(warning.contains(part), "{part}: {warning}");
+        }
+    };
+
+    let (queue, metrics, config) = open();
+    let (kill, daemon) = run_config_until_killed(&queue, config);
+    let uses = |metrics: &LeaderMetricsState| {
+        let agents = metrics.agents().lock().unwrap();
+        agents.iter().map(|agent| agent.unknown_uses).sum::<u64>()
+    };
+    let (_, first) = run(&queue);
+    // Its own tests are no reason for a warning.
+    let (_, second) = run(&queue);
+    assert_eq!([first, second].concat(), Vec::<String>::new());
+    assert_eq!(uses(&metrics), 0);
+    let (stolen, _) = run(&thief);
+    let (_, warnings) = run(&queue);
+    assert_about(&warnings, &stolen);
+    assert_eq!(uses(&metrics), 1);
+    // Once is enough.
+    assert_eq!(run(&queue).1, Vec::<String>::new());
+    assert_eq!(uses(&metrics), 1);
+
+    kill.send(()).unwrap();
+    daemon.join().unwrap();
+    drop(queue);
+    let look = || {
+        let (queue, metrics, config) = open();
+        let (kill, daemon) = run_config_until_killed(&queue, config);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let found = loop {
+            assert!(Instant::now() < deadline, "the agent does not answer");
+            if let [agent] = &metrics.agents().lock().unwrap()[..] {
+                let warnings: Vec<String> = agent.warnings().cloned().collect();
+                break (warnings, agent.unknown_uses);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        kill.send(()).unwrap();
+        daemon.join().unwrap();
+        found
+    };
+    assert_eq!(look(), (vec![], 0));
+    let (stolen, _) = run(&thief);
+    let (warnings, uses) = look();
+    assert_about(&warnings, &stolen);
+    assert_eq!(uses, 1);
 }

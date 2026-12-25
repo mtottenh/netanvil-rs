@@ -14,6 +14,7 @@
 //!   cannot be added.
 //! - [`Kind::permissions`] is the only list of who may do what.
 //! - [`Caller`] is a client as a handler sees it: a name, and what it may do.
+//!   [`ClientAddress`] is where it comes from.
 //! - [`Audit`] is the record of who has changed something.
 //! - [`Service`] accepts connections and applies the limits.
 //! - [`ClientTls`] is the counterpart of [`ServerTls`] for those who use a service.
@@ -36,7 +37,9 @@ mod server;
 #[cfg(test)]
 mod tests;
 
-pub use access::{is_loopback, Access, Caller, ClientTls, Port, RevocationList, ServerTls, Who};
+pub use access::{
+    is_loopback, Access, Caller, ClientAddress, ClientTls, Port, RevocationList, ServerTls, Who,
+};
 pub use answer::{without_values, ApiResponse, JsonBody, Refused};
 pub use audit::{timestamp, About, Audit};
 pub use ends::{unix_seconds, OwnCertificate};

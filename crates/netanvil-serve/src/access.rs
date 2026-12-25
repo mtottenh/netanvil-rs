@@ -127,6 +127,9 @@ pub trait ClientTls: Send + Sync {
     /// When the certificate of a service ends, given as DER.
     fn server_until(&self, certificate: &[u8]) -> Result<SystemTime, String>;
 
+    /// Who the client is for a service.
+    fn name(&self) -> Name;
+
     /// The newest list of revoked certificates of each CA that the client trusts, and all
     /// of them in PEM form.
     fn revocation_lists(&self) -> (Vec<RevocationList>, String);
@@ -350,6 +353,21 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
             }),
             Err(why) => Err(Refused::new(StatusCode::FORBIDDEN, why)),
         }
+    }
+}
+
+/// From where the client of a request has connected. A handler that needs to know takes
+/// it as an argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientAddress(pub IpAddr);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientAddress {
+    type Rejection = Refused;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Refused> {
+        let peer = parts.extensions.get::<Peer>();
+        let peer = peer.ok_or_else(Refused::unknown_client)?;
+        Ok(Self(peer.client.address.ip().to_canonical()))
     }
 }
 

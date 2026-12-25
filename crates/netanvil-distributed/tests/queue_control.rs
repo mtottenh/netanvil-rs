@@ -14,6 +14,7 @@ use control_sim::*;
 use netanvil_core::{build_rate_controller, Clock, ControlTiming};
 use netanvil_distributed::{AgentCertificate, DistributedCoordinator, NodeClient, NodeError};
 use netanvil_proto::cluster::*;
+use netanvil_serve::Name;
 use netanvil_types::{NodeId, NodeInfo, NodeState, RateConfig, TestConfig};
 use serde_json::{json, Value};
 use tokio::time::Instant;
@@ -119,6 +120,10 @@ impl NodeClient for Cluster {
         Ok(None)
     }
 
+    fn name(&self) -> Name {
+        "leader".parse().unwrap()
+    }
+
     fn revocation_lists(&self) -> (RevocationLists, String) {
         Default::default()
     }
@@ -140,14 +145,15 @@ impl NodeClient for Cluster {
             release: "simulated".into(),
             instance: addr.into(),
             busy_with: None,
+            last_use: None,
             revocation_lists: Vec::new(),
         })
     }
 
-    async fn prepare(&self, addr: &str, _: &PrepareRequest) -> Result<(), NodeError> {
+    async fn prepare(&self, addr: &str, _: &PrepareRequest) -> Result<PrepareAnswer, NodeError> {
         self.0.borrow_mut().agents[index(addr)].prepared = Instant::now();
         travel().await;
-        Ok(())
+        Ok(PrepareAnswer::default())
     }
 
     async fn start(&self, addr: &str, request: &StartRequest) -> Result<(), NodeError> {

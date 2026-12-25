@@ -221,7 +221,7 @@ Key API endpoints:
 | `/tests/{id}/hold` | PUT | Freeze rate at a given RPS |
 | `/tests/{id}/hold` | DELETE | Resume dynamic rate control |
 | `/tests/{id}/signal` | PUT | Push an external signal value |
-| `/agents` | GET | State of the agents, and warnings |
+| `/agents` | GET | State of the agents, who has used each of them last, and warnings |
 | `/health` | GET | Always `ok`. For probes, which have no certificate, use `--health-listen` |
 
 See [Security](docs/architecture.md#security) for who can do what, and what

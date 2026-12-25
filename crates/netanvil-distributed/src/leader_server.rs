@@ -62,6 +62,15 @@ impl LeaderMetricsState {
     pub fn snapshot(&self) -> Option<DistributedProgressUpdate> {
         self.inner.lock().unwrap().clone()
     }
+
+    /// In the text format of Prometheus.
+    fn exposition(&self) -> String {
+        let test = match self.snapshot() {
+            Some(p) => format_prometheus(&p),
+            None => "# No metrics available yet\n".to_string(),
+        };
+        test + &format_agents(&self.agents.lock().unwrap())
+    }
 }
 
 /// A tiny HTTP server exposing aggregated Prometheus metrics on the leader.
@@ -92,11 +101,7 @@ pub async fn handle_prometheus(
     State(state): State<LeaderMetricsState>,
     own: OwnCertificate,
 ) -> impl IntoResponse {
-    let mut body = match state.snapshot() {
-        Some(p) => format_prometheus(&p),
-        None => "# No metrics available yet\n".to_string(),
-    };
-    body += &own.exposition(&[(Kind::Leader, state.tls.until())]);
+    let body = state.exposition() + &own.exposition(&[(Kind::Leader, state.tls.until())]);
     (
         [(
             header::CONTENT_TYPE,
@@ -259,6 +264,24 @@ fn format_prometheus(p: &DistributedProgressUpdate) -> String {
     out
 }
 
+/// What is known about the agents whether there is a test or not.
+fn format_agents(agents: &[AgentStatus]) -> String {
+    let mut out = String::new();
+    let uses = agents
+        .iter()
+        // It has only a name of its own if it has answered.
+        .filter(|agent| agent.last_seen.is_some())
+        .map(|agent| (agent.id.0.as_str(), Some(agent.unknown_uses.to_string())));
+    family(
+        &mut out,
+        "netanvil_node_unknown_uses_total",
+        "counter",
+        "How often somebody else has used the agent node in the name of this leader.",
+        uses,
+    );
+    out
+}
+
 /// Append a metric with one sample per node that has a value.
 fn family<'a>(
     out: &mut String,
@@ -379,6 +402,23 @@ mod tests {
             assert!(body.lines().any(|l| l == line), "{line} not in {body}");
         }
         assert!(!body.contains("seconds{node_id=\"agent-2\"}"), "lost");
+    }
+
+    #[test]
+    fn prometheus_learns_who_else_uses_an_agent() {
+        let state = LeaderMetricsState::new(testing::client(Kind::Leader, Kind::Agent));
+        let known = AgentStatus {
+            id: NodeId("agent-1".into()),
+            last_seen: Some(UNIX_EPOCH),
+            unknown_uses: 2,
+            ..AgentStatus::unknown("a:1")
+        };
+        *state.agents().lock().unwrap() = vec![known, AgentStatus::unknown("b:1")];
+        let body = state.exposition();
+        let line = "netanvil_node_unknown_uses_total{node_id=\"agent-1\"} 2";
+        assert!(body.lines().any(|l| l == line), "{body}");
+        // It has not said its name yet.
+        assert!(!body.contains("b:1"), "{body}");
     }
 
     #[test]

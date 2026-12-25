@@ -4,9 +4,10 @@
 //! `DistributedCoordinator`, and stores results to the `ResultStore`.
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use netanvil_proto::cluster::TestRef;
 use netanvil_serve::{timestamp, Caller, ClientTls, Permission, Refused, Who};
@@ -14,7 +15,7 @@ use netanvil_types::{
     ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
 };
 
-use crate::agents::{look_after, LOOK_AGAIN};
+use crate::agents::{look_after, Memory, LOOK_AGAIN};
 use crate::client::HttpNodeClient;
 use crate::coordinator::{
     DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult, LeaderCommand,
@@ -104,6 +105,9 @@ impl From<Refused> for NotSent {
         Self::NotAllowed(refused)
     }
 }
+
+/// How much later an agent can seem to have been used than it was, by two clocks.
+const CLOCK_ERROR: Duration = Duration::from_secs(60);
 
 /// Configuration for the test queue scheduler.
 pub struct QueueConfig {
@@ -473,7 +477,8 @@ impl TestQueue {
         }
     }
 
-    /// Keep the agents up to date as long as there is no test for them. Never returns.
+    /// Keep the agents up to date as long as there is no test for them, and find out who
+    /// else uses them. Never returns.
     async fn look_after_agents(&self, config: &QueueConfig, next: &mut tokio::time::Instant) {
         let agents = config.leader_metrics.agents();
         loop {
@@ -481,10 +486,16 @@ impl TestQueue {
             *next = tokio::time::Instant::now() + LOOK_AGAIN;
             // Another one each time, as an agent can have been replaced meanwhile.
             match HttpNodeClient::new(config.tls.clone()) {
-                Ok(client) => look_after(agents, &client, &config.workers).await,
+                Ok(client) => look_after(agents, &client, &config.workers, &self.memory()).await,
                 Err(e) => tracing::warn!("cannot look at the agents: {e}"),
             }
         }
+    }
+
+    /// Which tests this leader knows to be its own.
+    fn memory(&self) -> Memory {
+        let queue = self.clone();
+        Rc::new(move |test, at| queue.lock().has_run(test, at))
     }
 
     /// The first test in the queue cannot be run.
@@ -514,6 +525,7 @@ impl TestQueue {
             coordinator.set_signal_source(HttpSignalPoller::new(source).into_source());
         }
         coordinator.set_agents(config.leader_metrics.agents().clone());
+        coordinator.set_memory(self.memory());
         coordinator.set_unwanted(self.lock().store.unwanted().to_vec());
         let progress = Arc::new(Mutex::new(None));
         let (latest, leader_metrics) = (progress.clone(), config.leader_metrics.clone());
@@ -630,6 +642,21 @@ impl QueueInner {
     fn take_first(&mut self, id: &TestId) -> Option<QueueEntry> {
         let is_first = self.pending.front().is_some_and(|e| e.info.id == *id);
         is_first.then(|| self.pending.pop_front())?
+    }
+
+    /// Whether this leader can have brought a test to an agent at that time. `None` if it
+    /// does not know, as the oldest tests are removed.
+    fn has_run(&self, test: Option<&TestRef>, at: SystemTime) -> Option<bool> {
+        let own = test.filter(|test| test.leader_id == self.store.leader_id());
+        let own = own.and_then(|test| self.info(&TestId(test.test_id.clone())));
+        if let Some(own) = own {
+            // Whoever can use an agent can also find out the IDs of the tests there, but
+            // not use them earlier.
+            let at = timestamp(at.checked_sub(CLOCK_ERROR).unwrap_or(at));
+            return Some(own.completed_at.as_ref().is_none_or(|end| at <= *end));
+        }
+        let is_complete = timestamp(at).as_str() > self.store.complete_since();
+        is_complete.then_some(false)
     }
 
     fn running(&self, id: &TestId) -> Option<&RunningTest> {
@@ -843,7 +870,7 @@ mod tests {
     use netanvil_serve::{Kind, Port};
 
     use super::*;
-    use crate::result_store::tests::distributed;
+    use crate::result_store::tests::{distributed, entry};
 
     fn config() -> TestConfig {
         TestConfig {
@@ -864,6 +891,51 @@ mod tests {
         request.join().unwrap_err();
         let id = queue.enqueue_config(config(), String::new()).unwrap();
         assert_eq!(queue.cancel_own(&id), CancelResult::Cancelled);
+    }
+
+    /// Somebody with a copy of its key can find out the ID of a test, but only when that
+    /// has begun.
+    #[test]
+    fn a_leader_knows_which_tests_it_has_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        let mut ended = entry(1, TestStatus::Completed);
+        ended.info.started_at = Some(timestamp(at(10_000)));
+        ended.info.completed_at = Some(timestamp(at(20_000)));
+        store.save(&ended).unwrap();
+        let mut running = entry(2, TestStatus::Running);
+        running.info.started_at = Some(timestamp(at(20_000)));
+        store.save(&running).unwrap();
+
+        // Which counts as failed after a restart.
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let inner = queue.lock();
+        let own_id = inner.store.leader_id();
+        let has_run = |test_id: &str, leader_id: &str, at| {
+            let test = TestRef {
+                test_id: test_id.into(),
+                leader_id: leader_id.into(),
+            };
+            inner.has_run(Some(&test), at)
+        };
+        let now = SystemTime::now();
+        for (id, at, expected) in [
+            ("t-1", at(9_999), Some(true)),
+            ("t-1", at(20_000), Some(true)),
+            ("t-1", at(20_060), Some(true)),
+            ("t-1", at(20_061), Some(false)),
+            ("t-2", now, Some(true)),
+            ("t-2", now + 10 * CLOCK_ERROR, Some(false)),
+            // Older ones may have been removed.
+            ("t-0", at(10_000), None),
+            ("t-0", at(10_001), Some(false)),
+        ] {
+            assert_eq!(has_run(id, own_id, at), expected, "{id} {at:?}");
+        }
+        assert_eq!(has_run("t-1", "other", at(15_000)), Some(false));
+        assert_eq!(inner.has_run(None, at(15_000)), Some(false));
+        assert_eq!(inner.has_run(None, at(5_000)), None);
     }
 
     /// A queue with a test that is running. Its load may be over already.

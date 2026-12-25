@@ -2,6 +2,7 @@
 //! which could have fallen into the wrong hands.
 
 use std::fs;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -61,7 +62,7 @@ impl Leader {
         answer.unwrap().json().unwrap()
     }
 
-    fn prepare(&self, id: &str, config: &TestConfig) -> Result<(), String> {
+    fn prepare(&self, id: &str, config: &TestConfig) -> Result<Option<LastUse>, String> {
         let request = PrepareRequest {
             protocol_version: PROTOCOL_VERSION,
             release: RELEASE.into(),
@@ -70,7 +71,8 @@ impl Leader {
             config: config.clone(),
             planned_load: config.planned_load(),
         };
-        self.send::<Value>("/cluster/prepare", &request).map(drop)
+        let answer: PrepareAnswer = self.send("/cluster/prepare", &request)?;
+        Ok(answer.last_use)
     }
 
     fn report(&self, id: &str, heard_ms: u64) -> Result<TestReport, String> {
@@ -91,6 +93,16 @@ impl Leader {
             self.send::<Value>("/cluster/start", &StartRequest { rate, placement })
         };
         until("the test is ready", || start().is_ok());
+    }
+
+    /// End a test, and wait until the agent is free.
+    fn stop(&self, id: &str) {
+        let request = ReportRequest {
+            test: test(id),
+            heard_ms: 0,
+        };
+        self.send::<Value>("/cluster/stop", &request).unwrap();
+        until("the agent is free", || self.is_free());
     }
 
     fn is_free(&self) -> bool {
@@ -198,4 +210,65 @@ fn a_revoked_leader_loses_the_agent() {
     assert_eq!(numbers(second.revoked(&before).unwrap()), new);
     let error = first.report("u", 0).unwrap_err();
     assert!(error.contains("CertificateRevoked"), "{error}");
+}
+
+/// Otherwise somebody with the certificate of a leader could make the answers of the agent
+/// so long that no other leader reads them, and so none could take that certificate away.
+#[test]
+fn an_agent_only_passes_on_what_is_short() {
+    let machine = Machine::new();
+    let agent = start_agent(machine.server(Kind::Agent));
+    let leader = Leader::new(&machine, "leader1", &agent);
+    let config = config("127.0.0.1:1");
+    for odd in ["", "a b", "a\nb", "\u{e4}", &"x".repeat(129)] {
+        let error = leader.prepare(odd, &config).unwrap_err();
+        assert!(error.starts_with("400 the ID of a test"), "{error}");
+        assert_eq!(leader.info().last_use, None);
+    }
+    let longest = "x".repeat(128);
+    assert_eq!(leader.prepare(&longest, &config), Ok(None));
+    leader.stop(&longest);
+}
+
+/// Whoever has a copy of a leader's key looks like that leader, except that this one
+/// does not know the test.
+#[test]
+fn an_agent_tells_who_has_used_it_before() {
+    let machine = Machine::new();
+    let agent = start_agent(machine.server(Kind::Agent));
+    let [first, second] = ["first", "second"].map(|name| Leader::new(&machine, name, &agent));
+    let here: IpAddr = "127.0.0.1".parse().unwrap();
+    let is_by = |said: &LastUse, leader: &Leader, name: &str, test: Option<TestRef>| {
+        assert_eq!((said.leader.as_str(), &said.test), (name, &test));
+        assert_eq!(said.serial, leader.serial.to_string());
+        assert_eq!([said.address, said.your_address], [here; 2]);
+        assert!(said.ago_ms < 60_000);
+    };
+    assert_eq!(first.info().last_use, None);
+    let config = config("127.0.0.1:1");
+    assert_eq!(first.prepare("t", &config), Ok(None));
+    let used = second.info().last_use.unwrap();
+    is_by(&used, &first, "first", Some(test("t")));
+    // A command that is repeated is no other use.
+    assert_eq!(first.prepare("t", &config), Ok(None));
+    assert_eq!(second.info().last_use.unwrap().id, used.id);
+    // Nor is one that is refused.
+    let refused = second.prepare("u", &config).unwrap_err();
+    assert!(refused.contains("busy with test t"), "{refused}");
+    assert_eq!(second.info().last_use.unwrap().id, used.id);
+    first.stop("t");
+
+    let said = second.prepare("u", &config).unwrap().unwrap();
+    assert_eq!(said.id, used.id);
+    is_by(&said, &first, "first", Some(test("t")));
+    // The answer may have been lost.
+    let again = second.prepare("u", &config).unwrap().unwrap();
+    assert_eq!(again.id, used.id);
+    let used = first.info().last_use.unwrap();
+    is_by(&used, &second, "second", Some(test("u")));
+    second.stop("u");
+
+    first.send::<Value>("/test/start", &config).unwrap();
+    let used = second.info().last_use.unwrap();
+    is_by(&used, &first, "first", None);
 }

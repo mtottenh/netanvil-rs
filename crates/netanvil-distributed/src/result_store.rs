@@ -14,10 +14,11 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use netanvil_metrics::histogram::quantile_ns;
 use netanvil_proto::cluster::random_id;
-use netanvil_serve::{Name, Who};
+use netanvil_serve::{timestamp, Name, Who};
 use netanvil_types::{
     ClientSignal, Criterion, HeaderCounts, LossRange, Measured, PacketCounterDeltas,
     SaturationAssessment, Verdict,
@@ -292,6 +293,9 @@ fn worst(a: SaturationAssessment, b: SaturationAssessment) -> SaturationAssessme
 /// The file with the IDs of [`ResultStore::unwanted`], one in each line.
 const UNWANTED: &str = "unwanted";
 
+/// The file with [`ResultStore::complete_since`]. It is there once a test has been removed.
+const COMPLETE_SINCE: &str = "complete-since";
+
 /// Filesystem-backed store for test entries.
 pub struct ResultStore {
     dir: PathBuf,
@@ -299,6 +303,8 @@ pub struct ResultStore {
     /// All tests in the order of submission. Their IDs are the names of their
     /// files.
     index: Vec<(u64, TestInfo)>,
+    /// See [`ResultStore::complete_since`].
+    complete_since: String,
     leader_id: String,
     unwanted: Vec<String>,
 }
@@ -361,13 +367,30 @@ impl ResultStore {
         });
         let leader_id = leader_id(&dir)?;
         let unwanted = unwanted(&dir.join(UNWANTED));
+        let complete_since = match fs::read_to_string(dir.join(COMPLETE_SINCE)) {
+            Ok(time) => time,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Older releases have only removed the oldest ones.
+                let started = index.iter().filter_map(|(_, info)| info.started_at.clone());
+                started
+                    .min()
+                    .unwrap_or_else(|| timestamp(SystemTime::now()))
+            }
+            Err(e) => return Err(e),
+        };
         Ok(Self {
+            complete_since,
             dir,
             max_results,
             index,
             leader_id,
             unwanted,
         })
+    }
+
+    /// All tests that have ended after this [`timestamp`] are stored here.
+    pub fn complete_since(&self) -> &str {
+        &self.complete_since
     }
 
     /// IDs of tests that somebody has cancelled twice. An agent that could not be
@@ -455,12 +478,27 @@ impl ResultStore {
     fn prune(&mut self) {
         let finished = self.index.iter().map(|(_, info)| info);
         let old = in_excess(finished.filter(|i| i.status.is_final()), self.max_results);
+        self.forget_until(&old);
         for id in &old {
             if let Err(e) = fs::remove_file(self.entry_path(id)) {
                 tracing::warn!("cannot remove the old test {id}: {e}");
             }
         }
         self.index.retain(|(_, info)| !old.contains(&info.id));
+    }
+
+    /// These tests are about to be removed.
+    fn forget_until(&mut self, old: &HashSet<TestId>) {
+        let old = self.index.iter().filter(|(_, info)| old.contains(&info.id));
+        let ends = old.filter_map(|(_, info)| info.completed_at.as_ref());
+        let Some(end) = ends.max().filter(|end| **end > self.complete_since) else {
+            return;
+        };
+        self.complete_since = end.clone();
+        let path = self.dir.join(COMPLETE_SINCE);
+        if let Err(e) = atomic_write(&path, self.complete_since.as_bytes()) {
+            tracing::warn!("cannot store since when all tests are there: {e}");
+        }
     }
 }
 
@@ -632,7 +670,7 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn entry(number: u64, status: TestStatus) -> StoredTestEntry {
+    pub fn entry(number: u64, status: TestStatus) -> StoredTestEntry {
         StoredTestEntry {
             info: make_info(&format!("t-{number}"), status),
             spec: make_spec(),
@@ -643,6 +681,48 @@ pub(crate) mod tests {
 
     fn ids(store: &ResultStore) -> Vec<String> {
         store.list().into_iter().map(|i| i.id.0).collect()
+    }
+
+    #[test]
+    fn a_store_knows_since_when_it_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = timestamp(SystemTime::now());
+        let mut store = ResultStore::open(dir.path(), 3).unwrap();
+        let opened = store.complete_since().to_string();
+        assert!(before <= opened && opened <= timestamp(SystemTime::now()));
+        let ends = |number| format!("2300-01-0{number}T01:00:00Z");
+        let ended = |number, owner| {
+            let mut test = entry(number, TestStatus::Completed);
+            test.info.submitted_by = Some(who(owner));
+            test.info.started_at = Some(format!("2300-01-0{number}T00:00:00Z"));
+            test.info.completed_at = Some(ends(number));
+            test
+        };
+        for (number, owner, since, left) in [
+            (1, "olga", &opened, "t-1"),
+            (2, "ann", &opened, "t-1 t-2"),
+            (3, "ann", &opened, "t-1 t-2 t-3"),
+            // The oldest one that is left is older.
+            (4, "ann", &ends(2), "t-1 t-3 t-4"),
+            (5, "bob", &ends(3), "t-1 t-4 t-5"),
+            // Those after it have been removed before.
+            (6, "carl", &ends(3), "t-4 t-5 t-6"),
+        ] {
+            store.save(&ended(number, owner)).unwrap();
+            assert_eq!(store.complete_since(), since);
+            assert_eq!(ids(&store).join(" "), left);
+            if number == 3 {
+                // Nothing has been removed yet, for all that is known.
+                let store = ResultStore::open(dir.path(), 3).unwrap();
+                assert_eq!(store.complete_since(), "2300-01-01T00:00:00Z");
+            }
+        }
+        // With a lower limit, several go at once.
+        let mut store = ResultStore::open(dir.path(), 1).unwrap();
+        assert_eq!(store.complete_since(), ends(3));
+        store.save(&ended(7, "ann")).unwrap();
+        assert_eq!(ids(&store), ["t-7"]);
+        assert_eq!(store.complete_since(), ends(6));
     }
 
     #[test]

@@ -1,7 +1,7 @@
  checkout-soak  POST https://shop.example/checkout                                                                              RUNNING  3:48 of 10:00  1 s old
  ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
   1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 64!
- Load     ok     176,948 of 180,000 requests/s
+ Load     LOW    176,948 of 180,000 requests/s, 98%
  Target   FAILS  only lg-18: 31% of the requests: no connection
  Client   LOST   lg-11: no answer for 24 s  (+2 more)
  Agents   20/24  ■■■■!■■■■■!■■■■■■!■■!■■■  1 lost, 1 stuck, 1 fails, 1 late

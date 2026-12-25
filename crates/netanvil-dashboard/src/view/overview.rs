@@ -1,6 +1,6 @@
 //! Is it going well, and if not, where is the trouble? For a test and for an agent.
 
-use netanvil_proto::live::{Figures, Kind, Node, Phase, Role, Snapshot, State};
+use netanvil_proto::live::{Kind, Node, Phase, Role, Snapshot, State};
 use netanvil_proto::log::Level;
 use netanvil_types::ControllerType;
 use ratatui::buffer::Buffer;
@@ -310,14 +310,8 @@ impl Page<'_> {
         }
         let is_silent = |node: &&Node| node.state == State::Silent && !is_part;
         let silent: Vec<_> = now.nodes.iter().filter(is_silent).collect();
-        // They may have sent all that they should, but not more.
-        let of_silent = silent.iter().filter_map(|node| node.figures.asked);
-        let at_most = Figures {
-            sent: Some(sent + of_silent.sum::<f64>()),
-            ..f.clone()
-        };
         let before = app.figures_before(&app.place);
-        let mut word = if is_low(&at_most, before, now.interval) {
+        let mut word = if is_low(app.back_from_here(), &app.place) {
             text += &format!(", {}", fmt::known(f.achieved(), fmt::part));
             Word::Low
         } else if catches_up(f, before, now.interval) {
@@ -384,7 +378,7 @@ impl Page<'_> {
             let got = fmt::known(f.sent, |sent| fmt::rate(sent, 11));
             let text = format!("gets {got}/s and needs {time} ms for each on average, {fails}");
             // Whether it copes with the others, too, is not known.
-            return match is_low(f, app.figures_before(&app.place), now.interval) {
+            return match is_low(app.back_from_here(), &app.place) {
                 true => (Word::Unknown, text),
                 false => (Word::Ok, text),
             };

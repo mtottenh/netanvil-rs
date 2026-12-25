@@ -358,6 +358,13 @@ impl App {
         self.moment()?.figures(&self.place)
     }
 
+    /// What is shown, and what was before it, the latest first.
+    pub fn back_from_here(&self) -> impl Iterator<Item = &Snapshot> {
+        let until_here = self.index().map_or(0, |index| index + 1);
+        let moments = self.model.history.iter().take(until_here);
+        moments.rev().map(|moment| &moment.now)
+    }
+
     /// What was before the moment that is shown.
     fn moment_before(&self) -> Option<&Moment> {
         self.model.history.get(self.index()?.checked_sub(1)?)

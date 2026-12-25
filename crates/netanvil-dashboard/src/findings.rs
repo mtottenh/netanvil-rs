@@ -125,6 +125,8 @@ impl Problem {
 const LATE: f64 = 0.10;
 const FAILING: f64 = 0.05;
 const TOO_LOW: f64 = 0.99;
+/// It takes at most so many intervals to find out that too little is sent.
+const LOW_FOR: usize = 30;
 /// Less than this part of the time is not called waiting for a CPU.
 const WAITS: f64 = 0.05;
 /// A target that answers fewer requests than are sent falls behind. A single
@@ -408,12 +410,43 @@ fn due_and_sent(
     Some((due.map(|due| due * interval), figures.sent? * interval))
 }
 
-/// Whether less was sent than asked for, beyond what chance explains.
-pub fn is_low(figures: &Figures, before: Option<&Figures>, interval: Secs) -> bool {
-    let Some(([due, _], sent)) = due_and_sent(figures, before, interval) else {
-        return false;
-    };
-    sent + 3.0 * due.sqrt() + 1.0 < TOO_LOW * due
+/// Whether less is sent than asked for, beyond what chance explains. A few requests say
+/// little, so the intervals before count, too, as long as each of them had less.
+/// `latest` begins with the one in question and goes back in time.
+pub fn is_low<'a>(latest: impl Iterator<Item = &'a Snapshot>, place: &Place) -> bool {
+    let mut latest = latest.take(LOW_FOR).peekable();
+    let (mut due, mut sent) = (0.0, 0.0);
+    while let Some(now) = latest.next() {
+        let before = latest.peek().and_then(|before| figures_of(before, place));
+        let figures = figures_of(now, place);
+        let known = figures.and_then(|figures| due_and_sent(figures, before, now.interval));
+        let Some(([least, _], mut here)) = known else {
+            return false;
+        };
+        if *place == Place::Test {
+            // These may have sent all that they should, but not more.
+            let silent = now.nodes.iter().filter(|node| node.state == State::Silent);
+            let theirs: f64 = silent.filter_map(|node| node.figures.asked).sum();
+            here += theirs * now.interval;
+        }
+        if here >= TOO_LOW * least {
+            return false;
+        }
+        (due, sent) = (due + least, sent + here);
+        if sent + 3.5 * due.sqrt() + 1.0 < TOO_LOW * due {
+            return true;
+        }
+    }
+    false
+}
+
+/// All of them, the latest first.
+fn back_from<'a>(
+    now: &'a Snapshot,
+    history: &'a History<Moment>,
+) -> impl Iterator<Item = &'a Snapshot> {
+    let earlier = history.iter().rev().map(|moment| &moment.now);
+    std::iter::once(now).chain(earlier)
 }
 
 /// Whether far more was sent than asked for, beyond what chance explains. After a
@@ -448,12 +481,11 @@ pub fn is_behind(figures: &Figures) -> bool {
 struct Seen<'a> {
     place: &'a Place,
     figures: &'a Figures,
-    before: Option<&'a Figures>,
-    interval: Secs,
     target: &'a [ServerSignal],
     client: &'a [ClientSignal],
     /// Whether the target answers too little, and has done so for long enough.
     is_behind: bool,
+    is_low: bool,
 }
 
 impl Seen<'_> {
@@ -618,8 +650,7 @@ impl Seen<'_> {
     }
 
     fn low(&self) -> Option<Problem> {
-        let is_low = self.client.contains(&ClientSignal::TooFewRequests)
-            || is_low(self.figures, self.before, self.interval);
+        let is_low = self.is_low || self.client.contains(&ClientSignal::TooFewRequests);
         let achieved = self.figures.achieved().filter(|_| is_low)?;
         Some(self.problem(
             Side::Load,
@@ -684,11 +715,10 @@ fn of_node(node: &Node, now: &Snapshot, history: &History<Moment>, about: &About
     let seen = Seen {
         place: &here,
         figures: &node.figures,
-        before: history.back().and_then(|before| before.figures(&here)),
-        interval: now.interval,
         target: &node.signals.target,
         client: &node.signals.client,
         is_behind: stays_behind(now, history, &here),
+        is_low: is_low(back_from(now, history), &here),
     };
     let has = |problems: &[Problem], word| problems.iter().any(|p: &Problem| p.word() == word);
     let is_stuck = seen.client.contains(&ClientSignal::UnresponsiveWorker);
@@ -717,8 +747,7 @@ fn stays_behind(now: &Snapshot, history: &History<Moment>, place: &Place) -> boo
     let intervals = |ms: f64| (ms / 1e3 / now.interval.max(1e-3)) as usize;
     let most = BEHIND_FOR + intervals(SLOW_ANSWERS);
     let (mut behind_for, mut usual) = (0, 0.0);
-    let earlier = history.iter().rev().map(|moment| &moment.now);
-    for now in std::iter::once(now).chain(earlier).take(most) {
+    for now in back_from(now, history).take(most) {
         let figures = figures_of(now, place);
         // At last that of the time before, if anything was answered then.
         usual = figures.and_then(|f| f.service.p90).unwrap_or(usual);
@@ -768,11 +797,10 @@ fn join(now: &Snapshot, history: &History<Moment>, problems: &mut Vec<Problem>) 
     let test = Seen {
         place: &Place::Test,
         figures: &now.figures,
-        before: history.back().map(|before| &before.now.figures),
-        interval: now.interval,
         target: &now.signals.target,
         client: &now.signals.client,
         is_behind: stays_behind(now, history, &Place::Test),
+        is_low: is_low(back_from(now, history), &Place::Test),
     };
     let of_test = [
         (Side::Target, Word::Fails, test.fails()),
@@ -1114,40 +1142,67 @@ mod tests {
         assert!(!waits(0, 0));
     }
 
-    /// The fewer requests, the more chance has to say.
-    #[test]
-    fn too_few_requests_are_told_from_chance() {
-        let sent = |asked: f64, sent: f64| {
-            let figures = Figures {
+    /// A second of a test.
+    fn second(asked: f64, sent: f64) -> Snapshot {
+        Snapshot {
+            interval: 1.0,
+            figures: Figures {
                 asked: Some(asked),
                 sent: Some(sent),
                 ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The fewer requests, the more chance has to say, and the longer it takes to know.
+    #[test]
+    fn too_few_requests_are_told_from_chance() {
+        // After how many seconds it is known that only this part is sent.
+        let known_after = |asked: f64, part: f64| {
+            let (fine, low) = (second(asked, asked), second(asked, asked * part));
+            let is_low_after = |time| {
+                let seconds = std::iter::repeat_n(&low, time).chain([&fine, &low]);
+                is_low(seconds, &Place::Test)
             };
-            is_low(&figures, None, 1.0)
+            (1..100).find(|time| is_low_after(*time))
         };
-        assert!(!sent(10.0, 7.0));
-        assert!(!sent(1_000.0, 950.0));
-        assert!(sent(1_000.0, 850.0));
-        assert!(!sent(100_000.0, 99_500.0));
-        assert!(sent(100_000.0, 97_000.0));
-        assert!(!is_low(&Figures::default(), None, 1.0));
+        assert_eq!(known_after(100_000.0, 0.97), Some(1));
+        assert_eq!(known_after(1_000.0, 0.85), Some(1));
+        assert_eq!(known_after(1_000.0, 0.95), Some(8));
+        assert_eq!(known_after(50.0, 0.6), Some(2));
+        assert_eq!(known_after(10.0, 0.0), Some(2));
+        assert_eq!(known_after(1.0, 0.0), Some(15));
+        // That can be chance for ever, and this is as good as all.
+        assert_eq!(known_after(10.0, 0.9), None);
+        assert_eq!(known_after(100_000.0, 0.995), None);
+    }
+
+    #[test]
+    fn it_is_over_as_soon_as_enough_is_sent_again() {
+        let (low, enough) = (second(50.0, 30.0), second(50.0, 50.0));
+        let is_low = |latest: &[&Snapshot]| is_low(latest.iter().copied(), &Place::Test);
+        assert!(is_low(&[&low, &low, &low]));
+        assert!(!is_low(&[&enough, &low, &low, &low]));
+        // The figures of one interval are not known.
+        assert!(!is_low(&[&Snapshot::default(), &low, &low]));
+        assert!(!is_low(&[&low, &Snapshot::default(), &low]));
+        assert!(!is_low(&[]));
     }
 
     /// The workers do not report at the very moment in which the rate changes.
     #[test]
     fn a_change_of_the_rate_is_no_trouble() {
-        let figures = |asked: f64, sent: f64| Figures {
-            asked: Some(asked),
-            sent: Some(sent),
-            ..Default::default()
-        };
-        let (slow, fast) = (figures(100.0, 100.0), figures(1_000.0, 1_000.0));
-        let rises = |sent| is_low(&figures(1_000.0, sent), Some(&slow), 1.0);
+        let (slow, fast) = (second(100.0, 100.0), second(1_000.0, 1_000.0));
+        let rises = |sent| is_low([&second(1_000.0, sent), &slow].into_iter(), &Place::Test);
         assert!(!rises(560.0) && rises(400.0));
-        assert!(is_low(&figures(1_000.0, 850.0), Some(&fast), 1.0));
-        let falls = |sent| catches_up(&figures(100.0, sent), Some(&fast), 1.0);
-        assert!(!falls(540.0) && falls(700.0));
-        assert!(catches_up(&figures(100.0, 200.0), Some(&slow), 1.0));
+        let stays = |sent| is_low([&second(1_000.0, sent), &fast].into_iter(), &Place::Test);
+        assert!(!stays(900.0) && stays(850.0));
+        let after = |before: &Snapshot, sent| {
+            catches_up(&second(100.0, sent).figures, Some(&before.figures), 1.0)
+        };
+        assert!(!after(&fast, 540.0) && after(&fast, 700.0));
+        assert!(after(&slow, 200.0));
     }
 
     /// One interval with fewer answers can be chance; three in a row are not.

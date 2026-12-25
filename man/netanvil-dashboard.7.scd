@@ -96,6 +96,8 @@ says where you are.
 
 *LOW*
 	Less than 99% of the rate that was asked for is sent, and none of the above says why.
+	The first line says this in any case. At a low rate, it takes a few intervals to
+	tell it from chance.
 
 A question mark or a dash is something that is not known, which is not the same as 0.
 

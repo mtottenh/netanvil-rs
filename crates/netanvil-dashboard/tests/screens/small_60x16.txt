@@ -1,7 +1,7 @@
  checkout-soak  POST https://shop.…  RUNNING  3:48 of 10:00
  ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
   1 Overview  2Age 3Lat 4Fai 5Con 6Log64!
- Load     ok     176,948 of 180,000 requests/s
+ Load     LOW    176,948 of 180,000 requests/s, 98%
  Target   FAILS  only lg-18: 31% of the requests: no conne…
  Client   LOST   lg-11: no answer for 24 s  (+2 more)
  Agents   20/24  ■■!■■!■■!■!■  1 lost, 1 stuck, 1 fails, 1…

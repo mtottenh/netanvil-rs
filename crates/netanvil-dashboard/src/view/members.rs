@@ -197,7 +197,6 @@ impl Page<'_> {
                 look.word(self.now(word))
             }
         };
-        let interval = app.now().map_or(0.0, |now| now.interval);
         let failed = f.failed_by_target();
         vec![
             Line::from(Span::styled(node.name.clone(), look.bold())),
@@ -207,7 +206,7 @@ impl Page<'_> {
                 look,
                 f.fulfilled(),
                 fmt::part,
-                is_low(f, app.figures_before(place), interval) || is_behind(f),
+                is_low(app.back_from_here(), place) || is_behind(f),
             ),
             number(
                 look,
@@ -234,8 +233,7 @@ impl Page<'_> {
             true => line,
             false => Line::default(),
         };
-        let interval = self.app.now().map_or(0.0, |now| now.interval);
-        let is_low = is_low(f, self.app.figures_before(place), interval);
+        let is_low = is_low(self.app.back_from_here(), place);
         let others = thread.others.as_ref();
         let taken = others.map(|o| (o.programs + o.interrupts + o.stolen).min(1.0));
         let who = others.and_then(|others| others.users.first());

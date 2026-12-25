@@ -101,15 +101,7 @@ impl Service {
         let router = routes.into_router(guard.clone());
         let connections = Connections::default();
         loop {
-            let (stream, client) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(e) => {
-                    tracing::warn!("cannot accept a connection: {e}");
-                    // It may be out of file descriptors.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
+            let (stream, client) = accept(&listener).await;
             let slot = connections.admit(client.ip(), &guard.limits);
             let (tls, router, guard) = (self.tls.clone(), router.clone(), guard.clone());
             tokio::spawn(async move {
@@ -121,6 +113,24 @@ impl Service {
             // this, new ones could come faster than the descriptors get free.
             tokio::task::yield_now().await;
         }
+    }
+}
+
+/// The next connection. It is only said once if there is none for a while.
+pub(crate) async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    let mut said = false;
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return accepted,
+            Err(e) if !said => {
+                let addr = listener.local_addr().ok();
+                tracing::warn!(?addr, "cannot accept connections, trying again: {e}");
+                said = true;
+            }
+            Err(_) => {}
+        }
+        // It may be out of file descriptors.
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

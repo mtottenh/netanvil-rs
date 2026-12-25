@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::limits::{Connections, Limits};
-use crate::server::hang_up;
+use crate::server::{accept, hang_up};
 
 /// Tells everybody whether a restart of the service would help, and nothing else:
 /// Kubernetes and load balancers have no certificate. The answer to `GET /health`
@@ -55,14 +55,7 @@ impl HealthPort {
             ..Limits::default()
         };
         loop {
-            let (stream, client) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(e) => {
-                    tracing::warn!("cannot accept a connection to the health port: {e}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
+            let (stream, client) = accept(&listener).await;
             let slot = connections.admit(client.ip(), &limits);
             let is_healthy = is_healthy.clone();
             tokio::spawn(async move {

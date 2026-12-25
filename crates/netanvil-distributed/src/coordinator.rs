@@ -35,7 +35,7 @@ use netanvil_types::{
 use tokio::time::Instant;
 
 use crate::allocation::{allocate, divide, Capacity};
-use crate::client::{NodeClient, NodeError};
+use crate::client::{AgentCertificate, NodeClient, NodeError};
 use crate::node_window::NodeWindows;
 
 /// Length of the agents' measurement windows.
@@ -102,8 +102,8 @@ pub struct AgentStatus {
     pub id: NodeId,
     /// Where the leader reaches the agent.
     pub addr: String,
-    /// The name in the certificate that it has shown there.
-    pub certificate: Option<Name>,
+    /// What it has shown there.
+    pub certificate: Option<AgentCertificate>,
     pub cores: usize,
     /// `None` if it does not answer.
     pub state: Option<NodeState>,
@@ -130,6 +130,8 @@ pub struct DistributedProgressUpdate {
 #[derive(Debug, Clone)]
 pub struct NodeProgress {
     pub id: NodeId,
+    /// When the certificate of the agent ends.
+    pub certificate_until: Option<SystemTime>,
     pub active: bool,
     pub counts: Counts,
     pub current_rps: f64,
@@ -190,7 +192,7 @@ pub enum NodeStatus {
 struct Node {
     id: NodeId,
     addr: String,
-    certificate: Option<Name>,
+    certificate: Option<AgentCertificate>,
     cores: usize,
     workers: usize,
     /// Its place among the agents, known when all are ready.
@@ -230,7 +232,8 @@ struct Identity<'a> {
     /// What it calls itself. That proves nothing.
     id: &'a NodeId,
     addr: &'a str,
-    certificate: Option<&'a Name>,
+    /// That of its certificate.
+    name: Option<&'a Name>,
 }
 
 impl Identity<'_> {
@@ -241,9 +244,13 @@ impl Identity<'_> {
         // By default, this is HOST:PORT.
         let host = id.rsplit_once(':').map_or(id.as_str(), |(host, _)| host);
         let is_it = |name: &Name| [id, host].contains(&name.as_str());
-        let by_name = other.certificate.is_some_and(is_it);
-        id == other.addr || by_name && self.certificate != other.certificate
+        let by_name = other.name.is_some_and(is_it);
+        id == other.addr || by_name && self.name != other.name
     }
+}
+
+fn name_in(certificate: &Option<AgentCertificate>) -> Option<&Name> {
+    certificate.as_ref().and_then(|c| c.name.as_ref())
 }
 
 impl Node {
@@ -251,7 +258,7 @@ impl Node {
         Identity {
             id: &self.id,
             addr: &self.addr,
-            certificate: self.certificate.as_ref(),
+            name: name_in(&self.certificate),
         }
     }
 
@@ -479,6 +486,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         if self.addrs.is_empty() {
             return Err(NetAnvilError::Other("no agents to run the test on".into()));
         }
+        let longest = self.longest();
+        let lasts = self.client.leader_lasts(longest);
+        if let Some(known) = lasts.map_err(|e| NetAnvilError::Other(format!("this leader: {e}")))? {
+            tracing::warn!("this leader: {known}");
+        }
         let (client, addrs) = (self.client.clone(), self.addrs.clone());
         let answers = self
             .while_obeying(join_all(addrs.iter().map(|addr| {
@@ -542,7 +554,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             let new = Identity {
                 id: &description.node.id,
                 addr,
-                certificate: certificate.as_ref(),
+                name: name_in(&certificate),
             };
             let confused = self.nodes.iter().map(Node::identity).find_map(|old| {
                 let either_way = [(new, old), (old, new)];
@@ -555,6 +567,14 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     this.addr, this.id, other.addr
                 ));
                 continue;
+            }
+            match self.client.agent_lasts(addr, longest) {
+                Ok(None) => {}
+                Ok(Some(known)) => tracing::warn!(id = %description.node.id, "{addr}: {known}"),
+                Err(problem) => {
+                    problems.push(format!("{addr}: {problem}"));
+                    continue;
+                }
             }
             instances.push((description.instance, addr.clone()));
             if let Some(test) = description.busy_with {
@@ -600,6 +620,30 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             addrs.len(),
             problems.join("; ")
         )))
+    }
+
+    /// How long all agents together can be busy with the test, and a bit more: until
+    /// then, nobody may lose the right to end it.
+    fn longest(&self) -> Duration {
+        let parts = [
+            EARLIER_TEST_TIMEOUT,
+            LEADER_START_TIMEOUT,
+            self.config.duration,
+            STRAGGLER_GRACE,
+            self.time_to_finish(),
+            REQUEST_TIMEOUT,
+        ];
+        parts
+            .into_iter()
+            .fold(Duration::ZERO, Duration::saturating_add)
+    }
+
+    /// How long an agent may be busy after its load has ended.
+    fn time_to_finish(&self) -> Duration {
+        // The threads of an agent may be busy with a plugin for that long.
+        let plugin = self.config.plugin.as_ref();
+        let plugin_step = plugin.map_or(Duration::ZERO, |p| p.limits.longest_step());
+        self.config.effective_drain_timeout() + self.lease + plugin_step + FINISH_MARGIN
     }
 
     /// End what is left of this leader's own earlier tests. It runs one at a
@@ -1111,14 +1155,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             End::Stop => now,
             End::TimeUp => now + self.straggler_grace,
         };
-        // The threads of an agent may be busy with a plugin for that long.
-        let plugin = self.config.plugin.as_ref();
-        let plugin_step = plugin.map_or(Duration::ZERO, |p| p.limits.longest_step());
-        let deadline = stop_at
-            + self.config.effective_drain_timeout()
-            + self.lease
-            + plugin_step
-            + FINISH_MARGIN;
+        let deadline = stop_at + self.time_to_finish();
         let mut confirm_by = None;
         while self.nodes.iter().any(Node::is_open) {
             let now = Instant::now();
@@ -1259,7 +1296,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             .map(|node| NodeOutcome {
                 id: node.id.clone(),
                 addr: node.addr.clone(),
-                certificate: node.certificate.clone(),
+                certificate: name_in(&node.certificate).cloned(),
                 status: match (&node.error, node.lost) {
                     (_, true) => NodeStatus::Lost,
                     (Some(_), false) => NodeStatus::Failed,
@@ -1529,6 +1566,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 counts += node.counts();
                 NodeProgress {
                     id: node.id.clone(),
+                    certificate_until: node.certificate.as_ref().map(|c| c.until),
                     active: node.is_running(),
                     counts: node.counts(),
                     current_rps: latest.map_or(0.0, |w| w.request_rate),

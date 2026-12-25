@@ -303,6 +303,7 @@ async fn converse(
         let peer = Peer {
             client: guard.rules.client(address, certificates).into(),
             place: slot.place.clone(),
+            service: guard.tls.clone(),
         };
         // If there is none, the answer to the request says so.
         peer.has_room(&guard.limits);

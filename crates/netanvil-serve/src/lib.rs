@@ -17,6 +17,7 @@
 //! - [`Audit`] is the record of who has changed something.
 //! - [`Service`] accepts connections and applies the limits.
 //! - [`ClientTls`] is the counterpart of [`ServerTls`] for those who use a service.
+//! - [`OwnCertificate`] tells programs when somebody has to renew one.
 //! - [`HealthPort`] is for those without a certificate who can restart a service. It
 //!   says nothing else.
 //! - [`JsonBody`], [`ApiResponse`] and [`Refused`] are the form of what they accept
@@ -25,6 +26,7 @@
 mod access;
 mod answer;
 mod audit;
+mod ends;
 mod guard;
 mod health;
 mod limits;
@@ -37,6 +39,7 @@ mod tests;
 pub use access::{is_loopback, Access, Caller, ClientTls, Port, ServerTls, Who};
 pub use answer::{without_values, ApiResponse, JsonBody, Refused};
 pub use audit::{timestamp, About, Audit};
+pub use ends::{unix_seconds, OwnCertificate};
 pub use guard::MAX_BODY_BYTES;
 pub use health::HealthPort;
 pub use mark::{Kind, Mark, Name, Serial, Usage};

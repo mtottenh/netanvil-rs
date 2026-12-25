@@ -36,6 +36,8 @@ const FIRST_BYTES: usize = 64 * 1024;
 pub(crate) struct Peer {
     pub client: Arc<Client>,
     pub place: Place,
+    /// The other end.
+    pub service: Arc<dyn ServerTls>,
 }
 
 impl Peer {

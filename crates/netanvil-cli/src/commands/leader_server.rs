@@ -85,7 +85,7 @@ pub fn run(
 
     // Shared metrics state — used by both the dedicated metrics server
     // and the API server's /metrics/prometheus endpoint.
-    let leader_metrics = LeaderMetricsState::new();
+    let leader_metrics = LeaderMetricsState::new(tls.clone());
 
     // Shared API state.
     let state = Arc::new(LeaderApiState {

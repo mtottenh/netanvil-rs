@@ -15,7 +15,7 @@ pub mod signal;
 pub mod test_info;
 pub mod test_queue;
 
-pub use client::{HttpNodeClient, NodeClient, NodeError};
+pub use client::{AgentCertificate, HttpNodeClient, NodeClient, NodeError};
 pub use coordinator::{
     AgentStatus, DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult,
     LeaderCommand, NodeOutcome, NodeProgress, NodeStatus,

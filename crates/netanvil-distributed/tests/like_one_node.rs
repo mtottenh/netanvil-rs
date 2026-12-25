@@ -123,12 +123,13 @@ fn on_a_cluster(config: TestConfig, load: Load, push: bool) -> Seen {
         std::thread::spawn(move || server.run());
         addr
     });
+    let tls = testing::client(Kind::Leader, Kind::Agent);
     let queue_config = QueueConfig {
         workers: agents.collect(),
-        tls: testing::client(Kind::Leader, Kind::Agent),
+        tls: tls.clone(),
         external_metrics: None,
         agents: Default::default(),
-        leader_metrics: LeaderMetricsState::new(),
+        leader_metrics: LeaderMetricsState::new(tls),
     };
     let dir = tempfile::tempdir().unwrap();
     let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());

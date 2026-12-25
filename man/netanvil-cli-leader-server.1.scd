@@ -113,7 +113,10 @@ Everybody else is refused, also with a certificate of the same CA.
 The daemon reads its files again every 10 seconds, also during a test, so a new
 certificate, CA or list of revoked certificates (_crl.pem_) needs no restart. Each
 request is checked against the present ones, and so is each agent. The daemon warns when
-it is time for its next certificate, see *RENEWAL* in *netanvil-cli-certs*(1).
+it is time for the next certificate, also about those of the agents of a test, see
+*RENEWAL* in *netanvil-cli-certs*(1). A test that would take longer than one of these
+certificates is valid fails at once and names the command that helps, unless no
+certificate could last that long.
 
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable
@@ -226,7 +229,8 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   _verdict_ whether the test has passed its _criteria_. A test that did not is
   _completed_ nevertheless.
 - *GET /agents* -- the agents as last seen, with _Idle_, _Running_ or
-  _Unreachable_ as _state_, and the name in the _certificate_ of each.
+  _Unreachable_ as _state_, the name in the _certificate_ of each, and
+  _certificate_until_, when that ends.
 - *GET /metrics/prometheus* -- Prometheus exposition format (if not routed to
   *--metrics-port*).
 

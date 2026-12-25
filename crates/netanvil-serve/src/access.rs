@@ -3,7 +3,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
@@ -65,6 +65,9 @@ pub struct Access {
 /// The certificate of a service, and the CAs whose clients it talks to. All of it can
 /// change while the service runs.
 pub trait ServerTls: Send + Sync {
+    /// What the certificate of the service says that it is.
+    fn kind(&self) -> Kind;
+
     /// For a new connection. It asks the client for a certificate, and there is no
     /// connection without a good one. What the client may do then depends on the mark
     /// in it.
@@ -73,6 +76,9 @@ pub trait ServerTls: Send + Sync {
     /// Whether the certificates that a client has shown at the beginning of its
     /// connection are still good, or why not. This is asked for each request.
     fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), String>;
+
+    /// When the certificate of the service ends.
+    fn until(&self) -> SystemTime;
 }
 
 /// The certificate of a client, and the services that it believes. All of it can
@@ -88,6 +94,17 @@ pub trait ClientTls: Send + Sync {
 
     /// By the clock that decides whether something has ended.
     fn now(&self) -> SystemTime;
+
+    /// Whether the certificate of the client is still good after this time. An error
+    /// says how to get one that is. If no certificate can last that long, there is
+    /// only something to know, such as when to replace it.
+    fn lasts(&self, time: Duration) -> Result<Option<String>, String>;
+
+    /// The same about the certificate of a service, given as DER.
+    fn server_lasts(&self, certificate: &[u8], time: Duration) -> Result<Option<String>, String>;
+
+    /// When the certificate of a service ends, given as DER.
+    fn server_until(&self, certificate: &[u8]) -> Result<SystemTime, String>;
 }
 
 /// What clients can do at a service.

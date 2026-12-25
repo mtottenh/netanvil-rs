@@ -12,7 +12,7 @@ use std::time::Duration;
 use control_sim::queue::{during, Client, RequestQueue};
 use control_sim::*;
 use netanvil_core::{build_rate_controller, Clock, ControlTiming};
-use netanvil_distributed::{DistributedCoordinator, NodeClient, NodeError};
+use netanvil_distributed::{AgentCertificate, DistributedCoordinator, NodeClient, NodeError};
 use netanvil_proto::cluster::*;
 use netanvil_types::{NodeId, NodeInfo, NodeState, RateConfig, TestConfig};
 use serde_json::{json, Value};
@@ -107,6 +107,18 @@ async fn travel() {
 }
 
 impl NodeClient for Cluster {
+    fn certificate(&self, _: &str) -> Option<AgentCertificate> {
+        None
+    }
+
+    fn agent_lasts(&self, _: &str, _: Duration) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn leader_lasts(&self, _: Duration) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
         travel().await;
         Ok(NodeDescription {

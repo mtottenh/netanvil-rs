@@ -172,9 +172,10 @@ shows _leader.crt_ with the key _leader.key_. Each agent needs one that is signe
 the CA in _ca.crt_ and valid for its address in *--workers*. For the target of a
 test, see the *--target-* options in *netanvil-protocols*(7).
 
-The leader reads its files again every 10 seconds, also during a test, so a new
-certificate or list of revoked ones (_crl.pem_) needs no restart. See *RENEWAL* in
-*netanvil-cli-certs*(1).
+A test that would take longer than one of these certificates is valid does not start,
+unless no certificate could last that long. The leader reads its files again every 10
+seconds, also during a test, so a new certificate or list of revoked ones (_crl.pem_)
+needs no restart. See *RENEWAL* in *netanvil-cli-certs*(1).
 
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable

@@ -684,10 +684,19 @@ fn a_leader_and_an_agent_say_when_it_is_time_for_the_next_certificate() {
     soon("the agent says nothing", || agent.has_said(own));
     let (code, stderr) = leader(&user, "--certs leader", &agent, &target);
     assert_eq!(code, 0, "{stderr}");
-    for (what, remedy) in [(
-        "the certificate in leader/leader.crt is only valid until ".to_string(),
-        "For another one: netanvil-cli certs renew leader --certs leader",
-    )] {
+    for (what, remedy) in [
+        (
+            "the certificate in leader/leader.crt is only valid until ".into(),
+            "For another one: netanvil-cli certs renew leader --certs leader",
+        ),
+        (
+            format!(
+                "localhost:{}: its certificate is only valid until ",
+                agent.port
+            ),
+            "For the next one, on its machine: netanvil-cli certs renew agent",
+        ),
+    ] {
         let mut lines = stderr.lines();
         let line = lines.find(|line| line.contains(&what));
         let line = line.unwrap_or_else(|| panic!("{what}: {stderr}"));

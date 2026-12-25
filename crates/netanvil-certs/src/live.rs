@@ -505,6 +505,7 @@ pub struct ServerFiles(Live<ServerSide>);
 struct ServerSide {
     config: Arc<ServerConfig>,
     clients: Arc<Clients>,
+    until: SystemTime,
 }
 
 impl Side for ServerSide {
@@ -526,6 +527,7 @@ impl Side for ServerSide {
         Self {
             config: Arc::new(config),
             clients,
+            until: own.validity.until,
         }
     }
 }
@@ -543,6 +545,10 @@ impl ServerFiles {
 }
 
 impl ServerTls for ServerFiles {
+    fn kind(&self) -> Kind {
+        self.0.kind
+    }
+
     fn config(&self) -> Arc<ServerConfig> {
         self.0.side().config.clone()
     }
@@ -552,11 +558,15 @@ impl ServerTls for ServerFiles {
             .split_first()
             .ok_or("a client certificate is required")?;
         let is_fresh = self.0.is_kept_fresh();
-        is_fresh.map_err(|why| format!("this {} {why}", self.0.kind))?;
+        is_fresh.map_err(|why| format!("this {} {why}", self.kind()))?;
         let now = unix_time(self.0.clock.now())?;
         let clients = self.0.side().clients.clone();
         let checked = clients.verify_client_cert(certificate, others, now);
         checked.map(drop).map_err(|e| what_has_changed(&e))
+    }
+
+    fn until(&self) -> SystemTime {
+        self.0.side().until
     }
 }
 
@@ -654,6 +664,58 @@ impl ClientTls for ClientFiles {
 
     fn now(&self) -> SystemTime {
         self.0.clock.now()
+    }
+
+    fn lasts(&self, time: Duration) -> Result<Option<String>, String> {
+        self.0.is_kept_fresh()?;
+        let validity = self.0.side().own.validity;
+        let remedy = another(&self.0.files, self.0.kind);
+        lasts(self.0.kind, validity, self.0.clock.now(), time, &remedy)
+    }
+
+    fn server_lasts(&self, certificate: &[u8], time: Duration) -> Result<Option<String>, String> {
+        let validity = Validity::of(&certificate.into())?;
+        let (now, peer) = (self.0.clock.now(), self.0.peer);
+        let next = how_to_renew(peer, None);
+        let remedy = format!("For the next one, on its machine: {next}");
+        let known = lasts(peer, validity, now, time, &remedy)?;
+        let ends_soon = validity.ends_soon(now);
+        Ok(known.or_else(|| ends_soon.then(|| only_until(validity, &remedy))))
+    }
+
+    fn server_until(&self, certificate: &[u8]) -> Result<SystemTime, String> {
+        Validity::of(&certificate.into()).map(|validity| validity.until)
+    }
+}
+
+fn only_until(validity: Validity, remedy: &str) -> String {
+    let until = utc(validity.until);
+    format!("its certificate is only valid until {until}. {remedy}")
+}
+
+/// Whether a certificate is good for as long as this takes from now on. The `remedy`
+/// says how to get another one.
+fn lasts(
+    kind: Kind,
+    validity: Validity,
+    now: SystemTime,
+    time: Duration,
+    remedy: &str,
+) -> Result<Option<String>, String> {
+    if now
+        .checked_add(time)
+        .is_some_and(|end| end <= validity.until)
+    {
+        return Ok(None);
+    }
+    let only_until = only_until(validity, remedy);
+    match time > Lifetime::longest(kind).as_duration() {
+        // It can be replaced in the meantime. It has to be.
+        true => Ok(Some(format!(
+            "{only_until}. No certificate lasts as long as this test, so replace it while the \
+             test runs"
+        ))),
+        false => Err(format!("{only_until}. The test would take longer")),
     }
 }
 

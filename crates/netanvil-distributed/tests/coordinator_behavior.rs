@@ -4,17 +4,16 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use netanvil_core::{build_rate_controller, Clock, ControlTiming, StaticRateController, TestClock};
 use netanvil_distributed::node_window::NodeWindows;
 use netanvil_distributed::result_store::StoredTestResult;
 use netanvil_distributed::{
-    DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult, LeaderCommand,
-    NodeClient, NodeError, NodeStatus,
+    AgentCertificate, DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult,
+    LeaderCommand, NodeClient, NodeError, NodeStatus,
 };
 use netanvil_proto::cluster::*;
-use netanvil_serve::Name;
 use netanvil_types::{
     ControllerInfo, ControllerType, HoldCommand, MetricsSource, MetricsSummary, NetAnvilError,
     NodeId, NodeInfo, NodeState, PacketCounterDeltas, Placement, PluginConfig, PluginLimits,
@@ -398,9 +397,20 @@ impl Cluster {
 }
 
 impl NodeClient for Cluster {
-    fn certificate(&self, addr: &str) -> Option<Name> {
+    fn certificate(&self, addr: &str) -> Option<AgentCertificate> {
         let agents = self.0.borrow();
-        Some(agents.get(addr)?.certificate.parse().unwrap())
+        Some(AgentCertificate {
+            name: Some(agents.get(addr)?.certificate.parse().unwrap()),
+            until: SystemTime::UNIX_EPOCH,
+        })
+    }
+
+    fn agent_lasts(&self, _: &str, _: Duration) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn leader_lasts(&self, _: Duration) -> Result<Option<String>, String> {
+        Ok(None)
     }
 
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {

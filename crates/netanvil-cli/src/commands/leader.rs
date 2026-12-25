@@ -44,7 +44,7 @@ pub fn run(
 
     // --- Run through the same TestQueue/scheduler path as daemon mode ---
 
-    let leader_metrics = LeaderMetricsState::new();
+    let leader_metrics = LeaderMetricsState::new(tls.clone());
 
     // Single tokio runtime for scheduler + optional metrics + progress polling.
     let rt = tokio::runtime::Builder::new_current_thread()

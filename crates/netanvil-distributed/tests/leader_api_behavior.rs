@@ -52,7 +52,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
     let state = Arc::new(LeaderApiState {
         queue,
         agents: Arc::new(Mutex::new(Vec::new())),
-        leader_metrics: LeaderMetricsState::new(),
+        leader_metrics: LeaderMetricsState::new(testing::client(Kind::Leader, Kind::Agent)),
     });
 
     let access = testing::access(Kind::Server);
@@ -541,7 +541,9 @@ fn a_running_test_can_be_controlled_and_cancelled_twice() {
 
     let (_, agents) = get(&addr, "/agents");
     assert_eq!(agents["agents"][0]["state"], "Running");
-    assert!(agents["agents"][0]["last_seen"].is_string());
+    for known in ["last_seen", "certificate_until"] {
+        assert!(agents["agents"][0][known].is_string(), "{agents}");
+    }
 
     let path = format!("/tests/{id}");
     for attempt in 0..3 {

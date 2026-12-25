@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use axum::extract::State;
 use axum::http::{header, Method};
 use axum::response::IntoResponse;
-use netanvil_serve::{Permission, Routes, Service};
+use netanvil_serve::{unix_seconds, ClientTls, Kind, OwnCertificate, Permission, Routes, Service};
 
 use crate::coordinator::{DistributedProgressUpdate, NodeProgress};
 
@@ -16,18 +16,16 @@ use crate::coordinator::{DistributedProgressUpdate, NodeProgress};
 #[derive(Clone)]
 pub struct LeaderMetricsState {
     inner: Arc<Mutex<Option<DistributedProgressUpdate>>>,
-}
-
-impl Default for LeaderMetricsState {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// With which the leader is a client of the agents.
+    tls: Arc<dyn ClientTls>,
 }
 
 impl LeaderMetricsState {
-    pub fn new() -> Self {
+    /// `tls` has the certificate of the leader.
+    pub fn new(tls: Arc<dyn ClientTls>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(None)),
+            tls,
         }
     }
 
@@ -82,11 +80,15 @@ impl LeaderServer {
 
 /// Prometheus scrape handler using the shared metrics state.
 /// Also used by `leader_api` for the `/metrics/prometheus` route.
-pub async fn handle_prometheus(State(state): State<LeaderMetricsState>) -> impl IntoResponse {
-    let body = match state.snapshot() {
+pub async fn handle_prometheus(
+    State(state): State<LeaderMetricsState>,
+    own: OwnCertificate,
+) -> impl IntoResponse {
+    let mut body = match state.snapshot() {
         Some(p) => format_prometheus(&p),
         None => "# No metrics available yet\n".to_string(),
     };
+    body += &own.exposition(&[(Kind::Leader, state.tls.until())]);
     (
         [(
             header::CONTENT_TYPE,
@@ -234,6 +236,13 @@ fn format_prometheus(p: &DistributedProgressUpdate) -> String {
         "p99 latency per agent node.",
         nodes(|n| Some(format!("{:.6}", n.latency_p99_ns? as f64 / 1e9))),
     );
+    family(
+        &mut out,
+        "netanvil_node_certificate_end_timestamp_seconds",
+        "gauge",
+        "When the certificate of each agent node ends.",
+        nodes(|n| Some(unix_seconds(n.certificate_until?).to_string())),
+    );
 
     // Controller-specific gauges (e.g., ramp ceiling state)
     for (name, value) in &p.controller_state {
@@ -261,13 +270,15 @@ fn family<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_certs::testing;
     use netanvil_proto::cluster::Counts;
     use netanvil_types::{MetricsSummary, NodeId};
-    use std::time::Duration;
+    use std::time::{Duration, UNIX_EPOCH};
 
     fn node(id: &str, requests: u64, active: bool) -> NodeProgress {
         NodeProgress {
             id: NodeId(id.into()),
+            certificate_until: active.then(|| UNIX_EPOCH + Duration::from_secs(2_000_000_000)),
             active,
             counts: Counts {
                 requests,
@@ -325,7 +336,7 @@ mod tests {
 
     #[test]
     fn after_a_test_only_the_counters_remain() {
-        let state = LeaderMetricsState::new();
+        let state = LeaderMetricsState::new(testing::client(Kind::Leader, Kind::Agent));
         state.test_ended();
         assert!(state.snapshot().is_none());
         state.update(&make_progress());
@@ -339,10 +350,10 @@ mod tests {
             "netanvil_active_nodes{node_id=\"leader\"} 0",
             "netanvil_node_request_rate{node_id=\"agent-1\"} 0.0",
             "netanvil_node_active{node_id=\"agent-1\"} 0",
+            "netanvil_node_certificate_end_timestamp_seconds{node_id=\"agent-1\"} 2000000000",
         ] {
             assert!(body.lines().any(|l| l == line), "{line} not in {body}");
         }
-        assert!(!body.contains("seconds{node_id=\"agent-1\"}"), "{body}");
         assert!(!body.contains("latency_p99_seconds{"), "{body}");
         assert!(!body.contains("netanvil_ceiling"), "{body}");
     }
@@ -359,12 +370,12 @@ mod tests {
         ] {
             assert!(body.lines().any(|l| l == line), "{line} not in {body}");
         }
-        assert!(!body.contains("p99_seconds{node_id=\"agent-2\"}"), "lost");
+        assert!(!body.contains("seconds{node_id=\"agent-2\"}"), "lost");
     }
 
     #[test]
     fn test_leader_metrics_state_update_and_snapshot() {
-        let state = LeaderMetricsState::new();
+        let state = LeaderMetricsState::new(testing::client(Kind::Leader, Kind::Agent));
         assert!(state.snapshot().is_none());
         state.update(&make_progress());
         let snap = state.snapshot().unwrap();

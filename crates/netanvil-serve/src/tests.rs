@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{Method, Request};
@@ -20,8 +20,8 @@ use crate::access::Rules;
 use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{
-    About, Access, Audit, Caller, Kind, Permission, Port, Routes, ServerTls, Service,
-    MAX_BODY_BYTES,
+    About, Access, Audit, Caller, Kind, OwnCertificate, Permission, Port, Routes, ServerTls,
+    Service, MAX_BODY_BYTES,
 };
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -147,6 +147,10 @@ impl Tls {
 }
 
 impl ServerTls for Tls {
+    fn kind(&self) -> Kind {
+        Kind::Server
+    }
+
     fn config(&self) -> Arc<ServerConfig> {
         self.config.lock().unwrap().clone()
     }
@@ -157,6 +161,10 @@ impl ServerTls for Tls {
             Some(why) => Err(why.into()),
             None => Ok(()),
         }
+    }
+
+    fn until(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(2_000_000_000)
     }
 }
 
@@ -324,6 +332,7 @@ fn a_route_needs_the_permission_that_it_names_and_no_other() {
             let peer = Peer {
                 client: client.into(),
                 place: slot.place.clone(),
+                service: guard.tls.clone(),
             };
             for route in &list {
                 let request = Request::builder()
@@ -380,6 +389,25 @@ fn a_handler_can_ask_who_that_is() {
         answer.contains(" 200 ") && answer.ends_with("\r\n\r\nx"),
         "{answer}"
     );
+}
+
+/// Others can warn people then, before nobody can reach the service any more.
+#[test]
+fn a_service_tells_when_its_certificate_ends() {
+    let ends = |own: OwnCertificate| async move {
+        let leader = UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+        own.exposition(&[(Kind::Leader, leader)])
+    };
+    let routes = Routes::default().add(Permission::ReadMetrics, Method::GET, "/metrics", ends);
+    let addr = serve(bind(Port::LeaderServer), routes);
+    let answer = exchange(addr, METRICS, "GET /metrics HTTP/1.0\r\nHost: x\r\n\r\n");
+    let expected = "\r\n\r\n\
+        # HELP netanvil_certificate_end_timestamp_seconds When a certificate that is in use here \
+        ends.\n\
+        # TYPE netanvil_certificate_end_timestamp_seconds gauge\n\
+        netanvil_certificate_end_timestamp_seconds{kind=\"server\"} 2000000000\n\
+        netanvil_certificate_end_timestamp_seconds{kind=\"leader\"} 1900000000\n";
+    assert!(answer.ends_with(expected), "{answer}");
 }
 
 /// The lines in a file, once there are as many.

@@ -50,12 +50,13 @@ fn caller(kind: Kind, name: &str) -> Caller {
 
 /// Let the queue run its tests on this agent until the test ends.
 fn run(queue: &TestQueue, agent: &str) {
+    let tls = machine().client(Kind::Leader, Kind::Agent);
     let config = QueueConfig {
         workers: vec![agent.into()],
-        tls: machine().client(Kind::Leader, Kind::Agent),
+        tls: tls.clone(),
         external_metrics: None,
         agents: Arc::default(),
-        leader_metrics: LeaderMetricsState::new(),
+        leader_metrics: LeaderMetricsState::new(tls),
     };
     let queue = queue.clone();
     spawn_local(async move { queue.run_scheduler(config).await });
@@ -454,7 +455,7 @@ fn serve(queue: &TestQueue, audit: Audit) -> String {
     let state = Arc::new(LeaderApiState {
         queue: queue.clone(),
         agents: Arc::new(Mutex::new(Vec::new())),
-        leader_metrics: LeaderMetricsState::new(),
+        leader_metrics: LeaderMetricsState::new(machine().client(Kind::Leader, Kind::Agent)),
     });
     spawn_local(async move { leader_api::serve(service, state).await });
     addr

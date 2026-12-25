@@ -1779,7 +1779,7 @@ fn limits_of_certificates() -> Vec<Place> {
     let mut places: Vec<Place> = [
         (architecture, "**While certificates are in use.**"),
         (agent, "The agent reads its files again"),
-        (leader, "The leader reads its files again"),
+        (leader, "A test that would take longer"),
         (daemon, "The daemon reads its files again"),
         (page, "What runs reads its files again"),
     ]

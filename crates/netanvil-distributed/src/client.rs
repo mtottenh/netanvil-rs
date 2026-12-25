@@ -38,17 +38,29 @@ pub enum NodeError {
     Refused { code: RefusalCode, message: String },
 }
 
+/// The certificate that an agent has shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCertificate {
+    /// Whose it is. It can say nothing about that, see `netanvil-cli-certs(1)`.
+    pub name: Option<Name>,
+    pub until: SystemTime,
+}
+
 /// The requests of `netanvil_proto::cluster`, to the agent at an address.
 ///
 /// Implementations need no timeouts: the caller drops a future that takes too
 /// long.
 pub trait NodeClient {
-    /// The name in the certificate of the agent there, once it has answered. All
-    /// later answers come from the same one. The certificate can have none, see
-    /// `netanvil-cli-certs(1)`.
-    fn certificate(&self, _addr: &str) -> Option<Name> {
-        None
-    }
+    /// The certificate of the agent there, once it has answered. All later answers
+    /// come from one with the same name.
+    fn certificate(&self, addr: &str) -> Option<AgentCertificate>;
+
+    /// Whether that one is still good after this time. An error says how to get one
+    /// that is, and otherwise there can be something that people should know.
+    fn agent_lasts(&self, addr: &str, time: Duration) -> Result<Option<String>, String>;
+
+    /// The same about the certificate of the leader.
+    fn leader_lasts(&self, time: Duration) -> Result<Option<String>, String>;
 
     fn describe(&self, addr: &str) -> impl Future<Output = Result<NodeDescription, NodeError>>;
     fn prepare(
@@ -88,8 +100,8 @@ pub trait NodeClient {
 pub struct HttpNodeClient {
     tls: Arc<dyn ClientTls>,
     connections: Mutex<Connections>,
-    /// The name in the certificate that each address has shown.
-    names: Mutex<HashMap<String, Option<Name>>>,
+    /// What each address has shown last.
+    agents: Mutex<HashMap<String, Shown>>,
 }
 
 /// Those that began with the same certificates and CAs.
@@ -113,6 +125,12 @@ impl Connections {
     }
 }
 
+/// The certificate of an agent.
+struct Shown {
+    der: Vec<u8>,
+    is: AgentCertificate,
+}
+
 impl HttpNodeClient {
     /// `tls` has the certificate of the leader, and decides whom it believes to be an
     /// agent.
@@ -120,7 +138,7 @@ impl HttpNodeClient {
         Ok(Self {
             connections: Mutex::new(Connections::new(tls.config())?),
             tls,
-            names: Mutex::default(),
+            agents: Mutex::default(),
         })
     }
 
@@ -206,28 +224,30 @@ impl HttpNodeClient {
     /// Whether this comes from the agent that has answered first. What an agent says
     /// about itself proves nothing, but its certificate was checked.
     fn check_name(&self, addr: &str, answer: &reqwest::Response) -> Result<(), NodeError> {
-        let info = answer.extensions().get::<TlsInfo>();
-        let certificate = info.and_then(TlsInfo::peer_certificate);
-        let Some(Ok(mark)) = certificate.map(Mark::read) else {
-            let why = "nobody can read its certificate";
-            return Err(NodeError::NoAnswer(why.into()));
-        };
-        let name = mark.map(|mark| mark.name);
-        let mut names = self.names.lock().unwrap();
-        let known = names.entry(addr.into()).or_default();
-        match &known {
-            Some(first) if name.as_ref() != Some(first) => {
-                let other = name.map_or("nobody".into(), |name| name.to_string());
-                Err(NodeError::NoAnswer(format!(
-                    "this answer comes from an agent with the certificate of {other}, but the \
-                     test has begun with the one of {first}"
-                )))
-            }
-            _ => {
-                *known = name;
-                Ok(())
-            }
+        let shown = self.shown(answer).map_err(NodeError::NoAnswer)?;
+        let mut agents = self.agents.lock().unwrap();
+        let first = agents.get(addr).and_then(|first| first.is.name.as_ref());
+        let name = shown.is.name.as_ref();
+        if let Some(first) = first.filter(|first| name != Some(first)) {
+            let other = name.map_or("nobody", Name::as_str);
+            return Err(NodeError::NoAnswer(format!(
+                "this answer comes from an agent with the certificate of {other}, but the test \
+                 has begun with the one of {first}"
+            )));
         }
+        agents.insert(addr.into(), shown);
+        Ok(())
+    }
+
+    fn shown(&self, answer: &reqwest::Response) -> Result<Shown, String> {
+        let info = answer.extensions().get::<TlsInfo>();
+        let der = info.and_then(TlsInfo::peer_certificate);
+        let der = der.ok_or("nobody knows its certificate")?.to_vec();
+        let is = AgentCertificate {
+            name: Mark::read(&der)?.map(|mark| mark.name),
+            until: self.tls.server_until(&der)?,
+        };
+        Ok(Shown { der, is })
     }
 
     fn no_answer(&self, error: &reqwest::Error) -> NodeError {
@@ -375,8 +395,19 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
 }
 
 impl NodeClient for HttpNodeClient {
-    fn certificate(&self, addr: &str) -> Option<Name> {
-        self.names.lock().unwrap().get(addr).cloned()?
+    fn certificate(&self, addr: &str) -> Option<AgentCertificate> {
+        let agents = self.agents.lock().unwrap();
+        agents.get(addr).map(|shown| shown.is.clone())
+    }
+
+    fn agent_lasts(&self, addr: &str, time: Duration) -> Result<Option<String>, String> {
+        let agents = self.agents.lock().unwrap();
+        let shown = agents.get(addr).ok_or("it has shown no certificate yet")?;
+        self.tls.server_lasts(&shown.der, time)
+    }
+
+    fn leader_lasts(&self, time: Duration) -> Result<Option<String>, String> {
+        self.tls.lasts(time)
     }
 
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {

@@ -16,7 +16,7 @@ use common::OutputInTime;
 use netanvil_certs::testing::{machine, Machine};
 use netanvil_certs::Files;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION};
-use netanvil_serve::{Kind, Usage};
+use netanvil_serve::{unix_seconds, Kind, Usage};
 use netanvil_test_servers::recording;
 use netanvil_types::config::TlsClientConfig;
 use netanvil_types::{EventLogOutput, TestConfig};
@@ -920,6 +920,36 @@ fn nobody_else_can_talk_to_any_port() {
         let plain = url(&port.addr, "/metrics/prometheus").replace("https", "http");
         let answer = client(Kind::Operator).get(plain).send().unwrap();
         assert_eq!(answer.status().as_u16(), 400, "{}", port.name);
+    }
+}
+
+/// So that somebody can be woken up before that.
+#[test]
+fn every_port_tells_when_its_certificates_end() {
+    let own = machine().dir().own().unwrap().into_iter();
+    let ends: Vec<_> = own
+        .map(|one| one.unwrap())
+        .map(|one| (one.mark.kind, unix_seconds(one.until)))
+        .collect();
+    let (ports, _running) = all_ports();
+    for port in &ports {
+        let kinds: &[Kind] = match port.name {
+            "agent" | "metrics of an agent" => &[Kind::Agent],
+            "test" => &[Kind::Server],
+            // It is also a client of its agents.
+            _ => &[Kind::Server, Kind::Leader],
+        };
+        let address = url(&port.addr, "/metrics/prometheus");
+        let answer = client(Kind::Metrics).get(address).send().unwrap();
+        let answer = answer.text().unwrap();
+        let name = "netanvil_certificate_end_timestamp_seconds";
+        let shown = answer.lines().filter(|line| line.starts_with(name));
+        let expected = kinds.iter().map(|kind| {
+            let (_, end) = ends.iter().find(|(one, _)| one == kind).unwrap();
+            format!("{name}{{kind=\"{kind}\"}} {end}")
+        });
+        let (shown, expected): (Vec<_>, Vec<_>) = (shown.collect(), expected.collect());
+        assert_eq!(shown, expected, "{}", port.name);
     }
 }
 

@@ -197,7 +197,7 @@ async fn another_agent_cannot_answer_in_the_middle_of_a_test() {
         let client = HttpNodeClient::new(leader).unwrap();
         for (turn, expected) in expected.into_iter().enumerate() {
             let answer = client.describe(&addr).await;
-            let known = client.certificate(&addr);
+            let known = client.certificate(&addr).and_then(|c| c.name);
             let seen = match answer {
                 Ok(_) => Ok(known.as_ref().map(|name| name.as_str())),
                 Err(NodeError::NoAnswer(why)) => Err(why),
@@ -436,6 +436,53 @@ fn certificates_are_renewed_while_a_test_runs() {
 fn problems(notices: &[Notice]) -> Vec<&str> {
     let problems = notices.iter().filter(|notice| notice.level < Level::INFO);
     problems.map(|notice| notice.text.as_str()).collect()
+}
+
+/// Nobody could end it, or get its result.
+#[test]
+fn a_test_that_outlasts_a_certificate_does_not_begin() {
+    /// Its load takes this many days, and then it may wait for answers for so many.
+    fn refused(pair: &Pair, agent: &str, (load, drain): (u32, u32)) -> String {
+        let config = TestConfig {
+            duration: load * DAY,
+            drain_timeout: Some(drain * DAY),
+            ..for_seconds(1, "http://127.0.0.1:1/")
+        };
+        let (leader, agent) = (pair.leader.clone(), agent.to_string());
+        let (ended_tx, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || drop(ended_tx.send(run(config, leader, &agent))));
+        let result = ended.recv_timeout(Duration::from_secs(60));
+        result.expect("it has begun").unwrap_err()
+    }
+
+    let machine = Machine::new();
+    machine.renew(Kind::Leader, Some("20d".parse().unwrap()));
+    machine.renew(Kind::Agent, Some("10d".parse().unwrap()));
+    let pair = Pair::on(machine);
+
+    // The leader finds that out before it asks anybody.
+    let (asked_tx, asked) = std::sync::mpsc::channel();
+    let nobody = agent_like(move |_| asked_tx.send(()).unwrap());
+    for days in [(20, 0), (15, 5)] {
+        let error = refused(&pair, &nobody, days);
+        for part in ["this leader: ", "only valid until", "certs renew leader"] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
+    assert!(asked.try_recv().is_err());
+
+    let agent = pair.start_agent();
+    for days in [(10, 0), (5, 5)] {
+        let error = refused(&pair, &agent, days);
+        for part in [agent.as_str(), "only valid until", "certs renew agent"] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
+    // Nor has the agent got anything.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let client = HttpNodeClient::new(pair.leader.clone()).unwrap();
+    let agent = rt.block_on(client.describe(&agent)).unwrap();
+    assert_eq!(agent.busy_with, None);
 }
 
 #[test]

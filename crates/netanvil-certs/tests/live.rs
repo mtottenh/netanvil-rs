@@ -667,6 +667,39 @@ fn an_old_list_is_a_warning_and_nothing_else() {
     assert_eq!(agent.refresh(), []);
 }
 
+/// Both sides know in advance whether a test can end before their certificates do.
+#[test]
+fn a_certificate_has_to_last_for_a_test() {
+    let cluster = Cluster::new();
+    cluster.renew_for(Kind::Leader, Some("10d"));
+    cluster.renew_for(Kind::Agent, Some("20d"));
+    let leader = cluster.leader();
+    let agent = cluster.machine.own(Kind::Agent);
+    assert_eq!(leader.lasts(6 * DAY), Ok(None));
+    let error = leader.lasts(11 * DAY).unwrap_err();
+    for part in [
+        "is only valid until",
+        "certs renew leader",
+        "The test would take longer",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    // No other one would be better.
+    let known = leader.lasts(91 * DAY).unwrap().unwrap();
+    assert!(known.contains("while the test runs"), "{known}");
+
+    assert_eq!(leader.server_lasts(&agent, 13 * DAY), Ok(None));
+    let error = leader.server_lasts(&agent, 21 * DAY).unwrap_err();
+    assert!(error.contains("certs renew agent"), "{error}");
+    let known = leader.server_lasts(&agent, 366 * DAY).unwrap().unwrap();
+    assert!(known.contains("while the test runs"), "{known}");
+    // It ends soon anyway.
+    cluster.wait(14 * DAY);
+    let known = leader.server_lasts(&agent, DAY).unwrap().unwrap();
+    assert!(known.contains("certs renew agent"), "{known}");
+    assert!(leader.server_lasts(b"nonsense", DAY).is_err());
+}
+
 /// Somebody has to look at the files, or whatever is revoked later would be accepted.
 #[test]
 fn nobody_goes_on_with_files_that_nobody_looks_at_any_more() {
@@ -679,21 +712,33 @@ fn nobody_goes_on_with_files_that_nobody_looks_at_any_more() {
             false => clock.now(),
         })
     };
-    let files = cluster.machine.dir.files(Kind::Agent);
-    let agent = files.server(Kind::Agent, clock).unwrap();
+    let files = |kind| cluster.machine.dir.files(kind);
+    let agent = files(Kind::Agent).server(Kind::Agent, clock.clone());
+    let leader = files(Kind::Leader).client(Kind::Leader, Kind::Agent, clock);
+    let (agent, leader) = (agent.unwrap(), leader.unwrap());
     let client = [cluster.machine.own(Kind::Leader)];
     assert_eq!(agent.check(&client), Ok(()));
+    assert_eq!(leader.lasts(MINUTE), Ok(None));
 
     fails.store(true, Ordering::Relaxed);
-    let look = {
-        let agent = agent.clone();
-        std::thread::spawn(move || agent.refresh())
+    let looks = {
+        let (agent, leader) = (agent.clone(), leader.clone());
+        [
+            std::thread::spawn(move || agent.refresh()),
+            std::thread::spawn(move || leader.refresh()),
+        ]
     };
-    look.join().unwrap_err();
+    for look in looks {
+        look.join().unwrap_err();
+    }
     fails.store(false, Ordering::Relaxed);
-    let error = agent.check(&client).unwrap_err();
-    assert!(error.starts_with("this agent cannot look"), "{error}");
-    assert!(error.ends_with("has to be started again"), "{error}");
+    for (error, who) in [
+        (agent.check(&client).unwrap_err(), "this agent cannot look"),
+        (leader.lasts(MINUTE).unwrap_err(), "cannot look"),
+    ] {
+        assert!(error.starts_with(who), "{error}");
+        assert!(error.ends_with("has to be started again"), "{error}");
+    }
 }
 
 #[test]

@@ -17,8 +17,8 @@ use netanvil_proto::{
     HoldResponse, PushSignalRequest, ReleaseResponse, UpdateControllerRequest, UpdateRateRequest,
 };
 use netanvil_serve::{
-    timestamp, About, ApiResponse, Caller, JsonBody, Permission, Refused, Route, Routes, Service,
-    Who,
+    timestamp, About, ApiResponse, Caller, JsonBody, OwnCertificate, Permission, Refused, Route,
+    Routes, Service, Who,
 };
 use netanvil_types::ControllerView;
 use utoipa::OpenApi;
@@ -129,8 +129,11 @@ struct ListTestsQuery {
 
 // --- Handlers ---------------------------------------------------------------
 
-async fn prometheus_metrics(State(state): State<Arc<LeaderApiState>>) -> impl IntoResponse {
-    leader_server::handle_prometheus(State(state.leader_metrics.clone())).await
+async fn prometheus_metrics(
+    State(state): State<Arc<LeaderApiState>>,
+    own: OwnCertificate,
+) -> impl IntoResponse {
+    leader_server::handle_prometheus(State(state.leader_metrics.clone()), own).await
 }
 
 async fn create_test(
@@ -372,10 +375,12 @@ async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<Value> {
     let enriched: Vec<Value> = agents
         .iter()
         .map(|a| {
+            let certificate = a.certificate.as_ref();
             json!({
                 "id": a.id.0,
                 "addr": a.addr,
-                "certificate": a.certificate,
+                "certificate": certificate.and_then(|c| c.name.as_ref()),
+                "certificate_until": certificate.map(|c| timestamp(c.until)),
                 "cores": a.cores,
                 "state": match a.state {
                     Some(state) => format!("{state:?}"),

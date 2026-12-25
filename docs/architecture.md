@@ -964,6 +964,9 @@ traits (`ServerTls`, `ClientTls`) that always give what counts now:
 - If an error in the program ends all this, a service refuses everybody until it is started
   again. Otherwise nobody would notice what is revoked from then on.
 
+A test does not begin if the certificate of the leader or of an agent ends before it does,
+unless no certificate lasts that long. Then there is a warning with the date.
+
 The time comes from a `Clock`, so tests can let a certificate end while a connection is
 open.
 
@@ -1026,6 +1029,9 @@ on a machine that many people reach.
 `--metrics-port` serves metrics alone, for networks in which it should not reach the
 API at all. What it shows are numbers and the IDs of agents, which contain their host
 names unless `--node-id` is used. It accepts only `GET` and `HEAD`, and reads no bodies.
+`netanvil_certificate_end_timestamp_seconds` says for each service and leader when its
+certificate ends, and `netanvil_node_certificate_end_timestamp_seconds` the same for the
+agents of a leader.
 
 **Health.** Kubernetes and load balancers have no certificate. For them, `agent` and
 `leader-server` can open a port of its own with `--health-listen`, which is the only

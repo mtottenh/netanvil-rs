@@ -221,7 +221,7 @@ impl Local {
             match news {
                 News::Tick(tick) => {
                     // The kernel only tells what happened until now.
-                    let threads = match last == Some(i) {
+                    let threads = match last == Some(i) && !self.snapshots.is_draining {
                         true => {
                             let closely = app.place.thread().is_some();
                             self.threads.look(&tick.interval, closely)
@@ -307,6 +307,7 @@ struct Snapshots {
     count: u64,
     /// When the test began to send, and the latest state of it.
     began: Option<Instant>,
+    is_draining: bool,
     in_flight: Option<u64>,
     /// What the controller has said last. It answers a little later than there are new
     /// figures, and until then, this is the best that is known.
@@ -320,6 +321,7 @@ impl Snapshots {
             warmup: warmup.unwrap_or_default(),
             count: 0,
             began: None,
+            is_draining: false,
             // Nothing was sent before the beginning.
             in_flight: Some(0),
             control: None,
@@ -373,6 +375,14 @@ impl Snapshots {
             window: &tick.window,
             saturation: &tick.saturation,
         });
+        if self.is_draining {
+            // What the workers did until a limit was reached, and had not told before.
+            // Nothing is sent any more, so only the totals are news.
+            let mut snapshot = self.make(tick.elapsed, Phase::Draining, State::Draining);
+            snapshot.figures = figures.only_totals();
+            snapshot.nodes[0].figures = figures.only_totals();
+            return snapshot;
+        }
         self.in_flight = tick.window.in_flight;
         let mut snapshot = self.make(tick.elapsed, self.phase(tick.elapsed), State::Running);
         let workers = threads.iter().filter(|thread| thread.role != Role::Timer);
@@ -391,6 +401,7 @@ impl Snapshots {
     /// Nothing is known about the last requests before all of them are over. `None` if
     /// it has not even begun.
     fn draining(&mut self, at: Instant) -> Option<Snapshot> {
+        self.is_draining = true;
         let elapsed = at.saturating_duration_since(self.began?);
         Some(self.make(elapsed, Phase::Draining, State::Draining))
     }
@@ -401,7 +412,6 @@ mod tests {
     use super::*;
     use netanvil_proto::live::Kind;
     use netanvil_test_servers::recording;
-    use std::cell::Cell;
     use std::sync::atomic::AtomicBool;
 
     /// Runs a real test, and returns what a view of it would be told, and the result.
@@ -410,29 +420,22 @@ mod tests {
         let told = Rc::new(RefCell::new(Vec::new()));
         let snapshots = Rc::new(RefCell::new(Snapshots::new(config.warmup_duration)));
         told.borrow_mut().push(snapshots.borrow_mut().first());
-        let ended = Rc::new(Cell::new(None));
-        let hooks = {
-            let (interval, told, snapshots, ended) = (
-                interval.clone(),
-                told.clone(),
-                snapshots.clone(),
-                ended.clone(),
-            );
-            Hooks::new()
-                .watch_workers(Onlooker {
-                    is_open: Arc::new(AtomicBool::new(true)),
-                    interval: interval.clone(),
-                })
-                .on_drain(move || ended.set(Some(Instant::now())))
-                .on_progress(move |update| {
-                    let tick = Tick::new(interval.take().unwrap(), update);
-                    let snapshot = snapshots.borrow_mut().next(&tick, Vec::new());
-                    told.borrow_mut().push(snapshot);
-                })
+        let (also_told, also_snapshots) = (told.clone(), snapshots.clone());
+        let on_drain = move || {
+            let snapshot = also_snapshots.borrow_mut().draining(Instant::now());
+            also_told.borrow_mut().extend(snapshot);
         };
+        let hooks = Hooks::new().on_drain(on_drain).watch_workers(Onlooker {
+            is_open: Arc::new(AtomicBool::new(true)),
+            interval: interval.clone(),
+        });
+        let also_told = told.clone();
+        let hooks = hooks.on_progress(move |update| {
+            let tick = Tick::new(interval.take().unwrap(), update);
+            let snapshot = snapshots.borrow_mut().next(&tick, Vec::new());
+            also_told.borrow_mut().push(snapshot);
+        });
         let result = netanvil_runner::run(config, hooks).unwrap();
-        let last = snapshots.borrow_mut().draining(ended.get().unwrap());
-        told.borrow_mut().extend(last);
         (told.take(), result)
     }
 
@@ -544,5 +547,40 @@ mod tests {
             assert_eq!(failed.of(Kind::Rejected).total, result.rejected);
         }
         assert_eq!(result.total_errors, 0);
+    }
+
+    /// What the workers did until a limit was reached comes after the end of the load.
+    #[test]
+    fn a_test_that_waits_for_its_last_answers_does_not_go_on() {
+        let (told, result) = run(TestConfig {
+            // Nobody listens there.
+            targets: vec!["http://127.0.0.1:1/".into()],
+            duration: Duration::from_secs(600),
+            max_requests: Some(150),
+            control_interval: Duration::from_secs(1),
+            rate: RateConfig::Static { rps: 200.0 },
+            num_cores: 1,
+            ..Default::default()
+        });
+        let began = told.iter().position(|now| now.phase == Phase::Draining);
+        let [end, last] = &told[began.unwrap()..] else {
+            panic!("{told:?}");
+        };
+        assert_eq!(end.figures, Figures::default());
+        // Only the totals are news.
+        assert_eq!(last.phase, Phase::Draining);
+        assert_eq!(last.nodes[0].state, State::Draining);
+        let (figures, before) = (&last.figures, &told[began.unwrap() - 1].figures);
+        assert_eq!((figures.asked, figures.done), (None, None));
+        let failed = |figures: &Figures| figures.failed(Kind::NoConnection).unwrap();
+        assert_eq!(failed(figures).per_sec, 0.0);
+        let totals = [
+            failed(before).total,
+            failed(figures).total,
+            result.not_connected,
+        ];
+        assert!(totals.is_sorted(), "{totals:?}");
+        assert_eq!((totals[2], result.total_requests), (150, 150));
+        assert!(last.signals.is_empty());
     }
 }

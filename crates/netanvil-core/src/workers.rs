@@ -3,14 +3,13 @@
 //! The coordinator merges the reports of the workers and forgets which was whose.
 //! While an observer is interested, it also adds them up for each worker.
 
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use netanvil_metrics::WorkerWindow;
 use netanvil_types::MetricsSnapshot;
 
 use crate::saturation::SaturationDetector;
-use crate::timer_thread::TimerStats;
+use crate::timer_thread::{HandoutCounts, TimerStats};
 
 /// What the workers did between two ticks.
 pub struct WorkersUpdate<'a> {
@@ -60,9 +59,8 @@ pub(crate) struct WorkersWatch {
     since: Instant,
     windows: Vec<WorkerWindow>,
     /// What the timer thread had counted at the last tick: all that it handed out
-    /// and dropped, and what it dropped for each worker.
-    handed_out: u64,
-    all_dropped: u64,
+    /// and dropped, and what it dropped because of each worker.
+    handed_out: HandoutCounts,
     dropped: Vec<u64>,
 }
 
@@ -74,8 +72,7 @@ impl WorkersWatch {
             is_first: true,
             since: start,
             windows: vec![WorkerWindow::default(); num_workers],
-            handed_out: 0,
-            all_dropped: 0,
+            handed_out: HandoutCounts::default(),
             dropped: vec![0; num_workers],
         }
     }
@@ -89,11 +86,12 @@ impl WorkersWatch {
     pub fn tick(&mut self, now: Instant, saturation: &SaturationDetector, timer: &TimerStats) {
         let was_interested = self.is_interested;
         self.is_interested = self.observer.is_interested();
-        let since = |last: &mut u64, total: u64| total - std::mem::replace(last, total);
         // First, see `WorkersUpdate::missed`.
-        let dropped = since(&mut self.all_dropped, timer.dropped.load(Ordering::Relaxed));
-        for (worker, last) in self.dropped.iter_mut().enumerate() {
-            self.windows[worker].dropped = since(last, timer.dropped_by(worker));
+        let handed_out = timer.total();
+        let new = handed_out.since(std::mem::replace(&mut self.handed_out, handed_out));
+        let dropped = self.dropped.iter_mut().zip(timer.dropped_by_worker());
+        for (window, (last, dropped)) in self.windows.iter_mut().zip(dropped) {
+            window.dropped = dropped - std::mem::replace(last, dropped);
         }
         let known = 0..if was_interested {
             self.windows.len()
@@ -105,11 +103,8 @@ impl WorkersWatch {
             is_first: std::mem::take(&mut self.is_first),
             length: (saturation.within_test(now)).saturating_duration_since(self.since),
             due: saturation.due_in_last_tick(),
-            handed_out: since(
-                &mut self.handed_out,
-                timer.dispatched.load(Ordering::Relaxed),
-            ),
-            dropped,
+            handed_out: new.dispatched,
+            dropped: new.dropped,
             silent: &silent.collect::<Vec<_>>(),
             workers: &self.windows[known],
         });
@@ -173,8 +168,7 @@ mod tests {
         let start = Instant::now();
         let mut saturation = SaturationDetector::new(2, start, 10 * TICK, TICK);
         saturation.start(100.0);
-        let timer = TimerStats::new();
-        timer.count_workers(2);
+        let timer = TimerStats::new(2);
         let curious = Curious::default();
         let mut watch = WorkersWatch::new(Box::new(curious.clone()), 2, start);
         let mut now = start;
@@ -187,15 +181,12 @@ mod tests {
                 watch.add(worker, &report);
                 saturation.observe_at(worker, &report, now);
             }
-            for _ in 0..dropped {
-                timer.count_drop_by(1);
-                timer.count_drops(1, now);
-            }
+            timer.count_drops(1, dropped, now);
             let sent: u64 = reports.iter().map(|(_, requests)| requests).sum();
-            timer.dispatched.fetch_add(sent, Ordering::Relaxed);
+            timer.count_dispatched(0, sent, now);
             // The timer thread itself is late once.
             if sent == 50 {
-                timer.count_drops(4, now);
+                timer.count_skipped(1, [1, 3]);
             }
             let nothing = AggregateMetrics::new();
             saturation.tick(now, &nothing, &nothing, &timer, 100.0);
@@ -242,7 +233,7 @@ mod tests {
         let start = Instant::now();
         let mut saturation = SaturationDetector::new(1, start, 3 * TICK / 2, TICK);
         saturation.start(100.0);
-        let (timer, nothing) = (TimerStats::new(), AggregateMetrics::new());
+        let (timer, nothing) = (TimerStats::new(1), AggregateMetrics::new());
         let curious = Curious::default();
         curious.is_interested.set(true);
         let mut watch = WorkersWatch::new(Box::new(curious.clone()), 1, start);

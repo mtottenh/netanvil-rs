@@ -224,6 +224,16 @@ impl Test {
     /// End the test. It takes until the end of the drain to finish, but one that
     /// is still loading frees the node at once.
     pub fn stop(&mut self) {
+        self.end_with(WorkerCommand::Stop);
+    }
+
+    /// Same, but the load has come to its end: a worker that is behind still sends
+    /// what was due before.
+    pub fn end_load(&mut self) {
+        self.end_with(WorkerCommand::EndLoad);
+    }
+
+    fn end_with(&mut self, command: WorkerCommand) {
         if self.is_finished() {
             return;
         }
@@ -234,7 +244,7 @@ impl Test {
             });
         } else {
             self.stopping = true;
-            let _ = self.commands.send(WorkerCommand::Stop);
+            let _ = self.commands.send(command);
         }
     }
 

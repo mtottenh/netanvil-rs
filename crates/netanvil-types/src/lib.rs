@@ -51,7 +51,7 @@ pub use kinds::{PluginType, Protocol};
 pub use load::PlannedLoad;
 pub use metrics::{
     ClientSignal, LossRange, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,
-    SaturationAssessment, SaturationInfo, ServerSignal, TcpHealthSnapshot,
+    SaturationAssessment, SaturationInfo, ServerSignal, TcpHealthSnapshot, WorkerDrops,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;

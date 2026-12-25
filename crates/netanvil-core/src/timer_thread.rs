@@ -22,39 +22,73 @@ use crate::command::{ScheduledRequest, TimerCommand, WorkerControl};
 use crate::scheduler::is_valid_rate;
 use netanvil_types::{NextRequest, RequestScheduler};
 
-/// Shared counters for timer thread activity.
+/// What the timer thread did with the requests of each worker. The coordinator
+/// reads it while the timer thread runs, without a channel: under saturation,
+/// when this matters most, the threads may not get to their messages.
 ///
-/// Uses `Arc<AtomicU64>` so the coordinator can read these without any
-/// channel overhead — critical because under saturation (when these
-/// counters matter most) channels may themselves be full.
+/// The timer thread counts and not the workers, because a worker that is stuck
+/// cannot count anything.
 #[derive(Debug, Clone)]
 pub struct TimerStats {
-    /// Total fire events successfully dispatched to workers.
-    pub dispatched: Arc<AtomicU64>,
-    /// Total fire events dropped due to backpressure (channel full).
-    pub dropped: Arc<AtomicU64>,
-    /// Those of them that belong to the measured part of the test.
-    pub dropped_measured: Arc<AtomicU64>,
-    /// Those of them that a worker was too far behind for, by worker. Set by the
-    /// timer thread.
-    dropped_by_worker: Arc<OnceLock<Box<[AtomicU64]>>>,
+    workers: Arc<[WorkerCounters]>,
     /// Requests due before this time are warmup. Not set = none are.
     measure_from: Arc<OnceLock<Instant>>,
 }
 
-impl Default for TimerStats {
-    fn default() -> Self {
-        Self::new()
+/// Each on a cache line of its own. Two values each: requests of the warmup, and
+/// of the measured part of the test.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct WorkerCounters {
+    dispatched: [AtomicU64; 2],
+    dropped: [AtomicU64; 2],
+    /// Those of all that were dropped for which the timer thread was in time.
+    dropped_by_worker: AtomicU64,
+}
+
+/// Requests that were due for one worker, or for all of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HandoutCounts {
+    /// Handed to the worker.
+    pub dispatched: u64,
+    /// Not handed to it, because it was behind or gone, or the timer thread did
+    /// not get to them in time.
+    pub dropped: u64,
+}
+
+impl HandoutCounts {
+    pub fn due(&self) -> u64 {
+        self.dispatched + self.dropped
+    }
+
+    /// What was added since `earlier`.
+    pub fn since(&self, earlier: Self) -> Self {
+        Self {
+            dispatched: self.dispatched - earlier.dispatched,
+            dropped: self.dropped - earlier.dropped,
+        }
     }
 }
 
+impl std::iter::Sum for HandoutCounts {
+    fn sum<I: Iterator<Item = Self>>(counts: I) -> Self {
+        counts.fold(Self::default(), |a, b| Self {
+            dispatched: a.dispatched + b.dispatched,
+            dropped: a.dropped + b.dropped,
+        })
+    }
+}
+
+/// Only one thread writes these counters, so it needs no atomic addition, which
+/// is much slower.
+fn add(counter: &AtomicU64, count: u64) {
+    counter.store(counter.load(Ordering::Relaxed) + count, Ordering::Relaxed);
+}
+
 impl TimerStats {
-    pub fn new() -> Self {
+    pub fn new(num_workers: usize) -> Self {
         Self {
-            dispatched: Arc::new(AtomicU64::new(0)),
-            dropped: Arc::new(AtomicU64::new(0)),
-            dropped_measured: Arc::new(AtomicU64::new(0)),
-            dropped_by_worker: Arc::new(OnceLock::new()),
+            workers: (0..num_workers).map(|_| Default::default()).collect(),
             measure_from: Arc::new(OnceLock::new()),
         }
     }
@@ -65,36 +99,68 @@ impl TimerStats {
         let _ = self.measure_from.set(time);
     }
 
-    /// Whether a request belongs to the warmup. As for the requests that a worker
-    /// gets, that depends on when it was due and not on when that was decided.
-    fn is_warmup(&self, due: Instant) -> bool {
-        self.measure_from.get().is_some_and(|&from| due < from)
+    /// 0 if a request belongs to the warmup, or else 1. As for the requests that a
+    /// worker gets, that depends on when it was due and not on when that was
+    /// decided.
+    fn part(&self, due: Instant) -> usize {
+        usize::from(self.measure_from.get().map_or(true, |&from| due >= from))
     }
 
-    /// Count requests that were due at this time but not sent. Returns how many
-    /// there were in total.
-    pub fn count_drops(&self, count: u64, due: Instant) -> u64 {
-        if !self.is_warmup(due) {
-            self.dropped_measured.fetch_add(count, Ordering::Relaxed);
+    /// Count requests that were due at this time and handed to this worker. Like
+    /// `count_drops`, only for the timer thread.
+    pub fn count_dispatched(&self, worker: usize, count: u64, due: Instant) {
+        add(&self.workers[worker].dispatched[self.part(due)], count);
+    }
+
+    /// Count requests that were due for this worker at this time but not sent.
+    /// The worker is too far behind, or gone.
+    pub fn count_drops(&self, worker: usize, count: u64, due: Instant) {
+        add(&self.workers[worker].dropped[self.part(due)], count);
+        add(&self.workers[worker].dropped_by_worker, count);
+    }
+
+    /// The same for requests of the warmup and of the time after it that the timer
+    /// thread did not get to in time.
+    pub(crate) fn count_skipped(&self, worker: usize, counts: [u64; 2]) {
+        for (counter, count) in self.workers[worker].dropped.iter().zip(counts) {
+            add(counter, count);
         }
-        self.dropped.fetch_add(count, Ordering::Relaxed) + count
     }
 
-    /// Requests that were dropped because this worker was too far behind.
-    pub fn dropped_by(&self, worker: usize) -> u64 {
-        let by_worker = self.dropped_by_worker.get();
-        let count = by_worker.and_then(|counts| counts.get(worker));
-        count.map_or(0, |count| count.load(Ordering::Relaxed))
+    /// Of each worker, over the whole test.
+    pub fn per_worker(&self) -> impl Iterator<Item = HandoutCounts> + '_ {
+        self.workers
+            .iter()
+            .map(|worker| [worker.counts(0), worker.counts(1)].into_iter().sum())
     }
 
-    pub(crate) fn count_workers(&self, num_workers: usize) {
-        let counts = (0..num_workers).map(|_| AtomicU64::new(0)).collect();
-        let _ = self.dropped_by_worker.set(counts);
+    /// The same without the warmup.
+    pub fn per_worker_measured(&self) -> impl Iterator<Item = HandoutCounts> + '_ {
+        self.workers.iter().map(|worker| worker.counts(1))
     }
 
-    pub(crate) fn count_drop_by(&self, worker: usize) {
-        if let Some(counts) = self.dropped_by_worker.get() {
-            counts[worker].fetch_add(1, Ordering::Relaxed);
+    /// Requests that were dropped because of the worker itself, over the whole test.
+    pub fn dropped_by_worker(&self) -> impl Iterator<Item = u64> + '_ {
+        let count = |worker: &WorkerCounters| worker.dropped_by_worker.load(Ordering::Relaxed);
+        self.workers.iter().map(count)
+    }
+
+    /// Of all workers, over the whole test.
+    pub fn total(&self) -> HandoutCounts {
+        self.per_worker().sum()
+    }
+
+    /// The same without the warmup.
+    pub fn total_measured(&self) -> HandoutCounts {
+        self.per_worker_measured().sum()
+    }
+}
+
+impl WorkerCounters {
+    fn counts(&self, part: usize) -> HandoutCounts {
+        HandoutCounts {
+            dispatched: self.dispatched[part].load(Ordering::Relaxed),
+            dropped: self.dropped[part].load(Ordering::Relaxed),
         }
     }
 }
@@ -227,7 +293,7 @@ impl SendPermit {
 pub struct TimerThreadHandle {
     pub command_tx: flume::Sender<TimerCommand>,
     pub thread: Option<std::thread::JoinHandle<()>>,
-    /// Shared atomic counters — coordinator reads these each tick.
+    /// The coordinator reads these each tick.
     pub stats: TimerStats,
 }
 
@@ -323,8 +389,8 @@ pub fn timer_loop_with_permit(
     breaks: Breaks,
 ) {
     assert_eq!(schedulers.len(), workers.len(), "one scheduler per worker");
+    assert_eq!(stats.workers.len(), workers.len(), "counters per worker");
     tracing::info!(num_workers = workers.len(), "timer thread starting");
-    stats.count_workers(workers.len());
 
     let mut timer = Timer {
         schedulers,
@@ -335,14 +401,16 @@ pub fn timer_loop_with_permit(
         next_round: Instant::now(),
         held_back: Vec::new(),
         stats,
+        drops: 0,
         permit,
         breaks,
     };
     let end = timer.run(&cmd_rx);
 
+    let total = timer.stats.total();
     tracing::info!(
-        total_dispatched = timer.stats.dispatched.load(Ordering::Relaxed),
-        total_dropped = timer.stats.dropped.load(Ordering::Relaxed),
+        total_dispatched = total.dispatched,
+        total_dropped = total.dropped,
         ?end,
         "timer loop finished, stopping workers"
     );
@@ -390,6 +458,8 @@ struct Timer {
     /// empty between rounds.
     held_back: Vec<(Instant, usize)>,
     stats: TimerStats,
+    /// Requests that did not fit into the channel of their worker, for the log.
+    drops: u64,
     permit: Option<SendPermit>,
     breaks: Breaks,
 }
@@ -610,31 +680,22 @@ impl Timer {
     }
 
     fn drop_overdue(&mut self, now: Instant) {
-        // Also of workers that have ended: they can learn of an abort first.
-        let mut skip_until = |time| -> u64 {
-            self.schedulers
-                .iter_mut()
-                .map(|scheduler| scheduler.skip_overdue(time))
-                .sum()
-        };
+        // While no more requests are allowed, those that are due do not count.
+        let counts = !self.permit.as_ref().is_some_and(SendPermit::is_used_up);
         let warmup_end = self.stats.measure_from.get().copied();
-        let warmup = warmup_end.map_or(0, |end| skip_until(end.min(now)));
-        let measured = skip_until(now);
-        self.rebuild_heap();
-        if self.permit.as_ref().is_some_and(SendPermit::is_used_up) {
-            return;
+        let mut skipped = 0;
+        // Also of workers that have ended: they can learn of an abort first.
+        for (worker, scheduler) in self.schedulers.iter_mut().enumerate() {
+            let warmup = warmup_end.map_or(0, |end| scheduler.skip_overdue(end.min(now)));
+            let measured = scheduler.skip_overdue(now);
+            if counts {
+                self.stats.count_skipped(worker, [warmup, measured]);
+                skipped += warmup + measured;
+            }
         }
-        if warmup + measured > 0 {
-            tracing::warn!(
-                skipped = warmup + measured,
-                "too many overdue requests, dropping the rest"
-            );
-            self.stats
-                .dropped
-                .fetch_add(warmup + measured, Ordering::Relaxed);
-            self.stats
-                .dropped_measured
-                .fetch_add(measured, Ordering::Relaxed);
+        self.rebuild_heap();
+        if skipped > 0 {
+            tracing::warn!(skipped, "too many overdue requests, dropping the rest");
         }
     }
 
@@ -680,7 +741,7 @@ impl Timer {
             sent_time: now,
         }) {
             Ok(()) => {
-                self.stats.dispatched.fetch_add(1, Ordering::Relaxed);
+                self.stats.count_dispatched(id, 1, intended_time);
             }
             Err(flume::TrySendError::Full(_)) => {
                 give_back();
@@ -688,21 +749,21 @@ impl Timer {
                     self.held_back.push((intended_time, id));
                     return;
                 }
-                let dropped = self.stats.count_drops(1, intended_time);
-                self.stats.count_drop_by(id);
+                self.stats.count_drops(id, 1, intended_time);
+                self.drops += 1;
                 // Log at power-of-two intervals to avoid spamming the log
                 // under sustained backpressure.
-                if dropped.is_power_of_two() {
+                if self.drops.is_power_of_two() {
                     tracing::warn!(
                         worker = id,
-                        total_dropped = dropped,
+                        total_dropped = self.drops,
                         "backpressure: requests being dropped"
                     );
                 }
             }
             Err(flume::TrySendError::Disconnected(_)) => {
                 give_back();
-                self.stats.count_drops(1, intended_time);
+                self.stats.count_drops(id, 1, intended_time);
                 tracing::warn!(worker = id, "worker disconnected, no longer scheduling it");
                 self.workers[id] = None;
             }

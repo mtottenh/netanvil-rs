@@ -70,6 +70,8 @@ struct Fake {
     /// Finds the configuration invalid, at once or while it loads.
     objects: Option<Objects>,
     fails_at: Option<f64>,
+    /// Sends for so much longer than it should.
+    overruns: f64,
     /// Loses the test at this time.
     restarts_at: Option<f64>,
     /// Fails to generate this many requests per second.
@@ -92,6 +94,8 @@ struct Fake {
     started: Option<Instant>,
     stopped: Option<Instant>,
     stops: u32,
+    /// Whether the first stop cut the load off.
+    cut_off: Option<bool>,
     /// The latest report that the leader has confirmed.
     heard: Duration,
     /// Rates with the time from which they applied.
@@ -130,6 +134,7 @@ fn agent(id: &str) -> Fake {
         refuses: None,
         objects: None,
         fails_at: None,
+        overruns: 0.0,
         restarts_at: None,
         generator_errors: 0.0,
         unlogged: 0,
@@ -143,6 +148,7 @@ fn agent(id: &str) -> Fake {
         started: None,
         stopped: None,
         stops: 0,
+        cut_off: None,
         heard: Duration::ZERO,
         rates: Vec::new(),
         allowed: Vec::new(),
@@ -186,7 +192,7 @@ impl Fake {
         let lease = Duration::from_millis(request.lease_ms);
         let mut end = self.prepared? + self.heard + lease;
         if let Some(started) = self.started {
-            end = end.min(started + request.config.duration);
+            end = end.min(started + request.config.duration + secs(self.overruns));
             for failure in [self.fails_at, self.restarts_at].into_iter().flatten() {
                 end = end.min(started + secs(failure));
             }
@@ -525,6 +531,7 @@ impl NodeClient for Cluster {
         }
         self.command(addr, &request.test, |a| {
             a.stopped.get_or_insert_with(Instant::now);
+            a.cut_off.get_or_insert(!request.load_ended);
             if request.now {
                 a.drains_for = 0.0;
             }
@@ -1330,7 +1337,22 @@ async fn limits_apply_to_all_agents_together() {
         assert_eq!(sent.target_bytes, None);
         assert_eq!(sent.autostop_threshold, None);
         assert_eq!(sent.refusestop_threshold, None);
+        // As on one node, workers that are behind send the rest.
+        assert_eq!(cluster.get("a").cut_off, Some(false));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_does_not_notice_the_end_is_stopped_without_loss() {
+    let late = Fake {
+        overruns: 1000.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), late]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    assert_eq!(seen.result().error, None);
+    assert_eq!(cluster.get("a").cut_off, None);
+    assert_eq!(cluster.get("b").cut_off, Some(false));
 }
 
 /// Agents that differ in every way, and messages that get lost.
@@ -1528,6 +1550,7 @@ async fn a_cancelled_test_stops_the_agents_and_keeps_its_result() {
                     "{sent} instead of {requests}"
                 );
                 assert_eq!(cluster.rate(), 0.0);
+                assert_eq!(cluster.get("a").cut_off, Some(true));
             }
 
             // While the agents are loading.

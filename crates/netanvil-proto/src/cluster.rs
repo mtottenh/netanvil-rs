@@ -233,6 +233,11 @@ pub struct StopRequest {
     /// without any effect: whoever gets no answer does so.
     #[serde(default)]
     pub now: bool,
+    /// The load has come to its end, by its duration or a limit of the test, and
+    /// nobody cuts it off. A worker that is behind then still sends what was due
+    /// before, as at the end of a test on one node.
+    #[serde(default)]
+    pub load_ended: bool,
 }
 
 /// `result`.

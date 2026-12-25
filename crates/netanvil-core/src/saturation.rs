@@ -1,15 +1,14 @@
 //! Decides whether the client or the server limits the achieved load.
 
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use netanvil_metrics::AggregateMetrics;
 use netanvil_types::{
-    ClientSignal, MetricsSnapshot, SaturationAssessment, SaturationInfo, ServerSignal,
+    ClientSignal, MetricsSnapshot, SaturationAssessment, SaturationInfo, ServerSignal, WorkerDrops,
 };
 
-use crate::timer_thread::TimerStats;
+use crate::timer_thread::{HandoutCounts, TimerStats};
 
 /// The requests of the last few ticks, for a rate that does not jump.
 struct RecentLoad {
@@ -104,7 +103,7 @@ pub(crate) struct SaturationDetector {
     stall: StallDetector,
     responsiveness: Responsiveness,
     /// Total rate that the timer thread follows.
-    target: f64,
+    pub target: f64,
     /// Since when, or since the last tick if that is later.
     target_since: Instant,
     /// Requests that were due between the last tick and `target_since`.
@@ -119,9 +118,10 @@ pub(crate) struct SaturationDetector {
     report_interval: Duration,
     /// Requests that were due since the end of the warmup.
     expected: f64,
-    /// Counters of the timer thread at the last tick.
-    dispatched: u64,
-    dropped: u64,
+    /// Counters of the timer thread for each worker at the last tick.
+    handed_out: Vec<HandoutCounts>,
+    /// Where each worker runs.
+    cpus: Vec<Option<usize>>,
     last_assessment: SaturationAssessment,
     in_flight_limit_warned: bool,
 }
@@ -154,8 +154,8 @@ impl SaturationDetector {
             // Workers report twice per tick.
             report_interval: control_interval / 2,
             expected: 0.0,
-            dispatched: 0,
-            dropped: 0,
+            handed_out: vec![HandoutCounts::default(); num_workers],
+            cpus: vec![None; num_workers],
             last_assessment: SaturationAssessment::Healthy,
             in_flight_limit_warned: false,
         }
@@ -165,9 +165,21 @@ impl SaturationDetector {
         self.measure_from = time;
     }
 
+    /// The CPU that each worker is pinned to, for the explanations.
+    pub fn set_cpus(&mut self, cpus: Vec<Option<usize>>) {
+        self.cpus = cpus;
+    }
+
     /// Nothing is due from `since` on, until this is called with `None`.
     pub fn pause(&mut self, since: Option<Instant>) {
         self.paused_since = since;
+    }
+
+    /// The test ends now, before the planned end. If it ran out of requests, the
+    /// last one still has the time until the next would have been due.
+    pub fn stop(&mut self, now: Instant) {
+        let at = self.paused_since.map_or(now, |since| since.max(now));
+        self.end = Some(self.end.map_or(at, |end| end.min(at)));
     }
 
     pub fn end_warmup(&mut self) {
@@ -215,7 +227,7 @@ impl SaturationDetector {
     /// Requests that the timer thread has dropped so far, not counting those of
     /// the warmup.
     pub fn dropped(&self, timer: &TimerStats) -> u64 {
-        timer.dropped_measured.load(Ordering::Relaxed)
+        timer.total_measured().dropped
     }
 
     /// Completed requests per second during the last few ticks.
@@ -254,16 +266,19 @@ impl SaturationDetector {
         let expected = std::mem::take(&mut self.due_before);
         self.recent.push(now, tick.total_requests(), expected);
 
-        let dispatched = timer.dispatched.load(Ordering::Relaxed);
-        let dropped = timer.dropped.load(Ordering::Relaxed);
+        let handed_out: Vec<_> = timer.per_worker().collect();
+        let earlier = std::mem::replace(&mut self.handed_out, handed_out);
+        let per_worker: Vec<_> = (self.handed_out.iter().zip(earlier))
+            .map(|(now, earlier)| now.since(earlier))
+            .collect();
+        let new: HandoutCounts = per_worker.iter().copied().sum();
         let mut load = Load {
             expected,
-            dispatched: dispatched - self.dispatched,
-            dropped: dropped - self.dropped,
+            dispatched: new.dispatched,
+            dropped: new.dropped,
             ..self.in_flight_load()
         };
         let unresponsive = (0..self.workers.len()).any(|w| self.silence(w, now).is_some());
-        (self.dispatched, self.dropped) = (dispatched, dropped);
         let service_p99 = total.service_time_histogram().value_at_quantile(0.99);
         load.stalled = self.stall.is_stalled(
             now,
@@ -283,6 +298,7 @@ impl SaturationDetector {
             rate_achievement: self.recent.achievement(),
             ..assess(&load, tick)
         };
+        name_workers(&mut info, &per_worker, &self.cpus);
         if unresponsive {
             info.client_signals.push(ClientSignal::UnresponsiveWorker);
         }
@@ -339,6 +355,8 @@ impl SaturationDetector {
             rate_achievement: achievement(counts.requests, self.expected),
             ..assess(&load, total)
         };
+        let per_worker: Vec<_> = timer.per_worker_measured().collect();
+        name_workers(&mut info, &per_worker, &self.cpus);
         let responsiveness = &self.responsiveness;
         if responsiveness.failed {
             info.client_signals.push(ClientSignal::UnresponsiveWorker);
@@ -383,6 +401,7 @@ impl SaturationDetector {
             scheduling_delay_mean_ns = info.scheduling_delay_mean_ns,
             rate_achievement = info.rate_achievement,
             in_flight_drops = info.in_flight_drops,
+            workers_behind = info.describe_workers_behind(),
             errors,
             "saturation detected"
         );
@@ -507,9 +526,61 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
         in_flight_capacity: load.in_flight_capacity,
         server_signals: server_signals(load, metrics),
         client_signals: Vec::new(),
+        // Up to the caller as well.
+        workers_behind: Some(0),
+        only_some_workers_behind: false,
+        worst_workers: Vec::new(),
     };
     info.client_signals = client_signals(load, &info, metrics);
     concluded(info)
+}
+
+/// Part of the requests that workers can drop without being too slow.
+const MAX_DROPPED: f64 = 0.01;
+
+/// Find the workers that are the problem rather than the load as a whole: they
+/// drop a much larger part of their requests than the median worker. Notes how
+/// many there are, the worst of them, and whether the others keep up.
+///
+/// This does not wait until the drops matter for the whole test. With many
+/// workers, one that is stuck half of the time costs less than 1% of all
+/// requests.
+fn name_workers(info: &mut SaturationInfo, per_worker: &[HandoutCounts], cpus: &[Option<usize>]) {
+    /// Longer lists do not help to find out what is wrong.
+    const MAX_LISTED: usize = 3;
+    /// With fewer, one of several workers with random drops often has twice as many
+    /// as another.
+    const MIN_DROPS: u64 = 30;
+    // The totals say everything about a single worker.
+    if per_worker.len() < 2 {
+        return;
+    }
+    let part = |counts: &HandoutCounts| ratio(counts.dropped, counts.due());
+    // Not all others together: one very bad worker would hide a second one. Of two
+    // in the middle, the better one, so that one of two workers can be named.
+    let mut parts: Vec<_> = per_worker.iter().map(part).collect();
+    parts.sort_by(f64::total_cmp);
+    let median = parts[(parts.len() - 1) / 2];
+    let is_behind = |own: &HandoutCounts| {
+        own.dropped >= MIN_DROPS && part(own) > MAX_DROPPED && part(own) > 2.0 * median
+    };
+    let (mut behind, others): (Vec<_>, Vec<_>) = per_worker
+        .iter()
+        .enumerate()
+        .partition(|(_, counts)| is_behind(counts));
+    behind.sort_by_key(|(_, counts)| std::cmp::Reverse(counts.dropped));
+    let others: HandoutCounts = others.into_iter().map(|(_, counts)| *counts).sum();
+    info.workers_behind = Some(behind.len() as u64);
+    info.only_some_workers_behind = !behind.is_empty() && part(&others) <= MAX_DROPPED;
+    let worst = behind.into_iter().take(MAX_LISTED);
+    info.worst_workers = worst
+        .map(|(worker, counts)| WorkerDrops {
+            worker,
+            cpu: cpus.get(worker).copied().flatten(),
+            requests_due: counts.due(),
+            backpressure_drops: counts.dropped,
+        })
+        .collect();
 }
 
 /// Draw the conclusion from the signals.
@@ -552,8 +623,8 @@ fn client_signals(
         metrics.total_delay_count_over_1ms(),
         metrics.total_delay_sum_ns(),
     );
-    let too_busy =
-        info.backpressure_ratio > 0.01 || never_started(load, metrics) as f64 > 0.05 * attempted;
+    let too_busy = info.backpressure_ratio > MAX_DROPPED
+        || never_started(load, metrics) as f64 > 0.05 * attempted;
     let counts = metrics.counts();
     let failed = ratio(
         counts.not_issued + counts.generator_errors,
@@ -803,7 +874,7 @@ mod tests {
     fn assess_a_silent_worker(fails: bool) -> (Vec<SaturationInfo>, SaturationInfo) {
         let start = Instant::now();
         let hour = Duration::from_secs(3600);
-        let timer = TimerStats::new();
+        let timer = TimerStats::new(1);
         let mut detector = SaturationDetector::new(1, start, hour, 1000 * MS);
         let mut total = AggregateMetrics::new();
         let mut infos = Vec::new();
@@ -835,6 +906,135 @@ mod tests {
         snapshot.counts = aggregate.counts();
         snapshot.service_time_histogram = aggregate.service_time_histogram().clone();
         snapshot
+    }
+
+    fn handed_out(per_worker: &[(u64, u64)]) -> Vec<HandoutCounts> {
+        let counts = |&(dispatched, dropped)| HandoutCounts {
+            dispatched,
+            dropped,
+        };
+        per_worker.iter().map(counts).collect()
+    }
+
+    #[test]
+    fn workers_are_only_named_if_they_differ_from_the_others() {
+        let named = |per_worker: &[(u64, u64)]| {
+            let mut info = SaturationInfo::default();
+            name_workers(&mut info, &handed_out(per_worker), &[]);
+            let worst = info.worst_workers;
+            (
+                info.workers_behind.unwrap_or(0),
+                worst.iter().map(|w| w.worker).collect::<Vec<_>>(),
+            )
+        };
+        let none = (0, vec![]);
+        assert_eq!(named(&[]), none);
+        assert_eq!(named(&[(0, 0), (0, 0)]), none);
+        // The totals say it all.
+        assert_eq!(named(&[(100, 900)]), none);
+        // All alike.
+        assert_eq!(named(&[(500, 500), (510, 490), (490, 510)]), none);
+        // One that is much worse, but others are not good either.
+        assert_eq!(named(&[(100, 900), (700, 300), (690, 310)]), (1, vec![0]));
+        assert_eq!(named(&[(1000, 0), (0, 1000)]), (1, vec![1]));
+        // Not worth mentioning.
+        assert_eq!(named(&[(10_000, 0), (9_950, 50)]), none);
+        assert_eq!(named(&[(20, 0), (11, 9)]), none);
+        // By chance.
+        assert_eq!(named(&[(296, 4), (285, 15)]), none);
+        // The worst one does not hide the next.
+        let two = [(100, 900), (400, 600), (1000, 0), (1000, 0)];
+        assert_eq!(named(&two), (2, vec![0, 1]));
+        // Most of them.
+        assert_eq!(named(&[(100, 900), (100, 900), (1000, 0)]), none);
+        // 0.4% of all requests, but a quarter of its own.
+        let mut many = vec![(1000, 0); 64];
+        many[40] = (750, 250);
+        assert_eq!(named(&many), (1, vec![40]));
+        for (worker, dropped) in [(3, 300), (5, 900), (7, 200), (9, 700)] {
+            many[worker] = (1000 - dropped, dropped);
+        }
+        assert_eq!(named(&many), (5, vec![5, 9, 3]));
+    }
+
+    /// If the others are behind as well, the load as a whole is too much.
+    #[test]
+    fn only_some_workers_are_behind_if_the_others_keep_up_together() {
+        let only_some = |per_worker: &[(u64, u64)]| {
+            let mut info = SaturationInfo::default();
+            name_workers(&mut info, &handed_out(per_worker), &[]);
+            (
+                info.workers_behind.unwrap_or(0),
+                info.only_some_workers_behind,
+            )
+        };
+        assert_eq!(only_some(&[(8_049, 3_951), (1_284, 10_716)]), (1, false));
+        assert_eq!(only_some(&[(11_900, 100), (1_284, 10_716)]), (1, true));
+        assert_eq!(only_some(&[(11_800, 200), (1_284, 10_716)]), (1, false));
+        assert_eq!(only_some(&[(12_000, 0), (12_000, 0)]), (0, false));
+        assert_eq!(only_some(&[(1_000, 11_000)]), (0, false));
+        // One of the others drops a bit more than 1%, but all of them less.
+        let many = [(1000, 0), (1000, 0), (980, 20), (100, 900)];
+        assert_eq!(only_some(&many), (1, true));
+    }
+
+    /// Per tick from the drops since the last one, at the end without those of
+    /// the warmup.
+    #[test]
+    fn a_worker_is_named_for_the_time_in_which_it_was_behind() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let timer = TimerStats::new(2);
+        timer.measure_from(start + second);
+        let mut detector = SaturationDetector::new(2, start, 10 * second, second);
+        detector.set_cpus(vec![Some(4), Some(6)]);
+        let empty = AggregateMetrics::new();
+        let mut tick = |at, drops: [u64; 2]| {
+            for (worker, dropped) in drops.into_iter().enumerate() {
+                timer.count_dispatched(worker, 100 - dropped, start + at);
+                timer.count_drops(worker, dropped, start + at);
+            }
+            detector.tick(start + at + second, &empty, &empty, &timer, 200.0)
+        };
+        let drops = |worker, cpu, requests_due, backpressure_drops| WorkerDrops {
+            worker,
+            cpu: Some(cpu),
+            requests_due,
+            backpressure_drops,
+        };
+        assert_eq!(
+            tick(Duration::ZERO, [90, 0]).worst_workers,
+            [drops(0, 4, 100, 90)]
+        );
+        assert_eq!(tick(second, [0, 40]).worst_workers, [drops(1, 6, 100, 40)]);
+        assert_eq!(tick(2 * second, [0, 0]).worst_workers, []);
+        let end = detector.finish(&empty, &timer, false);
+        assert_eq!(end.workers_behind, Some(1));
+        assert_eq!(end.worst_workers, [drops(1, 6, 200, 40)]);
+        assert_eq!(end.backpressure_drops, 40);
+    }
+
+    /// There is another assessment while the test waits for answers.
+    #[test]
+    fn nothing_is_due_after_a_test_was_stopped() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let achievement = |used_up_at: Option<Duration>| {
+            let timer = TimerStats::new(1);
+            let mut detector = SaturationDetector::new(1, start, 100 * second, second);
+            detector.start(10.0);
+            let sent = metrics(10, Duration::ZERO, MS, 0);
+            detector.pause(used_up_at.map(|at| start + at));
+            detector.tick(start + second, &sent, &sent, &timer, 10.0);
+            detector.stop(start + second);
+            let none = AggregateMetrics::new();
+            detector.tick(start + 5 * second, &none, &sent, &timer, 10.0);
+            detector.finish(&sent, &timer, false).rate_achievement
+        };
+        assert_eq!(achievement(None), 1.0);
+        // The last request has its time, though the test was stopped before.
+        assert_eq!(achievement(Some(2 * second)), 0.5);
+        assert_eq!(achievement(Some(second / 2)), 2.0);
     }
 
     #[test]

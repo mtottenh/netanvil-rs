@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use tokio::signal::unix::{signal, Signal, SignalKind};
+use tokio::signal::unix::{Signal, SignalKind};
 
 use crate::output::{note, OutputFormat};
 use crate::stderr;
@@ -12,21 +12,34 @@ use crate::stderr;
 /// How long a test may take to end after the second signal.
 const PATIENCE: Duration = Duration::from_secs(2);
 
+/// Signals this soon after the first one are the same. Some programs, such as
+/// `timeout`, send theirs to a process and then to its group.
+const SAME: Duration = Duration::from_millis(200);
+
 /// How long the last words may take. Nobody may be reading them.
 const LAST_WORDS: Duration = Duration::from_millis(500);
 
 /// The first signal that arrived since this program handles them, or 0.
 static RECEIVED: AtomicI32 = AtomicI32::new(0);
 
-/// What asks this program to end: Ctrl-C and `kill`.
-pub struct Signals([Signal; 2]);
+/// What asks this program to end: Ctrl-C and `kill`. A signal that was ignored when
+/// this program was started stays ignored. A shell without job control wants that for
+/// commands in the background, and `nohup` for its command.
+pub struct Signals {
+    interrupt: Option<Signal>,
+    terminate: Option<Signal>,
+    first: Option<Instant>,
+}
 
 impl Signals {
     /// To be called once.
     pub fn new() -> anyhow::Result<Self> {
         const FAILED: &str = "cannot wait for signals";
         stderr::prepare().context(FAILED)?;
-        for signal in [libc::SIGINT, libc::SIGTERM] {
+        let mut of = |signal: libc::c_int| {
+            if is_ignored(signal) {
+                return Ok(None);
+            }
             let note = move || {
                 let (first, other) = (Ordering::SeqCst, Ordering::SeqCst);
                 let _ = RECEIVED.compare_exchange(0, signal, first, other);
@@ -34,27 +47,52 @@ impl Signals {
             };
             // SAFETY: a handler may use atomic numbers and `hurry`.
             unsafe { signal_hook_registry::register(signal, note) }.context(FAILED)?;
-        }
-        let of = |kind| signal(kind).context(FAILED);
-        Ok(Self([
-            of(SignalKind::interrupt())?,
-            of(SignalKind::terminate())?,
-        ]))
+            let received = tokio::signal::unix::signal(SignalKind::from_raw(signal));
+            received.context(FAILED).map(Some)
+        };
+        Ok(Self {
+            interrupt: of(libc::SIGINT)?,
+            terminate: of(libc::SIGTERM)?,
+            first: None,
+        })
     }
 
     pub async fn next(&mut self) {
-        let [interrupt, terminate] = &mut self.0;
-        tokio::select! {
-            _ = interrupt.recv() => {},
-            _ = terminate.recv() => {},
+        async fn receive(signal: &mut Option<Signal>) {
+            match signal {
+                Some(signal) => drop(signal.recv().await),
+                None => std::future::pending().await,
+            }
         }
+        loop {
+            tokio::select! {
+                _ = receive(&mut self.interrupt) => {},
+                _ = receive(&mut self.terminate) => {},
+            }
+            match self.first {
+                Some(first) if first.elapsed() < SAME => {}
+                _ => break,
+            }
+        }
+        self.first.get_or_insert_with(Instant::now);
+    }
+}
+
+fn is_ignored(signal: libc::c_int) -> bool {
+    // SAFETY: all zeros are a valid value, and without a new action, this only
+    // writes the present one to it.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut action) == 0
+            && action.sa_sigaction == libc::SIG_IGN
     }
 }
 
 /// Lets signals end this program again. Handlers stay for good otherwise, so
 /// nobody could interrupt a write that blocks.
 fn default_actions() {
-    for signal in [libc::SIGINT, libc::SIGTERM] {
+    let handled = [libc::SIGINT, libc::SIGTERM].into_iter();
+    for signal in handled.filter(|&signal| !is_ignored(signal)) {
         // SAFETY: the default action runs no code of this program. Tokio
         // does not need its handler, as nothing waits for signals any more.
         unsafe { libc::signal(signal, libc::SIG_DFL) };
@@ -112,6 +150,8 @@ struct Interruptible {
     was_stopped: bool,
     /// The result is known. Nothing else may be written to stdout any more.
     is_over: bool,
+    /// The next signal is not the same as the first one.
+    is_next_another: bool,
     temporary: Option<PathBuf>,
 }
 
@@ -135,7 +175,11 @@ impl Interrupts {
                         let error = "the test was stopped by a signal before it started";
                         leave(&test, error, output);
                     }
-                    signals.next().await;
+                    let second = tokio::time::timeout(SAME, signals.next()).await;
+                    expect_another(&test);
+                    if second.is_err() {
+                        signals.next().await;
+                    }
                     interrupt(&test, Nth::Second);
                     let _ = tokio::time::timeout(PATIENCE, signals.next()).await;
                     leave(&test, last_words, output);
@@ -172,13 +216,26 @@ impl Interrupts {
     pub fn end(self) -> bool {
         let mut test = lock(&self.0);
         test.is_over = true;
-        default_actions();
+        // Otherwise, the first signal may arrive once more and must not end the
+        // program before the result is written.
+        if RECEIVED.load(Ordering::SeqCst) == 0 || test.is_next_another {
+            default_actions();
+        }
         test.was_stopped
     }
 }
 
 fn lock(test: &Mutex<Interruptible>) -> MutexGuard<'_, Interruptible> {
     test.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The first signal does not arrive again.
+fn expect_another(test: &Mutex<Interruptible>) {
+    let mut test = lock(test);
+    test.is_next_another = true;
+    if test.is_over {
+        default_actions();
+    }
 }
 
 /// Returns `false` if there is no test yet.

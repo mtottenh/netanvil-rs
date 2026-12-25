@@ -95,7 +95,11 @@ they are interrupted with Ctrl-C or SIGTERM. The second time, they do not wait f
 requests any longer, but still write the result. The third time, or if they have not
 ended 2 seconds after the second one, they end at once with only an _error_, and so
 they do if the test has not started yet. A signal while they write the result ends
-them without another word.
+them without another word. Signals within 0.2 seconds of the first one count as the
+same one.
+
+A signal that is ignored when a command starts stays ignored: with *nohup*, or Ctrl-C
+for a command that a script has started in the background.
 
 If the load has already ended by itself, the first signal cuts nothing off: they say
 that they are waiting for the last requests, and the result is that of a test that was
@@ -114,8 +118,8 @@ shorter *--drain-timeout* then.
 *1*
 	The test could not be started or completed, or the result could not be
 	written. If there is a result, it is not that of the test that was asked
-	for, for example because an agent was lost, the test was stopped, or the
-	event log or control trace has gaps.
+	for, for example because an agent was lost, the test was stopped through the
+	control API, or the event log or control trace has gaps.
 
 *2*
 	The arguments or the configuration are wrong, or the machine cannot run
@@ -133,7 +137,16 @@ shorter *--drain-timeout* then.
 	*test* or *leader* was interrupted by Ctrl-C (SIGINT) or SIGTERM. That is what
 	a shell makes of a command that was ended by a signal, which these commands
 	do to themselves after they have written the result. So Ctrl-C also ends a
-	script or a loop that runs them, whatever the result is.
+	script or a loop that runs them.
+
+	These take the place of _0_, _1_ and _3_, so only the result says whether the
+	test has passed: _passed_ of the _verdict_ in JSON. That can be the case if
+	the signal came when the load had ended by itself. The result is then
+	complete and has no _error_.
+
+	Other programs may show something else. *timeout* exits with 124 if it has
+	sent the signal, and *make* deletes the file that the interrupted command was
+	to make, which may be the result.
 
 # LIMITS OF THE MACHINE
 

@@ -33,8 +33,27 @@ fn cli(args: &str) -> Command {
         .env("RUST_LOG", "debug,wasmtime=off,cranelift=off")
         .env("NETANVIL_CERTS", machine().dir().path())
         .env_remove("NETANVIL_REDIS_PASSWORD");
+    with_interrupt(&mut command, libc::SIG_DFL);
     command
 }
+
+/// What SIGINT does when the command starts. Whoever runs these tests in the background
+/// may ignore it.
+fn with_interrupt(command: &mut Command, action: libc::sighandler_t) {
+    use std::os::unix::process::CommandExt;
+    let set = move || {
+        for (signal, action) in [(libc::SIGINT, action), (libc::SIGTERM, libc::SIG_DFL)] {
+            // SAFETY: this may be called between fork and exec.
+            unsafe { libc::signal(signal, action) };
+        }
+        Ok(())
+    };
+    // SAFETY: see above. Nothing is allocated.
+    unsafe { command.pre_exec(set) };
+}
+
+/// A signal that arrives sooner after the first one is the same.
+const ANOTHER: std::time::Duration = std::time::Duration::from_millis(300);
 
 struct Ended {
     /// As a shell sees it: 130 and 143 for SIGINT and SIGTERM.
@@ -705,11 +724,14 @@ fn interrupt_after(
         .unwrap();
     let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
     let mut seen = String::new();
-    for expected in moments {
+    for (i, expected) in moments.iter().enumerate() {
         let line = log.find(|line| line.as_ref().unwrap().contains(expected));
         seen += &line.expect("the command ended too early").unwrap();
         if let Some(before) = before.take() {
             before();
+        }
+        if i > 0 {
+            std::thread::sleep(ANOTHER);
         }
         std::thread::sleep(std::time::Duration::from_millis(millis));
         let pid = child.id().try_into().unwrap();
@@ -795,7 +817,9 @@ fn an_interrupted_command_ends_the_loop_of_a_shell() {
         );
         // Ctrl-C reaches all processes of the terminal, which are a group.
         let shell = cli("");
-        let mut shell = Command::new("bash")
+        let mut bash = Command::new("bash");
+        with_interrupt(&mut bash, libc::SIG_DFL);
+        let mut shell = bash
             .args(["-c", &script])
             .envs(shell.get_envs().filter_map(|(k, v)| Some((k, v?))))
             .env("CLI", shell.get_program())
@@ -813,6 +837,114 @@ fn an_interrupted_command_ends_the_loop_of_a_shell() {
         let ended = Ended::new(shell.wait_with_output().unwrap());
         assert_eq!(ended.stdout, "run 1\n", "{}", log.join().unwrap());
         assert_eq!(ended.code, 130);
+    }
+}
+
+/// The same signal may arrive twice, once for the process and once for its group, and
+/// another one may follow at once. The first one decides the exit status.
+#[test]
+fn signals_in_quick_succession_are_one() {
+    use std::io::{BufRead, BufReader};
+    let _alone = alone();
+    let server = recording::http_after(SECOND);
+    let agent = start_agent(None);
+    let mut leader = cli(&format!(
+        "leader --workers {agent} --url http://{}/ --rps 50 --duration 1m --cores 1 \
+         --output json",
+        server.addr
+    ));
+    let mut test = long_test(server.addr, "");
+    for (command, moment) in [
+        (&mut test, "coordinator tick"),
+        (&mut leader, " RPS target | "),
+    ] {
+        let before = server.requests().len();
+        let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+        assert!(log.any(|line| line.unwrap().contains(moment)));
+        let log = std::thread::spawn(move || log.map_while(Result::ok).collect::<String>());
+        for signal in [libc::SIGINT, libc::SIGINT, libc::SIGTERM] {
+            let pid = child.id().try_into().unwrap();
+            // SAFETY: it is a child that nobody has waited for yet.
+            assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+            std::thread::sleep(SECOND / 100);
+        }
+        let ended = Ended::new(child.wait_with_output().unwrap());
+        assert_eq!(ended.code, 130, "{}", log.join().unwrap());
+        let result = ended.json();
+        // The wait went on.
+        let sent = server.requests().len() - before;
+        assert_eq!(result["total_requests"], sent, "{result}");
+    }
+}
+
+/// As a script does with what it runs in the background, for which Ctrl-C is not
+/// meant.
+#[test]
+fn a_signal_that_was_ignored_at_the_start_stays_ignored() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    let _alone = alone();
+    let server = recording::http();
+    let test = format!(
+        "--url http://{}/ --rps 50 --duration 3s --cores 1 --control-interval 1s",
+        server.addr
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = format!(
+        "leader-server --listen 127.0.0.1:0 --workers 127.0.0.1:1 --results-dir {}",
+        dir.path().display()
+    );
+    let agent = start_agent(None);
+    // Only SIGINT is ignored, so the daemon can be ended.
+    for (command, moment, then, code) in [
+        (format!("test {test}"), "coordinator tick", "", 0),
+        (
+            format!("leader --workers {agent} {test}"),
+            " RPS target | ",
+            "",
+            0,
+        ),
+        (
+            daemon,
+            "leader API listening",
+            "sleep 1; kill $! || exit 9;",
+            0,
+        ),
+    ] {
+        // Without the trap, the signal would end the shell.
+        let script = format!(
+            "trap 'interrupted=1' INT; $CLI {command} & read; {then}
+             wait $!; code=$?; [ $code = 130 ] && [ $interrupted ] && {{ wait $!; code=$?; }}
+             exit $code"
+        );
+        let cli = cli("");
+        let mut bash = Command::new("bash");
+        with_interrupt(&mut bash, libc::SIG_DFL);
+        let mut shell = bash
+            .args(["-c", &script])
+            .envs(cli.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .env("CLI", cli.get_program())
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = BufReader::new(shell.stderr.take().unwrap()).lines();
+        assert!(log.any(|line| line.unwrap().contains(moment)));
+        let log = std::thread::spawn(move || log.map_while(Result::ok).collect::<Vec<_>>());
+        let group: libc::pid_t = shell.id().try_into().unwrap();
+        // SAFETY: nobody has waited for the shell yet, so the group is there.
+        assert_eq!(unsafe { libc::kill(-group, libc::SIGINT) }, 0);
+        // The shell goes on, and waits for the command.
+        let mut stdin = shell.stdin.take().unwrap();
+        stdin.write_all(b"\n").unwrap();
+        drop(stdin);
+        let ended = Ended::new(shell.wait_with_output().unwrap());
+        let log = log.join().unwrap().join("\n");
+        assert_eq!(ended.code, code, "{command}: {log}");
     }
 }
 
@@ -1271,6 +1403,7 @@ fn end_daemon(
     for i in 0..signals {
         if i > 0 {
             find("ending; a running test");
+            std::thread::sleep(ANOTHER);
         }
         let pid = child.0.id().try_into().unwrap();
         // SAFETY: it is a child that nobody has waited for yet.
@@ -1308,7 +1441,12 @@ fn a_signal_ends_a_command_that_cannot_write_its_result() {
         (libc::SIGTERM, &leader),
     ] {
         let temporary = tempfile::tempdir().unwrap();
-        let mut child = cli(args)
+        let mut command = cli(args);
+        let is_ignored = signal == libc::SIGTERM;
+        if is_ignored {
+            with_interrupt(&mut command, libc::SIG_IGN);
+        }
+        let mut child = command
             .env("TMPDIR", temporary.path())
             .args(criteria.clone())
             .stdout(Stdio::piped())
@@ -1336,6 +1474,12 @@ fn a_signal_ends_a_command_that_cannot_write_its_result() {
             wait();
         }
         let pid = child.id().try_into().unwrap();
+        if is_ignored {
+            // SAFETY: see below.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+            std::thread::sleep(ANOTHER);
+            assert!(child.try_wait().unwrap().is_none());
+        }
         // SAFETY: it is a child that nobody has waited for yet.
         assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
         // Closing the pipe would end the leader as well.

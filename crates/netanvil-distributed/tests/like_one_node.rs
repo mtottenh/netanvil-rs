@@ -128,7 +128,6 @@ fn on_a_cluster(config: TestConfig, load: Load, push: bool) -> Seen {
         workers: agents.collect(),
         tls: tls.clone(),
         external_metrics: None,
-        agents: Default::default(),
         leader_metrics: LeaderMetricsState::new(tls),
     };
     let dir = tempfile::tempdir().unwrap();

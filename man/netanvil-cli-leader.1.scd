@@ -175,7 +175,8 @@ test, see the *--target-* options in *netanvil-protocols*(7).
 A test that would take longer than one of these certificates is valid does not start,
 unless no certificate could last that long. The leader reads its files again every 10
 seconds, also during a test, so a new certificate or list of revoked ones (_crl.pem_)
-needs no restart. See *RENEWAL* in *netanvil-cli-certs*(1).
+needs no restart. See *RENEWAL* in *netanvil-cli-certs*(1). An agent with an older list
+gets that of the leader.
 
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable

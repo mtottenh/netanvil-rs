@@ -4,7 +4,7 @@
 //! one that exists. What others could have read or changed is not used.
 
 use std::ffi::CString;
-use std::fs::{DirBuilder, File, Metadata, OpenOptions, Permissions};
+use std::fs::{DirBuilder, File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 
 use crate::Error;
 
-/// None of these files is nearly as large.
-const MAX_BYTES: u64 = 1024 * 1024;
+/// None of these files is nearly as large. The documentation gives this, and is tested
+/// with it.
+pub const MAX_BYTES: u64 = 1024 * 1024;
 
 /// How many symbolic links are followed one after the other. As many as by Linux.
 const MAX_LINKS: usize = 40;
@@ -270,8 +271,24 @@ pub(crate) fn change(steps: &[Step]) -> Result<(), Error> {
 /// Wait until nobody else changes a file, and let others wait until the result is
 /// dropped. Without this, one of two changes at the same time would be lost.
 pub fn lock(path: &Path) -> Result<File, Error> {
-    // Not the file itself, as `replace` puts another one in its place. It stays,
-    // because others may already wait for it.
+    let (lock, path) = lock_file(path)?;
+    lock.lock().map_err(Error::io(&path))?;
+    Ok(lock)
+}
+
+/// The same without waiting: `None` if somebody else has it.
+pub(crate) fn try_lock(path: &Path) -> Result<Option<File>, Error> {
+    let (lock, path) = lock_file(path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(Error::io(&path)(e)),
+    }
+}
+
+/// Not the file itself, as `replace` puts another one in its place. It stays, because
+/// others may already wait for it.
+fn lock_file(path: &Path) -> Result<(File, PathBuf), Error> {
     let path = path.with_extension("lock");
     let lock = OpenOptions::new()
         .write(true)
@@ -285,8 +302,7 @@ pub fn lock(path: &Path) -> Result<File, Error> {
             Ok(lock)
         })
         .map_err(Error::io(&path))?;
-    lock.lock().map_err(Error::io(&path))?;
-    Ok(lock)
+    Ok((lock, path))
 }
 
 /// A file that is deleted again unless it gets the name for which it was made.

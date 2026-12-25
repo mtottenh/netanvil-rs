@@ -79,6 +79,27 @@ pub trait ServerTls: Send + Sync {
 
     /// When the certificate of the service ends.
     fn until(&self) -> SystemTime;
+
+    /// The newest list of revoked certificates of each CA that the service trusts.
+    fn revocation_lists(&self) -> Vec<RevocationList>;
+
+    /// Refuse the certificates in these lists from now on, given in PEM form, if a CA that
+    /// the service trusts has signed them. Older ones than the present change nothing, and
+    /// neither do those of other CAs. It does not matter who has brought them.
+    fn take_lists(&self, lists: &str) -> Result<(), String>;
+}
+
+/// The newest list of revoked certificates of a CA that somebody trusts. Two of them are
+/// the same if all of this is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationList {
+    /// The name of the CA.
+    pub ca: String,
+    /// Each list of a CA has a higher one than the list before. Without a list, whatever
+    /// the CA has revoked still counts.
+    pub number: Option<String>,
+    /// When the CA has signed the list, see [`timestamp`](crate::timestamp).
+    pub issued: Option<String>,
 }
 
 /// The certificate of a client, and the services that it believes. All of it can
@@ -105,6 +126,10 @@ pub trait ClientTls: Send + Sync {
 
     /// When the certificate of a service ends, given as DER.
     fn server_until(&self, certificate: &[u8]) -> Result<SystemTime, String>;
+
+    /// The newest list of revoked certificates of each CA that the client trusts, and all
+    /// of them in PEM form.
+    fn revocation_lists(&self) -> (Vec<RevocationList>, String);
 }
 
 /// What clients can do at a service.

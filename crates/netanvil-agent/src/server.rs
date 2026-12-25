@@ -54,12 +54,13 @@ impl AgentServer {
         node_id: Option<String>,
         access: Access,
     ) -> std::io::Result<Self> {
+        let tls = access.tls.clone();
         let service = Service::bind(Port::Agent, bind_addr, access)?;
         let addr = service.local_addr()?;
         let id = NodeId(node_id.unwrap_or_else(|| default_id(addr.port())));
         id.check()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        let agent = Agent::new(id, addr.to_string(), cores, AGENT_START_TIMEOUT);
+        let agent = Agent::new(id, addr.to_string(), cores, AGENT_START_TIMEOUT, tls);
         Ok(Self {
             service,
             metrics: None,
@@ -229,6 +230,7 @@ fn no_test() -> Refused {
 // --- Handlers ---------------------------------------------------------------
 
 async fn get_info(State(state): State<Agent>) -> Json<NodeDescription> {
+    let revocation_lists = cluster::revocation_lists(&state);
     let node = state.lock();
     Json(NodeDescription {
         node: NodeInfo {
@@ -243,6 +245,7 @@ async fn get_info(State(state): State<Agent>) -> Json<NodeDescription> {
         busy_with: node
             .active_test()
             .and_then(|t| Some(t.owner.as_ref()?.test.clone())),
+        revocation_lists,
     })
 }
 

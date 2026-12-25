@@ -10,7 +10,9 @@ use crate::ca::is_same_ca;
 use crate::certificate::{Details, Draft};
 use crate::files::{self, Rule, Step};
 use crate::keys::{one, PrivateKey};
-use crate::tls::{certificates, is_of_another_ca, parse, without_mark, Trust, TrustedCa, LISTS};
+use crate::tls::{
+    certificates, is_of_another_ca, parse, without_mark, Trust, TrustedCa, LISTS, LOCK,
+};
 use crate::{Address, Ca, Error, Files, List, Number, Revoked};
 
 /// Where the directory can be. The first one that exists is used, never several
@@ -110,7 +112,7 @@ pub struct Dir(PathBuf);
 
 impl Dir {
     /// The directory with this path, whether it exists or not.
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn at(path: PathBuf) -> Self {
         Self(path)
     }
@@ -457,7 +459,7 @@ impl Dir {
 
     /// Nobody else changes anything in this directory until the result is dropped.
     pub(crate) fn lock(&self) -> Result<std::fs::File, Error> {
-        files::lock(&self.0.join("certs"))
+        files::lock(&self.0.join(LOCK))
     }
 
     /// The certificates that the CA in this directory has signed, the oldest

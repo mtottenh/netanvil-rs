@@ -30,12 +30,12 @@ use std::path::{Path, PathBuf};
 use clap::{CommandFactory, FromArgMatches};
 use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
 use netanvil_certs::testing::Machine;
-use netanvil_certs::{Files, Lifetime, Request};
+use netanvil_certs::{files, Files, Lifetime, Request};
 use netanvil_core::controller::autotune::{MAX_EXTENSION, MIN_DELAYS, MIN_INTERVALS, MIN_LIMIT};
 use netanvil_core::controller::{STALL_PATIENCE, WRONG_WAY_PATIENCE};
 use netanvil_core::engine::SETUP_TIMEOUT;
 use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_TIMEOUT};
-use netanvil_distributed::TestInfo;
+use netanvil_distributed::{TestInfo, LOOK_AGAIN};
 use netanvil_proto::cluster::{lease_for, MAX_HEARTBEAT};
 use netanvil_proto::AGENT_START_TIMEOUT;
 use netanvil_serve::{Audit, HealthPort, Kind, Name, Permission, Port, Service, MAX_BODY_BYTES};
@@ -1776,16 +1776,29 @@ fn limits_of_certificates() -> Vec<Place> {
         "man/netanvil-cli-leader-server.1.scd",
     );
     let again = format!("files again every {} seconds", Files::READ_AGAIN.as_secs());
+    let look = format!("very {} seconds", LOOK_AGAIN.as_secs());
     let mut places: Vec<Place> = [
-        (architecture, "**While certificates are in use.**"),
-        (agent, "The agent reads its files again"),
-        (leader, "A test that would take longer"),
-        (daemon, "The daemon reads its files again"),
-        (page, "What runs reads its files again"),
+        (architecture, "**While certificates are in use.**", &again),
+        (agent, "The agent reads its files again", &again),
+        (leader, "A test that would take longer", &again),
+        (daemon, "The daemon reads its files again", &again),
+        (page, "What runs reads its files again", &again),
+        (
+            architecture,
+            "Agents get the list from their leaders.",
+            &look,
+        ),
+        (daemon, "Every 60 seconds, also between tests,", &look),
+        (page, "From then on, these machines refuse", &look),
     ]
-    .map(|(page, start)| (page, paragraph(page, start), vec![again.clone()]))
+    .map(|(page, start, limit)| (page, paragraph(page, start), vec![limit.clone()]))
     .into();
     places.extend([
+        (
+            architecture,
+            paragraph(architecture, "Agents get the list from their leaders."),
+            vec![format!("up to {} MB", files::MAX_BYTES >> 20)],
+        ),
         (page, section(page, "# LIFETIMES"), lifetimes),
         (
             page,

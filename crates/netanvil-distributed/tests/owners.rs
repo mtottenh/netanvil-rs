@@ -3,7 +3,7 @@
 
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use netanvil_agent::AgentServer;
@@ -55,7 +55,6 @@ fn run(queue: &TestQueue, agent: &str) {
         workers: vec![agent.into()],
         tls: tls.clone(),
         external_metrics: None,
-        agents: Arc::default(),
         leader_metrics: LeaderMetricsState::new(tls),
     };
     let queue = queue.clone();
@@ -454,7 +453,6 @@ fn serve(queue: &TestQueue, audit: Audit) -> String {
     let addr = service.local_addr().unwrap().to_string();
     let state = Arc::new(LeaderApiState {
         queue: queue.clone(),
-        agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: LeaderMetricsState::new(machine().client(Kind::Leader, Kind::Agent)),
     });
     spawn_local(async move { leader_api::serve(service, state).await });

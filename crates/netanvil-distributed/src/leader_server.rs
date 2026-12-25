@@ -10,12 +10,14 @@ use axum::http::{header, Method};
 use axum::response::IntoResponse;
 use netanvil_serve::{unix_seconds, ClientTls, Kind, OwnCertificate, Permission, Routes, Service};
 
+use crate::agents::AgentStatus;
 use crate::coordinator::{DistributedProgressUpdate, NodeProgress};
 
 /// Shared state updated by the coordinator's progress callback.
 #[derive(Clone)]
 pub struct LeaderMetricsState {
     inner: Arc<Mutex<Option<DistributedProgressUpdate>>>,
+    agents: Arc<Mutex<Vec<AgentStatus>>>,
     /// With which the leader is a client of the agents.
     tls: Arc<dyn ClientTls>,
 }
@@ -25,8 +27,14 @@ impl LeaderMetricsState {
     pub fn new(tls: Arc<dyn ClientTls>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(None)),
+            agents: Arc::default(),
             tls,
         }
+    }
+
+    /// The agents as last seen, during a test or between two of them.
+    pub fn agents(&self) -> &Arc<Mutex<Vec<AgentStatus>>> {
+        &self.agents
     }
 
     /// Called from the coordinator's on_progress callback each tick.

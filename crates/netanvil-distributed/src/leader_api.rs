@@ -4,7 +4,7 @@
 //! and agent status. Backed by `TestQueue` for execution and
 //! `ResultStore` for persistence.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{Method, StatusCode};
@@ -24,7 +24,8 @@ use netanvil_types::ControllerView;
 use utoipa::OpenApi;
 use utoipa_scalar::Scalar;
 
-use crate::coordinator::{AgentStatus, DistributedProgressUpdate};
+use crate::agents::AgentStatus;
+use crate::coordinator::DistributedProgressUpdate;
 use crate::leader_server;
 use crate::result_store::StoredTestResult;
 use crate::test_info::{Change, TestId, TestInfo, TestSpec, TestStatus, HIDDEN};
@@ -33,8 +34,6 @@ use crate::test_queue::{CancelResult, EnqueueError, NotSent, TestQueue};
 /// Shared state for the leader API server.
 pub struct LeaderApiState {
     pub queue: TestQueue,
-    /// The agents as last seen, for the /agents endpoint.
-    pub agents: Arc<Mutex<Vec<AgentStatus>>>,
     /// Prometheus metrics from the latest running test.
     pub leader_metrics: crate::LeaderMetricsState,
 }
@@ -371,24 +370,26 @@ async fn cancel_test(
 }
 
 async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<Value> {
-    let agents = state.agents.lock().unwrap().clone();
-    let enriched: Vec<Value> = agents
-        .iter()
-        .map(|a| {
-            let certificate = a.certificate.as_ref();
-            json!({
-                "id": a.id.0,
-                "addr": a.addr,
-                "certificate": certificate.and_then(|c| c.name.as_ref()),
-                "certificate_until": certificate.map(|c| timestamp(c.until)),
-                "cores": a.cores,
-                "state": match a.state {
-                    Some(state) => format!("{state:?}"),
-                    None => "Unreachable".into(),
-                },
-                "last_seen": a.last_seen.map(timestamp),
-            })
-        })
-        .collect();
-    Json(json!({"agents": enriched}))
+    let agents = state.leader_metrics.agents().lock().unwrap();
+    let agents: Vec<Value> = agents.iter().map(describe_agent).collect();
+    Json(json!({ "agents": agents }))
+}
+
+fn describe_agent(agent: &AgentStatus) -> Value {
+    let certificate = agent.certificate.as_ref();
+    json!({
+        "id": agent.id.0,
+        "addr": agent.addr,
+        "certificate": certificate.and_then(|c| c.name.as_ref()),
+        "certificate_until": certificate.map(|c| timestamp(c.until)),
+        "cores": agent.cores,
+        "state": match agent.state {
+            Some(state) => format!("{state:?}"),
+            None => "Unreachable".into(),
+        },
+        "last_seen": agent.last_seen.map(timestamp),
+        "error": agent.error,
+        "revocation_lists": agent.revocation_lists,
+        "warnings": agent.warnings().collect::<Vec<_>>(),
+    })
 }

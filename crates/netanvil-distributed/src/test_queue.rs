@@ -14,10 +14,11 @@ use netanvil_types::{
     ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
 };
 
+use crate::agents::{look_after, LOOK_AGAIN};
 use crate::client::HttpNodeClient;
 use crate::coordinator::{
-    AgentStatus, DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult,
-    LeaderCommand, NodeStatus,
+    DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult, LeaderCommand,
+    NodeStatus,
 };
 use crate::leader_server::LeaderMetricsState;
 use crate::result_store::{in_excess, ResultStore, StoredTestEntry, StoredTestResult};
@@ -112,9 +113,7 @@ pub struct QueueConfig {
     pub tls: Arc<dyn ClientTls>,
     /// External metrics for tests that do not have their own.
     pub external_metrics: Option<MetricsSource>,
-    /// Shared agent list, updated while tests run.
-    pub agents: Arc<Mutex<Vec<AgentStatus>>>,
-    /// Leader Prometheus metrics state (updated by progress callback).
+    /// What others can see of the agents and of the running test.
     pub leader_metrics: LeaderMetricsState,
 }
 
@@ -443,6 +442,7 @@ impl TestQueue {
         // The same after a restart, so that agents which are still busy with a
         // test of this leader can be freed.
         let leader_id = self.lock().store.leader_id().to_string();
+        let mut next_look = tokio::time::Instant::now();
         loop {
             let next = {
                 let inner = self.lock();
@@ -462,8 +462,27 @@ impl TestQueue {
                         Ok(_artifacts) => self.run_test(id, test, &config, &leader_id).await,
                         Err(e) => self.fail_first(&id, e.to_string()),
                     }
+                    next_look = tokio::time::Instant::now() + LOOK_AGAIN;
                 }
-                None => self.changed.notified().await,
+                None => tokio::select! {
+                    // If a look is not finished then, the test looks at them as well.
+                    () = self.changed.notified() => {}
+                    () = self.look_after_agents(&config, &mut next_look) => {}
+                },
+            }
+        }
+    }
+
+    /// Keep the agents up to date as long as there is no test for them. Never returns.
+    async fn look_after_agents(&self, config: &QueueConfig, next: &mut tokio::time::Instant) {
+        let agents = config.leader_metrics.agents();
+        loop {
+            tokio::time::sleep_until(*next).await;
+            *next = tokio::time::Instant::now() + LOOK_AGAIN;
+            // Another one each time, as an agent can have been replaced meanwhile.
+            match HttpNodeClient::new(config.tls.clone()) {
+                Ok(client) => look_after(agents, &client, &config.workers).await,
+                Err(e) => tracing::warn!("cannot look at the agents: {e}"),
             }
         }
     }
@@ -494,7 +513,7 @@ impl TestQueue {
         if let Some(source) = metrics {
             coordinator.set_signal_source(HttpSignalPoller::new(source).into_source());
         }
-        coordinator.set_agents(config.agents.clone());
+        coordinator.set_agents(config.leader_metrics.agents().clone());
         coordinator.set_unwanted(self.lock().store.unwanted().to_vec());
         let progress = Arc::new(Mutex::new(None));
         let (latest, leader_metrics) = (progress.clone(), config.leader_metrics.clone());

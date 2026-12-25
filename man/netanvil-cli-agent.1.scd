@@ -131,6 +131,10 @@ certificate, CA or list of revoked certificates (_crl.pem_) needs no restart. Ea
 request is checked against the present ones. The agent warns when it is time for its
 next certificate, see *RENEWAL* in *netanvil-cli-certs*(1).
 
+Leaders bring their list of revoked certificates. If it is newer and the CA has signed it,
+the agent goes by it and writes it into _crl.pem_, see *REVOKING* in
+*netanvil-cli-certs*(1).
+
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable
 	_NETANVIL_CERTS_, or else the first of these that exists:

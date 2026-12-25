@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use netanvil_serve::{Kind, Mark, Serial, Usage};
+use netanvil_serve::{timestamp, Kind, Mark, RevocationList, Serial, Usage};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::CryptoProvider;
@@ -33,6 +33,9 @@ use crate::{Address, Details, Error, Fingerprint, List};
 
 /// The name of the file with the lists of revoked certificates.
 pub(crate) const LISTS: &str = "crl.pem";
+
+/// Whoever changes something in a directory locks this name in it.
+pub(crate) const LOCK: &str = "certs";
 
 /// What one side of a connection needs, in PEM form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,7 +186,7 @@ pub(crate) struct Own {
 }
 
 /// Whom one side of a connection believes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Trust {
     /// None of them means nobody.
     pub cas: Vec<TrustedCa>,
@@ -242,6 +245,31 @@ impl Trust {
         Ok(is_genuine)
     }
 
+    /// The newest list of each of these CAs, for others to compare.
+    pub fn newest_lists(&self) -> Vec<RevocationList> {
+        let mut newest = Vec::new();
+        for ca in &self.cas {
+            let list = ca.list.as_ref();
+            let one = RevocationList {
+                ca: ca.name.clone(),
+                number: list.map(|list| list.number().to_string()),
+                issued: list.map(|list| timestamp(list.issued())),
+            };
+            // One CA can be there with two certificates.
+            if !newest.contains(&one) {
+                newest.push(one);
+            }
+        }
+        newest
+    }
+
+    /// These lists in PEM form. Without those between a CA and a certificate: nobody else
+    /// could say whether they are genuine.
+    pub fn lists_of_cas(&self) -> String {
+        let of_a_ca = |list: &&List| !self.others.contains(list);
+        List::to_pem(self.lists().filter(of_a_ca))
+    }
+
     /// The same for one that somebody has brought, where anything else is a mistake.
     pub fn take_new(&mut self, list: &List) -> Result<(), String> {
         let mut is_genuine = false;
@@ -289,8 +317,11 @@ impl Trust {
 }
 
 /// A CA that somebody trusts.
+#[derive(Clone)]
 pub struct TrustedCa {
     pub(crate) der: CertificateDer<'static>,
+    /// It keeps that if it is renewed, and all that it signs has it.
+    name: String,
     pub(crate) validity: Validity,
     pub(crate) list: Option<List>,
 }
@@ -322,6 +353,7 @@ impl TrustedCa {
         }
         let validity = Validity::of(&der)?;
         Ok(Self {
+            name: parse(&der)?.subject().to_string(),
             der,
             validity,
             list: None,

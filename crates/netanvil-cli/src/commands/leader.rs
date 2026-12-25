@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
@@ -69,7 +69,6 @@ pub fn run(
         tls,
         // The test has its own.
         external_metrics: None,
-        agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: leader_metrics.clone(),
     };
 

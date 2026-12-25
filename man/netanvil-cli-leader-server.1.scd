@@ -36,8 +36,8 @@ workload) where an external scheduler or UI drives test execution.
 	file, which only the user who runs the daemon can read, as tests can
 	contain credentials. After a restart, the daemon runs the tests that were still queued
 	and marks one that was running as failed. The files _leader-id_ and
-	_unwanted_ let it recognize and end earlier tests on the agents, so two daemons must not share
-	a directory. If a test cannot be stored, for example because the disk is
+	_unwanted_ let it recognize and end earlier tests on the agents, so two
+	daemons must not share a directory. If a test cannot be stored, for example because the disk is
 	full, it is not accepted or not started. The result of one that was
 	already running is only kept until the daemon ends, and _not_stored_ in
 	the answers of the API says why. Default: _/opt/netanvil-rs/results_.
@@ -117,6 +117,10 @@ it is time for the next certificate, also about those of the agents of a test, s
 *RENEWAL* in *netanvil-cli-certs*(1). A test that would take longer than one of these
 certificates is valid fails at once and names the command that helps, unless no
 certificate could last that long.
+
+Every 60 seconds, also between tests, the daemon looks at all of its agents. One with an
+older list of revoked certificates gets that of the daemon. If an agent cannot be told, or
+has a newer one, a warning about it is in the log and in *GET /agents*.
 
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable
@@ -230,7 +234,9 @@ The daemon exposes a REST-style API on *--listen*. Broad endpoint categories:
   _completed_ nevertheless.
 - *GET /agents* -- the agents as last seen, with _Idle_, _Running_ or
   _Unreachable_ as _state_, the name in the _certificate_ of each, and
-  _certificate_until_, when that ends.
+  _certificate_until_, when that ends. _error_ says why an agent cannot be used,
+  _revocation_lists_ which certificates it refuses, and _warnings_ what should be looked
+  at.
 - *GET /metrics/prometheus* -- Prometheus exposition format (if not routed to
   *--metrics-port*).
 

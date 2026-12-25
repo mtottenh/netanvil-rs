@@ -562,6 +562,7 @@ const AGENT_ROUTES: &Table = &[
     ("POST", "/cluster/report", "DriveAgent"),
     ("POST", "/cluster/stop", "DriveAgent"),
     ("POST", "/cluster/result", "DriveAgent"),
+    ("POST", "/cluster/revoked", "DriveAgent"),
     ("POST", "/stop", "DriveAgent"),
 ];
 

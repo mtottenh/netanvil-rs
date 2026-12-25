@@ -505,7 +505,8 @@ fn the_newest_list_of_a_ca_counts_in_any_order() {
     }
 }
 
-/// Somebody could copy an old file by mistake, or delete it.
+/// Somebody could copy an old file by mistake, or delete it. The next start would not
+/// know better, so the list goes back into the file.
 #[test]
 fn a_service_does_not_go_back_to_an_older_list() {
     let cluster = Cluster::new();
@@ -513,29 +514,180 @@ fn a_service_does_not_go_back_to_an_older_list() {
     let first = fs::read_to_string(cluster.crl()).unwrap();
     let shown = chain(&talk(&cluster.leader(), &agent).unwrap());
     cluster.revoke(&cluster.serial(Kind::Leader));
+    let second = fs::read_to_string(cluster.crl()).unwrap();
     agent.refresh();
     let refused = || agent.check(&shown).unwrap_err().contains("revoked");
     assert!(refused());
 
-    for missing in [false, true] {
+    for (cannot_write, missing) in [(false, false), (false, true), (true, false), (true, true)] {
+        let locked = cluster.machine.dir.path().join("certs.lock");
+        fs::remove_file(&locked).unwrap();
+        if cannot_write {
+            // As root could.
+            fs::create_dir(&locked).unwrap();
+        }
         match missing {
             true => fs::remove_file(cluster.crl()).unwrap(),
             false => fs::write(cluster.crl(), &first).unwrap(),
         }
         let notices = agent.refresh();
         assert!(refused());
+        let is_repaired = fs::read_to_string(cluster.crl()).ok().as_ref() == Some(&second);
+        assert_eq!(is_repaired, !cannot_write);
+        if cannot_write {
+            let expected = ["older than the one in use, or missing", "certs.lock"];
+            assert_one(&notices, Level::ERROR, &expected);
+            // This is one problem, also if it was there in another way before.
+            let other_way = match missing {
+                true => fs::write(cluster.crl(), &first),
+                false => fs::remove_file(cluster.crl()),
+            };
+            other_way.unwrap();
+            assert_eq!(agent.refresh(), []);
+            cluster.wait(DAY);
+            assert_eq!(agent.refresh().len(), 1);
+            fs::remove_dir(&locked).unwrap();
+            assert_eq!(agent.refresh(), []);
+            assert_eq!(fs::read_to_string(cluster.crl()).unwrap(), second);
+        } else {
+            assert_eq!(notices, []);
+        }
+        assert!(refused());
+    }
+}
+
+/// A leader brings it. That can be anybody with the certificate of a leader, so only the
+/// CA decides what counts.
+#[test]
+fn a_list_from_a_leader_counts_if_it_is_genuine_and_newer() {
+    let cluster = Cluster::new();
+    let first = fs::read_to_string(cluster.crl()).unwrap();
+    let leader = cluster.serial(Kind::Leader);
+    cluster.revoke(&leader);
+    let second = fs::read_to_string(cluster.crl()).unwrap();
+    fs::write(cluster.crl(), &first).unwrap();
+    let agent = cluster.agent();
+    let shown = chain(&talk(&cluster.leader(), &agent).unwrap());
+    let numbers = |agent: &ServerFiles| {
+        let lists = agent.revocation_lists();
+        lists
+            .into_iter()
+            .map(|list| list.number)
+            .collect::<Vec<_>>()
+    };
+    let before = numbers(&agent);
+
+    let other = Cluster::new();
+    other.revoke(&other.serial(Kind::Leader));
+    let of_another_ca = fs::read_to_string(other.crl()).unwrap();
+    let forged = forged(&cluster, 99);
+    for changes_nothing in [&first, &of_another_ca, &forged, &String::new()] {
+        assert_eq!(agent.take(changes_nothing), Ok(vec![]));
+        assert_eq!(
+            (numbers(&agent), agent.check(&shown)),
+            (before.clone(), Ok(()))
+        );
+    }
+    let too_long = format!("{}{second}", " ".repeat(1024 * 1024));
+    for (wrong, why) in [
+        (&second.replace("MII", "MIJ"), "damaged"),
+        (&too_long, "1048576 bytes at most"),
+    ] {
+        let error = agent.take(wrong).unwrap_err();
+        assert!(error.contains(why), "{error}");
+        assert_eq!(
+            (numbers(&agent), agent.check(&shown)),
+            (before.clone(), Ok(()))
+        );
+    }
+    assert_eq!(fs::read_to_string(cluster.crl()).unwrap(), first);
+
+    // The wrong ones do not keep a good one from being used.
+    let notices = agent.take(&[of_another_ca, forged, second.clone()].concat());
+    assert_one(&notices.unwrap(), Level::INFO, &["has got a new list"]);
+    assert!(agent.check(&shown).unwrap_err().contains("revoked"));
+    assert_ne!(numbers(&agent), before);
+    assert_eq!(fs::read_to_string(cluster.crl()).unwrap(), second);
+    assert_eq!(agent.refresh(), []);
+    let after = numbers(&agent);
+    assert_eq!(agent.take(&first), Ok(vec![]));
+    assert_eq!(numbers(&agent), after);
+    // And after a restart.
+    assert!(cluster.agent().check(&shown).is_err());
+}
+
+/// With a read-only directory, or while somebody else is changing it.
+#[test]
+fn a_list_that_cannot_be_stored_counts_as_well() {
+    let cluster = Cluster::new();
+    let first = fs::read_to_string(cluster.crl()).unwrap();
+    cluster.revoke(&cluster.serial(Kind::Leader));
+    let second = fs::read_to_string(cluster.crl()).unwrap();
+    let locked = cluster.machine.dir.path().join("certs.lock");
+    for is_busy in [false, true] {
+        fs::write(cluster.crl(), &first).unwrap();
+        let agent = cluster.agent();
+        let shown = chain(&talk(&cluster.leader(), &agent).unwrap());
+        let lock = is_busy.then(|| {
+            let lock = fs::File::open(&locked).unwrap();
+            lock.lock().unwrap();
+            lock
+        });
+        if !is_busy {
+            fs::remove_file(&locked).unwrap();
+            fs::create_dir(&locked).unwrap();
+        }
+        let notices = agent.take(&second).unwrap();
+        assert!(agent.check(&shown).unwrap_err().contains("revoked"));
+        assert_eq!(fs::read_to_string(cluster.crl()).unwrap(), first);
+        // Soon there is another attempt, so somebody else at work is no problem.
         let problems = problems(&notices);
-        // This is one problem, also if it was there in another way before.
-        let is_new = !missing;
-        assert_eq!(problems.len(), usize::from(is_new), "{notices:?}");
-        if is_new {
-            let expected = "older than the one in use, or missing";
-            assert!(problems[0].contains(expected), "{problems:?}");
+        assert_eq!(problems.len(), usize::from(!is_busy), "{problems:?}");
+        match lock {
+            Some(lock) => drop(lock),
+            None => fs::remove_dir(&locked).unwrap(),
         }
         assert_eq!(agent.refresh(), []);
-        cluster.wait(DAY);
-        assert_eq!(agent.refresh().len(), 1);
+        assert_eq!(fs::read_to_string(cluster.crl()).unwrap(), second);
     }
+}
+
+/// Each CA has a list of its own in the same file.
+#[test]
+fn a_new_list_of_one_ca_leaves_those_of_others_alone() {
+    let [cluster, other] = [Cluster::new(), Cluster::new()];
+    let read = |cluster: &Cluster| {
+        let [ca, list] = [cluster.machine.dir.trusted(), cluster.crl()];
+        [ca, list].map(|path| fs::read_to_string(path).unwrap())
+    };
+    let [(ca, list), (other_ca, other_list)] = [&cluster, &other].map(|c| read(c).into());
+    fs::write(cluster.machine.dir.trusted(), ca + &other_ca).unwrap();
+    other.revoke(&other.serial(Kind::Leader));
+    let newer = fs::read_to_string(other.crl()).unwrap();
+    for (before, after) in [
+        (list.clone() + &other_list, list.clone() + &newer),
+        // It can be the first one.
+        (list.clone(), list.clone() + &newer),
+        (other_list.clone(), newer.clone()),
+    ] {
+        fs::write(cluster.crl(), before).unwrap();
+        let agent = cluster.agent();
+        agent.take(&newer).unwrap();
+        assert_eq!(fs::read_to_string(cluster.crl()).unwrap(), after);
+        assert_eq!(numbers(&cluster.crl()), after.matches("BEGIN").count());
+    }
+}
+
+/// Agents cannot say whether that of another one is genuine.
+#[test]
+fn a_leader_passes_on_the_lists_of_the_cas_that_it_trusts() {
+    let cluster = Cluster::new();
+    let (between, key) = cluster.with_ca_between();
+    let of_root = fs::read_to_string(cluster.crl()).unwrap();
+    let of_between = list(&between, &key, (1, now()), None);
+    fs::write(cluster.crl(), of_between + &of_root).unwrap();
+    let (named, lists) = cluster.leader().revocation_lists();
+    assert_eq!((named.len(), lists), (1, of_root));
 }
 
 #[test]

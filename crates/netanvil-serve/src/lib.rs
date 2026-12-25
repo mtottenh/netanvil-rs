@@ -36,7 +36,7 @@ mod server;
 #[cfg(test)]
 mod tests;
 
-pub use access::{is_loopback, Access, Caller, ClientTls, Port, ServerTls, Who};
+pub use access::{is_loopback, Access, Caller, ClientTls, Port, RevocationList, ServerTls, Who};
 pub use answer::{without_values, ApiResponse, JsonBody, Refused};
 pub use audit::{timestamp, About, Audit};
 pub use ends::{unix_seconds, OwnCertificate};

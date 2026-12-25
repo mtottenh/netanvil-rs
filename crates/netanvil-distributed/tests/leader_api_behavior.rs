@@ -4,7 +4,7 @@
 //! CRUD endpoints via raw HTTP.
 
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use netanvil_agent::AgentServer;
@@ -51,7 +51,6 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
 
     let state = Arc::new(LeaderApiState {
         queue,
-        agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: LeaderMetricsState::new(testing::client(Kind::Leader, Kind::Agent)),
     });
 
@@ -68,7 +67,6 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
             workers: agent.iter().cloned().collect(),
             tls: testing::client(Kind::Leader, Kind::Agent),
             external_metrics: None,
-            agents: server_state.agents.clone(),
             leader_metrics: server_state.leader_metrics.clone(),
         };
         let queue = server_state.queue.clone();

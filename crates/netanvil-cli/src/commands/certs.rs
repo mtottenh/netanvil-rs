@@ -124,8 +124,8 @@ enum Action {
     /// Take certificates away before they end
     ///
     /// Shows what these names have, and asks. Then the CA of this machine writes a new
-    /// list of all that it has revoked. That has to be copied to every agent and every
-    /// leader.
+    /// list of all that it has revoked. That has to be copied to every machine with a
+    /// leader, and leaders give it to their agents.
     Revoke {
         /// Names, for all certificates that they have, or serial numbers as list shows
         /// them
@@ -699,9 +699,11 @@ fn revoke(dir: &Dir, what: &[String], yes: bool, now: SystemTime) -> Result<Stri
     let list = dir.revoke(&ca, &found, now)?;
     Ok(format!(
         "The new list is {}: {list}. {}\
-         Copy it to every agent and to every machine with a leader, and put it in its place \
-         there:\n  netanvil-cli certs install crl.pem\n\
-         Whoever does not have it yet still accepts these certificates.\n",
+         Copy it to every machine with a leader, and put it in its place there:\n  \
+         netanvil-cli certs install crl.pem\n\
+         Each leader gives it to its agents, a daemon within about a minute and 'netanvil-cli \
+         leader' with its next test. Whoever does not have it yet still accepts these \
+         certificates.\n",
         dir.revoked().display(),
         now_in_use(dir, &[]),
     ))

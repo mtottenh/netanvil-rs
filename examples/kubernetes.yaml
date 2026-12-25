@@ -39,8 +39,9 @@
 #     --from-file leader/server.crt --from-file leader/server.key \
 #     --dry-run=client -o yaml | kubectl apply -f -
 #
-# If a key could have got into wrong hands, revoke all that its name has, and give the agents
-# the new list. Then do the same as above, so that the leader has something new:
+# If a key could have got into wrong hands, revoke all that its name has. Then do the same as
+# above, so that the leader has something new. It gives the new list to the agents, but they
+# cannot write to their secret, so replace that as well:
 #
 #   netanvil-cli certs revoke leader --certs cluster
 #   kubectl create secret generic netanvil-agents \

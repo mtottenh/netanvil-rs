@@ -12,6 +12,7 @@ use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
 use netanvil_proto::cluster::{random_id, TestPhase, TestRef};
 use netanvil_runner::{Hooks, Machine};
+use netanvil_serve::ServerTls;
 use netanvil_types::{
     NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, PluginLimits, SubmissionPolicy,
     TestConfig,
@@ -31,6 +32,8 @@ pub(crate) struct Agent {
     pub start_timeout: Duration,
     /// What tests may do on this machine.
     pub policy: SubmissionPolicy,
+    /// The certificate of this agent, and the leaders that it obeys.
+    pub tls: Arc<dyn ServerTls>,
     machine: Machine,
 }
 
@@ -324,7 +327,13 @@ pub(crate) struct Launched {
 }
 
 impl Agent {
-    pub fn new(id: NodeId, listen_addr: String, cores: usize, start_timeout: Duration) -> Self {
+    pub fn new(
+        id: NodeId,
+        listen_addr: String,
+        cores: usize,
+        start_timeout: Duration,
+        tls: Arc<dyn ServerTls>,
+    ) -> Self {
         let shared_state = SharedState::new();
         shared_state.set_node_id(id.0.clone());
         Self {
@@ -341,6 +350,7 @@ impl Agent {
             })),
             start_timeout,
             policy: SubmissionPolicy::for_agent(None),
+            tls,
             machine: Machine::this(),
         }
     }
@@ -349,14 +359,20 @@ impl Agent {
         self.node.lock().unwrap()
     }
 
+    /// Whether this node can run such a test at all.
+    fn check(&self, config: &TestConfig) -> Result<(), StartError> {
+        config.validate()?;
+        self.policy.check(config)?;
+        Ok(())
+    }
+
     /// Start a test by hand and wait until it generates load.
     ///
     /// When the wait ends early, because of the timeout or because the client
     /// went away and this future was dropped, nobody knows about the test any
     /// more, so it must not generate load.
     pub async fn start(&self, config: TestConfig) -> Result<(), StartError> {
-        config.validate()?;
-        self.policy.check(&config)?;
+        self.check(&config)?;
         self.wait_until_free().await;
         let load = config.planned_load();
         let launched = self.launch(config, load, None)?;
@@ -378,8 +394,7 @@ impl Agent {
         test: TestRef,
         lease: Duration,
     ) -> Result<(), StartError> {
-        config.validate()?;
-        self.policy.check(&config)?;
+        self.check(&config)?;
         let launched = self.launch(config, load, Some(Owner::new(test, lease)))?;
         let number = launched.number;
         let agent = self.clone();
@@ -713,6 +728,8 @@ fn run_unless_abandoned(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_certs::testing;
+    use netanvil_serve::Kind;
     use netanvil_types::RateConfig;
 
     #[test]
@@ -734,7 +751,14 @@ mod tests {
 
     fn agent() -> Agent {
         let start_timeout = Duration::from_secs(1);
-        Agent::new(NodeId("a".into()), "127.0.0.1:1".into(), 1, start_timeout)
+        let tls = testing::access(Kind::Agent).tls;
+        Agent::new(
+            NodeId("a".into()),
+            "127.0.0.1:1".into(),
+            1,
+            start_timeout,
+            tls,
+        )
     }
 
     fn await_end(agent: &Agent) {

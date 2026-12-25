@@ -20,8 +20,8 @@ use crate::access::Rules;
 use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{
-    About, Access, Audit, Caller, Kind, OwnCertificate, Permission, Port, Routes, ServerTls,
-    Service, MAX_BODY_BYTES,
+    About, Access, Audit, Caller, Kind, OwnCertificate, Permission, Port, RevocationList, Routes,
+    ServerTls, Service, MAX_BODY_BYTES,
 };
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -165,6 +165,15 @@ impl ServerTls for Tls {
 
     fn until(&self) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(2_000_000_000)
+    }
+
+    // Only an agent asks for these.
+    fn revocation_lists(&self) -> Vec<RevocationList> {
+        unimplemented!()
+    }
+
+    fn take_lists(&self, _: &str) -> Result<(), String> {
+        unimplemented!()
     }
 }
 

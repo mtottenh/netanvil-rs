@@ -10,8 +10,8 @@ use netanvil_core::{build_rate_controller, Clock, ControlTiming, StaticRateContr
 use netanvil_distributed::node_window::NodeWindows;
 use netanvil_distributed::result_store::StoredTestResult;
 use netanvil_distributed::{
-    AgentCertificate, DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult,
-    LeaderCommand, NodeClient, NodeError, NodeStatus,
+    AgentCertificate, AgentStatus, DistributedCoordinator, DistributedProgressUpdate,
+    DistributedTestResult, LeaderCommand, NodeClient, NodeError, NodeStatus,
 };
 use netanvil_proto::cluster::*;
 use netanvil_types::{
@@ -20,6 +20,7 @@ use netanvil_types::{
     PluginType, RateConfig, RateController, RateDecision, ResponseSignalConfig,
     SaturationAssessment, TestConfig,
 };
+use serde_json::json;
 use tokio::time::Instant;
 
 /// An agent that sends exactly as many requests as it is told to, up to its
@@ -85,6 +86,8 @@ struct Fake {
     confused_at: Option<f64>,
     /// What it says about its machine at a time of the test.
     warns: fn(f64) -> Vec<String>,
+    lists: RevocationLists,
+    refuses_lists: bool,
 
     config: Option<PrepareRequest>,
     prepared: Option<Instant>,
@@ -99,6 +102,8 @@ struct Fake {
     allowed: Vec<(Instant, u64)>,
     last_seq: u64,
     placement: Option<Placement>,
+    /// How often it has got lists.
+    given_lists: usize,
 }
 
 fn agent(id: &str) -> Fake {
@@ -137,6 +142,8 @@ fn agent(id: &str) -> Fake {
         latency: 0.0,
         confused_at: None,
         warns: |_| Vec::new(),
+        lists: Vec::new(),
+        refuses_lists: false,
         config: None,
         prepared: None,
         started: None,
@@ -147,6 +154,7 @@ fn agent(id: &str) -> Fake {
         allowed: Vec::new(),
         last_seq: 0,
         placement: None,
+        given_lists: 0,
     }
 }
 
@@ -300,13 +308,17 @@ impl Fake {
 }
 
 #[derive(Clone, Default)]
-struct Cluster(Rc<RefCell<BTreeMap<String, Fake>>>);
+struct Cluster(
+    Rc<RefCell<BTreeMap<String, Fake>>>,
+    /// The lists of the leader.
+    Rc<RefCell<RevocationLists>>,
+);
 
 impl Cluster {
     /// Agents whose address is their ID with a port.
     fn of(agents: &[Fake]) -> Self {
         let agents = agents.iter().map(|a| (format!("{}:1", a.id), a.clone()));
-        Self(Rc::new(RefCell::new(agents.collect())))
+        Self(Rc::new(RefCell::new(agents.collect())), Rc::default())
     }
 
     fn get(&self, id: &str) -> Fake {
@@ -413,6 +425,34 @@ impl NodeClient for Cluster {
         Ok(None)
     }
 
+    fn revocation_lists(&self) -> (RevocationLists, String) {
+        let lists = self.1.borrow();
+        (lists.clone(), json!(*lists).to_string())
+    }
+
+    async fn revoke(
+        &self,
+        addr: &str,
+        request: &RevokedRequest,
+    ) -> Result<RevokedAnswer, NodeError> {
+        self.deliver(addr, |a| {
+            a.given_lists += 1;
+            if a.refuses_lists {
+                return Err(refused(RefusalCode::Invalid, "too long"));
+            }
+            for list in serde_json::from_str::<RevocationLists>(&request.lists).unwrap() {
+                let same_ca = a.lists.iter_mut().filter(|own| own.ca == list.ca);
+                for own in same_ca.filter(|own| own.number < list.number) {
+                    *own = list.clone();
+                }
+            }
+            Ok(RevokedAnswer {
+                revocation_lists: a.lists.clone(),
+            })
+        })
+        .await
+    }
+
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
         self.deliver(addr, |a| {
             Ok(NodeDescription {
@@ -427,6 +467,7 @@ impl NodeClient for Cluster {
                 release: "1.2.3".into(),
                 instance: a.instance.clone(),
                 busy_with: a.busy_with.as_ref().map(|(test, _)| test.clone()),
+                revocation_lists: a.lists.clone(),
             })
         })
         .await
@@ -2348,4 +2389,89 @@ async fn the_duration_is_that_of_the_load() {
     let cluster = Cluster::of(&[fails]);
     let seen = run(&cluster, coordinator(&cluster, config(30))).await;
     assert_eq!(seen.result().duration, secs(4.0));
+}
+
+fn list(ca: &str, number: Option<u32>) -> RevocationList {
+    RevocationList {
+        ca: ca.into(),
+        number: number.map(|n| n.to_string()),
+        issued: number.map(|n| format!("2027-01-0{n}T00:00:00Z")),
+    }
+}
+
+/// Before the test, and while it runs if there is a new one.
+#[tokio::test(start_paused = true)]
+async fn agents_get_the_lists_of_their_leader() {
+    let with = |id: &str, lists: &[RevocationList]| Fake {
+        lists: lists.to_vec(),
+        ..agent(id)
+    };
+    let cluster = Cluster::of(&[
+        with("a", &[list("X", Some(1)), list("Y", None)]),
+        with("b", &[list("X", None)]),
+        with("same", &[list("X", Some(2))]),
+        with("newer", &[list("X", Some(3))]),
+        // It would be of no use for this one.
+        with("other-ca", &[list("Y", Some(9))]),
+        Fake {
+            refuses_lists: true,
+            ..with("stubborn", &[list("X", Some(1))])
+        },
+    ]);
+    *cluster.1.borrow_mut() = vec![list("X", Some(2)), list("Y", None), list("Z", Some(1))];
+    let agents: Arc<Mutex<Vec<AgentStatus>>> = Arc::default();
+    let mut leader = coordinator(&cluster, config(200));
+    leader.set_agents(agents.clone());
+
+    let given = |ids: &[&str]| {
+        ids.iter()
+            .map(|id| cluster.get(id).given_lists)
+            .sum::<usize>()
+    };
+    let status = |id: &str| {
+        let agents = agents.lock().unwrap();
+        let agent = agents.iter().find(|a| a.id.0 == id).unwrap().clone();
+        assert_eq!(agent.revocation_lists, cluster.get(id).lists);
+        let warnings: Vec<_> = agent.warnings().cloned().collect();
+        (agent.revocation_lists, warnings)
+    };
+    let meanwhile = async {
+        tokio::time::sleep(secs(10.0)).await;
+        let new = list("X", Some(2));
+        assert_eq!(status("a"), (vec![new.clone(), list("Y", None)], vec![]));
+        assert_eq!(status("b"), (vec![new.clone()], vec![]));
+        assert_eq!(status("same"), (vec![new], vec![]));
+        assert_eq!(status("other-ca"), (vec![list("Y", Some(9))], vec![]));
+        assert_eq!(given(&["a", "b"]), 2);
+        assert_eq!(given(&["same", "other-ca"]), 0);
+        let (_, warnings) = status("newer");
+        for part in [
+            "what the CA X has",
+            "number 3 of 2027-01-03",
+            "has number 2 of",
+        ] {
+            assert!(warnings[0].contains(part), "{warnings:?}");
+        }
+        let (_, warnings) = status("stubborn");
+        assert!(warnings[0].contains("cannot be told") && warnings[0].contains("too long"));
+
+        // Somebody revokes a certificate, or the reason is gone.
+        cluster.1.borrow_mut()[0] = list("X", Some(4));
+        cluster
+            .0
+            .borrow_mut()
+            .get_mut("stubborn:1")
+            .unwrap()
+            .refuses_lists = false;
+        tokio::time::sleep(secs(65.0)).await;
+        for id in ["a", "b", "same", "newer", "stubborn"] {
+            let (lists, warnings) = status(id);
+            assert_eq!((&lists[0], warnings), (&list("X", Some(4)), vec![]), "{id}");
+        }
+        let before = given(&["a", "b", "same", "newer"]);
+        tokio::time::sleep(secs(65.0)).await;
+        assert_eq!(given(&["a", "b", "same", "newer"]), before);
+    };
+    let (seen, ()) = tokio::join!(run(&cluster, leader), meanwhile);
+    assert_eq!(seen.result().error, None);
 }

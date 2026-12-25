@@ -119,6 +119,14 @@ impl NodeClient for Cluster {
         Ok(None)
     }
 
+    fn revocation_lists(&self) -> (RevocationLists, String) {
+        Default::default()
+    }
+
+    async fn revoke(&self, _: &str, _: &RevokedRequest) -> Result<RevokedAnswer, NodeError> {
+        unreachable!("there are no lists")
+    }
+
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
         travel().await;
         Ok(NodeDescription {
@@ -132,6 +140,7 @@ impl NodeClient for Cluster {
             release: "simulated".into(),
             instance: addr.into(),
             busy_with: None,
+            revocation_lists: Vec::new(),
         })
     }
 

@@ -95,8 +95,8 @@ impl List {
     }
 
     /// Several of them in one text.
-    pub(crate) fn to_pem(lists: &[Self]) -> String {
-        lists.iter().map(Self::pem).collect()
+    pub(crate) fn to_pem<'a>(lists: impl IntoIterator<Item = &'a Self>) -> String {
+        lists.into_iter().map(Self::pem).collect()
     }
 
     pub(crate) fn read(der: CertificateRevocationListDer<'static>) -> Result<Self, String> {
@@ -132,6 +132,11 @@ impl List {
 
     pub fn number(&self) -> &Number {
         &self.number
+    }
+
+    /// When the CA has signed it.
+    pub(crate) fn issued(&self) -> SystemTime {
+        self.from
     }
 
     /// By when the CA should have made a new one, if it says so.

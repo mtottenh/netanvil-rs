@@ -28,6 +28,7 @@ pub(crate) fn add_to(routes: Routes<Agent>) -> Routes<Agent> {
         .add(drive, Method::POST, "/cluster/report", report)
         .add(drive, Method::POST, "/cluster/stop", stop)
         .add(drive, Method::POST, "/cluster/result", result)
+        .add(drive, Method::POST, "/cluster/revoked", revoked)
 }
 
 struct Refused(RefusalCode, String);
@@ -129,6 +130,31 @@ async fn prepare(
             StartError::Failed(e) => Refused(RefusalCode::Other, e),
         })?;
     Ok(done())
+}
+
+/// What this agent goes by.
+pub(crate) fn revocation_lists(agent: &Agent) -> RevocationLists {
+    let lists = agent.tls.revocation_lists().into_iter();
+    lists
+        .map(|list| RevocationList {
+            ca: list.ca,
+            number: list.number,
+            issued: list.issued,
+        })
+        .collect()
+}
+
+async fn revoked(State(agent): State<Agent>, body: Bytes) -> Answer<RevokedAnswer> {
+    let RevokedRequest { lists } = parse(&body)?;
+    let tls = agent.tls.clone();
+    // It writes files.
+    let taken = tokio::task::spawn_blocking(move || tls.take_lists(&lists)).await;
+    taken
+        .unwrap_or_else(|e| Err(format!("cannot take the lists: {e}")))
+        .map_err(|e| Refused(RefusalCode::Invalid, e))?;
+    Ok(Json(RevokedAnswer {
+        revocation_lists: revocation_lists(&agent),
+    }))
 }
 
 /// Check a `start` or `rate` command and pass its rate on.

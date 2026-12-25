@@ -179,6 +179,7 @@ async fn another_agent_cannot_answer_in_the_middle_of_a_test() {
                 release: "1.2.3".into(),
                 instance: "x".into(),
                 busy_with: None,
+                revocation_lists: Vec::new(),
             });
             let body = description.unwrap();
             // Each gets one connection.

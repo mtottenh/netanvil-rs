@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 
@@ -90,7 +90,6 @@ pub fn run(
     // Shared API state.
     let state = Arc::new(LeaderApiState {
         queue: queue.clone(),
-        agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: leader_metrics.clone(),
     });
 
@@ -98,7 +97,6 @@ pub fn run(
         workers: workers.clone(),
         tls,
         external_metrics,
-        agents: state.agents.clone(),
         leader_metrics: leader_metrics.clone(),
     };
 

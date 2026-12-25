@@ -64,7 +64,6 @@ fn queue_config(agents: &[&str]) -> QueueConfig {
         workers: agents.iter().map(|a| a.to_string()).collect(),
         tls: tls.clone(),
         external_metrics: None,
-        agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: LeaderMetricsState::new(tls),
     }
 }

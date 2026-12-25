@@ -88,6 +88,42 @@ pub struct NodeDescription {
     /// The leader's test that occupies the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy_with: Option<TestRef>,
+    /// What it knows about certificates that have been revoked.
+    #[serde(default)]
+    pub revocation_lists: RevocationLists,
+}
+
+/// One for each CA that somebody trusts.
+pub type RevocationLists = Vec<RevocationList>;
+
+/// The newest list of revoked certificates of a CA. Two of them are the same if all of
+/// this is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevocationList {
+    /// The name of the CA.
+    pub ca: String,
+    /// Each list of a CA has a higher one than the list before. `None` without a list:
+    /// then the certificates that the CA has revoked are still accepted.
+    pub number: Option<String>,
+    /// When the CA has signed the list.
+    pub issued: Option<String>,
+}
+
+/// `revoked`: refuse the certificates in these lists.
+///
+/// The agent only believes the CAs that it trusts anyway, so it does not matter which
+/// leader brings a list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokedRequest {
+    /// In PEM form, one after the other.
+    pub lists: String,
+}
+
+/// Answer to `revoked`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokedAnswer {
+    /// What the agent goes by now.
+    pub revocation_lists: RevocationLists,
 }
 
 /// The part of a [`NodeDescription`] that is the same in all versions.

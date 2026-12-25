@@ -579,6 +579,10 @@ fn a_revoked_leader_is_refused_by_each_agent_that_has_the_list() {
 
     let said = user.succeed("revoke lost --yes --certs cluster");
     assert!(said.contains("Whoever does not have it yet"), "{said}");
+    assert!(
+        said.contains("Each leader gives it to its agents"),
+        "{said}"
+    );
     assert_eq!(commands(&said), ["netanvil-cli certs install crl.pem"]);
     let list = user.succeed("list --certs cluster");
     assert!(list.contains("  leader  lost  revoked 20"), "{list}");
@@ -604,6 +608,45 @@ fn a_revoked_leader_is_refused_by_each_agent_that_has_the_list() {
     user.succeed(install);
     let (code, stderr) = run(&running);
     assert_eq!(code, 0, "{stderr}");
+}
+
+/// The administrator only has to reach the machine of one leader. Then each agent knows it.
+#[test]
+fn the_next_leader_tells_agents_what_has_been_revoked() {
+    let user = User::new();
+    user.succeed("init --cluster --certs cluster");
+    let get = |kind: &str, address: &str, name: &str| {
+        user.succeed(&format!("request {address} --as {kind} --certs {name}"));
+        user.succeed(&format!(
+            "sign {name}/{kind}.csr --as {kind} --name {name} --yes --certs cluster"
+        ));
+        let signed = user.path(&format!("{name}.crt"));
+        fs::rename(user.path(&format!("{name}/{kind}.crt")), signed).unwrap();
+        user.succeed(&format!(
+            "install {name}.crt cluster/ca.crt cluster/crl.pem --yes --certs {name}"
+        ));
+    };
+    get("agent", "localhost", "a");
+    get("leader", "", "lost");
+    get("leader", "", "good");
+    let agent = agent(&user, "--certs a");
+    let target = recording::http();
+    let run = |name: &str| leader(&user, &format!("--certs {name}"), &agent, &target);
+    let (code, stderr) = run("lost");
+    assert_eq!(code, 0, "{stderr}");
+
+    user.succeed("revoke lost --yes --certs cluster");
+    let list = fs::read(user.path("cluster/crl.pem")).unwrap();
+    assert_ne!(fs::read(user.path("a/crl.pem")).unwrap(), list);
+    user.succeed("install cluster/crl.pem --certs good");
+    let (code, stderr) = run("good");
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains("has got the list of revoked"), "{stderr}");
+    assert_eq!(fs::read(user.path("a/crl.pem")).unwrap(), list);
+
+    let (code, stderr) = run("lost");
+    let reason = "the certificate of this leader has been revoked";
+    assert!(code == 1 && stderr.contains(reason), "{code}: {stderr}");
 }
 
 /// Where the CA is, everything happens at once.

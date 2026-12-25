@@ -805,7 +805,7 @@ build without it.
 |-----|------------------|-----------------|
 | Somebody on the network without a certificate | Connect to every open port | There is no answer without one, except from a health port, which only says whether a restart would help. Limits apply before that |
 | Somebody with a certificate for something else from the same CA | Get through the TLS handshake | Services look for a mark in the certificate that says what kind of client it is, and refuse all others |
-| Somebody whose certificate has ended or was revoked | Keep a connection open from before | Each request is checked again. A machine only knows what was revoked if it has the new list |
+| Somebody whose certificate has ended or was revoked | Keep a connection open from before | Each request is checked again. A machine only knows what was revoked if it has the new list, which leaders give to their agents |
 | A web site that somebody visits with a certificate in the browser | Make the browser send requests, to which it adds the certificate | `Origin` and content type are checked. No CORS headers are sent |
 | Somebody who may read metrics or send signals | Hold a certificate for that | It is not accepted for anything else |
 | Somebody who may only look at tests (`viewer`) | See who tests what, and the results | What a test sends is hidden from them, and they can change nothing |
@@ -960,7 +960,7 @@ traits (`ServerTls`, `ClientTls`) that always give what counts now:
   just be replacing them. An own certificate that is not valid yet does not replace one
   that is.
 - An older list than the one in use is not taken over. What it lacks would be accepted
-  again.
+  again. The newer one is written into the file instead.
 - If an error in the program ends all this, a service refuses everybody until it is started
   again. Otherwise nobody would notice what is revoked from then on.
 
@@ -971,12 +971,21 @@ The time comes from a `Clock`, so tests can let a certificate end while a connec
 open.
 
 **Taking certificates back.** `certs revoke` writes a list, signed by the CA, which each
-machine has to get as `crl.pem`: nothing distributes it yet. There is one list for each CA,
-and the one with the highest number counts, whoever brings it. For a CA with a list, a
-certificate counts only if that list has an answer about it. A CA without one, for example
-one of a company, is accepted with a warning that nothing can be revoked. A list whose date
-is over still counts, also with a warning: it would help nobody if all agents stood still
-because of a forgotten file.
+machine with a leader has to get as `crl.pem`. There is one list for each CA, and the one
+with the highest number counts, whoever brings it. For a CA with a list, a certificate
+counts only if that list has an answer about it. A CA without one, for example one of a
+company, is accepted with a warning that nothing can be revoked. A list whose date is over
+still counts, also with a warning: it would help nobody if all agents stood still because
+of a forgotten file.
+
+Agents get the list from their leaders. `GET /info` says for each CA which one an agent
+goes by, and a leader that has another one sends its own (`/cluster/revoked`): before a
+test, every 60 seconds during one, and a daemon also between tests. That needs no lease, so
+it works while another leader uses the agent. The agent takes only what one of its own CAs
+has signed and what is newer, up to 1 MB, whoever sends it. So a thief with a leader's key can
+neither undo a list nor make one up. The agent goes by it at once and then writes it into its
+file, unless that is impossible. If the agent's list is newer than the leader's, the leader says
+that its own file is old.
 
 **Making certificates.** `netanvil-cli certs` (crate `netanvil-certs`) keeps a CA on
 one machine. Every other machine makes its own key and sends a request, so that no
@@ -1180,8 +1189,9 @@ The messages are defined in `netanvil_proto::cluster`. Each is a `POST` to
 | `report` | time of the last report received | Return phase, warnings about the machine, latest window and running totals |
 | `stop` | whether to wait for outstanding requests | Stop sending, and end after that wait or at once. Can be repeated |
 | `result` | | Return the outcome. Only accepted when finished |
+| `revoked` | no test, but lists of revoked certificates | Go by those that are newer. Possible at any time, for every leader |
 
-**Identity.** Every request names the test and the leader that owns it. An agent
+**Identity.** Every request but `revoked` names the test and the leader that owns it. An agent
 refuses a command for a test it is not running, and refuses to prepare a second
 one. It says whose test it is busy with. So a late command of a previous test, a
 restarted agent and a second leader are all noticed instead of being mixed up.

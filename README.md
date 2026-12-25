@@ -137,8 +137,8 @@ netanvil-cli certs install 10.0.0.2.crt ca.crt crl.pem
 The output of each command says how to go on. A certificate ends after a while, for
 example that of a leader after 90 days, and agents and leaders say in their logs when it
 is time for the next one: `netanvil-cli certs renew leader` begins with the same steps
-again. `certs revoke` takes one away before it ends. netanvil-cli-certs(1) has the
-details.
+again. `certs revoke` takes one away before it ends, and leaders tell their agents.
+netanvil-cli-certs(1) has the details.
 
 | Kind | Who has it | What it is good for |
 |---|---|---|
@@ -221,7 +221,7 @@ Key API endpoints:
 | `/tests/{id}/hold` | PUT | Freeze rate at a given RPS |
 | `/tests/{id}/hold` | DELETE | Resume dynamic rate control |
 | `/tests/{id}/signal` | PUT | Push an external signal value |
-| `/agents` | GET | List discovered agents |
+| `/agents` | GET | State of the agents, and warnings |
 | `/health` | GET | Always `ok`. For probes, which have no certificate, use `--health-listen` |
 
 See [Security](docs/architecture.md#security) for who can do what, and what

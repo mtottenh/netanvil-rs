@@ -237,15 +237,24 @@ take the certificates away where the CA is:
 	netanvil-cli certs revoke leader1
 
 This shows what the name has, and asks. Then it writes a new list, _crl.pem_, with
-everything that the CA has revoked so far. *Copy it to every agent and to every machine
-with a leader*, and put it in its place there:
+everything that the CA has revoked so far. *Copy it to every machine with a leader*, and
+put it in its place there:
 
 	netanvil-cli certs install crl.pem
 
 From then on, these machines refuse the certificate, also on connections that are already
-open. A machine without the new list still accepts it. Each list has a number, and one
-machine never goes back to a lower one. *list* shows the number everywhere, so look
-whether all machines have the same.
+open, and they give the list to all of their agents: a leader daemon looks every 60
+seconds whether each agent has it, whether there is a test or not, and *netanvil-cli
+leader* does so before its test and while that runs. Agents believe the CA and not the
+leader, so it does not matter which leader comes first, nor who else has a test there.
+
+A machine without the new list still accepts the certificate. *GET /agents* of a leader
+daemon shows in _revocation_lists_ what each agent goes by, and _warnings_ if one could not
+be told. Each list has a number, and one machine never goes back to a lower one. *list*
+shows the number of the machine on which you use it.
+
+An agent writes a new list into its own _crl.pem_, so that it also counts after a restart. If
+it cannot, for example because the directory is read-only, its log says so.
 
 A list with a new date also comes along with each certificate that the CA signs. If a
 list has not been replaced by the day that it names, there is a warning in the log, and it
@@ -297,7 +306,8 @@ _crl.pem_
 	What the CAs in _ca.crt_ have revoked, with one list for each of them, see
 	*REVOKING*. Everybody can read it. A CA without a list cannot revoke anything
 	here, and there is a warning about it. If there are other CAs between one of these
-	and its certificates, all of them need a list or none.
+	and its certificates, all of them need a list or none. Services replace it when a
+	leader brings a newer one.
 
 _ca/_
 	The CA itself, on one machine only: its key _ca.key_, its certificate, its

@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use netanvil_proto::cluster::{
     NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest,
-    StartRequest, StopRequest, TestOutcome, TestReport, TestRequest,
+    RevocationList, RevocationLists, RevokedAnswer, RevokedRequest, StartRequest, StopRequest,
+    TestOutcome, TestReport, TestRequest,
 };
 use netanvil_serve::{timestamp, ClientTls, Kind, Mark, Name, MAX_BODY_BYTES};
 use netanvil_types::text::printable;
@@ -62,6 +63,10 @@ pub trait NodeClient {
     /// The same about the certificate of the leader.
     fn leader_lasts(&self, time: Duration) -> Result<Option<String>, String>;
 
+    /// The newest list of revoked certificates of each CA that the leader trusts, and all
+    /// of them in PEM form.
+    fn revocation_lists(&self) -> (RevocationLists, String);
+
     fn describe(&self, addr: &str) -> impl Future<Output = Result<NodeDescription, NodeError>>;
     fn prepare(
         &self,
@@ -93,6 +98,13 @@ pub trait NodeClient {
         addr: &str,
         request: &TestRequest,
     ) -> impl Future<Output = Result<TestOutcome, NodeError>>;
+
+    /// Have the agent refuse more certificates. That has nothing to do with a test.
+    fn revoke(
+        &self,
+        addr: &str,
+        request: &RevokedRequest,
+    ) -> impl Future<Output = Result<RevokedAnswer, NodeError>>;
 }
 
 /// Agents reached over HTTPS, with certificates on both sides. Made for one test:
@@ -410,6 +422,16 @@ impl NodeClient for HttpNodeClient {
         self.tls.lasts(time)
     }
 
+    fn revocation_lists(&self) -> (RevocationLists, String) {
+        let (lists, pem) = self.tls.revocation_lists();
+        let lists = lists.into_iter().map(|list| RevocationList {
+            ca: list.ca,
+            number: list.number,
+            issued: list.issued,
+        });
+        (lists.collect(), pem)
+    }
+
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
         let url = format!("https://{addr}/info");
         let body = self.body(addr, self.client()?.get(url)).await?;
@@ -454,6 +476,14 @@ impl NodeClient for HttpNodeClient {
 
     async fn result(&self, addr: &str, request: &TestRequest) -> Result<TestOutcome, NodeError> {
         self.command(addr, "result", request).await
+    }
+
+    async fn revoke(
+        &self,
+        addr: &str,
+        request: &RevokedRequest,
+    ) -> Result<RevokedAnswer, NodeError> {
+        self.command(addr, "revoked", request).await
     }
 }
 

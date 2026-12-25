@@ -54,6 +54,7 @@ impl RequestExecutor for Blocking {
             timing: TimingBreakdown::default(),
             status: Some(200),
             bytes_sent: 0,
+            bytes_received: 0,
             response_size: 0,
             error: None,
             response_headers: None,

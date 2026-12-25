@@ -141,6 +141,8 @@ const WAITS: f64 = 0.05;
 /// interval with fewer answers says little.
 const ANSWERED: f64 = 0.90;
 const BEHIND_FOR: usize = 3;
+/// After so many intervals, it is known what the target does at a rate.
+const HELD_FOR: usize = 2 * BEHIND_FOR;
 /// With few requests, so many intervals are needed to tell a small part of them from chance.
 const LOOKS_BACK: usize = 60;
 /// If more requests can be in flight than there are connections, some wait for one at the end
@@ -1166,14 +1168,19 @@ fn answers_only(
     });
     let latest: Vec<_> = latest.collect();
     // What it did at quite another rate, or before a pause, is another question. But a rate that
-    // climbs is no reason to forget what was not answered.
+    // climbs, or jumps all the time, is no reason to forget what was not answered.
     let asked = |i: usize| latest[i].figures.asked.unwrap_or(f64::NAN);
-    let has_jumped = |i: &usize| {
-        let is_far = |a: f64, b: f64| a > 1.5 * b || b > 1.5 * a;
-        // That can be in the middle of an interval.
-        (1..=2.min(*i)).any(|n| is_far(asked(i - n), asked(*i)))
+    let is_far = |a: usize, b: usize| asked(a) > 1.5 * asked(b) || asked(b) > 1.5 * asked(a);
+    // That can be in the middle of an interval.
+    let has_jumped = |i: &usize| (1..=2.min(*i)).any(|n| is_far(i - n, *i));
+    let jumps = || (1..latest.len()).filter(has_jumped);
+    let was_held = |i: &usize| {
+        let mut before = *i..latest.len().min(i + HELD_FOR);
+        before.all(|before| !is_far(before, *i))
     };
-    let same = (1..latest.len()).find(has_jumped).unwrap_or(latest.len());
+    let jump = jumps().next().unwrap_or(latest.len());
+    let held = jumps().find(was_held).unwrap_or(latest.len());
+    let same = if held - jump < HELD_FOR { jump } else { held };
     let lengths = BEHIND_FOR..=same.min(LOOKS_BACK);
     let all: Vec<_> = lengths
         .map_while(|length| Stretch::of(about, &latest, length, secs))
@@ -2572,6 +2579,34 @@ mod tests {
             assert!(!time[7..].contains(&false), "{time:?}");
         }
         assert!(!slow(1.0).contains(&true));
+    }
+
+    /// None of the rates is there for long enough to say something about it.
+    #[test]
+    fn a_rate_that_jumps_all_the_time_does_not_hide_what_is_not_answered() {
+        for length in [1, 2, 3, 5] {
+            let slow = |part: f64| {
+                let rates = (0..60).map(|n| [80.0, 125.0][n / length % 2]);
+                let seconds = rates.map(|n| (n, (part * n).round(), Some(50.0)));
+                slow_in(seconds, |_| 1.0)
+            };
+            let half = slow(0.5);
+            assert!(!half[12..].contains(&false), "{length} s each: {half:?}");
+            assert!(!slow(1.0).contains(&true), "{length} s each");
+        }
+    }
+
+    /// For 2 s, it gets ten times as much, and needs 4.6 s for that instead of half a second.
+    #[test]
+    fn the_answers_to_a_peak_may_take_longer() {
+        let (fine, slow) = (Some(500.0), Some(4_600.0));
+        let peak = [(500.0, 25.0, fine), (500.0, 0.0, None)].into_iter();
+        let peak = peak.chain([(50.0, 25.0, fine), (50.0, 50.0, fine)]);
+        let peak = peak.chain([425.0, 550.0, 175.0].map(|done| (50.0, done, slow)));
+        let peak: Vec<_> = peak.chain([(50.0, 50.0, fine); 13]).collect();
+        let peaks = std::iter::repeat_n(peak, 4).flatten();
+        let before = [(50.0, 50.0, fine); 13].into_iter();
+        assert_eq!(slow_after(before.chain(peaks)), None);
     }
 
     /// Two fifths take 4 s, and until then, nobody knows whether they are answered.

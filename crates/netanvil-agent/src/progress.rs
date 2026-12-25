@@ -85,12 +85,13 @@ impl Recorder {
         };
     }
 
-    /// Called after `on_window`.
-    pub fn on_workers(&self, update: &WorkersUpdate) {
+    /// Called after `on_window`. Each worker may have so many connections on this machine.
+    pub fn on_workers(&self, update: &WorkersUpdate, connections: Option<u64>) {
         let window = &mut *self.window.borrow_mut();
         window.length = update.length;
         window.load.due = update.due;
         window.load.dropped = update.dropped;
+        window.load.connections = connections;
     }
 
     pub fn on_progress(&self, update: &ProgressUpdate) {
@@ -152,6 +153,7 @@ impl Window {
 
 /// Add what happened in another window.
 fn add_load(sum: &mut Load, window: Load) {
+    sum.connections = window.connections;
     sum.dropped += window.dropped;
     sum.delayed += window.delayed;
     for (sum, new) in [
@@ -264,7 +266,7 @@ pub(crate) mod tests {
                 metrics.merge(&snapshot);
             }
             recorder.on_window(&metrics, &AggregateMetrics::new());
-            recorder.on_workers(&WorkersUpdate {
+            let workers = WorkersUpdate {
                 is_first: secs == 1,
                 length: Duration::from_secs(1),
                 due: 100.0,
@@ -272,7 +274,8 @@ pub(crate) mod tests {
                 dropped: late,
                 workers: &[] as &[WorkerWindow],
                 silent: &[],
-            });
+            };
+            recorder.on_workers(&workers, Some(80));
             recorder.on_progress(&update(secs));
             progress.latest().unwrap().load.unwrap()
         };
@@ -291,6 +294,7 @@ pub(crate) mod tests {
         is_within(&load, 3.0..=3.0);
         assert_eq!(load.worker_delay_ns, 8_000_000);
         assert_eq!(load.longest_delays_ns, [1_000_000, 0, 3_000_000, 0]);
+        assert_eq!(load.connections, Some(80));
         (5..20).for_each(|secs| drop(window(secs, Some(0), secs)));
         let longest = window(20, Some(0), 20).longest_delays_ns;
         assert_eq!((longest.len(), longest[0]), (LATEST, 20_000_000));

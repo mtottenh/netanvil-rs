@@ -39,8 +39,9 @@ pub(crate) struct Insight(Arc<Inner>);
 
 struct Inner {
     machine: Machine,
-    /// Of each worker.
+    /// Of each worker, and how many of them this machine allows.
     connections: Connections,
+    allowed_connections: Option<u64>,
     log: Option<Arc<Log>>,
     /// The last line before this test.
     last_line: u64,
@@ -76,9 +77,11 @@ struct Answer {
 impl Insight {
     /// For a test that is going to run on this machine.
     pub fn new(machine: Machine, config: &TestConfig, log: Option<Arc<Log>>) -> Self {
+        let allowed_connections = netanvil_runner::allowed_connections(config);
         Self(Arc::new(Inner {
             machine,
-            connections: Connections::new(config),
+            connections: Connections::new(config).up_to(allowed_connections),
+            allowed_connections,
             last_line: log.as_ref().map_or(0, |log| log.last()),
             log,
             created: Instant::now(),
@@ -246,7 +249,8 @@ impl WorkersObserver for Onlooker {
     }
 
     fn update(&mut self, update: &WorkersUpdate) {
-        self.recorder.on_workers(update);
+        let allowed = self.insight.0.allowed_connections;
+        self.recorder.on_workers(update, allowed);
         let mut kept = self.kept.borrow_mut();
         match &mut *kept {
             _ if update.workers.is_empty() => *kept = None,
@@ -267,23 +271,30 @@ mod tests {
     use netanvil_proto::cluster::{ReportRequest, TestRef};
     use netanvil_proto::live::Role;
     use netanvil_proto::log::Level;
-    use netanvil_types::{NodeId, RateConfig, TestConfig};
+    use netanvil_types::{NodeId, ProtocolConfig, RateConfig, TestConfig};
 
     /// A test with two workers. There are none of its threads in this process.
     struct Test {
         insight: Insight,
+        progress: Progress,
         onlooker: Onlooker,
         runtime: tokio::runtime::Runtime,
     }
 
     impl Test {
         fn new(log: Option<Arc<Log>>) -> Self {
-            let insight = Insight::new(Machine::this(), &TestConfig::default(), log);
-            let recorder = Rc::new(Progress::default().recorder());
+            Self::of(&TestConfig::default(), log)
+        }
+
+        fn of(config: &TestConfig, log: Option<Arc<Log>>) -> Self {
+            let insight = Insight::new(Machine::this(), config, log);
+            let progress = Progress::default();
+            let recorder = Rc::new(progress.recorder());
             let runtime = tokio::runtime::Builder::new_current_thread();
             Self {
                 onlooker: insight.onlooker(recorder),
                 insight,
+                progress,
                 runtime: { runtime }.enable_all().build().unwrap(),
             }
         }
@@ -338,6 +349,24 @@ mod tests {
             let failed = threads[2].figures.failed.clone().unwrap();
             failed.of(netanvil_proto::live::Kind::Dropped).per_sec
         }
+    }
+
+    /// The leader does not know the limits of this machine.
+    #[test]
+    fn a_report_says_how_many_connections_there_can_be() {
+        let config = TestConfig {
+            num_cores: 2,
+            protocol: Some(ProtocolConfig::Tcp(Default::default())),
+            ..Default::default()
+        };
+        let mut test = Test::of(&config, None);
+        test.tick(0);
+        let load = test.progress.latest().unwrap().load.unwrap();
+        assert!(load.connections.is_some());
+        assert_eq!(
+            load.connections,
+            netanvil_runner::allowed_connections(&config)
+        );
     }
 
     #[test]

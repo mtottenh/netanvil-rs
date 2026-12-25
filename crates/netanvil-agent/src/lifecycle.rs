@@ -481,7 +481,6 @@ impl Agent {
         let (ready_tx, ready_rx) = flume::bounded(1);
         let (error_tx, error_rx) = flume::bounded(1);
         let progress = Progress::default();
-        let insight = Insight::new(self.machine.clone(), &config, self.log.clone());
         let (gate_tx, gate_rx) = match &owner {
             Some(_) => {
                 let (tx, rx) = flume::bounded(1);
@@ -491,7 +490,7 @@ impl Agent {
         };
 
         let permit = owner.as_ref().map(|o| o.permit.clone());
-        let (number, shared_state, artifacts) = {
+        let (number, shared_state, artifacts, insight) = {
             let mut node = self.lock();
             if let Some(test) = node.active_test() {
                 return Err(StartError::Busy(test.describe()));
@@ -512,6 +511,7 @@ impl Agent {
                 .map_err(StartError::Rejected)?;
             // Last, so that a refused test leaves nothing behind.
             let artifacts = self.policy.create_artifacts(&mut config)?;
+            let insight = Insight::new(self.machine.clone(), &config, self.log.clone());
             let latest = node.test.as_mut().and_then(|test| test.thread.take());
             node.abandoned.extend(latest);
             node.abandoned.retain(LoadingThread::is_running);
@@ -537,7 +537,8 @@ impl Agent {
                 warnings: Vec::new(),
                 outcome: None,
             });
-            (node.tests_started, node.shared_state.clone(), artifacts)
+            let shared_state = node.shared_state.clone();
+            (node.tests_started, shared_state, artifacts, insight)
         };
 
         let load_timeout = config

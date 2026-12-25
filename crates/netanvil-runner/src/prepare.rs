@@ -237,6 +237,15 @@ fn workers(config: &TestConfig) -> usize {
     netanvil_core::placement::worker_count(config.num_cores)
 }
 
+/// How many connections this machine allows each worker to have at the same time, to all
+/// targets together. `None` for protocols that do not mind.
+///
+/// Not to be called from a pinned thread: that may not know how many workers there are.
+pub fn allowed_connections(config: &TestConfig) -> Option<u64> {
+    let minds = matches!(config.protocol_kind(), Protocol::Tcp | Protocol::Redis);
+    minds.then(|| connection_limits(config).1 as u64)
+}
+
 /// Connections per core: to each target, and in total.
 pub(crate) fn connection_limits(config: &TestConfig) -> (usize, usize) {
     (
@@ -498,5 +507,24 @@ mod tests {
         assert!(!resumes(ConnectionPolicy::KeepAlive, true));
         assert!(!resumes(ConnectionPolicy::AlwaysNew, false));
         assert!(!resumes(ConnectionPolicy::NoReuse, false));
+    }
+
+    #[test]
+    fn some_protocols_mind_how_many_connections_the_machine_allows() {
+        let allowed = |protocol: Option<ProtocolConfig>| {
+            allowed_connections(&TestConfig {
+                num_cores: 3,
+                protocol,
+                ..Default::default()
+            })
+        };
+        let share = Some(netanvil_net::connection_budget(3) as u64);
+        assert_eq!(
+            allowed(Some(ProtocolConfig::Tcp(Default::default()))),
+            share
+        );
+        // These do without a limit, or have one for sockets.
+        assert_eq!(allowed(None), None);
+        assert_eq!(allowed(Some(ProtocolConfig::Udp(Default::default()))), None);
     }
 }

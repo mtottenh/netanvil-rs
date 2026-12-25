@@ -43,7 +43,7 @@ use netanvil_types::{Placement, Result, TestConfig};
 
 pub use machine::Machine;
 pub use plugin::allow_js_plugins;
-pub use prepare::{prepare, prepare_on, PreparedTest};
+pub use prepare::{allowed_connections, prepare, prepare_on, PreparedTest};
 
 /// Optional connections between a running test and its caller.
 ///

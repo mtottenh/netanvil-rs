@@ -1513,7 +1513,9 @@ than 2% of the CPU of a thread that is late, or while somebody looks at a thread
 A request that waits for a free connection is in flight, and its wait is a part of the
 service time. So it looks as if the target were slow, although it may not even know of
 the request. The engine has no figure for this, and `live.rs` derives one: whatever is
-in flight beyond the connections that there can be waits for one (`Connections`).
+in flight beyond the connections that there can be waits for one (`Connections`). With
+TCP and Redis, the limit on open files can allow fewer than the test does, so an agent
+reports how many that are (`Load::connections`).
 
 That is the least that can be true, and some of it stays unknown:
 

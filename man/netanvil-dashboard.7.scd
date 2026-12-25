@@ -89,12 +89,13 @@ says where you are.
 	make up for the time before.
 
 *WAITS*
-	More than 10% of the requests in flight wait for a free connection, and more
-	than chance explains. If there is only one target, the view says how long a
-	request needs its connection and how many more connections the rate needs.
-	Whether the target or *--max-connections* should change is for you to say. This
-	is only known for HTTP/1.1, TCP and Redis, and not with a plugin, which may send
-	its requests to anywhere.
+	More than 10% of the requests in flight wait for a free connection, and more than
+	chance explains. If there is only one target, the view says how long a request needs
+	its connection and how many more connections the rate needs. Whether the target or
+	*--max-connections* should change is for you to say. With TCP and Redis, the limit
+	on open files can allow fewer connections; the log says so at the beginning. This is
+	only known for HTTP/1.1, TCP and Redis, and not with a plugin, which may send its
+	requests to anywhere.
 
 *LOW*
 	Less than 99% of the rate that was asked for is sent, and none of the above says why.

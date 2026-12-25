@@ -106,7 +106,9 @@ pub fn show(
     };
     let (is_ready, ready) = flume::bounded(1);
     let machine = Machine::this();
-    let connections = Connections::new(config);
+    // The thread of the view may not know how many workers there are.
+    let allowed_connections = netanvil_runner::allowed_connections(config);
+    let connections = Connections::new(config).up_to(allowed_connections);
     let source = Local {
         news,
         lost: sender.lost.clone(),
@@ -114,6 +116,7 @@ pub fn show(
         commands,
         controller: None,
         config: config.clone(),
+        allowed_connections,
         output,
         threads: Threads::new(connections, move || machine.quota_used_up()),
         snapshots: Snapshots::new(config.warmup_duration, connections),
@@ -207,6 +210,8 @@ struct Local {
     /// Where the controller is going to say how it is.
     controller: Option<flume::Receiver<ControllerView>>,
     config: TestConfig,
+    /// How many each worker can have on this machine, whatever the targets are.
+    allowed_connections: Option<u64>,
     output: Output,
     threads: Threads,
     snapshots: Snapshots,
@@ -247,6 +252,7 @@ impl Local {
                 News::Targets(targets) => {
                     self.config.targets = targets;
                     let connections = Connections::new(&self.config);
+                    let connections = connections.up_to(self.allowed_connections);
                     self.snapshots.connections = connections;
                     self.threads.set_connections(connections);
                     app.model.describe(about(&self.config));
@@ -492,6 +498,7 @@ mod tests {
             threads: Threads::new(Connections::new(&config), || None),
             snapshots: Snapshots::new(None, Connections::new(&config)),
             config,
+            allowed_connections: Some(45),
         };
         is_ready.send(()).unwrap();
         view.update(&mut app);
@@ -596,7 +603,8 @@ mod tests {
         news.send(tick(200, 50));
         view.update(&mut app);
         assert_eq!(app.model.about.name, "http://two and 1 more");
-        assert_eq!(app.latest().unwrap().figures.waiting, Some(0));
+        // There could be 60, if this machine allowed them.
+        assert_eq!(app.latest().unwrap().figures.waiting, Some(5));
     }
 
     #[test]

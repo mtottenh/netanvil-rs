@@ -611,7 +611,8 @@ impl Test {
             // Nobody knows more than what has happened.
             told.end = told.end.max(report.elapsed_secs.min(now));
             let agent = self.agents.entry(seen.id.0.clone()).or_default();
-            let connections = self.connections.of(seen.workers);
+            let allowed = report.load.as_ref().and_then(|load| load.connections);
+            let connections = self.connections.up_to(allowed).of(seen.workers);
             let Some(window) = agent.advance(report, connections) else {
                 continue;
             };
@@ -1079,6 +1080,18 @@ mod tests {
         let waiting = |figures: &Figures| (figures.in_flight, figures.waiting);
         assert_eq!(waiting(&now.nodes[0].figures), (Some(5), Some(1)));
         assert_eq!(waiting(&now.figures), (Some(10), Some(2)));
+
+        // The machine of the second one allows its workers only one connection each.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        agents.report(0, 100, 10);
+        agents.report(1, 100, 10);
+        let report = Arc::make_mut(agents.0[1].3.as_mut().unwrap());
+        report.load.as_mut().unwrap().connections = Some(1);
+        agents.heartbeat(&live);
+        let now = new(&live, now.number).pop().unwrap();
+        let of_each = now.nodes.iter().map(|node| node.figures.waiting);
+        assert_eq!(of_each.collect::<Vec<_>>(), [Some(1), Some(3)]);
+        assert_eq!(waiting(&now.figures), (Some(10), Some(4)));
     }
 
     /// Another test can begin in the same moment, before anybody has asked again.

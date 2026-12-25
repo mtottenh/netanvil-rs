@@ -1108,7 +1108,7 @@ The messages are defined in `netanvil_proto::cluster`. Each is a `POST` to
 | `prepare` | protocol version, `TestConfig`, lease, planned load | Load everything the test needs. Answers at once; progress shows in reports |
 | `start` | the same as `rate`, and which of all workers are the agent's | Generate load. Only accepted when ready |
 | `rate` | sequence number, rps, time of the last report received | Change this agent's rate |
-| `report` | time of the last report received | Return phase, warnings about the machine, latest window and running totals |
+| `report` | time of the last report received, and whether somebody looks at the test | Return phase, warnings about the machine, latest window and running totals, and [more](#with-agents) if somebody looks |
 | `stop` | whether to wait for outstanding requests | Stop sending, and end after that wait or at once. Can be repeated |
 | `result` | | Return the outcome. Only accepted when finished |
 
@@ -1311,6 +1311,126 @@ does not return gets another 5 seconds and the time limits of the plugin; then t
 ends without it, and the agent takes no new one until the thread is gone. The API of `netanvil-cli
 test` does the same. A leader may repeat a stop only because it got no answer, so it
 has to say if the agent is not to wait.
+
+## Dashboard
+
+`test --dashboard` and `leader --dashboard` show the running test on the whole
+terminal, and `watch` does so for a test of a leader daemon, from anywhere. The
+screens, the keys and the words for what is wrong are described in
+`netanvil-dashboard(7)`. This is about how the figures get there, and why that does
+not change the test.
+
+### From the test to the view
+
+The view knows one form of a test, whatever runs it: a `Snapshot` for each interval,
+with the figures of the test, its nodes and their threads, and the lines of the log.
+The types are in `netanvil-proto` (`live.rs`, `log.rs`), because they also travel
+between agents, leader and viewer. `live.rs` is the only place that makes them from
+what the engine measures, so a change of names there ends in it. What can be unknown
+is an `Option`, and is shown as `–`, never as 0. Text from others loses its control
+characters when it comes in (`make_harmless`), not where it is drawn.
+
+| | Who makes the snapshots | How commands get to the test |
+|-|-------------------------|------------------------------|
+| `test` | The view's thread, from what the coordinator tells with each tick | The channel that the control API uses, too |
+| `leader` | The leader, with each round of reports (`Live`) | Calls of the queue in the same process |
+| `watch` | The same, elsewhere: `GET /tests/{id}/live`, once a second | `PUT /tests/{id}/hold` and the others |
+
+`netanvil-dashboard` has the rules that say what is wrong (`findings.rs`), the
+screens, the keys and the terminal. It depends neither on the engine nor on the
+network, so its tests draw every screen of made-up tests into a buffer. The CLI
+connects it with the three uses (`trait Source`).
+
+What counts as trouble is decided as in [saturation detection](#saturation-detection),
+but for each node and thread. Trouble that most workers of a node have in common is
+one problem of that node, and trouble of most nodes is one of the test: if all of them
+get rejected requests, that is the target, and if one of them gets no connections,
+that is this node. The first lines of the view show the worst that there is to say
+about the load, the target and the client.
+
+### Why a thread is late
+
+Linux counts for each thread how long it ran, and how long it was ready but had to
+wait for a CPU (`/proc/self/task/ID/schedstat`). For each CPU it counts the time of
+interrupts and of the hypervisor (`/proc/stat`). The engine knows what became of the
+requests of each worker. The coordinator merges that and forgets whose it was, but a
+`WorkersObserver` gets a few sums and the p99 of each worker. All of this can be read
+without the thread that it is about. `observe.rs` in `netanvil-api` puts it together
+and names the first reason that applies:
+
+1. The worker does not report. Most likely, a call of a plugin does not return.
+2. The process has used up its CPU quota.
+3. The thread has no time left, and what others took from it is less than a third of
+   what it lacks. It could not do its part without them either.
+4. It waited for its CPU for more than 5% of the time. Whoever used that most is to
+   blame: programs, interrupts or the hypervisor.
+5. Its requests wait for each other in the worker, although it has time left. Most
+   likely, a plugin is slow.
+
+Otherwise the view says that the reason is not known. To name the programs on a CPU,
+the files of all processes have to be read. That is only done if programs take more
+than 2% of the CPU of a thread that is late, or while somebody looks at a thread.
+
+### Out of the way of the test
+
+The coordinator, the workers and the timer thread never wait for the view, and the
+view never waits for the terminal.
+
+- **One thread** (`netanvil-view`) takes in what is new, draws, reads the keys and
+  handles the signals. It gives up any priority that it inherits, takes nice 19, and
+  runs on the CPU of the coordinator, or else on any that belongs to no worker and not
+  to the timer thread. It draws at most four times a second, unless somebody presses
+  keys.
+- **Handing over** is a `try_send` into a channel with 64 places. If the view gets no
+  CPU for so long, it says how many intervals are missing. No lock is shared that the
+  test would have to wait for.
+- **The terminal** is opened a second time, non-blocking, which neither the shell nor
+  stderr notices. While it takes nothing, nothing new is drawn. This layer is our own,
+  because crossterm waits when it writes, and spins if the terminal is gone while
+  SIGHUP is ignored.
+- **What belongs on stderr** is kept while the view covers it, and written afterwards:
+  warnings, errors and the last 1,000 other lines (`stderr.rs` in the CLI). If stderr
+  is a file, it goes there at once.
+- **Whatever ends the view** restores the terminal: the end of the test, a panic in
+  any thread, a signal, Ctrl-Z. `terminal::restore` also works in a signal handler. If
+  the terminal takes nothing just then, it gets the rest as soon as it does.
+- **A channel for commands** usually makes the engine allow more requests in flight,
+  because somebody can raise the rate. For the view it does not
+  (`TestOptions::keep_in_flight_limit`), or some tests would change just because
+  somebody looks.
+
+Without the option, two things remain, because the usual output must not hold up the
+coordinator either when the terminal takes nothing, as after Ctrl-S: stderr is opened
+a second time, and a sleeping thread writes later what had to wait.
+
+### With agents
+
+The leader makes the snapshots from the reports that it gets anyway. While somebody
+looks, and for 10 seconds after that, its questions have the field `details`. Then the
+agent adds what its threads did and what is new in its log. A helper thread with nice
+19 looks at the threads, and the answer waits for it for 20 ms at most: what comes
+later is part of the next one. The fields for this (`details` in the question and in
+the answer, `load` in the window) are optional and only for people to look at. Who
+does not know them, or what is in them, ignores them, so they do not need a new
+version of the protocol.
+
+`GET /tests/{id}/live` has what is new since the last answer: snapshots, lines of the
+log, the description of the test if it has changed, how old all of this is, and
+whether whoever asks may change the test, so that `watch` offers no key that would be
+refused. Only the agent that somebody looks at has all of its threads in there, the
+others those in trouble. An answer has at most about half a megabyte, and the rest
+comes with the next one. Whoever may read tests may read this, too, including the logs
+of the agents with what plugins print.
+
+`watch` asks once a second over one connection. A stream would make the figures at
+most a second younger, and need more on both sides: what to leave out for a slow
+viewer, how to notice that a silent connection is gone, and how to go on after that.
+With questions, the next one does all of this.
+
+Two things are also there if nobody looks, so that whoever begins to watch because
+something went wrong sees how it began. An agent keeps the last 1,000 lines of its
+log. A leader daemon keeps 300 snapshots of the test, the older ones in less detail,
+and the last 5,000 lines.
 
 ## Test options
 

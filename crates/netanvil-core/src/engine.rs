@@ -1363,6 +1363,35 @@ mod tests {
         assert_eq!(first(75.0, 3, place(1)), expected[1..]);
     }
 
+    /// Whatever the rate, the requests of a test do not depend on how many
+    /// machines it runs on.
+    #[test]
+    fn several_agents_send_as_many_requests_as_one() {
+        let config = TestConfig {
+            duration: Duration::from_secs(4),
+            ..Default::default()
+        };
+        let count = |rps: f64, agents: usize| -> usize {
+            let send = |first_worker| {
+                let placement = Placement {
+                    first_worker,
+                    total_workers: agents,
+                };
+                let rps = rps / agents as f64;
+                let mut schedulers = build_schedulers(&config, rps, 1, placement, Instant::now());
+                std::iter::from_fn(|| schedulers[0].next_request_time()).count()
+            };
+            (0..agents).map(send).sum()
+        };
+        for rps in [0.5, 83.25, 200.0, 1001.0] {
+            let one = count(rps, 1);
+            assert_eq!(one, (rps * 4.0).round() as usize);
+            for agents in 2..=5 {
+                assert_eq!(count(rps, agents), one, "{agents} agents at {rps}");
+            }
+        }
+    }
+
     #[test]
     fn seeded_poisson_workers_differ_but_are_reproducible() {
         let config = TestConfig {

@@ -73,6 +73,11 @@ for both together.
 	Target requests per second, *total across all agents*. Each agent gets a
 	share in proportion to its I/O workers. Default: _100_.
 
+	All agents together send as many requests as one node would. But if an
+	agent falls behind, others take over a part of its rate during the test.
+	The agents learn of that one after the other, so in the end there can be
+	a few more or fewer requests. For an exact number, use *--max-requests*.
+
 *--duration* _DURATION_
 	Test duration. Default: _10s_.
 

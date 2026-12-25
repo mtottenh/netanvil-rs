@@ -468,7 +468,8 @@ mod tests {
     /// Otherwise nobody would notice who is removed from then on.
     #[tokio::test]
     async fn nobody_comes_in_when_nobody_looks_at_the_files_any_more() {
-        let looks: [(fn(&Machine, &Inner), &str); 2] = [
+        type Look = fn(&Machine, &Inner);
+        let looks: [(Look, &str); 2] = [
             (
                 |machine, entrance| {
                     // There is no such time, so whoever asks for it panics.

@@ -1920,10 +1920,10 @@ fn lists_of_revoked_cas_only_get_the_room_that_others_leave() {
     }
     let of_root = long_list(&root, 50, 10);
     bring(&agent, &of_root, &by_root);
-    assert_eq!(cluster.stores(&[of_bad.clone()]), [true]);
+    assert_eq!(cluster.stores(std::slice::from_ref(&of_bad)), [true]);
 
     let of_root = long_list(&root, 51, 21_000);
-    let others = [&of_good[..], &[of_root.clone()]].concat();
+    let others = [&of_good[..], std::slice::from_ref(&of_root)].concat();
     let size = others.concat().len();
     let too_large = MAX_BYTES as usize + 1;
     assert!((size..size + of_bad.len()).contains(&too_large), "{size}");

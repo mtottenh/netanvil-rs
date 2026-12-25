@@ -47,7 +47,7 @@ type Repeated = HashMap<Again, Option<(Event, Occurrence)>>;
 /// What counts as the same again.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Again {
-    Event(Event),
+    Event(Box<Event>),
     /// From this network, or from anywhere if there are too many of them.
     RefusedLogin(Option<IpAddr>),
 }
@@ -174,7 +174,7 @@ impl Audit {
     /// Has to be called in a tokio runtime.
     fn write_some(&self, mut event: Event, now: Occurrence) {
         let repeated = self.0.repeated.lock().unwrap();
-        let mut again = Again::Event(event.clone());
+        let mut again = Again::Event(event.clone().into());
         if !repeated.contains_key(&again) {
             let is_other = |other: &&Again| {
                 let of_same = |other: &Event| other.serial == event.serial;
@@ -186,7 +186,7 @@ impl Audit {
                     return self.0.write(&event, &now);
                 }
                 event = event.one_of_many();
-                again = Again::Event(event.clone());
+                again = Again::Event(event.clone().into());
             }
         }
         self.write_first_and_last(repeated, again, event, now);

@@ -179,7 +179,7 @@ The following rate-mode flags are documented in full in
 	is met. Those of the last kind do not matter for that.
 
 	The verdict lists how many there were of each kind. The _Error rate_ of
-	the report above it, _error_rate_ in JSON, is only about requests with an
+	the report above it, _error_ratio_ in JSON, is only about requests with an
 	outcome.
 
 	A test that keeps *--max-in-flight* requests waiting on purpose, at a rate
@@ -304,7 +304,8 @@ With *--api-port*, the test answers to:
 
 - *GET /status* -- the state of the test and its most important numbers. The state is
   _running_, or _draining_ while the test waits for its last requests.
-- *GET /metrics* -- all numbers as JSON, as of the latest control interval.
+- *GET /metrics* -- all numbers as JSON, with the names that they have in the result.
+  _window_ has those of the latest control interval.
 - *GET /metrics/prometheus* -- the same for Prometheus.
 - *PUT /hold* -- hold the rate, for example _{"rps": 500}_. 0 pauses the load.
   *PUT /rate* is an older name.

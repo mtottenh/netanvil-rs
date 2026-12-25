@@ -94,7 +94,7 @@ to get the old number, which was the number of CPUs minus 2.
 - **Latencies are those of successful requests only.** They used to include
   requests that failed, for example after waiting for the whole timeout, or at once
   because a connection was refused. So they can be lower or higher than before for
-  the same target. Latency fields and `error_rate` in JSON are `null` if there is
+  the same target. Latencies and the ratio of errors in JSON are `null` if there is
   nothing to calculate them from. They used to be 0.
 - **Requests without an answer raise the latency in `--require`.** If 4% of all
   got none, `latency-p95` is nearly the highest latency of the others, as these are
@@ -127,6 +127,75 @@ to get the old number, which was the number of CPUs minus 2.
 - **`agent` and `leader-server` end with 2 if a certificate is missing** or cannot be
   used, as the other commands do. It was 1.
 
+### Results and metrics
+
+`test` and `leader` print results in the same format now. It is also what a leader
+stores and answers, and what an agent answers. A name says the unit: `_ms`, `_secs`,
+`_rps`, `_mbps`, and `_ratio` from 0 to 1. What is not known is `null` instead of 0.
+The new field `format_version` is 2. It goes up when a field is renamed or removed.
+
+- **`error_rate` is `error_ratio`**, still from 0 to 1. `error-rate` in `--require` is
+  in percent and counts more, such as requests that were not sent.
+- **Latencies of `test` are in milliseconds.** They were in seconds. `latency_p99` is
+  gone, so that no script takes one for the other.
+- **`nodes` is `agents`**, the word that commands and options use.
+
+| `test --output json` before | `leader` and stored results before | Now |
+|---|---|---|
+| `duration` | `duration_secs` | `duration_secs` |
+| `request_rate` | `request_rate` | `request_rate_rps` |
+| `error_rate` | `error_rate` | `error_ratio` |
+| `latency_p50`, `_p90`, `_p99`, `_max` (seconds) | `latency_p50_ms`, `_p90_ms`, `_p99_ms` | `latency_p50_ms`, `latency_p90_ms`, `latency_p99_ms`, `latency_max_ms` |
+| `total_bytes_sent`, `total_bytes_received` | | `bytes_sent`, `bytes_received` |
+| `saturation.backpressure_drops` | | `backpressure_drops` |
+| `saturation.*_ns`, see [below](#names-of-delays) | | `saturation.*_ms` |
+| `saturation.rate_achievement` | | `saturation.rate_achievement_ratio` |
+| | `nodes[]` | `agents[]`, now with everything that the whole result has |
+| | `nodes[].node_id` | `agents[].id` |
+| | `nodes[].current_rps` | `agents[].request_rate_rps` |
+
+In `saturation`, the values for `cpu_affinity_ratio` and TCP are `null` if nothing was
+sampled, and in the sum of several agents. Each agent has its own.
+
+**Older leaders cannot read new results.** They skip such files in `--results-dir`, with
+a warning, and leave them alone. Results that older ones have stored can still be read,
+and are shown in the new format.
+
+The live numbers have the names of the result: `GET /metrics` of an agent and of `test
+--api-port`, and `GET /tests/{id}/metrics` and `progress` of a leader. What is about the
+latest control interval is in an object `window`, which is `null` when no test runs:
+
+| Before | Now |
+|---|---|
+| `current_rps` | `window.request_rate_rps`. In `GET /status`, `request_rate_rps` |
+| `latency_p50_ms` and the like, `throughput_send_mbps`, `throughput_recv_mbps`, `saturation` | the same in `window`. The throughput of an agent was that since the start |
+| `error_rate` | `error_ratio` since the start, `window.error_ratio` |
+| `packets_sent`, `packets_received`, `packets_lost` | `packets.sent`, `packets.received`, `packets.lost`; `packets` is `null` for other protocols than UDP and DNS |
+| `latency_buckets` | only for Prometheus |
+
+Metrics for Prometheus have the same names everywhere, and units as Prometheus wants
+them. All begin with `netanvil_`:
+
+| Before | Now |
+|---|---|
+| `bytes_sent_total`, `bytes_received_total` | `sent_bytes_total`, `received_bytes_total` |
+| `latency_nanoseconds` (histogram) | `latency_seconds`, also at a leader, with finer buckets below 1 ms and one of 30 s |
+| `latency_p50_seconds`, `latency_p90_seconds`, `latency_p99_seconds` (leader) | `window_latency_seconds{quantile="0.5"}` and so on |
+| `request_rate`, `target_rps` | `requests_per_second`, `target_requests_per_second` |
+| `error_rate` | `error_ratio` |
+| `scheduling_delay_mean_nanoseconds`, `scheduling_delay_max_nanoseconds` | `scheduling_delay_mean_seconds`, `scheduling_delay_max_seconds`, and the others as [below](#names-of-delays) |
+| `rate_achievement` | `rate_achievement_ratio` |
+| `node_request_rate` | `node_requests_per_second` |
+| `node_latency_p99_seconds` | `node_window_latency_seconds{quantile="0.99"}` |
+| `arbiter_ceiling`, `arbiter_floor`, `arbiter_failure_rate` | `arbiter_ceiling_requests_per_second` and so on |
+| `arbiter_backoff_count` | `arbiter_backoffs_total` |
+
+Those of the arbiter now have the label `node_id` like all others. An agent without a
+test only has `netanvil_test_running 0`, instead of zeros for everything. After a test,
+counters stay as they were and what belongs to a window is missing.
+
+The report for people that `leader` prints has the form of the one of `test`.
+
 ### Names of delays
 
 A request is now handed to its worker shortly before it is due, so these figures
@@ -135,10 +204,10 @@ results and reports, in the metrics for Prometheus, and in the event log.
 
 | Before | Now | Meaning |
 |---|---|---|
-| `timer_lag_mean_ns`, `timer_lag_max_ns` | `timer_delay_mean_ns`, `timer_delay_max_ns` | handed to the worker after it was due. Normally 0 |
-| `channel_transit_mean_ns`, `channel_transit_max_ns` | `worker_delay_mean_ns`, `worker_delay_max_ns` | due and handed out, but the worker was asleep or busy |
-| `dispatch_gap_mean_ns`, `dispatch_gap_max_ns` | `task_delay_mean_ns`, `task_delay_max_ns` | from then until the request started |
-| `netanvil_timer_lag_*_nanoseconds`, `netanvil_channel_transit_*_nanoseconds`, `netanvil_dispatch_gap_*_nanoseconds` | `netanvil_timer_delay_*_nanoseconds`, `netanvil_worker_delay_*_nanoseconds`, `netanvil_task_delay_*_nanoseconds` | the same |
+| `timer_lag_mean_ns`, `timer_lag_max_ns` | `timer_delay_mean_ms`, `timer_delay_max_ms` | handed to the worker after it was due. Normally 0 |
+| `channel_transit_mean_ns`, `channel_transit_max_ns` | `worker_delay_mean_ms`, `worker_delay_max_ms` | due and handed out, but the worker was asleep or busy |
+| `dispatch_gap_mean_ns`, `dispatch_gap_max_ns` | `task_delay_mean_ms`, `task_delay_max_ms` | from then until the request started |
+| `netanvil_timer_lag_*_nanoseconds`, `netanvil_channel_transit_*_nanoseconds`, `netanvil_dispatch_gap_*_nanoseconds` | `netanvil_timer_delay_*_seconds`, `netanvil_worker_delay_*_seconds`, `netanvil_task_delay_*_seconds` | the same |
 | `timer_lag_us`, `channel_transit_us`, `dispatch_gap_us` (event log) | `timer_delay_us`, `worker_delay_us`, `task_delay_us` | the same |
 
 A new rate and the end of the test take effect up to a millisecond later than
@@ -146,8 +215,9 @@ before. Workers now poll shortly before a request is due unless they are short
 of CPU time. `--no-spin` turns that off, which is better if the target runs on the
 same CPUs.
 
-`scheduling_delay` has its old name and meaning. For each request, it is the sum of
-these three, and so are the means, but not the maxima.
+`scheduling_delay_mean_ms` and `scheduling_delay_max_ms` were in nanoseconds, too, but
+mean the same as before. For each request, it is the sum of these three, and so are the
+means, but not the maxima.
 
 ### Arguments
 
@@ -446,6 +516,10 @@ These no longer compile:
 - `Protocol::from_target` returns an error for an unknown scheme instead of `Http`, and
   `Protocol::default_request_timeout()` is now `facts().default_request_timeout`.
   `SharedState::protocol()` is `None` until the test is known.
+- `netanvil_core::TestResult` cannot be serialized any more, and `netanvil_core::Report`
+  is gone. `netanvil_api::document` makes a `netanvil_proto::ResultDocument` of a result,
+  which has also replaced `StoredTestResult` of `netanvil-distributed`. `MetricsView` is
+  `netanvil_proto::LiveView`, and `DistributedCoordinator::on_progress` gets one.
 - `netanvil_proto::ApiResponse` is in `netanvil_serve`, and `WorkerCommand::UpdateRate`
   is gone: `WorkerCommand::Hold` does the same. The handlers of the control API are in
   `netanvil_api::control`.

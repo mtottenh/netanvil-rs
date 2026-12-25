@@ -918,6 +918,14 @@ Method and path come from there, so a handler without `#[utoipa::path]` cannot b
 `GET /docs` of every service is made from the routes that it has, with the permission that
 each of them needs. A test looks for each route in the manual pages.
 
+What a test has measured is written in one form, `netanvil-proto` says which:
+`ResultDocument` for a result, `LiveView` for a running test, and `prometheus::write` for
+Prometheus. The engine has types of its own (`TestResult`, `ProgressUpdate`), which
+cannot be serialized. `netanvil-api` converts them, for `test` and for an agent. A leader
+adds up the `Tally` of each agent, so that its result comes about in the same way as that
+of a single machine. A file with all fields (`form.json`) shows every change of a name in
+the diff. A leader also reads results of older releases (`result_store/format1.rs`).
+
 The endpoints for a running test are written once, in `netanvil_api::control`. Each
 server of a single test only says which one they are about (`trait Controls`), so they
 behave the same at a local test and at an agent:
@@ -1047,10 +1055,11 @@ target does not know whose test that is.
 how it has ended. What it sends is `[hidden]`: the values of headers, bodies, payloads
 and arguments, the code of a plugin, and what a URL asks for after a `?`. Its path is
 open, because it says what is tested, so no secret belongs there. A new option
-stays hidden until somebody adds it to the list of those that are open, in
-`OPEN` in `netanvil-types/src/hidden.rs`. The errors of a test with a plugin are hidden, too, because they
-can quote its code. For all others there is `plugin_sha256`, which only says whether two
-tests have the same one.
+stays hidden until somebody adds it to the list of those that are open, `OPEN` in
+`netanvil-types/src/hidden.rs`. The messages of failed requests are hidden, too, because
+they can quote what was sent, and so are all errors of a test with a plugin, which can
+quote its code. For all others there is `plugin_sha256`, which only says whether two tests
+have the same one.
 
 **Audit log.** `Audit` in `netanvil-serve` writes one line of JSON for each change, with
 the certificate of the client, and for clients that are refused. That happens in the
@@ -1627,7 +1636,8 @@ Everything else goes to stderr.
 
 ```text
 netanvil-types          Traits, data types, TestConfig parsing and validation.
-netanvil-proto          Leader/agent messages.
+netanvil-proto          Messages of leader, agents and API clients; the one form of
+                        results, live numbers and metrics for Prometheus.
 netanvil-sampling       Distribution sampling.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-topology       Cores and their kinds, last-level caches, NUMA domains and
@@ -1680,10 +1690,10 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `plugin-lua54` | `types`, `plugin`, `plugin-luajit` |
 | `test-servers` | `topology` |
 | `runner` | `types`, `topology`, `core`, `net`, `events`, `http`, `tcp`, `udp`, `dns`, `redis`, `plugin`, `plugin-luajit`, `plugin-lua54`, `plugin-v8` |
-| `api` | `types`, `core`, `proto`, `serve` |
+| `api` | `types`, `metrics`, `core`, `proto`, `serve` |
 | `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
-| `cli` | `types`, `core`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |
+| `cli` | `types`, `core`, `proto`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |
 
 Async runtimes, channels and what the network needs are only for some crates. The
 last row has the libraries that need no such rule. One that is not here may be used

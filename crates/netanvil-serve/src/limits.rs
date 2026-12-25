@@ -179,6 +179,25 @@ fn who_makes_room(open: &[(usize, &Holder)], new: &Holder, kept: usize) -> Vec<u
     may_go.map(|(i, _)| *i).collect()
 }
 
+/// Which of the connections of the same holder, given with their place in a list and their
+/// client, could make room for a new one from this `client` if nobody else does: those
+/// where it has the most of them, if that is at least two more than where the new one is,
+/// so that no place goes back and forth. Then a copy of a certificate cannot keep its owner
+/// out from elsewhere, and nobody takes places from itself where it is.
+fn where_it_has_more(open: &[(usize, IpAddr)], client: IpAddr) -> Vec<usize> {
+    let mut held = HashMap::new();
+    for (_, at) in open {
+        *held.entry(*at).or_insert(0) += 1;
+    }
+    let here = held.get(&client).copied().unwrap_or(0);
+    let most = held.values().copied().max().unwrap_or(0);
+    if most <= here + 1 {
+        return Vec::new();
+    }
+    let may_go = open.iter().filter(|(_, at)| held[at] == most);
+    may_go.map(|(i, _)| *i).collect()
+}
+
 /// Whoever has one IPv6 address usually has all in the same /64.
 fn client(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
@@ -223,9 +242,14 @@ impl Place {
             // Others are not to blame for the limit of an address.
             let is_in_the_way = |p: &Proven| !has_too_many || p.open.client == client;
             let open = proven.iter().enumerate();
-            let open = open.filter(|(_, p)| is_in_the_way(p));
-            let open: Vec<_> = open.map(|(i, p)| (i, &p.holder)).collect();
-            let may_go = who_makes_room(&open, &holder, limits.kept_per_holder);
+            let open: Vec<_> = open.filter(|(_, p)| is_in_the_way(p)).collect();
+            let holders: Vec<_> = open.iter().map(|(i, p)| (*i, &p.holder)).collect();
+            let mut may_go = who_makes_room(&holders, &holder, limits.kept_per_holder);
+            if may_go.is_empty() {
+                let own = open.iter().filter(|(_, p)| p.holder == holder);
+                let own: Vec<_> = own.map(|(i, p)| (*i, p.open.client)).collect();
+                may_go = where_it_has_more(&own, client);
+            }
             let Some(i) = one_of(may_go, random.hash_one(self.number)) else {
                 return false;
             };
@@ -317,7 +341,7 @@ mod tests {
         let _v6 = [admit("2001:db8::1").unwrap(), admit("2001:db8::2").unwrap()];
         assert!(admit("2001:db8::3").is_none());
         let _last = admit("2001:db8:0:1::1").unwrap();
-        assert!(admit("192.0.2.2").is_none(), "more than five");
+        assert!(admit("2001:db8:0:1::2").is_none(), "more than five");
         drop(_v6);
         // Loopback is only limited in total.
         let _local: Vec<_> = (0..2).map(|_| admit("127.0.0.1").unwrap()).collect();
@@ -440,6 +464,55 @@ mod tests {
             let expected: Vec<_> = expected.map(|(i, _)| i).collect();
             assert_eq!(chosen, expected, "{new} after {open}");
         }
+    }
+
+    /// Somebody with a copy of a certificate cannot keep its owner out, nor get more places
+    /// from it than it has.
+    #[test]
+    fn a_certificate_takes_places_of_its_own_where_it_has_more() {
+        let limits = small();
+        // Which one goes is random.
+        for _ in 0..50 {
+            let connections = Connections::default();
+            let admit = |ip: &str| {
+                let slot = connections.admit(ip.parse().unwrap(), &limits);
+                let accepted = slot.place.prove(operator("leader"), &limits);
+                (slot, accepted)
+            };
+            let copies: Vec<_> = (0..5).map(|_| admit("127.0.0.1")).collect();
+            assert!(copies.iter().all(|(_, accepted)| *accepted));
+            let (leader, accepted) = admit("192.0.2.1");
+            assert!(accepted);
+            assert_eq!(copies.iter().filter(|(slot, _)| is_open(slot)).count(), 4);
+            let (_, accepted) = admit("127.0.0.1");
+            assert!(!accepted && is_open(&leader));
+            let (second, accepted) = admit("192.0.2.1");
+            assert!(accepted && is_open(&leader));
+            assert_eq!(copies.iter().filter(|(slot, _)| is_open(slot)).count(), 3);
+            // Two against three: nobody gets a place from the other one any more.
+            for ip in ["192.0.2.1", "127.0.0.1"] {
+                assert!(!admit(ip).1, "{ip}");
+            }
+            assert!(is_open(&leader) && is_open(&second));
+        }
+    }
+
+    /// That rule is for the connections of the same certificate only.
+    #[test]
+    fn no_other_certificate_makes_room_where_it_has_more() {
+        let limits = small();
+        let connections = Connections::default();
+        let admit = |ip: &str, holder| {
+            let slot = connections.admit(ip.parse().unwrap(), &limits);
+            let accepted = slot.place.prove(holder, &limits);
+            (slot, accepted)
+        };
+        let each: Vec<_> = (0..5)
+            .map(|i| admit("127.0.0.1", operator(&i.to_string())))
+            .collect();
+        assert!(each.iter().all(|(_, accepted)| *accepted));
+        assert!(!admit("192.0.2.1", operator("another")).1);
+        assert!(each.iter().all(|(slot, _)| is_open(slot)));
     }
 
     /// Others are not to blame for its limit.

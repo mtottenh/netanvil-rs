@@ -1334,8 +1334,11 @@ of another one, for which the service looks in this order:
 3. of the certificate with the most connections among those that are equal to the new
    client in this respect, if it has more than that client.
 
-So nobody can keep all others out with one certificate, and clients that only look at
-something never keep out those who control it.
+If none of them is there, one of the connections of the same certificate makes room, from the
+address with the most of them, if it has at least two more there than the address of the new
+client, so that no place goes back and forth. So nobody can keep all others out with one
+certificate, nobody can keep out the owner of a certificate with a copy of it from elsewhere,
+and clients that only look at something never keep out those who control it.
 
 At most 128 connections wait until they are accepted. More would let more clients in
 during a flood, but later: each would wait for as long as the service needs for all

@@ -212,6 +212,7 @@ impl Attempt {
             },
             status: self.status.get(),
             bytes_sent: self.bytes_sent.get(),
+            bytes_received: self.bytes_received.get(),
             response_size: self.bytes_received.get(),
             error,
             response_headers: None,

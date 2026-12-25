@@ -36,7 +36,7 @@ use crate::spec::{
     wrong_part, wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
 };
 use crate::stack::with_large_stack;
-use crate::types::{one_value_per_name, BodyForm, ResponseConfig};
+use crate::types::{BodyForm, HeaderForm, ResponseConfig};
 use crate::watchdog::Watch;
 
 /// Parsing cannot be interrupted, so it must not take long.
@@ -69,7 +69,7 @@ const MAX_PRINTED_LINES: u32 = 1000;
 /// - `on_response(result)` — receives the result of each request, with the body
 ///   as a string or blob
 /// - `response_config()` — returns `#{headers, body}`: what `on_response` needs.
-///   `body` can be `true` or `"bytes"`
+///   `headers` can be `true` or `"list"`, and `body` `true` or `"bytes"`
 ///
 /// These functions share the variables that the script declares outside of
 /// functions, which keep their values between calls. Other functions do not see
@@ -477,15 +477,23 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for RhaiGenerator<S> {
                     return Err(format!("{text} {}", body.len()).into());
                 }
             }
-            let headers = result.response_headers.as_deref();
-            let headers = headers.filter(|_| wanted.headers).map(one_value_per_name);
-            let headers = optional(headers, |headers| {
-                let pairs = headers.iter().map(|(name, value)| {
-                    let value = Dynamic::from(value.clone());
-                    (name.as_str().into(), value)
-                });
-                Dynamic::from_map(pairs.collect())
-            });
+            let headers = match (&result.response_headers, wanted.headers) {
+                (Some(headers), HeaderForm::ByName) => {
+                    let pairs = headers.iter().map(|(name, value)| {
+                        let value = Dynamic::from(value.clone());
+                        (name.as_str().into(), value)
+                    });
+                    Dynamic::from_map(pairs.collect())
+                }
+                (Some(headers), HeaderForm::List) => {
+                    let pairs = headers.iter().map(|(name, value)| {
+                        let pair = vec![name.clone().into(), value.clone().into()];
+                        Dynamic::from_array(pair)
+                    });
+                    Dynamic::from_array(pairs.collect())
+                }
+                (None, _) | (_, HeaderForm::None) => Dynamic::UNIT,
+            };
             let body = match (&result.response_body, wanted.body) {
                 (Some(body), BodyForm::Text) => String::from_utf8_lossy(body).into_owned().into(),
                 (Some(body), BodyForm::Bytes) => Dynamic::from_blob(body.to_vec()),

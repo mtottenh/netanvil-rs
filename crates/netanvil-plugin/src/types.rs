@@ -4,8 +4,6 @@
 //! fully serializable (no Instant fields). The plugin runtimes convert
 //! between these and the real types at the boundary.
 
-use std::borrow::Cow;
-
 use serde::{Deserialize, Serialize};
 
 use netanvil_types::Protocol;
@@ -139,10 +137,22 @@ impl RawContext {
 /// to the plugin boundary, avoiding work for data the plugin won't use.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ResponseConfig {
-    /// Whether to include response headers in the on_response callback.
-    pub headers: bool,
+    /// Whether to include response headers in the on_response callback, and how.
+    pub headers: HeaderForm,
     /// Whether to include response body in the on_response callback, and how.
     pub body: BodyForm,
+}
+
+/// What a plugin gets as the headers of a response.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HeaderForm {
+    #[default]
+    None,
+    /// A map from names to values. It has the last value of a header that came
+    /// several times.
+    ByName,
+    /// A list of all names and values.
+    List,
 }
 
 /// What a plugin gets as the body of a response.
@@ -161,29 +171,27 @@ impl ResponseConfig {
     /// headers enabled (most common need), body disabled (expensive).
     pub fn on_response_default() -> Self {
         Self {
-            headers: true,
+            headers: HeaderForm::ByName,
             body: BodyForm::None,
         }
     }
 
     /// Read what the `response_config()` of a script returned.
     ///
-    /// `body` can be a boolean or `"bytes"`. That makes a difference where
-    /// strings are text, which `strings_are_bytes` tells.
+    /// `headers` can be a boolean or `"list"`, and `body` a boolean or `"bytes"`.
+    /// The latter makes a difference where strings are text, which
+    /// `strings_are_bytes` tells.
     pub fn read(
         fields: &mut impl OutputFields,
         protocol: Protocol,
         strings_are_bytes: bool,
     ) -> Result<Self> {
-        let headers = fields.boolean("headers")?.unwrap_or(false);
-        // First as a string: a boolean is never one.
-        let is_wanted = match fields.string("body") {
-            Ok(Some(form)) if form == "bytes" => None,
-            Ok(Some(_)) => return Err(wrong_type("body", "a boolean or \"bytes\"")),
-            Ok(None) => Some(false),
-            Err(_) => Some(fields.boolean("body")?.unwrap_or(false)),
+        let headers = match boolean_or(fields, "headers", "list")? {
+            Some(false) => HeaderForm::None,
+            Some(true) => HeaderForm::ByName,
+            None => HeaderForm::List,
         };
-        let body = match is_wanted {
+        let body = match boolean_or(fields, "body", "bytes")? {
             Some(false) => BodyForm::None,
             Some(true) if !strings_are_bytes => BodyForm::Text,
             _ => BodyForm::Bytes,
@@ -199,25 +207,20 @@ impl ResponseConfig {
     }
 }
 
-/// Response headers for a script, whose table has room for one value per name.
-///
-/// The values of a header that came several times become one string, with a
-/// comma between them, as RFC 9110 (5.3) allows. Only cookies may not be joined
-/// like that, because commas are a part of them. They get a line break, which
-/// no value contains, so that a script can tell them apart.
-pub fn one_value_per_name(headers: &[(String, String)]) -> Cow<'_, [(String, String)]> {
-    // The values of one name follow each other. Most responses have only one.
-    let same_name = |a: &(String, String), b: &(String, String)| a.0 == b.0;
-    if !headers.windows(2).any(|two| same_name(&two[0], &two[1])) {
-        return headers.into();
+/// Read a field that is a boolean, or the string `form`: then this returns `None`.
+/// Without the field, it is `false`.
+fn boolean_or(
+    fields: &mut impl OutputFields,
+    key: &'static str,
+    form: &str,
+) -> Result<Option<bool>> {
+    // First as a string: a boolean is never one.
+    match fields.string(key) {
+        Ok(Some(value)) if value == form => Ok(None),
+        Ok(Some(_)) => Err(wrong_type(key, &format!("a boolean or \"{form}\""))),
+        Ok(None) => Ok(Some(false)),
+        Err(_) => Ok(Some(fields.boolean(key)?.unwrap_or(false))),
     }
-    let join = |same: &[(String, String)]| {
-        let name = same[0].0.clone();
-        let values: Vec<&str> = same.iter().map(|(_, value)| value.as_str()).collect();
-        let separator = if name == "set-cookie" { "\n" } else { ", " };
-        (name, values.join(separator))
-    };
-    headers.chunk_by(same_name).map(join).collect()
 }
 
 /// Fixed-layout result for zero-copy passing to WASM plugins.
@@ -285,46 +288,4 @@ pub struct ResponseVarData {
     pub headers: Vec<(String, String)>,
     #[serde(default)]
     pub body: Option<Vec<u8>>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn headers<const N: usize>(pairs: [(&str, &str); N]) -> Vec<(String, String)> {
-        let owned = |(name, value): (&str, &str)| (name.to_string(), value.to_string());
-        pairs.map(owned).to_vec()
-    }
-
-    #[test]
-    fn repeated_headers_become_one() {
-        let joined = one_value_per_name(&headers([
-            ("via", "a"),
-            ("set-cookie", "x=1; path=/"),
-            ("set-cookie", "y=1, 2"),
-            ("set-cookie", "x=3"),
-            ("vary", "origin"),
-            ("vary", "accept, cookie"),
-        ]))
-        .into_owned();
-        let expected = headers([
-            ("via", "a"),
-            ("set-cookie", "x=1; path=/\ny=1, 2\nx=3"),
-            ("vary", "origin, accept, cookie"),
-        ]);
-        assert_eq!(joined, expected);
-    }
-
-    /// Scripts get the headers of every response.
-    #[test]
-    fn nothing_is_copied_without_repeated_headers() {
-        for headers in [
-            headers([]),
-            headers([("via", "a")]),
-            headers([("via", "a"), ("vary", "a"), ("set-cookie", "a")]),
-        ] {
-            let same = one_value_per_name(&headers);
-            assert!(matches!(same, Cow::Borrowed(same) if same == headers));
-        }
-    }
 }

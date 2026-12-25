@@ -1306,28 +1306,42 @@ function init(targets)         -- called once with target URLs
 function generate(ctx)         -- called per request, must return spec table
 function update_targets(new)   -- called when targets change mid-test
 function on_response(result)   -- called with the result of each request
-function response_config()     -- returns { headers = bool, body = bool or "bytes" }: what on_response needs
+function response_config()     -- returns { headers = bool or "list", body = bool or "bytes" }: what on_response needs
 ```
 
 **result fields** of `on_response`: `request_id`, `status` (nil without a
 response), `latency_ms`, `bytes_sent`, `response_size`, `error` (nil or a
-message), `headers` (a table by name, with names in lower case) and `body`. The
-last two are there if `response_config` asks for them; without that function,
-the headers are. What they are depends on the [protocol](#responses-of-each-protocol).
+message), `headers` and `body`. The last two are there if `response_config` asks
+for them; without that function, the headers are. What they are depends on the
+[protocol](#responses-of-each-protocol).
 
-If a header comes several times, its values are in one string, in their order and
-with `", "` between them. For `set-cookie`, whose values contain commas, it is a line
-break instead. So a search in the string finds a cookie in whichever header it was.
-This script sends back all cookies that it has got:
+`headers` has one of two forms, in all the languages. Names are in lower case.
+
+- `headers = true`, or no `response_config`: a map from names to values, such as
+  `{ ["set-cookie"] = "b=2" }`. Of a header that comes several times, it has only the
+  last value.
+- `headers = "list"`: a list of pairs with all headers, such as
+  `{ { "set-cookie", "a=1" }, { "set-cookie", "b=2" } }`. In Rhai and JavaScript, that
+  is `headers: "list"` and `[["set-cookie", "a=1"], ["set-cookie", "b=2"]]`. The values
+  of one name follow each other, in the order in which they came.
+
+Without a response, `headers` is nil in Lua, `()` in Rhai and empty in JavaScript.
+
+A script that keeps cookies needs the list. This one sends back all that it has got:
 
 ```lua
 local cookies = {}
 
+function response_config()
+    return { headers = "list" }
+end
+
 function on_response(result)
-    local received = result.headers and result.headers["set-cookie"] or ""
-    for cookie in received:gmatch("[^\n]+") do
-        local name, value = cookie:match("^([^=;]+)=([^;]*)")
-        if name then cookies[name] = value end
+    for _, header in ipairs(result.headers or {}) do
+        if header[1] == "set-cookie" then
+            local name, value = header[2]:match("^([^=;]+)=([^;]*)")
+            if name then cookies[name] = value end
+        end
     end
 end
 

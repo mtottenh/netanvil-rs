@@ -826,36 +826,60 @@ fn responses_arrive_as_the_script_asked() {
 
 /// The same as in the other languages.
 #[test]
-fn all_values_of_a_header_arrive() {
-    let script = "
-        local seen = {}
-        function on_response(r)
-            for cookie in r.headers['set-cookie']:gmatch('[^\\n]+') do
-                table.insert(seen, cookie)
+fn headers_arrive_by_name_or_as_a_list() {
+    let load = |config: &str| {
+        let script = format!(
+            "local seen
+            local function text(value)
+                if type(value) ~= 'table' then return tostring(value) end
+                local parts = {{}}
+                for k, v in pairs(value) do table.insert(parts, k .. ': ' .. text(v)) end
+                table.sort(parts)
+                return '{{' .. table.concat(parts, ', ') .. '}}'
             end
-            table.insert(seen, r.headers.vary)
-            table.insert(seen, r.headers.server)
-        end
-        function generate()
-            return { method = 'GET', url = 'http://t/' .. table.concat(seen, '|') }
-        end";
-    let mut generator = load(script).unwrap();
-    let header = |(name, value): (&str, &str)| (name.to_string(), value.to_string());
-    let headers = [
-        ("set-cookie", "a=1; expires=Thu, 01 Jan 2026 00:00:00 GMT"),
-        ("set-cookie", "b=2"),
-        ("server", "s"),
-        ("vary", "origin"),
-        ("vary", "accept, cookie"),
-    ];
-    generator.on_response(&ExecutionResult {
-        response_headers: Some(headers.map(header).to_vec()),
-        ..response()
-    });
-    assert_eq!(
-        url(&mut generator).unwrap(),
-        "a=1; expires=Thu, 01 Jan 2026 00:00:00 GMT|b=2|origin, accept, cookie|s"
-    );
+            function on_response(r) seen = text(r.headers) end
+            function generate() return {{ url = 'http://t/' .. seen }} end
+            {config}"
+        );
+        load_with(&script, PATIENT)
+    };
+    let last = "{set-cookie: b=2, via: c}";
+    let all = "{1: {1: set-cookie, 2: a=1}, 2: {1: set-cookie, 2: b=2}, 3: {1: via, 2: c}}";
+    for (config, expected) in [
+        ("", last),
+        (
+            "function response_config() return { headers = true } end",
+            last,
+        ),
+        (
+            "function response_config() return { headers = 'list' } end",
+            all,
+        ),
+    ] {
+        let mut generator = load(config).unwrap();
+        let headers = pairs(&[("set-cookie", "a=1"), ("set-cookie", "b=2"), ("via", "c")]);
+        for (response_headers, expected) in [(Some(headers), expected), (None, "nil")] {
+            generator.on_response(&ExecutionResult {
+                response_headers,
+                ..response()
+            });
+            assert_eq!(url(&mut generator).unwrap(), expected, "{config}");
+        }
+    }
+    for (config, expected) in [
+        (
+            "{ headers = 'map' }",
+            "'headers' must be a boolean or \"list\"",
+        ),
+        (
+            "{ header = true, headers = true, body = true }",
+            "unknown field 'header'; the fields are headers, body",
+        ),
+    ] {
+        let config = format!("function response_config() return {config} end");
+        let error = load(&config).err().unwrap().to_string();
+        assert!(error.contains(expected), "{config}: {error}");
+    }
 }
 
 /// The functions that the sandbox replaces work like the originals.

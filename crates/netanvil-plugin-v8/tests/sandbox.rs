@@ -590,29 +590,47 @@ fn dns_responses_are_not_text() {
 
 /// The same as in the other languages.
 #[test]
-fn all_values_of_a_header_arrive() {
-    let script = "
-        let seen = [];
-        function on_response(r) {
-            seen = [...r.headers['set-cookie'].split('\\n'), r.headers.vary, r.headers.server];
+fn headers_arrive_by_name_or_as_a_list() {
+    let load = |config: &str| {
+        let script = format!(
+            "let seen;
+            function on_response(r) {{ seen = JSON.stringify(r.headers); }}
+            const generate = () => ({{ url: 'http://t/' + seen }});
+            {config}"
+        );
+        load_with(&script, PATIENT)
+    };
+    let last = r#"{"set-cookie":"b=2","via":"c"}"#;
+    let all = r#"[["set-cookie","a=1"],["set-cookie","b=2"],["via","c"]]"#;
+    for (config, expected, none) in [
+        ("", last, "{}"),
+        (
+            "const response_config = () => ({ headers: true });",
+            last,
+            "{}",
+        ),
+        (
+            "const response_config = () => ({ headers: 'list' });",
+            all,
+            "[]",
+        ),
+    ] {
+        let mut generator = load(config).unwrap();
+        let header = |(name, value): (&str, &str)| (name.to_string(), value.to_string());
+        let headers = [("set-cookie", "a=1"), ("set-cookie", "b=2"), ("via", "c")].map(header);
+        for (response_headers, expected) in [(Some(headers.to_vec()), expected), (None, none)] {
+            generator.on_response(&ExecutionResult {
+                response_headers,
+                ..response()
+            });
+            assert_eq!(url(&mut generator).unwrap(), expected, "{config}");
         }
-        const generate = () => ({ method: 'GET', url: 'http://t/' + seen.join('|') });";
-    let mut generator = load(script).unwrap();
-    let header = |(name, value): (&str, &str)| (name.to_string(), value.to_string());
-    let headers = [
-        ("set-cookie", "a=1; expires=Thu, 01 Jan 2026 00:00:00 GMT"),
-        ("set-cookie", "b=2"),
-        ("server", "s"),
-        ("vary", "origin"),
-        ("vary", "accept, cookie"),
-    ];
-    generator.on_response(&ExecutionResult {
-        response_headers: Some(headers.map(header).to_vec()),
-        ..response()
-    });
-    assert_eq!(
-        url(&mut generator).unwrap(),
-        "a=1; expires=Thu, 01 Jan 2026 00:00:00 GMT|b=2|origin, accept, cookie|s"
+    }
+    let error = load("const response_config = () => ({ headers: 'map' });");
+    let error = error.err().unwrap().to_string();
+    assert!(
+        error.contains("'headers' must be a boolean or \"list\""),
+        "{error}"
     );
 }
 

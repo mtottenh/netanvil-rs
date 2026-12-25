@@ -182,8 +182,7 @@ fn only_the_named_headers_are_captured() {
     assert_eq!(result.response_size, 1);
 }
 
-/// What scripts get relies on this. They have one value per name, so values that
-/// follow each other are joined.
+/// Plugins get them in this order, or only the last value of each name.
 #[test]
 fn values_of_a_header_are_captured_together() {
     let server = canned(

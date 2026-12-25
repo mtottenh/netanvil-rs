@@ -505,35 +505,39 @@ fn new_targets_are_taken_if_the_script_can_see_them() {
 
 /// The same as in the other languages.
 #[test]
-fn all_values_of_a_header_arrive() {
-    let script = r#"
-        let seen = [];
-        fn on_response(r) {
-            seen = r.headers["set-cookie"].split("\n");
-            seen.push(r.headers["vary"]);
-            seen.push(r.headers["server"]);
+fn headers_arrive_by_name_or_as_a_list() {
+    let load = |config: &str| {
+        let script = format!(
+            "let seen;
+            fn on_response(r) {{ seen = r.headers.to_debug(); }}
+            fn generate(ctx) {{ #{{ url: \"http://t/\" + seen }} }}
+            {config}"
+        );
+        load_with(&script, PATIENT)
+    };
+    let last = r#"#{"set-cookie": "b=2", "via": "c"}"#;
+    let all = r#"[["set-cookie", "a=1"], ["set-cookie", "b=2"], ["via", "c"]]"#;
+    for (config, expected) in [
+        ("", last),
+        ("fn response_config() { #{ headers: true } }", last),
+        (r#"fn response_config() { #{ headers: "list" } }"#, all),
+    ] {
+        let mut generator = load(config).unwrap();
+        let header = |(name, value): (&str, &str)| (name.to_string(), value.to_string());
+        let headers = [("set-cookie", "a=1"), ("set-cookie", "b=2"), ("via", "c")].map(header);
+        for (response_headers, expected) in [(Some(headers.to_vec()), expected), (None, "()")] {
+            generator.on_response(&ExecutionResult {
+                response_headers,
+                ..response(Vec::new())
+            });
+            assert_eq!(url(&mut generator).unwrap(), expected, "{config}");
         }
-        fn generate(ctx) {
-            let text = "";
-            for s in seen { text += (if text == "" { "" } else { "|" }) + s; }
-            #{ url: "http://t/" + text }
-        }"#;
-    let mut generator = load_with(script, PATIENT).unwrap();
-    let header = |(name, value): (&str, &str)| (name.to_string(), value.to_string());
-    let headers = [
-        ("set-cookie", "a=1; expires=Thu, 01 Jan 2026 00:00:00 GMT"),
-        ("set-cookie", "b=2"),
-        ("server", "s"),
-        ("vary", "origin"),
-        ("vary", "accept, cookie"),
-    ];
-    generator.on_response(&ExecutionResult {
-        response_headers: Some(headers.map(header).to_vec()),
-        ..response(Vec::new())
-    });
-    assert_eq!(
-        url(&mut generator).unwrap(),
-        "a=1; expires=Thu, 01 Jan 2026 00:00:00 GMT|b=2|origin, accept, cookie|s"
+    }
+    let error = load(r#"fn response_config() { #{ headers: "map" } }"#);
+    let error = error.err().unwrap().to_string();
+    assert!(
+        error.contains(r#"'headers' must be a boolean or "list""#),
+        "{error}"
     );
 }
 

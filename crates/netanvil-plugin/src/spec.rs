@@ -123,6 +123,9 @@ fn required(fields: &mut impl OutputFields, key: &'static str) -> Result<String>
 
 /// The error for a field that nothing reads. `known` are those that are read.
 pub fn unknown_field(name: impl std::fmt::Display, known: &[&str]) -> PluginError {
+    // One that can be of two types is read twice.
+    let mut known = known.to_vec();
+    known.dedup();
     PluginError::InvalidResponse(format!(
         "unknown field '{name}'; the fields are {}",
         known.join(", ")

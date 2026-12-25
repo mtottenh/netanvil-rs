@@ -40,7 +40,8 @@ use crate::compile_cost::check_compile_cost;
 use crate::error::{PluginError, Result};
 use crate::spec::{PluginSetup, PluginSpec, SpecBuilder};
 use crate::types::{
-    BodyForm, RawContext, RawResult, ResponseConfig, ResponseVarData, RAW_RESULT_HAS_VAR_DATA,
+    BodyForm, HeaderForm, RawContext, RawResult, ResponseConfig, ResponseVarData,
+    RAW_RESULT_HAS_VAR_DATA,
 };
 use crate::wasi;
 use crate::watchdog::{Expired, Watch};
@@ -241,10 +242,11 @@ fn encode_response(
     // Fixed fields: 40-byte repr(C) struct, zero serialization.
     let mut raw = RawResult::from_execution_result(result);
 
+    let wants_headers = wanted.headers != HeaderForm::None;
     let wants_body = wanted.body != BodyForm::None;
     // Variable data: only include what response_config() requested.
     let needs_var = result.error.is_some()
-        || (wanted.headers && result.response_headers.is_some())
+        || (wants_headers && result.response_headers.is_some())
         || (wants_body && result.response_body.is_some());
     if !needs_var {
         // Common fast path: just the 40-byte fixed struct, no variable data.
@@ -254,7 +256,7 @@ fn encode_response(
 
     raw.flags |= RAW_RESULT_HAS_VAR_DATA;
     buf.extend_from_slice(raw.as_bytes());
-    let headers = result.response_headers.as_ref().filter(|_| wanted.headers);
+    let headers = result.response_headers.as_ref().filter(|_| wants_headers);
     let body = result.response_body.as_ref().filter(|_| wants_body);
     let var_data = ResponseVarData {
         error: result.error.as_ref().map(|e| e.to_string()),
@@ -335,7 +337,10 @@ impl Guest {
                     .call(&mut store, ())
                     .map_err(|e| trap("response_config()", e))?;
                 ResponseConfig {
-                    headers: flags & 0x01 != 0,
+                    headers: match flags & 0x01 {
+                        0 => HeaderForm::None,
+                        _ => HeaderForm::List,
+                    },
                     body: match flags & 0x02 {
                         0 => BodyForm::None,
                         _ => BodyForm::Bytes,
@@ -604,18 +609,19 @@ mod tests {
             response_body: Some(b"body"[..].into()),
         };
         let mut input = Vec::new();
-        for headers in [false, true] {
+        for headers in [HeaderForm::None, HeaderForm::List] {
             for body in [BodyForm::None, BodyForm::Bytes] {
                 encode_response(&result, ResponseConfig { headers, body }, &mut input).unwrap();
                 let (_, data) = input.split_at(40);
+                let wants_headers = headers == HeaderForm::List;
                 let wants_body = body == BodyForm::Bytes;
-                if !headers && !wants_body {
+                if !wants_headers && !wants_body {
                     assert!(data.is_empty());
                     continue;
                 }
                 type Data = (Option<String>, Vec<(String, String)>, Option<Vec<u8>>);
                 let (error, all, bytes): Data = postcard::from_bytes(data).unwrap();
-                assert_eq!((error, all.len()), (None, usize::from(headers)));
+                assert_eq!((error, all.len()), (None, usize::from(wants_headers)));
                 assert_eq!(bytes.is_some(), wants_body);
             }
         }

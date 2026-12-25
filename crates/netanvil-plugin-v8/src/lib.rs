@@ -14,7 +14,8 @@
 //! Optionally:
 //! - `init(targets)` — called once at startup with the target URL array
 //! - `on_response(result)` — called with each completed request result
-//! - `response_config()` — returns `{headers, body}` flags for on_response data
+//! - `response_config()` — returns `{headers, body}`: what on_response needs.
+//!   `headers` can be `true` or `"list"`, and `body` `true` or `"bytes"`
 //! - `update_targets(targets)` — called to update targets mid-test
 //!
 //! Every generator has its own isolate, so that its memory can be limited and
@@ -27,7 +28,7 @@ use netanvil_plugin::error::{PluginError, Result};
 use netanvil_plugin::spec::{
     wrong_part, wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
 };
-use netanvil_plugin::types::{one_value_per_name, BodyForm, ResponseConfig};
+use netanvil_plugin::types::{BodyForm, HeaderForm, ResponseConfig};
 use netanvil_types::{PluginLimits, Protocol};
 
 use crate::engine::{call, string, Cache, Engine, Functions, Scope, BUFFERS_IN_MEMORY};
@@ -228,16 +229,25 @@ fn response_args<'s>(
         Some(error) => string(scope, &error.to_string())?.into(),
         None => null,
     };
-    let headers = if wanted.headers {
-        let (mut names, mut values) = (Vec::new(), Vec::<v8::Local<v8::Value>>::new());
-        let headers = result.response_headers.as_deref().unwrap_or_default();
-        for (name, value) in one_value_per_name(headers).iter() {
-            names.push(string(scope, name)?.into());
-            values.push(string(scope, value)?.into());
+    let headers = result.response_headers.iter().flatten();
+    let headers = match wanted.headers {
+        HeaderForm::None => undefined,
+        HeaderForm::ByName => {
+            let (mut names, mut values) = (Vec::new(), Vec::<v8::Local<v8::Value>>::new());
+            for (name, value) in headers {
+                names.push(string(scope, name)?.into());
+                values.push(string(scope, value)?.into());
+            }
+            v8::Object::with_prototype_and_properties(scope, null, &names, &values).into()
         }
-        v8::Object::with_prototype_and_properties(scope, null, &names, &values).into()
-    } else {
-        undefined
+        HeaderForm::List => {
+            let mut pairs = Vec::<v8::Local<v8::Value>>::new();
+            for (name, value) in headers {
+                let pair = [string(scope, name)?.into(), string(scope, value)?.into()];
+                pairs.push(v8::Array::new_with_elements(scope, &pair).into());
+            }
+            v8::Array::new_with_elements(scope, &pairs).into()
+        }
     };
     let body = match (&result.response_body, wanted.body) {
         (_, BodyForm::None) => undefined,
@@ -676,7 +686,7 @@ mod tests {
         let gen = V8Generator::<netanvil_types::HttpRequestSpec>::new(script, &[]).unwrap();
         assert!(gen.wants_responses());
         let wanted = gen.responses.unwrap();
-        assert!(!wanted.headers && wanted.body == BodyForm::Text);
+        assert!(wanted.headers == HeaderForm::None && wanted.body == BodyForm::Text);
         assert!(gen.wants_response_bodies());
     }
 

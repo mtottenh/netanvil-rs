@@ -23,7 +23,7 @@ use netanvil_plugin::hybrid::{GeneratorConfig, WeightedPattern};
 use netanvil_plugin::spec::{
     wrong_part, wrong_type, Asked, Budget, OutputFields, PluginSetup, PluginSpec, SpecBuilder,
 };
-use netanvil_plugin::types::{one_value_per_name, BodyForm, ResponseConfig};
+use netanvil_plugin::types::{BodyForm, HeaderForm, ResponseConfig};
 use netanvil_types::{PluginLimits, Protocol};
 
 use crate::sandbox::{lua_error, Sandbox};
@@ -39,7 +39,8 @@ use crate::sandbox::{lua_error, Sandbox};
 /// - `init(targets)` — called once with the target URL list
 /// - `update_targets(targets)` — called to update targets mid-test
 /// - `on_response(result)` — receives the result of each request
-/// - `response_config()` — returns `{headers, body}`: what `on_response` needs
+/// - `response_config()` — returns `{headers, body}`: what `on_response` needs.
+///   `headers` can be `true` or `"list"`
 pub struct LuaJitGenerator<S: PluginSpec> {
     sandbox: Sandbox,
     /// What response data the plugin needs. `None` without `on_response`.
@@ -140,12 +141,15 @@ impl<S: PluginSpec> netanvil_types::RequestGenerator for LuaJitGenerator<S> {
             return;
         };
         let call = |lua: &Lua| {
-            let headers = result.response_headers.as_deref();
-            let headers = headers
-                .filter(|_| wanted.headers)
-                .map(one_value_per_name)
-                .map(|h| lua.create_table_from(h.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
-                .transpose()?;
+            let headers = result.response_headers.as_ref();
+            let headers = headers.map(|h| h.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            let headers = match (headers, wanted.headers) {
+                (None, _) | (_, HeaderForm::None) => None,
+                (Some(pairs), HeaderForm::ByName) => Some(lua.create_table_from(pairs)?),
+                (Some(pairs), HeaderForm::List) => {
+                    Some(lua.create_sequence_from(pairs.map(|(k, v)| [k, v]))?)
+                }
+            };
             let body = result
                 .response_body
                 .as_ref()

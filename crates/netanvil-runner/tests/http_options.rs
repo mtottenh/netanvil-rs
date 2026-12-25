@@ -67,8 +67,7 @@ fn results(config: TestConfig) -> Vec<ExecutionResult> {
     all
 }
 
-const RESPONSE: &str = "HTTP/1.1 200 OK\r\nX-Load: 42.5\r\nX-Cache: HIT\r\n\
-                        Set-Cookie: a=1\r\nX-Other: 1\r\nSet-Cookie: b=2\r\n\
+const RESPONSE: &str = "HTTP/1.1 200 OK\r\nX-Load: 42.5\r\nX-Cache: HIT\r\nX-Other: 1\r\n\
                         Content-MD5: 5d41402abc4b2a76b9719d911017c592\r\n\
                         Content-Length: 5\r\n\r\nhello";
 
@@ -127,8 +126,7 @@ fn plugins_receive_the_whole_response() {
         function response_config() return {{ headers = true, body = true }} end
         function on_response(r)
             if r.body == 'hello' then
-                local cookies = r.headers['set-cookie']:gsub('\\n', '-')
-                seen = r.status .. '-' .. r.headers['x-cache'] .. '-' .. cookies .. '-' .. r.body
+                seen = r.status .. '-' .. r.headers['x-cache'] .. '-' .. r.body
             end
         end",
         server.addr
@@ -143,7 +141,42 @@ fn plugins_receive_the_whole_response() {
         ..config("")
     };
     run(config, Hooks::default()).unwrap();
-    assert_eq!(server.distinct(), ["GET /200-HIT-a=1-b=2-hello HTTP/1.1"]);
+    assert_eq!(server.distinct(), ["GET /200-HIT-hello HTTP/1.1"]);
+}
+
+#[test]
+fn plugins_can_get_all_values_of_a_header() {
+    let server = recording::http();
+    let target = canned(
+        "HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nX-Other: 1\r\nSet-Cookie: b=2\r\n\
+         Content-Length: 0\r\n\r\n",
+    );
+    let script = format!(
+        "local seen
+        function generate(ctx)
+            return {{ url = seen and 'http://{}/' .. seen or '{target}' }}
+        end
+        function response_config() return {{ headers = 'list' }} end
+        function on_response(r)
+            local cookies = {{}}
+            for _, header in ipairs(r.headers) do
+                if header[1] == 'set-cookie' then table.insert(cookies, header[2]) end
+            end
+            seen = seen or table.concat(cookies, '-')
+        end",
+        server.addr
+    );
+    let config = TestConfig {
+        targets: vec![],
+        plugin: Some(PluginConfig {
+            plugin_type: PluginType::Lua,
+            source: script.into(),
+            limits: Default::default(),
+        }),
+        ..config("")
+    };
+    run(config, Hooks::default()).unwrap();
+    assert_eq!(server.distinct(), ["GET /a=1-b=2 HTTP/1.1"]);
 }
 
 #[test]

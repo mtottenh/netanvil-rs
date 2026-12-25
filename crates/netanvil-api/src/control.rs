@@ -212,7 +212,8 @@ async fn get_controller<C: Controls>(State(controls): State<C>) -> Answer<Contro
 #[utoipa::path(put, path = "/controller",
     request_body = UpdateControllerRequest,
     responses(
-        (status = 200, description = "Controller update response"),
+        (status = 200, body = Object, description = "What was changed, with the names of the action. For example that of a constant rate",
+         example = json!({"ok": true, "previous_rps": 100.0, "new_rps": 200.0})),
         (status = 400, body = ApiResponse),
         (status = 409, body = ApiResponse),
         (status = 500, body = ApiResponse),

@@ -11,8 +11,10 @@ use axum::routing::{get, on, MethodFilter, MethodRouter};
 use axum::{Json, Router};
 use tower::Layer;
 use utoipa::openapi::path::{Operation, PathItem};
-use utoipa::openapi::{Info, OpenApi, Paths};
-use utoipa_scalar::Scalar;
+use utoipa::openapi::{
+    ContentBuilder, Info, OpenApi, Paths, Ref, RefOr, Response, ResponseBuilder,
+};
+use utoipa::{PartialSchema, ToSchema};
 
 use crate::answer::{ApiResponse, Refused};
 use crate::guard::{absent, admit, require, sandbox, Guard};
@@ -137,6 +139,17 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
             Some(text) => format!("{text}\n\n{needed}"),
             None => needed,
         });
+        // See `Path` and `Query`.
+        if operation.parameters.is_some() {
+            let wrong = "What is wrong with the request";
+            let responses = &mut operation.responses.responses;
+            let refusal = || RefOr::T(refusal(wrong));
+            responses.entry("400".into()).or_insert_with(refusal);
+            let mut schemas = vec![(ApiResponse::name().into(), ApiResponse::schema())];
+            ApiResponse::schemas(&mut schemas);
+            let components = documentation.components.get_or_insert_default();
+            components.schemas.extend(schemas);
+        }
         let filter = MethodFilter::try_from(method.clone()).expect("a usual method");
         self.documentation.merge(documentation);
         self.push(method, path, permission, on(filter, handler))
@@ -155,10 +168,11 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         self.documentation.info.description = Some(
             "Clients need a certificate, which says what they may do. A request that is \
              refused is answered with `{\"ok\": false, \"error\": \"...\"}` and a status that \
-             fits: 403 if the client may not do this, 413 if the body is too large."
+             fits: 400 if the path, the query or the body is wrong, 403 if the client may \
+             not do this, 413 if the body is too large."
                 .into(),
         );
-        let html = Scalar::new(self.documentation.clone()).to_html();
+        let html = page(title, &self.documentation);
         let show = move || std::future::ready(Html(html.clone()));
         let page = get(show).layer(from_fn(sandbox));
         self.push(Method::GET, DOCS.into(), permission, page)
@@ -219,6 +233,16 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     }
 }
 
+/// Shows the documentation in a browser.
+pub(crate) fn page(title: &str, documentation: &OpenApi) -> String {
+    let json = serde_json::to_string(documentation).expect("maps with text as keys");
+    // Nothing in a text may end the element that it is in.
+    let json = json.replace('<', "\\u003c");
+    include_str!("docs.html")
+        .replace("$title", title)
+        .replace("$documentation", &json)
+}
+
 /// The only one of a path, and its method.
 fn operation(item: &mut PathItem) -> (Method, &mut Operation) {
     let all = [
@@ -234,6 +258,15 @@ fn operation(item: &mut PathItem) -> (Method, &mut Operation) {
     let first = documented.next().expect("a usual method");
     assert!(documented.next().is_none(), "one method for each handler");
     first
+}
+
+/// An answer of [`Refused`].
+fn refusal(description: &str) -> Response {
+    let body = ContentBuilder::new().schema(Some(Ref::from_schema_name(ApiResponse::name())));
+    ResponseBuilder::new()
+        .description(description)
+        .content("application/json", body.build())
+        .build()
 }
 
 /// Always `ok`. Probes have no certificate: there is a port of its own for them.

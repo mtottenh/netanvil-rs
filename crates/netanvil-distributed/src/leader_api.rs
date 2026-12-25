@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{FromRef, Path, Query, Request, State};
+use axum::extract::{FromRef, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -17,8 +17,8 @@ use netanvil_proto::{
     HoldResponse, PushSignalRequest, ReleaseResponse, UpdateControllerRequest, UpdateRateRequest,
 };
 use netanvil_serve::{
-    route, timestamp, About, ApiResponse, Caller, JsonBody, Permission, Refused, Route, Routes,
-    Service,
+    route, timestamp, About, ApiResponse, Caller, JsonBody, Path, Permission, Query, Refused,
+    Route, Routes, Service,
 };
 use netanvil_types::old_format::explain_test;
 use netanvil_types::{ControllerView, TestConfig, HIDDEN};
@@ -241,8 +241,9 @@ async fn get_test(
     }
 
     let mut resp = serde_json::to_value(&info).unwrap_or_default();
-    if let Some(p) = progress {
-        resp["progress"] = live_metrics(&p);
+    if let Some(progress) = progress {
+        let numbers = LiveMetrics::from(&progress);
+        resp["progress"] = serde_json::to_value(numbers).unwrap_or_default();
     }
 
     if let Some(entry) = state.queue.get_entry(&id) {
@@ -288,48 +289,78 @@ async fn get_result(
     })))
 }
 
-/// Latencies are those of the latest window, `null` if nothing completed in it.
-fn live_metrics(p: &DistributedProgressUpdate) -> Value {
-    let ms = |ns: Option<u64>| ns.map(|ns| ns as f64 / 1e6);
-    let mbps = |bytes: Option<f64>| bytes.map(|bytes| bytes * 8.0 / 1e6);
-    let w = &p.window;
-    json!({
-        "elapsed_secs": p.elapsed.as_secs_f64(),
-        "remaining_secs": p.remaining.as_secs_f64(),
-        "target_rps": p.target_rps,
-        "current_rps": w.request_rate,
-        "total_requests": p.counts.requests,
-        "total_errors": p.counts.errors,
-        "timeouts": p.counts.timeouts,
-        "rejected": p.counts.rejected,
-        "not_connected": p.counts.not_connected,
-        "broken": p.counts.broken(),
-        "client_errors": p.counts.client_errors,
-        "generator_errors": p.counts.generator_errors,
-        "in_flight_drops": p.counts.in_flight_drops,
-        "active_nodes": p.active_nodes,
-        "latency_p50_ms": ms(w.latency_p50_ns),
-        "latency_p90_ms": ms(w.latency_p90_ns),
-        "latency_p99_ms": ms(w.latency_p99_ns),
-        "service_time_p99_ms": ms(w.service_time_p99_ns),
-        "throughput_send_mbps": mbps(w.throughput_send_bps),
-        "throughput_recv_mbps": mbps(w.throughput_recv_bps),
-    })
+/// The latest numbers of a running test. Those of requests are since the end of the
+/// warmup, rates and latencies of the latest window.
+#[derive(Serialize, ToSchema)]
+struct LiveMetrics {
+    elapsed_secs: f64,
+    remaining_secs: f64,
+    target_rps: f64,
+    /// Completed requests per second.
+    current_rps: f64,
+    total_requests: u64,
+    total_errors: u64,
+    timeouts: u64,
+    rejected: u64,
+    not_connected: u64,
+    broken: u64,
+    client_errors: u64,
+    generator_errors: u64,
+    in_flight_drops: u64,
+    /// Agents that generate load.
+    active_nodes: usize,
+    /// `null` if nothing completed in the window. So are the others.
+    latency_p50_ms: Option<f64>,
+    latency_p90_ms: Option<f64>,
+    latency_p99_ms: Option<f64>,
+    service_time_p99_ms: Option<f64>,
+    throughput_send_mbps: Option<f64>,
+    throughput_recv_mbps: Option<f64>,
+}
+
+impl From<&DistributedProgressUpdate> for LiveMetrics {
+    fn from(p: &DistributedProgressUpdate) -> Self {
+        let ms = |ns: Option<u64>| ns.map(|ns| ns as f64 / 1e6);
+        let mbps = |bytes: Option<f64>| bytes.map(|bytes| bytes * 8.0 / 1e6);
+        let w = &p.window;
+        Self {
+            elapsed_secs: p.elapsed.as_secs_f64(),
+            remaining_secs: p.remaining.as_secs_f64(),
+            target_rps: p.target_rps,
+            current_rps: w.request_rate,
+            total_requests: p.counts.requests,
+            total_errors: p.counts.errors,
+            timeouts: p.counts.timeouts,
+            rejected: p.counts.rejected,
+            not_connected: p.counts.not_connected,
+            broken: p.counts.broken(),
+            client_errors: p.counts.client_errors,
+            generator_errors: p.counts.generator_errors,
+            in_flight_drops: p.counts.in_flight_drops,
+            active_nodes: p.active_nodes,
+            latency_p50_ms: ms(w.latency_p50_ns),
+            latency_p90_ms: ms(w.latency_p90_ns),
+            latency_p99_ms: ms(w.latency_p99_ns),
+            service_time_p99_ms: ms(w.service_time_p99_ns),
+            throughput_send_mbps: mbps(w.throughput_send_bps),
+            throughput_recv_mbps: mbps(w.throughput_recv_bps),
+        }
+    }
 }
 
 /// The latest numbers of a running test.
 #[utoipa::path(get, path = "/tests/{id}/metrics",
     responses(
-        (status = 200, body = Object),
+        (status = 200, body = LiveMetrics),
         (status = 404, body = ApiResponse, description = "The test is not running, or there are no numbers yet"),
     ),
     tag = "tests")]
 async fn get_metrics(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
-) -> Answer<Value> {
+) -> Answer<LiveMetrics> {
     match state.queue.get_progress(&TestId(id)) {
-        Some(p) => Ok(Json(live_metrics(&p))),
+        Some(progress) => Ok(Json(LiveMetrics::from(&progress))),
         None => Err(Refused::not_found(
             "no live metrics (test not running or wrong id)",
         )),
@@ -425,7 +456,8 @@ async fn get_controller(
 #[utoipa::path(put, path = "/tests/{id}/controller",
     request_body = UpdateControllerRequest,
     responses(
-        (status = 200, body = Object),
+        (status = 200, body = Object, description = "What was changed, with the names of the action. For example that of a constant rate",
+         example = json!({"ok": true, "previous_rps": 100.0, "new_rps": 200.0})),
         (status = 400, body = ApiResponse, description = "What is wrong with the request"),
         (status = 404, body = ApiResponse, description = "There is no such test"),
         (status = 409, body = ApiResponse, description = "It is not running, or generates no more load"),

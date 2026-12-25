@@ -152,7 +152,8 @@ them are but *POST /stop*. In addition, there are:
 - *POST /test/start* -- start a test. The body is described in
   *netanvil-cli-leader-server*(1). The answer comes when the test runs.
 - *GET /test/result* -- the result of the last test.
-- *GET /docs* -- a page for the browser about all endpoints, with every field.
+- *GET /docs* -- a page for the browser about all endpoints, with the fields of most
+  bodies and answers.
 - *POST /cluster/prepare*, *POST /cluster/start*, *POST /cluster/rate*,
   *POST /cluster/report*, *POST /cluster/stop*, *POST /cluster/result* -- the commands
   of a leader. They can change with every release.

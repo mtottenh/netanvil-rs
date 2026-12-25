@@ -18,13 +18,14 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, Stream
 use serde_json::json;
 use tokio::sync::Notify;
 use tower::ServiceExt;
+use utoipa::openapi::{Info, OpenApi, Paths};
 
 use crate::access::Rules;
 use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{
-    route, About, Access, Audit, Caller, Kind, Permission, Port, Route, Routes, Service,
-    MAX_BODY_BYTES,
+    route, About, Access, ApiResponse, Audit, Caller, Kind, Path, Permission, Port, Query, Route,
+    Routes, Service, MAX_BODY_BYTES,
 };
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -712,6 +713,42 @@ fn a_request_names_one_host() {
     assert!(missing.contains(" 400 "), "{missing}");
 }
 
+/// Also by what axum does before a handler, whose own errors are plain text.
+#[test]
+fn a_wrong_address_is_refused_like_everything_else() {
+    #[derive(serde::Deserialize, utoipa::IntoParams)]
+    struct Limit {
+        limit: Option<usize>,
+    }
+    #[utoipa::path(get, path = "/of/{id}", params(Limit), responses((status = 200)))]
+    async fn list(Path(id): Path<String>, Query(q): Query<Limit>) -> String {
+        format!("{} of {id}", q.limit.unwrap_or(0))
+    }
+    let routes = Routes::default().add(Permission::ReadTests, route!(list));
+    let documentation = serde_json::to_value(routes.documentation()).unwrap();
+    let operation = &documentation["paths"]["/of/{id}"]["get"];
+    let schema = &operation["responses"]["400"]["content"]["application/json"]["schema"];
+    assert_eq!(schema["$ref"], "#/components/schemas/ApiResponse");
+    assert_eq!(operation["parameters"][0]["name"], "limit");
+    assert_eq!(operation["parameters"][1]["name"], "id");
+    let schemas = &documentation["components"]["schemas"];
+    assert!(schemas["ApiResponse"].is_object());
+
+    let addr = serve(bind(Port::LeaderServer), routes);
+    let get = |path| {
+        let request = format!("GET {path} HTTP/1.0\r\nHost: x\r\n\r\n");
+        exchange(addr, VIEWER, &request)
+    };
+    assert!(get("/of/a?limit=3").ends_with("\r\n\r\n3 of a"));
+    for path in ["/of/a?limit=x", "/of/a?limit=1&limit=2", "/of/%ff"] {
+        let answer = get(path);
+        let (header, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(header.contains(" 400 "), "{path}: {answer}");
+        let body: ApiResponse = serde_json::from_str(body).unwrap();
+        assert!(!body.ok && body.error.is_some(), "{path}: {answer}");
+    }
+}
+
 /// The browser of somebody with a certificate adds it by itself.
 #[test]
 fn other_web_sites_cannot_use_a_service() {
@@ -757,8 +794,44 @@ fn pages_are_not_of_the_same_origin_as_the_service() {
     let answer = exchange(service(), OPERATOR, request);
     let policy = "content-security-policy: sandbox allow-scripts";
     assert!(answer.contains(policy), "{answer}");
-    assert!(!answer.contains("allow-same-origin"));
-    assert!(!answer.to_lowercase().contains("access-control-allow"));
+    let (header, page) = answer.split_once("\r\n\r\n").unwrap();
+    assert!(!header.contains("allow-same-origin"));
+    assert!(!header.to_lowercase().contains("access-control-allow"));
+
+    // Without an origin, there is no storage either, and the script needs one.
+    let at = |text: &str| page.find(text).unwrap_or_else(|| panic!("no {text:?}"));
+    let from_elsewhere = at("src=");
+    let storage = at(r#"["localStorage", "sessionStorage"]"#);
+    assert!(storage < from_elsewhere && at("Object.defineProperty(window") < from_elsewhere);
+
+    // It is one that somebody has looked at.
+    assert_eq!(page.matches("src=").count(), 1);
+    let (tag, _) = page[from_elsewhere..].split_once('>').unwrap();
+    let (_, version) = tag.split_once("/@scalar/api-reference@").unwrap();
+    let (version, file) = version.split_once('/').unwrap();
+    let numbers: Vec<_> = version.split('.').map(str::parse::<u32>).collect();
+    assert!(
+        numbers.len() == 3 && numbers.iter().all(Result::is_ok),
+        "{version}"
+    );
+    assert!(file.starts_with("dist/browser/standalone.js\""), "{file}");
+    let (_, hash) = tag.split_once("integrity=\"sha384-").unwrap();
+    assert_eq!(hash.find('"'), Some(64), "{hash}");
+    assert!(tag.contains("crossorigin=\"anonymous\""), "{tag}");
+}
+
+/// A text can contain anything, but does not end the element that it is in.
+#[test]
+fn the_page_shows_texts_as_they_are() {
+    let texts = "a </script><script>alert(1)</script> $title";
+    let mut documentation = OpenApi::new(Info::new(texts, "1"), Paths::new());
+    documentation.info.description = Some("<!--".into());
+    let page = crate::route::page("A service", &documentation);
+    assert!(page.contains("<title>A service</title>"));
+    let (_, shown) = page.split_once("\"application/json\">").unwrap();
+    let (shown, _) = shown.split_once("</script>").unwrap();
+    let shown: serde_json::Value = serde_json::from_str(shown).unwrap();
+    assert_eq!(shown, serde_json::to_value(documentation).unwrap());
 }
 
 #[test]

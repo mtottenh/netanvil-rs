@@ -209,7 +209,7 @@ controller parameters through the REST API. See `GET /tests/{id}/metrics` for
 live totals, and `GET /metrics/prometheus` for a per-node breakdown.
 
 The most important endpoints (the manual page `netanvil-cli-leader-server` has all of them,
-and `GET /docs` also has their fields):
+and `GET /docs` also has most of their fields):
 
 | Endpoint | Method | Description |
 |---|---|---|

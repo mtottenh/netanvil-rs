@@ -923,18 +923,19 @@ fn references(document: &Value, found: &mut Vec<String>) {
 fn a_service_describes_all_that_it_has() {
     let (ports, _running) = all_ports();
     let has_page = |port: &&Port| port.routes.iter().any(|(_, path, _)| *path == "/docs");
-    let mut pages = 0;
+    let mut titles = Vec::new();
     for Port {
         name, addr, routes, ..
     } in ports.iter().filter(has_page)
     {
-        pages += 1;
         let kind = match *name {
             "agent" => Kind::Leader,
             _ => Kind::Operator,
         };
         let (status, page) = ask(&client(kind), addr, "GET", "/docs");
         assert_eq!(status, 200, "{name}: {page}");
+        let (_, title) = page.split_once("<title>").unwrap();
+        titles.push(title.split_once("</title>").unwrap().0.to_owned());
         let (_, document) = page.split_once("application/json").unwrap();
         let document = &document[document.find('{').unwrap()..];
         let document = serde_json::Deserializer::from_str(document).into_iter::<Value>();
@@ -955,6 +956,19 @@ fn a_service_describes_all_that_it_has() {
             let is_id = |p: &Value| p["name"] == "id" && p["in"] == "path";
             let has_id = parameters.is_some_and(|all| all.iter().any(is_id));
             assert_eq!(has_id, documented.contains("{id}"), "{what}");
+
+            // Refused before a handler sees it, but like everything else.
+            let mut wrong = vec![path.replace("/x", "/%ff")];
+            if parameters.is_some_and(|all| all.iter().any(|p| p["name"] == "limit")) {
+                wrong.push(format!("{path}?limit=x"));
+            }
+            for wrong in wrong.iter().filter(|wrong| wrong != path) {
+                let (status, text) = ask(&client(kind), addr, method, wrong);
+                assert_eq!(status, 400, "{method} {wrong}: {text}");
+                let answer: Value = serde_json::from_str(&text).expect(&text);
+                assert_eq!(answer["ok"], false, "{method} {wrong}: {text}");
+                assert!(operation["responses"]["400"].is_object(), "{what}");
+            }
             names.push(operation["operationId"].as_str().unwrap());
         }
         let count = names.len();
@@ -972,7 +986,9 @@ fn a_service_describes_all_that_it_has() {
             );
         }
     }
-    assert_eq!(pages, 3);
+    titles.sort();
+    let of = |name| format!("NetAnvil: {name}");
+    assert_eq!(titles, ["a running test", "agent", "leader"].map(of));
 }
 
 /// The CA that every port trusts has signed them, but nobody knows what for.

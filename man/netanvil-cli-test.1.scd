@@ -316,7 +316,8 @@ With *--api-port*, the test answers to:
 - *PUT /targets* -- replace all targets, for example _{"targets": ["http://b:8080/"]}_.
 - *PUT /headers* -- replace all headers, for example _{"headers": [["X-Load", "1"]]}_.
 - *POST /stop* -- end the test, see *--api-port*.
-- *GET /docs* -- a page for the browser about all of this, with every field.
+- *GET /docs* -- a page for the browser about all of this, with the fields of most
+  bodies and answers.
 
 A request that is refused is answered with _{"ok": false, "error": "..."}_. The status
 is 400 if the body is wrong, 403 if the certificate is not for this, and 409 if the test

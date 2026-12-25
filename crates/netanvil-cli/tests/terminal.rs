@@ -170,6 +170,28 @@ fn the_view_comes_first_and_then_the_usual_output() {
     assert_in_order(&terminal.screen.normal(), &expected);
 }
 
+/// A test is refused if it could have no connections, and the view needs some files, too.
+#[test]
+fn whoever_checks_the_limit_on_open_files_knows_of_those_of_the_view() {
+    let _alone = alone();
+    let server = recording::http();
+    let has_already = |more: &str| -> usize {
+        let addr = server.addr;
+        let load = "--rps 20 --duration 1s --cores 8 --output json";
+        let test = cli(&format!("test --url http://{addr}/ {load} {more}"));
+        let mut script = in_script(r#"ulimit -n 25; exec "$0" "$@""#, &test);
+        let result = Output::new();
+        let mut terminal = Terminal::run(&mut script, SIZE, Some(result.file()), None);
+        assert_eq!(terminal.end().code(), Some(2));
+        let error = result.json()["error"].as_str().unwrap().to_string();
+        let number = error.split("may have 25 and has ").nth(1);
+        let number = number.unwrap_or_else(|| panic!("{error}"));
+        number.split(' ').next().unwrap().parse().unwrap()
+    };
+    // The terminal and a pipe.
+    assert_eq!(has_already("--dashboard"), has_already("") + 3);
+}
+
 #[test]
 fn keys_change_the_test() {
     let _alone = alone();

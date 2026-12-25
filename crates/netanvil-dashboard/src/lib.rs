@@ -27,3 +27,12 @@ pub use view::Look;
 pub fn can_be_shown() -> Result<(), String> {
     terminal::Terminal::open().map(drop)
 }
+
+/// Open the files that the view needs if it can be shown, for whoever counts how many this
+/// process has.
+pub fn open_files() {
+    if can_be_shown().is_ok() {
+        // If that fails, so does the view.
+        let _ = signals::Wakes::new();
+    }
+}

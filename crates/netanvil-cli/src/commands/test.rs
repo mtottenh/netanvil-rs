@@ -49,6 +49,10 @@ pub fn run(
     }
     // The view needs some of it.
     let seen = log.is_some().then(|| config.clone());
+    if seen.is_some() {
+        // Before the test looks how many connections it can have.
+        netanvil_dashboard::open_files();
+    }
     let test = netanvil_runner::prepare(config).map_err(|e| match e {
         // For example a plugin with a syntax error.
         NetAnvilError::Config(_) => Failure::usage(e),

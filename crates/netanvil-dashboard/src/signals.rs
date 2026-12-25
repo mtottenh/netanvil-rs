@@ -28,8 +28,9 @@ pub enum Wake {
     Look,
 }
 
-/// Where handlers write to, or -1.
-static PIPE: AtomicI32 = AtomicI32::new(-1);
+/// Handlers write to the second end, and the thread of the view reads from the first one.
+/// Both are -1 before that is opened. It is never closed.
+static PIPE: [AtomicI32; 2] = [const { AtomicI32::new(-1) }; 2];
 /// How often one came that ends the process.
 static ENDS: AtomicU32 = AtomicU32::new(0);
 /// Ctrl-C was pressed in the view, and only this process knows it.
@@ -40,14 +41,13 @@ const LOOK: u8 = 0;
 const INTERRUPTED: u8 = 254;
 const TERMINATED: u8 = 255;
 
-/// The end of the pipe that is read. There is one for the whole process, which is
-/// never closed.
+/// The end of the pipe that is read.
 pub struct Wakes(c_int);
 
 /// Calls nothing that a signal handler may not call.
 fn wake(signal: u8) {
     // SAFETY: the pointer is valid. If the pipe is full, there is enough to wake up for.
-    unsafe { libc::write(PIPE.load(SeqCst), std::ptr::from_ref(&signal).cast(), 1) };
+    unsafe { libc::write(PIPE[1].load(SeqCst), std::ptr::from_ref(&signal).cast(), 1) };
 }
 
 /// Wake up the thread of the view.
@@ -68,21 +68,28 @@ pub fn received(signal: c_int) {
 }
 
 impl Wakes {
+    /// Of all that comes from now on.
     pub fn new() -> io::Result<Self> {
-        let mut ends = [-1; 2];
-        // SAFETY: there is room for both. Neither may block or be inherited.
-        unsafe {
-            if libc::pipe(ends.as_mut_ptr()) != 0 {
-                return Err(io::Error::last_os_error());
+        if PIPE[1].load(SeqCst) < 0 {
+            let mut ends = [-1; 2];
+            // SAFETY: there is room for both. Neither may block or be inherited.
+            unsafe {
+                if libc::pipe(ends.as_mut_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                for end in ends {
+                    libc::fcntl(end, libc::F_SETFL, libc::O_NONBLOCK);
+                    libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
             }
-            for end in ends {
-                libc::fcntl(end, libc::F_SETFL, libc::O_NONBLOCK);
-                libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC);
+            for (end, new) in PIPE.iter().zip(ends) {
+                end.store(new, SeqCst);
             }
         }
-        PIPE.store(ends[1], SeqCst);
         ENDS.store(0, SeqCst);
-        Ok(Self(ends[0]))
+        let this = Self(PIPE[0].load(SeqCst));
+        while !this.read().is_empty() {}
+        Ok(this)
     }
 
     pub fn fd(&self) -> c_int {

@@ -204,7 +204,11 @@ impl Terminal {
             // SAFETY: the path ends with a zero.
             let tty = unsafe { libc::open(c"/dev/tty".as_ptr(), flags) };
             if tty < 0 {
-                return Err("there is no terminal".into());
+                let error = io::Error::last_os_error();
+                return Err(match error.raw_os_error() {
+                    Some(libc::ENXIO) => "there is no terminal".into(),
+                    _ => format!("cannot open /dev/tty: {error}"),
+                });
             }
             TTY.store(tty, SeqCst);
         }

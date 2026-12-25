@@ -355,6 +355,10 @@ impl<'a> Difference<'a> {
         let ran = self.part(before.ran, after.ran);
         let [idle, interrupts, stolen] = self.cpus(cpus)?;
         let count = cpus.len() as f64;
+        // Most kernels count an interrupt also as time of the thread that it hit. What is
+        // more than there is, was counted twice.
+        let twice = (idle + interrupts + stolen + ran / count - 1.0).clamp(0.0, interrupts);
+        let ran = (ran - twice * count).max(0.0);
         let others = Others {
             // Whatever is left.
             programs: rounded((1.0 - idle - interrupts - stolen - ran / count).clamp(0.0, 1.0)),
@@ -805,6 +809,36 @@ mod tests {
         let users: Vec<_> = others.users.iter().map(|u| &*u.name).collect();
         assert_eq!(users, ["server (pid 90)"]);
         assert!(is_about(others.users[0].part, 0.097), "{others:?}");
+    }
+
+    /// Interrupts are also counted as the time of the thread that they hit.
+    #[test]
+    fn interrupts_are_counted_once() {
+        let looks = |cpu: [u64; 3], ran: u64| {
+            let mut lab = Lab::new();
+            lab.look(&on_time());
+            lab.pass([[100, 0, 0], [100, 0, 0], [100, 0, 0], cpu]);
+            lab.thread(WORKERS[1], "netanvil-io-1", 2, 3, 1 + ran, 0);
+            let [_, _, second] = lab.look(&on_time());
+            let others = second.others.unwrap();
+            [
+                second.time.unwrap().works,
+                others.interrupts,
+                others.programs,
+            ]
+        };
+        for (cpu, ran, expected) in [
+            ([0, 6, 0], 100, [0.94, 0.06, 0.0]),
+            ([30, 6, 0], 70, [0.64, 0.06, 0.0]),
+            // Here, they hit something else.
+            ([20, 6, 0], 60, [0.6, 0.06, 0.14]),
+            // What cannot come from interrupts is a mistake of measurement, which stays.
+            ([10, 2, 0], 95, [0.93, 0.02, 0.0]),
+        ] {
+            let seen = looks(cpu, ran);
+            let is_right = seen.iter().zip(expected).all(|(a, b)| is_about(*a, b));
+            assert!(is_right, "{cpu:?} {ran}: {seen:?}");
+        }
     }
 
     #[test]

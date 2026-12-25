@@ -2430,6 +2430,7 @@ dependencies = [
  "rcgen",
  "ring",
  "rustls",
+ "rustls-webpki",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -2632,6 +2633,7 @@ version = "0.1.36"
 dependencies = [
  "bytes",
  "compio",
+ "futures",
  "libc",
  "memchr",
  "netanvil-sampling",

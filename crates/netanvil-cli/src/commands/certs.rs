@@ -10,9 +10,10 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use netanvil_certs::files::{self, quoted};
 use netanvil_certs::{
-    utc, Address, Ca, Delivery, Details, Dir, Error, Lifetime, Places, Request, Scope, Unsigned,
+    utc, Address, Ca, Delivery, Details, Dir, Error, Lifetime, List, Places, Request, Scope,
+    TrustedCa, Unsigned,
 };
-use netanvil_serve::{Kind, Mark, Name, Usage};
+use netanvil_serve::{Kind, Mark, Name, Serial, Usage};
 
 use crate::access::help_on_places;
 use crate::output::{note, print, Failure};
@@ -89,14 +90,14 @@ enum Action {
         yes: bool,
     },
 
-    /// Put a signed certificate in its place beside its key
+    /// Put what came from the machine with the CA in its place
     ///
-    /// Takes the files that came from the machine with the CA, in any order. Checks
-    /// that they fit the key, shows what they say, and asks before this machine
-    /// trusts another CA. What was there before is kept as FILE.old.
+    /// Takes the files in any order. Checks that the certificate fits its key, and that
+    /// a CA which this machine trusts has signed all of it. Shows what is new, and asks
+    /// before this machine trusts another CA. A certificate that was there before is
+    /// kept as FILE.old.
     Install {
-        /// The certificate that sign has made, and ca.crt if this machine does not
-        /// have it yet
+        /// The certificate that sign has made, ca.crt, or crl.pem, or all of them
         #[arg(value_name = "FILE", required = true)]
         files: Vec<PathBuf>,
 
@@ -111,16 +112,52 @@ enum Action {
     /// The same as request, for the addresses that the present certificate has. If the
     /// CA is on this machine, it signs at once, and nothing is left to do.
     Renew {
-        /// The certificates of this machine to renew
-        #[arg(value_name = "KIND", required = true, value_parser = kind())]
-        kinds: Vec<Kind>,
+        /// The certificates of this machine to renew. ca is the CA itself, which keeps
+        /// its key: whatever it has signed stays good
+        #[arg(value_name = "KIND", required = true, value_parser = renewable())]
+        what: Vec<Renewable>,
 
         #[arg(long = "for", value_name = "LIFETIME", help = help_on_lifetimes())]
         lifetime: Option<Lifetime>,
     },
 
+    /// Take certificates away before they end
+    ///
+    /// Shows what these names have, and asks. Then the CA of this machine writes a new
+    /// list of all that it has revoked. That has to be copied to every machine with a
+    /// leader, and leaders give it to their agents.
+    Revoke {
+        /// Names, for all certificates that they have, or serial numbers as list shows
+        /// them
+        #[arg(value_name = "NAME|SERIAL", required = true)]
+        what: Vec<String>,
+
+        /// Do not ask before revoking. Necessary if nobody can answer because this is
+        /// not run in a terminal
+        #[arg(long)]
+        yes: bool,
+    },
+
     /// List the certificates of this machine, and those that its CA has signed
     List,
+}
+
+/// What can get another life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Renewable {
+    Ca,
+    Own(Kind),
+}
+
+/// The word for the CA, which is not one of the kinds.
+const CA: &str = "ca";
+
+fn renewable() -> impl TypedValueParser<Value = Renewable> {
+    let words = Kind::ALL.iter().map(|kind| kind.as_str()).chain([CA]);
+    PossibleValuesParser::new(words).map(|word| match word == CA {
+        true => Renewable::Ca,
+        false => Renewable::Own(word.parse().expect("one of them")),
+    })
 }
 
 fn kind() -> impl TypedValueParser<Value = Kind> {
@@ -156,6 +193,14 @@ impl Args {
             } if kind.usage() == Usage::Client => bail!(
                 "a certificate of kind {kind} needs a --name, for example that of a machine or a \
                  person"
+            ),
+            Action::Renew {
+                ref what,
+                lifetime: Some(_),
+            } if what.contains(&Renewable::Ca) => bail!(
+                "--for is not for the CA, which always gets {}. Renew it first, and then the \
+                 others",
+                Lifetime::CA
             ),
             _ => Ok(()),
         }
@@ -212,9 +257,14 @@ impl Args {
                 let dir = places.for_new_files()?;
                 install(&dir, &files, yes, now, &directory)
             }
-            Action::Renew { kinds, lifetime } => {
-                renew(&existing(&places)?, &kinds, lifetime, now, &directory)
+            Action::Renew { what, lifetime } => {
+                let dir = match what.contains(&Renewable::Ca) {
+                    true => places.with_ca()?,
+                    false => existing(&places)?,
+                };
+                renew(&dir, &what, lifetime, now, &directory)
             }
+            Action::Revoke { what, yes } => revoke(&places.with_ca()?, &what, yes, now),
             Action::List => list(&existing(&places)?, now, &directory),
         }
     }
@@ -315,9 +365,10 @@ fn init(dir: &Dir, old: Option<&Path>, now: SystemTime, directory: &str) -> Resu
     }
     writeln!(
         said,
-        "Where the request comes from, with a copy of the result and of {}:\n  {}\n\
+        "Where the request comes from, with a copy of the result, of {} and of {}:\n  {}\n\
          This shows the fingerprint of the CA before that machine trusts it.",
         dir.trusted().display(),
+        dir.revoked().display(),
         command_to_install("NAME", ""),
     )?;
     Ok(said)
@@ -325,7 +376,7 @@ fn init(dir: &Dir, old: Option<&Path>, now: SystemTime, directory: &str) -> Resu
 
 /// `copy` is the name of the copy of the request.
 fn command_to_install(copy: &str, directory: &str) -> String {
-    format!("netanvil-cli certs install {copy}.crt ca.crt{directory}")
+    format!("netanvil-cli certs install {copy}.crt ca.crt crl.pem{directory}")
 }
 
 /// A new key, and how to get its certificate. `directory` is the option that says where
@@ -360,8 +411,8 @@ fn next_steps(unsigned: &Unsigned, now: SystemTime, directory: &str) -> String {
     format!(
         "Copy {} to the machine with the CA as {copy}.csr{hint} and sign it there:\n  {}\n\
          This has to show the same key:\n  {}\n\n\
-         Then copy the result and ca.crt from there to this machine, and put them in their \
-         places:\n  {}\n",
+         Then copy the result, ca.crt and crl.pem from there to this machine, and put them in \
+         their places:\n  {}\n",
         unsigned.request.display(),
         command_to_sign(kind, &copy, (!is_usual).then_some(word)),
         unsigned.fingerprint,
@@ -390,13 +441,16 @@ fn or_go_on(error: Error, dir: &Dir, now: SystemTime, directory: &str) -> anyhow
     )
 }
 
-/// What is left to do when certificates of these kinds were replaced.
-fn start_again(dir: &Dir, kinds: &[Kind]) -> String {
+/// Nobody has to start anything again when certificates of these kinds were replaced, or
+/// what this machine knows about CAs.
+fn now_in_use(dir: &Dir, kinds: &[Kind]) -> String {
     let old = kinds.iter().map(|kind| dir.old_key(*kind));
     let old = old.filter(|key| files::exists(key).unwrap_or(false));
     let old: Vec<_> = old.map(|key| quoted(&key)).collect();
-    // Services read them when they start.
-    let mut said = String::from("What runs with an old certificate has to be started again.");
+    let mut said = format!(
+        "Services and leaders that run with the certificates in {} go by this in a few seconds.",
+        dir.path().display()
+    );
     if !old.is_empty() {
         said += &format!(
             " After that, delete the old keys, as each is good until its certificate ends:\n  rm {}",
@@ -406,17 +460,22 @@ fn start_again(dir: &Dir, kinds: &[Kind]) -> String {
     said + "\n"
 }
 
-/// The next certificates of this machine.
+/// The next certificates of this machine, or another life for its CA.
 fn renew(
     dir: &Dir,
-    kinds: &[Kind],
+    what: &[Renewable],
     lifetime: Option<Lifetime>,
     now: SystemTime,
     directory: &str,
 ) -> Result<String> {
+    let mut said = Vec::new();
+    // First of all, as what it signs then can last longer.
+    if what.contains(&Renewable::Ca) {
+        said.push(renew_ca(dir, now)?);
+    }
     // What the CA of this machine has signed, and what is left to do for others.
     let (mut signed, mut summaries, mut requests) = (Vec::new(), String::new(), Vec::new());
-    let mut one = |kind| -> Result<()> {
+    let one = |kind| -> Result<()> {
         if let Some(ca) = dir.ca_of(kind)? {
             let details = dir.renew_here(&ca, kind, lifetime, now);
             let details = details.map_err(|e| or_go_on(e, dir, now, directory))?;
@@ -433,13 +492,15 @@ fn renew(
         requests.push(describe_request(&unsigned, now, directory));
         Ok(())
     };
-    let kinds = Kind::ALL.iter().filter(|kind| kinds.contains(kind));
-    let result = kinds.copied().try_for_each(&mut one);
+    let is_wanted = |kind: &Kind| what.contains(&Renewable::Own(*kind));
+    let mut kinds = Kind::ALL.iter().copied().filter(is_wanted);
+    let result = kinds.try_for_each(one);
     if !signed.is_empty() {
-        summaries += &start_again(dir, &signed);
-        requests.insert(0, summaries);
+        summaries += &now_in_use(dir, &signed);
+        said.push(summaries);
     }
-    let said = requests.join("\n");
+    said.extend(requests);
+    let said = said.join("\n");
     if let Err(error) = result {
         // Others were renewed all the same.
         print(&said)?;
@@ -518,13 +579,14 @@ fn sign(
     if !yes {
         ensure!(confirm("Sign it?")?, "not signed");
     }
-    dir.issue(certificate, &to)?;
+    dir.issue(&ca, certificate, &to, now)?;
     Ok(format!(
-        "The certificate is {}. Copy it to the machine with the key, together with {}, and put \
-         them in their places there:\n  {}\n\
+        "The certificate is {}. Copy it to the machine with the key, together with {} and {}, \
+         and put them in their places there:\n  {}\n\
          If that machine does not trust the CA yet, this has to show the same one:\n  {}\n",
         to.display(),
         dir.trusted().display(),
+        dir.revoked().display(),
         command_to_install(&file.file_stem().unwrap_or_default().to_string_lossy(), ""),
         ca.fingerprint(),
     ))
@@ -538,27 +600,39 @@ fn install(
     directory: &str,
 ) -> Result<String> {
     let delivery = dir.delivery(files, now)?;
-    let kind = delivery.details().mark.kind;
+    let certificate = delivery.details();
     let changes = changes_of_trust(&delivery);
+    let news = format!(
+        "{}{}",
+        certificate.map_or_else(String::new, |details| summary(details, "")),
+        news_of_known_cas(&delivery)
+    );
     let of_another_ca = about_another_ca(dir, &delivery.of_another_ca()?, directory);
-    note(format_args!(
-        "{}{of_another_ca}{changes}",
-        summary(delivery.details(), "")
-    ));
+    note(format_args!("{news}{of_another_ca}{changes}"));
     if !changes.is_empty() && !yes {
         ensure!(confirm("Is this the right CA?")?, "nothing was changed");
     }
-    let certificate = dir.certificate(kind);
-    let is_first = !files::exists(&certificate)?;
-    delivery.install()?;
-    let next = match is_first {
-        true => format!("{}\n", how_to_use(dir, kind, directory)),
-        false => start_again(dir, &[kind]),
+    let is_new = !(news.is_empty() && changes.is_empty());
+    let kind = certificate.map(|details| details.mark.kind);
+    let is_first = match kind {
+        Some(kind) => !files::exists(&dir.certificate(kind))?,
+        None => false,
     };
-    Ok(format!(
-        "The certificate is {}. {next}",
-        certificate.display()
-    ))
+    delivery.install()?;
+    Ok(match kind {
+        Some(kind) => {
+            let next = match is_first {
+                true => format!("{}\n", how_to_use(dir, kind, directory)),
+                false => now_in_use(dir, &[kind]),
+            };
+            format!(
+                "The certificate is {}. {next}",
+                dir.certificate(kind).display()
+            )
+        }
+        None if is_new => now_in_use(dir, &[]),
+        None => format!("{} has all of this already.\n", dir.path().display()),
+    })
 }
 
 /// Certificates that are of no use with the CAs of a machine. Empty if there are none.
@@ -573,6 +647,111 @@ fn about_another_ca(dir: &Dir, kinds: &[Kind], directory: &str) -> String {
     });
     about.collect()
 }
+
+/// What a machine learns from those whom it trusts already.
+fn news_of_known_cas(delivery: &Delivery) -> String {
+    let mut said = String::new();
+    for ca in delivery.renewed_cas() {
+        let until = utc(ca.until);
+        said += &format!("The CA {} is valid until {until}\n", ca.fingerprint);
+    }
+    for list in delivery.new_lists() {
+        said += &format!("The CA has a new list: {list}\n");
+    }
+    said
+}
+
+/// Another life for the CA of this machine.
+fn renew_ca(dir: &Dir, now: SystemTime) -> Result<String> {
+    let ca = dir.ca()?.renewed(now)?;
+    dir.renew_ca(&ca)?;
+    Ok(format!(
+        "The CA is valid until {}. Its key is the same, so whatever it has signed stays good. \
+         Copy {} to every machine that trusts the CA, and put it in its place there:\n  \
+         netanvil-cli certs install ca.crt\n\
+         What has the old one goes on until that ends.\n",
+        utc(ca.until()),
+        dir.trusted().display(),
+    ))
+}
+
+/// Take certificates of the CA of this machine away from their owners.
+fn revoke(dir: &Dir, what: &[String], yes: bool, now: SystemTime) -> Result<String> {
+    let ca = dir.ca()?;
+    let (issued, list) = (dir.issued()?, dir.list()?);
+    let mut found: Vec<Serial> = Vec::new();
+    for word in what {
+        found.extend(certificates_of(word, &issued, &list, now)?);
+    }
+    let is_known = |serial: &Serial| issued.iter().any(|one| one.serial == *serial);
+    let known: Vec<_> = issued
+        .iter()
+        .filter(|one| found.contains(&one.serial))
+        .collect();
+    let mut shown = table(known, now, [&list]);
+    for serial in found.iter().filter(|serial| !is_known(serial)) {
+        shown += &format!("  {serial}, of which this CA has no copy\n");
+    }
+    note(format_args!("This revokes:\n{shown}"));
+    if !yes {
+        ensure!(confirm("Revoke all of this?")?, "nothing was changed");
+    }
+    let list = dir.revoke(&ca, &found, now)?;
+    Ok(format!(
+        "The new list is {}: {list}. {}\
+         Copy it to every machine with a leader, and put it in its place there:\n  \
+         netanvil-cli certs install crl.pem\n\
+         Each leader gives it to its agents, a daemon within about a minute and 'netanvil-cli \
+         leader' with its next test. Whoever does not have it yet still accepts these \
+         certificates.\n",
+        dir.revoked().display(),
+        now_in_use(dir, &[]),
+    ))
+}
+
+/// What a name has now, or the one with this serial number.
+fn certificates_of(
+    word: &str,
+    issued: &[Details],
+    list: &List,
+    now: SystemTime,
+) -> Result<Vec<Serial>> {
+    let serial: Option<Serial> = word.parse().ok();
+    let is_in_use = |one: &&Details| one.until > now && !list.has(&one.serial);
+    if let Some(one) = issued
+        .iter()
+        .find(|one| Some(&one.serial) == serial.as_ref())
+    {
+        ensure!(!list.has(&one.serial), "{word} is revoked already");
+        return Ok(vec![one.serial.clone()]);
+    }
+    let all: Vec<_> = issued
+        .iter()
+        .filter(|one| one.mark.name.as_str() == word)
+        .collect();
+    let in_use: Vec<_> = all.iter().copied().filter(is_in_use).collect();
+    ensure!(
+        all.is_empty() || !in_use.is_empty(),
+        "all certificates of {word} have ended or are revoked already"
+    );
+    if !in_use.is_empty() {
+        return Ok(in_use.iter().map(|one| one.serial.clone()).collect());
+    }
+    match serial {
+        // Of a CA that was taken over, for example. Shorter ones are typing errors.
+        Some(serial) if serial.as_bytes().len() >= SHORTEST_UNKNOWN_SERIAL => {
+            ensure!(!list.has(&serial), "{word} is revoked already");
+            Ok(vec![serial])
+        }
+        _ => bail!(
+            "this CA has signed no certificate for {word:?}, nor one with this serial number. \
+             'netanvil-cli certs list' shows all of them"
+        ),
+    }
+}
+
+/// Of a certificate that only somebody else knows, in bytes.
+const SHORTEST_UNKNOWN_SERIAL: usize = 8;
 
 /// Whom a machine would trust, and whom not any more. Empty if nothing changes.
 fn changes_of_trust(delivery: &Delivery) -> String {
@@ -593,8 +772,8 @@ fn changes_of_trust(delivery: &Delivery) -> String {
 
 /// The certificates that an agent or a leader with this name can use already.
 fn others(dir: &Dir, mark: &Mark, now: SystemTime) -> Result<Vec<Details>> {
-    let mut others = dir.issued()?;
-    others.retain(|other| other.mark == *mark && other.until > now);
+    let (mut others, list) = (dir.issued()?, dir.list()?);
+    others.retain(|one| one.mark == *mark && one.until > now && !list.has(&one.serial));
     Ok(others)
 }
 
@@ -680,33 +859,45 @@ fn list(dir: &Dir, now: SystemTime, directory: &str) -> Result<String> {
         }
     }
     let path = dir.path().display();
+    let cas = dir.trusted_cas()?;
+    let lists = || cas.iter().filter_map(TrustedCa::list);
     if !own.is_empty() {
-        said += &format!("Certificates in {path}:\n{}", table(&own, now));
+        let table = table(&own, now, lists());
+        said += &format!("Certificates in {path}:\n{table}");
     }
-    let ended = own.iter().filter(|details| details.until <= now);
-    let ended: Vec<_> = ended.map(|details| details.mark.kind.as_str()).collect();
-    if !ended.is_empty() {
-        let ended = ended.join(" ");
+    let is_revoked = |one: &Details| lists().any(|list| list.has(&one.serial));
+    let of_no_use = own.iter().filter(|one| one.until <= now || is_revoked(one));
+    let of_no_use: Vec<_> = of_no_use.map(|one| one.mark.kind.as_str()).collect();
+    if !of_no_use.is_empty() {
+        let kinds = of_no_use.join(" ");
         writeln!(
             said,
-            "For new ones: netanvil-cli certs renew {ended}{directory}"
+            "For new ones: netanvil-cli certs renew {kinds}{directory}"
         )?;
     }
     for problem in problems {
         writeln!(said, "{problem}")?;
     }
     said += &about_another_ca(dir, &dir.of_another_ca()?, directory);
-    for (ca, until) in dir.trusted_cas()? {
+    for ca in &cas {
+        let list = match ca.list() {
+            Some(list) => format!("Its list is {list}"),
+            None => "It has no list, so whatever it has revoked is still accepted".into(),
+        };
+        let (id, until) = (ca.fingerprint(), ca.until());
         let state = state(until, now);
-        writeln!(said, "Trusted CA, {state} {}: {ca}", utc(until))?;
+        writeln!(said, "Trusted CA, {state} {}: {id}\n  {list}", utc(until))?;
     }
     if files::exists(&dir.of_ca())? {
-        let (ca, issued) = (dir.of_ca(), dir.issued()?);
+        let (ca, issued, list) = (dir.of_ca(), dir.issued()?, dir.list());
         said += &format!(
             "Signed by the CA in {}:\n{}",
             ca.display(),
-            table(&issued, now)
+            table(&issued, now, &list)
         );
+        if let Err(problem) = list {
+            writeln!(said, "{problem}")?;
+        }
     }
     if said.is_empty() {
         writeln!(said, "There is nothing in {path} yet.")?;
@@ -723,23 +914,38 @@ fn state(until: SystemTime, now: SystemTime) -> &'static str {
 }
 
 /// One line for each certificate.
-fn table(all: &[Details], now: SystemTime) -> String {
-    let width = |text: fn(&Details) -> &str| all.iter().map(|one| text(one).len()).max();
-    let kinds = width(|one| one.mark.kind.as_str()).unwrap_or_default();
-    let names = width(|one| one.mark.name.as_str()).unwrap_or_default();
+fn table<'a>(
+    all: impl IntoIterator<Item = &'a Details>,
+    now: SystemTime,
+    lists: impl IntoIterator<Item = &'a List>,
+) -> String {
+    let revoked: Vec<_> = lists.into_iter().flat_map(List::revoked).collect();
+    let validity = |one: &Details| {
+        let revoked = revoked.iter().find(|revoked| revoked.serial == one.serial);
+        match revoked {
+            Some(revoked) => format!("revoked {}", utc(revoked.since)),
+            None => format!("{} {}", state(one.until, now), utc(one.until)),
+        }
+    };
+    let line = |one: &Details| {
+        let Mark { kind, name } = &one.mark;
+        let (kind, serial) = (kind.as_str().to_owned(), one.serial.to_string());
+        [
+            kind,
+            name.to_string(),
+            validity(one),
+            serial,
+            addresses(one),
+        ]
+    };
+    let lines: Vec<_> = all.into_iter().map(line).collect();
     let mut table = String::new();
-    for details in all {
-        let Mark { kind, name } = &details.mark;
-        let line = format!(
-            "  {:<kinds$}  {:<names$}  {} {}  {}  {}",
-            kind.as_str(),
-            name.as_str(),
-            state(details.until, now),
-            utc(details.until),
-            details.serial,
-            addresses(details)
-        );
-        table += line.trim_end();
+    for line in &lines {
+        for (column, text) in line.iter().enumerate() {
+            let width = lines.iter().map(|line| line[column].len()).max();
+            table += &format!("  {text:<0$}", width.unwrap_or_default());
+        }
+        table.truncate(table.trim_end().len());
         table.push('\n');
     }
     table
@@ -788,7 +994,7 @@ mod tests {
             let certificate = ca.sign(mark, addresses, key, None, now).unwrap();
             let details = certificate.details().clone();
             let to = tmp.path().join(details.serial.to_string());
-            dir.issue(certificate, &to).unwrap();
+            dir.issue(&ca, certificate, &to, now).unwrap();
             (describe(&details, &ca, &[], &others), details)
         };
 
@@ -827,6 +1033,12 @@ mod tests {
         let (said, _) = sign("netanvil:leader:bob", &[], &first_key, start + days(2));
         assert!(!said.contains("already has"), "{said}");
 
+        // Nobody can use this one any more.
+        revoke(&dir, &[first.serial.to_string()], true, start + days(3)).unwrap();
+        let (said, _) = sign(ann, &[], &second_key, start + days(3));
+        assert!(!said.contains(&first.serial.to_string()), "{said}");
+        assert!(said.contains(&second.serial.to_string()), "{said}");
+
         // All of these have ended by then, and the list says so.
         let last_days = ca.until() - days(10);
         let (said, _) = sign(ann, &[], &first_key, last_days);
@@ -834,7 +1046,73 @@ mod tests {
         assert!(said.contains("when the CA ends"), "{said}");
         let said = list(&dir, last_days, "").unwrap();
         let count = |state| said.lines().filter(|line| line.contains(state)).count();
-        assert_eq!((count("  ended "), count("  until ")), (5, 1), "{said}");
+        let counts = ["  ended ", "  until ", "  revoked 20"].map(count);
+        assert_eq!(counts, [5, 1, 1], "{said}");
+        assert!(said.contains("with 1 revoked certificate\n"), "{said}");
+    }
+
+    /// Whoever revokes a name relies on it that nothing is left.
+    #[test]
+    fn a_name_means_all_that_it_can_still_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let places = Places::new(Some(tmp.path().join("cluster"))).unwrap();
+        let dir = places.for_new_files().unwrap();
+        let start = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let days = |days: u32| Duration::from_secs(24 * 60 * 60) * days;
+        let ca = Ca::new(Scope::Cluster, start).unwrap();
+        dir.init(&ca, &[], start).unwrap();
+        dir.new_request(Kind::Leader, &[]).unwrap();
+        let key = Request::read(&dir.request(Kind::Leader)).unwrap().key;
+        let sign = |mark: &str, now| {
+            let certificate = ca.sign(mark.parse().unwrap(), &[], &key, None, now);
+            let certificate = certificate.unwrap();
+            let serial = certificate.details().serial.clone();
+            let to = tmp.path().join(serial.to_string());
+            dir.issue(&ca, certificate, &to, now).unwrap();
+            serial
+        };
+        let find = |word: &str, now| {
+            let (issued, list) = (dir.issued().unwrap(), dir.list().unwrap());
+            certificates_of(word, &issued, &list, now).map_err(|e| e.to_string())
+        };
+
+        let leader = sign("netanvil:leader:ann", start);
+        let operator = sign("netanvil:operator:ann", start + days(1));
+        let bob = sign("netanvil:leader:bob", start + days(1));
+        let both = vec![leader.clone(), operator.clone()];
+        assert_eq!(find("ann", start + days(1)).unwrap(), both);
+        assert_eq!(find("bob", start + days(1)).unwrap(), [bob]);
+        // That of the operator has ended by then.
+        assert_eq!(
+            find("ann", start + days(40)).unwrap(),
+            std::slice::from_ref(&leader)
+        );
+
+        // One of them, as list shows it or as openssl does.
+        let number = leader.to_string();
+        let now = start + days(2);
+        assert_eq!(
+            find(&number.to_uppercase(), now).unwrap(),
+            std::slice::from_ref(&leader)
+        );
+        revoke(&dir, &[number.clone(), number.clone()], true, now).unwrap();
+        assert_eq!(dir.list().unwrap().revoked().len(), 1);
+        assert_eq!(find("ann", now).unwrap(), [operator]);
+        let error = find(&number, now).unwrap_err();
+        assert!(error.contains("is revoked already"), "{error}");
+        let error = find("ann", start + days(40)).unwrap_err();
+        assert!(error.contains("have ended or are revoked"), "{error}");
+
+        // From before this CA kept copies.
+        let unknown = "0123456789ABCDEF";
+        assert_eq!(find(unknown, now).unwrap(), [unknown.parse().unwrap()]);
+        revoke(&dir, &[unknown.into()], true, now).unwrap();
+        let error = find(unknown, now).unwrap_err();
+        assert!(error.contains("is revoked already"), "{error}");
+        for mistake in ["an", "ANN", "0123456789abcd", ""] {
+            let error = find(mistake, now).unwrap_err();
+            assert!(error.contains("certs list"), "{mistake}: {error}");
+        }
     }
 
     /// That is written by hand.

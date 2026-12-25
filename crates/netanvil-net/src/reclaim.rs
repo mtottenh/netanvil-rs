@@ -15,7 +15,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use crate::oneshot::{oneshot, Receiver, Sender};
 use crate::reply_times::ReplyTimes;
+use crate::within::finish;
 
 /// Requests that may give up for each reply that overtook them.
 ///
@@ -545,6 +546,27 @@ impl Waiting {
 }
 
 impl GiveUp<'_> {
+    /// Wait for the reply until the request has to give up, and return after how long
+    /// if it does.
+    ///
+    /// A reply that has arrived by then counts. If another task receives the replies,
+    /// `receive` hands over what that task has not got to yet.
+    pub async fn unless<F: Future>(
+        &mut self,
+        mut reply: Pin<&mut F>,
+        receive: impl FnMut(),
+    ) -> Result<F::Output, Duration> {
+        let after = poll_fn(|cx| match reply.as_mut().poll(cx) {
+            Poll::Ready(reply) => Poll::Ready(Ok(reply)),
+            Poll::Pending => Pin::new(&mut *self).poll(cx).map(Err),
+        })
+        .await;
+        match after {
+            Ok(reply) => Ok(reply),
+            Err(after) => finish(reply, receive).await.ok_or(after),
+        }
+    }
+
     /// The reply arrived.
     pub fn answered(self) {
         self.answered_at(Instant::now());

@@ -24,7 +24,6 @@ use crate::{Access, Audit, Permission, Port, Routes};
 /// A service that listens. It talks to nobody without a certificate.
 pub struct Service {
     listener: std::net::TcpListener,
-    tls: TlsAcceptor,
     pub(crate) guard: Guard,
 }
 
@@ -36,6 +35,9 @@ impl Service {
     /// Those from one address. Does not apply to loopback, where a reverse proxy may
     /// be.
     pub const MAX_CONNECTIONS_PER_CLIENT: usize = 64;
+
+    /// As many with the same certificate stay open when somebody else finds no place.
+    pub const KEPT_CONNECTIONS_PER_CERTIFICATE: usize = 32;
 
     /// Connections of all others, if the process may open enough files. They do not
     /// take places from those who have proven it.
@@ -70,9 +72,9 @@ impl Service {
     fn with_rules(rules: Rules, address: &str, access: Access) -> io::Result<Self> {
         Ok(Self {
             listener: listen(address)?,
-            tls: access.tls.into(),
             guard: Guard {
                 rules,
+                tls: access.tls,
                 allowed_hosts: access.allowed_hosts,
                 limits: Limits::default(),
                 audit: Audit::default(),
@@ -103,9 +105,9 @@ impl Service {
         loop {
             let (stream, client) = accept(&listener).await;
             let slot = connections.admit(client.ip(), &guard.limits);
-            let (tls, router, guard) = (self.tls.clone(), router.clone(), guard.clone());
+            let (router, guard) = (router.clone(), guard.clone());
             tokio::spawn(async move {
-                if let Err(e) = converse(stream, client, &tls, router, &guard, &slot).await {
+                if let Err(e) = converse(stream, client, router, &guard, &slot).await {
                     tracing::debug!(%client, "connection ended: {e}");
                 }
             });
@@ -140,7 +142,6 @@ type Ended = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 async fn converse(
     stream: TcpStream,
     address: SocketAddr,
-    tls: &TlsAcceptor,
     router: Router,
     guard: &Guard,
     slot: &Slot,
@@ -150,6 +151,7 @@ async fn converse(
             // Closing the connection would leave the client guessing.
             return ask_for_tls(stream).await;
         }
+        let tls = TlsAcceptor::from(guard.tls.config());
         let stream = match tls.accept(stream).into_fallible().await {
             Ok(stream) => stream,
             Err((why, stream)) => {
@@ -160,11 +162,11 @@ async fn converse(
             }
         };
         let certificates = stream.get_ref().1.peer_certificates();
-        let certificate = certificates.and_then(|all| all.first());
-        let client = guard.rules.client(address, certificate.map(|c| c.as_ref()));
+        let certificates = certificates.unwrap_or_default().into();
         let peer = Peer {
-            client: client.into(),
+            client: guard.rules.client(address, certificates).into(),
             place: slot.place.clone(),
+            service: guard.tls.clone(),
         };
         // If there is none, the answer to the request says so.
         peer.has_room(&guard.limits);

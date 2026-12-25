@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::*;
-use netanvil_certs::{files, Address, Ca, Error, Request, Scope, Unsigned};
+use netanvil_certs::{files, Address, Ca, Clock, Error, Request, Scope, Unsigned};
 use netanvil_serve::{Kind, Serial};
 
 fn addresses(all: &[&str]) -> Vec<Address> {
@@ -52,8 +52,8 @@ fn chmod(path: &Path, mode: u32) {
 fn is_usable(machine: &Machine, kind: Kind) {
     let files = machine.dir.files(kind);
     match kind {
-        Kind::Leader => drop(files.client(kind, Kind::Agent, now()).unwrap()),
-        _ => drop(files.server(kind, now()).unwrap()),
+        Kind::Leader => drop(files.client(kind, Kind::Agent, Clock::new(now)).unwrap()),
+        _ => drop(files.server(kind, Clock::new(now)).unwrap()),
     }
 }
 
@@ -335,7 +335,8 @@ fn where_the_ca_is_everything_happens_at_once() {
     machine.dir.init(&ca, &kinds, earlier).unwrap();
     let dir = &machine.dir;
     for kind in kinds {
-        let ended = dir.files(kind).server(kind, now()).unwrap_err().to_string();
+        let ended = dir.files(kind).server(kind, Clock::new(now));
+        let ended = ended.err().unwrap().to_string();
         assert!(ended.contains(&format!("certs renew {kind}")), "{ended}");
         let ca = dir.ca_of(kind).unwrap().unwrap();
         // Nobody finds half of it in the way later. The lock is empty.
@@ -349,7 +350,7 @@ fn where_the_ca_is_everything_happens_at_once() {
         for (lifetime, time, reason) in [
             (too_long, now(), "days"),
             // Only the CA itself knows that.
-            (None, ca.until() + DAY, "make a new one"),
+            (None, ca.until() + DAY, "certs renew ca"),
         ] {
             let error = dir.renew_here(&ca, kind, lifetime, time);
             let error = error.unwrap_err().to_string();

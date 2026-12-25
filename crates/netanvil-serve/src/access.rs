@@ -3,15 +3,17 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::StatusCode;
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::guard::Peer;
+use crate::limits::Holder;
 use crate::{Kind, Mark, Name, Permission, Refused, Serial};
 
 /// What a service is.
@@ -56,20 +58,91 @@ impl Port {
 /// What a service needs to know its clients. There is none without certificates.
 #[derive(Clone)]
 pub struct Access {
-    /// Asks each client for a certificate of a CA that the service trusts. What the
-    /// client may do then depends on the mark in it.
-    pub tls: Arc<rustls::ServerConfig>,
+    pub tls: Arc<dyn ServerTls>,
     /// Host names of web sites whose pages may use the service.
     pub allowed_hosts: Vec<String>,
 }
 
-/// What a client needs to use a service.
-#[derive(Clone)]
-pub struct Credentials {
-    /// Shows the certificate of the client, and knows who is such a service.
-    pub tls: Arc<rustls::ClientConfig>,
-    /// When that certificate ends.
-    pub until: SystemTime,
+/// What somebody has shown at the beginning of a connection: a certificate, and those
+/// between it and a CA.
+pub type Certificates = Arc<[CertificateDer<'static>]>;
+
+/// The certificate of a service, and the CAs whose clients it talks to. All of it can
+/// change while the service runs.
+pub trait ServerTls: Send + Sync {
+    /// What the certificate of the service says that it is.
+    fn kind(&self) -> Kind;
+
+    /// For a new connection. It asks the client for a certificate, and there is no
+    /// connection without a good one. What the client may do then depends on the mark
+    /// in it.
+    fn config(&self) -> Arc<rustls::ServerConfig>;
+
+    /// Whether the certificates that a client has shown at the beginning of its
+    /// connection are still good, or why not. This is asked for each request.
+    fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), String>;
+
+    /// When the certificate of the service ends.
+    fn until(&self) -> SystemTime;
+
+    /// The newest list of revoked certificates of each CA that the service trusts, and of
+    /// each CA between those and the certificate of a client, who has shown all of them.
+    fn revocation_lists(&self, client: &[CertificateDer<'static>]) -> Vec<RevocationList>;
+
+    /// Refuse the certificates in these lists from now on, given in PEM form, if one of
+    /// these CAs has signed them. Older ones than the present change nothing, and neither
+    /// do those of other CAs. It does not matter which client has brought them.
+    fn take_lists(&self, lists: &str, client: &[CertificateDer<'static>]) -> Result<(), String>;
+
+    /// Whether the service may run code of its clients. An error says why not: if that
+    /// code broke out, it would find something that is worth more than the service.
+    fn may_run_code(&self) -> Result<(), String>;
+}
+
+/// The newest list of revoked certificates of a CA. Two of them are the same if all of
+/// this is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationList {
+    /// The name of the CA.
+    pub ca: String,
+    /// Each list of a CA has a higher one than the list before. Without a list, whatever
+    /// the CA has revoked still counts.
+    pub number: Option<String>,
+    /// When the CA has signed the list, see [`timestamp`](crate::timestamp).
+    pub issued: Option<String>,
+}
+
+/// The certificate of a client, and the services that it believes. All of it can
+/// change while they are in use.
+pub trait ClientTls: Send + Sync {
+    /// For a new connection. As soon as this is another one than before, something is
+    /// not good any more or has been replaced. Connections with the one before must
+    /// not be used then.
+    fn config(&self) -> Arc<rustls::ClientConfig>;
+
+    /// When the certificate of the client ends.
+    fn until(&self) -> SystemTime;
+
+    /// By the clock that decides whether something has ended.
+    fn now(&self) -> SystemTime;
+
+    /// Whether the certificate of the client is still good after this time. An error
+    /// says how to get one that is. If no certificate can last that long, there is
+    /// only something to know, such as when to replace it.
+    fn lasts(&self, time: Duration) -> Result<Option<String>, String>;
+
+    /// The same about the certificate of a service, given as DER.
+    fn server_lasts(&self, certificate: &[u8], time: Duration) -> Result<Option<String>, String>;
+
+    /// When the certificate of a service ends, given as DER.
+    fn server_until(&self, certificate: &[u8]) -> Result<SystemTime, String>;
+
+    /// Who the client is for a service.
+    fn name(&self) -> Name;
+
+    /// The newest list of revoked certificates of each CA that the client trusts, and of
+    /// those between them and its own certificate. Also all of these lists in PEM form.
+    fn revocation_lists(&self) -> (Vec<RevocationList>, String);
 }
 
 /// What clients can do at a service.
@@ -86,16 +159,14 @@ impl Rules {
         all.filter(move |p| self.only.is_none_or(|only| *p == only))
     }
 
-    /// Who has opened this connection with this certificate. A CA that the service
-    /// trusts has signed it.
-    pub fn client(self, address: SocketAddr, certificate: Option<&[u8]>) -> Client {
-        let why = "a client certificate is required";
+    /// Who has opened this connection with these certificates. The first one is that of
+    /// the client, and a CA that the service trusts has signed it.
+    pub fn client(self, address: SocketAddr, certificates: Certificates) -> Client {
         Client {
             address,
-            serial: certificate.and_then(|der| Serial::read(der).ok()),
-            caller: certificate
-                .ok_or_else(|| why.into())
-                .and_then(|der| Caller::with(self, der)),
+            serial: certificates.first().and_then(|der| Serial::read(der).ok()),
+            caller: Caller::with(self, certificates.clone()),
+            certificates,
         }
     }
 }
@@ -108,6 +179,7 @@ pub(crate) struct Client {
     pub caller: Result<Caller, String>,
     /// That of the certificate, also if it does not say whose it is.
     pub serial: Option<Serial>,
+    pub certificates: Certificates,
 }
 
 impl Client {
@@ -125,9 +197,14 @@ impl Client {
         self.can(|p| !p.only_reads())
     }
 
-    /// Whether others have to make room for it.
-    pub fn comes_first(&self) -> bool {
-        self.can(Permission::controls_everything)
+    /// Who takes a place with this connection. Somebody who may do nothing here takes none
+    /// from others.
+    pub fn holder(&self) -> Option<Holder> {
+        let caller = self.caller.as_ref().ok().filter(|_| !self.is_nobody())?;
+        Some(Holder {
+            id: caller.who.serial.to_string(),
+            comes_first: self.can(Permission::controls_everything),
+        })
     }
 
     fn can(&self, is_that: impl Fn(Permission) -> bool) -> bool {
@@ -189,23 +266,27 @@ impl Needed {
 #[derive(Debug, Clone)]
 pub struct Caller {
     who: Who,
+    certificates: Certificates,
     kind: Kind,
     rules: Rules,
     needed: Needed,
 }
 
 impl Caller {
-    /// The owner of a certificate, without a connection.
+    /// Somebody with these certificates, without a connection.
     #[cfg(any(test, feature = "testing"))]
-    pub fn at(port: Port, certificate: &[u8]) -> Result<Self, String> {
-        Self::with(Rules { port, only: None }, certificate)
+    pub fn at(port: Port, certificates: Certificates) -> Result<Self, String> {
+        Self::with(Rules { port, only: None }, certificates)
     }
 
-    fn with(rules: Rules, certificate: &[u8]) -> Result<Self, String> {
+    fn with(rules: Rules, certificates: Certificates) -> Result<Self, String> {
+        let certificate = certificates.first();
+        let certificate = certificate.ok_or("a client certificate is required")?;
         let Mark { kind, name } = Mark::of_client(certificate)?;
         let serial = Serial::read(certificate)?;
         Ok(Self {
             who: Who { name, serial },
+            certificates,
             kind,
             rules,
             needed: Needed::default(),
@@ -214,6 +295,12 @@ impl Caller {
 
     pub fn who(&self) -> &Who {
         &self.who
+    }
+
+    /// For [`ServerTls::check`], if something of this caller lasts longer than the request:
+    /// it should not outlast the certificate.
+    pub fn certificates(&self) -> &Certificates {
+        &self.certificates
     }
 
     pub(crate) fn kind(&self) -> Kind {
@@ -289,6 +376,21 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
     }
 }
 
+/// From where the client of a request has connected. A handler that needs to know takes
+/// it as an argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientAddress(pub IpAddr);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientAddress {
+    type Rejection = Refused;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Refused> {
+        let peer = parts.extensions.get::<Peer>();
+        let peer = peer.ok_or_else(Refused::unknown_client)?;
+        Ok(Self(peer.client.address.ip().to_canonical()))
+    }
+}
+
 /// Listen on an address, given as `port` or `address:port`. A port alone means all
 /// interfaces.
 pub(crate) fn listen(address: &str) -> io::Result<TcpListener> {
@@ -343,7 +445,7 @@ mod tests {
         let mark = format!("netanvil:{kind}:x");
         let certificate = ca.client(&[&mark]).0;
         PORTS.map(|port| {
-            let caller = Caller::at(port, &certificate).ok();
+            let caller = Caller::at(port, [certificate.clone()].into()).ok();
             caller.iter().flat_map(Caller::permissions).collect()
         })
     }
@@ -389,10 +491,11 @@ mod tests {
                     only: Some(Permission::ReadMetrics),
                 };
                 let certificate = ca.client(&[&format!("netanvil:{kind}:x")]).0;
-                let client = rules.client(ADDRESS, Some(&certificate));
+                let client = rules.client(ADDRESS, [certificate].into());
                 let reads = client.may(Permission::ReadMetrics);
                 assert_eq!(client.is_nobody(), !reads, "{port:?} {kind}");
-                assert!(!client.can_change() && !client.comes_first());
+                assert!(!client.can_change());
+                assert!(client.holder().is_none_or(|holder| !holder.comes_first));
                 let expected = match kind {
                     Kind::Metrics => true,
                     Kind::Viewer | Kind::Operator => port != Port::Agent,
@@ -410,7 +513,7 @@ mod tests {
         let refusal = |port, only, mark: &str, needed| {
             let rules = Rules { port, only };
             let certificate = ca.client(&[mark]).0;
-            rules.client(ADDRESS, Some(&certificate)).refusal(needed)
+            rules.client(ADDRESS, [certificate].into()).refusal(needed)
         };
         let see = Some(Permission::ReadMetrics);
         for (said, expected) in [

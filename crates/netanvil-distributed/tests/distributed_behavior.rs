@@ -15,7 +15,7 @@ use netanvil_distributed::{
 };
 use netanvil_proto::cluster::TestRef;
 use netanvil_serve::Kind;
-use netanvil_types::{ConnectionConfig, DnsProtocolConfig, ProtocolConfig, RateConfig, TestConfig};
+use netanvil_types::{DnsProtocolConfig, ProtocolConfig, RateConfig, TestConfig};
 
 fn start_target_server() -> (SocketAddr, Arc<AtomicU64>) {
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
@@ -88,11 +88,8 @@ fn make_test_config(target_addr: SocketAddr, rps: f64, duration_secs: u64) -> Te
         targets: vec![format!("http://{}/", target_addr)],
         duration: Duration::from_secs(duration_secs),
         rate: RateConfig::Static { rps },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(10)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(10)),
         control_interval: Duration::from_secs(1),
         ..Default::default()
     }
@@ -202,13 +199,10 @@ fn distributed_dns_test_with_two_agents() {
         targets: vec![format!("dns://{}", dns_server.addr)],
         duration: Duration::from_secs(8),
         rate: RateConfig::Static { rps: 200.0 },
-        num_cores: 1,
-        connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_secs(5)),
-            ..Default::default()
-        },
+        cores: 1,
+        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
-        error_status_threshold: 0,
+        error_threshold: 0,
         protocol: Some(ProtocolConfig::Dns(DnsProtocolConfig {
             domains: vec!["example.com".into(), "test.com".into(), "foo.bar".into()],
             ..Default::default()

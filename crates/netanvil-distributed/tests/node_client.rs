@@ -25,7 +25,7 @@ fn run_as(leader: Credentials, agent: &str, target: &str) -> Result<DistributedT
         targets: vec![target.to_string()],
         duration: Duration::from_secs(2),
         rate: RateConfig::Static { rps: 50.0 },
-        num_cores: 1,
+        cores: 1,
         control_interval: Duration::from_secs(1),
         ..Default::default()
     };

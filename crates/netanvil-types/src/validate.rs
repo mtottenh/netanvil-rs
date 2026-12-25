@@ -329,12 +329,12 @@ impl SetpointConstraintConfig {
                 duration("gains.autotune_duration", autotune_duration)?;
                 weight("gains.smoothing", smoothing)
             }
-            GainsConfig::Manual { kp, ki, kd } => {
+            GainsConfig::Manual { kp, ki_per_s, kd_s } => {
                 non_negative("gains.kp", kp)?;
-                positive("gains.ki", ki).map_err(|e| {
+                positive("gains.ki_per_s", ki_per_s).map_err(|e| {
                     format!("{e} (without integral action the target is not reached)")
                 })?;
-                non_negative("gains.kd", kd)
+                non_negative("gains.kd_s", kd_s)
             }
         }
     }

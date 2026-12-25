@@ -64,23 +64,23 @@ fn every_field_of_0_1_36_keeps_its_value() {
         duration: Duration::from_secs(120),
         rate: RateConfig::Static { rps: 500.5 },
         headers: vec![("X-A".into(), "1".into()), ("X-A".into(), "2".into())],
-        num_cores: 3,
+        cores: 3,
+        timeout: Some(Duration::from_millis(1500)),
         connections: ConnectionConfig {
-            request_timeout: Some(Duration::from_millis(1500)),
             connection_policy: ConnectionPolicy::Mixed {
                 persistent_ratio: 0.5,
                 connection_lifetime: Some(ValueDistribution::Uniform { min: 10, max: 20 }),
             },
             ..Default::default()
         },
-        error_status_threshold: 500,
+        error_threshold: 500,
         external_metrics: Some(MetricsSource {
             url: "http://m.example/load".into(),
             field: "load".into(),
         }),
         http_version: HttpVersion::Http2,
         max_requests: Some(1000),
-        autostop_threshold: Some(7),
+        max_errors: Some(7),
         health_sample_rate: 0.25,
         ..Default::default()
     };
@@ -127,19 +127,19 @@ fn every_field_of_0_1_36_keeps_its_value() {
                 ..Default::default()
             }),
         },
+        timeout: Some(Duration::from_secs(3)),
+        max_in_flight: InFlightCap::Limit(77.try_into().unwrap()),
         connections: ConnectionConfig {
-            max_connections_per_core: Some(40),
+            max_connections: Some(40),
             connect_timeout: Duration::from_secs(2),
-            request_timeout: Some(Duration::from_secs(3)),
             connection_policy: ConnectionPolicy::KeepAlive,
             dns_mode: Some(DnsMode::PreferV6),
-            max_in_flight_per_core: InFlightCap::Limit(77.try_into().unwrap()),
         },
         control_interval: Duration::from_secs(5),
-        bandwidth_limit_bps: Some(56_000),
-        warmup_duration: Some(Duration::from_secs(6)),
-        refusestop_threshold: Some(8),
-        graceful_shutdown: false,
+        bandwidth: Some(56_000),
+        warmup: Some(Duration::from_secs(6)),
+        max_refused: Some(8),
+        drain_timeout: Some(Duration::ZERO),
         tls_client: Some(TlsClientConfig {
             client_cert: Some("cert".into()),
             client_key: Some("secret-2".into()),
@@ -149,9 +149,9 @@ fn every_field_of_0_1_36_keeps_its_value() {
             cipher_list: Some("TLS13_AES_128_GCM_SHA256".into()),
             disable_session_resumption: true,
         }),
-        target_bytes: Some(9),
+        max_bytes: Some(9),
         tracked_response_headers: vec!["X-Cache".into()],
-        md5_check_enabled: true,
+        check_md5: true,
         response_signal_headers: vec![ResponseSignalConfig {
             header: "X-Load".into(),
             signal_name: Some("load".into()),
@@ -173,8 +173,8 @@ fn rates_and_protocols_of_0_1_36_keep_their_values() {
     let test = |name: &str| to_json(&read(name, &stored[name]["spec"]));
 
     let tcp = test("tcp");
-    let steps = json!([[{"secs": 0, "nanos": 0}, 10.0], [{"secs": 90, "nanos": 0}, 20.0]]);
-    assert_eq!(tcp["rate"], json!({"Step": {"steps": steps}}));
+    let steps = json!([["0s", 10.0], ["90s", 20.0]]);
+    assert_eq!(tcp["rate"], json!({"type": "Step", "steps": steps}));
     assert_eq!(tcp["scheduler"], json!({"Poisson": {"seed": 42}}));
     assert_eq!(tcp["connections"]["connection_policy"], "AlwaysNew");
     assert_eq!(tcp["protocol"]["mode"], "rr");
@@ -187,9 +187,9 @@ fn rates_and_protocols_of_0_1_36_keep_their_values() {
 
     let dns = test("dns");
     assert_eq!(dns["protocol"]["domains"], "a.example,b.example");
-    let rate = &dns["rate"]["Adaptive"];
+    let rate = &dns["rate"];
     let old = &stored["dns"]["spec"]["rate"];
-    let warmup = json!({"rps": 20.0, "duration": {"secs": 2, "nanos": 500_000_000}});
+    let warmup = json!({"rps": 20.0, "duration": "2.5s"});
     assert_eq!(rate["warmup"], warmup);
     assert_eq!(rate["initial_rps"], 15.0);
     // Nobody could choose a floor in this form, and null would mean none.
@@ -215,39 +215,287 @@ fn rates_and_protocols_of_0_1_36_keep_their_values() {
         let constraint = constraints.iter().find(|c| c["id"] == id).unwrap();
         constraint["gains"].clone()
     };
-    let auto = |secs: u64, nanos: u32, smoothing: f64| {
-        let duration = Duration::new(secs, nanos);
-        json!({"autotune_duration": duration, "smoothing": smoothing})
-    };
-    assert_eq!(gains("auto"), auto(4, 500_000_000, 0.2));
-    assert_eq!(gains("plain"), auto(3, 0, 0.3));
+    let auto = |duration: &str, smoothing: f64| json!({"autotune_duration": duration, "smoothing": smoothing});
+    assert_eq!(gains("auto"), auto("4.5s", 0.2));
+    assert_eq!(gains("plain"), auto("3s", 0.3));
     // 0.1.36 has ignored gains of one's own, and stored what it did instead.
-    assert_eq!(gains("manual"), auto(3, 0, 0.3));
+    assert_eq!(gains("manual"), auto("3s", 0.3));
 
     let additive = read("additive", &start["additive"]).rate;
     let increase = json!({"type": "Additive", "increment": 5.0});
-    assert_eq!(to_json(&additive)["Adaptive"]["increase"], increase);
+    assert_eq!(to_json(&additive)["increase"], increase);
 }
 
 #[test]
 fn what_development_versions_have_stored_can_be_read() {
     let old = written_by_8caa32d();
     let udp = to_json(&read("udp", &old["udp"]));
-    assert_eq!(
-        udp["protocol"]["loss_timeout"],
-        json!({"secs": 2, "nanos": 0})
-    );
-    assert_eq!(udp["connections"]["max_in_flight_per_core"], "unlimited");
-    assert_eq!(
-        udp["drain_timeout"],
-        json!({"secs": 1, "nanos": 500_000_000})
-    );
+    assert_eq!(udp["protocol"]["loss_timeout"], json!("2s"));
+    assert_eq!(udp["max_in_flight"], "unlimited");
+    assert_eq!(udp["drain_timeout"], json!("1.5s"));
     assert_eq!(udp["criteria"].as_array().unwrap().len(), 1);
     let adaptive = to_json(&read("adaptive", &old["adaptive"]));
-    assert_eq!(adaptive["rate"]["Adaptive"]["floor"]["fraction"], 0.0);
+    assert_eq!(adaptive["rate"]["floor"]["fraction"], 0.0);
     assert_eq!(adaptive["body"], json!({"base64": "/w=="}));
-    assert_eq!(adaptive["connections"]["max_connections_per_core"], 7);
+    assert_eq!(adaptive["connections"]["max_connections"], 7);
     assert_eq!(adaptive["tls_client"]["client_key"], "[not stored]");
+}
+
+/// An `Adaptive` rate with one setpoint, in both old forms.
+fn with_gains(gains: Value, more: Value) -> [Value; 2] {
+    let mut setpoint = json!({"type": "Setpoint", "id": "s", "metric": "LatencyP99",
+        "target": 50.0, "gains": gains});
+    let more = more.as_object().unwrap().clone();
+    setpoint.as_object_mut().unwrap().extend(more);
+    let fields = json!({"bounds": {"min_rps": 1.0, "max_rps": 9.0}, "constraints": [setpoint]});
+    let mut tagged = fields.clone();
+    tagged["type"] = "Adaptive".into();
+    [tagged, json!({"Adaptive": fields})]
+}
+
+fn gains_of(rate: &RateConfig) -> Value {
+    to_json(rate)["constraints"][0]["gains"].clone()
+}
+
+#[test]
+fn gains_that_were_stored_have_the_same_effect() {
+    let gains = json!({"kp": 0.1, "ki": 0.2, "kd": 0.3});
+    // As of development versions, which had the units of today.
+    for old in with_gains(gains.clone(), json!({})) {
+        let same = json!({"kp": 0.1, "ki_per_s": 0.2, "kd_s": 0.3});
+        assert_eq!(gains_of(&read_rate(&old).unwrap()), same);
+    }
+    // 0.1.36 has ignored them.
+    for old in with_gains(gains, json!({"tracking_gain": 0.5})) {
+        let auto = to_json(&GainsConfig::default());
+        assert_eq!(gains_of(&read_rate(&old).unwrap()), auto);
+    }
+}
+
+#[test]
+fn old_gains_in_a_request_are_never_taken_for_new_ones() {
+    let (stored, _) = written_by_0_1_36();
+    let new_test = to_json(&read("http", &stored["http"]["spec"]));
+    for (gains, more, noted) in [
+        (
+            json!({"kp": 0.1, "ki": 0.2, "kd": 0.3}),
+            json!({}),
+            "`ki_per_s`",
+        ),
+        (json!({"kp": 0.1, "ki": 0.2}), json!({}), "other units"),
+        (json!({"kp": 0.1, "kd": 0.2}), json!({}), "other units"),
+        (json!({}), json!({"tracking_gain": 0.5}), "`tracking_gain`"),
+    ] {
+        for old in with_gains(gains, more) {
+            let mut test = stored["http"]["spec"].clone();
+            test["rate"] = old.clone();
+            for (explanation, rate) in [
+                (explain_rate(&old).unwrap(), ""),
+                (explain_test(&test).unwrap(), "/rate"),
+            ] {
+                let (reason, new) = explanation.split_once(": {").unwrap();
+                assert!(reason.contains(noted), "{explanation}");
+                let new: Value = serde_json::from_str(&format!("{{{new}")).unwrap();
+                let rate = new.pointer(rate).unwrap();
+                let rate: RateConfig = serde_json::from_value(rate.clone()).unwrap();
+                assert_eq!(gains_of(&rate), to_json(&GainsConfig::default()));
+            }
+            // Everything else has its new name already.
+            let mut test = new_test.clone();
+            test["rate"] = old;
+            assert!(serde_json::from_value::<TestConfig>(test.clone()).is_err());
+            let explanation = explain_test(&test).unwrap();
+            assert!(explanation.contains(noted), "{explanation}");
+            assert!(!explanation.contains("0.1.36 and older"), "{explanation}");
+        }
+    }
+}
+
+/// 0.1.36 took these beside gains of one's own, which it ignored.
+#[test]
+fn settings_of_the_tuning_are_kept_beside_old_gains() {
+    let gains = |duration| json!({"kp": 0.1, "ki": 0.2, "kd": 0.3, "autotune_duration": duration, "smoothing": 0.5});
+    let expected = json!({"autotune_duration": "5s", "smoothing": 0.5});
+    let [tagged, _] = with_gains(gains(json!("5s")), json!({"tracking_gain": 0.5}));
+    let [_, other] = with_gains(gains(json!({"secs": 5, "nanos": 0})), json!({}));
+    for old in [tagged.clone(), other] {
+        let (_, shown) = shown_rate(&old);
+        assert_eq!(shown["constraints"][0]["gains"], expected);
+    }
+    assert_eq!(gains_of(&read_rate(&tagged).unwrap()), expected);
+}
+
+/// The reason, and what is shown.
+fn shown_rate(old: &Value) -> (String, Value) {
+    let explanation = explain_rate(old).unwrap();
+    let (reason, shown) = explanation.split_once("current format: ").unwrap();
+    (reason.to_owned(), serde_json::from_str(shown).unwrap())
+}
+
+#[test]
+fn a_proportional_gain_alone_is_explained_in_the_old_format() {
+    let [tagged, old] = with_gains(json!({"kp": 0.1}), json!({}));
+    let (reason, shown) = shown_rate(&old);
+    assert!(reason.contains("other units"), "{reason}");
+    let automatic = to_json(&GainsConfig::default());
+    assert_eq!(shown["constraints"][0]["gains"], automatic);
+    // This is a mistake in the current one, about which serde says what is missing.
+    assert_eq!(explain_rate(&tagged), None);
+}
+
+#[test]
+fn what_an_old_test_did_by_default_is_written_out() {
+    let (stored, start) = written_by_0_1_36();
+    let shown = |old: &Value| -> Value {
+        let explanation = explain_test(old).unwrap();
+        let (_, shown) = explanation.split_once("current format: ").unwrap();
+        serde_json::from_str(shown).unwrap()
+    };
+    for name in ["udp", "dns", "http"] {
+        let mut old = stored[name]["spec"].clone();
+        old.as_object_mut().unwrap().remove("timeout");
+        assert_eq!(shown(&old)["timeout"], "30s", "{name}");
+    }
+    // Somebody has chosen the default of today.
+    let mut chosen = written_by_8caa32d()["udp"].clone();
+    chosen["timeout"] = Value::Null;
+    assert_eq!(shown(&chosen)["timeout"], Value::Null);
+
+    let missing = |given: Option<&str>| {
+        let mut metric = json!({"name": "load"});
+        if let Some(given) = given {
+            metric["on_missing"] = given.into();
+        }
+        for (test, form) in [(&stored["http"]["spec"], 0), (&start["http"], 1)] {
+            let old = with_gains(json!({}), json!({"metric": metric}))[form].clone();
+            let mut test = test.clone();
+            test["rate"] = old.clone();
+            let expected = given.unwrap_or("Ignore");
+            let metric = &shown(&test)["rate"]["constraints"][0]["metric"];
+            assert_eq!(metric["on_missing"], expected);
+            if form == 1 {
+                let (_, rate) = shown_rate(&old);
+                assert_eq!(rate["constraints"][0]["metric"], *metric);
+            }
+        }
+    };
+    missing(None);
+    missing(Some("Hold"));
+}
+
+/// serde says that something is there twice, or that it must not be `null`. Neither
+/// makes it an old test, and which of two values counts is not for us to say.
+#[test]
+fn a_mistake_in_the_current_format_does_not_make_it_old() {
+    let test = r#"{"targets": ["http://a/"], "duration": "5s", "duration": "6s",
+        "rate": {"type": "Static", "rps": 1}}"#;
+    let error = serde_json::from_str::<TestConfig>(test).unwrap_err();
+    assert!(error.to_string().contains("duplicate field"), "{error}");
+    assert_eq!(explain_test(&serde_json::from_str(test).unwrap()), None);
+
+    let mut with_null = to_json(&TestConfig::default());
+    for (option, null) in [
+        ("method", Value::Null),
+        ("connections", json!({"connect_timeout": null})),
+    ] {
+        with_null[option] = null;
+        assert!(serde_json::from_value::<TestConfig>(with_null.clone()).is_err());
+        assert_eq!(explain_test(&with_null), None, "{option}");
+    }
+    let minimal = json!({"targets": ["http://a/"], "duration": "5s", "method": null,
+        "rate": {"type": "Static", "rps": 1}});
+    assert_eq!(explain_test(&minimal), None);
+    let rate = r#"{"type": "Static", "rps": 1, "rps": 2}"#;
+    assert!(serde_json::from_str::<RateConfig>(rate).is_err());
+    assert_eq!(explain_rate(&serde_json::from_str(rate).unwrap()), None);
+}
+
+#[test]
+fn every_duration_of_a_rate_is_translated() {
+    let old = json!({"Adaptive": {"bounds": {"min_rps": 1.0, "max_rps": 9.0}, "constraints": [],
+        "warmup": {"rps": 2.0, "duration": {"secs": 1, "nanos": 0}},
+        "cooldown": {"feedback_delay": {"secs": 2, "nanos": 500_000_000}},
+        "floor": {"window": {"secs": 3, "nanos": 0}}}});
+    let rate = to_json(&read_rate(&old).unwrap());
+    assert_eq!(rate["warmup"]["duration"], "1s");
+    assert_eq!(rate["cooldown"]["feedback_delay"], "2.5s");
+    assert_eq!(rate["floor"]["window"], "3s");
+}
+
+/// Somebody may send back what was shown without looking at it.
+#[test]
+fn a_test_with_a_placeholder_is_refused() {
+    let test = |option: &str, value: &Value| {
+        let mut test = to_json(&TestConfig::default());
+        if option == "protocol" {
+            test["targets"] = json!(["redis://a:1"]);
+        }
+        if option == "tls_client" {
+            test["targets"] = json!(["https://a/"]);
+        }
+        test[option] = value.clone();
+        serde_json::from_value::<TestConfig>(test).unwrap()
+    };
+    for mark in ["[fill in]", "[hidden]"] {
+        let redis = |name: &str, value: Value| {
+            let mut redis = json!({"type": "Redis"});
+            redis[name] = value;
+            ("protocol", redis)
+        };
+        for (option, value) in [
+            ("targets", json!(["http://b/", format!("http://a/{mark}")])),
+            ("targets", json!([format!("http://a/b?{mark}")])),
+            ("headers", json!([["X-A", mark]])),
+            ("body", json!(mark)),
+            (
+                "external_metrics",
+                json!({"url": format!("http://a/{mark}"), "field": "x"}),
+            ),
+            redis("password", json!(mark)),
+            redis("command", json!(mark)),
+            redis("args", json!(["a", mark])),
+            ("tls_client", json!({"client_cert": mark})),
+        ] {
+            let error = test(option, &value).validate().unwrap_err().to_string();
+            assert!(error.contains(option), "{option}: {error}");
+            assert!(error.contains("original"), "{option}: {error}");
+        }
+    }
+    for (option, value) in [
+        ("headers", json!([["X-A", "is [hidden] here"]])),
+        ("body", json!({"base64": "/w=="})),
+        ("targets", json!(["http://a/b?c=[hidden]&d=1"])),
+    ] {
+        test(option, &value).validate().unwrap();
+    }
+}
+
+/// They were only ever written by code between two releases.
+#[test]
+fn limits_of_plugins_in_milliseconds_can_be_read() {
+    let mut old = written_by_8caa32d()["udp"].clone();
+    let limits = json!({"load_timeout_ms": 1500, "call_timeout_ms": 20, "memory_mb": 64});
+    old["plugin"] = json!({"plugin_type": "Lua", "source": "", "limits": limits});
+    let limits = read("limits", &old).plugin.unwrap().limits;
+    assert_eq!(limits.load_timeout, Duration::from_millis(1500));
+    assert_eq!(limits.call_timeout, Duration::from_millis(20));
+    assert_eq!(limits.memory_mb, 64);
+}
+
+#[test]
+fn not_waiting_for_requests_is_a_drain_timeout_of_zero() {
+    let mut old = written_by_8caa32d()["udp"].clone();
+    for (graceful, drain) in [
+        (json!(true), "1.5s"),
+        (json!(null), "1.5s"),
+        (json!(false), "0s"),
+    ] {
+        old["graceful_shutdown"] = graceful.clone();
+        let new = to_json(&read("drain", &old));
+        assert_eq!(new["drain_timeout"], drain, "{graceful}");
+    }
+    old["graceful_shutdown"] = 1.into();
+    assert!(read_test(&old).is_err());
 }
 
 #[test]
@@ -275,7 +523,7 @@ fn only_a_limit_that_was_chosen_is_kept() {
     ] {
         let mut old = old.clone();
         old[name] = value;
-        let limit = read(name, &old).connections.max_connections_per_core;
+        let limit = read(name, &old).connections.max_connections;
         assert_eq!(limit, expected);
     }
 }
@@ -474,22 +722,40 @@ fn fill_in(shown: &mut Value, original: &Value) {
     }
 }
 
+/// Manual gains cannot be taken over from a request.
+fn automatic_gains(rate: &mut Value) {
+    if let Some(constraints) = rate.get_mut("constraints").and_then(Value::as_array_mut) {
+        for constraint in constraints {
+            if constraint["gains"].get("kp").is_some() {
+                constraint["gains"] = to_json(&GainsConfig::default());
+            }
+        }
+    }
+}
+
 #[test]
 fn an_explanation_shows_the_same_test() {
     for (name, old) in all() {
         let explanation = explain_test(&old).unwrap_or_else(|| panic!("{name}"));
         let (_, shown) = explanation.split_once("current format: ").unwrap();
         let mut shown: Value = serde_json::from_str(shown).unwrap();
-        let original = to_json(&read(&name, &old));
+        let mut original = to_json(&read(&name, &old));
+        automatic_gains(&mut original["rate"]);
         fill_in(&mut shown, &original);
         let shown: TestConfig = serde_json::from_value(shown).unwrap();
         assert_eq!(to_json(&shown), original, "{name}");
     }
     for (name, old) in all() {
         let old = &old["rate"];
+        if serde_json::from_value::<RateConfig>(old.clone()).is_ok() {
+            assert_eq!(explain_rate(old), None, "{name}");
+            continue;
+        }
         let explanation = explain_rate(old).unwrap_or_else(|| panic!("{name}"));
         let (_, shown) = explanation.split_once("current format: ").unwrap();
         let shown: RateConfig = serde_json::from_str(shown).unwrap();
-        assert_eq!(to_json(&shown), to_json(&read_rate(old).unwrap()), "{name}");
+        let mut original = to_json(&read_rate(old).unwrap());
+        automatic_gains(&mut original);
+        assert_eq!(to_json(&shown), original, "{name}");
     }
 }

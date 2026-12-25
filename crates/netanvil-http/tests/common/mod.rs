@@ -172,9 +172,20 @@ pub fn hyper_server<F>(
 where
     F: Future<Output = Response<Body>> + Send + 'static,
 {
+    hyper_server_at("127.0.0.1:0", tls, respond)
+}
+
+pub fn hyper_server_at<F>(
+    addr: &str,
+    tls: Option<rustls::ServerConfig>,
+    respond: impl Fn(Request<Incoming>) -> F + Clone + Send + 'static,
+) -> HyperServer
+where
+    F: Future<Output = Response<Body>> + Send + 'static,
+{
     let seen = Arc::new(Seen::default());
     let shared = seen.clone();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind(addr).unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
     let serve = async move {

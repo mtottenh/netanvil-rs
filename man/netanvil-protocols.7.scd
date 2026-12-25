@@ -57,7 +57,8 @@ give a *--url* for each. For *http* and *https*, see *--dns-mode*.
 	*--max-connections*; for TCP and Redis the same as _always-new_. _mixed_: reuse a fraction controlled by
 	*--persistent-ratio*. For https:// targets, _always-new_ and _no-reuse_ do
 	a full TLS handshake every time. To measure resumed handshakes, use
-	_mixed_ with *--persistent-ratio* _0_ instead.
+	_mixed_ with *--persistent-ratio* _0_ instead. Each core remembers the TLS
+	sessions of up to 1024 hosts.
 
 *--persistent-ratio* _FRACTION_
 	For *mixed* policy only: fraction (0.0-1.0) of requests that reuse

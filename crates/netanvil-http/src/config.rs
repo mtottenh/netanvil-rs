@@ -10,6 +10,7 @@ use netanvil_types::{ConnectionPolicy, Protocol};
 use crate::connect::{load_tls, TlsSetup};
 use crate::executor::HttpExecutor;
 use crate::observed::ObserveConfig;
+use crate::tls::resumption;
 
 /// How an [`HttpExecutor`] connects and what it reports.
 #[derive(Debug, Clone)]
@@ -110,9 +111,7 @@ impl HttpExecutorFactory {
         // gets its own copy.
         let tls = self.tls.as_ref().map_err(String::clone).map(|shared| {
             let mut tls = rustls::ClientConfig::clone(shared);
-            if !self.config.tls.disable_session_resumption {
-                tls.resumption = rustls::client::Resumption::default();
-            }
+            tls.resumption = resumption(&self.config.tls);
             Arc::new(tls)
         });
         HttpExecutor::with_tls_setup(self.config.clone(), Some(tls), observe)

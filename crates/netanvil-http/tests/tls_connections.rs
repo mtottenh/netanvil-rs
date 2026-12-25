@@ -233,3 +233,25 @@ fn sessions_are_resumed_unless_disabled() {
         assert_eq!(resumed, [false, again, again]);
     }
 }
+
+/// rustls would remember 32 on its own.
+#[test]
+fn sessions_of_many_hosts_are_resumed() {
+    let hosts: Vec<String> = (1..=40).map(|n| format!("127.0.0.{n}")).collect();
+    let names: Vec<&str> = hosts.iter().map(String::as_str).collect();
+    let certs = Certs::for_names(&names);
+    let server = hyper_server_at("0.0.0.0:0", Some(certs.server(&[])), |_| async {
+        hyper::Response::new(full("hello"))
+    });
+    block_on(async {
+        let config = config(certs.client(), HttpVersion::Http1);
+        let executor = HttpExecutorFactory::new(config).executor(None);
+        for host in [names.clone(), names].concat() {
+            let url = format!("https://{host}:{}/", server.addr.port());
+            assert_ok(&send(&executor, with_header(get(url), "connection", "close")).await);
+        }
+    });
+    let handshakes = server.seen.handshakes.lock().unwrap();
+    let resumed: Vec<bool> = handshakes.iter().map(|(.., resumed)| *resumed).collect();
+    assert_eq!(resumed, [[false; 40], [true; 40]].concat());
+}

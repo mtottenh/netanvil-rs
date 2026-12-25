@@ -136,6 +136,9 @@ to get the old number, which was the number of CPUs minus 2.
   which costs many servers more CPU time than X25519. Now X25519 is first again, as
   in release 0.1.36. With a server that insists on P-384, they can take a round trip
   longer instead, see netanvil-protocols(7).
+- **With more than 32 https hosts, TLS sessions are resumed as well.** Each host was
+  forgotten before its turn came again, so all new connections needed a full
+  handshake.
 
 ### Names of delays
 

@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::Resumption;
 use rustls::crypto::ring::{default_provider, kx_group};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -64,9 +65,7 @@ pub fn build_tls_config(
     };
 
     // --- Session resumption ---
-    if config.disable_session_resumption {
-        client_config.resumption = rustls::client::Resumption::disabled();
-    }
+    client_config.resumption = resumption(config);
 
     if let Some(name) = &config.sni_override {
         ServerName::try_from(name.as_str()).map_err(|_| "server name (SNI): not a valid name")?;
@@ -80,6 +79,19 @@ pub fn build_tls_config(
     };
 
     Ok(client_config)
+}
+
+/// Remembers the sessions of up to 1024 hosts. The oldest one makes room for a new
+/// one, so with more of them in turns, each is forgotten before its turn comes
+/// again. rustls has 32 by default, but tests can have more targets.
+pub(crate) fn resumption(config: &TlsClientConfig) -> Resumption {
+    const HOSTS: usize = 1024;
+    // rustls divides the number by the tickets that it keeps for a host.
+    const TICKETS: usize = 8;
+    match config.disable_session_resumption {
+        true => Resumption::disabled(),
+        false => Resumption::in_memory_sessions(HOSTS * TICKETS),
+    }
 }
 
 /// Offers the key exchange X25519 first, because most servers take the first one.

@@ -109,11 +109,17 @@ to get the old number, which was the number of CPUs minus 2.
   answer count as slower than all others, also if they were still waiting for a
   connection when the test ended or gave up waiting.
 - **A test in which requests wait for a connection for longer than the server takes to
-  answer them counts as limited by the client** (`TooFewConnections`). It used to
-  be healthy, or the server was said to answer slowly. It does not mean that the server
-  is not at fault: that cannot be told from the waits, and the report says so. New in
-  the `saturation` part are `service_time_usual_ns` and `service_time_mean_ns`. If the
-  mean is much higher, look for pauses and slow requests of the server.
+  answer them is not healthy.** It used to be, or the server was said to answer slowly.
+  The `assessment` in JSON has a new value for it, `WaitedForConnections`, and
+  `client_signals` has `TooFewConnections`. It does not say that the client is at fault,
+  nor that the server is not: that cannot be told from the waits, and the report says
+  so. The same is said of requests that were given up because no connection became free,
+  which used to be `ClientSaturated`. If there is also something wrong with the client
+  or the server, `assessment` names that, and `client_signals` still has the waits. For
+  Prometheus, `netanvil_client_saturated` is 0 if there were only waits, and the new
+  gauge `netanvil_too_few_connections` is 1. New in the `saturation` part are
+  `service_time_usual_ns` and `service_time_mean_ns`. If the mean is much higher, look
+  for pauses and slow requests of the server.
 - **Requests without an answer raise the latency in `--require`.** If 4% of all
   got none, `latency-p95` is nearly the highest latency of the others, as these are
   slower than all of them. It used to be the 95th percentile of the others, as in the

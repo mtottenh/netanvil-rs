@@ -432,16 +432,20 @@ Each tick, and once for the whole test, the load is assessed:
   tells which. More client capacity does not help.
 
 Waits for connections do not say whose fault they are: more connections would have
-ended them, but so would a faster server. No figure of the client tells the two apart.
-A server that paused looks like one with service times that vary a lot, as those of a
-cache do, and one that was slow from the start looks like one that needs more
-connections. So `client_signals` has `TooFewConnections`, the text names both remedies,
-and nothing is held against the server just because of the waits. That includes
-requests that are dropped at the in-flight limit or unfinished at the end, as most of
-them were in the queue, unless the server was silent until the end. The report shows
-how long requests waited, and the usual and the mean service time: the usual one is
-the lowest median of any 100 successive requests or more, so it does not change when a
-server stays slow. A mean that is much higher is a reason to look at the server.
+ended them, but so would a faster server. No figure of the client tells the two
+apart. A server that paused looks like one with service times that vary a lot, as
+those of a cache do, and one that was slow from the start looks like one that needs
+more connections. So `client_signals` has `TooFewConnections`, which is the only
+signal that does not make the client count as saturated: without others, the
+assessment is `WaitedForConnections`. If the client or the server also has a real
+signal, the assessment is about that alone, and the same goes for the agents of a
+leader taken together. The text names both remedies, and nothing is held against the
+server just because of the waits. That includes requests that are dropped at the
+in-flight limit or unfinished at the end, as most of them were in the queue, unless
+the server was silent until the end. The report shows how long requests waited, and
+the usual and the mean service time: the usual one is the lowest median of any 100
+successive requests or more, so it does not change when a server stays slow. A mean
+that is much higher is a reason to look at the server.
 
 If a few workers drop much more of their requests than the others (more than 1%,
 at least 30 requests, and more than twice as large a part as the median worker), `workers_behind` says how many, and `worst_workers` names up to three
@@ -769,14 +773,13 @@ the notes of the verdict.
 ## Saturation detection
 
 Each coordinator tick, the system classifies the test state as `Healthy`,
-`ClientSaturated`, `ServerSaturated`, or `BothSaturated`. Client saturation is
-detected from backpressure drops (fire channel full), scheduling delay
-(from the intended time to the start of execution), too few dispatched
+`ClientSaturated`, `ServerSaturated`, `BothSaturated`, or `WaitedForConnections`.
+Client saturation is detected from backpressure drops (fire channel full), scheduling
+delay (from the intended time to the start of execution), too few dispatched
 requests, failures inside the client, and workers that do not report. Server
 saturation is detected from failed, slow, withheld and unanswered requests, see
 [Saturation](#saturation). The timer thread's drops are known for each worker, so
-that a single one that is behind can be named, by the leader together with its
-agent.
+that a single one that is behind can be named, by the leader together with its agent.
 
 ## Protocols
 

@@ -624,15 +624,8 @@ fn name_workers(info: &mut SaturationInfo, per_worker: &[HandoutCounts], cpus: &
 
 /// Draw the conclusion from the signals.
 fn concluded(info: SaturationInfo) -> SaturationInfo {
-    let client = !info.client_signals.is_empty();
-    let server = !info.server_signals.is_empty();
     SaturationInfo {
-        assessment: match (client, server) {
-            (false, false) => SaturationAssessment::Healthy,
-            (true, false) => SaturationAssessment::ClientSaturated,
-            (false, true) => SaturationAssessment::ServerSaturated,
-            (true, true) => SaturationAssessment::BothSaturated,
-        },
+        assessment: SaturationAssessment::from_signals(&info.client_signals, &info.server_signals),
         ..info
     }
 }
@@ -1231,6 +1224,7 @@ mod tests {
         assert_eq!(end.connection_wait_max_ns / 1_000_000, 2_950);
         assert_eq!(end.connection_wait_mean_ns / 1_000_000, 1_475);
         assert_eq!((end.connection_wait_ratio * 60.0).round(), 57.0);
+        assert_eq!(end.assessment, WaitedForConnections);
     }
 
     #[test]

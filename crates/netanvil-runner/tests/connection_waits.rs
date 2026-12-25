@@ -159,16 +159,16 @@ fn too_few_connections_do_not_make_the_server_look_slow() {
         let latency = result.latency_p50.unwrap();
         assert!(latency >= 500 * MS, "{protocol} {latency:?}");
         let s = &result.saturation;
-        assert_eq!(
-            s.assessment,
-            SaturationAssessment::ClientSaturated,
-            "{protocol} {s:?}"
-        );
-        // Requests may also start late if the machine is busy.
         assert!(
             s.client_signals.contains(&ClientSignal::TooFewConnections),
             "{protocol} {s:?}"
         );
+        // Requests may also start late if the machine is busy.
+        let expected = match s.client_signals.len() {
+            1 => SaturationAssessment::WaitedForConnections,
+            _ => SaturationAssessment::ClientSaturated,
+        };
+        assert_eq!(s.assessment, expected, "{protocol} {s:?}");
         assert!(s.connection_wait_ratio > 0.5, "{protocol} {s:?}");
         assert!(s.connection_wait_max_ns > 1_000_000_000, "{protocol} {s:?}");
         let report = Report { result: &result }.to_string();

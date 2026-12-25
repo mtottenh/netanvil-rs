@@ -1463,11 +1463,11 @@ async fn a_saturated_agent_gets_what_it_can_do() {
 #[tokio::test(start_paused = true)]
 async fn an_agent_whose_requests_wait_for_connections_keeps_its_share() {
     let waits: fn(&mut WindowReport) = |w| {
-        w.saturation.assessment = SaturationAssessment::BothSaturated;
+        w.saturation.assessment = SaturationAssessment::ServerSaturated;
         w.saturation.client_signals = vec![ClientSignal::TooFewConnections];
     };
     let gives_up: fn(&mut WindowReport) = |w| {
-        w.saturation.assessment = SaturationAssessment::ClientSaturated;
+        w.saturation.assessment = SaturationAssessment::WaitedForConnections;
         w.saturation.client_signals = vec![ClientSignal::TooFewConnections];
         w.totals.client_errors = w.totals.requests / 2;
         w.totals.errors = w.totals.client_errors;

@@ -700,12 +700,13 @@ fn a_lack_of_sockets_is_not_blamed_on_the_server() {
     let late = late.load(SeqCst);
     assert!(blamed <= late, "{blamed} timeouts, {late} late replies");
     assert_eq!(result.packets_lost, blamed);
-    assert_eq!(
-        result.saturation.assessment,
-        SaturationAssessment::ClientSaturated,
-        "{:?}",
-        result.saturation
-    );
+    let s = &result.saturation;
+    // Requests may also start late if the machine is busy.
+    let expected = match s.client_signals[..] {
+        [ClientSignal::TooFewConnections] => SaturationAssessment::WaitedForConnections,
+        _ => SaturationAssessment::ClientSaturated,
+    };
+    assert_eq!(s.assessment, expected, "{s:?}");
     // 200 are possible.
     let answered = result.total_requests - result.total_errors;
     assert!(answered > 120, "only {answered}");

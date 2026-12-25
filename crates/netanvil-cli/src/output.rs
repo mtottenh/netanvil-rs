@@ -367,27 +367,53 @@ fn saturation(result: &StoredTestResult) -> String {
     let drops = |n: &&StoredNodeResult| n.client_signals.contains(&ClientSignal::Backpressure);
     let mut too_busy = result.nodes.iter().filter(drops);
     let only_some_workers = too_busy.all(|node| node.only_some_workers_behind == Some(true));
-    let client = || {
-        let label = match result.client_signals[..] {
-            // Which can be the server's fault.
-            [ClientSignal::TooFewConnections] => "waits for connections",
-            _ => "client",
-        };
+    let with_reasons = |label| {
         let reasons = ClientSignal::describe_all(&result.client_signals, only_some_workers);
         format!("{label} ({reasons})")
     };
+    // Which can be the server's fault.
+    let waits = "waits for connections";
     match result.saturation {
         None => "unknown".into(),
         Some(SaturationAssessment::Healthy) => "none".into(),
-        Some(SaturationAssessment::ClientSaturated) => client(),
-        Some(SaturationAssessment::ServerSaturated) => "server".into(),
-        Some(SaturationAssessment::BothSaturated) => format!("{} and server", client()),
+        Some(SaturationAssessment::WaitedForConnections) => with_reasons(waits),
+        Some(SaturationAssessment::ClientSaturated) => with_reasons("client"),
+        Some(SaturationAssessment::ServerSaturated) => match result.client_signals[..] {
+            [] => "server".into(),
+            _ => format!("server, and {}", with_reasons(waits)),
+        },
+        Some(SaturationAssessment::BothSaturated) => {
+            format!("{} and server", with_reasons("client"))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_for_connections_are_no_fault_of_the_client() {
+        use SaturationAssessment::*;
+        let report = |assessment, client_signals| {
+            let result = StoredTestResult {
+                saturation: Some(assessment),
+                client_signals,
+                ..Default::default()
+            };
+            saturation(&result)
+        };
+        let waits = ClientSignal::TooFewConnections;
+        let starts_with = |report: String, start| assert!(report.starts_with(start), "{report}");
+        let start = "waits for connections (there were too few connections";
+        starts_with(report(WaitedForConnections, vec![waits]), start);
+        let start = "server, and waits for connections (there were too few connections";
+        starts_with(report(ServerSaturated, vec![waits]), start);
+        assert_eq!(report(ServerSaturated, vec![]), "server");
+        // One agent waits, another is too busy.
+        let both = vec![waits, ClientSignal::LateStarts];
+        starts_with(report(ClientSaturated, both), "client (");
+    }
 
     #[test]
     fn a_report_names_the_agents_whose_workers_are_behind() {

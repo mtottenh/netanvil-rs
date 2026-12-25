@@ -443,7 +443,8 @@ pub struct SaturationInfo {
     /// Why the server counts as saturated. Empty if it does not.
     #[serde(default)]
     pub server_signals: Vec<ServerSignal>,
-    /// Why the client counts as saturated. Empty if it does not.
+    /// What was noticed about the client. It counts as saturated if there is more than
+    /// [`ClientSignal::TooFewConnections`].
     #[serde(default)]
     pub client_signals: Vec<ClientSignal>,
 }
@@ -502,7 +503,7 @@ impl SaturationInfo {
     }
 }
 
-/// An observation that the client does not keep up.
+/// An observation that the client does not keep up, or has too few connections.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ClientSignal {
@@ -606,15 +607,92 @@ pub enum SaturationAssessment {
     Healthy,
     /// Client can't generate fast enough, see [`ClientSignal`].
     ClientSaturated,
-    /// Server can't handle the load — latency/errors rising.
+    /// Server can't handle the load — latency/errors rising. If requests also waited
+    /// for connections, the client signals say so.
     ServerSaturated,
     /// Both client and server are struggling.
     BothSaturated,
+    /// Requests waited for connections, and that is all that was noticed. It can be
+    /// the fault of either side, see [`ClientSignal::TooFewConnections`].
+    WaitedForConnections,
+}
+
+impl SaturationAssessment {
+    /// The assessment if these are at fault, and if requests had to wait for
+    /// connections. The waits only count if nobody is, as they blame nobody.
+    fn of(client: bool, server: bool, waits: bool) -> Self {
+        match (client, server) {
+            (true, true) => Self::BothSaturated,
+            (true, false) => Self::ClientSaturated,
+            (false, true) => Self::ServerSaturated,
+            (false, false) if waits => Self::WaitedForConnections,
+            (false, false) => Self::Healthy,
+        }
+    }
+
+    /// The conclusion from what was noticed.
+    pub fn from_signals(client: &[ClientSignal], server: &[ServerSignal]) -> Self {
+        let is_wait = |signal: &ClientSignal| *signal == ClientSignal::TooFewConnections;
+        Self::of(
+            !client.iter().all(is_wait),
+            !server.is_empty(),
+            client.iter().any(is_wait),
+        )
+    }
+
+    /// Whether the client is at fault, alone or not.
+    pub fn is_client_saturated(self) -> bool {
+        matches!(self, Self::ClientSaturated | Self::BothSaturated)
+    }
+
+    /// Whether the server is at fault, alone or not.
+    pub fn is_server_saturated(self) -> bool {
+        matches!(self, Self::ServerSaturated | Self::BothSaturated)
+    }
+
+    /// The assessment of two nodes together.
+    pub fn combined_with(self, other: Self) -> Self {
+        Self::of(
+            self.is_client_saturated() || other.is_client_saturated(),
+            self.is_server_saturated() || other.is_server_saturated(),
+            [self, other].contains(&Self::WaitedForConnections),
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_for_connections_blame_nobody() {
+        use ClientSignal::{LateStarts, TooFewConnections};
+        use SaturationAssessment::*;
+        let of = SaturationAssessment::from_signals;
+        let server = [ServerSignal::Errors];
+        assert_eq!(of(&[], &[]), Healthy);
+        assert_eq!(of(&[TooFewConnections], &[]), WaitedForConnections);
+        assert_eq!(of(&[TooFewConnections], &server), ServerSaturated);
+        assert_eq!(of(&[TooFewConnections, LateStarts], &[]), ClientSaturated);
+        assert_eq!(of(&[LateStarts], &server), BothSaturated);
+    }
+
+    #[test]
+    fn nodes_together_have_the_faults_of_all() {
+        use SaturationAssessment::*;
+        for (a, b, both) in [
+            (Healthy, Healthy, Healthy),
+            (Healthy, WaitedForConnections, WaitedForConnections),
+            (Healthy, ClientSaturated, ClientSaturated),
+            (Healthy, BothSaturated, BothSaturated),
+            (WaitedForConnections, ClientSaturated, ClientSaturated),
+            (WaitedForConnections, ServerSaturated, ServerSaturated),
+            (ServerSaturated, ClientSaturated, BothSaturated),
+        ] {
+            assert_eq!(a.combined_with(b), both, "{a:?} {b:?}");
+            assert_eq!(b.combined_with(a), both, "{b:?} {a:?}");
+        }
+    }
 
     #[test]
     fn packet_loss_is_a_range_if_requests_were_given_up() {

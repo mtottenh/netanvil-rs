@@ -331,9 +331,8 @@ impl fmt::Display for ProgressLine<'_> {
 
         // Show saturation warning inline when detected
         match u.saturation.assessment {
-            SaturationAssessment::ClientSaturated => {
-                write!(f, "  [{}]", client_label(&u.saturation))?
-            }
+            SaturationAssessment::WaitedForConnections => write!(f, "  [WAITS FOR CONNECTIONS]")?,
+            SaturationAssessment::ClientSaturated => write!(f, "  [CLIENT SATURATED]")?,
             SaturationAssessment::ServerSaturated if u.saturation.only_in_flight_limit() => {
                 write!(f, "  [IN-FLIGHT LIMIT]")?
             }
@@ -353,35 +352,29 @@ impl fmt::Display for ProgressLine<'_> {
 }
 
 /// `None` if there is nothing to complain about.
-/// Those who only read this should not stop looking at the server if it can be the
-/// reason.
-fn client_label(s: &SaturationInfo) -> &'static str {
-    match s.client_signals[..] {
-        [ClientSignal::TooFewConnections] => "WAITS FOR CONNECTIONS",
-        _ => "CLIENT SATURATED",
-    }
-}
-
 fn describe_assessment(s: &SaturationInfo) -> Option<String> {
-    let client = format!(
-        "{} — {}",
-        client_label(s),
-        ClientSignal::describe_all(&s.client_signals, s.only_some_workers_behind)
-    );
-    let server = if s.only_in_flight_limit() {
-        "IN-FLIGHT LIMIT REACHED — requests were not sent because too many others \
+    let client = (!s.client_signals.is_empty()).then(|| {
+        // Those who only read this should not stop looking at the server if it can be
+        // the reason.
+        let label = match s.assessment.is_client_saturated() {
+            true => "CLIENT SATURATED",
+            false => "WAITS FOR CONNECTIONS",
+        };
+        let reasons = ClientSignal::describe_all(&s.client_signals, s.only_some_workers_behind);
+        format!("{label} — {reasons}")
+    });
+    let server = s.assessment.is_server_saturated().then(|| {
+        if s.only_in_flight_limit() {
+            "IN-FLIGHT LIMIT REACHED — requests were not sent because too many others \
          were unanswered; if the server is just slow, raise --max-in-flight"
-            .to_string()
-    } else {
-        let signals: Vec<_> = s.server_signals.iter().map(describe_signal).collect();
-        format!("SERVER SATURATED — {}", signals.join(", "))
-    };
-    match s.assessment {
-        SaturationAssessment::Healthy => None,
-        SaturationAssessment::ClientSaturated => Some(client),
-        SaturationAssessment::ServerSaturated => Some(server),
-        SaturationAssessment::BothSaturated => Some(format!("{client}\n{:19}{server}", "")),
-    }
+                .to_string()
+        } else {
+            let signals: Vec<_> = s.server_signals.iter().map(describe_signal).collect();
+            format!("SERVER SATURATED — {}", signals.join(", "))
+        }
+    });
+    let lines: Vec<_> = client.into_iter().chain(server).collect();
+    (!lines.is_empty()).then(|| lines.join(&format!("\n{:19}", "")))
 }
 
 fn describe_signal(signal: &ServerSignal) -> &'static str {
@@ -413,5 +406,35 @@ fn format_duration_short(d: Duration) -> String {
         format!("{}m{:02}s", secs / 60, secs % 60)
     } else {
         format!("{secs}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Who only reads the first words should look at the server as well.
+    #[test]
+    fn waits_for_connections_are_not_called_a_saturated_client() {
+        let lines = |client: &[ClientSignal], server: &[ServerSignal]| -> Vec<String> {
+            let info = SaturationInfo {
+                assessment: SaturationAssessment::from_signals(client, server),
+                client_signals: client.into(),
+                server_signals: server.into(),
+                ..Default::default()
+            };
+            let text = describe_assessment(&info).unwrap_or_default();
+            let starts = text.lines().map(|line| line.split(" — ").next().unwrap());
+            starts.map(|start| start.trim().into()).collect()
+        };
+        let (waits, late) = (ClientSignal::TooFewConnections, ClientSignal::LateStarts);
+        let (waited, client) = ("WAITS FOR CONNECTIONS", "CLIENT SATURATED");
+        let (errors, server) = ([ServerSignal::Errors], "SERVER SATURATED");
+        assert_eq!(lines(&[], &[]), [""; 0]);
+        assert_eq!(lines(&[waits], &[]), [waited]);
+        assert_eq!(lines(&[waits], &errors), [waited, server]);
+        assert_eq!(lines(&[], &errors), [server]);
+        assert_eq!(lines(&[waits, late], &[]), [client]);
+        assert_eq!(lines(&[late], &errors), [client, server]);
     }
 }

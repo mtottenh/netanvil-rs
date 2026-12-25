@@ -287,6 +287,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn waits_for_connections_are_no_saturation_of_the_client() {
+        use netanvil_types::{ClientSignal, SaturationAssessment};
+        for (assessment, signal, saturated, too_few) in [
+            (
+                SaturationAssessment::WaitedForConnections,
+                ClientSignal::TooFewConnections,
+                0,
+                1,
+            ),
+            (
+                SaturationAssessment::BothSaturated,
+                ClientSignal::LateStarts,
+                1,
+                0,
+            ),
+        ] {
+            let mut progress = progress();
+            progress.saturation.assessment = assessment;
+            progress.saturation.client_signals = vec![signal];
+            let state = SharedState::new();
+            state.update_from_progress(&progress);
+            let body = crate::prometheus::exposition(&state);
+            for line in [
+                format!("netanvil_client_saturated {saturated}"),
+                format!("netanvil_too_few_connections {too_few}"),
+            ] {
+                assert!(body.lines().any(|l| l == line), "{line} is not in {body}");
+            }
+        }
+    }
+
     /// Like the bytes, and what the result says.
     #[test]
     fn throughput_does_not_depend_on_the_warmup() {

@@ -28,9 +28,9 @@ use netanvil_serve::Name;
 use netanvil_types::counts::merge_header_counts;
 use netanvil_types::text::printable;
 use netanvil_types::{
-    ClientSignal, ControllerView, HeaderCounts, HoldCommand, MetricsSummary, NetAnvilError, NodeId,
-    NodeState, PacketCounterDeltas, Placement, RateConfig, RateController, Result,
-    SaturationAssessment, SaturationInfo, SignalStore, TestConfig, MIN_RPS,
+    ControllerView, HeaderCounts, HoldCommand, MetricsSummary, NetAnvilError, NodeId, NodeState,
+    PacketCounterDeltas, Placement, RateConfig, RateController, Result, SaturationInfo,
+    SignalStore, TestConfig, MIN_RPS,
 };
 
 use tokio::time::Instant;
@@ -1637,12 +1637,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
 /// have as many per worker and would not do better, and the result should not depend
 /// on how far each agent is from the target.
 fn is_overloaded(saturation: &SaturationInfo) -> bool {
-    let only_waits = saturation.client_signals == [ClientSignal::TooFewConnections];
-    let is_client_saturated = matches!(
-        saturation.assessment,
-        SaturationAssessment::ClientSaturated | SaturationAssessment::BothSaturated
-    );
-    is_client_saturated && !only_waits
+    saturation.assessment.is_client_saturated()
 }
 
 fn sending_secs(node: &NodeOutcome) -> f64 {

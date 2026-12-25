@@ -158,7 +158,8 @@ fn is_left_out(about: &Metadata<'_>, by: Program) -> bool {
 }
 
 /// Where such lines come from. The audit log is among them, and what an agent says about
-/// all its leaders, and a leader about all its tests.
+/// all its leaders, and a leader about all its tests. But not who uses its agents: everybody
+/// who may look at a test sees that in `GET /agents`.
 const ABOUT_OTHERS: [&str; 6] = [
     "netanvil_serve::",
     "netanvil_agent::cluster",

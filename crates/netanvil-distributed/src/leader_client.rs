@@ -1,17 +1,18 @@
 //! How somebody elsewhere reaches a leader with an API.
 
 use std::error::Error;
+use std::sync::Arc;
 use std::time::Duration;
 
 use netanvil_proto::cluster::RELEASE;
-use netanvil_serve::{Credentials, Kind};
+use netanvil_serve::{ClientTls, Kind};
 use netanvil_types::text::printable;
-use reqwest::{RequestBuilder, StatusCode, Url};
+use reqwest::{Client, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::client::{is_too_late, Https, NoAnswer, OtherError, Sides};
+use crate::client::{Https, NoAnswer, OtherError, Sides, MAX_REPORT_BYTES};
 use crate::live::{Answer, Question};
 use crate::test_info::{TestId, TestInfo};
 
@@ -39,9 +40,9 @@ pub struct LeaderClient {
 }
 
 impl LeaderClient {
-    /// The `address` is a host and a port. The `credentials` are those of somebody of
-    /// this `kind`, and decide who is believed to be a leader.
-    pub fn new(address: &str, kind: Kind, credentials: Credentials) -> Result<Self, String> {
+    /// The `address` is a host and a port. `tls` has the certificate of somebody of this
+    /// `kind`, and decides who is believed to be a leader.
+    pub fn new(address: &str, kind: Kind, tls: Arc<dyn ClientTls>) -> Result<Self, String> {
         let sides = Sides {
             this: "this machine",
             certificate: "your certificate",
@@ -52,7 +53,7 @@ impl LeaderClient {
         let tests = Url::parse(&format!("https://{address}/tests"));
         Ok(Self {
             tests: tests.map_err(|e| format!("cannot use the address {address}: {e}"))?,
-            https: Https::new(credentials, sides, Some(PATIENCE))?,
+            https: Https::new(tls, sides, Some(PATIENCE))?,
         })
     }
 
@@ -79,41 +80,47 @@ impl LeaderClient {
         struct List {
             tests: Vec<TestInfo>,
         }
-        let request = self.https.client.get(self.tests.clone());
-        let list: List = read(&self.send(request).await?)?;
+        let list = self.send(|client| client.get(self.tests.clone()));
+        let list: List = read(&list.await?)?;
         Ok(list.tests)
     }
 
     /// What is new about a test.
     pub async fn look(&self, id: &TestId, question: &Question) -> Result<Answer, LeaderError> {
-        let request = self.https.client.get(self.of(id, "live"));
-        read(&self.send(request.query(question)).await?)
+        let answer = self.send(|client| client.get(self.of(id, "live")).query(question));
+        read(&answer.await?)
     }
 
     pub async fn hold(&self, id: &TestId, rps: f64) -> Result<(), LeaderError> {
-        let request = self.https.client.put(self.of(id, "hold"));
-        self.send(request.json(&json!({ "rps": rps }))).await?;
+        let rate = json!({ "rps": rps });
+        self.send(|client| client.put(self.of(id, "hold")).json(&rate))
+            .await?;
         Ok(())
     }
 
     pub async fn release(&self, id: &TestId) -> Result<(), LeaderError> {
-        let request = self.https.client.delete(self.of(id, "hold"));
-        self.send(request).await?;
+        self.send(|client| client.delete(self.of(id, "hold")))
+            .await?;
         Ok(())
     }
 
     /// End a test, `now` or after its last requests.
     pub async fn stop(&self, id: &TestId, now: bool) -> Result<(), LeaderError> {
-        let request = self.https.client.delete(self.of(id, ""));
-        self.send(request.query(&[("now", now)])).await?;
+        self.send(|client| client.delete(self.of(id, "")).query(&[("now", now)]))
+            .await?;
         Ok(())
     }
 
     /// The body of a successful answer.
-    async fn send(&self, request: RequestBuilder) -> Result<Vec<u8>, LeaderError> {
-        let answer = self.https.send(request).await.map_err(no_answer)?;
+    async fn send(
+        &self,
+        request: impl FnOnce(Client) -> RequestBuilder,
+    ) -> Result<Vec<u8>, LeaderError> {
+        let client = self.https.client().map_err(LeaderError::Refused)?;
+        let answer = self.https.send(request(client)).await.map_err(no_answer)?;
         let status = answer.status();
-        let body = self.https.body(answer).await.map_err(no_answer)?;
+        let body = self.https.body(answer, MAX_REPORT_BYTES).await;
+        let body = body.map_err(no_answer)?;
         let body = body.map_err(LeaderError::NoAnswer)?;
         if status.is_success() {
             return Ok(body);
@@ -131,8 +138,12 @@ impl LeaderClient {
     }
 }
 
-fn no_answer(NoAnswer { meaning, error }: NoAnswer) -> LeaderError {
-    let was_sent = !error.is_connect() && !is_too_late(&error);
+fn no_answer(no_answer: NoAnswer) -> LeaderError {
+    let NoAnswer {
+        meaning,
+        was_sent,
+        error,
+    } = no_answer;
     let why = meaning.unwrap_or_else(|| match error.is_timeout() {
         true => format!("it says nothing for {} s", PATIENCE.as_secs()),
         // The errors around it only say what somebody wanted to do.

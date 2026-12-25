@@ -64,7 +64,12 @@ fn a_new_directory_has_all_files() {
     assert_eq!(read("ca.crt"), read("ca/ca.crt"));
     assert_eq!(read("crl.pem"), read("ca/crl.pem"));
     for (path, (mode, content)) in contents(machine.dir.path()) {
-        let expected = if path.is_dir() { 0o700 } else { 0o600 };
+        let expected = match path.is_dir() {
+            true => 0o700,
+            // These are for everybody.
+            false if path.ends_with("crl.pem") => 0o644,
+            false => 0o600,
+        };
         assert_eq!(mode, expected, "{path:?}");
         let has_key = String::from_utf8(content).unwrap().contains("PRIVATE KEY");
         let is_key = path.extension().is_some_and(|extension| extension == "key");
@@ -244,7 +249,7 @@ fn what_is_not_recorded_is_not_handed_out() {
     let copy = issued.join(format!("{}.crt", draft.details().serial));
     fs::write(&copy, "").unwrap();
     let to = machine.tmp.path().join("leader-b.crt");
-    let error = machine.dir.issue(draft, &to).unwrap_err();
+    let error = machine.dir.issue(&ca, draft, &to, now()).unwrap_err();
     assert!(matches!(error, Error::Exists(path) if path == copy));
     assert!(!to.exists());
 }

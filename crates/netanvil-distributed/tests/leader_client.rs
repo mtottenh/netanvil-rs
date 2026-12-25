@@ -2,8 +2,8 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing::{self, Machine};
@@ -21,6 +21,10 @@ use rustls::{ServerConnection, StreamOwned};
 
 /// A leader with one agent. Returns its address, and what somebody there sees.
 fn start_leader() -> (String, TestQueue) {
+    start_leader_with(testing::access(Kind::Server))
+}
+
+fn start_leader_with(access: Access) -> (String, TestQueue) {
     let agent = AgentServer::new("127.0.0.1:0", 1, None, testing::access(Kind::Agent)).unwrap();
     let agents = vec![agent.local_addr().unwrap().to_string()];
     std::thread::spawn(move || agent.run());
@@ -29,17 +33,14 @@ fn start_leader() -> (String, TestQueue) {
     let queue = queue.for_watchers(Arc::new(Log::new(100)));
     let state = LeaderApiState {
         queue: queue.clone(),
-        agents: Arc::new(Mutex::new(Vec::new())),
-        leader_metrics: LeaderMetricsState::new(),
+        leader_metrics: LeaderMetricsState::new(testing::client(Kind::Leader, Kind::Agent)),
     };
     let config = QueueConfig {
         workers: agents,
-        credentials: testing::client(Kind::Leader, Kind::Agent),
+        tls: testing::client(Kind::Leader, Kind::Agent),
         external_metrics: None,
-        agents: state.agents.clone(),
         leader_metrics: state.leader_metrics.clone(),
     };
-    let access = testing::access(Kind::Server);
     let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
     let addr = service.local_addr().unwrap().to_string();
     let scheduler = queue.clone();
@@ -60,8 +61,8 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn operator(addr: &str) -> LeaderClient {
-    let credentials = testing::client(Kind::Operator, Kind::Server);
-    LeaderClient::new(addr, Kind::Operator, credentials).unwrap()
+    let tls = testing::client(Kind::Operator, Kind::Server);
+    LeaderClient::new(addr, Kind::Operator, tls).unwrap()
 }
 
 fn config(target: &str) -> TestConfig {
@@ -157,7 +158,7 @@ fn peer(access: Access, answer: Option<String>) -> String {
     let addr = listener.local_addr().unwrap().to_string();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let connection = ServerConnection::new(access.tls.clone()).unwrap();
+            let connection = ServerConnection::new(access.tls.config()).unwrap();
             let mut stream = StreamOwned::new(connection, stream);
             let read = stream.read(&mut [0; 4096]);
             if let (Ok(1..), Some(answer)) = (read, &answer) {
@@ -245,42 +246,53 @@ fn a_certificate_that_does_not_count_is_explained() {
     let expected = "to see all tests and their results you need a certificate of kind viewer";
     assert!(said.contains(expected), "{said}");
 
-    // One that has ended meanwhile, and one of somebody else.
-    let mut ended = testing::client(Kind::Operator, Kind::Server);
-    ended.until = SystemTime::now();
-    let mut access = testing::access(Kind::Server);
-    let later = SystemTime::now() + Duration::from_secs(20 * 365 * 24 * 60 * 60);
-    Arc::make_mut(&mut access.tls).time_provider = Arc::new(Clock(later));
-    let said = error_at(LeaderClient::new(&peer(access, None), Kind::Operator, ended).unwrap());
-    let said = said.to_string();
-    assert!(
-        said.contains("your certificate was valid until 20"),
-        "{said}"
-    );
-    assert!(
-        said.ends_with("netanvil-cli certs renew operator"),
-        "{said}"
-    );
-
     let [cluster, other] = [Machine::new(), Machine::new()];
     let files = netanvil_certs::Files {
         trusted: cluster.dir().trusted(),
         ..other.dir().files(Kind::Operator)
     };
-    let foreign = files.client(Kind::Operator, Kind::Server, SystemTime::now());
+    let foreign = files.client(Kind::Operator, Kind::Server, other.clock());
     let leader = peer(cluster.access(Kind::Server), None);
     let said = error_at(LeaderClient::new(&leader, Kind::Operator, foreign.unwrap()).unwrap());
     let expected = "it does not trust the CA of your certificate";
     assert!(said.to_string().contains(expected), "{said}");
 }
 
-/// What a clock says that stands still.
-#[derive(Debug)]
-struct Clock(SystemTime);
-
-impl rustls::time_provider::TimeProvider for Clock {
-    fn current_time(&self) -> Option<rustls::pki_types::UnixTime> {
-        let since = self.0.duration_since(SystemTime::UNIX_EPOCH).unwrap();
-        Some(rustls::pki_types::UnixTime::since_unix_epoch(since))
+/// Somebody can watch a test for days.
+#[test]
+fn a_certificate_can_be_replaced_while_somebody_watches() {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    let revoke: fn(&Machine) = |machine| machine.revoke(Kind::Operator);
+    let wait: fn(&Machine) = |machine| machine.wait(91 * DAY);
+    for (change, expected) in [
+        (revoke, "your certificate has been revoked"),
+        (wait, "your certificate was valid until 20"),
+    ] {
+        let machine = Machine::new();
+        let server = machine.server(Kind::Server);
+        let access = Access {
+            tls: server.clone(),
+            allowed_hosts: Vec::new(),
+        };
+        let (addr, _) = start_leader_with(access);
+        let tls = machine.client(Kind::Operator, Kind::Server);
+        let client = LeaderClient::new(&addr, Kind::Operator, tls.clone()).unwrap();
+        let runtime = runtime();
+        let ask = || runtime.block_on(client.tests());
+        ask().unwrap();
+        change(&machine);
+        server.refresh();
+        // The leader says so on the connection that is there, and lets nobody open another.
+        let errors = [(); 2].map(|()| ask().unwrap_err());
+        for error in &errors {
+            assert!(matches!(error, LeaderError::Refused(_)), "{error:?}");
+            assert!(error.to_string().starts_with(expected), "{error}");
+        }
+        let [_, last] = errors.map(|error| error.to_string());
+        let remedy = "for the next one, on its machine: netanvil-cli certs renew operator";
+        assert!(last.ends_with(remedy), "{last}");
+        machine.renew(Kind::Operator, None);
+        tls.refresh();
+        ask().unwrap();
     }
 }

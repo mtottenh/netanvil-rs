@@ -4,6 +4,7 @@
 //! `docs/architecture.md` describes how they work together.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use netanvil_metrics::LatencyHistograms;
@@ -26,7 +27,7 @@ use crate::log::Line;
 ///
 /// That includes a new field anywhere in [`TestConfig`], as agents refuse fields
 /// that they do not know. With another version they say what is wrong.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// The release that this node belongs to. Only for people to read.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -70,6 +71,40 @@ pub struct TestRef {
     pub leader_id: String,
 }
 
+/// The longest names, numbers and IDs that an agent tells its leaders. They come into the
+/// log and to everybody who asks a leader, so nobody must be able to fill these.
+pub const MAX_WORD_BYTES: usize = 128;
+
+/// The same for the name of a CA, which has many parts.
+pub const MAX_CA_NAME_BYTES: usize = 1024;
+
+fn check_length(name: &str, text: &str, max: usize) -> Result<(), String> {
+    match text.len() > max {
+        false => Ok(()),
+        true => Err(format!(
+            "{name} has {} bytes, but no more than {max} are possible",
+            text.len()
+        )),
+    }
+}
+
+impl TestRef {
+    /// Whether these are short words. An agent tells all of its leaders which tests it was
+    /// used for last, and must not become useless for them by one of these.
+    pub fn check(&self) -> Result<(), String> {
+        let is_id = |id: &String| {
+            (1..=MAX_WORD_BYTES).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
+        };
+        match [&self.test_id, &self.leader_id].into_iter().all(is_id) {
+            true => Ok(()),
+            false => Err(format!(
+                "the ID of a test and that of a leader have 1 to {MAX_WORD_BYTES} ASCII \
+                 characters and no spaces"
+            )),
+        }
+    }
+}
+
 impl std::fmt::Display for TestRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (test, leader) = (printable(&self.test_id), printable(&self.leader_id));
@@ -93,6 +128,110 @@ pub struct NodeDescription {
     /// The leader's test that occupies the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy_with: Option<TestRef>,
+    /// The last test of each leader since the start of the agent, the latest one first. No
+    /// more than [`MAX_LEADERS`].
+    #[serde(default)]
+    pub last_uses: Vec<LastUse>,
+    /// What it knows about certificates that have been revoked.
+    #[serde(default)]
+    pub revocation_lists: RevocationLists,
+}
+
+/// How many leaders an agent remembers. Nobody can make up a name, as it is in the
+/// certificate.
+pub const MAX_LEADERS: usize = 16;
+
+/// A leader has brought a test to an agent.
+///
+/// Somebody with a copy of a leader's key looks like this leader. So agents tell each
+/// leader what happened before, for people to compare that with what they know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LastUse {
+    /// Another one for each use.
+    pub id: String,
+    /// The name in the certificate of the leader.
+    pub leader: String,
+    /// The number of that certificate.
+    pub serial: String,
+    /// From where, as the agent sees it.
+    #[schema(value_type = String)]
+    pub address: IpAddr,
+    /// `None` for one that was started by hand, which no leader controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<TestRef>,
+    /// How long ago that was, by the clock of the agent.
+    pub ago_ms: u64,
+    /// From where the leader has just asked that gets to know this.
+    #[schema(value_type = String)]
+    pub your_address: IpAddr,
+}
+
+impl LastUse {
+    /// Whether everybody can be shown this.
+    fn check(&self) -> Result<(), String> {
+        check_length("the ID of a use", &self.id, MAX_WORD_BYTES)?;
+        check_length("the name of a leader", &self.leader, MAX_WORD_BYTES)?;
+        check_length("a serial number", &self.serial, MAX_WORD_BYTES)?;
+        self.test.as_ref().map_or(Ok(()), TestRef::check)
+    }
+}
+
+/// One for each CA that somebody trusts.
+pub type RevocationLists = Vec<RevocationList>;
+
+/// The newest list of revoked certificates of a CA. Two of them are the same if all of
+/// this is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RevocationList {
+    /// The name of the CA.
+    pub ca: String,
+    /// Each list of a CA has a higher one than the list before. `None` without a list:
+    /// then the certificates that the CA has revoked are still accepted.
+    pub number: Option<String>,
+    /// When the CA has signed the list.
+    pub issued: Option<String>,
+}
+
+impl RevocationList {
+    /// Whether everybody can be shown this.
+    fn check(&self) -> Result<(), String> {
+        check_length("the name of a CA", &self.ca, MAX_CA_NAME_BYTES)?;
+        for known in [&self.number, &self.issued].into_iter().flatten() {
+            check_length("the number or time of a list", known, MAX_WORD_BYTES)?;
+        }
+        Ok(())
+    }
+}
+
+/// `revoked`: refuse the certificates in these lists.
+///
+/// The agent only believes the CAs that it trusts anyway, so it does not matter which
+/// leader brings a list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokedRequest {
+    /// The test of this leader that the agent is running, if there is one. A test ends when
+    /// no certificate counts any more with which somebody has controlled it. So the agent
+    /// has to know that this leader has another one than at the beginning, before it sees
+    /// that one in the lists.
+    pub test: Option<TestRef>,
+    /// In PEM form, one after the other.
+    pub lists: String,
+}
+
+/// Answer to `revoked`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokedAnswer {
+    /// What the agent goes by now.
+    pub revocation_lists: RevocationLists,
+}
+
+impl RevokedAnswer {
+    /// Whether everybody can be shown this.
+    pub fn check(&self) -> Result<(), String> {
+        self.revocation_lists
+            .iter()
+            .try_for_each(RevocationList::check)
+    }
 }
 
 /// The part of a [`NodeDescription`] that is the same in all versions.
@@ -111,6 +250,7 @@ impl NodeVersion {
         }
         let release = match self.release.as_str() {
             "" => "an older release".into(),
+            release if release.len() > MAX_WORD_BYTES => "another release".into(),
             release => printable(release),
         };
         Err(format!(
@@ -130,6 +270,24 @@ impl NodeDescription {
             let other = version.ok().and_then(|version| version.check().err());
             other.unwrap_or_else(|| format!("cannot understand the answer: {e}"))
         })
+    }
+
+    /// Whether everybody can be shown this.
+    pub fn check(&self) -> Result<(), String> {
+        let hint = "use --node-id to change it";
+        let id = self.node.id.check();
+        id.map_err(|problem| format!("{problem}; {hint}"))?;
+        check_length("a release", &self.release, MAX_WORD_BYTES)?;
+        check_length("the ID of a process", &self.instance, MAX_WORD_BYTES)?;
+        self.busy_with.as_ref().map_or(Ok(()), TestRef::check)?;
+        if self.last_uses.len() > MAX_LEADERS {
+            let uses = self.last_uses.len();
+            return Err(format!("no agent remembers {uses} leaders"));
+        }
+        self.last_uses.iter().try_for_each(LastUse::check)?;
+        self.revocation_lists
+            .iter()
+            .try_for_each(RevocationList::check)
     }
 
     /// Whether this leader and the agent understand each other.
@@ -154,6 +312,26 @@ pub struct PrepareRequest {
     /// What this agent is probably going to have to do, for it to compare with
     /// its machine. The configuration has no rate.
     pub planned_load: PlannedLoad,
+}
+
+/// Answer to `prepare`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrepareAnswer {
+    /// The [ID](LastUse::id) of this use. Nobody but the agent can choose it, so its leader
+    /// can tell it from one of somebody else with the same name.
+    pub use_id: String,
+    /// The last use in the name of this leader before this one, if there was one since the
+    /// start of the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_use: Option<LastUse>,
+}
+
+impl PrepareAnswer {
+    /// Whether everybody can be shown this.
+    pub fn check(&self) -> Result<(), String> {
+        check_length("the ID of a use", &self.use_id, MAX_WORD_BYTES)?;
+        self.last_use.as_ref().map_or(Ok(()), LastUse::check)
+    }
 }
 
 /// `start`: begin to generate load.
@@ -537,6 +715,113 @@ mod tests {
         let old = r#"{"id": "a", "addr": "0.0.0.0:9090", "cores": 4, "state": "Idle"}"#;
         let node: NodeDescription = serde_json::from_str(old).unwrap();
         assert_eq!((node.protocol_version, node.node.cores), (0, 4));
+    }
+
+    /// Whoever controls one agent could otherwise fill the log of each leader, and what it
+    /// answers to everybody.
+    #[test]
+    fn an_agent_only_says_what_is_short() {
+        use netanvil_types::{NodeId, NodeState};
+        let short = || "x".repeat(MAX_WORD_BYTES);
+        let long = || "x".repeat(MAX_WORD_BYTES + 1);
+        let test = || TestRef {
+            test_id: short(),
+            leader_id: short(),
+        };
+        let used = || LastUse {
+            id: short(),
+            leader: short(),
+            serial: short(),
+            address: "10.0.0.1".parse().unwrap(),
+            test: Some(test()),
+            ago_ms: u64::MAX,
+            your_address: "10.0.0.1".parse().unwrap(),
+        };
+        let list = || RevocationList {
+            ca: "x".repeat(MAX_CA_NAME_BYTES),
+            number: Some(short()),
+            issued: Some(short()),
+        };
+        let description = || NodeDescription {
+            node: NodeInfo {
+                id: NodeId(short()),
+                addr: String::new(),
+                cores: 1,
+                state: NodeState::Idle,
+            },
+            protocol_version: PROTOCOL_VERSION,
+            release: short(),
+            instance: short(),
+            busy_with: Some(test()),
+            last_uses: vec![used(); MAX_LEADERS],
+            revocation_lists: vec![list(); 3],
+        };
+        assert_eq!(description().check(), Ok(()));
+        let answer = |last_use| PrepareAnswer {
+            use_id: short(),
+            last_use,
+        };
+        assert_eq!(answer(Some(used())).check(), Ok(()));
+        assert_eq!(answer(None).check(), Ok(()));
+
+        let refuses = |change: fn(&mut NodeDescription, String)| {
+            let mut changed = description();
+            change(&mut changed, long());
+            let error = changed.check().unwrap_err();
+            assert!(error.len() < 3 * MAX_WORD_BYTES, "{error}");
+        };
+        refuses(|said, long| said.node.id.0 = long);
+        refuses(|said, _| said.node.id.0 = "a\nb".into());
+        refuses(|said, long| said.release = long);
+        refuses(|said, long| said.instance = long);
+        refuses(|said, long| said.busy_with.as_mut().unwrap().test_id = long);
+        refuses(|said, _| said.last_uses.push(said.last_uses[0].clone()));
+
+        let about_uses: [fn(&mut LastUse, String); 4] = [
+            |used, long| used.id = long,
+            |used, long| used.leader = long,
+            |used, long| used.serial = long,
+            |used, long| used.test.as_mut().unwrap().leader_id = long,
+        ];
+        for change in about_uses {
+            let (mut said, mut used) = (description(), used());
+            change(&mut used, long());
+            assert!(answer(Some(used.clone())).check().is_err());
+            said.last_uses[MAX_LEADERS - 1] = used;
+            assert!(said.check().is_err());
+        }
+        let mut other = answer(None);
+        other.use_id = long();
+        assert!(other.check().is_err());
+
+        let about_lists: [fn(&mut RevocationList, String); 3] = [
+            |list, _| list.ca.push('x'),
+            |list, long| list.number = Some(long),
+            |list, long| list.issued = Some(long),
+        ];
+        for change in about_lists {
+            let (mut said, mut list) = (description(), list());
+            change(&mut list, long());
+            let revocation_lists = vec![list.clone()];
+            assert!(RevokedAnswer { revocation_lists }.check().is_err());
+            said.revocation_lists[2] = list;
+            assert!(said.check().is_err());
+        }
+        let revocation_lists = vec![list()];
+        assert_eq!(RevokedAnswer { revocation_lists }.check(), Ok(()));
+    }
+
+    /// It comes into the log as well.
+    #[test]
+    fn a_long_release_is_not_repeated() {
+        let mut version = NodeVersion {
+            protocol_version: PROTOCOL_VERSION + 1,
+            release: "9.9.9".into(),
+        };
+        assert!(version.check().unwrap_err().contains("it runs 9.9.9 with"));
+        version.release = "9".repeat(MAX_WORD_BYTES + 1);
+        let error = version.check().unwrap_err();
+        assert!(error.contains("it runs another release with"), "{error}");
     }
 
     #[test]

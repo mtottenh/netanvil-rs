@@ -264,13 +264,15 @@ impl WorkersObserver for Onlooker {
 mod tests {
     use super::*;
     use crate::cluster::report;
-    use crate::lifecycle::Agent;
+    use crate::lifecycle::{Agent, By};
     use crate::progress::{tests::update, Progress};
     use axum::extract::State;
+    use netanvil_certs::testing;
     use netanvil_core::{Stretch, WorkerWindow};
     use netanvil_proto::cluster::{ReportRequest, TestRef};
     use netanvil_proto::live::Role;
     use netanvil_proto::log::Level;
+    use netanvil_serve::{Kind, Port};
     use netanvil_types::{NodeId, ProtocolConfig, RateConfig, TestConfig};
 
     /// A test with two workers. There are none of its threads in this process.
@@ -416,8 +418,12 @@ mod tests {
             rate: RateConfig::Static { rps: 0.0 },
             ..Default::default()
         };
-        let id = NodeId("a".into());
-        let agent = Agent::new(id, "127.0.0.1:1".into(), 1, Duration::from_secs(60));
+        let by = By {
+            leader: testing::machine().caller(Port::Agent, Kind::Leader, "leader1"),
+            address: "127.0.0.1".parse().unwrap(),
+        };
+        let (id, tls) = (NodeId("a".into()), testing::access(Kind::Agent).tls);
+        let agent = Agent::new(id, "127.0.0.1:1".into(), 1, Duration::from_secs(60), tls);
         let request = ReportRequest {
             test: owner.clone(),
             heard_ms: 0,
@@ -425,11 +431,12 @@ mod tests {
         };
         let ask = || {
             let body = serde_json::to_vec(&request).unwrap();
-            Box::pin(report(State(agent.clone()), body.into()))
+            let leader = by.leader.clone();
+            Box::pin(report(State(agent.clone()), leader, body.into()))
         };
         test.runtime.block_on(async {
             let (load, lease) = (config.planned_load(), Duration::from_secs(600));
-            let prepared = agent.prepare(config, load, owner, lease);
+            let prepared = agent.prepare(config, load, owner, lease, &by);
             assert!(prepared.is_ok());
             // From now on, there is a thread that looks.
             assert!(ask().await.unwrap().0.window.is_none());

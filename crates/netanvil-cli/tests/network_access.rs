@@ -19,7 +19,7 @@ use common::OutputInTime;
 use netanvil_certs::testing::{machine, Machine};
 use netanvil_certs::Files;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION};
-use netanvil_serve::{Kind, Usage};
+use netanvil_serve::{unix_seconds, Kind, Usage};
 use netanvil_test_servers::recording;
 use netanvil_types::config::TlsClientConfig;
 use netanvil_types::{EventLogOutput, TestConfig};
@@ -557,6 +557,7 @@ const AGENT_ROUTES: &Table = &[
     ("POST", "/cluster/report", "DriveAgent"),
     ("POST", "/cluster/stop", "DriveAgent"),
     ("POST", "/cluster/result", "DriveAgent"),
+    ("POST", "/cluster/revoked", "DriveAgent"),
     ("GET", "/docs", "DriveAgent"),
     ("POST", "/stop", "DriveAgent"),
 ];
@@ -1004,6 +1005,36 @@ fn nobody_else_can_talk_to_any_port() {
     }
 }
 
+/// So that somebody can be woken up before that.
+#[test]
+fn every_port_tells_when_its_certificates_end() {
+    let own = machine().dir().own().unwrap().into_iter();
+    let ends: Vec<_> = own
+        .map(|one| one.unwrap())
+        .map(|one| (one.mark.kind, unix_seconds(one.until)))
+        .collect();
+    let (ports, _running) = all_ports();
+    for port in &ports {
+        let kinds: &[Kind] = match port.name {
+            "agent" | "metrics of an agent" => &[Kind::Agent],
+            "test" => &[Kind::Server],
+            // It is also a client of its agents.
+            _ => &[Kind::Server, Kind::Leader],
+        };
+        let address = url(&port.addr, "/metrics/prometheus");
+        let answer = client(Kind::Metrics).get(address).send().unwrap();
+        let answer = answer.text().unwrap();
+        let name = "netanvil_certificate_end_timestamp_seconds";
+        let shown = answer.lines().filter(|line| line.starts_with(name));
+        let expected = kinds.iter().map(|kind| {
+            let (_, end) = ends.iter().find(|(one, _)| one == kind).unwrap();
+            format!("{name}{{kind=\"{kind}\"}} {end}")
+        });
+        let (shown, expected): (Vec<_>, Vec<_>) = (shown.collect(), expected.collect());
+        assert_eq!(shown, expected, "{}", port.name);
+    }
+}
+
 /// Nobody can switch that off.
 #[test]
 fn a_daemon_writes_down_who_wants_to_change_something() {
@@ -1214,7 +1245,7 @@ fn part_of(key: &str) -> &str {
 fn an_agent_uses_the_certificates_in_a_test() {
     // The target has a CA of its own.
     let of_target = Machine::new();
-    let (target, answers) = https_server(of_target.access(Kind::Server).tls);
+    let (target, answers) = https_server(of_target.access(Kind::Server).tls.config());
     let Files {
         trusted,
         certificate,
@@ -1309,7 +1340,7 @@ fn a_submitted_test_can_have_certificates_for_its_target() {
     let dir = tempfile::tempdir().unwrap();
     let results = dir.path().join("results");
     let of_target = Machine::new();
-    let (target, answers) = https_server(of_target.access(Kind::Server).tls);
+    let (target, answers) = https_server(of_target.access(Kind::Server).tls.config());
     let files = of_target.dir().files(Kind::Operator);
     let read = |path: &Path| std::fs::read_to_string(path).unwrap();
     let key = read(&files.key);

@@ -4,20 +4,22 @@
 //! `DistributedCoordinator`, and stores results to the `ResultStore`.
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use netanvil_proto::cluster::TestRef;
+use netanvil_proto::cluster::{LastUse, TestRef};
 use netanvil_proto::log::Log;
-use netanvil_serve::{timestamp, Caller, Credentials, Permission, Refused, Who};
+use netanvil_serve::{timestamp, Caller, ClientTls, Permission, Refused, Who};
 use netanvil_types::{
     ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
 };
 
+use crate::agents::{look_after, Memory, LOOK_AGAIN};
 use crate::client::HttpNodeClient;
 use crate::coordinator::{
-    AgentStatus, DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult,
+    longest, DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult,
     LeaderCommand, NodeStatus,
 };
 use crate::leader_server::LeaderMetricsState;
@@ -70,6 +72,7 @@ impl QueueEntry {
             config: self.to_store.clone()?,
             result,
             number: self.number,
+            ended: None,
         })
     }
 }
@@ -111,17 +114,19 @@ impl From<Refused> for NotSent {
     }
 }
 
+/// How much earlier or later an agent can seem to have been used than it was, by two
+/// clocks.
+const CLOCK_ERROR: Duration = Duration::from_secs(60);
+
 /// Configuration for the test queue scheduler.
 pub struct QueueConfig {
     /// Agent addresses for the distributed coordinator.
     pub workers: Vec<String>,
-    /// For connections to the agents, with certificates on both sides.
-    pub credentials: Credentials,
+    /// The certificate of this leader, and the agents that it believes.
+    pub tls: Arc<dyn ClientTls>,
     /// External metrics for tests that do not have their own.
     pub external_metrics: Option<MetricsSource>,
-    /// Shared agent list, updated while tests run.
-    pub agents: Arc<Mutex<Vec<AgentStatus>>>,
-    /// Leader Prometheus metrics state (updated by progress callback).
+    /// What others can see of the agents and of the running test.
     pub leader_metrics: LeaderMetricsState,
 }
 
@@ -182,7 +187,7 @@ impl TestQueue {
             entry.info.status = TestStatus::Failed;
             entry.info.completed_at = Some(timestamp(SystemTime::now()));
             entry.info.error = Some(error);
-            entry.info.not_stored = save_final(&mut store, &entry).err().map(|e| e.why);
+            entry.info.not_stored = save_final(&mut store, &mut entry).err().map(|e| e.why);
             if entry.info.not_stored.is_some() {
                 unstored.push(Finished {
                     info: entry.info,
@@ -277,6 +282,14 @@ impl TestQueue {
         Ok(id)
     }
 
+    /// How long a test that is not finished can keep the agents busy, once it has started.
+    pub(crate) fn longest(&self, id: &TestId) -> Option<Duration> {
+        let inner = self.lock();
+        let pending = inner.pending.iter().find(|entry| entry.info.id == *id);
+        let entry = pending.or(inner.running(id).map(|test| &test.entry))?;
+        Some(longest(&entry.config))
+    }
+
     /// List all tests (finished, running, queued).
     pub fn list(&self) -> Vec<TestInfo> {
         self.lock().list()
@@ -304,6 +317,7 @@ impl TestQueue {
                 config: test.config.clone()?,
                 result: test.result.clone(),
                 number: test.number,
+                ended: None,
             }),
             None => inner.store.load_entry(id),
         }
@@ -487,6 +501,7 @@ impl TestQueue {
         // The same after a restart, so that agents which are still busy with a
         // test of this leader can be freed.
         let leader_id = self.lock().store.leader_id().to_string();
+        let mut next_look = tokio::time::Instant::now();
         loop {
             let next = {
                 let inner = self.lock();
@@ -509,8 +524,28 @@ impl TestQueue {
                         }
                         Err(e) => self.fail_first(&id, e.to_string()),
                     }
+                    next_look = tokio::time::Instant::now() + LOOK_AGAIN;
                 }
-                None => self.changed.notified().await,
+                None => tokio::select! {
+                    // If a look is not finished then, the test looks at them as well.
+                    () = self.changed.notified() => {}
+                    () = self.look_after_agents(&config, &mut next_look) => {}
+                },
+            }
+        }
+    }
+
+    /// Keep the agents up to date as long as there is no test for them, and find out who
+    /// else uses them. Never returns.
+    async fn look_after_agents(&self, config: &QueueConfig, next: &mut tokio::time::Instant) {
+        let agents = config.leader_metrics.agents();
+        loop {
+            tokio::time::sleep_until(*next).await;
+            *next = tokio::time::Instant::now() + LOOK_AGAIN;
+            // Another one each time, as an agent can have been replaced meanwhile.
+            match HttpNodeClient::new(config.tls.clone()) {
+                Ok(client) => look_after(agents, &client, &config.workers, self).await,
+                Err(e) => tracing::warn!("cannot look at the agents: {e}"),
             }
         }
     }
@@ -533,7 +568,7 @@ impl TestQueue {
         leader_id: &str,
     ) {
         tracing::info!(test_id = %id, "starting queued test");
-        let mut coordinator = match HttpNodeClient::new(config.credentials.clone()) {
+        let mut coordinator = match HttpNodeClient::new(config.tls.clone()) {
             Ok(client) => {
                 let test = TestRef {
                     test_id: id.0.clone(),
@@ -552,7 +587,8 @@ impl TestQueue {
         if let Some(source) = metrics {
             coordinator.set_signal_source(HttpSignalPoller::new(source).into_source());
         }
-        coordinator.set_agents(config.agents.clone());
+        coordinator.set_agents(config.leader_metrics.agents().clone());
+        coordinator.set_memory(Rc::new(self.clone()));
         coordinator.set_unwanted(self.lock().store.unwanted().to_vec());
         let progress = Arc::new(Mutex::new(None));
         let (latest, leader_metrics) = (progress.clone(), config.leader_metrics.clone());
@@ -651,6 +687,36 @@ impl TestQueue {
     }
 }
 
+impl Memory for TestQueue {
+    fn is_own(&self, addr: &str, said: &LastUse, at: SystemTime) -> Option<bool> {
+        let inner = self.lock();
+        let uses = inner.store.uses();
+        // The addresses of agents can change.
+        if uses.values().any(|id| *id == said.id) {
+            return Some(true);
+        }
+        match uses.contains_key(addr) {
+            true => Some(false),
+            false => inner.has_run(said.test.as_ref(), at),
+        }
+    }
+
+    fn forget(&self, addrs: &[String]) -> Vec<Option<String>> {
+        let mut inner = self.lock();
+        let mut uses = inner.store.uses().clone();
+        let before = addrs.iter().map(|addr| uses.remove(addr)).collect();
+        inner.store.set_uses(uses);
+        before
+    }
+
+    fn remember(&self, new: Vec<(String, String)>) {
+        let mut inner = self.lock();
+        let mut uses = inner.store.uses().clone();
+        uses.extend(new);
+        inner.store.set_uses(uses);
+    }
+}
+
 /// The unwanted tests with which an agent can still be busy after this one.
 fn still_unwanted(
     unwanted: &[String],
@@ -675,6 +741,27 @@ impl QueueInner {
     fn take_first(&mut self, id: &TestId) -> Option<QueueEntry> {
         let is_first = self.pending.front().is_some_and(|e| e.info.id == *id);
         is_first.then(|| self.pending.pop_front())?
+    }
+
+    /// Whether this leader can have brought a test to an agent at that time. `None` if it
+    /// does not know, as the oldest tests are removed. A test that somebody has started by
+    /// hand has no name.
+    fn has_run(&self, test: Option<&TestRef>, at: SystemTime) -> Option<bool> {
+        let own = test.filter(|test| test.leader_id == self.store.leader_id());
+        let own = own.and_then(|test| self.info(&TestId(test.test_id.clone())));
+        if let Some(own) = own {
+            // Whoever can use an agent can also find out the IDs of the tests there.
+            let [earliest, latest] = [at.checked_sub(CLOCK_ERROR), at.checked_add(CLOCK_ERROR)]
+                .map(|time| timestamp(time.unwrap_or(at)));
+            let has_begun = own
+                .started_at
+                .as_ref()
+                .is_some_and(|start| *start <= latest);
+            let has_ended = own.completed_at.as_ref().is_some_and(|end| *end < earliest);
+            return Some(has_begun && !has_ended);
+        }
+        let is_complete = timestamp(at).as_str() > self.store.complete_since();
+        is_complete.then_some(false)
     }
 
     fn running(&self, id: &TestId) -> Option<&RunningTest> {
@@ -812,7 +899,7 @@ impl QueueInner {
         info.completed_at = Some(timestamp(SystemTime::now()));
         info.error = error;
         let stored = match entry.stored(result.clone()) {
-            Some(stored) => match save_final(&mut self.store, &stored) {
+            Some(mut stored) => match save_final(&mut self.store, &mut stored) {
                 Ok(()) => return Ok(()),
                 Err(e) => Err(e),
             },
@@ -841,7 +928,8 @@ struct NotStored {
 /// Store a finished test. If that fails, for example because the disk is full,
 /// it is at least made sure that the next leader does not run the test again.
 /// Removing a file needs no space.
-fn save_final(store: &mut ResultStore, entry: &StoredTestEntry) -> Result<(), NotStored> {
+fn save_final(store: &mut ResultStore, entry: &mut StoredTestEntry) -> Result<(), NotStored> {
+    entry.ended = Some(store.next_end());
     let id = &entry.info.id;
     let Err(e) = store.save(entry) else {
         return Ok(());
@@ -905,7 +993,7 @@ mod tests {
     use netanvil_serve::{Kind, Port};
 
     use super::*;
-    use crate::result_store::tests::distributed;
+    use crate::result_store::tests::{distributed, entry};
 
     fn config() -> TestConfig {
         TestConfig {
@@ -926,6 +1014,116 @@ mod tests {
         request.join().unwrap_err();
         let id = queue.enqueue_own(config()).unwrap();
         assert_eq!(queue.cancel_own(&id), CancelResult::Cancelled);
+    }
+
+    /// Somebody with a copy of its key can find out the ID of a test, but only when that
+    /// has begun.
+    #[test]
+    fn a_leader_knows_which_tests_it_has_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        let mut ended = entry(1, TestStatus::Completed);
+        ended.info.started_at = Some(timestamp(at(10_000)));
+        ended.info.completed_at = Some(timestamp(at(20_000)));
+        store.save(&ended).unwrap();
+        let mut running = entry(2, TestStatus::Running);
+        running.info.started_at = Some(timestamp(at(20_000)));
+        store.save(&running).unwrap();
+        store.save(&entry(3, TestStatus::Queued)).unwrap();
+
+        // Which counts as failed after a restart.
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let inner = queue.lock();
+        let own_id = inner.store.leader_id();
+        let has_run = |test_id: &str, leader_id: &str, at| {
+            let test = TestRef {
+                test_id: test_id.into(),
+                leader_id: leader_id.into(),
+            };
+            inner.has_run(Some(&test), at)
+        };
+        let now = SystemTime::now();
+        for (id, at, expected) in [
+            ("t-1", at(9_939), Some(false)),
+            ("t-1", at(9_940), Some(true)),
+            ("t-1", at(20_000), Some(true)),
+            ("t-1", at(20_060), Some(true)),
+            ("t-1", at(20_061), Some(false)),
+            ("t-2", now, Some(true)),
+            ("t-2", now + 10 * CLOCK_ERROR, Some(false)),
+            ("t-3", now, Some(false)),
+            // Older ones may have been removed.
+            ("t-0", at(10_000), None),
+            ("t-0", at(10_001), Some(false)),
+        ] {
+            assert_eq!(has_run(id, own_id, at), expected, "{id} {at:?}");
+        }
+        assert_eq!(has_run("t-1", "other", at(15_000)), Some(false));
+        assert_eq!(inner.has_run(None, at(15_000)), Some(false));
+        assert_eq!(inner.has_run(None, at(5_000)), None);
+    }
+
+    /// The ID of a use comes from the agent. With that of a test, somebody else would look
+    /// like this leader for a minute after its end.
+    #[test]
+    fn a_leader_knows_its_own_use_of_an_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        let now = SystemTime::now();
+        let mut latest = entry(1, TestStatus::Completed);
+        latest.info.started_at = Some(timestamp(now - Duration::from_secs(3600)));
+        latest.info.completed_at = Some(timestamp(now));
+        store.save(&latest).unwrap();
+        drop(store);
+        // A leader that is started again knows the same.
+        let open = || TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let is_own = |addr: &str, id: &str, test_id: &str| {
+            let queue = open();
+            let leader_id = queue.lock().store.leader_id().to_string();
+            let test = TestRef {
+                test_id: test_id.into(),
+                leader_id,
+            };
+            let said = LastUse {
+                id: id.into(),
+                leader: "leader1".into(),
+                serial: "1".into(),
+                address: "10.0.0.1".parse().unwrap(),
+                test: Some(test),
+                ago_ms: 0,
+                your_address: "10.0.0.1".parse().unwrap(),
+            };
+            queue.is_own(addr, &said, now)
+        };
+        let addrs = ["a:1", "b:1"].map(String::from);
+        let ids = |ids: [&str; 2]| {
+            addrs
+                .clone()
+                .into_iter()
+                .zip(ids.map(String::from))
+                .collect()
+        };
+
+        // Before the first use, only the time of the tests can tell.
+        assert_eq!(is_own("a:1", "x", "t-1"), Some(true));
+        assert_eq!(is_own("a:1", "x", "t-9"), Some(false));
+        assert_eq!(open().forget(&addrs), [None, None]);
+        open().remember(ids(["x", "y"]));
+        for test in ["t-1", "t-9"] {
+            assert_eq!(is_own("a:1", "x", test), Some(true));
+            assert_eq!(is_own("a:1", "z", test), Some(false));
+            // The two have got other addresses.
+            assert_eq!(is_own("a:1", "y", test), Some(true));
+        }
+        // Nothing is known of this one.
+        assert_eq!(is_own("c:1", "z", "t-1"), Some(true));
+
+        // There can be a new one from now on.
+        let before = open().forget(&addrs[..1]);
+        assert_eq!(before, [Some("x".to_string())]);
+        assert_eq!(is_own("a:1", "z", "t-1"), Some(true));
+        assert_eq!(is_own("b:1", "z", "t-1"), Some(false));
     }
 
     /// A queue with a test that is running. Its load may be over already.
@@ -950,24 +1148,45 @@ mod tests {
         machine().caller(Port::LeaderServer, Kind::Operator, name)
     }
 
-    /// Nothing can be stored, for example because the disk is full.
-    #[test]
-    fn nobody_pushes_out_the_unstored_results_of_others() {
-        let dir = tempfile::tempdir().unwrap();
-        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+    fn submit(queue: &TestQueue, by: &Caller) -> TestId {
         let test = serde_json::json!({
             "targets": ["http://127.0.0.1:1/"],
             "duration": "1s",
             "rate": { "type": "Static", "rps": 1.0 },
         });
-        let submit = |by: &Caller| {
-            let test = serde_json::from_value(test.clone()).unwrap();
-            queue.enqueue(test, by).unwrap()
-        };
+        let test = serde_json::from_value(test).unwrap();
+        queue.enqueue(test, by).unwrap()
+    }
+
+    /// Within a second, their times do not say which of them ended last.
+    #[test]
+    fn the_latest_results_are_those_of_the_tests_that_ended_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 2).unwrap());
         let olga = operator("olga");
-        let of_olga = submit(&olga);
+        let all = [(); 5].map(|()| submit(&queue, &olga));
+        for i in [2, 4, 1, 3, 0] {
+            let cancelled = queue.cancel(&all[i], &olga);
+            assert_eq!(cancelled, Ok(CancelResult::Cancelled));
+        }
+        let left = |queue: &TestQueue| queue.list().into_iter().map(|test| test.id);
+        assert!(left(&queue).eq([all[0].clone(), all[3].clone()]));
+        // The next leader knows that too.
+        drop(queue);
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 1).unwrap());
+        let new = submit(&queue, &olga);
+        assert!(left(&queue).eq([all[0].clone(), new]));
+    }
+
+    /// Nothing can be stored, for example because the disk is full.
+    #[test]
+    fn nobody_pushes_out_the_unstored_results_of_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let olga = operator("olga");
+        let of_olga = submit(&queue, &olga);
         let ann = machine().caller(Port::LeaderServer, Kind::Submitter, "ann");
-        let of_ann: Vec<_> = (0..=QueueInner::UNSTORED).map(|_| submit(&ann)).collect();
+        let of_ann = [(); QueueInner::UNSTORED + 1].map(|()| submit(&queue, &ann));
         std::fs::remove_dir_all(dir.path()).unwrap();
         for (id, by) in [(&of_olga, &olga)]
             .into_iter()

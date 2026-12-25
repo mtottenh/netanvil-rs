@@ -951,8 +951,20 @@ was. `GET /controller` shows the present one.
   cases the test has to have the same result.
 
 The endpoints of a leader daemon are about one of many tests and have an ID in their
-path, so they have handlers of their own: 404 if there is no such test, 409 if it is
-not running or generates no more load. The bodies are the same, and so is the form of a refusal in all services:
+path, so they have handlers of their own: 404 if there is no such test, and 409 for a
+change if it is not running or generates no more load. `DELETE /tests/{id}` takes the
+place of `POST /stop`. What it does depends on the test, and `action` in the answer says
+so:
+
+| The test | Status | `action` | What happens |
+|----------|--------|----------|--------------|
+| waits in the queue | 200 | `cancelled` | It never begins. The status is 500 if that cannot be stored, because the leader would begin it after a restart |
+| is running | 200 | `stopping` | Its load ends, and it waits for its requests in flight |
+| waits for them after its load has ended by itself | 200 | `waiting` | Nothing, for the reason above |
+| waits for them, and this is the second time | 200 | `stopping` | The wait ends at once |
+| is over, or was cancelled in the queue | 409 | | Nothing, however often |
+
+The bodies are the same, and so is the form of a refusal in all services:
 `{"ok": false, "error": "..."}`, from `netanvil-serve`. A body above 64 MiB is refused
 with 413, if possible after the client has sent it, because many clients only look at
 the answer then.
@@ -977,6 +989,8 @@ build without it.
 |-----|------------------|-----------------|
 | Somebody on the network without a certificate | Connect to every open port | There is no answer without one, except from a health port, which only says whether a restart would help. Limits apply before that |
 | Somebody with a certificate for something else from the same CA | Get through the TLS handshake | Services look for a mark in the certificate that says what kind of client it is, and refuse all others |
+| Somebody whose certificate has ended or was revoked | Keep a connection open from before | Each request is checked again. A machine only knows what was revoked if it has the new list, which leaders give to their agents |
+| Somebody with a copy of a leader's key | Everything on every agent, until that certificate is revoked | Agents tell each leader who has used them last with its name. A leader daemon knows what it has done itself, and warns about the rest |
 | A web site that somebody visits with a certificate in the browser | Make the browser send requests, to which it adds the certificate | `Origin` and content type are checked. No CORS headers are sent |
 | Somebody who may read metrics or send signals | Hold a certificate for that | It is not accepted for anything else |
 | Somebody who may only look at tests (`viewer`) | See who tests what, and the results | What a test sends is hidden from them, and they can change nothing |
@@ -984,14 +998,13 @@ build without it.
 | Somebody who may do everything at a leader (`operator`) | Run plugins on all agents, control every test | Trusted with that. The leader records what they do |
 | Somebody who listens on the network | Read and repeat what is sent | Everything is encrypted, and each connection proves anew who is there |
 | An agent that was taken over | Answer the leader with anything, use the credentials for the target in the tests that it gets | Size limits, no redirects. Its certificate is of no use as a client, so it can control nobody, and it cannot report in the name of another agent |
+| A plugin that got out of its limits | What the agent can do | An agent runs no plugins if it finds a private key beside its own that is good for other machines |
 | Another user of the leader's machine | Read files | Stored tests, which can contain credentials for the target, are only for the user who runs the leader. A key that others can read is refused |
 
 Not covered: what other programs of the same user do, as they can read its keys. What
 a plugin may do within an agent is described in [plugins.md](plugins.md). Somebody
 with a valid certificate can exhaust the resources of an agent or a leader; that is
-close to what the program is for. A certificate cannot be taken back before it ends,
-and its end only concerns new connections for now: one that is open then can still be
-used.
+close to what the program is for.
 
 ### Services and permissions
 
@@ -1080,11 +1093,12 @@ A successful change always has a line, also if the client hangs up before it get
 answer. Only refusals and signals can come in any number. If one is the same as an
 earlier one, except for `time` and `address`, there is at most one line per minute: the
 first one is written at once, and of those that follow the last one, at the end of the
-minute or when a leader daemon ends. Within that time, 100 different ones of one
-certificate are told apart. Beyond that, each signal has a line of its own, and all
-refusals, which change nothing, share one. Reads, and requests that are not possible,
-are only in the log, at the level `debug`. So are those of a leader to an agent, which
-writes down instead whose test it prepares.
+minute or when a leader daemon ends. If the process is killed before that, this last
+one is lost. Within a minute, 100 different ones of one certificate are told apart.
+Beyond that, each signal has a line of its own, and all refusals, which change nothing,
+share one. Reads, and requests that are not possible, are only in the log, at the level
+`debug`. So are those of a leader to an agent, which writes down instead whose test it
+prepares.
 
 A client whose certificate has ended, comes from another CA or is not there at all gets
 no connection. Such a line only has `time`, `address`, `error` and `left_out`, because
@@ -1120,16 +1134,139 @@ of no use, such as a certificate that has ended or is for something else, nor wi
 that others can read or a CA that they can change. A certificate that none of its own
 CAs has signed is only a warning, as the other side can trust another one.
 
+**While certificates are in use.** A connection can outlive the certificate of its
+client, and a program can outlive its own. So `ServerFiles` and `ClientFiles` in
+`netanvil-certs` read their files again every 10 seconds. `serve` only knows them as
+traits (`ServerTls`, `ClientTls`) that always give what counts now:
+
+- A service checks the certificate of the client for each request, with the present CAs,
+  lists and time, and not only when it connects. If the request can change something, it
+  does so again when the whole body is there, for which a client can take a minute.
+- An agent ends a test at once when none of the certificates counts any more with which
+  somebody has controlled it. It looks once a second. Otherwise the test would go on for
+  as long as its lease or its duration, which both come from that somebody, and nobody
+  else could use the agent. A leader with a new certificate keeps its test, as the agent
+  sees the new one with each request.
+- A leader makes a new HTTP client whenever something has changed, or when the
+  certificate of an agent has ended that it has accepted. With the old one, all
+  connections are gone, so every agent has to show its certificate again. `watch` does
+  the same with the leader that it asks.
+- Whom to trust (`ca.crt` with `crl.pem`) and the own certificate (with its key) are two
+  parts. If the files of one do not fit together, what was read before stays in use, and
+  the log says why as long as it is so. The first time, it says nothing, as somebody could
+  just be replacing them. An own certificate that is not valid yet does not replace one
+  that is.
+- An older list than the one in use is not taken over. What it lacks would be accepted
+  again. The newer one is written into the file instead.
+- If an error in the program ends all this, a service refuses everybody until it is started
+  again. Otherwise nobody would notice what is revoked from then on. The same while a look at
+  its files has not ended for 2 minutes, as with a disk that does not answer, until it ends.
+  Only the time since a look began counts, so a pause of the whole program counts only if it
+  comes in the middle of a look, which takes a few milliseconds. The log has one ERROR when
+  this begins, for each look. As no certificate counts then, a running test ends on an agent.
+  A leader goes on with its running test, but the API of a daemon refuses everybody as well,
+  so nobody can cancel the test there: only on each agent, with `POST /stop` and the
+  certificate of a leader.
+
+A test does not begin if the certificate of the leader or of an agent ends before it does,
+unless no certificate lasts that long. Then there is a warning with the date. A daemon does
+not refuse such a test when it is submitted, as the certificate can be renewed while the test
+waits, but `warnings` in its answer name each one that ends too early.
+
+The time comes from a `Clock`, so tests can let a certificate end while a connection is
+open.
+
+**Taking certificates back.** `certs revoke` writes a list, signed by the CA, which each
+machine with a leader has to get as `crl.pem`. There is one list for each CA, and the one
+with the highest number counts, whoever brings it. A list whose date is over still counts,
+with a warning: it would help nobody if all agents stood still because of a forgotten file.
+
+In a company, there can be other CAs between the one in `ca.crt` and a certificate. Each of
+them counts for itself. If there is a list of a CA, it has to have an answer about what this
+CA has signed on the way to the certificate, and that must not be revoked. Without a list,
+nobody can know, so whatever the CA has signed is accepted, with a warning about this CA
+once a day. A leader warns in its log and in `GET /agents` as well if neither it nor an agent
+has a list of a CA that both go by. So no list locks out what another CA has signed. `webpki`
+checks both, for one way after the other from the certificate to a trusted CA. Only
+`netanvil-certs` decides which lists it gets, by their signatures: names of CAs are not
+unique, and what a list says about the key of its CA was chosen by whoever made it. So two
+lists are only of one CA if one key has signed both, which is known once somebody has shown
+the CA, or once it is in a certificate file of the machine. Until then, no list of a CA in
+between replaces another one.
+
+Agents get the list from their leaders. `GET /info` says which one an agent goes by for each
+CA in its `ca.crt`, and for each one between those and the certificate of whoever asks. A
+leader that has another one sends its own (`/cluster/revoked`): before a test, every 60
+seconds during one, and a daemon also between tests. That needs no lease, so it works while
+another leader uses the agent. The agent takes only what is newer, up to 1 MB, whoever sends
+it, and only lists of these CAs and of those that one of them has signed itself. So a thief
+with a leader's key can neither undo a list nor make one up. Whoever has the key of a CA in
+between can make as many others below it as he likes, so the lists of CAs further below have
+to be put into the file by hand. A list of a CA in between may fill 128 KiB, and all of them
+together 512 KiB, half of the file, so there is room for the one that revokes such a CA.
+Lists of CAs that a trusted one has revoked do not count there, but stay, as a CA can have
+another certificate with the same key. A list for which there is no room is named in the log
+once a day. A list that is only for some of the certificates of its CA has no answer about
+the others and would lock them out, so it does not come from a leader, unless it replaces one
+of the same kind.
+
+The agent goes by a new list at once, also for the test that it is running, and then writes
+it into its file, unless that is impossible. If somebody puts an older one there, or takes it
+out, the agent puts its own back, as it would only know the file after a restart. For a CA in
+between, that needs to know which CA has signed the list, see above. The other lists of such
+CAs are up to whoever writes the file, so that a program that writes it every day can replace
+them. Every service does the same with its own file. A leader names its own test
+when it sends lists, because the agent may not have seen yet that it has another certificate
+now. If the agent's list is newer than the leader's, the leader says that its own file is old.
+
+**Who has used an agent.** With a copy of a leader's key, somebody is this leader for every
+agent. Only the leader itself can notice that, so agents help it. `GET /info` has the last
+use by each leader, for up to 16 names: the serial number of the certificate, the address,
+the test and how long ago that was. The answer to `prepare` has the last one with the name of
+this leader, which covers the time between the two requests, and the ID of the new one. The
+agent makes this ID up, so nobody can choose that of somebody else.
+
+A daemon stores the ID of its last use of each agent (`last-uses` in its directory). If the
+last use with its name has another one, that was somebody else. It may not know the ID, for
+example because an answer was lost. Then it goes by the tests that it has stored: it has to
+know the test, which must have been running at that time. It knows all tests that have ended
+after the last one whose results it has removed (`complete-since`). For the time before, like
+`netanvil-cli leader`, which stores nothing, it can only say that the address is another one
+than its own now.
+
+This finds whoever brings tests to an agent. Other commands do not count, such as one that
+ends a test of the leader itself, and an agent forgets all this when it is started again.
+
+What an agent says about itself comes into logs, and to everybody who asks the leader about
+its agents. So names, numbers and IDs in it have at most 128 bytes, the name of a CA has
+1024, and an answer that is no report or result has 64 KiB. A leader has no use for an agent
+that says more.
+
+**Keys beside plugins.** The sandbox of plugins limits what they can do, but it is one line of
+defence. A key that is good for every machine should not be behind it alone. So before a
+test with a plugin, the agent looks for private keys in the directories of its own files, in
+all usual ones, and below them (`ServerTls::may_run_code`), and refuses the plugin if it can
+read one that is not its own. It does not ask who owns a key or what it is for: whether it
+can read it is all that counts, and a certificate may be anywhere. So an agent that runs as
+root is always refused there. If all CAs beside a key can only vouch for this machine, which
+their name constraints say, then the key is no use elsewhere, and a try-out can run
+everything as one user. A search in more than 1000 files ends with a refusal as well.
+
 **Making certificates.** `netanvil-cli certs` (crate `netanvil-certs`) keeps a CA on
 one machine. Every other machine makes its own key and sends a request, so that no
 key has to be copied. Only the public key and the addresses come from the request,
 and whoever signs it is shown both, and what the owner will be able to do. That
 follows from the kind, which has to be given then, and so does the time for which the
-certificate is valid. It can be shortened but not extended, because a certificate
-cannot be taken back. The CA of a try-out can only vouch for servers on its own
+certificate is valid. It can be shortened but not extended, because a lost key is not
+always noticed. The CA of a try-out can only vouch for servers on its own
 machine: its certificate has name constraints, and as they are critical, a client
 that does not know them has to refuse it. New files are for their owner only. The key
 of a CA is refused if others can read it.
+
+`certs renew` makes a new key each time, and leaves the present one in use until the
+certificate for the new one is there. The new key can be read by the same group as the old
+one. `certs renew ca` keeps the key and the name of the CA, so everything that it has signed
+is good with the old and with the new certificate.
 
 `init --ca` goes on with a CA from elsewhere. What that has signed before is of no use
 to a client, as it has no mark. `init --ca` refuses a CA that `init` has made, because
@@ -1166,6 +1303,10 @@ on a machine that many people reach.
 `--metrics-port` serves metrics alone, for networks in which it should not reach the
 API at all. What it shows are numbers and the IDs of agents, which contain their host
 names unless `--node-id` is used. It accepts only `GET` and `HEAD`, and reads no bodies.
+`netanvil_certificate_end_timestamp_seconds` says for each service and leader when its
+certificate ends, and `netanvil_node_certificate_end_timestamp_seconds` the same for the
+agents of a leader. `netanvil_node_unknown_uses_total` counts for each agent how often
+somebody else has used it in the name of the leader.
 
 **Health.** Kubernetes and load balancers have no certificate. For them, `agent` and
 `leader-server` can open a port of its own with `--health-listen`, which is the only
@@ -1206,7 +1347,7 @@ the service only sees its certificate, and all its users can do the same.
 
 | What | Limit |
 |------|-------|
-| Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, whoever controls everything there, which is a leader at an agent and an operator at a leader or test, takes the place of somebody who does not. Any other client gets status 503. A certificate that is accepted counts from the end of the handshake |
+| Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, another one makes room for the new one as described below, or the new client gets status 503. A certificate that is accepted counts from the end of the handshake |
 | Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, a random one of them has to make room for the new one |
 | Head of a request | 16 KiB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
@@ -1219,6 +1360,23 @@ through with a probability of about e^(-r·t/n). A TLS handshake takes several r
 trips. With 4096 places and *t* = 100 ms, that is 98% at 1000 connections per second,
 30% at 50,000. A client behind the same address as the attacker has only a quarter of
 the places. Connections that are already proven stay open.
+
+With one certificate, somebody keeps at most 32 connections when others need a place.
+A client that has proven who it is and finds none, or none for its address, takes that
+of another one, for which the service looks in this order:
+
+1. of the certificate with the most connections, if it has more than 32 and more than
+   the certificate of the new client;
+2. of somebody who does not control everything there, if the new client does, which is
+   a leader at an agent and an operator at a leader or test, and has fewer than 32;
+3. of the certificate with the most connections among those that are equal to the new
+   client in this respect, if it has more than that client.
+
+If none of them is there, one of the connections of the same certificate makes room, from the
+address with the most of them, if it has at least two more there than the address of the new
+client, so that no place goes back and forth. So nobody can keep all others out with one
+certificate, nobody can keep out the owner of a certificate with a copy of it from elsewhere,
+and clients that only look at something never keep out those who control it.
 
 At most 128 connections wait until they are accepted. More would let more clients in
 during a flood, but later: each would wait for as long as the service needs for all
@@ -1317,9 +1475,10 @@ The messages are defined in `netanvil_proto::cluster`. Each is a `POST` to
 | `report` | time of the last report received, and whether somebody looks at the test | Return phase, warnings about the machine, latest window and running totals, and [more](#with-agents) if somebody looks |
 | `stop` | whether to wait for outstanding requests | Stop sending, and end after that wait or at once. Can be repeated |
 | `result` | | Return the outcome. Only accepted when finished |
+| `revoked` | lists of revoked certificates, and a test only if the leader has one there | Go by those that are newer. Possible at any time, for every leader |
 
-**Identity.** Every request names the test and the leader that owns it. An agent
-refuses a command for a test it is not running, and refuses to prepare a second
+**Identity.** Every request names the test and the leader that owns it, except for `revoked`
+between tests. An agent refuses a command for a test it is not running, and refuses to prepare a second
 one. It says whose test it is busy with. So a late command of a previous test, a
 restarted agent and a second leader are all noticed instead of being mixed up.
 Refusals have a machine-readable code besides the message.
@@ -1511,7 +1670,8 @@ if not even that works.
 ### Operating an agent without a leader
 
 `POST /test/start` and the other endpoints of the agent's API are for running a
-single agent by hand or from a script. Such a test has no lease. While an agent
+single agent by hand or from a script. Such a test has no lease, but it ends when the
+certificate does not count any more with which it was started. While an agent
 belongs to a leader, it refuses to change the test: the leader would overwrite a
 rate, and its result would not tell that an agent had other targets or headers.
 `POST /stop` always works.

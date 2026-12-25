@@ -36,20 +36,20 @@ workload) where an external scheduler or UI drives test execution.
 	Directory where tests and their results are stored, each as one JSON
 	file, which only the user who runs the daemon can read, as tests can
 	contain credentials. After a restart, the daemon runs the tests that were still queued
-	and marks one that was running as failed. The files _leader-id_ and
-	_unwanted_ let it recognize and end earlier tests on the agents, so two daemons must not share
-	a directory. If a test cannot be stored, for example because the disk is
-	full, it is not accepted or not started. The result of one that was
-	already running is only kept until the daemon ends, and _not_stored_ in
-	the answers of the API says why. Default: _/opt/netanvil-rs/results_.
+	and marks one that was running as failed. The files _leader-id_, _unwanted_,
+	_last-uses_ and _complete-since_ let it recognize and end its earlier tests on the
+	agents, so two daemons must not share a directory. If a test cannot be stored, for
+	example because the disk is full, it is not accepted or not started. The result of
+	one that was already running is only kept until the daemon ends, and _not_stored_
+	in the answers of the API says why. Default: _/opt/netanvil-rs/results_.
 
 *--max-results* _N_
 	How many tests are kept after their end, with their results. That includes
 	those that were cancelled before they began. If there are more, whoever has
-	the most loses the oldest one. So many tests of one person or program do not
-	push out the results of those who have fewer. Tests that belong to nobody,
-	because older releases have stored them, count as those of one more person.
-	Default: _100_.
+	the most loses the one that ended first. So many tests of one person or
+	program do not push out the results of those who have fewer. Tests that
+	belong to nobody, because older releases have stored them, count as those of
+	one more person. Default: _100_.
 
 *--audit-log* _FILE_
 	File to which the daemon adds a line for each change that a client makes, and
@@ -111,8 +111,24 @@ plugin, which can quote its code, and for what the daemon and the agents write t
 logs during such a test. Everybody who can see tests sees the path of a URL, so no secret
 belongs there.
 
-Everybody else is refused, also with a certificate of the same CA. The files are read
-at the start. Restart the daemon for new ones.
+Everybody else is refused, also with a certificate of the same CA.
+
+The daemon reads its files again every 10 seconds, also during a test, so a new
+certificate, CA or list of revoked certificates (_crl.pem_) needs no restart. Each
+request is checked against the present ones, and so is each agent. The daemon warns when
+it is time for the next certificate, also about those of the agents of a test, see
+*RENEWAL* in *netanvil-cli-certs*(1). A test that would take longer than one of these
+certificates is valid fails when its turn comes, and names the command that helps, unless
+no certificate could last that long. The answer to *POST /tests* already has this in
+_warnings_.
+
+Every 60 seconds, also between tests, the daemon looks at all of its agents. One with an
+older list of revoked certificates gets that of the daemon. Each agent also tells about the
+last test that somebody has brought with the name of this leader. If that was not the daemon
+itself, there may be a copy of its key, see *REVOKING* in *netanvil-cli-certs*(1). A warning
+about it is in the log, in *GET /agents* and in the result of the next test, and
+_netanvil_node_unknown_uses_total_ counts it. The tests of *netanvil-cli leader* with the
+same certificate look like that, too.
 
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable
@@ -121,7 +137,8 @@ at the start. Restart the daemon for new ones.
 
 *--tls-ca* _PATH_, *--tls-cert* _PATH_, *--tls-key* _PATH_
 	CA, certificate and key (PEM) for the agents, if they have other names or
-	are somewhere else. It is an error if only some of the three are given.
+	are somewhere else. It is an error if only some of the three are given. The
+	list of revoked certificates is then _crl.pem_ beside the file of the CA.
 
 *--api-tls-ca* _PATH_, *--api-tls-cert* _PATH_, *--api-tls-key* _PATH_
 	The same for the API and the metrics.
@@ -160,7 +177,8 @@ is at most one line per minute: for the first one at once, and for the last one 
 end of the minute, so it can come after others with a later _time_. _left\_out_ says how
 many there were in between. A signal with another name or for another test is not the
 same. If one certificate has more than 100 different ones within a minute, each further
-signal has a line, and all further refusals share one.
+signal has a line, and all further refusals share one. The lines that still wait for the
+end of a minute are written when the daemon is stopped, and are lost if it is killed.
 
 The file grows with each change. It can be moved away at any time: the daemon then
 begins a new one. In addition, *GET /tests/{id}* says who has submitted and stopped a
@@ -203,7 +221,8 @@ The daemon has a REST-style API on *--listen*:
 - *POST /tests* -- submit a new test (JSON). Required are
   _targets_, _duration_ and _rate_. Everything that *netanvil-cli-leader*(1) can
   do has a field. Unknown fields are errors, as are options that have no effect on
-  the test. See *FIELDS OF A TEST*.
+  the test. See *FIELDS OF A TEST*. The answer has the test, and _warnings_ if it would
+  fail with the certificates of now.
 - *GET /tests* -- list all tests. The _status_ is _queued_, _running_,
   _completed_, _failed_ or _cancelled_. _completed_ means that every agent ran
   the test to its end.
@@ -214,11 +233,12 @@ The daemon has a REST-style API on *--listen*:
   of a certificate. _plugin_sha256_ says which plugin it has.
 - *DELETE /tests/{id}* -- cancel a queued test or abort a running one, which then
   waits for its requests in flight. A second one ends that wait. Agents that do
-  not confirm it within 4 seconds count as lost. If the load has already ended by
-  itself, or the test has failed, the first one has no effect, and the _action_
-  in the answer is _waiting_. An error means that a cancelled test may run when
-  the daemon is started again. Whoever does not know whether somebody else has sent the
-  first one says what they want: _?now=true_ ends the wait or does not begin it, and
+  not confirm it within 4 seconds count as lost. The _action_ in the answer is
+  _cancelled_ or _stopping_. If the load has already ended by itself, or the test
+  has failed, it is _waiting_, and the first one has no effect. The status is 409
+  once the test is over, and 500 if a cancelled test may run when the daemon is
+  started again. Whoever does not know whether somebody else has sent the first one
+  says what they want: _?now=true_ ends the wait or does not begin it, and
   _?now=false_ never ends it.
 - *GET /tests/{id}/result* -- fetch the result, also that of a test which was
   cancelled or during which an agent failed. It has the state of each agent
@@ -240,7 +260,10 @@ The daemon has a REST-style API on *--listen*:
 - *PUT /tests/{id}/signal* -- give it an external signal, for example
   _{"name": "load", "value": 0.7}_.
 - *GET /agents* -- the agents as last seen, with _Idle_, _Running_ or
-  _Unreachable_ as _state_, and the name in the _certificate_ of each.
+  _Unreachable_ as _state_, the name in the _certificate_ of each, and
+  _certificate_until_, when that ends. _error_ says why an agent cannot be used,
+  _last_uses_ which test each leader has brought last, _revocation_lists_ which
+  certificates it refuses, and _warnings_ what should be looked at.
 - *GET /metrics/prometheus* -- the numbers of the latest test for Prometheus, also with
   *--metrics-port*.
 - *GET /health* -- always _ok_. Probes have no certificate, so *--health-listen* is for

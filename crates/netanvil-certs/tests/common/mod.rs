@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -21,7 +22,10 @@ use rustls::pki_types::{
     CertificateDer, CertificateRevocationListDer, PrivatePkcs8KeyDer, ServerName, UnixTime,
 };
 use rustls::server::WebPkiClientVerifier;
-use rustls::RootCertStore;
+use rustls::{
+    ClientConfig, ClientConnection, ConnectionCommon, RootCertStore, ServerConfig,
+    ServerConnection, SideData,
+};
 
 pub const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -96,7 +100,7 @@ impl Machine {
         let ca = self.dir.ca()?;
         let certificate = ca.sign(mark, &request.addresses, &request.key, lifetime, now())?;
         let to = self.tmp.path().join(name);
-        self.dir.issue(certificate, &to)?;
+        self.dir.issue(&ca, certificate, &to, now())?;
         Ok(to)
     }
 
@@ -193,6 +197,53 @@ fn roots(ca: &CertificateDer<'static>) -> Arc<RootCertStore> {
 #[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Both ends of a connection without a network.
+pub struct Connected {
+    pub client: ClientConnection,
+    pub server: ServerConnection,
+}
+
+/// Connect to a server that should be at this address. The error is that of the
+/// side that has refused the other one.
+pub fn connect(
+    client: &Arc<ClientConfig>,
+    server: &Arc<ServerConfig>,
+    address: &str,
+) -> Result<Connected, String> {
+    let address = ServerName::try_from(address.to_string()).unwrap();
+    let mut client = ClientConnection::new(client.clone(), address).unwrap();
+    let mut server = ServerConnection::new(server.clone()).unwrap();
+    while client.wants_write() || server.wants_write() {
+        transfer(&mut client, &mut server).map_err(|e| format!("server: {e}"))?;
+        transfer(&mut server, &mut client).map_err(|e| format!("client: {e}"))?;
+    }
+    assert!(!client.is_handshaking() && !server.is_handshaking());
+    // It is really possible to talk.
+    client.writer().write_all(b"hello").unwrap();
+    transfer(&mut client, &mut server).unwrap();
+    let mut heard = [0; 5];
+    server.reader().read_exact(&mut heard).unwrap();
+    assert_eq!(&heard, b"hello");
+    Ok(Connected { client, server })
+}
+
+/// Give what one side has to say to the other one.
+pub fn transfer<A: SideData, B: SideData>(
+    from: &mut ConnectionCommon<A>,
+    to: &mut ConnectionCommon<B>,
+) -> Result<(), rustls::Error> {
+    let mut sent = Vec::new();
+    while from.wants_write() {
+        from.write_tls(&mut sent).unwrap();
+    }
+    let mut sent = &sent[..];
+    while !sent.is_empty() {
+        to.read_tls(&mut sent).unwrap();
+        to.process_new_packets()?;
+    }
+    Ok(())
 }
 
 pub fn openssl(args: &[&str]) -> Output {

@@ -3,13 +3,13 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use netanvil_certs::files::{self, quoted};
-use netanvil_certs::{Files, Places};
-use netanvil_serve::{Access, Credentials, Kind, Usage};
+use netanvil_certs::{Clock, Files, Places};
+use netanvil_serve::{Access, ClientTls, Kind, Usage};
 
 pub fn help_on_places() -> String {
     format!(
@@ -117,21 +117,25 @@ impl Certificates {
         exposure: Exposure,
     ) -> Result<Access> {
         let files = self.files(what, kind, files)?;
+        let tls = files.server(kind, Clock::system()).context(UNUSABLE)?;
+        tls.keep_fresh().context(UNWATCHED)?;
         Ok(Access {
-            tls: files.server(kind, SystemTime::now()).context(UNUSABLE)?,
+            tls,
             allowed_hosts: exposure.allowed_host,
         })
     }
 
     /// For a leader that uses agents.
-    pub fn leader(&self, files: ClusterFiles) -> Result<Credentials> {
+    pub fn leader(&self, files: ClusterFiles) -> Result<Arc<dyn ClientTls>> {
         let files = self.files("the leader", Kind::Leader, files.files())?;
-        let credentials = files.client(Kind::Leader, Kind::Agent, SystemTime::now());
-        credentials.context(UNUSABLE)
+        let tls = files.client(Kind::Leader, Kind::Agent, Clock::system());
+        let tls = tls.context(UNUSABLE)?;
+        tls.keep_fresh().context(UNWATCHED)?;
+        Ok(tls)
     }
 
     /// For somebody who uses the API of a leader. Returns as what they do that, too.
-    pub fn client_of_a_leader(&self) -> Result<(Kind, Credentials)> {
+    pub fn client_of_a_leader(&self) -> Result<(Kind, Arc<dyn ClientTls>)> {
         // That is enough to look at a test. But if there are others, it is the one that may
         // do most.
         let mut kind = Kind::Viewer;
@@ -143,8 +147,10 @@ impl Certificates {
             }
         }
         let files = self.files("whoever watches a test", kind, None)?;
-        let credentials = files.client(kind, Kind::Server, SystemTime::now());
-        Ok((kind, credentials.context(UNUSABLE)?))
+        let tls = files.client(kind, Kind::Server, Clock::system());
+        let tls = tls.context(UNUSABLE)?;
+        tls.keep_fresh().context(UNWATCHED)?;
+        Ok((kind, tls))
     }
 
     fn files(&self, what: &str, kind: Kind, given: Option<Files>) -> Result<Files> {
@@ -201,6 +207,7 @@ impl Certificates {
 }
 
 const UNUSABLE: &str = "cannot use the certificates";
+const UNWATCHED: &str = "cannot look whether the certificates change";
 
 /// What the services that others can control have in common.
 #[derive(clap::Args, Default)]

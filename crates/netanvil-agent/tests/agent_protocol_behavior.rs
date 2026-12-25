@@ -19,8 +19,8 @@ use netanvil_types::{
 // ---------------------------------------------------------------------------
 
 fn connect(kind: Kind, addr: &str) -> impl Read + Write {
-    let config = testing::client(kind, Kind::Agent);
-    testing::connect(addr, config, Duration::from_secs(5))
+    let client = testing::client(kind, Kind::Agent);
+    testing::connect(addr, &*client, Duration::from_secs(5))
 }
 
 fn http_get(kind: Kind, addr: &str, path: &str) -> (u16, String) {

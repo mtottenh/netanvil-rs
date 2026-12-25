@@ -10,7 +10,7 @@ use netanvil_certs::testing;
 use netanvil_proto::cluster::*;
 use netanvil_proto::live::{Kind as Failure, Role};
 use netanvil_proto::log::{Level, Log};
-use netanvil_serve::Kind;
+use netanvil_serve::{ClientTls, Kind};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{EventLogOutput, Placement, RateConfig, TestConfig};
 use serde::Serialize;
@@ -51,7 +51,7 @@ fn start_agent_with(change: impl FnOnce(&mut AgentServer)) -> Agent {
     let client = |kind| {
         let certificate = testing::client(kind, Kind::Agent);
         reqwest::blocking::Client::builder()
-            .use_preconfigured_tls((*certificate.tls).clone())
+            .use_preconfigured_tls((*certificate.config()).clone())
             .no_proxy()
             .build()
             .unwrap()

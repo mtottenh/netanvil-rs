@@ -2,25 +2,24 @@
 
 mod common;
 
-use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::*;
-use netanvil_certs::{Ca, Files, Scope};
-use netanvil_serve::Kind;
+use netanvil_certs::{Ca, Clock, Files, Scope};
+use netanvil_serve::{ClientTls, Kind, ServerTls};
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, SanType};
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::time_provider::TimeProvider;
 use rustls::version::{TLS12, TLS13};
 use rustls::{
-    ClientConfig, ClientConnection, ConnectionCommon, HandshakeKind, RootCertStore, ServerConfig,
-    ServerConnection, SideData, SignatureScheme, SupportedProtocolVersion,
+    ClientConfig, HandshakeKind, RootCertStore, ServerConfig, SignatureScheme,
+    SupportedProtocolVersion,
 };
 use x509_parser::prelude::{FromDer, X509Certificate};
 use ExtendedKeyUsagePurpose::{ClientAuth, ServerAuth};
@@ -38,13 +37,15 @@ impl TimeProvider for At {
 
 /// A server that has been started in time, but where it is `time` now.
 fn server_at(files: &Files, kind: Kind, time: SystemTime) -> Arc<ServerConfig> {
-    let mut config = (*files.server(kind, now()).unwrap()).clone();
+    let server = files.server(kind, Clock::new(now)).unwrap();
+    let mut config = (*server.config()).clone();
     config.time_provider = Arc::new(At(time));
     config.into()
 }
 
 fn client_at(files: &Files, kind: Kind, server: Kind, time: SystemTime) -> Arc<ClientConfig> {
-    let mut config = (*files.client(kind, server, now()).unwrap().tls).clone();
+    let client = files.client(kind, server, Clock::new(now)).unwrap();
+    let mut config = (*client.config()).clone();
     config.time_provider = Arc::new(At(time));
     config.into()
 }
@@ -66,52 +67,6 @@ fn posing_as_agent(machine: &Machine, files: &Files) -> Arc<ServerConfig> {
     let own = CertifiedKey::from_der(certificate, key, config.crypto_provider()).unwrap();
     config.cert_resolver = Arc::new(SingleCertAndKey::from(own));
     config.into()
-}
-
-struct Connected {
-    client: ClientConnection,
-    server: ServerConnection,
-}
-
-/// Connect to a server that should be at this address. The error is that of the
-/// side that has refused the other one.
-fn connect(
-    client: &Arc<ClientConfig>,
-    server: &Arc<ServerConfig>,
-    address: &str,
-) -> Result<Connected, String> {
-    let address = ServerName::try_from(address.to_string()).unwrap();
-    let mut client = ClientConnection::new(client.clone(), address).unwrap();
-    let mut server = ServerConnection::new(server.clone()).unwrap();
-    while client.wants_write() || server.wants_write() {
-        transfer(&mut client, &mut server).map_err(|e| format!("server: {e}"))?;
-        transfer(&mut server, &mut client).map_err(|e| format!("client: {e}"))?;
-    }
-    assert!(!client.is_handshaking() && !server.is_handshaking());
-    // It is really possible to talk.
-    client.writer().write_all(b"hello").unwrap();
-    transfer(&mut client, &mut server).unwrap();
-    let mut heard = [0; 5];
-    server.reader().read_exact(&mut heard).unwrap();
-    assert_eq!(&heard, b"hello");
-    Ok(Connected { client, server })
-}
-
-/// Give what one side has to say to the other one.
-fn transfer<A: SideData, B: SideData>(
-    from: &mut ConnectionCommon<A>,
-    to: &mut ConnectionCommon<B>,
-) -> Result<(), rustls::Error> {
-    let mut sent = Vec::new();
-    while from.wants_write() {
-        from.write_tls(&mut sent).unwrap();
-    }
-    let mut sent = &sent[..];
-    while !sent.is_empty() {
-        to.read_tls(&mut sent).unwrap();
-        to.process_new_packets()?;
-    }
-    Ok(())
 }
 
 /// The files of somebody who has got the CA and signs with it what this program
@@ -354,7 +309,8 @@ fn a_client_wants_a_server_of_the_right_kind() {
         let error = connect(Kind::Server, Kind::Agent, &old).unwrap_err();
         let expected = "does not say that it is of kind server";
         assert!(error.contains(expected), "{error}");
-        let error = old.server(Kind::Server, now()).err().unwrap().to_string();
+        let error = old.server(Kind::Server, Clock::new(now)).err().unwrap();
+        let error = error.to_string();
         assert!(error.contains(expected), "{error}");
     }
     // Nor is one for clients of any use, whether it says who has it or not.
@@ -402,14 +358,17 @@ fn a_ca_that_has_ended_vouches_for_nobody() {
         [by_agent, connect(&leader, &agent, "localhost").map(drop)]
     };
     assert_eq!(connect_at(end - DAY / 2), [Ok(()), Ok(())]);
-    for (time, reason) in [
-        (start - DAY, "not valid yet"),
-        (end, "expired"),
-        (end + DAY, "expired"),
+    let name = format!("the CA {} is valid from", ca.fingerprint());
+    for (time, advice) in [
+        (start - DAY, "check the clock"),
+        (end, "certs renew ca"),
+        (end + DAY, "certs renew ca"),
     ] {
         for (refused, side) in connect_at(time).into_iter().zip(["server: ", "client: "]) {
             let error = refused.unwrap_err();
-            assert!(error.starts_with(side) && error.contains(reason), "{error}");
+            assert!(error.starts_with(side), "{error}");
+            // Not the certificate, which is good for longer.
+            assert!(error.contains(&name) && error.contains(advice), "{error}");
         }
     }
 
@@ -420,7 +379,9 @@ fn a_ca_that_has_ended_vouches_for_nobody() {
         let together = orders.map(|i| both[i].clone()).concat();
         write(&new.dir.trusted(), &together);
         let files = new.dir.files(Kind::Agent);
-        assert!(files.server(Kind::Agent, end + DAY).is_ok());
+        assert!(files
+            .server(Kind::Agent, Clock::new(move || end + DAY))
+            .is_ok());
         for (time, is_good) in [(end - DAY / 2, true), (end + DAY, false)] {
             let agent = server_at(&files, Kind::Agent, time);
             let new_leader = leader(&new.dir.files(Kind::Leader));
@@ -441,7 +402,6 @@ fn nothing_is_kept_of_an_earlier_session() {
     // What `rustls` does by itself.
     let mut usual = (*ours).clone();
     usual.session_storage = rustls::server::ServerSessionMemoryCache::new(10);
-    usual.send_tls13_tickets = 2;
     let usual = Arc::new(usual);
     for version in [&TLS12, &TLS13] {
         let kinds = |server: &Arc<ServerConfig>| {
@@ -452,11 +412,15 @@ fn nothing_is_kept_of_an_earlier_session() {
                 let mut connected = connect(&client, server, "localhost").unwrap();
                 // Tickets come after the handshake.
                 transfer(&mut connected.server, &mut connected.client).unwrap();
-                connected.server.handshake_kind().unwrap()
+                let tickets = connected.client.tls13_tickets_received();
+                (connected.server.handshake_kind().unwrap(), tickets)
             })
         };
-        assert_eq!(kinds(&ours), [HandshakeKind::Full, HandshakeKind::Full]);
-        assert_eq!(kinds(&usual), [HandshakeKind::Full, HandshakeKind::Resumed]);
+        let tickets = if version == &TLS13 { 2 } else { 0 };
+        let [first, second] = kinds(&usual);
+        assert_eq!(first, (HandshakeKind::Full, tickets));
+        assert_eq!(second.0, HandshakeKind::Resumed);
+        assert_eq!(kinds(&ours), [(HandshakeKind::Full, 0); 2]);
     }
     // Nor does a leader look at a certificate only once.
     let leader = leader(&machine.dir.files(Kind::Leader));
@@ -475,7 +439,7 @@ fn what_cannot_work_is_said_at_the_start() {
     let forger = Forger::with(&machine);
     let own = |kind| machine.dir.files(kind);
     let good = own(Kind::Agent);
-    assert!(good.server(Kind::Agent, now()).is_ok());
+    assert!(good.server(Kind::Agent, Clock::new(now)).is_ok());
 
     let path = |name: &str, content: &str| {
         let path = machine.dir.path().join(name);
@@ -530,11 +494,7 @@ fn what_cannot_work_is_said_at_the_start() {
         (trust(&damaged), "damaged", "is damaged"),
         (trust(&nonsense), "nonsense", "is damaged"),
         (trust(&good.certificate), "agent.crt", "not that of a CA"),
-        (
-            trust(&ended_ca.dir.trusted()),
-            "ca.crt",
-            "the CA is valid from",
-        ),
+        (trust(&ended_ca.dir.trusted()), "ca.crt", "the CA sha256:"),
         (trust(&any_ca), "any-ca", "others can change it"),
         (
             show(&any_certificate),
@@ -567,7 +527,8 @@ fn what_cannot_work_is_said_at_the_start() {
             "this is not the key of",
         ),
     ] {
-        let error = files.server(Kind::Agent, now()).err().unwrap().to_string();
+        let error = files.server(Kind::Agent, Clock::new(now)).err().unwrap();
+        let error = error.to_string();
         assert!(error.contains(file) && error.contains(reason), "{error}");
         // No command puts files with these names in their places.
         assert!(!error.contains("interrupted"), "{error}");
@@ -575,7 +536,11 @@ fn what_cannot_work_is_said_at_the_start() {
     // But these.
     let key = std::fs::read(&good.key).unwrap();
     std::fs::copy(other.dir.key(Kind::Agent), &good.key).unwrap();
-    let error = good.server(Kind::Agent, now()).err().unwrap().to_string();
+    let error = good
+        .server(Kind::Agent, Clock::new(now))
+        .err()
+        .unwrap()
+        .to_string();
     let remedy = "If 'netanvil-cli certs install' or 'certs renew' was interrupted, do that again";
     assert!(error.contains(remedy), "{error}");
     std::fs::write(&good.key, key).unwrap();
@@ -597,7 +562,7 @@ fn what_cannot_work_is_said_at_the_start() {
     ] {
         let files = forger.files("client", marks, usages);
         let error = files
-            .client(Kind::Leader, Kind::Agent, now())
+            .client(Kind::Leader, Kind::Agent, Clock::new(now))
             .err()
             .unwrap();
         assert!(error.to_string().contains(reason), "{error}");
@@ -608,7 +573,7 @@ fn what_cannot_work_is_said_at_the_start() {
     std::fs::create_dir(&shared).unwrap();
     std::fs::copy(machine.dir.trusted(), shared.join("ca.crt")).unwrap();
     std::fs::set_permissions(&shared, PermissionsExt::from_mode(0o777)).unwrap();
-    let error = trust(&shared.join("ca.crt")).server(Kind::Agent, now());
+    let error = trust(&shared.join("ca.crt")).server(Kind::Agent, Clock::new(now));
     let error = error.err().unwrap().to_string();
     assert!(
         error.contains("others can replace the files in it"),

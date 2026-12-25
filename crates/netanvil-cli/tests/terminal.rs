@@ -1236,6 +1236,34 @@ fn a_leader_that_is_gone_does_not_end_the_view() {
     assert_in_order(&terminal.screen.normal(), &["stop: No effect", &last_words]);
 }
 
+/// Neither the view nor the leader has to be started again.
+#[test]
+fn certificates_can_change_while_somebody_watches() {
+    let _alone = alone();
+    let server = recording::http();
+    let (_agents, places) = agents(&["lg-one"]);
+    let leader = Daemon::start(&places);
+    leader.submit(&server, "10m");
+    let own = tempfile::tempdir().unwrap();
+    let get_one = || {
+        for file in ["ca.crt", "viewer.crt", "viewer.key"] {
+            let from = machine().dir().path().join(file);
+            std::fs::copy(from, own.path().join(file)).unwrap();
+        }
+    };
+    get_one();
+    let mut command = leader.watch("--certs");
+    let mut terminal = Terminal::run(command.arg(own.path()), SIZE, None, None);
+    terminal.wait_for_text("of 100 requests/s");
+    machine().revoke(Kind::Viewer);
+    terminal.wait_for_text("No answer from the leader: your certificate has been revoked");
+    machine().renew(Kind::Viewer, None);
+    get_one();
+    terminal.wait_for_text("RUNNING");
+    terminal.send("q");
+    assert!(terminal.end().success());
+}
+
 /// What `watch` says that cannot show anything, and how it ends.
 fn refusal(command: &mut Command) -> (Option<i32>, String) {
     let mut terminal = Terminal::run(command, (300, 30), None, None);

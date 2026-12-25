@@ -52,8 +52,8 @@ pub fn run(
 /// What can be checked before the leader is contacted. It returns who will do that.
 pub(crate) fn check(leader: &str, certs: Option<PathBuf>) -> Result<LeaderClient> {
     access::refuse_tokens(&[access::API_TOKEN])?;
-    let (kind, credentials) = Certificates::new(certs)?.client_of_a_leader()?;
-    LeaderClient::new(leader, kind, credentials).map_err(|e| anyhow!(e))
+    let (kind, tls) = Certificates::new(certs)?.client_of_a_leader()?;
+    LeaderClient::new(leader, kind, tls).map_err(|e| anyhow!(e))
 }
 
 /// Text of the leader can be in it.

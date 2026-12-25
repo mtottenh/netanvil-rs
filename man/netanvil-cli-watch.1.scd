@@ -55,6 +55,9 @@ answer to that, and says so. Ctrl-C ends it without.
 	_operator_ do so with all tests. If there are several, the last of these counts.
 	What a test sends, and what its plugin prints, is hidden if you may not change it.
 
+	This reads the files again every 10 seconds, so a new certificate, CA or list of
+	revoked certificates (_crl.pem_) needs no restart.
+
 # WHAT IT COSTS
 
 This asks the leader once a second, over one connection. As long as somebody looks at a

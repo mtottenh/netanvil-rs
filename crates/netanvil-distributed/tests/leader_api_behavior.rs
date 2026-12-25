@@ -4,18 +4,18 @@
 //! CRUD endpoints via raw HTTP.
 
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use netanvil_agent::AgentServer;
-use netanvil_certs::testing;
+use netanvil_certs::testing::{self, Machine};
 use netanvil_distributed::leader_api::{self, LeaderApiState};
 use netanvil_distributed::{
     Answer, LeaderMetricsState, QueueConfig, ResultStore, TestQueue, TestStatus,
 };
 use netanvil_proto::live::{Phase, State};
 use netanvil_proto::log::Log;
-use netanvil_serve::{Kind, Port, Service};
+use netanvil_serve::{Access, ClientTls, Kind, Port, Service};
 use netanvil_test_servers::recording;
 
 /// A leader that accepts tests but does not run them.
@@ -30,15 +30,19 @@ fn start_leader_and_agent() -> String {
 
 /// Same, and the directory with the results.
 fn start_leader_with_results() -> (String, std::path::PathBuf) {
-    let access = testing::access(Kind::Agent);
-    let agent = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
-    let addr = agent.local_addr().unwrap().to_string();
-    std::thread::spawn(move || agent.run());
+    let addr = start_agent(testing::access(Kind::Agent));
     let dir = tempfile::tempdir().unwrap();
     let addr = serve_in(dir.path(), Some(addr)).0;
     let path = dir.path().to_path_buf();
     std::mem::forget(dir);
     (addr, path)
+}
+
+fn start_agent(access: Access) -> String {
+    let agent = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
+    let addr = agent.local_addr().unwrap().to_string();
+    std::thread::spawn(move || agent.run());
+    addr
 }
 
 fn serve(agent: Option<String>) -> (String, Arc<LeaderApiState>) {
@@ -50,13 +54,21 @@ fn serve(agent: Option<String>) -> (String, Arc<LeaderApiState>) {
 }
 
 fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<LeaderApiState>) {
+    serve_as(dir, agent, testing::client(Kind::Leader, Kind::Agent))
+}
+
+/// `leader` is for its agent.
+fn serve_as(
+    dir: &std::path::Path,
+    agent: Option<String>,
+    leader: Arc<dyn ClientTls>,
+) -> (String, Arc<LeaderApiState>) {
     let store = ResultStore::open(dir, 100).unwrap();
     let queue = TestQueue::new(store).for_watchers(Arc::new(Log::new(100)));
 
     let state = Arc::new(LeaderApiState {
         queue,
-        agents: Arc::new(Mutex::new(Vec::new())),
-        leader_metrics: LeaderMetricsState::new(),
+        leader_metrics: LeaderMetricsState::new(leader.clone()),
     });
 
     let access = testing::access(Kind::Server);
@@ -70,9 +82,8 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
             .unwrap();
         let config = QueueConfig {
             workers: agent.iter().cloned().collect(),
-            credentials: testing::client(Kind::Leader, Kind::Agent),
+            tls: leader,
             external_metrics: None,
-            agents: server_state.agents.clone(),
             leader_metrics: server_state.leader_metrics.clone(),
         };
         let queue = server_state.queue.clone();
@@ -94,7 +105,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
 fn http_request(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
     let patience = Duration::from_secs(5);
     let operator = testing::client(Kind::Operator, Kind::Server);
-    let mut stream = testing::connect(addr, operator, patience);
+    let mut stream = testing::connect(addr, &*operator, patience);
     stream.sock.set_write_timeout(Some(patience)).unwrap();
 
     let body_bytes = body.unwrap_or("");
@@ -174,6 +185,54 @@ fn create_test_returns_id_and_queued_status() {
     assert_eq!(body["ok"], true);
     assert!(body["test"]["id"].as_str().unwrap().starts_with("t-"));
     assert_eq!(body["test"]["status"], "queued");
+}
+
+/// It would be refused when its turn comes, and until then a certificate can be renewed.
+#[test]
+fn whoever_submits_a_test_hears_which_certificates_it_outlasts() {
+    let machine = Machine::new();
+    machine.renew(Kind::Leader, Some("20d".parse().unwrap()));
+    machine.renew(Kind::Agent, Some("10d".parse().unwrap()));
+    let agent = start_agent(machine.access(Kind::Agent));
+    let dir = tempfile::tempdir().unwrap();
+    let leader = machine.client(Kind::Leader, Kind::Agent);
+    let (addr, _) = serve_as(dir.path(), Some(agent.clone()), leader);
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    let known = || get(&addr, "/agents").1["agents"][0]["certificate_until"].clone();
+    while !known().is_string() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let submit = |days: u32| {
+        let mut spec: serde_json::Value = serde_json::from_str(&valid_spec_json()).unwrap();
+        spec["duration"] = format!("{}h", 24 * days).into();
+        let (status, answer) = post(&addr, "/tests", &spec.to_string());
+        assert_eq!(status, 200, "{answer}");
+        let warnings = answer["warnings"].as_array().unwrap().iter();
+        let warnings = warnings.map(|warning| warning.as_str().unwrap().to_string());
+        warnings.collect::<Vec<_>>()
+    };
+    // This one runs, and all others wait.
+    assert_eq!(submit(9), Vec::<String>::new());
+    for (days, expected) in [
+        (10, &[(agent.as_str(), "certs renew agent")][..]),
+        (
+            20,
+            &[
+                ("this leader", "certs renew leader"),
+                (agent.as_str(), "certs renew agent"),
+            ],
+        ),
+    ] {
+        let warnings = submit(days);
+        assert_eq!(warnings.len(), expected.len(), "{warnings:?}");
+        for (warning, (whose, remedy)) in warnings.iter().zip(expected) {
+            let start = format!("if this test started now, it would fail: {whose}: ");
+            assert!(warning.starts_with(&start), "{warning}");
+            assert!(warning.contains(remedy), "{warning}");
+        }
+    }
 }
 
 #[test]
@@ -751,7 +810,9 @@ fn a_running_test_can_be_controlled_and_cancelled_twice() {
 
     let (_, agents) = get(&addr, "/agents");
     assert_eq!(agents["agents"][0]["state"], "Running");
-    assert!(agents["agents"][0]["last_seen"].is_string());
+    for known in ["last_seen", "certificate_until"] {
+        assert!(agents["agents"][0][known].is_string(), "{agents}");
+    }
 
     let path = format!("/tests/{id}");
     for attempt in 0..3 {
@@ -821,12 +882,13 @@ fn a_running_test_changes_its_rate_at_once() {
 #[test]
 fn a_test_that_is_ending_takes_no_more_commands() {
     let addr = start_leader_and_agent();
-    // How often it is cancelled after the end of the load, and what comes of it.
-    for (duration, is_cancelled, attempts, expected) in [
-        ("1s", false, 0, "completed"),
-        ("1s", false, 1, "completed"),
-        ("1s", false, 2, "cancelled"),
-        ("300s", true, 0, "cancelled"),
+    // What is said to those who cancel it after the end of the load, and what comes of it.
+    for (duration, is_cancelled, actions, expected) in [
+        ("1s", false, &[][..], "completed"),
+        ("1s", false, &["waiting"], "completed"),
+        ("1s", false, &["waiting", "stopping"], "cancelled"),
+        ("300s", true, &[], "cancelled"),
+        ("300s", true, &["stopping"], "cancelled"),
     ] {
         // It waits for as long as somebody asks here, on a slow machine too.
         let (server, held_back) = recording::http_held_back();
@@ -845,9 +907,11 @@ fn a_test_that_is_ending_takes_no_more_commands() {
         }
         let hold = format!("/tests/{id}/hold");
         let put_hold = || http_request(&addr, "PUT", &hold, Some(r#"{"rps": 20}"#));
+        let cancel = || delete(&addr, &format!("/tests/{id}"));
         if is_cancelled {
             assert_eq!(put_hold().0, 200);
-            assert_eq!(delete(&addr, &format!("/tests/{id}")).0, 200);
+            let (status, reply) = cancel();
+            assert_eq!((status, &reply["action"]), (200, &"stopping".into()));
         } else {
             while put_hold().0 == 200 {
                 assert!(std::time::Instant::now() < deadline);
@@ -870,17 +934,27 @@ fn a_test_that_is_ending_takes_no_more_commands() {
         }
         let (_, test) = get(&addr, &format!("/tests/{id}"));
         assert_eq!(test["status"], "running", "it has to wait for its requests");
-        for action in &["waiting", "stopping"][..attempts] {
-            let (status, reply) = delete(&addr, &format!("/tests/{id}"));
+        for action in actions {
+            let (status, reply) = cancel();
             assert_eq!((status, &reply["action"]), (200, &(*action).into()));
         }
-        if attempts < 2 {
+        // The second time ends the wait for the answers.
+        let nobody_waits = usize::from(is_cancelled) + actions.len() == 2;
+        if !nobody_waits {
             drop(held_back);
         }
         wait_for_status(&addr, &id, expected);
         let (_, result) = get(&addr, &format!("/tests/{id}/result"));
-        let abandoned = result["result"]["abandoned_requests"].as_u64();
-        assert_eq!(abandoned.unwrap() > 0, attempts == 2, "{result}");
+        let count = |name: &str| result["result"][name].as_u64().unwrap();
+        let (finished, abandoned) = (count("total_requests"), count("abandoned_requests"));
+        let seen = server.requests().len() as u64;
+        let answered = if nobody_waits { 0 } else { seen };
+        assert_eq!(finished, answered, "{result}");
+        // One that is due while the test is cancelled can be abandoned without being sent.
+        assert!(finished + abandoned >= seen, "{result}");
+        let (status, reply) = cancel();
+        let error = format!("test already {expected}");
+        assert_eq!((status, &reply["error"]), (409, &error.into()));
     }
 }
 

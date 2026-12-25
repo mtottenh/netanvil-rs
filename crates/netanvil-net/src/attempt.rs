@@ -9,7 +9,7 @@ use bytes::Bytes;
 use netanvil_types::{ExecutionError, ExecutionResult, RequestContext, TimingBreakdown};
 
 use crate::wait::ConnectionWait;
-use crate::within::within;
+use crate::within::{look_again, within};
 
 /// Progress of one request.
 ///
@@ -150,8 +150,27 @@ impl Attempt {
         timeout: Duration,
         request: impl Future<Output = Result<(), ExecutionError>>,
     ) -> ExecutionResult {
+        self.run_and_look_again(context, timeout, request, || false)
+            .await
+    }
+
+    /// The same for a request whose reply may be received by another task. When the
+    /// time is over, `receive` hands over what that task has not got to yet, and
+    /// returns whether there is such a task.
+    pub async fn run_and_look_again(
+        &self,
+        context: &RequestContext,
+        timeout: Duration,
+        request: impl Future<Output = Result<(), ExecutionError>>,
+        receive: impl FnOnce() -> bool,
+    ) -> ExecutionResult {
         self.wait.set_timeout(timeout);
-        let error = match within(timeout, pin!(request)).await {
+        let mut request = pin!(request);
+        let mut result = within(timeout, request.as_mut()).await;
+        if result.is_none() && receive() {
+            result = look_again(request).await;
+        }
+        let error = match result {
             Some(result) => result.err(),
             None => Some(self.timed_out(timeout)),
         };

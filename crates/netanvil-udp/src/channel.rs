@@ -23,6 +23,10 @@ pub(crate) const SEQ_LEN: usize = 8;
 /// Datagrams to take from the socket without going back to the event loop.
 const BURST: usize = 64;
 
+/// The same when a request is about to end without a reply. More than usually fit
+/// into a socket, but a flood must not keep this thread busy for ever.
+const LAST_LOOK: usize = 4096;
+
 /// How the wait for a reply ended.
 pub(crate) enum Reply {
     /// Size of the datagram, sequence number included, and its content without
@@ -52,6 +56,8 @@ struct State {
     error: RefCell<Option<io::Error>>,
     /// The reader stopped; nothing will be received any more.
     closed: Cell<bool>,
+    /// For [`Channel::receive_queued`]. The reader has its own.
+    buf: RefCell<Vec<u8>>,
 }
 
 impl Channel {
@@ -63,6 +69,7 @@ impl Channel {
             keep_bodies,
             error: RefCell::default(),
             closed: Cell::new(false),
+            buf: RefCell::default(),
         });
         Self {
             _reader: compio::runtime::spawn(read_replies(state.clone())),
@@ -87,6 +94,19 @@ impl Channel {
 
     pub fn is_closed(&self) -> bool {
         self.state.closed.get()
+    }
+
+    /// Hand over the replies that are in the socket already.
+    ///
+    /// The reader only takes some at a time. If this thread was held up, there can be
+    /// more, and the requests they are for must not end without them. The receive
+    /// operation of the reader may already have taken one more, which only the reader
+    /// gets, in the next turn of the event loop.
+    pub fn receive_queued(&self) {
+        let mut buf = self.state.buf.borrow_mut();
+        buf.clear();
+        buf.reserve(MAX_DATAGRAM);
+        self.state.take_queued(&mut buf, LAST_LOOK);
     }
 
     #[cfg(test)]
@@ -128,6 +148,26 @@ impl Drop for Expectation {
 }
 
 impl State {
+    /// Handle up to `max` datagrams that are in the socket.
+    fn take_queued(&self, buf: &mut Vec<u8>, max: usize) {
+        for _ in 0..max {
+            match recv_now(&self.socket, buf) {
+                Some(Ok(n)) => self.on_datagram(&buf[..n]),
+                // The kernel reports it once, so the reader would not see it.
+                Some(Err(e)) => return self.on_error(&e),
+                None => return,
+            }
+        }
+    }
+
+    fn on_error(&self, error: &io::Error) {
+        // Set first: requests woken by the error must not come back.
+        if error.kind() != io::ErrorKind::ConnectionRefused {
+            self.closed.set(true);
+        }
+        self.fail_waiting(error, None);
+    }
+
     fn on_datagram(&self, datagram: &[u8]) {
         let Some(seq) = datagram.get(..SEQ_LEN) else {
             tracing::debug!(
@@ -184,29 +224,18 @@ async fn read_replies(state: Rc<State>) {
                 // Empty the socket buffer while we are here. One event loop
                 // iteration per datagram lets it overflow during bursts, and
                 // the drops would be reported as loss on the network.
-                for _ in 0..BURST {
-                    match recv_now(&state.socket, &mut buf) {
-                        Some(n) => state.on_datagram(&buf[..n]),
-                        None => break,
-                    }
-                }
+                state.take_queued(&mut buf, BURST);
             }
-            Err(e) => {
-                // Set first: requests woken by the error must not come back.
-                let fatal = e.kind() != io::ErrorKind::ConnectionRefused;
-                state.closed.set(fatal);
-                state.fail_waiting(&e, None);
-                if fatal {
-                    return;
-                }
-            }
+            Err(e) => state.on_error(&e),
+        }
+        if state.closed.get() {
+            return;
         }
     }
 }
 
-/// Receive a datagram if one is queued. Errors are left to the next blocking
-/// receive.
-fn recv_now(socket: &UdpSocket, buf: &mut Vec<u8>) -> Option<usize> {
+/// Receive a datagram, or an error that an earlier one caused, if there is one.
+fn recv_now(socket: &UdpSocket, buf: &mut Vec<u8>) -> Option<io::Result<usize>> {
     // SAFETY: the pointer and capacity describe memory owned by `buf`.
     let n = unsafe {
         libc::recv(
@@ -216,14 +245,23 @@ fn recv_now(socket: &UdpSocket, buf: &mut Vec<u8>) -> Option<usize> {
             libc::MSG_DONTWAIT,
         )
     };
-    let n = usize::try_from(n).ok()?;
+    let Ok(n) = usize::try_from(n) else {
+        let error = io::Error::last_os_error();
+        let is_none = matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        );
+        return (!is_none).then_some(Err(error));
+    };
     // SAFETY: the kernel initialised the first `n` bytes.
     unsafe { buf.set_len(n) };
-    Some(n)
+    Some(Ok(n))
 }
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt;
+
     use super::*;
 
     #[compio::test]
@@ -242,6 +280,23 @@ mod tests {
             Reply::Received(SEQ_LEN, None)
         ));
         assert!(channel.take_error().is_none());
+    }
+
+    /// Whoever looks into the socket first, the requests hear about it.
+    #[compio::test]
+    async fn an_error_in_the_socket_reaches_the_requests() {
+        let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(gone.local_addr().unwrap()).unwrap();
+        drop(gone);
+        let sender = socket.try_clone().unwrap();
+        let channel = Channel::open(UdpSocket::from_std(socket).unwrap(), Rc::default(), false);
+        let mut expected = channel.expect(1);
+        // The reader does not run before the next `await`.
+        sender.send(b"ping").unwrap();
+        channel.receive_queued();
+        let reply = expected.reply().now_or_never();
+        assert!(matches!(reply, Some(Reply::Failed(_))));
     }
 
     /// Left to the event loop one by one, queued replies would come in more

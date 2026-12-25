@@ -23,6 +23,39 @@ pub async fn within<F: Future>(limit: Duration, mut future: Pin<&mut F>) -> Opti
     .await
 }
 
+/// Give the other tasks of this thread a chance to get `future` done, although its
+/// time is over. `None` if they had nothing for it.
+///
+/// The event loop then hands out what has completed by now, and the task that was
+/// waiting for it runs, before this looks at `future` for the last time.
+pub async fn look_again<F: Future>(mut future: Pin<&mut F>) -> Option<F::Output> {
+    // It may be polled before that task in the first turn.
+    for _ in 0..2 {
+        next_turn().await;
+        if let Poll::Ready(output) = poll_once(future.as_mut()).await {
+            return Some(output);
+        }
+    }
+    None
+}
+
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+}
+
+/// Wait until the event loop has handed out what has completed.
+///
+/// It wakes timers after that. A task that only wakes itself may run again before.
+async fn next_turn() {
+    loop {
+        let mut timer = pin!(compio::time::sleep(Duration::from_micros(10)));
+        // One that is over already does not wait for the event loop.
+        if poll_once(timer.as_mut()).await.is_pending() {
+            return timer.await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

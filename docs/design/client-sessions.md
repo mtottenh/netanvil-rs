@@ -1,6 +1,6 @@
 # Simulated clients with sessions
 
-**Status:** design for decision, based on `main` at `86ee826`. Nothing of it is built. *Measured*
+**Status:** design for decision, based on `main` at `8c771d2`. Nothing of it is built. *Measured*
 figures come from a prototype outside the repository, *simulated* ones from small models. A second
 design, made without sight of this one, came to the same clock, queue and first language. It
 differs mainly in decisions 2 and 6.
@@ -232,7 +232,7 @@ else here needs a new one.
 | Users from a file | Worker *i* of *n* has the rows *i*, *i + n*, … A session takes one at its start and gives it back at its end, so no user is active twice (an option allows it). Without a free one, the session is not started. So the file needs more rows than active sessions: *simulated*, 1,200 for 800 on 64 workers |
 | A lost agent | Without a lease it starts no steps, so it has stopped before the leader gives it up. If it cannot be reached again by the end, only its last report is known. Either way, the sessions that were active are counted as lost, and left out of the percentiles. One request timeout later, the other agents get its users |
 | Secrets | A value of that file is an object that prints as `[hidden]`, and that a request can use. Only `reveal()` gives its text. Results and the event log name the session and the row. The users, the file with steps and the script are hidden from everybody who may only look at a test, the names of steps are not. An agent gets only its own rows. A leader-server does not store them, like private keys today: after a restart, the test has to be submitted again |
-| Cookies | A small jar of our own per session, on by default: domain, path, `Secure`, expiry (RFC 6265). `cookie_store` needs three maps for each. Of two `Set-Cookie` headers, scripts got only the last. That is fixed (section 8) |
+| Cookies | A small jar of our own per session, on by default: domain, path, `Secure`, expiry (RFC 6265). `cookie_store` needs three maps for each. Without sessions, scripts get only the last of two `Set-Cookie` headers, or all if they ask for a list (section 8) |
 | Targets | Sessions take several `--url` in turns and stay with theirs. Paths such as `/login` belong to it |
 | Protocols | HTTP first. The engine knows nothing of it, so Redis and TCP can follow. UDP and DNS are refused |
 | Addresses | Last stage: a range per agent, one address per session. The connection layer can already bind to one |
@@ -240,7 +240,7 @@ else here needs a new one.
 **Connections** (`--session-connections`) are `own`, opened by the session and closed when it
 leaves (one with HTTP/2), or `shared`, the pool of today. Visitors bring connections and
 handshakes, and a shared pool hides both, so `own` should be the default. `--connection-policy`
-works inside the session, and `--max-connections` is refused.
+works inside the session, `--tcp-fast-open` as today, and `--max-connections` is refused.
 
 - *Memory:* 39 KB per connection with a request under way (*measured* without TLS), so 4 GB for
   100,000.
@@ -267,11 +267,11 @@ A script lists kinds of clients, such as `clients = { mobile = { share = 25, rtt
 | `netem`, `htb` in the kernel | All on the wire, also the server's TCP | Clients of a kind share its bandwidth. The added time is not known per request. With eBPF and `fq` there is a delay per connection, but only for what the tool sends | Root |
 
 I recommend the **model in the tool**: everybody can use it, and the report can show what it adds.
-Its rule, below TLS: a round trip to connect and for each write after a read, one window of data
-per round trip, and the bandwidth. *Measured* against really delayed packets (6 links of 30 to 600
-ms, responses of 1 to 300 KB): 81 of 90 times are within 4 %. The other 9, all with 100 KB or
-more, are up to a round trip too short (14 to 50 %). **The weak point** is the server's TCP: its
-slow start, congestion control and repeated packets are not tested. The report says so.
+Its rule, below TLS: a round trip to connect (none with Fast Open) and for each write after a
+read, one window of data per round trip, and the bandwidth. *Measured* against delayed packets (6
+links of 30 to 600 ms, responses of 1 to 300 KB): 81 of 90 times are within 4 %. The other 9, all
+with 100 KB or more, are 14 to 50 % too short. **The weak point** is the server's TCP: its slow
+start, congestion control and repeated packets are not tested. The report says so.
 
 ## 7. What the report looks like (simulated with these rules)
 
@@ -367,9 +367,9 @@ per second). TLS is with X25519 first. Plain requests at 20,000: < 1 % (0/5).
 
 - The cache of 1,024 parsed URLs was emptied at once. With many different URLs, this stopped a
   worker for 1.4 ms; the p99 of delays was 1.1 instead of 0.3 ms.
-- Of several response headers with one name, scripts got only the last. Now one string has them
-  all.
-- With `https`, the tool offered P-384 first, and browsers X25519. So a server with OpenSSL 3.0
+- Of several response headers with one name, scripts got only the last. Now they can ask for a
+  list of all.
+- With `https`, the tool offered P-384 first instead of X25519. So a server with OpenSSL 3.0
   needed 3.4 instead of 1.1 ms of CPU time per connection, and looked slower than it is.
 - With half of the local ports in use for a target, the kernel searched 1 ms for each new
   connection: at 400 per second, the p50 was 7.4 instead of 6.4 ms.
@@ -378,7 +378,7 @@ per second). TLS is with X25519 first. Plain requests at 20,000: < 1 % (0/5).
 
 As in the brief, but cookies and own connections come in stage 2, kinds of clients in stage 3. In
 stage 2, leader and agents refuse sessions with a reason. Stage 3 changes the messages, so we have
-to agree on a protocol number.
+to agree on their version.
 
 Stage 2 brings proofs 1 to 7 of the brief: 2 also as a closed loop, 3 within 5 %, 4 with drops,
 errors and both kinds of stop, 5 against the first steps of the same test. Stage 3 adds a lost

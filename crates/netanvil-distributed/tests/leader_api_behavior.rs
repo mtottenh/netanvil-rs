@@ -711,20 +711,24 @@ fn whoever_watches_a_long_schedule_gets_what_is_near() {
     let answer: Answer = serde_json::from_str(&body).unwrap();
     let plans = answer.news.snapshots.iter().filter_map(|now| {
         let control = now.control.as_ref()?;
-        control.plan.as_ref()
+        Some((now.at, control.plan.as_ref()?))
     });
     let mut last = 0;
-    for plan in plans {
+    for (at, plan) in plans {
         assert_eq!(
             (plan.count, plan.near.len(), plan.most),
             (20_000, 100, 21.0)
         );
-        let at = plan.near[plan.current - plan.first].0.unwrap();
-        assert!((at - plan.current as f64 / 100.0).abs() < 1e-6, "{plan:?}");
+        let begins = plan.near[plan.current - plan.first].0.unwrap();
+        assert!(
+            (begins - plan.current as f64 / 100.0).abs() < 1e-6,
+            "{plan:?}"
+        );
+        // The clock goes on for as long as this machine needs to end the test.
+        assert!(begins < at + 1.0, "{begins} at {at}");
         last = last.max(plan.current);
     }
-    // After 3 seconds, or a little less.
-    assert!((150..=310).contains(&last), "{last}");
+    assert!(last >= 150, "{last}");
 }
 
 /// Without `now`, nobody knows whether they are the first to ask for it.

@@ -125,9 +125,15 @@ struct Program {
     is_told: bool,
 }
 
+/// Say something while the view is there. The cursor can be at the end of a line, where
+/// the text would be cut off.
+fn say(text: &str) {
+    let _ = std::io::stderr().write_all(format!("\r{text}\n").as_bytes());
+}
+
 /// The view takes nothing in any more.
 fn hang() -> ! {
-    let _ = std::io::stderr().write_all(b"it hangs\n");
+    say("it hangs");
     loop {
         std::thread::sleep(Duration::from_secs(3600));
     }
@@ -135,7 +141,7 @@ fn hang() -> ! {
 
 /// The view is busy until somebody has pressed a key.
 fn wait_for_a_key() {
-    let _ = std::io::stderr().write_all(b"it is busy\n");
+    say("it is busy");
     let tty = File::open("/dev/tty").unwrap();
     let mut waiting = 0;
     while waiting == 0 {

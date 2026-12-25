@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use netanvil_core::{AggregateMetrics, LatencyHistograms, ProgressUpdate, Stretch, WorkersUpdate};
 use netanvil_proto::cluster::{Counts, Load, SignalReport, WindowReport};

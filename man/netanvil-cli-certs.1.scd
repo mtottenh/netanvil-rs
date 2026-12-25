@@ -41,10 +41,17 @@ These are for clients. They have a name, but no address:
 
 - *leader*: can control every agent. For a machine that runs
   *netanvil-cli-leader*(1) or *netanvil-cli-leader-server*(1).
-- *operator*: can read metrics, see all tests and everything in them, send signals
-  that change the rate of a test, submit tests and plugins, change and stop all
-  tests. For a person or a program that uses the API of a leader or a test, also with
-  *netanvil-cli-watch*(1).
+- *operator*: can read metrics, see all tests and their results, send signals that
+  change the rate of a test, submit tests, submit plugins that all agents then run,
+  change and stop own tests, change and stop all tests and see everything in them. For
+  people who look after a leader.
+- *submitter*: can read metrics, see all tests and their results, submit tests,
+  change and stop own tests. For people who only need this, and for CI jobs. Their own
+  tests are those that somebody with the same name has submitted, so give each one a
+  name of its own.
+- *viewer*: can read metrics, see all tests and their results. For people who only
+  want to look, and for dashboards. What a test sends is hidden from them, and from
+  submitters if it is not their own test.
 - *signal*: can send signals that change the rate of a test. For a program that
   measures something that netanvil cannot.
 - *metrics*: can read metrics. For Prometheus and other programs that collect them.
@@ -137,9 +144,9 @@ there before. No other command changes a file that exists.
 	of the CA and the copies of its certificates belong to it.
 
 *--as* _KIND_
-	Whom the certificate is for: _agent_, _server_, _leader_, _operator_, _signal_
-	or _metrics_. Default: _agent_. With *sign* it has to be given, because the
-	request does not decide it.
+	Whom the certificate is for: _agent_, _server_, _leader_, _operator_,
+	_submitter_, _viewer_, _signal_ or _metrics_. Default: _agent_. With *sign* it
+	has to be given, because the request does not decide it.
 
 *--name* _NAME_
 	With *sign*: what this machine, person or program is called, in up to 64
@@ -163,6 +170,8 @@ there before. No other command changes a file that exists.
 - *server*: at most 365 days, which is also the default
 - *leader*: at most 90 days, which is also the default
 - *operator*: at most 30 days, which is also the default
+- *submitter*: at most 30 days, which is also the default
+- *viewer*: at most 30 days, which is also the default
 - *signal*: at most 30 days, which is also the default
 - *metrics*: at most 30 days, which is also the default
 
@@ -223,11 +232,11 @@ _server.key_, _server.crt_
 _leader.key_, _leader.crt_
 	The same for the leader, which shows it to agents.
 
-_operator.key_, _operator.crt_, _signal.key_, _signal.crt_, _metrics.key_, _metrics.crt_
+_operator.key_, _operator.crt_, _submitter.key_, _submitter.crt_, _viewer.key_, _viewer.crt_, _signal.key_, _signal.crt_, _metrics.key_, _metrics.crt_
 	The same for people and programs that use these services, for example with
 	*curl*(1).
 
-_agent.csr_, _server.csr_, _leader.csr_, _operator.csr_, _signal.csr_, _metrics.csr_
+_agent.csr_, _server.csr_, _leader.csr_, _operator.csr_, _submitter.csr_, _viewer.csr_, _signal.csr_, _metrics.csr_
 	Requests made with *request*. They are not secret, and not needed any more
 	when the certificate is there.
 
@@ -324,8 +333,11 @@ _no alternative certificate subject name matches_
 	a certificate for this one as well.
 
 Otherwise there is an answer that says more. Its status is 400 without _https_, and
-403 if the certificate is good, but not for this. With *RUST_LOG*=_debug_, a service
-also logs why a connection has ended.
+403 if the certificate is good, but not for this.
+
+The log of the service says whom it has refused, and why, in the lines with _audit:_.
+There is at most one per minute that says the same. With *RUST_LOG*=_debug_, it has
+every connection that failed.
 
 # CERTIFICATES OF OTHER PROGRAMS
 
@@ -380,7 +392,7 @@ On a machine with *netanvil-cli-leader-server*(1), for its agents and for its AP
 
 For somebody who uses this API, on the machine of that person:
 
-	netanvil-cli certs request --as operator
+	netanvil-cli certs request --as submitter
 
 Copy the requests to the machine with the CA, and sign them there:
 
@@ -390,7 +402,7 @@ Copy the requests to the machine with the CA, and sign them there:
 
 	netanvil-cli certs sign leader1-api.csr --as server --name leader1
 
-	netanvil-cli certs sign ann.csr --as operator --name ann
+	netanvil-cli certs sign ann.csr --as submitter --name ann
 
 Copy each certificate back to the machine with its key, together with _ca.crt_, and put
 them in their places. That of the agent:

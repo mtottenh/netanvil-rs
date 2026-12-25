@@ -112,7 +112,9 @@ impl LeaderClient {
     /// The body of a successful answer.
     async fn send(&self, request: RequestBuilder) -> Result<Vec<u8>, LeaderError> {
         let answer = self.https.send(request).await.map_err(no_answer)?;
-        let (status, body) = (answer.0, answer.1.map_err(LeaderError::NoAnswer)?);
+        let status = answer.status();
+        let body = self.https.body(answer).await.map_err(no_answer)?;
+        let body = body.map_err(LeaderError::NoAnswer)?;
         if status.is_success() {
             return Ok(body);
         }

@@ -13,7 +13,7 @@ use netanvil_distributed::{
 };
 use netanvil_proto::live::{self, Phase, State};
 use netanvil_proto::log::{Level, Log};
-use netanvil_serve::Kind;
+use netanvil_serve::{Caller, Kind, Port};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
     PluginConfig, PluginType, RateConfig, ResponseSignalConfig, SubmissionPolicy, TestConfig,
@@ -49,6 +49,11 @@ fn start_leader(agents: &[&str]) -> TestQueue {
     std::mem::forget(dir);
     run_scheduler(&queue, agents);
     queue
+}
+
+/// Somebody who may do everything there.
+fn operator() -> Caller {
+    testing::machine().caller(Port::LeaderServer, Kind::Operator, "ann")
 }
 
 fn open_queue(dir: &Path) -> TestQueue {
@@ -196,7 +201,7 @@ fn a_test_that_every_agent_rejects_has_failed() {
             "protocol": {"type": "Udp", "payload_hex": "00", "expect_response": true}}"#,
     )
     .unwrap();
-    let id = leader.enqueue(spec).unwrap();
+    let id = leader.enqueue(spec, &operator()).unwrap();
     let info = wait_for(&leader, &id);
     assert_eq!(info.status, TestStatus::Failed);
     let error = info.error.unwrap();
@@ -396,12 +401,12 @@ fn an_agent_hears_that_a_test_ends_at_once_though_connections_break() {
         while !has_sent(&first) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
-        leader.cancel(&first);
+        leader.cancel_own(&first);
         assert!(unwanted().is_empty());
         {
             // Nothing gets through in between.
             let mut proxy = proxy.lock().unwrap();
-            leader.cancel(&first);
+            leader.cancel_own(&first);
             assert_eq!(unwanted(), std::slice::from_ref(&first.0));
             let (queue, id) = (leader.clone(), first.clone());
             proxy.is_broken = match is_lost {
@@ -575,8 +580,10 @@ fn a_cancelled_test_keeps_its_result() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(50));
     }
-    leader.cancel(&id);
-    leader.cancel(&id);
+    for _ in 0..2 {
+        let cancelled = leader.cancel(&id, &operator());
+        assert_eq!(cancelled, Ok(CancelResult::Stopping));
+    }
     let info = wait_for(&leader, &id);
     assert_eq!((info.status, info.error), (TestStatus::Cancelled, None));
     let sent = server.requests().len() as u64;
@@ -613,9 +620,9 @@ fn a_restarted_leader_continues_with_the_queue() {
     let dir = tempfile::tempdir().unwrap();
     let before = open_queue(dir.path());
     let ids: Vec<TestId> = (0..3)
-        .map(|_| before.enqueue(spec(&server)).unwrap())
+        .map(|_| before.enqueue(spec(&server), &operator()).unwrap())
         .collect();
-    before.cancel(&ids[1]);
+    before.cancel(&ids[1], &operator()).unwrap();
     drop(before);
     // What a crash leaves behind while a test runs.
     let path = dir.path().join(format!("{}.json", ids[0]));
@@ -652,8 +659,8 @@ fn a_restarted_leader_frees_the_agents_from_its_interrupted_test() {
         duration: "300s".into(),
         ..spec(&server)
     };
-    let first = before.enqueue(endless).unwrap();
-    let second = before.enqueue(spec(&server)).unwrap();
+    let first = before.enqueue(endless, &operator()).unwrap();
+    let second = before.enqueue(spec(&server), &operator()).unwrap();
     let (kill, thread) = run_until_killed(&before, &[&agent]);
     let deadline = Instant::now() + Duration::from_secs(30);
     while server.requests().is_empty() {
@@ -679,14 +686,13 @@ fn a_restarted_leader_checks_queued_tests_again() {
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let before = open_queue(dir.path());
-    let polls = before
-        .enqueue(TestSpec {
-            external_metrics_url: Some("http://127.0.0.1:1/".into()),
-            external_metrics_field: Some("load".into()),
-            ..spec(&server)
-        })
-        .unwrap();
-    let plain = before.enqueue(spec(&server)).unwrap();
+    let polls = TestSpec {
+        external_metrics_url: Some("http://127.0.0.1:1/".into()),
+        external_metrics_field: Some("load".into()),
+        ..spec(&server)
+    };
+    let polls = before.enqueue(polls, &operator()).unwrap();
+    let plain = before.enqueue(spec(&server), &operator()).unwrap();
     drop(before);
 
     let store = ResultStore::open(dir.path(), 10).unwrap();
@@ -715,7 +721,7 @@ fn passwords_are_used_but_not_stored() {
         ..spec(&server)
     };
     let queue = open_queue(dir.path());
-    let ids = [spec(), spec()].map(|spec| queue.enqueue(spec).unwrap());
+    let ids = [spec(), spec()].map(|spec| queue.enqueue(spec, &operator()).unwrap());
     let stored = std::fs::read_dir(dir.path()).unwrap();
     let stored: Vec<_> = stored
         .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
@@ -731,9 +737,9 @@ fn passwords_are_used_but_not_stored() {
 
     // The answer of the API can be submitted by mistake.
     let returned = queue.get_entry(&ids[0]).unwrap().spec;
-    assert!(queue.enqueue(returned).is_err());
+    assert!(queue.enqueue(returned, &operator()).is_err());
 
-    let id = queue.enqueue(spec()).unwrap();
+    let id = queue.enqueue(spec(), &operator()).unwrap();
     run_scheduler(&queue, &[&start_agent(1)]);
     let info = wait_for(&queue, &id);
     assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
@@ -753,12 +759,11 @@ fn the_leader_judges_the_result_of_all_agents() {
     run_scheduler(&queue, &[&start_agent(1), &start_agent(1)]);
     // Each agent alone sends about 25.
     for (criterion, passed) in [("requests >= 40", true), ("requests < 40", false)] {
-        let id = queue
-            .enqueue(TestSpec {
-                criteria: vec![criterion.parse().unwrap()],
-                ..spec(&server)
-            })
-            .unwrap();
+        let test = TestSpec {
+            criteria: vec![criterion.parse().unwrap()],
+            ..spec(&server)
+        };
+        let id = queue.enqueue(test, &operator()).unwrap();
         let info = wait_for(&queue, &id);
         assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
         let result = queue.get_result(&id).unwrap();
@@ -775,7 +780,7 @@ fn a_running_test_is_stored_as_running() {
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let leader = open_queue(dir.path());
-    let id = leader.enqueue(spec(&server)).unwrap();
+    let id = leader.enqueue(spec(&server), &operator()).unwrap();
     run_scheduler(&leader, &[&start_agent(1)]);
     let deadline = Instant::now() + Duration::from_secs(30);
     while leader.get_info(&id).unwrap().status != TestStatus::Running {
@@ -796,7 +801,9 @@ fn a_test_that_cannot_be_stored_is_not_accepted() {
     let results = dir.path().join("results");
     let leader = open_queue(&results);
     std::fs::remove_dir_all(&results).unwrap();
-    let error = leader.enqueue(spec(&recording::http())).unwrap_err();
+    let error = leader
+        .enqueue(spec(&recording::http()), &operator())
+        .unwrap_err();
     assert!(error.to_string().contains("cannot store"), "{error}");
     assert!(leader.list().is_empty());
 }
@@ -817,8 +824,8 @@ fn a_test_whose_start_cannot_be_stored_is_not_started() {
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let leader = open_queue(dir.path());
-    let first = leader.enqueue(spec(&server)).unwrap();
-    let second = leader.enqueue(spec(&server)).unwrap();
+    let first = leader.enqueue(spec(&server), &operator()).unwrap();
+    let second = leader.enqueue(spec(&server), &operator()).unwrap();
     fill_disk(dir.path(), &first);
     run_scheduler(&leader, &[&start_agent(1)]);
     let info = wait_for(&leader, &first);
@@ -841,24 +848,25 @@ fn a_cancelled_test_does_not_run_later_whether_that_can_be_stored_or_not() {
     let server = recording::http();
     let dir = tempfile::tempdir().unwrap();
     let leader = open_queue(dir.path());
-    let id = leader.enqueue(spec(&server)).unwrap();
+    let id = leader.enqueue(spec(&server), &operator()).unwrap();
     fill_disk(dir.path(), &id);
-    assert_eq!(leader.cancel(&id), CancelResult::Cancelled);
+    let cancelled = leader.cancel(&id, &operator());
+    assert_eq!(cancelled, Ok(CancelResult::Cancelled));
     let info = leader.get_info(&id).unwrap();
     assert_eq!(info.status, TestStatus::Cancelled);
     assert!(info.not_stored.is_some());
     assert_eq!(
-        leader.cancel(&id),
-        CancelResult::AlreadyDone(TestStatus::Cancelled)
+        leader.cancel(&id, &operator()),
+        Ok(CancelResult::AlreadyDone(TestStatus::Cancelled))
     );
     assert!(ids(&open_queue(dir.path())).is_empty());
 
     // Its file can neither be replaced nor removed.
-    let id = leader.enqueue(spec(&server)).unwrap();
+    let id = leader.enqueue(spec(&server), &operator()).unwrap();
     let file = dir.path().join(format!("{id}.json"));
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
-    let CancelResult::NotForGood(why) = leader.cancel(&id) else {
+    let Ok(CancelResult::NotForGood(why)) = leader.cancel(&id, &operator()) else {
         panic!("the client is not told");
     };
     assert!(why.contains("started again"), "{why}");
@@ -872,7 +880,9 @@ fn a_cancelled_test_does_not_run_later_whether_that_can_be_stored_or_not() {
 fn an_interrupted_test_has_failed_even_if_that_cannot_be_stored() {
     let dir = tempfile::tempdir().unwrap();
     let before = open_queue(dir.path());
-    let id = before.enqueue(spec(&recording::http())).unwrap();
+    let id = before
+        .enqueue(spec(&recording::http()), &operator())
+        .unwrap();
     drop(before);
     let path = dir.path().join(format!("{id}.json"));
     let entry = std::fs::read_to_string(&path).unwrap();
@@ -926,7 +936,7 @@ fn the_metrics_url_of_a_submitted_test_is_used() {
                           "metric": { "name": "load" }, "threshold": 50.0 }],
     });
     let id = leader
-        .enqueue(serde_json::from_value(spec).unwrap())
+        .enqueue(serde_json::from_value(spec).unwrap(), &operator())
         .unwrap();
     let info = wait_for(&leader, &id);
     assert_eq!(info.status, TestStatus::Completed, "{:?}", info.error);
@@ -972,7 +982,7 @@ fn response_signals_and_throughput_reach_the_leader() {
     assert_eq!(window.external_signals, [("load".to_string(), 90.0)]);
     assert!(window.throughput_recv_bps.unwrap() > 0.0);
     assert!(window.throughput_send_bps.unwrap() > 0.0);
-    leader.cancel(&id);
+    assert_eq!(leader.cancel_own(&id), CancelResult::Stopping);
     wait_for(&leader, &id);
     let result = leader.get_result(&id).unwrap();
     assert!(result.throughput_recv_mbps.unwrap() > 0.0);
@@ -1002,10 +1012,10 @@ fn a_cancelled_test_takes_no_changes_from_then_on() {
             while queue.get_info(&id).unwrap().status != TestStatus::Running {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            assert_eq!(queue.send_hold(&id, 5.0), Ok(()));
+            assert_eq!(queue.send_hold(&id, 5.0, &operator()), Ok(()));
             // The scheduler has no turn in between.
-            assert!(matches!(queue.cancel(&id), CancelResult::Stopping));
-            assert_eq!(queue.send_hold(&id, 5.0), Err(NotSent::Ending));
+            assert_eq!(queue.cancel_own(&id), CancelResult::Stopping);
+            assert_eq!(queue.send_hold(&id, 5.0, &operator()), Err(NotSent::Ending));
         };
         tokio::select! {
             _ = queue.run_scheduler(queue_config(&[&agent])) => unreachable!(),
@@ -1060,7 +1070,7 @@ fn whoever_watches_a_test_sees_what_its_agents_do() {
         let last: Option<&live::Snapshot> = snapshots.last();
         if last.is_some_and(|last| last.at > 2.5) && !was_held {
             two.write(Level::Warn, None, "something is odd".into());
-            leader.send_hold(&id, 100.0).unwrap();
+            leader.send_hold(&id, 100.0, &operator()).unwrap();
             was_held = true;
         }
         if info.status.is_final() {
@@ -1176,19 +1186,20 @@ fn a_test_can_be_told_to_stop_as_often_as_one_likes() {
     while server.requests().is_empty() {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(leader.stop(&id, false), CancelResult::Stopping);
+    let stop = |now| leader.stop(&id, now, &operator()).unwrap();
+    assert_eq!(stop(false), CancelResult::Stopping);
     for _ in 0..10 {
         // It has understood the first time.
-        assert_eq!(leader.stop(&id, false), CancelResult::OnlyWaiting);
+        assert_eq!(stop(false), CancelResult::OnlyWaiting);
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(leader.get_info(&id).unwrap().status, TestStatus::Running);
     }
     let begin = Instant::now();
-    assert_eq!(leader.stop(&id, true), CancelResult::Stopping);
+    assert_eq!(stop(true), CancelResult::Stopping);
     let info = wait_for(&leader, &id);
     assert_eq!(info.status, TestStatus::Cancelled, "{:?}", info.error);
     // Without waiting for any request.
     assert!(begin.elapsed() < Duration::from_secs(15));
     let done = CancelResult::AlreadyDone(TestStatus::Cancelled);
-    assert_eq!(leader.stop(&id, true), done);
+    assert_eq!(stop(true), done);
 }

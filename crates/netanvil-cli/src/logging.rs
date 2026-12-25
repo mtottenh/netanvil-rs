@@ -14,12 +14,22 @@ use tracing_subscriber::EnvFilter;
 
 use crate::stderr::{self, Stderr};
 
-/// What is kept of the log for somebody who does not see this terminal.
+/// What is kept of the log, because somebody cannot see it on this terminal.
 #[derive(Clone, Copy)]
 pub struct Keep {
     pub lines: usize,
-    /// This is an agent, which its leader tells its rate all the time.
-    pub is_agent: bool,
+    pub by: Program,
+}
+
+/// What writes the log that is kept.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Program {
+    /// One with a view. Whoever sits here sees the log.
+    WithView,
+    /// A leader daemon. Everybody who may look at its tests sees it.
+    LeaderServer,
+    /// An agent. The same people see it, through its leader.
+    Agent,
 }
 
 /// To stderr, since stdout is for the result. If `keep` is given, the latest lines are
@@ -38,7 +48,7 @@ pub fn start(debug: bool, keep: Option<Keep>) -> Option<Arc<Log>> {
         .with_ansi(io::stderr().is_terminal() && !no_color);
     let capture = keep.map(|keep| Capture {
         log: Arc::new(Log::new(keep.lines)),
-        is_agent: keep.is_agent,
+        by: keep.by,
     });
     let log = capture.as_ref().map(|capture| capture.log.clone());
     tracing_subscriber::registry()
@@ -88,12 +98,12 @@ impl io::Write for Line {
 /// Writes every line to a [`Log`], too, with the thread of a test that it comes from.
 struct Capture {
     log: Arc<Log>,
-    is_agent: bool,
+    by: Program,
 }
 
 impl<S: Subscriber> Layer<S> for Capture {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
-        if is_about_progress(event.metadata(), self.is_agent) {
+        if is_left_out(event.metadata(), self.by) {
             return;
         }
         let mut text = String::new();
@@ -114,15 +124,21 @@ impl<S: Subscriber> Layer<S> for Capture {
     }
 }
 
-/// Lines that say again and again how a test is going. A view has all of that and more,
-/// and they would push out what matters.
-fn is_about_progress(about: &Metadata<'_>, is_agent: bool) -> bool {
+/// Lines that say again and again how a test is going: a view has all of that and more, and
+/// they would push out what matters. And those about the clients of a service, with their
+/// addresses, which are nobody's business but that of whoever runs it.
+fn is_left_out(about: &Metadata<'_>, by: Program) -> bool {
     let has = |name: &&str| about.fields().field(name).is_some();
-    let is_told = is_agent && about.target().starts_with("netanvil_core::");
+    let is_told = by == Program::Agent && about.target().starts_with("netanvil_core::");
+    let is_for_others = by != Program::WithView;
     about.target() == PROGRESS
         || WITH_EVERY_TICK.iter().any(has)
         || is_told && OF_THE_LEADER.iter().any(has)
+        || is_for_others && about.target().starts_with(SERVICE)
 }
+
+/// The crate with all services. Its audit log is among these lines.
+const SERVICE: &str = "netanvil_serve::";
 
 /// Names that only such lines have: those of the coordinator, about external signals,
 /// and of a leader about its controller.
@@ -138,11 +154,11 @@ mod tests {
     use super::*;
 
     /// What a program with this log keeps of what it says.
-    fn kept(is_agent: bool, says: impl FnOnce()) -> Vec<(Level, Option<Role>, String)> {
+    fn kept(by: Program, says: impl FnOnce()) -> Vec<(Level, Option<Role>, String)> {
         let log = Arc::new(Log::new(100));
         let capture = Capture {
             log: log.clone(),
-            is_agent,
+            by,
         };
         let lines = tracing_subscriber::registry().with(capture);
         tracing::subscriber::with_default(lines, says);
@@ -152,7 +168,7 @@ mod tests {
 
     #[test]
     fn a_line_has_its_level_its_thread_and_its_fields() {
-        let lines = kept(false, || {
+        let lines = kept(Program::WithView, || {
             let this = tracing::dispatcher::get_default(Clone::clone);
             let worker = std::thread::Builder::new().name("netanvil-io-3".into());
             let worker = worker.spawn(move || {
@@ -187,8 +203,27 @@ mod tests {
         // Whoever holds the rate of a test wants to see that, but that of an agent is
         // held by its leader.
         let held = (Level::Info, None, "held rps=5.0".to_string());
-        assert_eq!(kept(false, says), [held, started.clone()]);
-        assert_eq!(kept(true, says), [started]);
+        for by in [Program::WithView, Program::LeaderServer] {
+            assert_eq!(kept(by, says), [held.clone(), started.clone()]);
+        }
+        assert_eq!(kept(Program::Agent, says), [started]);
+    }
+
+    /// Only whoever runs a service may read its audit log.
+    #[test]
+    fn nobody_elsewhere_sees_who_uses_a_service() {
+        let says = || {
+            tracing::info!(target: "netanvil_serve::audit", "audit: {{}}");
+            tracing::warn!(target: "netanvil_serve::server", "cannot accept a connection");
+            tracing::info!("test started");
+        };
+        assert_eq!(kept(Program::WithView, says).len(), 3);
+        for by in [Program::LeaderServer, Program::Agent] {
+            let lines = kept(by, says);
+            assert_eq!(lines, [(Level::Info, None, "test started".into())]);
+        }
+        let audit = include_str!("../../netanvil-serve/src/audit.rs");
+        assert_eq!(audit.matches("!(\"audit: {line}\")").count(), 2);
     }
 
     /// The names are those of the real ones.

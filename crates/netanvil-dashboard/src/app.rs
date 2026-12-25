@@ -702,7 +702,7 @@ impl App {
 
     fn ask(&mut self, key: char) {
         if !self.may_change {
-            self.notice = Some("Your certificate may look at tests, but not change them.".into());
+            self.notice = Some("Your certificate may look at this test, but not change it.".into());
             return;
         }
         let (sends, now) = (self.sends(), self.latest());

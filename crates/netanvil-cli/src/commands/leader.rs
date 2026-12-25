@@ -162,7 +162,7 @@ pub fn run(
             // Whoever sends one may not wait for long before the next, which nobody can
             // handle.
             drop(view.take());
-            match cancelled_queue.cancel(&cancelled_id) {
+            match cancelled_queue.cancel_own(&cancelled_id) {
                 CancelResult::OnlyWaiting => tracing::warn!(
                     "the test is over, waiting for its last requests; to leave at once without a \
                      result, interrupt this again"

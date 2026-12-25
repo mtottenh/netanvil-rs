@@ -39,6 +39,17 @@ impl Running {
         self.log.lock().unwrap().clone()
     }
 
+    /// Wait until the log contains this.
+    #[allow(dead_code)] // Not every test needs it.
+    pub fn says(&self, expected: &str) {
+        let started = Instant::now();
+        while !self.log().contains(expected) {
+            let log = self.log();
+            assert!(started.elapsed() < Duration::from_secs(30), "{log}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Where a service listens, once the log says so.
     pub fn addr(&self, service: &str) -> String {
         let started = Instant::now();

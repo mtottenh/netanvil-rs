@@ -17,6 +17,7 @@ use netanvil_distributed::{
 };
 use netanvil_proto::live::About;
 use netanvil_proto::log::Log;
+use netanvil_types::HoldCommand;
 use tokio::sync::Notify;
 
 use super::{without_view, IsOpen, Output, View};
@@ -77,10 +78,10 @@ impl Leader for Here {
     async fn tell(&self, command: Command) -> Result<(), NotDone> {
         let (queue, id) = (&self.queue, &self.id);
         let sent = match command {
-            Command::Hold(rate) => queue.send_hold(id, rate),
-            Command::Release => queue.send_release(id),
+            Command::Hold(rate) => queue.hold_own(id, HoldCommand::Hold(rate)),
+            Command::Release => queue.hold_own(id, HoldCommand::Release),
             Command::Stop | Command::StopNow => {
-                return match queue.stop(id, command == Command::StopNow) {
+                return match queue.stop_own(id, command == Command::StopNow) {
                     CancelResult::AlreadyDone(_) | CancelResult::NotFound => {
                         Err(NotDone::for_sure("the test is over"))
                     }
@@ -472,12 +473,23 @@ fn take_in(app: &mut App, answer: Answer, arrived: Instant) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::future::Future;
 
     use super::*;
     use netanvil_distributed::{News, TestInfo, TestStatus};
     use netanvil_proto::live::{Node, Phase, Snapshot};
+
+    /// How a leader describes a test about which there is nothing more to say.
+    pub fn test(id: &str, status: TestStatus) -> TestInfo {
+        let info = serde_json::json!({
+            "id": id,
+            "status": status,
+            "created_at": "",
+            "config_summary": "",
+        });
+        serde_json::from_value(info).unwrap()
+    }
 
     /// Has five snapshots, one for each second, and two of them fit into an answer.
     #[derive(Default)]
@@ -506,20 +518,13 @@ mod tests {
             let snapshots: Vec<_> = snapshots.collect();
             Ok(Answer {
                 release: String::new(),
-                info: TestInfo {
-                    id: TestId("t".into()),
-                    status: match self.is_over.get() {
+                info: test(
+                    "t",
+                    match self.is_over.get() {
                         true => TestStatus::Completed,
                         false => TestStatus::Running,
                     },
-                    created_at: String::new(),
-                    started_at: None,
-                    completed_at: None,
-                    config_summary: String::new(),
-                    error: None,
-                    invalid: false,
-                    not_stored: None,
-                },
+                ),
                 may_change: false,
                 news: News {
                     more: snapshots.len() < new.len(),

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -13,20 +13,25 @@ use axum::routing::get;
 use axum::Router;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, StreamOwned};
+use serde_json::json;
 use tower::ServiceExt;
 
 use crate::access::Rules;
-use crate::guard::{require, Client, Guard, Peer};
+use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
-use crate::{Access, Kind, Permission, Port, Routes, Service, MAX_BODY_BYTES};
+use crate::{
+    About, Access, Audit, Caller, Kind, Permission, Port, Routes, Service, MAX_BODY_BYTES,
+};
 
 const JSON: &str = "Content-Type: application/json\r\n";
 
 /// Kinds of clients, and somebody whose certificate says nothing about him.
 const LEADER: &str = "leader";
 const METRICS: &str = "metrics";
-const OPERATOR: &str = "operator";
+const VIEWER: &str = "viewer";
 const SIGNAL: &str = "signal";
+const SUBMITTER: &str = "submitter";
+const OPERATOR: &str = "operator";
 const NOBODY: &str = "";
 
 /// Signs the certificates of services and clients.
@@ -139,20 +144,18 @@ fn routes() -> Routes {
     let ok = || async { "ok" };
     let long = || async { "x".repeat(LONG) };
     let length = |body: String| async move { body.len().to_string() };
-    let may_change = |client: Client| async move {
-        let may = client.may(Permission::ControlAnyTest);
-        format!("may change tests: {may}")
-    };
-    use Permission::{ControlAnyTest, DriveAgent, PushSignal, ReadMetrics, ReadTests, SubmitTest};
+    let name = |caller: Caller| async move { caller.who().name.to_string() };
+    use Permission::*;
     Routes::default()
         .health()
         .docs("ok".into())
         .add(ReadMetrics, Method::GET, "/metrics", ok)
         .add(ReadMetrics, Method::GET, "/metrics/long", long)
-        .add(ReadMetrics, Method::GET, "/metrics/mine", may_change)
         .add(ReadTests, Method::GET, "/see", ok)
         .add(PushSignal, Method::PUT, "/signal", ok)
         .add(SubmitTest, Method::POST, "/do", length)
+        .add(SubmitPlugin, Method::POST, "/plugin", ok)
+        .add(ControlOwnTests, Method::PUT, "/own", name)
         // The same path for others.
         .add(ControlAnyTest, Method::PUT, "/metrics", ok)
         // Only an agent has such a route.
@@ -161,12 +164,16 @@ fn routes() -> Routes {
 
 fn start(mut service: Service, change: impl FnOnce(&mut Service)) -> SocketAddr {
     change(&mut service);
+    serve(service, routes())
+}
+
+fn serve(service: Service, routes: Routes) -> SocketAddr {
     let addr = service.local_addr().unwrap();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build();
-        runtime.unwrap().block_on(service.serve(routes()))
+        runtime.unwrap().block_on(service.serve(routes))
     });
     addr
 }
@@ -228,31 +235,32 @@ fn status(addr: SocketAddr, kind: &str, request: &str, headers: &str, body: &str
 #[test]
 fn everything_needs_its_permission() {
     let addr = service();
-    for (request, metrics, signal, operator) in [
-        ("GET /health", 200, 403, 200),
-        ("GET /docs", 403, 403, 200),
-        ("GET /metrics", 200, 403, 200),
-        ("HEAD /metrics", 200, 403, 200),
-        ("GET /see", 403, 403, 200),
-        ("PUT /signal", 403, 200, 200),
-        ("POST /do", 403, 403, 200),
-        ("PUT /metrics", 403, 403, 200),
-        ("POST /drive", 403, 403, 403),
+    let kinds = [METRICS, VIEWER, SIGNAL, SUBMITTER, OPERATOR];
+    for (request, expected) in [
+        ("GET /health", [200, 200, 403, 200, 200]),
+        ("GET /docs", [403, 200, 403, 200, 200]),
+        ("GET /metrics", [200, 200, 403, 200, 200]),
+        ("HEAD /metrics", [200, 200, 403, 200, 200]),
+        ("GET /see", [403, 200, 403, 200, 200]),
+        ("PUT /signal", [403, 403, 200, 403, 200]),
+        ("POST /do", [403, 403, 403, 200, 200]),
+        ("POST /plugin", [403, 403, 403, 403, 200]),
+        ("PUT /own", [403, 403, 403, 200, 200]),
+        ("PUT /metrics", [403, 403, 403, 403, 200]),
+        ("POST /drive", [403; 5]),
         // Nothing is there, but whoever may do nothing is refused all the same.
-        ("GET /unknown", 404, 404, 404),
-        ("GET /metrics/", 404, 404, 404),
-        ("GET //metrics", 404, 404, 404),
-        ("POST /unknown", 404, 404, 404),
-        ("DELETE /see", 405, 405, 405),
-        ("DELETE /health", 405, 405, 405),
+        ("GET /unknown", [404; 5]),
+        ("GET /metrics/", [404; 5]),
+        ("GET //metrics", [404; 5]),
+        ("POST /unknown", [404; 5]),
+        ("DELETE /see", [405; 5]),
+        ("DELETE /health", [405; 5]),
     ] {
         let status = |kind| status(addr, kind, request, "", "");
-        for nobody in [NOBODY, LEADER, "server", "viewer"] {
+        for nobody in [NOBODY, LEADER, "agent", "server"] {
             assert_eq!(status(nobody), 403, "{nobody}: {request}");
         }
-        assert_eq!(status(METRICS), metrics, "{request}");
-        assert_eq!(status(SIGNAL), signal, "{request}");
-        assert_eq!(status(OPERATOR), operator, "{request}");
+        assert_eq!(kinds.map(status), expected, "{request}");
     }
 }
 
@@ -266,7 +274,8 @@ fn a_route_needs_the_permission_that_it_names_and_no_other() {
         .build()
         .unwrap();
     let connections = Connections::default();
-    let slot = connections.admit(IpAddr::V4(Ipv4Addr::LOCALHOST), &guard.limits);
+    let address: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let slot = connections.admit(address.ip(), &guard.limits);
     let list = routes().list();
     let mut tried = HashSet::new();
     for (port, kind) in [
@@ -277,9 +286,9 @@ fn a_route_needs_the_permission_that_it_names_and_no_other() {
         for &permission in kind.permissions() {
             tried.insert(permission);
             let only = Some(permission);
-            let caller = Rules { port, only }.caller(Some(certificate.as_ref()));
+            let client = Rules { port, only }.client(address, Some(certificate.as_ref()));
             let peer = Peer {
-                caller: caller.into(),
+                client: client.into(),
                 place: slot.place.clone(),
             };
             for route in &list {
@@ -302,18 +311,6 @@ fn a_route_needs_the_permission_that_it_names_and_no_other() {
     let all = Kind::ALL.iter().flat_map(|kind| kind.permissions());
     assert_eq!(tried, all.copied().collect());
     assert_eq!(tried, list.iter().map(|route| route.permission).collect());
-}
-
-/// So that it can say what somebody could do next.
-#[test]
-fn a_handler_can_ask_what_else_its_client_may_do() {
-    let addr = service();
-    let request = "GET /metrics/mine HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
-    for (kind, may) in [(METRICS, false), (OPERATOR, true)] {
-        let answer = exchange(addr, kind, request);
-        let expected = format!("may change tests: {may}");
-        assert!(answer.ends_with(&expected), "{kind}: {answer}");
-    }
 }
 
 /// Which permissions that are is written down beside `Port`.
@@ -340,6 +337,144 @@ fn every_kind_of_client_can_do_what_the_port_lets_it_do() {
             }
         }
     }
+}
+
+#[test]
+fn a_handler_can_ask_who_that_is() {
+    let answer = exchange(service(), SUBMITTER, "PUT /own HTTP/1.0\r\nHost: x\r\n\r\n");
+    assert!(
+        answer.contains(" 200 ") && answer.ends_with("\r\n\r\nx"),
+        "{answer}"
+    );
+}
+
+/// The lines in a file, once there are as many.
+fn lines(path: &std::path::Path, count: usize) -> Vec<serde_json::Value> {
+    let started = Instant::now();
+    loop {
+        let text = std::fs::read_to_string(path).unwrap();
+        let lines: Vec<_> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if lines.len() >= count {
+            return lines;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{text}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn changes_and_refusals_are_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let mut service = bind(Port::LeaderServer);
+    service.set_audit(Audit::to(path.clone()).unwrap());
+    let new = || async { (axum::Extension(About::Test("t-9".into())), "ok") };
+    use Permission::*;
+    let routes = Routes::default()
+        .add(ReadTests, Method::GET, "/tests/{id}", || async { "ok" })
+        .add(SubmitTest, Method::POST, "/tests", new)
+        .add(ControlOwnTests, Method::DELETE, "/tests/{id}", || async {
+            "ok"
+        });
+    let addr = serve(service, routes);
+    for (kind, request, headers, expected) in [
+        (SUBMITTER, "GET /tests/t-9", "", 200),
+        (SUBMITTER, "POST /tests", "", 200),
+        (SUBMITTER, "DELETE /tests/t-9", "", 200),
+        (VIEWER, "DELETE /tests/t-9", "", 403),
+        (METRICS, "GET /tests/t-9", "", 403),
+        (NOBODY, "GET /unknown", "", 403),
+        (
+            OPERATOR,
+            "GET /tests/t-9",
+            "Origin: http://elsewhere.example\r\n",
+            403,
+        ),
+    ] {
+        assert_eq!(
+            status(addr, kind, request, headers, ""),
+            expected,
+            "{request}"
+        );
+    }
+    let lines: Vec<_> = lines(&path, 6)
+        .iter()
+        .map(|line| {
+            let text = |name: &str| line[name].as_str().unwrap_or("-").to_owned();
+            let who = format!("{} {}", text("kind"), text("permission"));
+            let what = format!("{} {} {}", text("method"), text("path"), text("test"));
+            (who, what, line["status"].as_u64().unwrap())
+        })
+        .collect();
+    let expected = [
+        ("submitter submit_test", "POST /tests t-9", 200),
+        ("submitter control_own_tests", "DELETE /tests/t-9 t-9", 200),
+        ("viewer control_own_tests", "DELETE /tests/t-9 t-9", 403),
+        ("metrics read_tests", "GET /tests/t-9 t-9", 403),
+        ("- -", "GET /unknown -", 403),
+        ("operator -", "GET /tests/t-9 -", 403),
+    ];
+    assert_eq!(
+        lines,
+        expected.map(|(who, what, status)| (who.into(), what.into(), status))
+    );
+}
+
+/// Not even the same connection is lost, and the record says what somebody has tried.
+#[test]
+fn a_mistake_in_a_handler_costs_one_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let mut service = bind(Port::LeaderServer);
+    service.set_audit(Audit::to(path.clone()).unwrap());
+    let mistake = |body: String| async move { assert_eq!(body, "", "a mistake") };
+    let routes = Routes::default().add(Permission::SubmitTest, Method::POST, "/do", mistake);
+    let mut client = connect(serve(service, routes), Some(OPERATOR));
+    let error = "the service has made a mistake, which its log describes";
+    let answers = [(500, json!(error)), (200, json!(null))];
+    for (body, (status, _)) in ["{}", ""].into_iter().zip(&answers) {
+        let request = format!(
+            "POST /do HTTP/1.1\r\nHost: x\r\n{JSON}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let answer = ask(&mut client, &request).unwrap();
+        assert!(answer.contains(&format!(" {status} ")), "{answer}");
+    }
+    for (line, (status, error)) in lines(&path, 2).iter().zip(answers) {
+        assert_eq!((&line["status"], &line["error"]), (&json!(status), &error));
+    }
+}
+
+#[test]
+fn a_change_is_recorded_even_if_the_client_hangs_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let mut service = bind(Port::LeaderServer);
+    service.set_audit(Audit::to(path.clone()).unwrap());
+    let (begin, begun) = std::sync::mpsc::channel();
+    let go_on = Arc::new(tokio::sync::Notify::new());
+    let wait = go_on.clone();
+    let slow = move || {
+        let (begin, wait) = (begin.clone(), wait.clone());
+        async move {
+            begin.send(()).unwrap();
+            wait.notified().await;
+        }
+    };
+    let routes = Routes::default().add(Permission::SubmitTest, Method::POST, "/slow", slow);
+    let mut client = connect(serve(service, routes), Some(OPERATOR));
+    client
+        .write_all(b"POST /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    begun.recv().unwrap();
+    drop(client);
+    // So that the service has noticed that.
+    std::thread::sleep(Duration::from_millis(300));
+    go_on.notify_one();
+    assert_eq!(lines(&path, 1)[0]["path"], "/slow");
 }
 
 /// The same certificates are worth something else there.
@@ -388,7 +523,10 @@ fn a_service_for_metrics_has_nothing_else() {
 /// have sent much more by then.
 #[test]
 fn nobody_can_talk_to_a_service_without_a_certificate() {
-    let addr = service();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let audit = Audit::to(path.clone()).unwrap();
+    let addr = start(bind(Port::LeaderServer), |service| service.set_audit(audit));
     let request = format!(
         "GET /health HTTP/1.1\r\nHost: x\r\n\r\n{}",
         "x".repeat(1 << 20)
@@ -404,22 +542,45 @@ fn nobody_can_talk_to_a_service_without_a_certificate() {
         assert_eq!(answer, "");
         error.unwrap_err().to_string()
     };
-    let error = refused(CA.client_config(None));
-    assert!(error.contains("CertificateRequired"), "{error}");
-    // The one of the service has the first of these names, but another key.
-    for (other, reason) in [
-        (Ca::new(), "DecryptError"),
-        (Ca::named("another CA"), "UnknownCA"),
-    ] {
+    let with = |(certificate, key): (_, Key)| {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let (certificate, key) = other.client(&["netanvil:operator:x"]);
-        let stranger = ClientConfig::builder_with_provider(provider)
+        let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(CA.roots())
             .with_client_auth_cert(vec![certificate], key.into());
-        let error = refused(stranger.unwrap());
+        config.unwrap()
+    };
+    let mark = ["netanvil:operator:x"];
+    let of_a_service = CA.sign(vec![], rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+    for (config, reason) in [
+        (CA.client_config(None), "CertificateRequired"),
+        // The CA of the service has the first of these names, but another key.
+        (with(Ca::new().client(&mark)), "DecryptError"),
+        (with(Ca::named("another CA").client(&mark)), "UnknownCA"),
+        (CA.client_config(None), "CertificateRequired"),
+        (with(of_a_service), "UnsupportedCertificate"),
+    ] {
+        let error = refused(config);
         assert!(error.contains(reason), "{error}");
+    }
+    // Two of them are like one before, so they are only counted.
+    let expected = [
+        "the certificate comes from another CA",
+        "the certificate is not for a client",
+        "there was no certificate",
+    ];
+    let mut lines = lines(&path, expected.len());
+    assert_eq!(lines.len(), expected.len(), "{lines:?}");
+    lines.sort_by_key(|line| line["error"].to_string());
+    for (line, expected) in lines.iter().zip(expected) {
+        assert_eq!(line["error"], expected);
+        let address: SocketAddr = line["address"].as_str().unwrap().parse().unwrap();
+        assert!(address.ip().is_loopback());
+        // Nobody has asked for anything, and nobody knows who that was.
+        for unknown in ["name", "kind", "serial", "method", "path", "test", "status"] {
+            assert!(line[unknown].is_null(), "{unknown}: {line}");
+        }
     }
 }
 
@@ -451,9 +612,12 @@ fn a_refusal_says_what_is_missing() {
         (NOBODY, "does not say who has it"),
         (
             METRICS,
-            "of kind operator, and yours is of kind metrics (x)",
+            "of kind submitter or operator, and yours is of kind metrics (x)",
         ),
-        (LEADER, "of kind operator, and yours is of kind leader (x)"),
+        (
+            LEADER,
+            "of kind submitter or operator, and yours is of kind leader (x)",
+        ),
     ] {
         let answer = exchange(addr, kind, "POST /do HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
@@ -788,7 +952,7 @@ fn there_is_always_a_place_for_whoever_controls_everything() {
         let line = match kind {
             METRICS => "GET /metrics",
             SIGNAL => "PUT /signal",
-            OPERATOR => "GET /see",
+            VIEWER | SUBMITTER | OPERATOR => "GET /see",
             LEADER => "POST /drive",
             _ => panic!("what does a {kind} do?"),
         };
@@ -898,6 +1062,7 @@ fn a_request_that_nobody_has_identified_is_refused() {
         },
         allowed_hosts: Vec::new(),
         limits: Limits::default(),
+        audit: Audit::default(),
     };
     let needed = (Arc::new(guard), Permission::ReadMetrics);
     let router = Router::new()
@@ -922,10 +1087,11 @@ fn a_list_has_every_route() {
         ("GET", "/docs", ReadTests),
         ("GET", "/metrics", ReadMetrics),
         ("GET", "/metrics/long", ReadMetrics),
-        ("GET", "/metrics/mine", ReadMetrics),
         ("GET", "/see", ReadTests),
         ("PUT", "/signal", PushSignal),
         ("POST", "/do", SubmitTest),
+        ("POST", "/plugin", SubmitPlugin),
+        ("PUT", "/own", ControlOwnTests),
         ("PUT", "/metrics", ControlAnyTest),
         ("POST", "/drive", DriveAgent),
     ];

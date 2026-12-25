@@ -190,9 +190,13 @@ While somebody looks at a test of a *leader* or *leader-server*, its agents tell
 than usual: what each of their threads does with its time, the CPUs it may use, and which
 programs have used the same CPUs, with their names but never with their arguments. Their
 log comes as well, with what plugins print. An agent keeps the last 1000 lines of it in
-memory, so what it said before somebody looked is there too.
+memory, so what it said since the test began is there too, even if nobody looked then.
 
-Whoever may look at the tests of a leader-server can see all of this for every agent.
+Whoever may look at the tests of a leader-server can see all of this for every agent. But
+what a test sends is only for those who may change it. For all others,
+_[hidden: this is not your test]_ is in the place of each text that could say so. If the
+test has a plugin, that is every error and every line of the log. If not, it is only
+the lines of the log below the level _info_.
 
 An agent of an earlier release does not tell this. It has a row with its figures like the
 others, but no threads and no log, and nobody knows how much of its share it has sent.

@@ -35,9 +35,10 @@ use netanvil_core::controller::autotune::{MAX_EXTENSION, MIN_DELAYS, MIN_INTERVA
 use netanvil_core::controller::{STALL_PATIENCE, WRONG_WAY_PATIENCE};
 use netanvil_core::engine::SETUP_TIMEOUT;
 use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_TIMEOUT};
+use netanvil_distributed::TestInfo;
 use netanvil_proto::cluster::{lease_for, MAX_HEARTBEAT};
 use netanvil_proto::AGENT_START_TIMEOUT;
-use netanvil_serve::{HealthPort, Kind, Name, Permission, Port, Service, MAX_BODY_BYTES};
+use netanvil_serve::{Audit, HealthPort, Kind, Name, Permission, Port, Service, MAX_BODY_BYTES};
 use netanvil_types::{
     InFlightCap, PluginLimits, PluginType, Protocol, RateChangeLimitsConfig, RateConfig,
     SubmissionPolicy, TestConfig, TestSpec, CONTROL_INTERVALS, MAX_DURATION, POLICY_TICK,
@@ -46,7 +47,6 @@ use netanvil_types::{
 
 use super::{Cli, Commands};
 use crate::access::Certificates;
-use crate::commands::certs::KINDS;
 
 /// Examples that are expected to fail: those that are wrong on purpose, for
 /// instance to show an error, and those that are ahead of the program. Each has
@@ -735,6 +735,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             workers: _,
             results_dir: _,
             max_results: _,
+            audit_log: _,
             metrics_port: _,
             no_submitted_metrics_url: _,
             external_metrics_url: _,
@@ -1724,12 +1725,59 @@ fn limits_of_services() -> Vec<Place> {
     places
 }
 
+fn limits_of_records() -> Vec<Place> {
+    let (architecture, daemon) = (
+        "docs/architecture.md",
+        "man/netanvil-cli-leader-server.1.scd",
+    );
+    let certs = "man/netanvil-cli-certs.1.scd";
+    let pause = match Audit::PAUSE.as_secs() {
+        60 => "minute".into(),
+        seconds => format!("{seconds} seconds"),
+    };
+    let at_most_one = format!("at most one line per {pause}");
+    let different = format!("{} different ones", Audit::DIFFERENT);
+    let (changes, signals) = (TestInfo::KEPT_CHANGES, TestInfo::KEPT_SIGNALS);
+    let changes = format!("first {changes} changes, at most {signals} of them signals");
+    vec![
+        (
+            architecture,
+            paragraph(architecture, "A successful change always has a line"),
+            vec![at_most_one.clone(), different.clone()],
+        ),
+        (
+            architecture,
+            row(architecture, "`method`, `path`"),
+            vec![format!("cut after {} characters", Audit::LONGEST_TEXT)],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "A client whose certificate has ended"),
+            vec![format!("share one line per {pause}")],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "A test also keeps who has cancelled it"),
+            vec![changes.clone()],
+        ),
+        (
+            daemon,
+            section(daemon, "# AUDIT LOG"),
+            vec![at_most_one, different, changes],
+        ),
+        (
+            certs,
+            paragraph(certs, "The log of the service says whom it has refused"),
+            vec![format!("at most one per {pause}")],
+        ),
+    ]
+}
+
 fn limits_of_certificates() -> Vec<Place> {
     let page = "man/netanvil-cli-certs.1.scd";
     let longest = Lifetime::longest;
-    let mut lifetimes: Vec<_> = KINDS
-        .map(|kind| format!("- *{kind}*: at most {}, ", longest(kind)))
-        .into();
+    let of_kind = |kind: &Kind| format!("- *{kind}*: at most {}, ", longest(*kind));
+    let mut lifetimes: Vec<_> = Kind::ALL.iter().map(of_kind).collect();
     lifetimes.extend([
         format!("are valid for {} ", Lifetime::CA),
         format!("begin {} in the past", Lifetime::HEAD_START),
@@ -2041,6 +2089,7 @@ fn limits_in_the_documentation_are_those_of_the_program() {
         ),
     ];
     places.extend(limits_of_services());
+    places.extend(limits_of_records());
     places.extend(limits_of_certificates());
     for page in [
         "man/netanvil-cli-test.1.scd",

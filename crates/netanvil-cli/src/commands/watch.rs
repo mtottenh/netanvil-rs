@@ -179,23 +179,14 @@ fn next(tests: &[TestInfo]) -> Option<&TestInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dashboard::remote::tests::test;
 
     #[test]
     fn the_test_that_runs_comes_before_the_next_one() {
         use TestStatus::{Cancelled, Completed, Failed, Queued, Running, Starting};
         let next_of = |all: &[TestStatus]| {
-            let tests = all.iter().enumerate().map(|(i, status)| TestInfo {
-                id: TestId(i.to_string()),
-                status: *status,
-                created_at: String::new(),
-                started_at: None,
-                completed_at: None,
-                config_summary: String::new(),
-                error: None,
-                invalid: false,
-                not_stored: None,
-            });
-            let tests: Vec<_> = tests.collect();
+            let tests = all.iter().enumerate();
+            let tests: Vec<_> = tests.map(|(i, s)| test(&i.to_string(), *s)).collect();
             next(&tests).map(|test| test.id.0.parse::<usize>().unwrap())
         };
         assert_eq!(next_of(&[]), None);

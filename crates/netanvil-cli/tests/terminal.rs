@@ -737,6 +737,7 @@ fn a_test_can_be_watched_from_elsewhere() {
     terminal.send("\x1b6");
     terminal.wait_for_text("leader               found agent at");
 
+    terminal.wait_for_text("p pause");
     answer(&mut terminal, "p", "Pause the test?");
     terminal.wait_for_text("PAUSED");
     assert_eq!(leader.get(&id, "/controller")["held_rps"], 0.0);
@@ -758,6 +759,76 @@ fn a_test_can_be_watched_from_elsewhere() {
     let last_words = format!("{id}: the test comes to its end.");
     assert_in_order(&terminal.screen.normal(), &[&last_words]);
     wait_until("the end", || leader.get(&id, "")["status"] == "cancelled");
+}
+
+/// Neither do they see what is only for whoever runs the services.
+#[test]
+fn whoever_may_only_look_changes_nothing() {
+    let _alone = alone();
+    let server = recording::http();
+    let (agents, places) = agents(&["lg-one"]);
+    let leader = Daemon::start(&places);
+    let id = leader.submit(&server, "10m");
+    let certs = tempfile::tempdir().unwrap();
+    for file in ["ca.crt", "viewer.crt", "viewer.key"] {
+        let from = machine().dir().path().join(file);
+        std::fs::copy(from, certs.path().join(file)).unwrap();
+    }
+    let mut command = leader.watch("--certs");
+    let mut terminal = Terminal::run(command.arg(certs.path()), SIZE, None, None);
+    terminal.wait_for_text("of 100 requests/s");
+    terminal.wait_for("its keys", |screen| {
+        let text = screen.text();
+        text.contains("l log") && !text.contains("p pause")
+    });
+    for key in ["p", "s", "S"] {
+        terminal.send("6");
+        terminal.wait_for_text("follows the end");
+        terminal.send(key);
+        terminal.wait_for_text("Your certificate may look at this test, but not change it.");
+        terminal.send("1");
+        terminal.wait_for_text("of 100 requests/s");
+    }
+
+    // Both services write down who uses them.
+    let hold = format!("https://{}/tests/{id}/hold", leader.addr);
+    let hold = leader.operator.put(hold).json(&json!({ "rps": 50.0 }));
+    assert!(hold.send().unwrap().status().is_success());
+    let info = format!("https://{places}/info");
+    assert_eq!(leader.operator.get(info).send().unwrap().status(), 403);
+    leader.running.says("/hold");
+    agents[0].says("audit: ");
+    terminal.wait_for_text("HELD at 50/s");
+    terminal.send("q");
+    assert!(terminal.end().success());
+    assert_eq!(leader.get(&id, "")["status"], "running");
+    let test = format!("https://{}/tests/{id}", leader.addr);
+    let look = || leader.get(&id, "/live?agent=lg-one&lines_after=0");
+    let lines = || {
+        let live = look();
+        let lines = live["news"]["lines"].as_array().unwrap().iter();
+        let texts = lines.map(|l| (l["node"].is_null(), l["text"].as_str().unwrap().to_string()));
+        texts.collect::<Vec<_>>()
+    };
+    wait_until("what the agent says", || {
+        lines().iter().any(|(is_leader, _)| !is_leader)
+    });
+    assert!(leader
+        .operator
+        .delete(test)
+        .send()
+        .unwrap()
+        .status()
+        .is_success());
+    wait_until("the end", || leader.get(&id, "")["status"] == "cancelled");
+    let lines = lines();
+    for is_leader in [true, false] {
+        assert!(lines.iter().any(|line| line.0 == is_leader), "{lines:?}");
+    }
+    assert!(
+        !lines.iter().any(|(_, text)| text.contains("audit")),
+        "{lines:?}"
+    );
 }
 
 #[test]
@@ -850,7 +921,7 @@ fn whoever_cannot_watch_is_told_why() {
     let nobody = tempfile::tempdir().unwrap();
     let mut command = leader.watch("--certs");
     let (code, said) = refusal(command.arg(nobody.path()));
-    let expected = ["whoever watches a test needs certificates", "operator.crt"];
+    let expected = ["whoever watches a test needs certificates", "--as viewer"];
     assert_in_order(&said, &expected);
     assert_eq!(code, Some(2));
 }

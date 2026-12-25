@@ -1,24 +1,25 @@
 //! How the leader reaches its agents, and what goes wrong between two certificates.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::future::Future;
 use std::io;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use netanvil_proto::cluster::{
     NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest,
     StartRequest, StopRequest, TestOutcome, TestReport, TestRequest,
 };
-use netanvil_serve::{Credentials, Kind, MAX_BODY_BYTES};
+use netanvil_serve::{timestamp, Credentials, Kind, Mark, Name, MAX_BODY_BYTES};
 use netanvil_types::text::printable;
 use reqwest::header::CONTENT_TYPE;
-use reqwest::{RequestBuilder, StatusCode};
+use reqwest::tls::TlsInfo;
+use reqwest::{RequestBuilder, Response};
 use rustls::pki_types::UnixTime;
 use rustls::{AlertDescription, CertificateError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-
-use crate::test_info::format_timestamp;
 
 /// Largest accepted answer. The longest are reports, usually with less than
 /// 100 KB, and what somebody gets who begins to watch a test.
@@ -43,6 +44,13 @@ pub enum NodeError {
 /// Implementations need no timeouts: the caller drops a future that takes too
 /// long.
 pub trait NodeClient {
+    /// The name in the certificate of the agent there, once it has answered. All
+    /// later answers come from the same one. The certificate can have none, see
+    /// `netanvil-cli-certs(1)`.
+    fn certificate(&self, _addr: &str) -> Option<Name> {
+        None
+    }
+
     fn describe(&self, addr: &str) -> impl Future<Output = Result<NodeDescription, NodeError>>;
     fn prepare(
         &self,
@@ -102,6 +110,12 @@ pub(crate) struct NoAnswer {
     pub error: reqwest::Error,
 }
 
+impl From<NoAnswer> for NodeError {
+    fn from(NoAnswer { meaning, error }: NoAnswer) -> Self {
+        Self::NoAnswer(meaning.unwrap_or_else(|| chain(&error)))
+    }
+}
+
 impl Https {
     /// The `credentials` decide who may answer. `patience` is for each part of an
     /// answer, unless whoever sends a request has a time of their own for it.
@@ -115,7 +129,8 @@ impl Https {
             // These are not web sites: a proxy for those cannot reach them.
             .no_proxy()
             // Nor do they send anybody anywhere else.
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            .tls_info(true);
         if let Some(patience) = patience {
             client = client.read_timeout(patience);
         }
@@ -127,27 +142,33 @@ impl Https {
         })
     }
 
-    /// The status and the body of the answer, however long that is.
-    pub async fn send(&self, request: RequestBuilder) -> Result<(StatusCode, Body), NoAnswer> {
-        let no_answer = |error| NoAnswer {
-            meaning: self.meaning(&error),
-            error,
-        };
+    /// The beginning of the answer.
+    pub async fn send(&self, request: RequestBuilder) -> Result<Response, NoAnswer> {
         let send = async || {
             let request = request.try_clone().expect("its body is not a stream");
             request.send().await
         };
-        let mut response = until_sent(send).await.map_err(no_answer)?;
-        let status = response.status();
+        until_sent(send).await.map_err(|e| self.no_answer(e))
+    }
+
+    /// The rest of it. An error in it if there is too much.
+    pub async fn body(&self, mut answer: Response) -> Result<Result<Vec<u8>, String>, NoAnswer> {
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(no_answer)? {
+        while let Some(chunk) = answer.chunk().await.map_err(|e| self.no_answer(e))? {
             if body.len() + chunk.len() > MAX_ANSWER_BYTES {
                 let message = format!("the answer is longer than {MAX_ANSWER_BYTES} bytes");
-                return Ok((status, Err(message)));
+                return Ok(Err(message));
             }
             body.extend_from_slice(&chunk);
         }
-        Ok((status, Ok(body)))
+        Ok(Ok(body))
+    }
+
+    fn no_answer(&self, error: reqwest::Error) -> NoAnswer {
+        NoAnswer {
+            meaning: self.meaning(&error),
+            error,
+        }
     }
 
     fn meaning(&self, error: &reqwest::Error) -> Option<String> {
@@ -168,11 +189,13 @@ impl Https {
     }
 }
 
-/// An error if there is too much of it.
-type Body = Result<Vec<u8>, String>;
-
-/// Agents reached over HTTPS, with certificates on both sides.
-pub struct HttpNodeClient(Https);
+/// Agents reached over HTTPS, with certificates on both sides. Made for one test:
+/// an answer from another agent than the first one at an address is an error.
+pub struct HttpNodeClient {
+    https: Https,
+    /// The name in the certificate that each address has shown.
+    names: Mutex<HashMap<String, Option<Name>>>,
+}
 
 const LEADER_AND_AGENT: Sides = Sides {
     this: "this leader",
@@ -186,7 +209,10 @@ impl HttpNodeClient {
     /// The `credentials` are those of the leader. They decide whom it believes to
     /// be an agent.
     pub fn new(credentials: Credentials) -> Result<Self, String> {
-        Https::new(credentials, LEADER_AND_AGENT, None).map(Self)
+        Ok(Self {
+            https: Https::new(credentials, LEADER_AND_AGENT, None)?,
+            names: Mutex::default(),
+        })
     }
 
     async fn command<T: DeserializeOwned>(
@@ -196,7 +222,8 @@ impl HttpNodeClient {
         request: &impl Serialize,
     ) -> Result<T, NodeError> {
         let url = format!("https://{addr}/cluster/{command}");
-        self.answer(self.0.client.post(url).json(request)).await
+        let request = self.https.client.post(url).json(request);
+        self.answer(addr, request).await
     }
 
     async fn order(
@@ -209,18 +236,25 @@ impl HttpNodeClient {
         Ok(())
     }
 
-    async fn answer<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, NodeError> {
-        serde_json::from_slice(&self.body(request).await?)
+    async fn answer<T: DeserializeOwned>(
+        &self,
+        addr: &str,
+        request: RequestBuilder,
+    ) -> Result<T, NodeError> {
+        serde_json::from_slice(&self.body(addr, request).await?)
             .map_err(|e| NodeError::NoAnswer(format!("cannot understand the answer: {e}")))
     }
 
-    /// The body of a successful answer.
-    async fn body(&self, request: RequestBuilder) -> Result<Vec<u8>, NodeError> {
-        let (status, body) = self.0.send(request).await.map_err(|e| {
-            let why = e.meaning.unwrap_or_else(|| chain(&e.error));
-            NodeError::NoAnswer(why)
-        })?;
-        let body = body.map_err(NodeError::NoAnswer)?;
+    /// The body of a successful answer from the agent there.
+    async fn body(&self, addr: &str, request: RequestBuilder) -> Result<Vec<u8>, NodeError> {
+        let answer = self.https.send(request).await?;
+        self.check_name(addr, &answer)?;
+        let status = answer.status();
+        let body = self
+            .https
+            .body(answer)
+            .await?
+            .map_err(NodeError::NoAnswer)?;
         if status.is_success() {
             return Ok(body);
         }
@@ -236,6 +270,33 @@ impl HttpNodeClient {
                     Err(_) => format!("HTTP status {status}"),
                 },
             )),
+        }
+    }
+
+    /// Whether this comes from the agent that has answered first. What an agent says
+    /// about itself proves nothing, but its certificate was checked.
+    fn check_name(&self, addr: &str, answer: &reqwest::Response) -> Result<(), NodeError> {
+        let info = answer.extensions().get::<TlsInfo>();
+        let certificate = info.and_then(TlsInfo::peer_certificate);
+        let Some(Ok(mark)) = certificate.map(Mark::read) else {
+            let why = "nobody can read its certificate";
+            return Err(NodeError::NoAnswer(why.into()));
+        };
+        let name = mark.map(|mark| mark.name);
+        let mut names = self.names.lock().unwrap();
+        let known = names.entry(addr.into()).or_default();
+        match &known {
+            Some(first) if name.as_ref() != Some(first) => {
+                let other = name.map_or("nobody".into(), |name| name.to_string());
+                Err(NodeError::NoAnswer(format!(
+                    "this answer comes from an agent with the certificate of {other}, but the \
+                     test has begun with the one of {first}"
+                )))
+            }
+            _ => {
+                *known = name;
+                Ok(())
+            }
         }
     }
 }
@@ -317,7 +378,7 @@ fn meaning(
                            On each of the two machines, 'netanvil-cli certs list' shows which CA \
                            that is, and names what it has not signed";
     const RENEW: &str = "for the next one, on its machine: netanvil-cli certs renew";
-    let utc = |time: UnixTime| format_timestamp(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
+    let utc = |time: UnixTime| timestamp(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
     let Sides {
         this,
         certificate,
@@ -351,13 +412,13 @@ fn meaning(
         // Whatever is wrong with the dates.
         AlertReceived(AlertDescription::CertificateExpired) if now >= until => format!(
             "{certificate} was valid until {}: {RENEW} {kind}",
-            format_timestamp(until)
+            timestamp(until)
         ),
         AlertReceived(AlertDescription::CertificateExpired) => format!(
             "by its clock, {certificate} is not valid now. Here it is {}, and \
              the certificate is valid until {}: check the clock of that machine",
-            format_timestamp(now),
-            format_timestamp(until)
+            timestamp(now),
+            timestamp(until)
         ),
         // From `netanvil-certs`, about the address and the kind.
         Other(why) => why.to_string(),
@@ -366,9 +427,13 @@ fn meaning(
 }
 
 impl NodeClient for HttpNodeClient {
+    fn certificate(&self, addr: &str) -> Option<Name> {
+        self.names.lock().unwrap().get(addr).cloned()?
+    }
+
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
         let url = format!("https://{addr}/info");
-        let body = self.body(self.0.client.get(url)).await?;
+        let body = self.body(addr, self.https.client.get(url)).await?;
         NodeDescription::read(&body).map_err(NodeError::NoAnswer)
     }
 
@@ -386,9 +451,9 @@ impl NodeClient for HttpNodeClient {
             });
         }
         let url = format!("https://{addr}/cluster/prepare");
-        let request = self.0.client.post(url);
+        let request = self.https.client.post(url);
         let request = request.header(CONTENT_TYPE, "application/json");
-        let _: serde_json::Value = self.answer(request.body(body)).await?;
+        let _: serde_json::Value = self.answer(addr, request.body(body)).await?;
         Ok(())
     }
 

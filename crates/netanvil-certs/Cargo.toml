@@ -8,7 +8,7 @@ description = "Certificates of a netanvil-rs cluster: who signs them, what they 
 
 [features]
 # Certificates for the tests of other crates.
-testing = []
+testing = ["netanvil-serve/testing"]
 
 [dependencies]
 netanvil-serve = { workspace = true }

@@ -132,13 +132,13 @@ impl Certificates {
 
     /// For somebody who uses the API of a leader. Returns as what they do that, too.
     pub fn client_of_a_leader(&self) -> Result<(Kind, Credentials)> {
-        // The one that may do most comes first.
-        let kinds = [Kind::Operator, Kind::Submitter, Kind::Viewer];
-        let mut kind = kinds[0];
+        // That is enough to look at a test. But if there are others, it is the one that may
+        // do most.
+        let mut kind = Kind::Viewer;
         if let Some(dir) = self.places.existing()? {
-            for other in kinds.into_iter().rev() {
-                if files::exists(&dir.certificate(other))? {
-                    kind = other;
+            for more in [Kind::Submitter, Kind::Operator] {
+                if files::exists(&dir.certificate(more))? {
+                    kind = more;
                 }
             }
         }
@@ -339,7 +339,7 @@ mod tests {
         let used = || certificates.client_of_a_leader().map(|(kind, _)| kind);
         let error = used().unwrap_err().to_string();
         assert!(error.contains("whoever watches a test needs"), "{error}");
-        assert!(error.contains(" --as operator\n"), "{error}");
+        assert!(error.contains(" --as viewer\n"), "{error}");
         let copy = |name: &str| {
             let (from, to) = (from.join(name), tmp.path().join(name));
             std::fs::copy(&from, &to).unwrap_or_else(|e| panic!("{from:?}: {e}"));

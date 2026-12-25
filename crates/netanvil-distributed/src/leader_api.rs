@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use axum::extract::{Path, Query, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -17,7 +17,10 @@ use netanvil_proto::cluster::RELEASE;
 use netanvil_proto::{
     HoldResponse, PushSignalRequest, ReleaseResponse, UpdateControllerRequest, UpdateRateRequest,
 };
-use netanvil_serve::{ApiResponse, Client, JsonBody, Permission, Refused, Route, Routes, Service};
+use netanvil_serve::{
+    timestamp, About, ApiResponse, Caller, JsonBody, Permission, Refused, Route, Routes, Service,
+    Who,
+};
 use netanvil_types::ControllerView;
 use utoipa::OpenApi;
 use utoipa_scalar::Scalar;
@@ -25,7 +28,8 @@ use utoipa_scalar::Scalar;
 use crate::coordinator::{AgentStatus, DistributedProgressUpdate};
 use crate::leader_server;
 use crate::live::{self, Question};
-use crate::test_info::{format_timestamp, TestId, TestInfo, TestSpec, TestStatus};
+use crate::result_store::StoredTestResult;
+use crate::test_info::{Change, TestId, TestInfo, TestSpec, TestStatus, HIDDEN};
 use crate::test_queue::{CancelResult, EnqueueError, NotSent, TestQueue};
 
 /// Shared state for the leader API server.
@@ -44,7 +48,7 @@ pub async fn serve(service: Service, state: Arc<LeaderApiState>) -> std::io::Res
 
 #[derive(OpenApi)]
 #[openapi(
-    components(schemas(TestId, TestStatus, TestInfo)),
+    components(schemas(TestId, TestStatus, TestInfo, Change, Who)),
     tags((name = "tests", description = "Test lifecycle management"),
          (name = "agents", description = "Agent discovery"),
          (name = "system", description = "Health and metrics"))
@@ -61,8 +65,8 @@ fn routes() -> Routes<Arc<LeaderApiState>> {
     let look = Permission::ReadTests;
     let submit = Permission::SubmitTest;
     let signal = Permission::PushSignal;
-    // Nobody knows who has submitted a test, so each is one of somebody else.
-    let change = Permission::ControlAnyTest;
+    // At least this one. The queue knows whose test it is.
+    let change = Permission::ControlOwnTests;
     let (prometheus, controller) = ("/metrics/prometheus", "/tests/{id}/controller");
     Routes::default()
         .health()
@@ -89,6 +93,7 @@ type Answer<T> = Result<Json<T>, Refused>;
 /// Why the queue has not passed something on to this test.
 fn not_sent(state: &LeaderApiState, id: &TestId, why: NotSent) -> Refused {
     match why {
+        NotSent::NotAllowed(refused) => refused,
         _ if state.queue.get_info(id).is_none() => no_such_test(),
         NotSent::NotRunning => Refused::conflict("test not running"),
         NotSent::Ending => Refused::conflict(why.to_string()),
@@ -97,6 +102,24 @@ fn not_sent(state: &LeaderApiState, id: &TestId, why: NotSent) -> Refused {
 
 fn no_such_test() -> Refused {
     Refused::not_found("test not found")
+}
+
+/// Whether somebody may see what a test sends, and what comes from its plugin. All
+/// others only learn that it is there and how it goes.
+fn sees_all(caller: &Caller, test: &TestInfo) -> bool {
+    caller.may(test.needs(caller.who()))
+}
+
+/// The errors of a plugin can quote its code.
+fn hide_errors(test: &mut TestInfo, result: Option<&mut StoredTestResult>) {
+    if test.plugin_sha256.is_none() {
+        return;
+    }
+    let of_nodes = result.into_iter().flat_map(|r| &mut r.nodes);
+    let errors = of_nodes.map(|node| &mut node.error);
+    for error in errors.chain([&mut test.error]).flatten() {
+        *error = HIDDEN.into();
+    }
 }
 
 // --- Query params -----------------------------------------------------------
@@ -122,8 +145,9 @@ async fn prometheus_metrics(State(state): State<Arc<LeaderApiState>>) -> impl In
 
 async fn create_test(
     State(state): State<Arc<LeaderApiState>>,
+    caller: Caller,
     spec: Result<JsonBody<TestSpec>, Refused>,
-) -> Answer<Value> {
+) -> Result<(Extension<About>, Json<Value>), Refused> {
     let JsonBody(spec) = spec.map_err(|mut refused| {
         // It is an option of the command line.
         if refused.error.contains("unknown field `dashboard`") {
@@ -134,16 +158,19 @@ async fn create_test(
         }
         refused
     })?;
-    let id = state.queue.enqueue(spec).map_err(|e| match e {
+    let id = state.queue.enqueue(spec, &caller).map_err(|e| match e {
+        EnqueueError::NotAllowed(refused) => refused,
         EnqueueError::Invalid(e) => Refused::invalid(format!("invalid spec: {e}")),
         EnqueueError::Storage(_) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     })?;
     let info = state.queue.get_info(&id);
-    Ok(Json(json!({ "ok": true, "test": info })))
+    let body = Json(json!({ "ok": true, "test": info }));
+    Ok((Extension(About::Test(id.0)), body))
 }
 
 async fn list_tests(
     State(state): State<Arc<LeaderApiState>>,
+    caller: Caller,
     Query(params): Query<ListTestsQuery>,
 ) -> Json<Value> {
     let mut tests = state.queue.list();
@@ -154,17 +181,29 @@ async fn list_tests(
     if let Some(n) = params.limit {
         tests.truncate(n);
     }
+    for test in &mut tests {
+        // A list is for an overview.
+        test.changes.clear();
+        if !sees_all(&caller, test) {
+            hide_errors(test, None);
+        }
+    }
 
     Json(json!({"tests": tests}))
 }
 
 async fn get_test(
     State(state): State<Arc<LeaderApiState>>,
+    caller: Caller,
     Path(id): Path<String>,
 ) -> Answer<Value> {
     let id = TestId(id);
-    let info = state.queue.get_info(&id).ok_or_else(no_such_test)?;
+    let mut info = state.queue.get_info(&id).ok_or_else(no_such_test)?;
     let progress = state.queue.get_progress(&id);
+    let sees_all = sees_all(&caller, &info);
+    if !sees_all {
+        hide_errors(&mut info, None);
+    }
 
     let mut resp = serde_json::to_value(&info).unwrap_or_default();
     if let Some(p) = progress {
@@ -172,7 +211,10 @@ async fn get_test(
     }
 
     if let Some(entry) = state.queue.get_entry(&id) {
-        resp["config"] = serde_json::to_value(&entry.spec).unwrap_or_default();
+        resp["config"] = match sees_all {
+            true => serde_json::to_value(&entry.spec).unwrap_or_default(),
+            false => entry.spec.without_content(),
+        };
     }
 
     Ok(Json(resp))
@@ -180,15 +222,19 @@ async fn get_test(
 
 async fn get_result(
     State(state): State<Arc<LeaderApiState>>,
+    caller: Caller,
     Path(id): Path<String>,
 ) -> Answer<Value> {
     let id = TestId(id);
-    let Some((info, result)) = state.queue.get_finished(&id) else {
+    let Some((mut info, mut result)) = state.queue.get_finished(&id) else {
         return Err(match state.queue.get_info(&id) {
             Some(_) => Refused::not_found("test not yet complete"),
             None => no_such_test(),
         });
     };
+    if !sees_all(&caller, &info) {
+        hide_errors(&mut info, result.as_mut());
+    }
     Ok(Json(json!({
         "id": info.id,
         "status": info.status,
@@ -245,50 +291,60 @@ async fn get_metrics(
 async fn get_live(
     State(state): State<Arc<LeaderApiState>>,
     Path(id): Path<String>,
+    caller: Caller,
     Query(question): Query<Question>,
-    client: Client,
 ) -> Answer<live::Answer> {
     let known = state.queue.look(&TestId(id), &question);
-    let (info, news) = known.ok_or_else(no_such_test)?;
+    let (mut info, mut news) = known.ok_or_else(no_such_test)?;
+    let may_change = sees_all(&caller, &info);
+    if !may_change {
+        news.hide_content(info.plugin_sha256.is_some());
+        hide_errors(&mut info, None);
+    }
+    // They would come again with each answer.
+    info.changes.clear();
     Ok(Json(live::Answer {
         release: RELEASE.into(),
         info,
-        may_change: client.may(Permission::ControlAnyTest),
+        may_change,
         news,
     }))
 }
 
 async fn put_rate(
     State(state): State<Arc<LeaderApiState>>,
+    caller: Caller,
     Path(id): Path<String>,
     JsonBody(request): JsonBody<UpdateRateRequest>,
 ) -> Answer<ApiResponse> {
     let rps = request.checked().map_err(Refused::invalid)?;
     let id = TestId(id);
     tracing::warn!(test_id = %id, rps, "PUT /rate is deprecated, use PUT /hold instead");
-    let sent = state.queue.send_hold(&id, rps);
+    let sent = state.queue.send_hold(&id, rps, &caller);
     sent.map_err(|e| not_sent(&state, &id, e))?;
     Ok(Json(ApiResponse::success()))
 }
 
 async fn put_hold(
     State(state): State<Arc<LeaderApiState>>,
+    caller: Caller,
     Path(id): Path<String>,
     JsonBody(request): JsonBody<UpdateRateRequest>,
 ) -> Answer<HoldResponse> {
     let rps = request.checked().map_err(Refused::invalid)?;
     let id = TestId(id);
-    let sent = state.queue.send_hold(&id, rps);
+    let sent = state.queue.send_hold(&id, rps, &caller);
     sent.map_err(|e| not_sent(&state, &id, e))?;
     Ok(Json(HoldResponse::held_at(rps)))
 }
 
 async fn delete_hold(
     State(state): State<Arc<LeaderApiState>>,
+    caller: Caller,
     Path(id): Path<String>,
 ) -> Answer<ReleaseResponse> {
     let id = TestId(id);
-    let sent = state.queue.send_release(&id);
+    let sent = state.queue.send_release(&id, &caller);
     sent.map_err(|e| not_sent(&state, &id, e))?;
     Ok(Json(ReleaseResponse::resumed()))
 }
@@ -305,40 +361,43 @@ async fn get_controller(
 
 async fn put_controller(
     State(state): State<Arc<LeaderApiState>>,
+    caller: Caller,
     Path(id): Path<String>,
     JsonBody(request): JsonBody<UpdateControllerRequest>,
 ) -> Answer<Value> {
     let (id, params) = (TestId(id), Value::Object(request.params));
     let update = state
         .queue
-        .send_controller_update(&id, request.action, params);
+        .send_controller_update(&id, request.action, params, &caller);
     let answer = update.await.map_err(|e| not_sent(&state, &id, e))?;
     answer.map(Json).map_err(Refused::invalid)
 }
 
 async fn put_signal(
     State(state): State<Arc<LeaderApiState>>,
+    caller: Caller,
     Path(id): Path<String>,
     JsonBody(PushSignalRequest { name, value }): JsonBody<PushSignalRequest>,
-) -> Answer<ApiResponse> {
-    let id = TestId(id);
-    let sent = state.queue.send_signal(&id, name, value);
+) -> Result<(Extension<About>, Json<ApiResponse>), Refused> {
+    let (id, about) = (TestId(id), About::Signal(name.clone()));
+    let sent = state.queue.send_signal(&id, name, value, &caller);
     sent.map_err(|e| not_sent(&state, &id, e))?;
-    Ok(Json(ApiResponse::success()))
+    Ok((Extension(about), Json(ApiResponse::success())))
 }
 
 async fn cancel_test(
     State(state): State<Arc<LeaderApiState>>,
+    caller: Caller,
     Path(id): Path<String>,
     Query(CancelQuery { now }): Query<CancelQuery>,
-) -> Response {
+) -> Result<Response, Refused> {
     let action = |action| Json(json!({ "ok": true, "action": action })).into_response();
     let id = TestId(id);
     let cancelled = match now {
-        Some(now) => state.queue.stop(&id, now),
-        None => state.queue.cancel(&id),
+        Some(now) => state.queue.stop(&id, now, &caller),
+        None => state.queue.cancel(&id, &caller),
     };
-    match cancelled {
+    Ok(match cancelled? {
         CancelResult::Cancelled => action("cancelled"),
         CancelResult::NotForGood(why) => {
             let error = format!("cancelled, but that could not be stored: {why}");
@@ -357,10 +416,10 @@ async fn cancel_test(
             Json(json!({ "ok": true, "action": "waiting", "message": message })).into_response()
         }
         CancelResult::AlreadyDone(status) => {
-            Refused::conflict(format!("test already {status}")).into_response()
+            return Err(Refused::conflict(format!("test already {status}")))
         }
-        CancelResult::NotFound => no_such_test().into_response(),
-    }
+        CancelResult::NotFound => return Err(no_such_test()),
+    })
 }
 
 async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<Value> {
@@ -371,12 +430,13 @@ async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<Value> {
             json!({
                 "id": a.id.0,
                 "addr": a.addr,
+                "certificate": a.certificate,
                 "cores": a.cores,
                 "state": match a.state {
                     Some(state) => format!("{state:?}"),
                     None => "Unreachable".into(),
                 },
-                "last_seen": a.last_seen.map(format_timestamp),
+                "last_seen": a.last_seen.map(timestamp),
             })
         })
         .collect();

@@ -18,7 +18,7 @@ use netanvil_proto::live::{
     latencies, rounded, About, AboutNode, Control, Figures, Measured, Node, Phase, Quantiles, Role,
     Signals, Snapshot, State, Thread,
 };
-use netanvil_proto::log::{Line, Log};
+use netanvil_proto::log::{Level, Line, Log};
 use netanvil_types::{ControllerView, Counts, MetricsSummary, NodeId, RateConfig, TestConfig};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -95,6 +95,29 @@ pub struct News {
     /// Not everything has fit into this answer, so ask again at once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,
+}
+
+/// Stands for a text that can say what a test sends.
+const HIDDEN: &str = "[hidden: this is not your test]";
+
+impl News {
+    /// Hide what can say what the test sends, for somebody who may not control it.
+    ///
+    /// With a plugin, that is every line and every error: it can print anything, and errors
+    /// can quote its code. Without one, it is only what the lower levels of the log have,
+    /// at which libraries tell what they do. Everything else is about machines and figures.
+    pub(crate) fn hide_content(&mut self, has_plugin: bool) {
+        for line in &mut self.lines {
+            if has_plugin || line.level > Level::Info {
+                line.text = HIDDEN.into();
+            }
+        }
+        if has_plugin {
+            let nodes = self.snapshots.iter_mut().flat_map(|now| &mut now.nodes);
+            let errors = nodes.filter_map(|node| node.error.as_mut());
+            errors.for_each(|error| *error = HIDDEN.into());
+        }
+    }
 }
 
 /// Snapshots of a test that are kept. With 24 agents, they take 3 MB, and up to 12 MB if
@@ -863,6 +886,7 @@ mod tests {
         let result = |name: &str, rejected, backpressure_drops| NodeOutcome {
             id: NodeId(name.into()),
             addr: String::new(),
+            certificate: None,
             status: NodeStatus::Completed,
             error: None,
             warnings: Vec::new(),
@@ -1349,6 +1373,54 @@ mod tests {
             [[0; 6].as_slice(), &[40; 4]].concat()
         );
         assert!(!snapshots[0].nodes[1].knows_threads());
+    }
+
+    #[test]
+    fn what_a_test_sends_is_hidden_from_others() {
+        let levels = [
+            Level::Error,
+            Level::Warn,
+            Level::Info,
+            Level::Debug,
+            Level::Trace,
+        ];
+        let line = |level| Line {
+            number: 1,
+            age_ms: 0,
+            level,
+            node: None,
+            thread: None,
+            text: "open".into(),
+        };
+        let node = Node {
+            error: Some("open".into()),
+            ..Default::default()
+        };
+        let snapshot = Snapshot {
+            nodes: vec![node, Node::default()],
+            ..Default::default()
+        };
+        let news = News {
+            lines: levels.map(line).into(),
+            snapshots: vec![snapshot],
+            ..Default::default()
+        };
+        let left = |has_plugin| {
+            let mut news = news.clone();
+            news.hide_content(has_plugin);
+            let lines = news.lines.iter().map(|line| line.text == "open");
+            let errors = news.snapshots[0]
+                .nodes
+                .iter()
+                .map(|node| node.error.clone());
+            (lines.collect::<Vec<_>>(), errors.collect::<Vec<_>>())
+        };
+        let (all, open) = ([true, true, true, false, false], Some("open".to_string()));
+        assert_eq!(left(false), (all.into(), vec![open, None]));
+        assert_eq!(
+            left(true),
+            (vec![false; 5], vec![Some(HIDDEN.into()), None])
+        );
     }
 
     #[tokio::test(start_paused = true)]

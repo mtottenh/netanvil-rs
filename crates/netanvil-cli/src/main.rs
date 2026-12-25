@@ -19,7 +19,7 @@ mod stderr;
 mod target_args;
 mod test_args;
 
-use logging::Keep;
+use logging::{Keep, Program};
 use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
 use netanvil_proto::log::Log;
 use netanvil_types::parse::format_duration;
@@ -186,9 +186,15 @@ enum Commands {
         #[arg(long, default_value = "/opt/netanvil-rs/results")]
         results_dir: String,
 
-        /// Maximum number of completed test results to keep
+        /// How many tests to keep after their end. Beyond that, whoever has the most
+        /// loses the oldest one
         #[arg(long, default_value = "100")]
         max_results: usize,
+
+        /// File that gets one line of JSON for each change that a client makes, and
+        /// for clients that are refused [default: audit.jsonl in --results-dir]
+        #[arg(long, value_name = "FILE")]
+        audit_log: Option<PathBuf>,
 
         /// Port for the dedicated Prometheus metrics endpoint, on all interfaces.
         /// Exposes the same aggregated metrics as one-shot mode,
@@ -397,19 +403,20 @@ fn hide_secret(error: &mut clap::Error) {
 impl Commands {
     /// How much of the log somebody may want to see who does not see this terminal.
     fn log_to_keep(&self) -> Option<Keep> {
-        let is_agent = matches!(self, Self::Agent { .. });
-        let lines = match self {
-            Self::Test { dashboard, .. } => dashboard.then_some(dashboard::LINES),
+        let (lines, by) = match self {
+            Self::Test { dashboard, .. } if *dashboard => (dashboard::LINES, Program::WithView),
             // Also of the agents.
-            Self::Leader { dashboard, .. } => dashboard.then_some(5 * dashboard::LINES),
+            Self::Leader { dashboard, .. } if *dashboard => {
+                (5 * dashboard::LINES, Program::WithView)
+            }
+            Self::Watch { .. } => (dashboard::LINES, Program::WithView),
             // For whoever watches a test, whenever that is.
-            Self::LeaderServer { .. } => Some(5 * dashboard::LINES),
+            Self::LeaderServer { .. } => (5 * dashboard::LINES, Program::LeaderServer),
             // For their leader, whenever somebody asks it.
-            Self::Agent { .. } => Some(dashboard::LINES),
-            Self::Watch { .. } => Some(dashboard::LINES),
-            Self::Certs(_) => None,
+            Self::Agent { .. } => (dashboard::LINES, Program::Agent),
+            Self::Test { .. } | Self::Leader { .. } | Self::Certs(_) => return None,
         };
-        lines.map(|lines| Keep { lines, is_agent })
+        Some(Keep { lines, by })
     }
 }
 
@@ -496,6 +503,7 @@ fn run(
             workers,
             results_dir,
             max_results,
+            audit_log,
             metrics_port,
             certs,
             files,
@@ -514,6 +522,7 @@ fn run(
                 workers,
                 results_dir,
                 max_results,
+                audit_log,
                 metrics_port,
                 certs,
                 files,

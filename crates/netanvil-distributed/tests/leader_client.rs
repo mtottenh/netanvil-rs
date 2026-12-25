@@ -242,11 +242,8 @@ fn a_certificate_that_does_not_count_is_explained() {
     let said = error_at(LeaderClient::new(&addr, Kind::Metrics, metrics).unwrap());
     assert!(matches!(said, LeaderError::Refused(_)));
     let said = said.to_string();
-    let expected = "to see all tests and everything in them you need";
-    assert!(
-        said.contains(expected) && said.contains("operator"),
-        "{said}"
-    );
+    let expected = "to see all tests and their results you need a certificate of kind viewer";
+    assert!(said.contains(expected), "{said}");
 
     // One that has ended meanwhile, and one of somebody else.
     let mut ended = testing::client(Kind::Operator, Kind::Server);

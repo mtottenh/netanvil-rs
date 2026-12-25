@@ -18,7 +18,8 @@ the screens, the signs and the keys.
 
 The test does not depend on the view. It goes on when you leave that, which *q* and
 Ctrl-C do without a question, and several people can look at the same test. Whoever
-changes it with one of the keys does so for all of them.
+changes it with one of the keys does so for all of them. Those keys are only there if your
+certificate allows it, see *--certs*.
 
 The view stays when the test is over, so that you can go back to what has happened in it.
 After you leave, the last line on the terminal says what became of the test, and where its
@@ -41,10 +42,15 @@ been nothing new, and tries again until you leave.
 	of the test, and *GET /tests* lists all of them.
 
 *--certs* _DIR_
-	Directory with the certificate of an operator: _operator.crt_, the key
-	_operator.key_, and the CA in _ca.crt_. *netanvil-cli-certs*(1) makes them. The
-	default is the directory in the variable _NETANVIL_CERTS_, or else the first of
-	these that exists: _~/.config/netanvil_ and _/etc/netanvil_.
+	Directory with your certificate, such as _viewer.crt_, its key _viewer.key_, and
+	the CA in _ca.crt_. *netanvil-cli-certs*(1) makes them. The default is the
+	directory in the variable _NETANVIL_CERTS_, or else the first of these that
+	exists: _~/.config/netanvil_ and _/etc/netanvil_.
+
+	That of a _viewer_ is enough to look at every test. With that of a _submitter_,
+	you can also hold the rate of your own tests and stop them, and with that of an
+	_operator_ do so with all tests. If there are several, the last of these counts.
+	What a test sends, and what its plugin prints, is hidden if you may not change it.
 
 # WHAT IT COSTS
 

@@ -171,12 +171,23 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
             Some(text) => format!("{text}\n\n{needed}"),
             None => needed,
         });
-        // See `Path` and `Query`.
+        // What the service itself refuses: see `Path` and `Query`, and the limits of bodies.
+        let mut refusals = Vec::new();
         if operation.parameters.is_some() {
-            let wrong = "What is wrong with the request";
+            refusals.push(("400", "What is wrong with the request"));
+        }
+        if method != Method::GET {
+            refusals.push(("413", "The body is too large"));
+        }
+        if is_large {
+            refusals.push(("503", "Others are sending or receiving something large"));
+        }
+        if !refusals.is_empty() {
             let responses = &mut operation.responses.responses;
-            let refusal = || RefOr::T(refusal(wrong));
-            responses.entry("400".into()).or_insert_with(refusal);
+            for (status, why) in refusals {
+                let refusal = || RefOr::T(refusal(why));
+                responses.entry(status.into()).or_insert_with(refusal);
+            }
             let mut schemas = vec![(ApiResponse::name().into(), ApiResponse::schema())];
             ApiResponse::schemas(&mut schemas);
             let components = documentation.components.get_or_insert_default();

@@ -25,12 +25,12 @@ use netanvil_api::SharedState;
 use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::*;
 use netanvil_serve::{
-    route, Access, ApiResponse, Caller, HealthPort, JsonBody, Permission, Port, Refused, Route,
-    Routes, Service,
+    route, Access, ApiResponse, Caller, ClientAddress, HealthPort, JsonBody, Permission, Port,
+    Refused, Route, Routes, Service,
 };
 
 use crate::cluster;
-use crate::lifecycle::{Agent, Outcome, StartError};
+use crate::lifecycle::{Agent, By, Outcome, StartError};
 
 /// Agent server: long-lived HTTP server that accepts tests on demand.
 ///
@@ -55,12 +55,17 @@ impl AgentServer {
         node_id: Option<String>,
         access: Access,
     ) -> std::io::Result<Self> {
+        let tls = access.tls.clone();
         let service = Service::bind(Port::Agent, bind_addr, access)?;
         let addr = service.local_addr()?;
         let id = NodeId(node_id.unwrap_or_else(|| default_id(addr.port())));
         id.check()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        let agent = Agent::new(id, addr.to_string(), cores, AGENT_START_TIMEOUT);
+        if let Err(why) = tls.may_run_code() {
+            // Whoever sets this up should not learn that from a test.
+            tracing::warn!("{why}");
+        }
+        let agent = Agent::new(id, addr.to_string(), cores, AGENT_START_TIMEOUT, tls);
         Ok(Self {
             service,
             metrics: None,
@@ -142,10 +147,12 @@ impl AgentServer {
                 let agent = agent.clone();
                 port.serve(move || !agent.lock().is_blocked())
             });
+            let watching = agent.clone().watch_certificates();
             tokio::select! {
                 ended = service.serve(routes().with_state(agent)) => ended,
                 ended = if_any(metrics) => ended,
                 ended = if_any(health) => ended,
+                never = watching => match never {},
             }
         })
     }
@@ -240,8 +247,14 @@ fn no_test() -> Refused {
         (status = 200, body = NodeDescription),
     ),
     tag = "agent")]
-async fn get_info(State(state): State<Agent>) -> Json<NodeDescription> {
+async fn get_info(
+    State(state): State<Agent>,
+    caller: Caller,
+    ClientAddress(address): ClientAddress,
+) -> Json<NodeDescription> {
+    let revocation_lists = cluster::revocation_lists(&state, &caller);
     let node = state.lock();
+    let last_uses = node.last_uses.iter().map(|last| last.describe(address));
     Json(NodeDescription {
         node: NodeInfo {
             id: node.id.clone(),
@@ -255,6 +268,8 @@ async fn get_info(State(state): State<Agent>) -> Json<NodeDescription> {
         busy_with: node
             .active_test()
             .and_then(|t| Some(t.owner.as_ref()?.test.clone())),
+        last_uses: last_uses.collect(),
+        revocation_lists,
     })
 }
 
@@ -271,6 +286,7 @@ async fn get_info(State(state): State<Agent>) -> Json<NodeDescription> {
 async fn post_test_start(
     State(state): State<Agent>,
     caller: Caller,
+    ClientAddress(address): ClientAddress,
     request: Request,
 ) -> Result<Json<ApiResponse>, Refused> {
     let agent = state.clone();
@@ -283,9 +299,14 @@ async fn post_test_start(
     tracing::info!(
         leader = %leader.name,
         serial = %leader.serial,
+        %address,
         "starting a test without a leader's control"
     );
-    let started = state.start(config).await;
+    let by = By {
+        leader: caller,
+        address,
+    };
+    let started = state.start(config, &by).await;
     started
         .map(|()| Json(ApiResponse::success()))
         .map_err(rejected)
@@ -293,6 +314,7 @@ async fn post_test_start(
 
 fn rejected(error: StartError) -> Refused {
     let refused = match error {
+        StartError::NotAllowed(refused) => return refused,
         StartError::Busy(with) => Refused::conflict(format!("test already running: {with}")),
         StartError::Blocked(e) => Refused::conflict(e),
         StartError::Rejected(e) => Refused::invalid(e),

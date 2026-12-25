@@ -12,8 +12,9 @@ use std::time::Duration;
 use control_sim::queue::{during, Client, RequestQueue};
 use control_sim::*;
 use netanvil_core::{build_rate_controller, Clock, ControlTiming};
-use netanvil_distributed::{DistributedCoordinator, NodeClient, NodeError};
+use netanvil_distributed::{AgentCertificate, DistributedCoordinator, NodeClient, NodeError};
 use netanvil_proto::cluster::*;
+use netanvil_serve::Name;
 use netanvil_types::{NodeId, NodeInfo, NodeState, RateConfig, TestConfig};
 use serde_json::{json, Value};
 use tokio::time::Instant;
@@ -107,6 +108,30 @@ async fn travel() {
 }
 
 impl NodeClient for Cluster {
+    fn certificate(&self, _: &str) -> Option<AgentCertificate> {
+        None
+    }
+
+    fn agent_lasts(&self, _: &str, _: Duration) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn leader_lasts(&self, _: Duration) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn name(&self) -> Name {
+        "leader".parse().unwrap()
+    }
+
+    fn revocation_lists(&self) -> (RevocationLists, String) {
+        Default::default()
+    }
+
+    async fn revoke(&self, _: &str, _: &RevokedRequest) -> Result<RevokedAnswer, NodeError> {
+        unreachable!("there are no lists")
+    }
+
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
         travel().await;
         Ok(NodeDescription {
@@ -120,13 +145,15 @@ impl NodeClient for Cluster {
             release: "simulated".into(),
             instance: addr.into(),
             busy_with: None,
+            last_uses: Vec::new(),
+            revocation_lists: Vec::new(),
         })
     }
 
-    async fn prepare(&self, addr: &str, _: &PrepareRequest) -> Result<(), NodeError> {
+    async fn prepare(&self, addr: &str, _: &PrepareRequest) -> Result<PrepareAnswer, NodeError> {
         self.0.borrow_mut().agents[index(addr)].prepared = Instant::now();
         travel().await;
-        Ok(())
+        Ok(PrepareAnswer::default())
     }
 
     async fn start(&self, addr: &str, request: &StartRequest) -> Result<(), NodeError> {

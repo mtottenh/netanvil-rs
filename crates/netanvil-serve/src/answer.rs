@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::bodies::work_on;
+use crate::bodies::{work_on, StillGood};
 use crate::guard::{is_json, NOT_JSON};
 
 /// The answer to a request that asks for nothing but success, and to everyone
@@ -133,7 +133,8 @@ impl<T: DeserializeOwned> JsonBody<T> {
     /// secrets.
     ///
     /// `then` gets a `T`. For everything that takes long with a large one: like the rest
-    /// of this, it holds nobody up, see [`work_on`].
+    /// of this, it holds nobody up, see [`work_on`]. It can also act on it, as the
+    /// certificate of the client was checked [again](StillGood) just before.
     pub async fn read<R: Send + 'static>(
         request: Request,
         explain: impl FnOnce(&serde_json::Value) -> Option<String> + Send + 'static,
@@ -142,9 +143,12 @@ impl<T: DeserializeOwned> JsonBody<T> {
         if !is_json(request.headers()) {
             return Err(Refused::invalid(NOT_JSON));
         }
-        let read = move |body: Bytes| {
+        let read = move |body: Bytes, client: &StillGood| {
             let error = match Json::from_bytes(&body) {
-                Ok(Json(value)) => return then(value),
+                Ok(Json(value)) => {
+                    client.check()?;
+                    return then(value);
+                }
                 Err(e) => without_values(&format!("invalid JSON: {e}")),
             };
             let json = serde_json::from_slice(&body).ok();

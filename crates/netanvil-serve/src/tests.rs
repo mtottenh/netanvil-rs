@@ -3,12 +3,13 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
 use axum::http::Request;
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
@@ -25,8 +26,9 @@ use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{
     elsewhere, json as answer_with, route, work_on, About, Access, ApiResponse, Audit, Caller,
-    Kind, LargeAnswers, Path, Permission, Port, Query, Refused, Route, Routes, Service,
-    MAX_BODY_BYTES, MAX_COMMAND_BYTES, MAX_VALUES,
+    ClientAddress, JsonBody, Kind, LargeAnswers, OwnCertificate, Path, Permission, Port, Query,
+    Refused, RevocationList, Route, Routes, ServerTls, Service, MAX_BODY_BYTES, MAX_COMMAND_BYTES,
+    MAX_VALUES,
 };
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -139,9 +141,63 @@ impl Ca {
 /// That of all services here.
 static CA: LazyLock<Ca> = LazyLock::new(Ca::new);
 
+/// The certificate of a service, and what is wrong with those of its clients.
+struct Tls {
+    config: Mutex<Arc<ServerConfig>>,
+    wrong: Mutex<Option<&'static str>>,
+}
+
+impl Tls {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            config: Mutex::new(CA.server_config().into()),
+            wrong: Mutex::new(None),
+        })
+    }
+}
+
+impl ServerTls for Tls {
+    fn kind(&self) -> Kind {
+        Kind::Server
+    }
+
+    fn config(&self) -> Arc<ServerConfig> {
+        self.config.lock().unwrap().clone()
+    }
+
+    fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), String> {
+        assert_eq!(certificates.len(), 1);
+        match *self.wrong.lock().unwrap() {
+            Some(why) => Err(why.into()),
+            None => Ok(()),
+        }
+    }
+
+    fn until(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(2_000_000_000)
+    }
+
+    // Only an agent asks for these.
+    fn revocation_lists(&self, _: &[CertificateDer<'static>]) -> Vec<RevocationList> {
+        unimplemented!()
+    }
+
+    fn take_lists(&self, _: &str, _: &[CertificateDer<'static>]) -> Result<(), String> {
+        unimplemented!()
+    }
+
+    fn may_run_code(&self) -> Result<(), String> {
+        unimplemented!()
+    }
+}
+
 fn access() -> Access {
+    access_with(Tls::new())
+}
+
+fn access_with(tls: Arc<Tls>) -> Access {
     Access {
-        tls: CA.server_config().into(),
+        tls,
         allowed_hosts: Vec::new(),
     }
 }
@@ -245,11 +301,14 @@ type Connection = StreamOwned<ClientConnection, TcpStream>;
 
 /// The handshake begins when something is sent.
 fn connect(addr: SocketAddr, kind: Option<&str>) -> Connection {
+    connect_with(addr, CA.client_config(kind).into())
+}
+
+fn connect_with(addr: SocketAddr, config: Arc<ClientConfig>) -> Connection {
     let stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
-    let config = CA.client_config(kind).into();
     let connection = ClientConnection::new(config, "localhost".try_into().unwrap());
     StreamOwned::new(connection.unwrap(), stream)
 }
@@ -336,10 +395,11 @@ fn a_route_needs_the_permission_that_it_names_and_no_other() {
         for &permission in kind.permissions() {
             tried.insert(permission);
             let only = Some(permission);
-            let client = Rules { port, only }.client(address, Some(certificate.as_ref()));
+            let client = Rules { port, only }.client(address, [certificate.clone()].into());
             let peer = Peer {
                 client: client.into(),
                 place: slot.place.clone(),
+                service: guard.tls.clone(),
             };
             for route in &list {
                 let request = Request::builder()
@@ -396,6 +456,64 @@ fn a_handler_can_ask_who_that_is() {
         answer.contains(" 200 ") && answer.ends_with("\r\n\r\nx"),
         "{answer}"
     );
+}
+
+#[test]
+fn a_handler_can_ask_from_where_a_request_comes() {
+    #[utoipa::path(get, path = "/metrics", responses((status = 200)))]
+    async fn from(ClientAddress(address): ClientAddress) -> String {
+        address.to_string()
+    }
+    let routes = Routes::default().add(Permission::ReadMetrics, route!(from));
+    let addr = serve(bind(Port::LeaderServer), routes);
+    let answer = exchange(addr, METRICS, "GET /metrics HTTP/1.0\r\nHost: x\r\n\r\n");
+    assert!(answer.ends_with("\r\n\r\n127.0.0.1"), "{answer}");
+}
+
+/// A service on `[::]` sees clients with IPv4 like this. Not every machine has IPv6, so there
+/// is no connection here.
+#[test]
+fn an_ipv4_address_looks_like_one_on_every_service() {
+    let address: SocketAddr = "[::ffff:192.0.2.1]:4000".parse().unwrap();
+    let limits = Limits::default();
+    let rules = Rules {
+        port: Port::Agent,
+        only: None,
+    };
+    let peer = Peer {
+        client: rules.client(address, [].into()).into(),
+        place: Connections::default()
+            .admit(address.ip(), &limits)
+            .place
+            .clone(),
+        service: Tls::new(),
+    };
+    let request = Request::builder().extension(peer).body(()).unwrap();
+    let mut parts = request.into_parts().0;
+    let runtime = tokio::runtime::Builder::new_current_thread().build();
+    let found = ClientAddress::from_request_parts(&mut parts, &());
+    let ClientAddress(found) = runtime.unwrap().block_on(found).unwrap();
+    assert_eq!(found.to_string(), "192.0.2.1");
+}
+
+/// Others can warn people then, before nobody can reach the service any more.
+#[test]
+fn a_service_tells_when_its_certificate_ends() {
+    #[utoipa::path(get, path = "/metrics", responses((status = 200)))]
+    async fn ends(own: OwnCertificate) -> String {
+        let leader = UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+        own.exposition(&[(Kind::Leader, leader)])
+    }
+    let routes = Routes::default().add(Permission::ReadMetrics, route!(ends));
+    let addr = serve(bind(Port::LeaderServer), routes);
+    let answer = exchange(addr, METRICS, "GET /metrics HTTP/1.0\r\nHost: x\r\n\r\n");
+    let expected = "\r\n\r\n\
+        # HELP netanvil_certificate_end_timestamp_seconds When a certificate that is in use here \
+        ends.\n\
+        # TYPE netanvil_certificate_end_timestamp_seconds gauge\n\
+        netanvil_certificate_end_timestamp_seconds{kind=\"server\"} 2000000000\n\
+        netanvil_certificate_end_timestamp_seconds{kind=\"leader\"} 1900000000\n";
+    assert!(answer.ends_with(expected), "{answer}");
 }
 
 /// The lines in a file, once there are as many.
@@ -925,7 +1043,7 @@ struct HeldUp {
 
 #[utoipa::path(post, path = "/work", responses((status = 200)))]
 async fn held_up(State(state): State<HeldUp>, request: Request<Body>) -> Result<String, Refused> {
-    let work = move |body: axum::body::Bytes| {
+    let work = move |body: axum::body::Bytes, _: &_| {
         state.begun.send(body.len()).unwrap();
         state.go_on.lock().unwrap().recv().unwrap();
         body.len().to_string()
@@ -1072,6 +1190,135 @@ fn whoever_waits_too_long_for_a_place_gets_to_know_it() {
     assert!(ann.join().unwrap().contains(" 200 "));
 }
 
+/// Submits something, which takes as long as [`HeldUp`] says.
+#[utoipa::path(post, path = "/work", responses((status = 200)))]
+async fn submit_slowly(
+    State(state): State<HeldUp>,
+    request: Request<Body>,
+) -> Result<&'static str, Refused> {
+    let submit = move |_: serde_json::Value| {
+        state.begun.send(0).unwrap();
+        state.go_on.lock().unwrap().recv().unwrap();
+        Ok("submitted")
+    };
+    JsonBody::read(request, |_| None, submit).await
+}
+
+/// The work on what others have sent can take a while.
+#[test]
+fn a_client_is_checked_again_when_its_turn_comes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let tls = Tls::new();
+    let access = access_with(tls.clone());
+    let mut service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    service.set_audit(Audit::to(path.clone()).unwrap());
+    // Ann and Bob have a place, and Carl waits for one.
+    service.guard.limits.large_bodies = 2;
+    let (begun, begins) = mpsc::channel();
+    let (end, go_on) = mpsc::channel();
+    let go_on = Arc::new(go_on.into());
+    let routes = Routes::default().add_large(Permission::SubmitTest, route!(submit_slowly));
+    let addr = serve(service, routes.with_state(HeldUp { begun, go_on }));
+    let send = |kind: &'static str| {
+        let request = post("/work", BIG) + "{}" + &" ".repeat(BIG - 2);
+        std::thread::spawn(move || exchange(addr, kind, &request))
+    };
+    let ann = send("submitter:ann");
+    assert_eq!(begins.recv_timeout(SOON), Ok(0));
+    let others = ["submitter:bob", "submitter:carl"].map(send);
+    std::thread::sleep(A_WHILE);
+    *tls.wrong.lock().unwrap() = Some("it has been revoked");
+    end.send(()).unwrap();
+    // Hers was accepted before.
+    assert!(ann.join().unwrap().contains(" 200 "));
+    for other in others {
+        let answer = other.join().unwrap();
+        assert!(answer.contains(" 403 "), "{answer}");
+        assert!(answer.contains("it has been revoked"), "{answer}");
+    }
+    assert!(begins.try_recv().is_err());
+    let lines = lines(&path, 3);
+    let what = |line: &serde_json::Value| {
+        let [name, permission] = ["name", "permission"].map(|f| line[f].as_str().unwrap().into());
+        (name, line["status"].as_u64().unwrap(), permission)
+    };
+    let mut all: Vec<(String, u64, String)> = lines.iter().map(what).collect();
+    all.sort();
+    let expected = [("ann", 200), ("bob", 403), ("carl", 403)];
+    let expected = expected.map(|(name, status)| (name.into(), status, "submit_test".into()));
+    assert_eq!(all, expected);
+}
+
+/// Reading a body takes a while as well.
+#[test]
+fn a_client_is_checked_again_when_its_body_was_read() {
+    static TLS: LazyLock<Arc<Tls>> = LazyLock::new(Tls::new);
+    /// Its client is not welcome any more when it was read.
+    struct Slow;
+    impl<'de> serde::Deserialize<'de> for Slow {
+        fn deserialize<D: serde::Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+            serde::de::IgnoredAny::deserialize(json)?;
+            *TLS.wrong.lock().unwrap() = Some("it has been revoked");
+            Ok(Self)
+        }
+    }
+    #[utoipa::path(post, path = "/work", responses((status = 200)))]
+    async fn submit(request: Request<Body>) -> Result<&'static str, Refused> {
+        JsonBody::read(request, |_| None, |_: Slow| Ok("submitted")).await
+    }
+    let access = access_with(TLS.clone());
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    let addr = serve(
+        service,
+        Routes::default().add_large(Permission::SubmitTest, route!(submit)),
+    );
+    let request = post("/work", BIG) + "{}" + &" ".repeat(BIG - 2);
+    let answer = exchange(addr, SUBMITTER, &request);
+    assert!(answer.contains(" 403 "), "{answer}");
+}
+
+/// Somebody can read an answer as slowly as they like.
+#[test]
+fn a_client_is_checked_again_when_it_can_get_another_large_answer() {
+    let made = Made::default();
+    let tls = Tls::new();
+    let access = access_with(tls.clone());
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_large));
+    let addr = serve(service, routes.with_state(made.clone()));
+    let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let mut first = connect(addr, Some(VIEWER));
+    first.write_all(request.as_bytes()).unwrap();
+    first.read_exact(&mut [0; 100]).unwrap();
+    let next = std::thread::spawn(move || exchange(addr, VIEWER, request));
+    std::thread::sleep(A_WHILE);
+    *tls.wrong.lock().unwrap() = Some("it has been revoked");
+    first.read_to_end(&mut Vec::new()).unwrap();
+    let answer = next.join().unwrap();
+    assert!(answer.starts_with("HTTP/1.1 403 "), "{:.200}", answer);
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Whoever writes a program against a service has to know when to try again.
+#[test]
+fn the_documentation_has_the_answers_about_large_bodies() {
+    let routes = Routes::<()>::default()
+        .add(Permission::ReadTests, route!(see))
+        .add(Permission::PushSignal, route!(signal))
+        .add_large(Permission::SubmitTest, route!(length));
+    let documentation = serde_json::to_value(routes.documentation()).unwrap();
+    for (method, path, expected) in [
+        ("get", "/see", [false, false]),
+        ("put", "/signal", [true, false]),
+        ("post", "/do", [true, true]),
+    ] {
+        let responses = &documentation["paths"][path][method]["responses"];
+        let there = ["413", "503"].map(|status| responses.get(status).is_some());
+        assert_eq!(there, expected, "{path}");
+    }
+}
+
 #[test]
 fn only_some_routes_accept_large_bodies() {
     let (addr, _begins, go_on) = with_long_work(|_| ());
@@ -1203,6 +1450,120 @@ fn ask(stream: &mut Connection, request: &str) -> Option<String> {
     let mut answer = [0; 1024];
     let n = stream.read(&mut answer).ok().filter(|n| *n > 0)?;
     Some(String::from_utf8_lossy(&answer[..n]).into())
+}
+
+#[test]
+fn a_client_is_checked_again_for_each_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let tls = Tls::new();
+    let mut service = Service::bind(Port::Agent, "127.0.0.1:0", access_with(tls.clone())).unwrap();
+    service.set_audit(Audit::to(path.clone()).unwrap());
+    let addr = start(service, |_| ());
+
+    let request = "POST /drive HTTP/1.1\r\nHost: x\r\n\r\n";
+    let unknown = "GET /unknown HTTP/1.1\r\nHost: x\r\n\r\n";
+    let mut open = [request, unknown].map(|request| {
+        let mut stream = connect(addr, Some(LEADER));
+        let answer = ask(&mut stream, request).unwrap();
+        assert!(!answer.contains(" 403 "), "{answer}");
+        stream
+    });
+    *tls.wrong.lock().unwrap() = Some("it is too old");
+    for (stream, request) in open.iter_mut().zip([request, unknown]) {
+        let answer = ask(stream, request).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert!(answer.contains(r#""error":"it is too old""#), "{answer}");
+        assert!(answer.contains("\r\nconnection: close\r\n"), "{answer}");
+        assert_eq!(ask(stream, request), None);
+    }
+    for line in lines(&path, 2) {
+        assert_eq!((&line["status"], &line["name"]), (&403.into(), &"x".into()));
+        assert_eq!(line["error"], "it is too old");
+    }
+
+    // Nothing was wrong with whoever comes now.
+    *tls.wrong.lock().unwrap() = None;
+    assert_eq!(status(addr, LEADER, "POST /drive", "", ""), 200);
+}
+
+/// It can begin with a request, and send the rest when its certificate does not count any
+/// more.
+#[test]
+fn a_client_is_checked_again_when_its_request_is_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let tls = Tls::new();
+    let access = access_with(tls.clone());
+    let mut service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    service.set_audit(Audit::to(path.clone()).unwrap());
+    let changes = Arc::new(AtomicUsize::new(0));
+    #[utoipa::path(post, path = "/do", responses((status = 200)))]
+    async fn submit(State(changes): State<Arc<AtomicUsize>>) {
+        changes.fetch_add(1, Ordering::Relaxed);
+    }
+    #[utoipa::path(put, path = "/signal", responses((status = 200)))]
+    async fn push(State(changes): State<Arc<AtomicUsize>>) {
+        changes.fetch_add(1, Ordering::Relaxed);
+    }
+    use Permission::*;
+    let routes = Routes::default()
+        .add(SubmitTest, route!(submit))
+        .add(PushSignal, route!(push));
+    let addr = serve(service, routes.with_state(changes.clone()));
+    let begin = |request| {
+        let mut client = connect(addr, Some(OPERATOR));
+        let expect = "Expect: 100-continue\r\nContent-Length: 2\r\n";
+        let head = format!("{request} HTTP/1.1\r\nHost: x\r\n{JSON}{expect}\r\n");
+        // Now the service only waits for the body.
+        let answer = ask(&mut client, &head).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 100 "), "{answer}");
+        client
+    };
+    let requests = ["POST /do", "PUT /signal"];
+    let clients = requests.map(|request| (begin(request), begin(request)));
+    let (good, revoked): (Vec<_>, Vec<_>) = clients.into_iter().unzip();
+    for mut client in good {
+        let answer = ask(&mut client, "{}").unwrap();
+        assert!(answer.contains(" 200 "), "{answer}");
+    }
+    *tls.wrong.lock().unwrap() = Some("it has been revoked");
+    for mut client in revoked {
+        let answer = ask(&mut client, "{}").unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert!(
+            answer.contains(r#""error":"it has been revoked""#),
+            "{answer}"
+        );
+        assert_eq!(ask(&mut client, "GET /metrics HTTP/1.1\r\n"), None);
+    }
+    assert_eq!(changes.load(Ordering::Relaxed), 2);
+    let refused = &lines(&path, 4)[2..];
+    let what = refused.iter().map(|line| {
+        let error = line["error"].as_str().unwrap();
+        let permission = line["permission"].as_str().unwrap();
+        (line["status"].as_u64().unwrap(), error, permission)
+    });
+    let expected = ["submit_test", "push_signal"].map(|p| (403, "it has been revoked", p));
+    assert_eq!(what.collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn a_new_connection_gets_the_present_certificate() {
+    let tls = Tls::new();
+    let service = Service::bind(Port::Agent, "127.0.0.1:0", access_with(tls.clone())).unwrap();
+    let addr = start(service, |_| ());
+    let shown = |stream: &Connection| stream.conn.peer_certificates().unwrap().to_vec();
+    let request = "GET /unknown HTTP/1.1\r\nHost: x\r\n\r\n";
+    let mut open = connect(addr, Some(LEADER));
+    ask(&mut open, request).unwrap();
+
+    *tls.config.lock().unwrap() = CA.server_config().into();
+    let mut new = connect(addr, Some(LEADER));
+    ask(&mut new, request).unwrap();
+    assert_ne!(shown(&open), shown(&new));
+    // What runs already goes on.
+    assert!(ask(&mut open, request).unwrap().contains(" 404 "));
 }
 
 #[test]
@@ -1386,6 +1747,39 @@ fn there_is_always_a_place_for_whoever_controls_everything() {
     }
 }
 
+/// Somebody who has the key of a leader cannot keep the others away from an agent, who may
+/// have come to say that this key does not count any more.
+#[test]
+fn nobody_keeps_others_out_with_one_certificate() {
+    let addr = start(bind(Port::Agent), |s| {
+        s.guard.limits.connections = 5;
+        s.guard.limits.kept_per_holder = 3;
+    });
+    let drive = "POST /drive HTTP/1.1\r\nHost: x\r\n\r\n";
+    let see = "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n";
+    let config = Arc::new(CA.client_config(Some(LEADER)));
+    let mut all: Vec<_> = (0..5).map(|_| connect_with(addr, config.clone())).collect();
+    let mut answers = |request: &str, expected: usize| {
+        let answers = all.iter_mut().filter_map(|stream| ask(stream, request));
+        let answers: Vec<_> = answers.collect();
+        assert_eq!(answers.len(), expected);
+        assert!(answers.iter().all(|answer| answer.contains(" 200 ")));
+    };
+    answers(drive, 5);
+    let mut others = Vec::new();
+    for (kind, request, left) in [(LEADER, drive, 4), (METRICS, see, 3)] {
+        let mut other = connect(addr, Some(kind));
+        assert!(ask(&mut other, request).unwrap().contains(" 200 "));
+        answers(drive, left);
+        others.push(other);
+    }
+    // It does not get them back.
+    let answer = ask(&mut connect_with(addr, config), drive).unwrap();
+    assert!(answer.contains(" 503 "), "{answer}");
+    assert!(ask(&mut others[0], drive).unwrap().contains(" 200 "));
+    assert!(ask(&mut others[1], see).is_some());
+}
+
 /// The same certificate may be worth a lot elsewhere.
 #[test]
 fn whoever_may_do_nothing_at_a_port_takes_no_place_there() {
@@ -1455,6 +1849,7 @@ fn a_request_that_nobody_has_identified_is_refused() {
             port: Port::LeaderServer,
             only: None,
         },
+        tls: Tls::new(),
         allowed_hosts: Vec::new(),
         limits: Limits::default(),
         audit: Audit::default(),

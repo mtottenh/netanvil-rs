@@ -2,21 +2,59 @@
 //! that makes those of a real cluster.
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
-use netanvil_serve::{Access, Caller, Credentials, Kind, Mark, Port, Usage};
-use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
-use rustls::{ClientConnection, ServerConfig, StreamOwned};
+use netanvil_serve::{Access, Caller, ClientTls, Kind, Mark, Port, Serial, Usage};
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, RevokedCertParams, SanType, SerialNumber,
+};
+use rustls::{ClientConnection, StreamOwned};
 
-use crate::{files, Ca, Dir, Files, Id, Scope};
+use crate::{files, Ca, ClientFiles, Clock, Dir, Files, Id, Lifetime, Scope, ServerFiles};
+
+/// A CA of which a test has the key.
+pub struct OpenCa {
+    certificate: Certificate,
+    key: KeyPair,
+    /// What is shown with each certificate, unless everybody has this CA in a file.
+    chain: String,
+}
+
+impl OpenCa {
+    /// Its list with this number, in which these certificates are.
+    pub fn list(&self, number: u64, revoked: &[Serial]) -> String {
+        let now = SystemTime::now();
+        let revoked = revoked.iter().map(|serial| RevokedCertParams {
+            serial_number: SerialNumber::from_slice(serial.as_bytes()),
+            revocation_time: now.into(),
+            reason_code: None,
+            invalidity_date: None,
+        });
+        let list = CertificateRevocationListParams {
+            this_update: now.into(),
+            next_update: (now + Lifetime::longest(Kind::Agent).as_duration()).into(),
+            crl_number: number.into(),
+            issuing_distribution_point: None,
+            revoked_certs: revoked.collect(),
+            key_identifier_method: self.certificate.params().key_identifier_method.clone(),
+        };
+        let list = list.signed_by(&self.certificate, &self.key).unwrap();
+        list.pem().unwrap()
+    }
+}
 
 /// A machine with certificates of all kinds. Its files are gone when it is
 /// dropped.
 pub struct Machine {
     dir: Dir,
+    /// How many seconds its clock is ahead.
+    ahead: Arc<AtomicU64>,
     _tmp: tempfile::TempDir,
 }
 
@@ -28,11 +66,30 @@ impl Machine {
         let now = SystemTime::now();
         let ca = Ca::new(Scope::ThisMachine, now).unwrap();
         dir.init(&ca, Kind::ALL, now).unwrap();
-        Self { dir, _tmp: tmp }
+        Self {
+            dir,
+            ahead: Arc::default(),
+            _tmp: tmp,
+        }
     }
 
     pub fn dir(&self) -> &Dir {
         &self.dir
+    }
+
+    /// That of this machine, which only a test turns.
+    pub fn clock(&self) -> Clock {
+        let ahead = self.ahead.clone();
+        Clock::new(move || SystemTime::now() + Duration::from_secs(ahead.load(Ordering::Relaxed)))
+    }
+
+    pub fn now(&self) -> SystemTime {
+        self.clock().now()
+    }
+
+    /// Let this time pass, for everything on this machine.
+    pub fn wait(&self, time: Duration) {
+        self.ahead.fetch_add(time.as_secs(), Ordering::Relaxed);
     }
 
     /// For a service of this kind.
@@ -41,32 +98,67 @@ impl Machine {
     }
 
     /// For a client of this kind that uses services of the kind `server`.
-    pub fn client(&self, kind: Kind, server: Kind) -> Credentials {
+    pub fn client(&self, kind: Kind, server: Kind) -> Arc<ClientFiles> {
         let files = self.dir.files(kind);
-        files.client(kind, server, SystemTime::now()).unwrap()
+        files.client(kind, server, self.clock()).unwrap()
     }
 
-    fn server(&self, kind: Kind) -> Arc<ServerConfig> {
+    pub fn server(&self, kind: Kind) -> Arc<ServerFiles> {
+        self.server_beside(kind, &[])
+    }
+
+    /// The same if there are other certificates in these directories.
+    pub fn server_beside(&self, kind: Kind, others: &[&Dir]) -> Arc<ServerFiles> {
         let files = self.dir.files(kind);
-        files.server(kind, SystemTime::now()).unwrap()
+        let others = others.iter().copied().cloned().collect();
+        files.server_beside(kind, self.clock(), others).unwrap()
+    }
+
+    /// Let the CA of this machine take back the certificate of this kind. Whoever uses
+    /// it learns that with the next look at the files.
+    pub fn revoke(&self, kind: Kind) {
+        let certificate = std::fs::read(self.dir.certificate(kind)).unwrap();
+        let certificate = pem::parse(certificate).unwrap();
+        let serial = Serial::read(certificate.contents()).unwrap();
+        let ca = self.dir.ca().unwrap();
+        self.dir.revoke(&ca, &[serial], self.now()).unwrap();
+    }
+
+    /// Give this machine another certificate of this kind, with a new key.
+    pub fn renew(&self, kind: Kind, lifetime: Option<Lifetime>) {
+        let ca = self.dir.ca().unwrap();
+        let renewed = self.dir.renew_here(&ca, kind, lifetime, self.now());
+        renewed.unwrap();
     }
 
     /// Somebody with a certificate of this kind and with this name: how they use such
     /// a service, and how it knows them.
-    pub fn somebody(&self, port: Port, kind: Kind, name: &str) -> (Credentials, Caller) {
+    pub fn somebody(&self, port: Port, kind: Kind, name: &str) -> (Arc<ClientFiles>, Caller) {
+        self.somebody_of(&self.ca(), port, kind, name)
+    }
+
+    /// The same with a certificate from this CA.
+    pub fn somebody_of(
+        &self,
+        ca: &OpenCa,
+        port: Port,
+        kind: Kind,
+        name: &str,
+    ) -> (Arc<ClientFiles>, Caller) {
         let name = name.parse().unwrap();
         let mark = Mark { kind, name }.to_string();
         let id = Id::new().unwrap().to_string();
-        let files = self.odd(&id, &[&mark], Some(Usage::Client));
+        let files = self.odd_of(ca, &id, &[&mark], Some(Usage::Client));
         let server = match port {
             Port::Agent => Kind::Agent,
             Port::Test | Port::LeaderServer => Kind::Server,
         };
-        let credentials = files.client(kind, server, SystemTime::now()).unwrap();
+        let client = files.client(kind, server, self.clock()).unwrap();
         let certificate = std::fs::read(files.certificate).unwrap();
         let certificate = pem::parse(certificate).unwrap();
-        let caller = Caller::at(port, certificate.contents()).unwrap();
-        (credentials, caller)
+        let certificate = certificate.into_contents().into();
+        let caller = Caller::at(port, [certificate].into()).unwrap();
+        (client, caller)
     }
 
     /// Same, for those who do not need a connection.
@@ -78,11 +170,38 @@ impl Machine {
     /// usage, if it says so. The CA has really signed it, but with another program:
     /// this one only makes some of them.
     pub fn odd(&self, name: &str, marks: &[&str], usage: Option<Usage>) -> Files {
-        let read = |name| std::fs::read_to_string(self.dir.of_ca().join(name)).unwrap();
-        let ca_key = KeyPair::from_pem(&read("ca.key")).unwrap();
-        let ca = CertificateParams::from_ca_cert_pem(&read("ca.crt")).unwrap();
-        let ca = ca.self_signed(&ca_key).unwrap();
+        self.odd_of(&self.ca(), name, marks, usage)
+    }
 
+    /// The one that everybody trusts.
+    fn ca(&self) -> OpenCa {
+        let read = |name| std::fs::read_to_string(self.dir.of_ca().join(name)).unwrap();
+        let key = KeyPair::from_pem(&read("ca.key")).unwrap();
+        let ca = CertificateParams::from_ca_cert_pem(&read("ca.crt")).unwrap();
+        OpenCa {
+            certificate: ca.self_signed(&key).unwrap(),
+            key,
+            chain: String::new(),
+        }
+    }
+
+    /// Another CA that this one has signed, as companies often have it. Nobody has it in a
+    /// file, so it is shown with each certificate.
+    pub fn ca_between(&self, name: &str) -> OpenCa {
+        let above = self.ca();
+        let mut ca = CertificateParams::default();
+        ca.distinguished_name.push(DnType::CommonName, name);
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate().unwrap();
+        let certificate = ca.signed_by(&key, &above.certificate, &above.key).unwrap();
+        OpenCa {
+            chain: certificate.pem(),
+            certificate,
+            key,
+        }
+    }
+
+    fn odd_of(&self, ca: &OpenCa, name: &str, marks: &[&str], usage: Option<Usage>) -> Files {
         let addresses = ["localhost", "127.0.0.1"].map(String::from);
         let mut params = CertificateParams::new(addresses).unwrap();
         let marks = marks.iter().map(|mark| (*mark).try_into().unwrap());
@@ -95,13 +214,13 @@ impl Machine {
             .into_iter()
             .collect();
         let key = KeyPair::generate().unwrap();
-        let certificate = params.signed_by(&key, &ca, &ca_key).unwrap();
+        let certificate = params.signed_by(&key, &ca.certificate, &ca.key).unwrap();
         let odd = Files {
             trusted: self.dir.trusted(),
             certificate: self.dir.path().join(format!("{name}.crt")),
             key: self.dir.path().join(format!("{name}.key")),
         };
-        files::create(&odd.certificate, certificate.pem()).unwrap();
+        files::create(&odd.certificate, certificate.pem() + &ca.chain).unwrap();
         files::create(&odd.key, key.serialize_pem()).unwrap();
         odd
     }
@@ -117,7 +236,7 @@ pub fn machine() -> Rc<Machine> {
     OF_THIS_TEST.with(Rc::clone)
 }
 
-fn with(tls: Arc<ServerConfig>) -> Access {
+fn with(tls: Arc<ServerFiles>) -> Access {
     Access {
         tls,
         allowed_hosts: Vec::new(),
@@ -126,8 +245,8 @@ fn with(tls: Arc<ServerConfig>) -> Access {
 
 /// Everybody in this process, who all trust the same CA. There are no files.
 struct Process {
-    servers: HashMap<Kind, Arc<ServerConfig>>,
-    clients: HashMap<(Kind, Kind), Credentials>,
+    servers: HashMap<Kind, Arc<ServerFiles>>,
+    clients: HashMap<(Kind, Kind), Arc<ClientFiles>>,
 }
 
 static PROCESS: LazyLock<Process> = LazyLock::new(|| {
@@ -152,7 +271,7 @@ pub fn access(kind: Kind) -> Access {
 
 /// For a client of this kind in this process that uses services of the kind
 /// `server` in this process.
-pub fn client(kind: Kind, server: Kind) -> Credentials {
+pub fn client(kind: Kind, server: Kind) -> Arc<ClientFiles> {
     PROCESS.clients[&(kind, server)].clone()
 }
 
@@ -160,12 +279,31 @@ pub fn client(kind: Kind, server: Kind) -> Credentials {
 /// for each answer.
 pub fn connect(
     addr: &str,
-    credentials: Credentials,
+    client: &dyn ClientTls,
     patience: Duration,
 ) -> StreamOwned<ClientConnection, TcpStream> {
     let stream = TcpStream::connect(addr).unwrap();
     stream.set_read_timeout(Some(patience)).unwrap();
     let name = "localhost".try_into().unwrap();
-    let connection = ClientConnection::new(credentials.tls, name).unwrap();
+    let connection = ClientConnection::new(client.config(), name).unwrap();
     StreamOwned::new(connection, stream)
+}
+
+/// Begin with a request whose body has this length and does not come yet. The service has
+/// let the client in when this returns, and waits.
+pub fn begin(stream: &mut (impl Read + Write), request: &str, length: usize) {
+    let head = format!(
+        "{request} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Expect: 100-continue\r\nContent-Length: {length}\r\n\r\n"
+    );
+    let answer = ask(stream, &head);
+    assert!(answer.starts_with("HTTP/1.1 100 "), "{answer}");
+}
+
+/// Send this, and return what comes back at once.
+pub fn ask(stream: &mut (impl Read + Write), text: &str) -> String {
+    stream.write_all(text.as_bytes()).unwrap();
+    let mut answer = [0; 4096];
+    let length = stream.read(&mut answer).unwrap();
+    String::from_utf8_lossy(&answer[..length]).into()
 }

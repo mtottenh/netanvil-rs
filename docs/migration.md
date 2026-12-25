@@ -34,6 +34,9 @@ metrics. Without certificates, none of them starts any more. A `test` without
   `tls_config`. This also goes for `--metrics-port`.
   [examples/prometheus.yml](../examples/prometheus.yml) is complete.
 - *Direct use of an agent*, without a leader, needs the certificate of a leader.
+- *An agent beside a leader* refuses tests with a plugin if it can read the key of the
+  leader, or another private key beside its own. Let both run as users of their own, with
+  a directory for each. After `certs init` without `--cluster`, nothing has to be changed.
 - *Probes* of Kubernetes and load balancers, which have no certificate, cannot use
   `/health` of a leader any more. There is a port for them, if you want it:
   `--health-listen 0.0.0.0:8081`, also for agents.
@@ -453,6 +456,10 @@ These no longer compile:
 - `Protocol::from_target` returns an error for an unknown scheme instead of `Http`, and
   `Protocol::default_request_timeout()` is now `facts().default_request_timeout`.
   `SharedState::protocol()` is `None` until the test is known.
+- Routes of a service that is made with `netanvil-serve` accept bodies of up to 64 KiB.
+  `Routes::add_large` instead of `Routes::add` allows 64 MiB. `JsonBody::read` has a third
+  argument, a closure that gets the value. It runs on another thread if the body is large,
+  so everything that takes long with it belongs there.
 - `netanvil_proto::ApiResponse` is in `netanvil_serve`, and `WorkerCommand::UpdateRate`
   is gone: `WorkerCommand::Hold` does the same. The handlers of the control API are in
   `netanvil_api::control`.

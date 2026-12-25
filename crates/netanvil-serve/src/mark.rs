@@ -223,14 +223,18 @@ pub struct Serial(Vec<u8>);
 impl Serial {
     /// The number of a certificate, given as DER.
     pub fn read(certificate: &[u8]) -> Result<Self, String> {
-        parse(certificate).map(|certificate| Self::new(certificate.raw_serial()))
+        parse(certificate).map(|certificate| Self::from_bytes(certificate.raw_serial()))
     }
 
     /// From the bytes of the number, the highest first.
-    fn new(bytes: &[u8]) -> Self {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
         // Whether one is there depends on who has written the number.
         let zeros = bytes.iter().take_while(|b| **b == 0).count();
         Self(bytes[zeros.min(bytes.len().saturating_sub(1))..].into())
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
     }
 }
 
@@ -253,7 +257,7 @@ impl FromStr for Serial {
         }
         let pairs = (0..text.len()).step_by(2).map(|i| &text[i..i + 2]);
         let bytes = pairs.map(|pair| u8::from_str_radix(pair, 16).expect("two digits"));
-        Ok(Self::new(&bytes.collect::<Vec<_>>()))
+        Ok(Self::from_bytes(&bytes.collect::<Vec<_>>()))
     }
 }
 
@@ -497,10 +501,10 @@ mod tests {
             (&[0, 0, 1], "01"),
             (&[0], "00"),
         ] {
-            assert_eq!(Serial::new(bytes).to_string(), shown);
-            assert_eq!(shown.parse(), Ok(Serial::new(bytes)));
+            assert_eq!(Serial::from_bytes(bytes).to_string(), shown);
+            assert_eq!(shown.parse(), Ok(Serial::from_bytes(bytes)));
         }
-        assert_eq!("00FF".parse(), Ok(Serial::new(&[0xff])));
+        assert_eq!("00FF".parse(), Ok(Serial::from_bytes(&[0xff])));
         for wrong in ["", "f", "0x", "+1", "ff ", "f\u{e9}"] {
             assert!(wrong.parse::<Serial>().is_err(), "{wrong:?}");
         }

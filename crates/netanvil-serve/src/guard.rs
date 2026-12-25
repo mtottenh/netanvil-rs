@@ -18,7 +18,7 @@ use crate::answer::Refused;
 use crate::audit::{is_recorded, Asked};
 use crate::bodies::{is_large, Places, MAX_BODY_BYTES, MAX_COMMAND_BYTES};
 use crate::limits::{Limits, Place};
-use crate::{Audit, Permission};
+use crate::{Audit, Permission, ServerTls};
 
 /// How much is received of a larger body, only to say that it is too large.
 const MAX_DISCARDED_BYTES: usize = 2 * MAX_BODY_BYTES;
@@ -34,18 +34,35 @@ const FIRST_BYTES: usize = 64 * 1024;
 pub(crate) struct Peer {
     pub client: Arc<Client>,
     pub place: Place,
+    /// The other end.
+    pub service: Arc<dyn ServerTls>,
 }
 
 impl Peer {
     /// Whether there is room for this connection. Somebody who may do nothing here
-    /// takes no place from others.
+    /// needs none.
     pub fn has_room(&self, limits: &Limits) -> bool {
-        self.client.is_nobody() || self.place.prove(self.client.comes_first(), limits)
+        let holder = self.client.holder();
+        holder.is_none_or(|holder| self.place.prove(holder, limits))
     }
+
+    /// See [`check`].
+    pub fn check(&self) -> Result<(), Refused> {
+        check(&*self.service, &self.client)
+    }
+}
+
+/// Whether the certificate of the client counts now. Its connection can be older than
+/// the last change of what the service trusts, and so can the beginning of a request.
+fn check(service: &dyn ServerTls, client: &Client) -> Result<(), Refused> {
+    let is_good = service.check(&client.certificates);
+    is_good.map_err(|why| Refused::new(StatusCode::FORBIDDEN, why))
 }
 
 pub(crate) struct Guard {
     pub rules: Rules,
+    /// Knows whose certificates are good.
+    pub tls: Arc<dyn ServerTls>,
     /// Host names of web sites whose pages may use the service.
     pub allowed_hosts: Vec<String>,
     pub limits: Limits,
@@ -136,18 +153,21 @@ pub(crate) fn is_json(headers: &HeaderMap) -> bool {
     types.next().is_none() && essence.eq_ignore_ascii_case("application/json")
 }
 
-/// First of all: whether a request comes from where it seems to come from, and
-/// whether there is room for its connection.
+/// First of all: whether the certificate of the client is still good, whether the
+/// request comes from where it seems to come from, and whether there is room for its
+/// connection.
 pub(crate) async fn admit(
     State(guard): State<Arc<Guard>>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    if let Err(e) = guard.check_browser(&request) {
-        return match client(&request) {
-            Ok(client) => guard.refuse(&Asked::new(client, None, &mut request).await, e),
-            Err(_) => refuse(e),
-        };
+    let client = match client(&request) {
+        Ok(client) => client,
+        Err(e) => return refuse(e),
+    };
+    let is_good = check(&*guard.tls, &client);
+    if let Err(e) = is_good.and_then(|()| guard.check_browser(&request)) {
+        return guard.refuse(&Asked::new(client, None, &mut request).await, e);
     }
     let peer = request.extensions().get::<Peer>();
     if peer.is_some_and(|peer| !peer.has_room(&guard.limits)) {
@@ -189,6 +209,10 @@ pub(crate) async fn require(
             Ok(request) => request,
             Err(e) => return refuse(e),
         };
+        // The client can take its time for that, and may have waited for a place.
+        if let Err(e) = check(&*guard.tls, &asked.client) {
+            return guard.refuse(&asked, e);
+        }
     }
     if !is_recorded(needed) {
         // Ends with its client. An agent counts on that: a test whose leader has gone away

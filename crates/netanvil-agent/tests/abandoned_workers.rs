@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
-use netanvil_serve::Kind;
+use netanvil_serve::{ClientTls, Kind};
 use netanvil_test_servers::recording;
 use netanvil_types::{PluginConfig, PluginLimits, PluginType, RateConfig, TestConfig};
 use serde_json::Value;
@@ -23,7 +23,7 @@ fn a_test_abandoned_while_its_workers_load_is_stopped() {
     std::thread::spawn(move || server.run());
     let certificate = testing::client(Kind::Leader, Kind::Agent);
     let client = reqwest::blocking::Client::builder()
-        .use_preconfigured_tls((*certificate.tls).clone())
+        .use_preconfigured_tls((*certificate.config()).clone())
         .no_proxy()
         .timeout(Duration::from_secs(60))
         .build()

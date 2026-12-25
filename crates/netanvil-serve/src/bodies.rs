@@ -14,7 +14,7 @@
 //! Commands are small and need no place, so they never wait for any of this.
 
 use std::collections::HashMap;
-use std::convert::Infallible;
+use std::io;
 use std::panic::resume_unwind;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -24,8 +24,10 @@ use axum::extract::{FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
+use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::guard::Peer;
 use crate::{Caller, Name, Refused, Service};
 
 /// Largest accepted body where one can be large. A test can contain a plugin.
@@ -111,13 +113,27 @@ pub(crate) fn is_large(size: Option<u64>) -> bool {
     size.is_none_or(|size| size > LARGE)
 }
 
+/// Whether the certificate of a client still counts, after a large body of theirs has
+/// waited for its turn and was read.
+pub struct StillGood(Option<Peer>);
+
+impl StillGood {
+    /// Whoever [works](work_on) on a body asks for this just before anything is done that
+    /// the client wants. The answer to a client that has lost the permission is an error.
+    pub fn check(&self) -> Result<(), Refused> {
+        // The guard has just done this for a small body.
+        self.0.as_ref().map_or(Ok(()), Peer::check)
+    }
+}
+
 /// Do something with the body of a request that takes long if it is large. That
 /// happens on another thread, unless the body is that of a command.
 ///
-/// It goes on if the client hangs up, and keeps its place meanwhile.
+/// It goes on if the client hangs up, and keeps its place meanwhile. Because it can take a
+/// while, it has to look at the certificate [again](StillGood) before it changes anything.
 pub async fn work_on<R: Send + 'static>(
     request: Request,
-    work: impl FnOnce(Bytes) -> R + Send + 'static,
+    work: impl FnOnce(Bytes, &StillGood) -> R + Send + 'static,
 ) -> Result<R, Refused> {
     let (mut parts, body) = request.into_parts();
     let place: Option<Arc<Place>> = parts.extensions.remove();
@@ -125,11 +141,13 @@ pub async fn work_on<R: Send + 'static>(
     let body = axum::body::to_bytes(body, MAX_BODY_BYTES).await;
     let body = body.map_err(|e| Refused::invalid(format!("cannot read the body: {e}")))?;
     if body.len() <= MAX_COMMAND_BYTES {
-        return Ok(work(body));
+        return Ok(work(body, &StillGood(None)));
     }
+    let peer = parts.extensions.remove();
+    let client = StillGood(Some(peer.ok_or_else(Refused::unknown_client)?));
     let on_its_own = move || {
         let _turn = place.as_ref().map(|place| place.turn());
-        if has_more_values(&body, MAX_VALUES) {
+        if JsonSize::of_json(&body).values() > MAX_VALUES {
             return Err(Refused::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!(
@@ -138,7 +156,7 @@ pub async fn work_on<R: Send + 'static>(
                 ),
             ));
         }
-        Ok(work(body))
+        Ok(work(body, &client))
     };
     elsewhere(on_its_own).await
 }
@@ -149,31 +167,72 @@ pub async fn elsewhere<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'sta
     done.unwrap_or_else(|e| resume_unwind(e.into_panic()))
 }
 
-/// Whether this JSON has more than so many values in its lists and objects. Counts the
-/// commas between them, which is much faster than to read them.
-fn has_more_values(json: &[u8], most: usize) -> bool {
-    let (mut commas, mut in_text, mut is_escaped) = (0, false, false);
-    for byte in json {
-        match byte {
-            _ if is_escaped => is_escaped = false,
-            b'\\' => is_escaped = in_text,
-            b'"' => in_text = !in_text,
-            b',' if !in_text => commas += 1,
-            _ => {}
+/// How large something is as JSON.
+#[derive(Default)]
+pub struct JsonSize {
+    pub bytes: usize,
+    /// Between two values of a list or an object.
+    commas: usize,
+    in_text: bool,
+    is_escaped: bool,
+}
+
+impl JsonSize {
+    pub fn of(value: &impl Serialize) -> serde_json::Result<Self> {
+        let mut size = Self::default();
+        serde_json::to_writer(&mut size, value)?;
+        Ok(size)
+    }
+
+    /// Of something that is JSON already.
+    pub fn of_json(json: &[u8]) -> Self {
+        let mut size = Self::default();
+        size.add(json);
+        size
+    }
+
+    /// Counts the commas, which is much faster than to read the values.
+    fn add(&mut self, json: &[u8]) {
+        self.bytes += json.len();
+        for byte in json {
+            match byte {
+                _ if self.is_escaped => self.is_escaped = false,
+                b'\\' => self.is_escaped = self.in_text,
+                b'"' => self.in_text = !self.in_text,
+                b',' if !self.in_text => self.commas += 1,
+                _ => {}
+            }
         }
     }
-    commas >= most
+
+    /// At least so many values are in its lists and objects, for [`MAX_VALUES`].
+    pub fn values(&self) -> usize {
+        self.commas + 1
+    }
+}
+
+impl io::Write for JsonSize {
+    fn write(&mut self, json: &[u8]) -> io::Result<usize> {
+        self.add(json);
+        Ok(json.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// For routes that answer with something as large as the bodies that they get.
-pub struct LargeAnswers(Places);
+pub struct LargeAnswers(Places, Peer);
 
 impl<S: Send + Sync> FromRequestParts<S> for LargeAnswers {
-    type Rejection = Infallible;
+    type Rejection = Refused;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Refused> {
         let places = parts.extensions.get().cloned();
-        Ok(Self(places.expect("the route was added as a large one")))
+        let places = places.expect("the route was added as a large one");
+        let peer = parts.extensions.get().cloned();
+        Ok(Self(places, peer.ok_or_else(Refused::unknown_client)?))
     }
 }
 
@@ -185,7 +244,10 @@ impl LargeAnswers {
             return Ok(None);
         }
         let place = self.0.wait_for(&client.who().name, Service::BODY_TIMEOUT);
-        place.await.map(Some)
+        let place = place.await?;
+        // The one before can have taken a while.
+        self.1.check()?;
+        Ok(Some(place))
     }
 }
 
@@ -217,8 +279,11 @@ mod tests {
             (r#"["a,b\",,", "\\", ","]"#, 3),
             (r#""one,,,,""#, 1),
         ] {
-            assert!(!has_more_values(json.as_bytes(), values), "{json}");
-            assert!(has_more_values(json.as_bytes(), values - 1), "{json}");
+            assert_eq!(
+                JsonSize::of_json(json.as_bytes()).values(),
+                values,
+                "{json}"
+            );
         }
     }
 

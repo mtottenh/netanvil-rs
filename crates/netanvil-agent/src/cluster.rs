@@ -1,5 +1,6 @@
 //! The commands of a leader. See `netanvil_proto::cluster`.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -9,12 +10,14 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use netanvil_core::{TestResult, WorkerCommand};
 use netanvil_proto::cluster::*;
-use netanvil_serve::{route, without_values, work_on, Caller, Permission, Routes};
+use netanvil_serve::{
+    self as serve, route, without_values, work_on, Caller, ClientAddress, Permission, Routes,
+};
 use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
-use crate::lifecycle::{Agent, Node, StartError, Test};
+use crate::lifecycle::{Agent, By, Node, StartError, Test};
 
 /// Longest lease that is granted. Far beyond three control intervals.
 const MAX_LEASE: Duration = Duration::from_secs(3600);
@@ -28,6 +31,7 @@ pub(crate) fn add_to(routes: Routes<Agent>) -> Routes<Agent> {
         .add(drive, route!(report))
         .add(drive, route!(stop))
         .add(drive, route!(result))
+        .add_large(drive, route!(revoked))
 }
 
 struct Refused(RefusalCode, String);
@@ -77,7 +81,7 @@ fn addressed<'a>(node: &'a mut Node, test: &TestRef) -> Result<&'a mut Test, Ref
 }
 
 /// What is in a `prepare` command, if this agent can carry it out.
-fn read_prepare(agent: &Agent, body: &Bytes) -> Result<PrepareRequest, Refused> {
+fn read_prepare(body: &Bytes) -> Result<PrepareRequest, Refused> {
     // Another version may not have the same fields, so this comes first.
     #[derive(Deserialize)]
     struct Version {
@@ -96,17 +100,59 @@ fn read_prepare(agent: &Agent, body: &Bytes) -> Result<PrepareRequest, Refused> 
         ));
     }
     let request: PrepareRequest = parse(body)?;
-    agent.check(&request.config).map_err(refused)?;
+    let checked = request.test.check();
+    checked.map_err(|e| Refused(RefusalCode::Invalid, e))?;
     Ok(request)
 }
 
-fn refused(error: StartError) -> Refused {
-    match error {
-        StartError::Busy(with) => Refused(RefusalCode::Busy, format!("busy with {with}")),
-        StartError::Blocked(e) => Refused(RefusalCode::Busy, e),
-        StartError::Rejected(e) => Refused(RefusalCode::Invalid, e),
-        StartError::Failed(e) => Refused(RefusalCode::Other, e),
+/// Why something was not done that had to be checked again after a while.
+enum Failed {
+    Command(Refused),
+    /// In the form that every service has for it.
+    Request(serve::Refused),
+}
+
+impl From<Refused> for Failed {
+    fn from(refused: Refused) -> Self {
+        Self::Command(refused)
     }
+}
+
+impl From<serve::Refused> for Failed {
+    fn from(refused: serve::Refused) -> Self {
+        Self::Request(refused)
+    }
+}
+
+impl From<StartError> for Failed {
+    fn from(error: StartError) -> Self {
+        let (code, why) = match error {
+            StartError::Busy(with) => (RefusalCode::Busy, format!("busy with {with}")),
+            StartError::Blocked(e) => (RefusalCode::Busy, e),
+            StartError::Rejected(e) => (RefusalCode::Invalid, e),
+            StartError::Failed(e) => (RefusalCode::Other, e),
+            StartError::NotAllowed(refused) => return refused.into(),
+        };
+        Refused(code, why).into()
+    }
+}
+
+impl IntoResponse for Failed {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Command(refused) => refused.into_response(),
+            Self::Request(refused) => refused.into_response(),
+        }
+    }
+}
+
+/// `prepare` was carried out, now or before.
+fn prepared(test: &Test, your_address: IpAddr) -> Json<PrepareAnswer> {
+    let last_use = test.used_before.as_ref();
+    Json(PrepareAnswer {
+        use_id: test.use_id.clone(),
+        last_use: last_use.map(|last| last.describe(your_address)),
+    })
 }
 
 /// Load a test and get ready to start it.
@@ -121,21 +167,28 @@ fn refused(error: StartError) -> Refused {
 async fn prepare(
     State(agent): State<Agent>,
     caller: Caller,
+    ClientAddress(address): ClientAddress,
     request: Request,
-) -> Answer<serde_json::Value> {
+) -> Result<Json<PrepareAnswer>, Failed> {
     let reader = agent.clone();
-    let read = work_on(request, move |body| read_prepare(&reader, &body)).await;
-    let request = read.map_err(|e| Refused(RefusalCode::Other, e.error))??;
+    let read = work_on(request, move |body, _| -> Result<_, Failed> {
+        let request = read_prepare(&body)?;
+        reader.check(&request.config)?;
+        Ok(request)
+    });
+    let request = read.await??;
     agent.wait_until_free().await;
+    agent.check_client(&caller)?;
     {
         // The leader may repeat a request to which it got no answer.
         let mut node = agent.lock();
         if let Ok(test) = addressed(&mut node, &request.test) {
             if test.is_finished() {
                 let message = format!("{} has already finished", request.test);
-                return Err(Refused(RefusalCode::WrongPhase, message));
+                return Err(Refused(RefusalCode::WrongPhase, message).into());
             }
-            return Ok(done());
+            test.continue_for(&caller);
+            return Ok(prepared(test, address));
         }
     }
     // Who has submitted it is in the records of that leader.
@@ -144,18 +197,79 @@ async fn prepare(
         test = %request.test,
         leader = %leader.name,
         serial = %leader.serial,
+        %address,
         "preparing a test for a leader"
     );
     let lease = Duration::from_millis(request.lease_ms).min(MAX_LEASE);
-    agent
-        .prepare(request.config, request.planned_load, request.test, lease)
-        .map_err(refused)?;
-    Ok(done())
+    let (load, test) = (request.planned_load, request.test);
+    let by = By {
+        leader: caller,
+        address,
+    };
+    agent.prepare(request.config, load, test.clone(), lease, &by)?;
+    let mut node = agent.lock();
+    let test = addressed(&mut node, &test)?;
+    Ok(prepared(test, address))
+}
+
+/// What this agent goes by, as far as it is about the CAs of whoever asks.
+pub(crate) fn revocation_lists(agent: &Agent, caller: &Caller) -> RevocationLists {
+    let lists = agent
+        .tls
+        .revocation_lists(caller.certificates())
+        .into_iter();
+    lists
+        .map(|list| RevocationList {
+            ca: list.ca,
+            number: list.number,
+            issued: list.issued,
+        })
+        .collect()
+}
+
+/// Go by these lists of revoked certificates where they are genuine and newer, also while
+/// another leader uses the agent. The answer says which ones it goes by now.
+#[utoipa::path(post, path = "/cluster/revoked",
+    request_body(content = Object, description = "For a leader of the same version"),
+    responses(
+        (status = 200),
+        (status = 400, body = Object, description = "What is wrong with the command or the lists"),
+    ),
+    tag = "cluster")]
+async fn revoked(
+    State(agent): State<Agent>,
+    caller: Caller,
+    request: Request,
+) -> Result<Json<RevokedAnswer>, Failed> {
+    let (taker, leader) = (agent.clone(), caller.clone());
+    // The lists can be long, and it writes files.
+    let taken = work_on(request, move |body, still| -> Result<(), Failed> {
+        let RevokedRequest { test, lists } = parse(&body)?;
+        still.check()?;
+        if let Some(test) = test {
+            // It is not there any more if it has just ended.
+            if let Ok(test) = addressed(&mut taker.lock(), &test) {
+                test.continue_for(&leader);
+            }
+        }
+        let taken = taker.tls.take_lists(&lists, leader.certificates());
+        Ok(taken.map_err(|e| Refused(RefusalCode::Invalid, e))?)
+    });
+    taken.await??;
+    agent.check_certificates();
+    Ok(Json(RevokedAnswer {
+        revocation_lists: revocation_lists(&agent, &caller),
+    }))
 }
 
 /// Check a `start` or `rate` command and pass its rate on.
-fn accept_rate<'a>(node: &'a mut Node, request: &RateRequest) -> Result<&'a mut Test, Refused> {
+fn accept_rate<'a>(
+    node: &'a mut Node,
+    leader: &Caller,
+    request: &RateRequest,
+) -> Result<&'a mut Test, Refused> {
     let test = addressed(node, &request.test)?;
+    test.continue_for(leader);
     test.renew_lease(Duration::from_millis(request.heard_ms));
     check_rps("rps", request.rps).map_err(|e| Refused(RefusalCode::Invalid, e.to_string()))?;
     if request.seq <= test.last_seq {
@@ -183,13 +297,17 @@ fn wrong_phase(command: &str, test: &Test) -> Refused {
         (status = 409, body = Object, description = "It does not fit what the agent is doing, or comes from another version"),
     ),
     tag = "cluster")]
-async fn start(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
+async fn start(
+    State(agent): State<Agent>,
+    caller: Caller,
+    body: Bytes,
+) -> Answer<serde_json::Value> {
     let StartRequest {
         rate: request,
         placement,
     } = parse(&body)?;
     let mut node = agent.lock();
-    let test = accept_rate(&mut node, &request)?;
+    let test = accept_rate(&mut node, &caller, &request)?;
     if test.phase != TestPhase::Ready {
         return Err(wrong_phase("start", test));
     }
@@ -217,10 +335,14 @@ async fn start(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Va
         (status = 409, body = Object, description = "It does not fit what the agent is doing, or comes from another version"),
     ),
     tag = "cluster")]
-async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Value> {
+async fn rate(
+    State(agent): State<Agent>,
+    caller: Caller,
+    body: Bytes,
+) -> Answer<serde_json::Value> {
     let request: RateRequest = parse(&body)?;
     let mut node = agent.lock();
-    let test = accept_rate(&mut node, &request)?;
+    let test = accept_rate(&mut node, &caller, &request)?;
     let rate = WorkerCommand::Hold(HoldCommand::Hold(request.rps));
     let running = test.phase == TestPhase::Running && !test.is_abandoned();
     if !running || test.commands.send(rate).is_err() {
@@ -241,10 +363,11 @@ async fn rate(State(agent): State<Agent>, body: Bytes) -> Answer<serde_json::Val
         (status = 409, body = Object, description = "It does not fit what the agent is doing, or comes from another version"),
     ),
     tag = "cluster")]
-async fn report(State(agent): State<Agent>, body: Bytes) -> Answer<TestReport> {
+async fn report(State(agent): State<Agent>, caller: Caller, body: Bytes) -> Answer<TestReport> {
     let request: ReportRequest = parse(&body)?;
     let mut node = agent.lock();
     let test = addressed(&mut node, &request.test)?;
+    test.continue_for(&caller);
     test.renew_lease(Duration::from_millis(request.heard_ms));
     let accepted = test.owner.as_ref().map(|o| o.accepted);
     Ok(Json(TestReport {
@@ -319,5 +442,43 @@ fn node_result(r: &TestResult) -> NodeResult {
         histograms: r.histograms.clone(),
         header_counts: r.response_header_values.clone(),
         saturation: r.saturation.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lifecycle::tests::with_a_revoked_client;
+    use netanvil_types::TestConfig;
+
+    /// It takes a while until a large test was read, and until there is room for it.
+    #[tokio::test]
+    async fn a_leader_is_checked_again_when_its_test_is_prepared() {
+        let (agent, by) = with_a_revoked_client();
+        let config = TestConfig {
+            targets: vec!["http://127.0.0.1:9".into()],
+            ..Default::default()
+        };
+        let request = PrepareRequest {
+            protocol_version: PROTOCOL_VERSION,
+            release: RELEASE.into(),
+            test: TestRef {
+                test_id: "t".into(),
+                leader_id: "l".into(),
+            },
+            lease_ms: 1000,
+            planned_load: config.planned_load(),
+            config,
+        };
+        let request = serde_json::to_vec(&request).unwrap();
+        let request = Request::new(request.into());
+        let address = ClientAddress(by.address);
+        let answer = prepare(State(agent.clone()), by.leader, address, request).await;
+        let answer = answer.into_response();
+        assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+        // For the record.
+        let refused: &serve::Refused = answer.extensions().get().unwrap();
+        assert!(refused.error.contains("revoked"), "{}", refused.error);
+        assert!(agent.lock().active_test().is_none());
     }
 }

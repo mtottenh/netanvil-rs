@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
 
@@ -40,7 +40,7 @@ pub fn run(
         let access = certificates.leader_api(api_files, exposure)?;
         anyhow::Ok((artifact_dir, access, certificates.leader(files)?))
     };
-    let (artifact_dir, access, credentials) = settings().map_err(Failure::usage)?;
+    let (artifact_dir, access, tls) = settings().map_err(Failure::usage)?;
 
     tracing::info!(
         listen = %listen,
@@ -94,27 +94,27 @@ pub fn run(
 
     // Shared metrics state — used by both the dedicated metrics server
     // and the API server's /metrics/prometheus endpoint.
-    let leader_metrics = LeaderMetricsState::new();
+    let leader_metrics = LeaderMetricsState::new(tls.clone());
 
     // Shared API state.
     let state = Arc::new(LeaderApiState {
         queue: queue.clone(),
-        agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: leader_metrics.clone(),
     });
 
     let queue_config = QueueConfig {
         workers: workers.clone(),
-        credentials,
+        tls,
         external_metrics,
-        agents: state.agents.clone(),
         leader_metrics: leader_metrics.clone(),
     };
 
     // Two threads: one runs the tests, and this one answers clients. Agents end a test if
     // they do not hear from the first one for too long, so it does nothing for others.
     let _responsive = netanvil_core::priority::stay_responsive();
-    let scheduler = run_scheduler(queue.clone(), queue_config)?;
+    let scheduler = queue
+        .run_on_own_thread(queue_config)
+        .context("cannot start the thread that runs the tests")?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         // They work on large bodies, which can wait.
@@ -158,27 +158,4 @@ pub fn run(
         }
     });
     Ok(ended?)
-}
-
-/// Run the tests of this queue on another thread. What is returned ends when the queue is
-/// [shut down](TestQueue::shut_down), or with an error if something is wrong.
-fn run_scheduler(
-    queue: TestQueue,
-    config: QueueConfig,
-) -> anyhow::Result<tokio::sync::oneshot::Receiver<()>> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("failed to create tokio runtime")?;
-    let (end, ended) = tokio::sync::oneshot::channel();
-    let run = move || {
-        let _responsive = netanvil_core::priority::stay_responsive();
-        rt.block_on(queue.run_scheduler(config));
-        let _ = end.send(());
-    };
-    std::thread::Builder::new()
-        .name("netanvil-tests".into())
-        .spawn(run)
-        .context("cannot start the thread that runs the tests")?;
-    Ok(ended)
 }

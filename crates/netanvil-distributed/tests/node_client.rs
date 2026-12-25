@@ -3,32 +3,48 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing::{self, Machine};
-use netanvil_certs::Files;
+use netanvil_certs::{ClientFiles, Clock, Dir, Files, Notice, ServerFiles};
 use netanvil_distributed::{
     DistributedCoordinator, DistributedTestResult, HttpNodeClient, NodeClient, NodeError,
 };
 use netanvil_proto::cluster::{NodeDescription, TestRef, PROTOCOL_VERSION};
-use netanvil_serve::{Access, Credentials, Kind, Usage};
+use netanvil_serve::{Access, ClientTls, Kind, ServerTls, Usage};
 use netanvil_test_servers::recording;
 use netanvil_types::{NodeId, NodeInfo, NodeState, RateConfig, TestConfig};
-use rustls::pki_types::UnixTime;
-use rustls::time_provider::TimeProvider;
 use rustls::{ServerConnection, StreamOwned};
+use tracing::Level;
 
-fn run_as(leader: Credentials, agent: &str, target: &str) -> Result<DistributedTestResult, String> {
-    let config = TestConfig {
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn run_as(
+    leader: Arc<ClientFiles>,
+    agent: &str,
+    target: &str,
+) -> Result<DistributedTestResult, String> {
+    run(for_seconds(2, target), leader, agent)
+}
+
+fn for_seconds(seconds: u64, target: &str) -> TestConfig {
+    TestConfig {
         targets: vec![target.to_string()],
-        duration: Duration::from_secs(2),
+        duration: Duration::from_secs(seconds),
         rate: RateConfig::Static { rps: 50.0 },
         num_cores: 1,
         control_interval: Duration::from_secs(1),
         ..Default::default()
-    };
+    }
+}
+
+fn run(
+    config: TestConfig,
+    leader: Arc<ClientFiles>,
+    agent: &str,
+) -> Result<DistributedTestResult, String> {
     let test = TestRef {
         test_id: "test".into(),
         leader_id: "leader".into(),
@@ -61,7 +77,7 @@ fn peer(access: Access, mut handle: impl FnMut(Connection) + Send + 'static) -> 
     let addr = listener.local_addr().unwrap().to_string();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let connection = ServerConnection::new(access.tls.clone()).unwrap();
+            let connection = ServerConnection::new(access.tls.config()).unwrap();
             handle(StreamOwned::new(connection, stream));
         }
     });
@@ -125,7 +141,8 @@ async fn another_agent_cannot_answer_in_the_middle_of_a_test() {
     let machine = testing::machine();
     let server = |file, marks: &[&str]| {
         let files = machine.odd(file, marks, Some(Usage::Server));
-        files.server(Kind::Agent, SystemTime::now()).unwrap()
+        let files = files.server(Kind::Agent, machine.clock());
+        files.unwrap().config()
     };
     let a = &server("a", &["netanvil:agent:a"]);
     let b = &server("b", &["netanvil:agent:b"]);
@@ -196,7 +213,7 @@ async fn another_agent_cannot_answer_in_the_middle_of_a_test() {
 fn an_agent_whose_certificate_has_no_name_can_take_part() {
     let machine = testing::machine();
     let files = machine.odd("old", &[], None);
-    let tls = files.server(Kind::Agent, SystemTime::now()).unwrap();
+    let tls = files.server(Kind::Agent, machine.clock()).unwrap();
     let agent = start_agent(Access {
         tls,
         allowed_hosts: Vec::new(),
@@ -217,56 +234,208 @@ fn a_leader_of_another_cluster_is_told_so() {
         trusted: cluster.dir().trusted(),
         ..other.dir().files(Kind::Leader)
     };
-    let leader = files.client(Kind::Leader, Kind::Agent, SystemTime::now());
+    let leader = files.client(Kind::Leader, Kind::Agent, other.clock());
     let agent = start_agent(cluster.access(Kind::Agent));
     let error = run_as(leader.unwrap(), &agent, "http://127.0.0.1:1/").unwrap_err();
     let expected = "it does not trust the CA of the certificate of this leader";
     assert!(error.contains(expected), "{error}");
 }
 
-/// What a clock says that stands still.
-#[derive(Debug)]
-struct Clock(SystemTime);
-
-impl TimeProvider for Clock {
-    fn current_time(&self) -> Option<UnixTime> {
-        let since = self.0.duration_since(UNIX_EPOCH).unwrap();
-        Some(UnixTime::since_unix_epoch(since))
-    }
+/// A clock that stands still, and what it shows.
+fn clock() -> (Clock, Arc<Mutex<SystemTime>>) {
+    let shows = Arc::new(Mutex::new(SystemTime::now()));
+    let hands = shows.clone();
+    (Clock::new(move || *hands.lock().unwrap()), shows)
 }
 
 /// Each side looks at the dates of the other one, with its own clock.
 #[test]
 fn a_certificate_that_has_ended_and_a_wrong_clock_are_explained() {
-    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    let machine = testing::machine();
     let now = SystemTime::now();
-    let leader = || testing::client(Kind::Leader, Kind::Agent);
     let error = |leader, agent: &str| run_as(leader, agent, "http://127.0.0.1:1/").unwrap_err();
+    let leader = |clock| {
+        let files = machine.dir().files(Kind::Leader);
+        files.client(Kind::Leader, Kind::Agent, clock).unwrap()
+    };
 
-    let agent = start_agent(testing::access(Kind::Agent));
+    // The certificate of the leader has to last longer than that of the agent here.
+    machine.renew(Kind::Agent, Some("10d".parse().unwrap()));
+    let agent = start_agent(machine.access(Kind::Agent));
     for (time, expected) in [
-        (now + 2 * 365 * DAY, "its certificate was valid until 20"),
+        (now + 11 * DAY, "its certificate was valid until 20"),
         (now - DAY, "its certificate is not valid before 20"),
     ] {
-        let mut leader = leader();
-        Arc::make_mut(&mut leader.tls).time_provider = Arc::new(Clock(time));
+        let (clock, shows) = clock();
+        let leader = leader(clock);
+        *shows.lock().unwrap() = time;
         let error = error(leader, &agent);
         assert!(error.contains(expected), "{error}");
     }
 
     for time in [now + 2 * 365 * DAY, now - DAY, UNIX_EPOCH] {
-        let mut access = testing::access(Kind::Agent);
-        Arc::make_mut(&mut access.tls).time_provider = Arc::new(Clock(time));
-        let agent = start_agent(access);
-        let said = error(leader(), &agent);
+        let (clock, shows) = clock();
+        let files = machine.dir().files(Kind::Agent);
+        let tls = files.server(Kind::Agent, clock).unwrap();
+        *shows.lock().unwrap() = time;
+        let agent = start_agent(Access {
+            tls,
+            allowed_hosts: Vec::new(),
+        });
+        let said = error(machine.client(Kind::Leader, Kind::Agent), &agent);
         let expected = "by its clock, the certificate of this leader is not valid now";
         assert!(said.contains(expected), "{said}");
-        // Unless it is the leader that has not noticed anything.
-        let until = now;
-        let said = error(Credentials { until, ..leader() }, &agent);
-        let expected = "the certificate of this leader was valid until 20";
-        assert!(said.contains(expected), "{said}");
     }
+}
+
+/// An agent and a leader on the same machine, who both read its files.
+struct Pair {
+    machine: Machine,
+    agent: Arc<ServerFiles>,
+    leader: Arc<ClientFiles>,
+}
+
+impl Pair {
+    fn new() -> Self {
+        Self::on(Machine::new())
+    }
+
+    fn on(machine: Machine) -> Self {
+        Self {
+            agent: machine.server(Kind::Agent),
+            leader: machine.client(Kind::Leader, Kind::Agent),
+            machine,
+        }
+    }
+
+    /// Let the agent serve. Returns the address.
+    fn start_agent(&self) -> String {
+        start_agent(Access {
+            tls: self.agent.clone(),
+            allowed_hosts: Vec::new(),
+        })
+    }
+
+    /// Trust the CA of another cluster instead.
+    fn change_ca(&self) {
+        let other = Machine::new();
+        for path in [Dir::trusted, Dir::revoked] {
+            std::fs::copy(path(other.dir()), path(self.machine.dir())).unwrap();
+        }
+    }
+}
+
+/// Whoever has a connection does not keep what it has lost.
+#[test]
+fn an_open_connection_is_worth_no_more_than_the_certificates() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let agent = |pair: &Pair| drop(pair.agent.refresh());
+    let leader = |pair: &Pair| drop(pair.leader.refresh());
+    let nobody = |_: &Pair| {};
+    type Step = fn(&Pair);
+    // What changes, who looks at the files then, and what the leader gets to know at
+    // the next request and at the one after that, which needs a new connection.
+    let cases: [(Step, Step, [&str; 2]); 6] = [
+        (
+            |pair| pair.machine.revoke(Kind::Leader),
+            agent,
+            [
+                "your certificate has been revoked",
+                "the certificate of this leader has been revoked: for the next one, on its \
+                 machine: netanvil-cli certs renew leader",
+            ],
+        ),
+        (
+            |pair| pair.machine.revoke(Kind::Agent),
+            leader,
+            ["its certificate has been revoked"; 2],
+        ),
+        (
+            |pair| pair.machine.wait(91 * DAY),
+            nobody,
+            [
+                "your certificate was valid until",
+                "the certificate of this leader was valid until",
+            ],
+        ),
+        (
+            |pair| pair.machine.wait(366 * DAY),
+            // It has another one by then.
+            |pair| {
+                pair.machine.renew(Kind::Leader, None);
+                pair.leader.refresh();
+            },
+            ["its certificate was valid until"; 2],
+        ),
+        (
+            Pair::change_ca,
+            agent,
+            [
+                "this service does not trust the CA of your certificate any more",
+                "it does not trust the CA of the certificate of this leader",
+            ],
+        ),
+        (
+            Pair::change_ca,
+            leader,
+            ["this leader does not trust the CA of its certificate"; 2],
+        ),
+    ];
+    for (change, look, expected) in cases {
+        let pair = Pair::new();
+        let addr = pair.start_agent();
+        let client = HttpNodeClient::new(pair.leader.clone()).unwrap();
+        let describe = || rt.block_on(client.describe(&addr));
+        describe().unwrap();
+        change(&pair);
+        look(&pair);
+        for expected in expected {
+            let error = describe().unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+    }
+}
+
+/// Nobody has to wait for a pause between tests.
+#[test]
+fn certificates_are_renewed_while_a_test_runs() {
+    let pair = Pair::new();
+    let addr = pair.start_agent();
+    let server = recording::http();
+    let (target, leader) = (format!("http://{}/", server.addr), pair.leader.clone());
+    let test = std::thread::spawn(move || run(for_seconds(4, &target), leader, &addr));
+    let wait_for = |requests| {
+        // If the test fails, its result says why.
+        while server.requests().len() < requests && !test.is_finished() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let (before, first) = (pair.leader.config(), pair.agent.config());
+    wait_for(20);
+    pair.machine.renew(Kind::Leader, None);
+    assert_eq!(problems(&pair.leader.refresh()), Vec::<&str>::new());
+    wait_for(60);
+    pair.machine.renew(Kind::Agent, None);
+    assert_eq!(problems(&pair.agent.refresh()), Vec::<&str>::new());
+    // So that nobody goes on with an old connection.
+    pair.machine.renew(Kind::Leader, None);
+    assert_eq!(problems(&pair.leader.refresh()), Vec::<&str>::new());
+    let result = test.join().unwrap().unwrap();
+    assert_eq!(result.error, None);
+    assert!(
+        result.nodes[0].warnings.is_empty(),
+        "{:?}",
+        result.nodes[0].warnings
+    );
+    assert_eq!(result.counts.requests, server.requests().len() as u64);
+    assert!(result.counts.requests > 100, "{}", result.counts.requests);
+    assert!(!Arc::ptr_eq(&before, &pair.leader.config()));
+    assert!(!Arc::ptr_eq(&first, &pair.agent.config()));
+}
+
+fn problems(notices: &[Notice]) -> Vec<&str> {
+    let problems = notices.iter().filter(|notice| notice.level < Level::INFO);
+    problems.map(|notice| notice.text.as_str()).collect()
 }
 
 #[test]

@@ -11,7 +11,7 @@ use netanvil_distributed::{
     CancelResult, LeaderMetricsState, NotSent, QueueConfig, ResultStore, TestId, TestInfo,
     TestQueue, TestSpec, TestStatus,
 };
-use netanvil_serve::{Caller, Kind, Port};
+use netanvil_serve::{Caller, ClientTls, Kind, Port};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{
     PluginConfig, PluginType, RateConfig, ResponseSignalConfig, SubmissionPolicy, TestConfig,
@@ -61,7 +61,7 @@ fn run_scheduler(queue: &TestQueue, agents: &[&str]) {
 fn queue_config(agents: &[&str]) -> QueueConfig {
     QueueConfig {
         workers: agents.iter().map(|a| a.to_string()).collect(),
-        credentials: testing::client(Kind::Leader, Kind::Agent),
+        tls: testing::client(Kind::Leader, Kind::Agent),
         external_metrics: None,
         agents: Arc::new(Mutex::new(Vec::new())),
         leader_metrics: LeaderMetricsState::new(),
@@ -130,7 +130,7 @@ fn steps(steps: &[(u64, f64)]) -> RateConfig {
 /// Somebody else with the certificate of a leader.
 fn another_client() -> reqwest::Client {
     let certificate = testing::client(Kind::Leader, Kind::Agent);
-    let client = reqwest::Client::builder().use_preconfigured_tls((*certificate.tls).clone());
+    let client = reqwest::Client::builder().use_preconfigured_tls((*certificate.config()).clone());
     client.no_proxy().build().unwrap()
 }
 

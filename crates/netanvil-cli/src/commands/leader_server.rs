@@ -35,7 +35,7 @@ pub fn run(
     ])?;
     let certificates = Certificates::new(certs)?;
     let access = certificates.leader_api(api_files, exposure)?;
-    let credentials = certificates.leader(files)?;
+    let tls = certificates.leader(files)?;
 
     tracing::info!(
         listen = %listen,
@@ -96,7 +96,7 @@ pub fn run(
 
     let queue_config = QueueConfig {
         workers: workers.clone(),
-        credentials,
+        tls,
         external_metrics,
         agents: state.agents.clone(),
         leader_metrics: leader_metrics.clone(),

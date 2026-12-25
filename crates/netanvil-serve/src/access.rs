@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::StatusCode;
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -56,20 +57,37 @@ impl Port {
 /// What a service needs to know its clients. There is none without certificates.
 #[derive(Clone)]
 pub struct Access {
-    /// Asks each client for a certificate of a CA that the service trusts. What the
-    /// client may do then depends on the mark in it.
-    pub tls: Arc<rustls::ServerConfig>,
+    pub tls: Arc<dyn ServerTls>,
     /// Host names of web sites whose pages may use the service.
     pub allowed_hosts: Vec<String>,
 }
 
-/// What a client needs to use a service.
-#[derive(Clone)]
-pub struct Credentials {
-    /// Shows the certificate of the client, and knows who is such a service.
-    pub tls: Arc<rustls::ClientConfig>,
-    /// When that certificate ends.
-    pub until: SystemTime,
+/// The certificate of a service, and the CAs whose clients it talks to. All of it can
+/// change while the service runs.
+pub trait ServerTls: Send + Sync {
+    /// For a new connection. It asks the client for a certificate, and there is no
+    /// connection without a good one. What the client may do then depends on the mark
+    /// in it.
+    fn config(&self) -> Arc<rustls::ServerConfig>;
+
+    /// Whether the certificates that a client has shown at the beginning of its
+    /// connection are still good, or why not. This is asked for each request.
+    fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), String>;
+}
+
+/// The certificate of a client, and the services that it believes. All of it can
+/// change while they are in use.
+pub trait ClientTls: Send + Sync {
+    /// For a new connection. As soon as this is another one than before, something is
+    /// not good any more or has been replaced. Connections with the one before must
+    /// not be used then.
+    fn config(&self) -> Arc<rustls::ClientConfig>;
+
+    /// When the certificate of the client ends.
+    fn until(&self) -> SystemTime;
+
+    /// By the clock that decides whether something has ended.
+    fn now(&self) -> SystemTime;
 }
 
 /// What clients can do at a service.
@@ -86,16 +104,18 @@ impl Rules {
         all.filter(move |p| self.only.is_none_or(|only| *p == only))
     }
 
-    /// Who has opened this connection with this certificate. A CA that the service
-    /// trusts has signed it.
-    pub fn client(self, address: SocketAddr, certificate: Option<&[u8]>) -> Client {
+    /// Who has opened this connection with these certificates. The first one is that of
+    /// the client, and a CA that the service trusts has signed it.
+    pub fn client(self, address: SocketAddr, certificates: Vec<CertificateDer<'static>>) -> Client {
         let why = "a client certificate is required";
+        let certificate = certificates.first();
         Client {
             address,
             serial: certificate.and_then(|der| Serial::read(der).ok()),
             caller: certificate
                 .ok_or_else(|| why.into())
                 .and_then(|der| Caller::with(self, der)),
+            certificates,
         }
     }
 }
@@ -108,6 +128,8 @@ pub(crate) struct Client {
     pub caller: Result<Caller, String>,
     /// That of the certificate, also if it does not say whose it is.
     pub serial: Option<Serial>,
+    /// What it has shown at the beginning of the connection.
+    pub certificates: Vec<CertificateDer<'static>>,
 }
 
 impl Client {
@@ -389,7 +411,7 @@ mod tests {
                     only: Some(Permission::ReadMetrics),
                 };
                 let certificate = ca.client(&[&format!("netanvil:{kind}:x")]).0;
-                let client = rules.client(ADDRESS, Some(&certificate));
+                let client = rules.client(ADDRESS, vec![certificate]);
                 let reads = client.may(Permission::ReadMetrics);
                 assert_eq!(client.is_nobody(), !reads, "{port:?} {kind}");
                 assert!(!client.can_change() && !client.comes_first());
@@ -410,7 +432,7 @@ mod tests {
         let refusal = |port, only, mark: &str, needed| {
             let rules = Rules { port, only };
             let certificate = ca.client(&[mark]).0;
-            rules.client(ADDRESS, Some(&certificate)).refusal(needed)
+            rules.client(ADDRESS, vec![certificate]).refusal(needed)
         };
         let see = Some(Permission::ReadMetrics);
         for (said, expected) in [

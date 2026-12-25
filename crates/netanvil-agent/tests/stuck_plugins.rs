@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION, RELEASE};
-use netanvil_serve::Kind;
+use netanvil_serve::{ClientTls, Kind};
 use netanvil_types::{PluginConfig, PluginLimits, PluginType, RateConfig, TestConfig};
 use serde_json::Value;
 
@@ -28,7 +28,7 @@ impl Agent {
         std::thread::spawn(move || server.run());
         let certificate = testing::client(Kind::Leader, Kind::Agent);
         let client = reqwest::blocking::Client::builder()
-            .use_preconfigured_tls((*certificate.tls).clone())
+            .use_preconfigured_tls((*certificate.config()).clone())
             .no_proxy()
             .timeout(Duration::from_secs(60));
         let client = client.build().unwrap();

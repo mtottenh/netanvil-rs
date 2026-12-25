@@ -4,19 +4,19 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::future::Future;
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use netanvil_proto::cluster::{
     NodeDescription, PrepareRequest, RateRequest, Refusal, RefusalCode, ReportRequest,
     StartRequest, StopRequest, TestOutcome, TestReport, TestRequest,
 };
-use netanvil_serve::{timestamp, Credentials, Mark, Name, MAX_BODY_BYTES};
+use netanvil_serve::{timestamp, ClientTls, Kind, Mark, Name, MAX_BODY_BYTES};
 use netanvil_types::text::printable;
 use reqwest::header::CONTENT_TYPE;
 use reqwest::tls::TlsInfo;
 use rustls::pki_types::UnixTime;
-use rustls::{AlertDescription, CertificateError};
+use rustls::{AlertDescription, CertificateError, ClientConfig};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -86,19 +86,22 @@ pub trait NodeClient {
 /// Agents reached over HTTPS, with certificates on both sides. Made for one test:
 /// an answer from another agent than the first one at an address is an error.
 pub struct HttpNodeClient {
-    client: reqwest::Client,
-    /// When the certificate of the leader ends.
-    until: SystemTime,
+    tls: Arc<dyn ClientTls>,
+    connections: Mutex<Connections>,
     /// The name in the certificate that each address has shown.
     names: Mutex<HashMap<String, Option<Name>>>,
 }
 
-impl HttpNodeClient {
-    /// The `credentials` are those of the leader. They decide whom it believes to
-    /// be an agent.
-    pub fn new(credentials: Credentials) -> Result<Self, String> {
+/// Those that began with the same certificates and CAs.
+struct Connections {
+    config: Arc<ClientConfig>,
+    client: reqwest::Client,
+}
+
+impl Connections {
+    fn new(config: Arc<ClientConfig>) -> Result<Self, String> {
         let client = reqwest::Client::builder()
-            .use_preconfigured_tls((*credentials.tls).clone())
+            .use_preconfigured_tls((*config).clone())
             // Agents are not web sites: a proxy for those cannot reach them.
             .no_proxy()
             // Nor do they send the leader anywhere else.
@@ -106,11 +109,29 @@ impl HttpNodeClient {
             .tls_info(true)
             .build()
             .map_err(|e| format!("cannot set up the client for agents: {}", chain(&e)))?;
+        Ok(Self { config, client })
+    }
+}
+
+impl HttpNodeClient {
+    /// `tls` has the certificate of the leader, and decides whom it believes to be an
+    /// agent.
+    pub fn new(tls: Arc<dyn ClientTls>) -> Result<Self, String> {
         Ok(Self {
-            client,
-            until: credentials.until,
+            connections: Mutex::new(Connections::new(tls.config())?),
+            tls,
             names: Mutex::default(),
         })
+    }
+
+    /// For the next request. Connections with what is not good any more are gone.
+    fn client(&self) -> Result<reqwest::Client, NodeError> {
+        let config = self.tls.config();
+        let mut connections = self.connections.lock().unwrap();
+        if !Arc::ptr_eq(&connections.config, &config) {
+            *connections = Connections::new(config).map_err(NodeError::NoAnswer)?;
+        }
+        Ok(connections.client.clone())
     }
 
     async fn command<T: DeserializeOwned>(
@@ -120,7 +141,7 @@ impl HttpNodeClient {
         request: &impl Serialize,
     ) -> Result<T, NodeError> {
         let url = format!("https://{addr}/cluster/{command}");
-        let request = self.client.post(url).json(request);
+        let request = self.client()?.post(url).json(request);
         self.answer(addr, request).await
     }
 
@@ -212,7 +233,7 @@ impl HttpNodeClient {
     fn no_answer(&self, error: &reqwest::Error) -> NodeError {
         let about_tls = causes::<rustls::Error>(error).next();
         let known = match about_tls {
-            Some(e) => meaning(e, self.until, SystemTime::now()),
+            Some(e) => meaning(e, self.tls.until(), self.tls.now()),
             None if !is_closed(error) => None,
             None if error.is_connect() => Some(
                 "it closed the connection without showing a certificate, so it is something else \
@@ -316,9 +337,14 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
         }
         InvalidCertificate(CertificateError::ExpiredContext { time, not_after }) => format!(
             "its certificate was valid until {}, and here it is {}. If this clock is right, \
-             {RENEW} agent",
+             {RENEW} {}",
             utc(*not_after),
-            utc(*time)
+            utc(*time),
+            Kind::Agent
+        ),
+        InvalidCertificate(CertificateError::Revoked) => format!(
+            "its certificate has been revoked. If the agent is to go on, {RENEW} {}",
+            Kind::Agent
         ),
         InvalidCertificate(CertificateError::NotValidYetContext { time, not_before }) => format!(
             "its certificate is not valid before {}, but here it is {}. Check the clock of this \
@@ -328,8 +354,13 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
         ),
         // Whatever is wrong with the dates.
         AlertReceived(AlertDescription::CertificateExpired) if now >= until => format!(
-            "the certificate of this leader was valid until {}: {RENEW} leader",
-            timestamp(until)
+            "the certificate of this leader was valid until {}: {RENEW} {}",
+            timestamp(until),
+            Kind::Leader
+        ),
+        AlertReceived(AlertDescription::CertificateRevoked) => format!(
+            "the certificate of this leader has been revoked: {RENEW} {}",
+            Kind::Leader
         ),
         AlertReceived(AlertDescription::CertificateExpired) => format!(
             "by its clock, the certificate of this leader is not valid now. Here it is {}, and \
@@ -350,7 +381,7 @@ impl NodeClient for HttpNodeClient {
 
     async fn describe(&self, addr: &str) -> Result<NodeDescription, NodeError> {
         let url = format!("https://{addr}/info");
-        let body = self.body(addr, self.client.get(url)).await?;
+        let body = self.body(addr, self.client()?.get(url)).await?;
         NodeDescription::read(&body).map_err(NodeError::NoAnswer)
     }
 
@@ -368,7 +399,7 @@ impl NodeClient for HttpNodeClient {
             });
         }
         let url = format!("https://{addr}/cluster/prepare");
-        let request = self.client.post(url);
+        let request = self.client()?.post(url);
         let request = request.header(CONTENT_TYPE, "application/json");
         let _: serde_json::Value = self.answer(addr, request.body(body)).await?;
         Ok(())
@@ -625,6 +656,22 @@ mod tests {
                 NOW,
                 &[
                     "the certificate of this leader was valid until 2026-01-01T00:00:00Z",
+                    "netanvil-cli certs renew leader",
+                ],
+            ),
+            (
+                InvalidCertificate(CertificateError::Revoked),
+                NOW + HOUR,
+                &[
+                    "its certificate has been revoked",
+                    "netanvil-cli certs renew agent",
+                ],
+            ),
+            (
+                AlertReceived(AlertDescription::CertificateRevoked),
+                NOW + HOUR,
+                &[
+                    "the certificate of this leader has been revoked",
                     "netanvil-cli certs renew leader",
                 ],
             ),

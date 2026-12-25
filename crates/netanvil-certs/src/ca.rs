@@ -8,7 +8,7 @@ use netanvil_serve::{Kind, Mark, Usage};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateRevocationListParams, CidrSubnet,
     DistinguishedName, DnType, DnValue, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
-    KeyUsagePurpose, NameConstraints, SanType, SerialNumber,
+    KeyUsagePurpose, NameConstraints, RevokedCertParams, SanType, SerialNumber,
 };
 use rustls::pki_types::CertificateDer;
 use time::OffsetDateTime;
@@ -19,8 +19,8 @@ use x509_parser::prelude::{
 
 use crate::certificate::{check_addresses, Details, Draft};
 use crate::keys::{one, random, to_pem, PrivateKey, PublicKey};
-use crate::tls::{believe, TrustedCa, Validity};
-use crate::{Address, Error, Fingerprint, Lifetime, Login, UserCa};
+use crate::tls::{believe, Trust, TrustedCa, Validity};
+use crate::{Address, Error, Fingerprint, Lifetime, List, Login, Number, Revoked, UserCa};
 
 /// By when there should be a new list of revoked certificates.
 const LIST_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
@@ -225,8 +225,8 @@ impl Ca {
             return Err(Error::Refused("the certificate says something else".into()));
         }
         // As those who trust this CA will do it.
-        let cas = [TrustedCa::read(self.certificate.clone())?];
-        believe(&cas, &[certificate.der().clone()], &details, now)
+        let trust = Trust::new(vec![TrustedCa::read(self.certificate.clone())?], Vec::new())?;
+        believe(&trust, &[certificate.der().clone()], &details, now)
             .map_err(|e| format!("the CA cannot sign this certificate: {e}"))?;
         Ok(Draft {
             pem: certificate.pem(),
@@ -234,21 +234,34 @@ impl Ca {
         })
     }
 
-    /// The first list of revoked certificates, in PEM form. It is empty.
-    pub(crate) fn empty_list(&self, now: SystemTime) -> Result<String, Error> {
+    /// A list of revoked certificates. It replaces the one with the number before.
+    pub(crate) fn list(
+        &self,
+        number: &Number,
+        revoked: &[Revoked],
+        now: SystemTime,
+    ) -> Result<List, Error> {
         let list = CertificateRevocationListParams {
             this_update: date(now - Lifetime::HEAD_START.as_duration()),
             next_update: date(now + LIST_LIFETIME),
-            crl_number: SerialNumber::from(1),
+            crl_number: SerialNumber::from_slice(&number.to_bytes()),
             issuing_distribution_point: None,
-            revoked_certs: Vec::new(),
+            revoked_certs: revoked
+                .iter()
+                .map(|one| RevokedCertParams {
+                    serial_number: SerialNumber::from_slice(one.serial.as_bytes()),
+                    revocation_time: date(one.since),
+                    reason_code: None,
+                    invalidity_date: None,
+                })
+                .collect(),
             // The CA may have had another way to number its key.
             key_identifier_method: self.issuer.params().key_identifier_method.clone(),
         };
         let list = list
             .signed_by(&self.issuer, &self.key.0)
             .map_err(cannot_sign)?;
-        Ok(to_pem("X509 CRL", list.der()))
+        Ok(List::read(list.der().clone())?)
     }
 
     /// Whether what it signs is accepted. That of somebody else may have a name

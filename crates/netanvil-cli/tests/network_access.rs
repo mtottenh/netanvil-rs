@@ -1133,7 +1133,7 @@ fn part_of(key: &str) -> &str {
 fn an_agent_uses_the_certificates_in_a_test() {
     // The target has a CA of its own.
     let of_target = Machine::new();
-    let (target, answers) = https_server(of_target.access(Kind::Server).tls);
+    let (target, answers) = https_server(of_target.access(Kind::Server).tls.config());
     let Files {
         trusted,
         certificate,
@@ -1228,7 +1228,7 @@ fn a_submitted_test_can_have_certificates_for_its_target() {
     let dir = tempfile::tempdir().unwrap();
     let results = dir.path().join("results");
     let of_target = Machine::new();
-    let (target, answers) = https_server(of_target.access(Kind::Server).tls);
+    let (target, answers) = https_server(of_target.access(Kind::Server).tls.config());
     let files = of_target.dir().files(Kind::Operator);
     let read = |path: &Path| std::fs::read_to_string(path).unwrap();
     let key = read(&files.key);

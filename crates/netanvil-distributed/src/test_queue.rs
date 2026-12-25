@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use netanvil_proto::cluster::TestRef;
-use netanvil_serve::{timestamp, Caller, Credentials, Permission, Refused, Who};
+use netanvil_serve::{timestamp, Caller, ClientTls, Permission, Refused, Who};
 use netanvil_types::{
     ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
 };
@@ -108,8 +108,8 @@ impl From<Refused> for NotSent {
 pub struct QueueConfig {
     /// Agent addresses for the distributed coordinator.
     pub workers: Vec<String>,
-    /// For connections to the agents, with certificates on both sides.
-    pub credentials: Credentials,
+    /// The certificate of this leader, and the agents that it believes.
+    pub tls: Arc<dyn ClientTls>,
     /// External metrics for tests that do not have their own.
     pub external_metrics: Option<MetricsSource>,
     /// Shared agent list, updated while tests run.
@@ -479,7 +479,7 @@ impl TestQueue {
     /// Run the first test in the queue.
     async fn run_test(&self, id: TestId, own: TestConfig, config: &QueueConfig, leader_id: &str) {
         tracing::info!(test_id = %id, "starting queued test");
-        let mut coordinator = match HttpNodeClient::new(config.credentials.clone()) {
+        let mut coordinator = match HttpNodeClient::new(config.tls.clone()) {
             Ok(client) => {
                 let test = TestRef {
                     test_id: id.0.clone(),

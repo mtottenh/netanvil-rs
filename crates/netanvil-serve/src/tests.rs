@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -20,7 +20,8 @@ use crate::access::Rules;
 use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{
-    About, Access, Audit, Caller, Kind, Permission, Port, Routes, Service, MAX_BODY_BYTES,
+    About, Access, Audit, Caller, Kind, Permission, Port, Routes, ServerTls, Service,
+    MAX_BODY_BYTES,
 };
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -130,9 +131,42 @@ impl Ca {
 /// That of all services here.
 static CA: LazyLock<Ca> = LazyLock::new(Ca::new);
 
+/// The certificate of a service, and what is wrong with those of its clients.
+struct Tls {
+    config: Mutex<Arc<ServerConfig>>,
+    wrong: Mutex<Option<&'static str>>,
+}
+
+impl Tls {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            config: Mutex::new(CA.server_config().into()),
+            wrong: Mutex::new(None),
+        })
+    }
+}
+
+impl ServerTls for Tls {
+    fn config(&self) -> Arc<ServerConfig> {
+        self.config.lock().unwrap().clone()
+    }
+
+    fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), String> {
+        assert_eq!(certificates.len(), 1);
+        match *self.wrong.lock().unwrap() {
+            Some(why) => Err(why.into()),
+            None => Ok(()),
+        }
+    }
+}
+
 fn access() -> Access {
+    access_with(Tls::new())
+}
+
+fn access_with(tls: Arc<Tls>) -> Access {
     Access {
-        tls: CA.server_config().into(),
+        tls,
         allowed_hosts: Vec::new(),
     }
 }
@@ -286,7 +320,7 @@ fn a_route_needs_the_permission_that_it_names_and_no_other() {
         for &permission in kind.permissions() {
             tried.insert(permission);
             let only = Some(permission);
-            let client = Rules { port, only }.client(address, Some(certificate.as_ref()));
+            let client = Rules { port, only }.client(address, vec![certificate.clone()]);
             let peer = Peer {
                 client: client.into(),
                 place: slot.place.clone(),
@@ -811,6 +845,59 @@ fn ask(stream: &mut Connection, request: &str) -> Option<String> {
 }
 
 #[test]
+fn a_client_is_checked_again_for_each_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let tls = Tls::new();
+    let mut service = Service::bind(Port::Agent, "127.0.0.1:0", access_with(tls.clone())).unwrap();
+    service.set_audit(Audit::to(path.clone()).unwrap());
+    let addr = start(service, |_| ());
+
+    let request = "POST /drive HTTP/1.1\r\nHost: x\r\n\r\n";
+    let unknown = "GET /unknown HTTP/1.1\r\nHost: x\r\n\r\n";
+    let mut open = [request, unknown].map(|request| {
+        let mut stream = connect(addr, Some(LEADER));
+        let answer = ask(&mut stream, request).unwrap();
+        assert!(!answer.contains(" 403 "), "{answer}");
+        stream
+    });
+    *tls.wrong.lock().unwrap() = Some("it is too old");
+    for (stream, request) in open.iter_mut().zip([request, unknown]) {
+        let answer = ask(stream, request).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert!(answer.contains(r#""error":"it is too old""#), "{answer}");
+        assert!(answer.contains("\r\nconnection: close\r\n"), "{answer}");
+        assert_eq!(ask(stream, request), None);
+    }
+    for line in lines(&path, 2) {
+        assert_eq!((&line["status"], &line["name"]), (&403.into(), &"x".into()));
+        assert_eq!(line["error"], "it is too old");
+    }
+
+    // Nothing was wrong with whoever comes now.
+    *tls.wrong.lock().unwrap() = None;
+    assert_eq!(status(addr, LEADER, "POST /drive", "", ""), 200);
+}
+
+#[test]
+fn a_new_connection_gets_the_present_certificate() {
+    let tls = Tls::new();
+    let service = Service::bind(Port::Agent, "127.0.0.1:0", access_with(tls.clone())).unwrap();
+    let addr = start(service, |_| ());
+    let shown = |stream: &Connection| stream.conn.peer_certificates().unwrap().to_vec();
+    let request = "GET /unknown HTTP/1.1\r\nHost: x\r\n\r\n";
+    let mut open = connect(addr, Some(LEADER));
+    ask(&mut open, request).unwrap();
+
+    *tls.config.lock().unwrap() = CA.server_config().into();
+    let mut new = connect(addr, Some(LEADER));
+    ask(&mut new, request).unwrap();
+    assert_ne!(shown(&open), shown(&new));
+    // What runs already goes on.
+    assert!(ask(&mut open, request).unwrap().contains(" 404 "));
+}
+
+#[test]
 fn nobody_can_occupy_a_service_without_a_certificate_that_counts() {
     let patience = Duration::from_millis(1000);
     let addr = start(bind(Port::LeaderServer), |s| {
@@ -1060,6 +1147,7 @@ fn a_request_that_nobody_has_identified_is_refused() {
             port: Port::LeaderServer,
             only: None,
         },
+        tls: Tls::new(),
         allowed_hosts: Vec::new(),
         limits: Limits::default(),
         audit: Audit::default(),

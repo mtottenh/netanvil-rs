@@ -44,7 +44,7 @@ fn start_target_server() -> SocketAddr {
 fn connect(addr: &str, patience: Duration) -> impl Read + Write {
     testing::connect(
         addr,
-        testing::client(Kind::Operator, Kind::Server),
+        &*testing::client(Kind::Operator, Kind::Server),
         patience,
     )
 }

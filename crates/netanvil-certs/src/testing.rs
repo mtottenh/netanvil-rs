@@ -4,19 +4,22 @@
 use std::collections::HashMap;
 use std::net::TcpStream;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
-use netanvil_serve::{Access, Caller, Credentials, Kind, Mark, Port, Usage};
+use netanvil_serve::{Access, Caller, ClientTls, Kind, Mark, Port, Serial, Usage};
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
-use rustls::{ClientConnection, ServerConfig, StreamOwned};
+use rustls::{ClientConnection, StreamOwned};
 
-use crate::{files, Ca, Dir, Files, Id, Scope};
+use crate::{files, Ca, ClientFiles, Clock, Dir, Files, Id, Lifetime, Scope, ServerFiles};
 
 /// A machine with certificates of all kinds. Its files are gone when it is
 /// dropped.
 pub struct Machine {
     dir: Dir,
+    /// How many seconds its clock is ahead.
+    ahead: Arc<AtomicU64>,
     _tmp: tempfile::TempDir,
 }
 
@@ -28,11 +31,30 @@ impl Machine {
         let now = SystemTime::now();
         let ca = Ca::new(Scope::ThisMachine, now).unwrap();
         dir.init(&ca, Kind::ALL, now).unwrap();
-        Self { dir, _tmp: tmp }
+        Self {
+            dir,
+            ahead: Arc::default(),
+            _tmp: tmp,
+        }
     }
 
     pub fn dir(&self) -> &Dir {
         &self.dir
+    }
+
+    /// That of this machine, which only a test turns.
+    pub fn clock(&self) -> Clock {
+        let ahead = self.ahead.clone();
+        Clock::new(move || SystemTime::now() + Duration::from_secs(ahead.load(Ordering::Relaxed)))
+    }
+
+    pub fn now(&self) -> SystemTime {
+        self.clock().now()
+    }
+
+    /// Let this time pass, for everything on this machine.
+    pub fn wait(&self, time: Duration) {
+        self.ahead.fetch_add(time.as_secs(), Ordering::Relaxed);
     }
 
     /// For a service of this kind.
@@ -41,19 +63,36 @@ impl Machine {
     }
 
     /// For a client of this kind that uses services of the kind `server`.
-    pub fn client(&self, kind: Kind, server: Kind) -> Credentials {
+    pub fn client(&self, kind: Kind, server: Kind) -> Arc<ClientFiles> {
         let files = self.dir.files(kind);
-        files.client(kind, server, SystemTime::now()).unwrap()
+        files.client(kind, server, self.clock()).unwrap()
     }
 
-    fn server(&self, kind: Kind) -> Arc<ServerConfig> {
+    pub fn server(&self, kind: Kind) -> Arc<ServerFiles> {
         let files = self.dir.files(kind);
-        files.server(kind, SystemTime::now()).unwrap()
+        files.server(kind, self.clock()).unwrap()
+    }
+
+    /// Let the CA of this machine take back the certificate of this kind. Whoever uses
+    /// it learns that with the next look at the files.
+    pub fn revoke(&self, kind: Kind) {
+        let certificate = std::fs::read(self.dir.certificate(kind)).unwrap();
+        let certificate = pem::parse(certificate).unwrap();
+        let serial = Serial::read(certificate.contents()).unwrap();
+        let ca = self.dir.ca().unwrap();
+        self.dir.revoke(&ca, &[serial], self.now()).unwrap();
+    }
+
+    /// Give this machine another certificate of this kind, with a new key.
+    pub fn renew(&self, kind: Kind, lifetime: Option<Lifetime>) {
+        let ca = self.dir.ca().unwrap();
+        let renewed = self.dir.renew_here(&ca, kind, lifetime, self.now());
+        renewed.unwrap();
     }
 
     /// Somebody with a certificate of this kind and with this name: how they use such
     /// a service, and how it knows them.
-    pub fn somebody(&self, port: Port, kind: Kind, name: &str) -> (Credentials, Caller) {
+    pub fn somebody(&self, port: Port, kind: Kind, name: &str) -> (Arc<ClientFiles>, Caller) {
         let name = name.parse().unwrap();
         let mark = Mark { kind, name }.to_string();
         let id = Id::new().unwrap().to_string();
@@ -62,11 +101,11 @@ impl Machine {
             Port::Agent => Kind::Agent,
             Port::Test | Port::LeaderServer => Kind::Server,
         };
-        let credentials = files.client(kind, server, SystemTime::now()).unwrap();
+        let client = files.client(kind, server, self.clock()).unwrap();
         let certificate = std::fs::read(files.certificate).unwrap();
         let certificate = pem::parse(certificate).unwrap();
         let caller = Caller::at(port, certificate.contents()).unwrap();
-        (credentials, caller)
+        (client, caller)
     }
 
     /// Same, for those who do not need a connection.
@@ -117,7 +156,7 @@ pub fn machine() -> Rc<Machine> {
     OF_THIS_TEST.with(Rc::clone)
 }
 
-fn with(tls: Arc<ServerConfig>) -> Access {
+fn with(tls: Arc<ServerFiles>) -> Access {
     Access {
         tls,
         allowed_hosts: Vec::new(),
@@ -126,8 +165,8 @@ fn with(tls: Arc<ServerConfig>) -> Access {
 
 /// Everybody in this process, who all trust the same CA. There are no files.
 struct Process {
-    servers: HashMap<Kind, Arc<ServerConfig>>,
-    clients: HashMap<(Kind, Kind), Credentials>,
+    servers: HashMap<Kind, Arc<ServerFiles>>,
+    clients: HashMap<(Kind, Kind), Arc<ClientFiles>>,
 }
 
 static PROCESS: LazyLock<Process> = LazyLock::new(|| {
@@ -152,7 +191,7 @@ pub fn access(kind: Kind) -> Access {
 
 /// For a client of this kind in this process that uses services of the kind
 /// `server` in this process.
-pub fn client(kind: Kind, server: Kind) -> Credentials {
+pub fn client(kind: Kind, server: Kind) -> Arc<ClientFiles> {
     PROCESS.clients[&(kind, server)].clone()
 }
 
@@ -160,12 +199,12 @@ pub fn client(kind: Kind, server: Kind) -> Credentials {
 /// for each answer.
 pub fn connect(
     addr: &str,
-    credentials: Credentials,
+    client: &dyn ClientTls,
     patience: Duration,
 ) -> StreamOwned<ClientConnection, TcpStream> {
     let stream = TcpStream::connect(addr).unwrap();
     stream.set_read_timeout(Some(patience)).unwrap();
     let name = "localhost".try_into().unwrap();
-    let connection = ClientConnection::new(credentials.tls, name).unwrap();
+    let connection = ClientConnection::new(client.config(), name).unwrap();
     StreamOwned::new(connection, stream)
 }

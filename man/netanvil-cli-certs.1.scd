@@ -12,6 +12,7 @@ netanvil-cli-certs - make certificates for netanvil services and their clients
 *netanvil-cli* *certs* *sign* _FILE_ *--as* _KIND_ [*--name* _NAME_] [*--for* _LIFETIME_] [*--yes*]++
 *netanvil-cli* *certs* *install* _FILE_... [*--yes*]++
 *netanvil-cli* *certs* *renew* _KIND_... [*--for* _LIFETIME_]++
+*netanvil-cli* *certs* *revoke* _NAME_|_SERIAL_... [*--yes*]++
 *netanvil-cli* *certs* *list*
 
 # DESCRIPTION
@@ -94,15 +95,16 @@ another service can pose as this service at its address, but cannot use any othe
 	well. One for another key can mean that somebody else uses the same name.
 
 *install* _FILE_...
-	Put a certificate that was signed for this machine in its place beside its
-	key. Name the file that *sign* has made, together with _ca.crt_ if this
-	machine does not have that yet. The certificate has to be for this key, the CA
-	must have signed it, and it must not have ended. Otherwise nothing changes.
-	_ca.crt_ decides who controls this machine. So if the one that comes along is
-	another than before, or the first, this shows its fingerprint and asks. The
-	machine with the CA shows the same one with *init*, *sign* and *list*.
-	What was there before gets the ending _.old_. If this is interrupted, do it
-	again.
+	Put what comes from the machine with the CA in its place: the certificate that
+	*sign* has made, _ca.crt_, _crl.pem_, or all of them. The certificate has to be
+	for a key of this machine, the CA must have signed it, and it must not have ended.
+	The CA must have signed the list as well, and one that is older than the present
+	one is refused. If anything is wrong, nothing changes.
+	_ca.crt_ decides who controls this machine. So if there is another CA in it than
+	before, or the first one, this shows its fingerprint and asks. The machine with
+	the CA shows the same one with *init*, *sign* and *list*.
+	A certificate and a key that were there before get the ending _.old_. If this is
+	interrupted, do it again.
 
 *renew* _KIND_...
 	Ask for the next certificate before the present one ends. This is the same as
@@ -111,15 +113,21 @@ another service can pose as this service at its address, but cannot use any othe
 	A request that waits already is used. If this is interrupted, do it again. See
 	*RENEWAL*.
 
-*list*
-	Show the certificates of this machine, and the fingerprints of the CAs that it
-	trusts. If a CA of its own is there, also show what this has signed with *sign*
-	and *init*. For each certificate, there are the kind, name, last day, serial
-	number, and addresses. A certificate that has ended, or that none of these CAs
-	has signed, is of no use. *list* names the command for the next one.
+*revoke* _NAME_|_SERIAL_...
+	Take certificates away from their owners before they end, see *REVOKING*. A
+	name means all certificates that it has, of every kind.
 
-Only *install*, and *renew* where the CA is, replace something, and they keep what was
-there before. No other command changes a file that exists.
+*list*
+	Show the certificates of this machine, and the CAs that it trusts, with their
+	fingerprints and lists. If a CA of its own is there, also show what this has
+	signed with *sign*, *renew* and *init*. For each certificate, there are the kind,
+	name, last day, serial number, and addresses. One that has ended, that was
+	revoked, or that none of these CAs has signed, is of no use. *list* names the
+	command for the next one.
+
+Only *install* and *renew* replace a certificate or a key, and they keep what was there
+before. *sign*, *renew* and *revoke* also write a new list of revoked certificates. No
+other command changes a file that exists.
 
 # OPTIONS
 
@@ -159,7 +167,7 @@ there before. No other command changes a file that exists.
 	_90m_. See *LIFETIMES*.
 
 *--yes*
-	With *sign* and *install*: do not ask. Needed if this is not run in a
+	With *sign*, *install* and *revoke*: do not ask. Needed if this is not run in a
 	terminal.
 
 # LIFETIMES
@@ -179,16 +187,13 @@ A certificate never outlives its CA. Those made with *init* are valid for 1825
 days (5 years). Certificates begin 5 minutes in the past, for machines whose clocks
 are a little slow.
 
-There is no way to take a certificate back before it ends. The CA has a list for
-that, _crl.pem_, but it is empty, and no service reads it. Use *--for* to give
-somebody a certificate for a day or a week. If the key of a leader got into wrong
-hands, make a new CA and new certificates for all machines.
-
 # RENEWAL
 
-A certificate that has ended is refused, so get the next one before that. For now,
-this is so for new connections: one that is open then can still be used. *list* shows
-when each certificate ends. On the machine that needs it:
+A certificate that has ended is refused, so get the next one before that. In the last
+third of the life of a certificate, but at most 30 days before it ends, a service or a
+leader that uses it says so in its log once a day. *list* shows when each of them ends.
+
+On the machine that needs the next certificate:
 
 	netanvil-cli certs renew leader
 
@@ -198,19 +203,53 @@ the result back. The command shows how, for example:
 
 	netanvil-cli certs sign leader1-2027-03-01.csr --as leader --name leader1
 
-	netanvil-cli certs install leader1-2027-03-01.crt ca.crt
+	netanvil-cli certs install leader1-2027-03-01.crt ca.crt crl.pem
 
 After a try-out with *init* alone, the CA is on the same machine. Then this is all:
 
 	netanvil-cli certs renew agent server leader operator
 
-Services read their certificates when they start, so restart them. That includes
-*netanvil-cli-leader-server*(1) if it is about the certificate for its agents. After
-that, delete the old key, such as _leader.key.old_: nobody needs it any more, but it is
-good until its certificate ends.
+What runs reads its files again every 10 seconds, so nothing has to be started again,
+and a test goes on. Files that do not fit together change nothing, and the log says why.
+When the new certificate is in use, delete the old key, such as _leader.key.old_: nobody
+needs it any more, but it is good until its certificate ends.
 
 If an agent or a server gets another address, use *request* with all of its addresses
-instead of *renew*. The rest is the same.
+instead of *renew*. The rest is the same. A machine that was switched off until its
+certificate had ended gets the next one in the same way. Nothing accepts the old one any
+more, not even to renew it.
+
+# REVOKING
+
+If a key could have got into wrong hands, or somebody should not have access any more,
+take the certificates away where the CA is:
+
+	netanvil-cli certs revoke leader1
+
+This shows what the name has, and asks. Then it writes a new list, _crl.pem_, with
+everything that the CA has revoked so far. *Copy it to every agent and to every machine
+with a leader*, and put it in its place there:
+
+	netanvil-cli certs install crl.pem
+
+From then on, these machines refuse the certificate, also on connections that are already
+open. A machine without the new list still accepts it. Each list has a number, and one
+machine never goes back to a lower one. *list* shows the number everywhere, so look
+whether all machines have the same.
+
+A list with a new date also comes along with each certificate that the CA signs. If a
+list has not been replaced by the day that it names, there is a warning in the log, and it
+still counts.
+
+For a serial number instead of a name, only this certificate is revoked. That also works
+for one of which the CA has no copy, because it was signed before *init* *--ca* took over
+the CA.
+
+Programs like *curl*(1) do not know the list unless somebody gives it to them. So if the
+key of a server got into wrong hands, give the service another address as well.
+
+If the key of the CA itself got into wrong hands, no list helps. Make a new CA and new
+certificates for all machines.
 
 # FILES
 
@@ -244,21 +283,26 @@ _agent.new.key_, _agent.new.csr_, _agent.new.crt_ and so on
 	The key for the next certificate, the request for it, and the certificate if
 	that was signed on this machine, until *install* puts them in their places.
 
+_crl.pem_
+	What the CAs in _ca.crt_ have revoked, with one list for each of them, see
+	*REVOKING*. Everybody can read it. A CA without a list cannot revoke anything
+	here, and there is a warning about it. If there are other CAs between one of these
+	and its certificates, all of them need a list or none.
+
 _ca/_
 	The CA itself, on one machine only: its key _ca.key_, its certificate, its
 	list, and in _issued_ a copy of each certificate that it has signed. Keep a
 	backup of this directory in a safe place. Without it, no machine can be
-	added, and none can get a new certificate.
-
-_crl.pem_
-	The list of the CA, see *LIFETIMES*.
+	added, none can get a new certificate, and nothing can be revoked. If you
+	have to go back to a backup, put the newest _crl.pem_ of any machine into it.
+	Otherwise the CA would not know what it has revoked since.
 
 _ca.crt.old_, _agent.crt.old_, _agent.key.old_ and so on
 	What *install* or *renew* has replaced last. Nothing uses it any more. Delete
 	the keys, see *RENEWAL*.
 
 _certs.lock_
-	Is empty. While one command adds or replaces something, others wait.
+	Is empty. While one command adds, replaces or revokes something, others wait.
 
 _.netanvil-new-\*_
 	What is not finished yet. It can be left over if a command was killed: here,
@@ -314,6 +358,9 @@ _unknown ca_
 _certificate expired_
 	By the clock of the service, the certificate of the client has ended, or its
 	time has not come yet. Compare the clocks, and see *RENEWAL*.
+
+_certificate revoked_
+	The CA has revoked the certificate of the client, see *REVOKING*.
 
 _unsupported certificate_
 	The client has shown the certificate of an agent or a server.
@@ -404,14 +451,14 @@ Copy the requests to the machine with the CA, and sign them there:
 
 	netanvil-cli certs sign ann.csr --as submitter --name ann
 
-Copy each certificate back to the machine with its key, together with _ca.crt_, and put
-them in their places. That of the agent:
+Copy each certificate back to the machine with its key, together with _ca.crt_ and
+_crl.pem_, and put them in their places. That of the agent:
 
-	netanvil-cli certs install agent1.crt ca.crt
+	netanvil-cli certs install agent1.crt ca.crt crl.pem
 
 Both that of the leader and that of its API:
 
-	netanvil-cli certs install leader1.crt ca.crt
+	netanvil-cli certs install leader1.crt ca.crt crl.pem
 
 	netanvil-cli certs install leader1-api.crt
 
@@ -424,6 +471,14 @@ Then the services find what they need:
 A certificate for a leader that is only needed today:
 
 	netanvil-cli certs sign bob.csr --as leader --name bob --for 12h
+
+Three weeks before the certificate of an agent ends, on this agent:
+
+	netanvil-cli certs renew agent
+
+When a leader is not needed any more:
+
+	netanvil-cli certs revoke leader1
 
 Go on with a CA that has signed certificates for agents before:
 

@@ -172,6 +172,10 @@ shows _leader.crt_ with the key _leader.key_. Each agent needs one that is signe
 the CA in _ca.crt_ and valid for its address in *--workers*. For the target of a
 test, see the *--target-* options in *netanvil-protocols*(7).
 
+The leader reads its files again every 10 seconds, also during a test, so a new
+certificate or list of revoked ones (_crl.pem_) needs no restart. See *RENEWAL* in
+*netanvil-cli-certs*(1).
+
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable
 	_NETANVIL_CERTS_, or else the first of these that exists:
@@ -179,7 +183,8 @@ test, see the *--target-* options in *netanvil-protocols*(7).
 
 *--tls-ca* _PATH_, *--tls-cert* _PATH_, *--tls-key* _PATH_
 	CA, certificate and key (PEM) if they have other names or are somewhere
-	else. It is an error if only some of the three are given.
+	else. It is an error if only some of the three are given. The list of
+	revoked certificates is then _crl.pem_ beside the file of the CA.
 
 # OBSERVABILITY OPTIONS
 

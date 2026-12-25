@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
 use netanvil_proto::cluster::*;
-use netanvil_serve::Kind;
+use netanvil_serve::{ClientTls, Kind};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{Placement, RateConfig, TestConfig};
 use serde::Serialize;
@@ -36,7 +36,7 @@ fn start_agent() -> Agent {
     let client = |kind| {
         let certificate = testing::client(kind, Kind::Agent);
         reqwest::blocking::Client::builder()
-            .use_preconfigured_tls((*certificate.tls).clone())
+            .use_preconfigured_tls((*certificate.config()).clone())
             .no_proxy()
             .build()
             .unwrap()

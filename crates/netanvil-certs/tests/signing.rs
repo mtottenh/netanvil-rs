@@ -305,7 +305,7 @@ fn the_oldest_certificate_comes_first() {
             let mark = format!("netanvil:leader:{name}").parse().unwrap();
             let certificate = ca.sign(mark, &[], &key, None, then).unwrap();
             let to = machine.tmp.path().join(name);
-            machine.dir.issue(certificate, &to).unwrap();
+            machine.dir.issue(&ca, certificate, &to, then).unwrap();
         }
     }
     let issued = machine.issued().into_iter();

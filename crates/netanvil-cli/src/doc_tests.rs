@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use clap::{CommandFactory, FromArgMatches};
 use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
 use netanvil_certs::testing::Machine;
-use netanvil_certs::{Lifetime, Request};
+use netanvil_certs::{Files, Lifetime, Request};
 use netanvil_core::controller::autotune::{MAX_EXTENSION, MIN_DELAYS, MIN_INTERVALS, MIN_LIMIT};
 use netanvil_core::controller::{STALL_PATIENCE, WRONG_WAY_PATIENCE};
 use netanvil_core::engine::SETUP_TIMEOUT;
@@ -1769,8 +1769,29 @@ fn limits_of_certificates() -> Vec<Place> {
     let comments = |file: &str| read(file).replace("\n# ", " ");
     let (prometheus, readme) = ("examples/prometheus.yml", "README.md");
     let kubernetes = "examples/kubernetes.yaml";
-    vec![
+    let architecture = "docs/architecture.md";
+    let (agent, leader, daemon) = (
+        "man/netanvil-cli-agent.1.scd",
+        "man/netanvil-cli-leader.1.scd",
+        "man/netanvil-cli-leader-server.1.scd",
+    );
+    let again = format!("files again every {} seconds", Files::READ_AGAIN.as_secs());
+    let mut places: Vec<Place> = [
+        (architecture, "**While certificates are in use.**"),
+        (agent, "The agent reads its files again"),
+        (leader, "The leader reads its files again"),
+        (daemon, "The daemon reads its files again"),
+        (page, "What runs reads its files again"),
+    ]
+    .map(|(page, start)| (page, paragraph(page, start), vec![again.clone()]))
+    .into();
+    places.extend([
         (page, section(page, "# LIFETIMES"), lifetimes),
+        (
+            page,
+            section(page, "# RENEWAL"),
+            vec![format!("at most {} before it ends", Lifetime::LAST_DAYS)],
+        ),
         (
             page,
             entry(&read(page), "request"),
@@ -1800,7 +1821,8 @@ fn limits_of_certificates() -> Vec<Place> {
                 format!("and of the API after {}.", longest(Kind::Server)),
             ],
         ),
-    ]
+    ]);
+    places
 }
 
 /// Where the documentation gives a limit in words, it is that of the program.

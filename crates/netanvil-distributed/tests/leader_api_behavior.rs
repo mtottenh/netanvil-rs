@@ -66,7 +66,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
             .unwrap();
         let config = QueueConfig {
             workers: agent.iter().cloned().collect(),
-            credentials: testing::client(Kind::Leader, Kind::Agent),
+            tls: testing::client(Kind::Leader, Kind::Agent),
             external_metrics: None,
             agents: server_state.agents.clone(),
             leader_metrics: server_state.leader_metrics.clone(),
@@ -90,7 +90,7 @@ fn serve_in(dir: &std::path::Path, agent: Option<String>) -> (String, Arc<Leader
 fn http_request(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
     let patience = Duration::from_secs(5);
     let operator = testing::client(Kind::Operator, Kind::Server);
-    let mut stream = testing::connect(addr, operator, patience);
+    let mut stream = testing::connect(addr, &*operator, patience);
     stream.sock.set_write_timeout(Some(patience)).unwrap();
 
     let body_bytes = body.unwrap_or("");

@@ -124,8 +124,12 @@ certificate is signed by the CA in _ca.crt_ and says that they are
 
 Everybody else is refused, also with a certificate of the same CA, and the log says
 so. So the key of one agent is of no use at another, and people need the API of a
-leader, which writes down what they change. The certificates are read at the start.
-Restart the agent for new ones.
+leader, which writes down what they change.
+
+The agent reads its files again every 10 seconds, also during a test, so a new
+certificate, CA or list of revoked certificates (_crl.pem_) needs no restart. Each
+request is checked against the present ones. The agent warns when it is time for its
+next certificate, see *RENEWAL* in *netanvil-cli-certs*(1).
 
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable
@@ -134,7 +138,8 @@ Restart the agent for new ones.
 
 *--tls-ca* _PATH_, *--tls-cert* _PATH_, *--tls-key* _PATH_
 	CA, certificate and key (PEM) if they have other names or are somewhere
-	else. It is an error if only some of the three are given.
+	else. It is an error if only some of the three are given. The list of
+	revoked certificates is then _crl.pem_ beside the file of the CA.
 
 *--allowed-host* _NAMES_
 	Comma-separated list of host names. Web pages from these hosts may use the

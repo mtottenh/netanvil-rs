@@ -805,6 +805,7 @@ build without it.
 |-----|------------------|-----------------|
 | Somebody on the network without a certificate | Connect to every open port | There is no answer without one, except from a health port, which only says whether a restart would help. Limits apply before that |
 | Somebody with a certificate for something else from the same CA | Get through the TLS handshake | Services look for a mark in the certificate that says what kind of client it is, and refuse all others |
+| Somebody whose certificate has ended or was revoked | Keep a connection open from before | Each request is checked again. A machine only knows what was revoked if it has the new list |
 | A web site that somebody visits with a certificate in the browser | Make the browser send requests, to which it adds the certificate | `Origin` and content type are checked. No CORS headers are sent |
 | Somebody who may read metrics or send signals | Hold a certificate for that | It is not accepted for anything else |
 | Somebody who may only look at tests (`viewer`) | See who tests what, and the results | What a test sends is hidden from them, and they can change nothing |
@@ -817,9 +818,7 @@ build without it.
 Not covered: what other programs of the same user do, as they can read its keys. What
 a plugin may do within an agent is described in [plugins.md](plugins.md). Somebody
 with a valid certificate can exhaust the resources of an agent or a leader; that is
-close to what the program is for. A certificate cannot be taken back before it ends,
-and its end only concerns new connections for now: one that is open then can still be
-used.
+close to what the program is for.
 
 ### Services and permissions
 
@@ -945,16 +944,51 @@ of no use, such as a certificate that has ended or is for something else, nor wi
 that others can read or a CA that they can change. A certificate that none of its own
 CAs has signed is only a warning, as the other side can trust another one.
 
+**While certificates are in use.** A connection can outlive the certificate of its
+client, and a program can outlive its own. So `ServerFiles` and `ClientFiles` in
+`netanvil-certs` read their files again every 10 seconds. `serve` only knows them as
+traits (`ServerTls`, `ClientTls`) that always give what counts now:
+
+- A service checks the certificate of the client for each request, with the present CAs,
+  lists and time, and not only when it connects.
+- A leader makes a new HTTP client whenever something has changed, or when the
+  certificate of an agent has ended that it has accepted. With the old one, all
+  connections are gone, so every agent has to show its certificate again.
+- Whom to trust (`ca.crt` with `crl.pem`) and the own certificate (with its key) are two
+  parts. If the files of one do not fit together, what was read before stays in use, and
+  the log says why as long as it is so. The first time, it says nothing, as somebody could
+  just be replacing them. An own certificate that is not valid yet does not replace one
+  that is.
+- An older list than the one in use is not taken over. What it lacks would be accepted
+  again.
+- If an error in the program ends all this, a service refuses everybody until it is started
+  again. Otherwise nobody would notice what is revoked from then on.
+
+The time comes from a `Clock`, so tests can let a certificate end while a connection is
+open.
+
+**Taking certificates back.** `certs revoke` writes a list, signed by the CA, which each
+machine has to get as `crl.pem`: nothing distributes it yet. There is one list for each CA,
+and the one with the highest number counts, whoever brings it. For a CA with a list, a
+certificate counts only if that list has an answer about it. A CA without one, for example
+one of a company, is accepted with a warning that nothing can be revoked. A list whose date
+is over still counts, also with a warning: it would help nobody if all agents stood still
+because of a forgotten file.
+
 **Making certificates.** `netanvil-cli certs` (crate `netanvil-certs`) keeps a CA on
 one machine. Every other machine makes its own key and sends a request, so that no
 key has to be copied. Only the public key and the addresses come from the request,
 and whoever signs it is shown both, and what the owner will be able to do. That
 follows from the kind, which has to be given then, and so does the time for which the
-certificate is valid. It can be shortened but not extended, because a certificate
-cannot be taken back. The CA of a try-out can only vouch for servers on its own
+certificate is valid. It can be shortened but not extended, because a lost key is not
+always noticed. The CA of a try-out can only vouch for servers on its own
 machine: its certificate has name constraints, and as they are critical, a client
 that does not know them has to refuse it. New files are for their owner only. The key
 of a CA is refused if others can read it.
+
+`certs renew` makes a new key each time, and leaves the present one in use until the
+certificate for the new one is there. The new key can be read by the same group as the old
+one.
 
 `init --ca` goes on with a CA from elsewhere. What that has signed before is of no use
 to a client, as it has no mark. `init --ca` refuses a CA that `init` has made, because

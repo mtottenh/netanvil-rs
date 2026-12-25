@@ -244,6 +244,7 @@ fn about_certificate(error: &rustls::Error) -> Option<&'static str> {
     Some(match error {
         Expired | ExpiredContext { .. } => "the certificate has ended",
         NotValidYet | NotValidYetContext { .. } => "the certificate is not valid yet",
+        Revoked => "the certificate has been revoked",
         UnknownIssuer | BadSignature => "the certificate comes from another CA",
         InvalidPurpose | InvalidPurposeContext { .. } => "the certificate is not for a client",
         _ => "the certificate is not valid",
@@ -435,7 +436,7 @@ mod tests {
         };
         let address = (Ipv4Addr::LOCALHOST, 1).into();
         Asked {
-            client: rules.client(address, Some(&ca.client(&[mark]).0)).into(),
+            client: rules.client(address, vec![ca.client(&[mark]).0]).into(),
             needed: Needed::new(Some(needed)),
             method: Method::PUT,
             path: "/tests/t-1/hold".into(),
@@ -789,7 +790,11 @@ mod tests {
                 "the certificate is not for a client",
             ),
             (
-                vec![CertificateError::BadEncoding, CertificateError::Revoked],
+                vec![CertificateError::Revoked],
+                "the certificate has been revoked",
+            ),
+            (
+                vec![CertificateError::BadEncoding],
                 "the certificate is not valid",
             ),
         ] {

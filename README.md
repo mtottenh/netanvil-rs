@@ -126,18 +126,19 @@ netanvil-cli certs sign 10.0.0.3.csr --as agent
 netanvil-cli certs sign leader1.csr --as leader --name leader1
 ```
 
-Copy each result back to the machine with its key, together with `ca.crt`, and put
-them in their places. This shows the fingerprint of the CA, which is the one that
-`certs init` has shown, and asks before the machine trusts it:
+Copy each result back to the machine with its key, together with `ca.crt` and
+`crl.pem`, and put them in their places. This shows the fingerprint of the CA, which is
+the one that `certs init` has shown, and asks before the machine trusts it:
 
 ```sh
-netanvil-cli certs install 10.0.0.2.crt ca.crt
+netanvil-cli certs install 10.0.0.2.crt ca.crt crl.pem
 ```
 
-The output of each command says how to go on, and netanvil-cli-certs(1) has the
-details. A certificate ends after a while, for example that of a leader after 90 days,
-and `netanvil-cli certs list` shows when. On the machine that needs the next one,
-`netanvil-cli certs renew leader` begins with the same steps again.
+The output of each command says how to go on. A certificate ends after a while, for
+example that of a leader after 90 days, and agents and leaders say in their logs when it
+is time for the next one: `netanvil-cli certs renew leader` begins with the same steps
+again. `certs revoke` takes one away before it ends. netanvil-cli-certs(1) has the
+details.
 
 | Kind | Who has it | What it is good for |
 |---|---|---|

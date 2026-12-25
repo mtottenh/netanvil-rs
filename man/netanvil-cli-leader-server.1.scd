@@ -108,8 +108,12 @@ for after a _?_, all others see _[hidden]_. The same goes for the errors of a te
 plugin, which can quote its code. Everybody who can see tests sees the path of a URL, so
 no secret belongs there.
 
-Everybody else is refused, also with a certificate of the same CA. The files are read
-at the start. Restart the daemon for new ones.
+Everybody else is refused, also with a certificate of the same CA.
+
+The daemon reads its files again every 10 seconds, also during a test, so a new
+certificate, CA or list of revoked certificates (_crl.pem_) needs no restart. Each
+request is checked against the present ones, and so is each agent. The daemon warns when
+it is time for its next certificate, see *RENEWAL* in *netanvil-cli-certs*(1).
 
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable
@@ -118,7 +122,8 @@ at the start. Restart the daemon for new ones.
 
 *--tls-ca* _PATH_, *--tls-cert* _PATH_, *--tls-key* _PATH_
 	CA, certificate and key (PEM) for the agents, if they have other names or
-	are somewhere else. It is an error if only some of the three are given.
+	are somewhere else. It is an error if only some of the three are given. The
+	list of revoked certificates is then _crl.pem_ beside the file of the CA.
 
 *--api-tls-ca* _PATH_, *--api-tls-cert* _PATH_, *--api-tls-key* _PATH_
 	The same for the API and the metrics.

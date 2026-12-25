@@ -1,0 +1,682 @@
+//! Certificates that change, end or are revoked while they are in use.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use common::*;
+use netanvil_certs::{Ca, ClientFiles, Clock, Lifetime, Notice, Scope, ServerFiles};
+use netanvil_serve::{ClientTls, Kind, Serial, ServerTls};
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, RevokedCertParams, SanType,
+};
+use rustls::pki_types::CertificateDer;
+use tracing::Level;
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// A cluster on one machine, whose clock stands still unless a test turns it.
+struct Cluster {
+    machine: Machine,
+    /// Seconds since the start.
+    passed: Arc<AtomicU64>,
+}
+
+impl Cluster {
+    fn new() -> Self {
+        Self::on(Machine::new(Scope::ThisMachine, Kind::ALL))
+    }
+
+    fn on(machine: Machine) -> Self {
+        Self {
+            machine,
+            passed: Arc::default(),
+        }
+    }
+
+    fn clock(&self) -> Clock {
+        let passed = self.passed.clone();
+        Clock::new(move || now() + Duration::from_secs(passed.load(Ordering::Relaxed)))
+    }
+
+    fn now(&self) -> SystemTime {
+        self.clock().now()
+    }
+
+    fn wait(&self, time: Duration) {
+        self.passed.fetch_add(time.as_secs(), Ordering::Relaxed);
+    }
+
+    fn wait_until(&self, time: SystemTime) {
+        self.wait(time.duration_since(self.now()).unwrap());
+    }
+
+    fn agent(&self) -> Arc<ServerFiles> {
+        let files = self.machine.dir.files(Kind::Agent);
+        files.server(Kind::Agent, self.clock()).unwrap()
+    }
+
+    fn leader(&self) -> Arc<ClientFiles> {
+        let files = self.machine.dir.files(Kind::Leader);
+        files
+            .client(Kind::Leader, Kind::Agent, self.clock())
+            .unwrap()
+    }
+
+    fn serial(&self, kind: Kind) -> Serial {
+        Serial::read(&self.machine.own(kind)).unwrap()
+    }
+
+    fn revoke(&self, serial: &Serial) {
+        let dir = &self.machine.dir;
+        let ca = dir.ca().unwrap();
+        dir.revoke(&ca, std::slice::from_ref(serial), self.now())
+            .unwrap();
+    }
+
+    /// Give this machine another certificate of this kind with another key.
+    fn renew(&self, kind: Kind) {
+        self.renew_for(kind, None);
+    }
+
+    fn renew_for(&self, kind: Kind, lifetime: Option<&str>) {
+        let dir = &self.machine.dir;
+        let lifetime = lifetime.map(|lifetime| lifetime.parse().unwrap());
+        let ca = dir.ca().unwrap();
+        dir.renew_here(&ca, kind, lifetime, self.now()).unwrap();
+    }
+
+    /// Give the agent and the leader certificates that this CA has signed for ever. Their
+    /// numbers are 1 and 2. `more` is what they show with them.
+    fn replace_certificates(&self, ca: &Certificate, ca_key: &KeyPair, more: &str) {
+        for (serial, kind, usage) in [
+            (1, Kind::Agent, ExtendedKeyUsagePurpose::ServerAuth),
+            (2, Kind::Leader, ExtendedKeyUsagePurpose::ClientAuth),
+        ] {
+            let mut own = CertificateParams::new(["localhost".into()]).unwrap();
+            let mark = format!("netanvil:{kind}:x").try_into().unwrap();
+            own.subject_alt_names.push(SanType::URI(mark));
+            own.extended_key_usages = vec![usage];
+            own.serial_number = Some(serial.into());
+            let key = KeyPair::generate().unwrap();
+            let own = own.signed_by(&key, ca, ca_key).unwrap();
+            let dir = &self.machine.dir;
+            fs::write(dir.certificate(kind), own.pem() + more).unwrap();
+            fs::write(dir.key(kind), key.serialize_pem()).unwrap();
+        }
+    }
+
+    /// Go on with another CA between the one that everybody trusts and the certificates.
+    fn with_ca_between(&self) -> (Certificate, KeyPair) {
+        let (root, root_key) = self.machine.stolen();
+        let mut between = CertificateParams::default();
+        between.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate().unwrap();
+        let between = between.signed_by(&key, &root, &root_key).unwrap();
+        self.replace_certificates(&between, &key, &between.pem());
+        (between, key)
+    }
+
+    fn crl(&self) -> PathBuf {
+        self.machine.dir.revoked()
+    }
+}
+
+/// What the agent sees of the client, and the client of the agent.
+fn talk(leader: &ClientFiles, agent: &ServerFiles) -> Result<Connected, String> {
+    connect(&leader.config(), &agent.config(), "localhost")
+}
+
+fn chain(connected: &Connected) -> Vec<CertificateDer<'static>> {
+    connected.server.peer_certificates().unwrap().to_vec()
+}
+
+/// All errors and warnings, one per line.
+fn problems(notices: &[Notice]) -> Vec<&str> {
+    let problems = notices.iter().filter(|notice| notice.level != Level::INFO);
+    problems.map(|notice| notice.text.as_str()).collect()
+}
+
+#[track_caller]
+fn assert_one(notices: &[Notice], level: Level, parts: &[&str]) {
+    let [notice] = notices else {
+        panic!("not one of {parts:?}: {notices:?}");
+    };
+    assert_eq!(notice.level, level, "{notice:?}");
+    for part in parts {
+        assert!(notice.text.contains(part), "{part:?}: {}", notice.text);
+    }
+}
+
+#[test]
+fn an_open_connection_ends_with_its_certificate() {
+    let cluster = Cluster::new();
+    let (agent, leader) = (cluster.agent(), cluster.leader());
+    let shown = chain(&talk(&leader, &agent).unwrap());
+    let end = cluster.now() + Lifetime::longest(Kind::Leader).as_duration();
+    assert_eq!(leader.until(), end);
+    cluster.wait_until(end);
+    assert_eq!(agent.check(&shown), Ok(()));
+    cluster.wait(Duration::from_secs(1));
+    let error = agent.check(&shown).unwrap_err();
+    assert!(
+        error.starts_with("your certificate was valid until"),
+        "{error}"
+    );
+    // Nor can it connect again.
+    let error = talk(&leader, &agent).err().unwrap();
+    assert!(
+        error.contains("server: ") && error.contains("expired"),
+        "{error}"
+    );
+    // Without any certificate, there is nothing to be good.
+    assert!(agent.check(&[]).is_err());
+}
+
+#[test]
+fn a_revoked_client_gets_nothing_any_more() {
+    let cluster = Cluster::new();
+    let agent = cluster.agent();
+    let [leader, metrics] = [Kind::Leader, Kind::Metrics].map(|kind| {
+        let files = cluster.machine.dir.files(kind);
+        files.client(kind, Kind::Agent, cluster.clock()).unwrap()
+    });
+    let [leader_chain, metrics_chain] =
+        [&leader, &metrics].map(|client| chain(&talk(client, &agent).unwrap()));
+    assert_eq!(agent.refresh(), []);
+
+    cluster.revoke(&cluster.serial(Kind::Leader));
+    // Until the agent looks at its files.
+    assert_eq!(agent.check(&leader_chain), Ok(()));
+    let notices = agent.refresh();
+    let expected = ["trusts what is in", "number 2, with 1 revoked certificate"];
+    assert_one(&notices, Level::INFO, &expected);
+    let error = agent.check(&leader_chain).unwrap_err();
+    assert_eq!(error, "your certificate has been revoked");
+    let error = talk(&leader, &agent).err().unwrap();
+    assert!(
+        error.starts_with("server: ") && error.contains("Revoked"),
+        "{error}"
+    );
+    // Nobody else is concerned.
+    assert_eq!(agent.check(&metrics_chain), Ok(()));
+    talk(&metrics, &agent).unwrap();
+}
+
+/// The same from the other side.
+#[test]
+fn a_leader_does_not_go_on_with_a_revoked_agent() {
+    let cluster = Cluster::new();
+    let (agent, leader) = (cluster.agent(), cluster.leader());
+    talk(&leader, &agent).unwrap();
+    let before = leader.config();
+    leader.refresh();
+    assert!(Arc::ptr_eq(&before, &leader.config()));
+
+    cluster.revoke(&cluster.serial(Kind::Agent));
+    leader.refresh();
+    // So the connections of before are not used any more.
+    assert!(!Arc::ptr_eq(&before, &leader.config()));
+    let error = talk(&leader, &agent).err().unwrap();
+    assert!(
+        error.starts_with("client: ") && error.contains("Revoked"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_leader_looks_again_when_the_certificate_of_an_agent_ends() {
+    let cluster = Cluster::new();
+    cluster.renew_for(Kind::Agent, Some("2d"));
+    let (agent, leader) = (cluster.agent(), cluster.leader());
+    let before = leader.config();
+    let expect_new = |is_new| {
+        assert_eq!(!Arc::ptr_eq(&before, &leader.config()), is_new);
+    };
+    talk(&leader, &agent).unwrap();
+    cluster.wait(DAY);
+    expect_new(false);
+    // Nobody has to look at any files for this.
+    cluster.wait(DAY);
+    expect_new(true);
+    cluster.wait(MINUTE);
+    let error = talk(&leader, &agent).err().unwrap();
+    assert!(
+        error.starts_with("client: ") && error.contains("expired"),
+        "{error}"
+    );
+    // It is not asked for another one again and again.
+    assert!(Arc::ptr_eq(&leader.config(), &leader.config()));
+}
+
+#[test]
+fn a_ca_that_is_not_trusted_any_more_vouches_for_nobody() {
+    let cluster = Cluster::new();
+    let agent = cluster.agent();
+    let shown = chain(&talk(&cluster.leader(), &agent).unwrap());
+    let other = Machine::new(Scope::ThisMachine, &[]);
+    for name in ["ca.crt", "crl.pem"] {
+        let from = other.dir.path().join(name);
+        fs::copy(from, cluster.machine.dir.path().join(name)).unwrap();
+    }
+    agent.refresh();
+    let error = agent.check(&shown).unwrap_err();
+    assert_eq!(
+        error,
+        "this service does not trust the CA of your certificate any more"
+    );
+}
+
+/// `webpki` does not look at the dates of a CA. Another program may have signed longer
+/// than that is valid.
+#[test]
+fn a_ca_that_ends_takes_its_certificates_along() {
+    let start = now() - 5 * 365 * DAY + 10 * DAY;
+    let machine = Machine::empty();
+    let ca = Ca::new(Scope::ThisMachine, start).unwrap();
+    machine
+        .dir
+        .init(&ca, &[Kind::Agent, Kind::Leader], now())
+        .unwrap();
+    let cluster = Cluster::on(machine);
+    let (ca, key) = cluster.machine.stolen();
+    cluster.replace_certificates(&ca, &key, "");
+    let (agent, leader) = (cluster.agent(), cluster.leader());
+    let shown = chain(&talk(&leader, &agent).unwrap());
+    let before = leader.config();
+    cluster.wait(10 * DAY - Duration::from_secs(1));
+    assert_eq!(agent.check(&shown), Ok(()));
+    assert!(Arc::ptr_eq(&before, &leader.config()));
+    cluster.wait(Duration::from_secs(1));
+    assert!(agent.check(&shown).is_err());
+    assert!(!Arc::ptr_eq(&before, &leader.config()));
+    let error = talk(&leader, &agent).err().unwrap();
+    assert!(error.starts_with("client: "), "{error}");
+}
+
+/// In a company, there often is another CA between the one that everybody trusts and the
+/// certificates. Each of the two can have a list.
+#[test]
+fn a_ca_between_vouches_for_others_unless_it_may_have_revoked_them() {
+    let cluster = Cluster::new();
+    let (between, key) = cluster.with_ca_between();
+    let of_root = fs::read_to_string(cluster.crl()).unwrap();
+    let [of_between, against_leader, against_agent] =
+        [None, Some(2), Some(1)].map(|revoked| list(&between, &key, (1, now()), revoked));
+    for (lists, refused_by) in [
+        (vec![&of_between], None),
+        (vec![&of_root, &of_between], None),
+        (vec![&against_leader], Some("server")),
+        (vec![&of_root, &against_leader], Some("server")),
+        (vec![&of_root, &against_agent], Some("client")),
+        // The one between may have revoked something, and nobody knows.
+        (vec![&of_root], Some("client")),
+    ] {
+        fs::remove_file(cluster.crl()).unwrap();
+        let (agent, leader) = (cluster.agent(), cluster.leader());
+        let shown = chain(&talk(&leader, &agent).unwrap());
+        assert_eq!(shown.len(), 2);
+        let lists: String = lists.into_iter().map(String::as_str).collect();
+        fs::write(cluster.crl(), &lists).unwrap();
+        agent.refresh();
+        leader.refresh();
+        let error = talk(&leader, &agent).err();
+        let by = error.as_ref().and_then(|error| error.split(':').next());
+        assert_eq!(by, refused_by, "{error:?} with {lists}");
+        // Nor can the leader go on with the connection that it has.
+        let is_good = agent.check(&shown).is_ok();
+        assert_eq!(is_good, error.is_none() || lists.contains(&against_agent));
+        assert!(agent.check(&shown[..1]).is_err());
+    }
+}
+
+#[test]
+fn a_renewed_certificate_is_used_without_a_restart() {
+    let cluster = Cluster::new();
+    let (agent, leader) = (cluster.agent(), cluster.leader());
+    let connected = talk(&leader, &agent).unwrap();
+    let agent_seen = |connected: &Connected| {
+        let seen = connected.client.peer_certificates().unwrap();
+        Serial::read(&seen[0]).unwrap()
+    };
+    let first = agent_seen(&connected);
+    assert_eq!(first, cluster.serial(Kind::Agent));
+
+    cluster.renew(Kind::Agent);
+    let second = cluster.serial(Kind::Agent);
+    assert_ne!(second, first);
+    let notices = agent.refresh();
+    // The list has a new date as well.
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert_eq!(problems(&notices), Vec::<&str>::new());
+    assert!(notices[1].text.contains(&second.to_string()), "{notices:?}");
+    // Whoever is connected notices nothing, and all others get the new one.
+    assert_eq!(agent.check(&chain(&connected)), Ok(()));
+    assert_eq!(agent_seen(&talk(&leader, &agent).unwrap()), second);
+
+    cluster.renew(Kind::Leader);
+    let before = leader.config();
+    leader.refresh();
+    assert!(!Arc::ptr_eq(&before, &leader.config()));
+    let shown = chain(&talk(&leader, &agent).unwrap());
+    let serial = Serial::read(&shown[0]).unwrap();
+    assert_eq!(serial, cluster.serial(Kind::Leader));
+}
+
+/// Files that do not fit together, or that nobody can read.
+#[test]
+fn what_cannot_be_used_changes_nothing_and_is_reported() {
+    let cluster = Cluster::new();
+    let other = Machine::new(Scope::ThisMachine, &[Kind::Agent]);
+    let dir = &cluster.machine.dir;
+    let agent = cluster.agent();
+    let config = agent.config();
+    for (path, content, what, reason) in [
+        (
+            dir.key(Kind::Agent),
+            fs::read_to_string(other.dir.key(Kind::Agent)).unwrap(),
+            "cannot use the new certificate",
+            "this is not the key of",
+        ),
+        (
+            dir.certificate(Kind::Agent),
+            "half".into(),
+            "cannot use the new certificate",
+            "no certificate in it",
+        ),
+        (
+            dir.trusted(),
+            "half".into(),
+            "cannot use the files that say whom to trust",
+            "no certificate in it",
+        ),
+        (
+            dir.revoked(),
+            "half".into(),
+            "cannot use the files that say whom to trust",
+            "no list of revoked certificates in it",
+        ),
+    ] {
+        let good = fs::read_to_string(&path).unwrap();
+        fs::write(&path, content).unwrap();
+        // Somebody may just be copying them.
+        assert_eq!(agent.refresh(), [], "{path:?}");
+        let expected = [what, "stays in use", path.to_str().unwrap(), reason];
+        assert_one(&agent.refresh(), Level::ERROR, &expected);
+        // Not every 10 seconds, but every day.
+        assert_eq!(agent.refresh(), []);
+        cluster.wait(DAY);
+        assert_one(&agent.refresh(), Level::ERROR, &expected);
+        assert!(Arc::ptr_eq(&config, &agent.config()));
+        fs::write(&path, good).unwrap();
+        assert_eq!(agent.refresh(), []);
+        assert!(Arc::ptr_eq(&config, &agent.config()));
+    }
+}
+
+#[test]
+fn a_mistake_in_one_file_does_not_keep_the_others_from_being_used() {
+    let cluster = Cluster::new();
+    let agent = cluster.agent();
+    let shown = chain(&talk(&cluster.leader(), &agent).unwrap());
+    fs::write(cluster.machine.dir.certificate(Kind::Agent), "half").unwrap();
+    cluster.revoke(&cluster.serial(Kind::Leader));
+    agent.refresh();
+    assert!(agent.check(&shown).unwrap_err().contains("revoked"));
+}
+
+fn numbers(path: &Path) -> usize {
+    let text = fs::read_to_string(path).unwrap();
+    text.matches("BEGIN X509 CRL").count()
+}
+
+/// `webpki` uses the first one of a CA, whichever that is.
+#[test]
+fn the_newest_list_of_a_ca_counts_in_any_order() {
+    let cluster = Cluster::new();
+    let first = fs::read_to_string(cluster.crl()).unwrap();
+    let shown = chain(&talk(&cluster.leader(), &cluster.agent()).unwrap());
+    cluster.revoke(&cluster.serial(Kind::Leader));
+    let second = fs::read_to_string(cluster.crl()).unwrap();
+    assert_eq!(numbers(&cluster.crl()), 1);
+    for lists in [[&first, &second], [&second, &first]] {
+        fs::write(cluster.crl(), lists.map(String::as_str).concat()).unwrap();
+        assert!(cluster.agent().check(&shown).is_err());
+    }
+    fs::write(cluster.crl(), &first).unwrap();
+    assert_eq!(cluster.agent().check(&shown), Ok(()));
+
+    // Another program may give the same number to all of its lists.
+    cluster.wait(DAY);
+    let (ca, key) = cluster.machine.stolen();
+    cluster.replace_certificates(&ca, &key, "");
+    let [older, newer] = [(DAY, None), (Duration::ZERO, Some(2))]
+        .map(|(ago, revoked)| list(&ca, &key, (7, cluster.now() - ago), revoked));
+    for lists in [[&older, &newer], [&newer, &older]] {
+        fs::write(cluster.crl(), &older).unwrap();
+        let agent = cluster.agent();
+        let shown = chain(&talk(&cluster.leader(), &agent).unwrap());
+        fs::write(cluster.crl(), lists.map(String::as_str).concat()).unwrap();
+        agent.refresh();
+        assert!(agent.check(&shown).unwrap_err().contains("revoked"));
+    }
+}
+
+/// Somebody could copy an old file by mistake, or delete it.
+#[test]
+fn a_service_does_not_go_back_to_an_older_list() {
+    let cluster = Cluster::new();
+    let agent = cluster.agent();
+    let first = fs::read_to_string(cluster.crl()).unwrap();
+    let shown = chain(&talk(&cluster.leader(), &agent).unwrap());
+    cluster.revoke(&cluster.serial(Kind::Leader));
+    agent.refresh();
+    let refused = || agent.check(&shown).unwrap_err().contains("revoked");
+    assert!(refused());
+
+    for missing in [false, true] {
+        match missing {
+            true => fs::remove_file(cluster.crl()).unwrap(),
+            false => fs::write(cluster.crl(), &first).unwrap(),
+        }
+        let notices = agent.refresh();
+        assert!(refused());
+        let problems = problems(&notices);
+        // This is one problem, also if it was there in another way before.
+        let is_new = !missing;
+        assert_eq!(problems.len(), usize::from(is_new), "{notices:?}");
+        if is_new {
+            let expected = "older than the one in use, or missing";
+            assert!(problems[0].contains(expected), "{problems:?}");
+        }
+        assert_eq!(agent.refresh(), []);
+        cluster.wait(DAY);
+        assert_eq!(agent.refresh().len(), 1);
+    }
+}
+
+#[test]
+fn a_ca_without_a_list_warns_that_nothing_is_revoked() {
+    let cluster = Cluster::new();
+    let list = fs::read(cluster.crl()).unwrap();
+    fs::remove_file(cluster.crl()).unwrap();
+    let agent = cluster.agent();
+    talk(&cluster.leader(), &agent).unwrap();
+    let expected = ["there is no list of the CA", "still accepted"];
+    assert_one(&agent.refresh(), Level::WARN, &expected);
+    cluster.wait(2 * DAY);
+    assert_eq!(agent.refresh(), []);
+    fs::write(cluster.crl(), list).unwrap();
+    assert_eq!(problems(&agent.refresh()), Vec::<&str>::new());
+}
+
+/// A list with the name of this CA that revokes this certificate or none.
+fn list(
+    ca: &Certificate,
+    key: &KeyPair,
+    (number, issued): (u64, SystemTime),
+    revoked: Option<u64>,
+) -> String {
+    let revoked = revoked.map(|serial| RevokedCertParams {
+        serial_number: serial.into(),
+        revocation_time: now().into(),
+        reason_code: None,
+        invalidity_date: None,
+    });
+    let list = CertificateRevocationListParams {
+        this_update: issued.into(),
+        next_update: (issued + DAY).into(),
+        crl_number: number.into(),
+        issuing_distribution_point: None,
+        revoked_certs: revoked.into_iter().collect(),
+        key_identifier_method: ca.params().key_identifier_method.clone(),
+    };
+    list.signed_by(ca, key).unwrap().pem().unwrap()
+}
+
+/// A list that has the name of the CA, but this one has not signed it.
+fn forged(cluster: &Cluster, number: u64) -> String {
+    let (ca, _) = cluster.machine.stolen();
+    list(&ca, &KeyPair::generate().unwrap(), (number, now()), None)
+}
+
+#[test]
+fn a_forged_list_is_not_used() {
+    let cluster = Cluster::new();
+    let agent = cluster.agent();
+    let forged = forged(&cluster, 99);
+    let good = fs::read_to_string(cluster.crl()).unwrap();
+    for content in [forged.clone(), good.clone() + &forged, forged + &good] {
+        fs::write(cluster.crl(), content).unwrap();
+        agent.refresh();
+        let expected = ["same name has signed, but with another key"];
+        cluster.wait(DAY);
+        assert_one(&agent.refresh(), Level::ERROR, &expected);
+        let files = cluster.machine.dir.files(Kind::Agent);
+        assert!(files.server(Kind::Agent, cluster.clock()).is_err());
+    }
+}
+
+/// The days are those of the manual.
+#[test]
+fn it_is_time_for_the_next_certificate_in_the_last_third_of_a_life() {
+    for (kind, days) in [
+        (Kind::Agent, 30),
+        (Kind::Server, 30),
+        (Kind::Leader, 30),
+        (Kind::Metrics, 10),
+    ] {
+        let cluster = Cluster::new();
+        let files = cluster.machine.dir.files(kind);
+        let refresh: Box<dyn Fn() -> Vec<Notice>> = match kind {
+            Kind::Agent | Kind::Server => {
+                let files = files.server(kind, cluster.clock()).unwrap();
+                Box::new(move || files.refresh())
+            }
+            _ => {
+                let files = files.client(kind, Kind::Agent, cluster.clock()).unwrap();
+                Box::new(move || files.refresh())
+            }
+        };
+        // Lists get old as well.
+        let refresh = || {
+            let mut notices = refresh();
+            notices.retain(|notice| !notice.text.starts_with("the list of the CA"));
+            notices
+        };
+        let end = cluster.now() + Lifetime::longest(kind).as_duration();
+        // It begins 5 minutes early.
+        cluster.wait_until(end - days * DAY - 5 * MINUTE);
+        assert_eq!(refresh(), [], "{kind}");
+        cluster.wait(5 * MINUTE);
+        let renew = format!("certs renew {kind}");
+        let expected = ["is only valid until", renew.as_str()];
+        assert_one(&refresh(), Level::WARN, &expected);
+        assert_eq!(refresh(), []);
+        cluster.wait(DAY - MINUTE);
+        assert_eq!(refresh(), []);
+        cluster.wait(MINUTE);
+        assert_one(&refresh(), Level::WARN, &expected);
+        cluster.wait_until(end);
+        let ended = ["nobody accepts it any more", renew.as_str()];
+        assert_one(&refresh(), Level::ERROR, &ended);
+        cluster.renew(kind);
+        assert_eq!(problems(&refresh()), Vec::<&str>::new());
+    }
+}
+
+/// A cluster in which nobody revokes anything must not stop.
+#[test]
+fn an_old_list_is_a_warning_and_nothing_else() {
+    let cluster = Cluster::new();
+    let old = fs::read(cluster.crl()).unwrap();
+    cluster.wait(360 * DAY);
+    cluster.renew(Kind::Agent);
+    cluster.renew(Kind::Leader);
+    // Nobody has copied the new one.
+    fs::write(cluster.crl(), old).unwrap();
+    let (agent, leader) = (cluster.agent(), cluster.leader());
+    assert_eq!(agent.refresh(), []);
+    cluster.wait(5 * DAY);
+    let expected = ["the list of the CA", "was to be replaced by"];
+    assert_one(&agent.refresh(), Level::WARN, &expected);
+    talk(&leader, &agent).unwrap();
+    assert_eq!(agent.refresh(), []);
+}
+
+/// Somebody has to look at the files, or whatever is revoked later would be accepted.
+#[test]
+fn nobody_goes_on_with_files_that_nobody_looks_at_any_more() {
+    let cluster = Cluster::new();
+    let fails = Arc::new(AtomicBool::new(false));
+    let clock = {
+        let (fails, clock) = (fails.clone(), cluster.clock());
+        Clock::new(move || match fails.load(Ordering::Relaxed) {
+            true => panic!("expected"),
+            false => clock.now(),
+        })
+    };
+    let files = cluster.machine.dir.files(Kind::Agent);
+    let agent = files.server(Kind::Agent, clock).unwrap();
+    let client = [cluster.machine.own(Kind::Leader)];
+    assert_eq!(agent.check(&client), Ok(()));
+
+    fails.store(true, Ordering::Relaxed);
+    let look = {
+        let agent = agent.clone();
+        std::thread::spawn(move || agent.refresh())
+    };
+    look.join().unwrap_err();
+    fails.store(false, Ordering::Relaxed);
+    let error = agent.check(&client).unwrap_err();
+    assert!(error.starts_with("this agent cannot look"), "{error}");
+    assert!(error.ends_with("has to be started again"), "{error}");
+}
+
+#[test]
+fn nobody_starts_with_a_revoked_certificate() {
+    let cluster = Cluster::new();
+    let running = cluster.agent();
+    cluster.revoke(&cluster.serial(Kind::Agent));
+    let files = cluster.machine.dir.files(Kind::Agent);
+    let error = files.server(Kind::Agent, cluster.clock()).err().unwrap();
+    let error = error.to_string();
+    for part in ["agent.crt", "has been revoked", "certs renew agent"] {
+        assert!(error.contains(part), "{error}");
+    }
+    // One that runs goes on, as others refuse it. It says so, and uses the new list.
+    let notices = running.refresh();
+    let expected = ["agent.crt has been revoked", "certs renew agent"];
+    let errors: Vec<_> = notices
+        .into_iter()
+        .filter(|n| n.level == Level::ERROR)
+        .collect();
+    assert_one(&errors, Level::ERROR, &expected);
+    cluster.renew(Kind::Agent);
+    assert_eq!(problems(&running.refresh()), Vec::<&str>::new());
+}

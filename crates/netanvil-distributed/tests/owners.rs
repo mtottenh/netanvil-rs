@@ -13,7 +13,7 @@ use netanvil_distributed::{
     CancelResult, EnqueueError, LeaderMetricsState, NotSent, QueueConfig, ResultStore, TestId,
     TestQueue, TestSpec, TestStatus,
 };
-use netanvil_serve::{Audit, Caller, Kind, Permission, Port, Service, Who};
+use netanvil_serve::{Audit, Caller, ClientTls, Kind, Permission, Port, Service, Who};
 use netanvil_test_servers::recording;
 use netanvil_types::spec::HIDDEN;
 use netanvil_types::{PluginConfig, PluginType};
@@ -52,7 +52,7 @@ fn caller(kind: Kind, name: &str) -> Caller {
 fn run(queue: &TestQueue, agent: &str) {
     let config = QueueConfig {
         workers: vec![agent.into()],
-        credentials: machine().client(Kind::Leader, Kind::Agent),
+        tls: machine().client(Kind::Leader, Kind::Agent),
         external_metrics: None,
         agents: Arc::default(),
         leader_metrics: LeaderMetricsState::new(),
@@ -416,9 +416,9 @@ struct Client {
 
 impl Client {
     fn new(kind: Kind, name: &str) -> Self {
-        let (credentials, caller) = machine().somebody(Port::LeaderServer, kind, name);
+        let (tls, caller) = machine().somebody(Port::LeaderServer, kind, name);
         let http = reqwest::Client::builder()
-            .use_preconfigured_tls((*credentials.tls).clone())
+            .use_preconfigured_tls((*tls.config()).clone())
             .no_proxy();
         Self {
             http: http.build().unwrap(),

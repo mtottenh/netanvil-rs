@@ -17,7 +17,7 @@ use crate::access::{Client, Rules};
 use crate::answer::Refused;
 use crate::audit::{is_recorded, Asked};
 use crate::limits::{Limits, Place};
-use crate::{Audit, Permission};
+use crate::{Audit, Permission, ServerTls};
 
 /// Largest accepted body. A test can contain a plugin.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -48,6 +48,8 @@ impl Peer {
 
 pub(crate) struct Guard {
     pub rules: Rules,
+    /// Knows whose certificates are good.
+    pub tls: Arc<dyn ServerTls>,
     /// Host names of web sites whose pages may use the service.
     pub allowed_hosts: Vec<String>,
     pub limits: Limits,
@@ -138,18 +140,23 @@ fn is_json(headers: &HeaderMap) -> bool {
     types.next().is_none() && essence.eq_ignore_ascii_case("application/json")
 }
 
-/// First of all: whether a request comes from where it seems to come from, and
-/// whether there is room for its connection.
+/// First of all: whether the certificate of the client is still good, whether the
+/// request comes from where it seems to come from, and whether there is room for its
+/// connection.
 pub(crate) async fn admit(
     State(guard): State<Arc<Guard>>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    if let Err(e) = guard.check_browser(&request) {
-        return match client(&request) {
-            Ok(client) => guard.refuse(&Asked::new(client, None, &mut request).await, e),
-            Err(_) => refuse(e),
-        };
+    let client = match client(&request) {
+        Ok(client) => client,
+        Err(e) => return refuse(e),
+    };
+    // The connection can be older than the last change of what the service trusts.
+    let is_good = guard.tls.check(&client.certificates);
+    let is_good = is_good.map_err(|why| Refused::new(StatusCode::FORBIDDEN, why));
+    if let Err(e) = is_good.and_then(|()| guard.check_browser(&request)) {
+        return guard.refuse(&Asked::new(client, None, &mut request).await, e);
     }
     let peer = request.extensions().get::<Peer>();
     if peer.is_some_and(|peer| !peer.has_room(&guard.limits)) {

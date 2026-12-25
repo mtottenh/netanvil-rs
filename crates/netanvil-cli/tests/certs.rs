@@ -6,17 +6,20 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, SystemTime};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use clients::https;
 use netanvil_certs::{Ca, Files, Places, Scope};
-use netanvil_serve::Kind;
+use netanvil_serve::{Kind, Serial};
 use netanvil_test_servers::recording::{self, Recording};
+use reqwest::tls::TlsInfo;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_netanvil-cli");
 
@@ -139,6 +142,7 @@ impl Drop for Running {
 struct Service {
     _process: Running,
     port: String,
+    log: Arc<Mutex<String>>,
 }
 
 impl Service {
@@ -148,8 +152,9 @@ impl Service {
         let mut process = Running(process.unwrap());
         let log = BufReader::new(process.0.stderr.take().unwrap());
         let (send, port) = mpsc::channel();
+        let said = Arc::new(Mutex::new(String::new()));
+        let so_far = said.clone();
         std::thread::spawn(move || {
-            let mut said = String::new();
             // To the end, or the agent could not write any more.
             for line in log.lines().map_while(Result::ok) {
                 if let (true, Some((_, addr))) =
@@ -159,15 +164,21 @@ impl Service {
                     let port = addr.rsplit(':').next().unwrap();
                     let _ = send.send(Ok(port.to_owned()));
                 }
-                said += &(line + "\n");
+                *said.lock().unwrap() += &(line + "\n");
             }
-            let _ = send.send(Err(said));
+            let _ = send.send(Err(said.lock().unwrap().clone()));
         });
         let port = port.recv_timeout(Duration::from_secs(60));
         Self {
             _process: process,
             port: port.expect("the service says nothing").unwrap(),
+            log: so_far,
         }
+    }
+
+    /// Whether this is in its log by now.
+    fn has_said(&self, expected: &str) -> bool {
+        self.log.lock().unwrap().contains(expected)
     }
 }
 
@@ -255,8 +266,11 @@ fn a_try_out_works_as_it_says() {
         let line = format!("  {kind:<8}  localhost  until ");
         assert_eq!(list.matches(&line).count(), 2, "{list}");
     }
-    assert_eq!(list.matches("Trusted CA, until ").count(), 1, "{list}");
-    assert_eq!(list.lines().count(), 11, "{list}");
+    let trusted = "Trusted CA, until ";
+    assert_eq!(list.matches(trusted).count(), 1, "{list}");
+    let revoked = "  Its list is number 1, with 0 revoked certificates\n";
+    assert_eq!(list.matches(revoked).count(), 1, "{list}");
+    assert_eq!(list.lines().count(), 12, "{list}");
 }
 
 /// The commands below a heading of README.md, up to the next one.
@@ -376,8 +390,10 @@ fn a_cluster_comes_about_as_the_readme_says() {
         run(&admin, &(with(sign, &[(shown, name)]) + " --yes"));
         let certificate = format!("{name}.crt");
         fs::copy(admin.path(&certificate), machine.path(&certificate)).unwrap();
-        let ca = admin.path(".config/netanvil/ca.crt");
-        fs::copy(ca, machine.path("ca.crt")).unwrap();
+        for name in ["ca.crt", "crl.pem"] {
+            let from = admin.path(".config/netanvil").join(name);
+            fs::copy(from, machine.path(name)).unwrap();
+        }
         run(&machine, &(with(install, &[("10.0.0.2", name)]) + " --yes"));
         machine
     });
@@ -429,7 +445,7 @@ fn a_cluster_works_with_signed_requests() {
          netanvil-cli certs sign NAME.csr --as server --name NAME --certs cluster\n\
          netanvil-cli certs sign NAME.csr --as leader --name NAME --certs cluster\n\
          netanvil-cli certs sign NAME.csr --as operator --name NAME --certs cluster\n\
-         netanvil-cli certs install NAME.crt ca.crt"
+         netanvil-cli certs install NAME.crt ca.crt crl.pem"
     );
     let ca = said.lines().find(|line| line.contains("sha256:"));
     let ca = ca.unwrap().trim();
@@ -471,7 +487,9 @@ fn a_cluster_works_with_signed_requests() {
             admin.path(&format!("{name}.crt")),
             machine.path(&format!("{name}.crt")),
         );
-        carry(admin.path("cluster/ca.crt"), machine.path("ca.crt"));
+        for name in ["ca.crt", "crl.pem"] {
+            carry(admin.path("cluster").join(name), machine.path(name));
+        }
         let (code, stdout, stderr) = finish(&mut machine.shell(&(install + " --yes")));
         assert_eq!(code, 0, "{stderr}");
         assert!(
@@ -485,41 +503,67 @@ fn a_cluster_works_with_signed_requests() {
     }
     let list = admin.succeed("list --certs cluster");
     let lines: Vec<_> = list.lines().collect();
-    assert_eq!(lines.len(), 4, "{list}");
+    assert_eq!(lines.len(), 5, "{list}");
     assert!(lines[0].contains(ca), "{list}");
+    // One for each that was signed since the first.
+    let revoked = "  Its list is number 3, with 0 revoked certificates";
+    assert_eq!(lines[1], revoked, "{list}");
     assert!(
-        lines[2].starts_with("  agent   agent.example  until "),
+        lines[3].starts_with("  agent   agent.example  until "),
         "{list}"
     );
-    assert!(lines[2].ends_with("  agent.example, localhost"), "{list}");
+    assert!(lines[3].ends_with("  agent.example, localhost"), "{list}");
     assert!(
-        lines[3].starts_with("  leader  leader1        until "),
+        lines[4].starts_with("  leader  leader1        until "),
         "{list}"
     );
 
-    // Before it ends, the leader gets another one in the same way.
-    carry(admin.path("leader1.csr"), admin.path("leader1-2.csr"));
-    let sign = "sign leader1-2.csr --as leader --name leader1 --yes --certs cluster";
-    let (code, _, stderr) = admin.certs(sign);
-    assert_eq!(code, 0, "{stderr}");
-    assert!(
-        stderr.contains("The leader leader1 already has:"),
-        "{stderr}"
-    );
-    assert!(stderr.contains("for the same key"), "{stderr}");
-    let [new, used, old] = ["leader1-2.crt", "certs/leader.crt", "certs/leader.crt.old"]
-        .map(|name| leader_machine.path(name));
-    let last = fs::read(&used).unwrap();
-    carry(admin.path("leader1-2.crt"), new.clone());
-    // The machine knows the CA by now, so there is nothing to ask.
-    leader_machine.succeed("install leader1-2.crt --certs certs");
-    assert_eq!(fs::read(&used).unwrap(), fs::read(new).unwrap());
-    assert_eq!(fs::read(old).unwrap(), last);
-
+    // Before they end, both get another one in the same way, while the agent runs.
     let running = agent(&agent_machine, "--certs certs");
     let target = recording::http();
-    let (code, stderr) = leader(&leader_machine, "--certs certs", &running, &target);
-    assert_eq!(code, 0, "{stderr}");
+    for (machine, kind, name) in [
+        (&agent_machine, "agent", "agent.example"),
+        (&leader_machine, "leader", "leader1"),
+    ] {
+        let [key, certificate] =
+            ["key", "crt"].map(|ending| machine.path(&format!("certs/{kind}.{ending}")));
+        let read = |path: &Path| fs::read(path).unwrap();
+        let before = [read(&key), read(&certificate)];
+        let said = machine.succeed(&format!("renew {kind} --certs certs"));
+        let [sign, install] = commands(&said)[..] else {
+            panic!("{said}");
+        };
+        // That machine still has the files of the last time.
+        let copy = sign.split_whitespace().nth(3).unwrap();
+        assert!(copy.starts_with(&format!("{name}-20")), "{sign}");
+        carry(
+            machine.path(&format!("certs/{kind}.new.csr")),
+            admin.path(copy),
+        );
+        let sign = format!("{sign} --yes --certs cluster");
+        let (code, _, stderr) = finish(&mut admin.shell(&sign));
+        assert_eq!(code, 0, "{stderr}");
+        let known = format!("The {kind} {name} already has:");
+        assert!(stderr.contains(&known), "{stderr}");
+        assert!(!stderr.contains("the same key"), "{stderr}");
+        assert_eq!([read(&key), read(&certificate)], before);
+
+        let copy = copy.replace(".csr", ".crt");
+        carry(admin.path(&copy), machine.path(&copy));
+        for name in ["ca.crt", "crl.pem"] {
+            carry(admin.path("cluster").join(name), machine.path(name));
+        }
+        // The machine knows the CA by now, so there is nothing to ask.
+        let (code, _, stderr) = finish(&mut machine.shell(install));
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(read(&certificate), read(&machine.path(&copy)));
+        assert_ne!(read(&key), before[0]);
+        let old = [&key, &certificate]
+            .map(|path| read(&PathBuf::from(format!("{}.old", path.display()))));
+        assert_eq!(old, before);
+        let (code, stderr) = leader(&leader_machine, "--certs certs", &running, &target);
+        assert_eq!(code, 0, "{stderr}");
+    }
     assert!(!target.requests().is_empty());
 }
 
@@ -529,6 +573,263 @@ fn old_certificates(user: &User, dir: &str) {
     let script = format!("{}{script}", env!("CARGO_MANIFEST_DIR"));
     let made = Command::new(script).arg(user.path(dir)).output().unwrap();
     assert!(made.status.success(), "{made:?}");
+}
+
+/// Try something again until it is so, as what runs only looks at its files now and then.
+fn soon(what: &str, mut is_so: impl FnMut() -> bool) {
+    // Much longer than it takes.
+    let end = Instant::now() + Duration::from_secs(120);
+    while !is_so() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Neither for the agent that was running, nor for the next one.
+#[test]
+fn a_revoked_leader_is_refused_by_each_agent_that_has_the_list() {
+    let user = User::new();
+    user.succeed("init --cluster --certs cluster");
+    for (kind, address, name) in [("agent", "localhost", "a"), ("leader", "", "lost")] {
+        user.succeed(&format!("request {address} --as {kind} --certs {kind}"));
+        user.succeed(&format!(
+            "sign {kind}/{kind}.csr --as {kind} --name {name} --yes --certs cluster"
+        ));
+        fs::rename(
+            user.path(&format!("{kind}/{kind}.crt")),
+            user.path("new.crt"),
+        )
+        .unwrap();
+        user.succeed(&format!(
+            "install new.crt cluster/ca.crt cluster/crl.pem --yes --certs {kind}"
+        ));
+    }
+    let running = agent(&user, "--certs agent");
+    let target = recording::http();
+    let run = |agent: &Service| leader(&user, "--certs leader", agent, &target);
+    let (code, stderr) = run(&running);
+    assert_eq!(code, 0, "{stderr}");
+
+    let said = user.succeed("revoke lost --yes --certs cluster");
+    assert!(said.contains("Whoever does not have it yet"), "{said}");
+    assert!(
+        said.contains("Each leader gives it to its agents"),
+        "{said}"
+    );
+    assert_eq!(commands(&said), ["netanvil-cli certs install crl.pem"]);
+    let list = user.succeed("list --certs cluster");
+    assert!(list.contains("  leader  lost  revoked 20"), "{list}");
+    assert!(list.contains("  agent   a     until 20"), "{list}");
+    let installed = user.succeed("install cluster/crl.pem --certs agent");
+    assert!(installed.contains("in a few seconds"), "{installed}");
+    let reason = "the certificate of this leader has been revoked: for the next one, on its \
+                  machine: netanvil-cli certs renew leader";
+    soon("the agent goes on with this leader", || {
+        let (code, stderr) = run(&running);
+        assert!(code == 0 || stderr.contains(reason), "{stderr}");
+        code != 0
+    });
+    let before = target.requests().len();
+    let (code, stderr) = run(&agent(&user, "--certs agent"));
+    assert!(code == 1 && stderr.contains(reason), "{code}: {stderr}");
+    assert_eq!(target.requests().len(), before);
+
+    // The machine gets another one, and the next of these agents never knew the old one.
+    user.succeed("renew leader --certs leader");
+    user.succeed("sign leader/leader.new.csr --as leader --name found --yes --certs cluster");
+    let install = "install leader/leader.new.crt cluster/crl.pem --certs leader";
+    user.succeed(install);
+    let (code, stderr) = run(&running);
+    assert_eq!(code, 0, "{stderr}");
+}
+
+/// The administrator only has to reach the machine of one leader. Then each agent knows
+/// it, and everybody can see that somebody has used the lost certificate.
+#[test]
+fn the_next_leader_tells_agents_what_has_been_revoked() {
+    let user = User::new();
+    user.succeed("init --cluster --certs cluster");
+    let get = |kind: &str, address: &str, name: &str| {
+        user.succeed(&format!("request {address} --as {kind} --certs {name}"));
+        user.succeed(&format!(
+            "sign {name}/{kind}.csr --as {kind} --name {name} --yes --certs cluster"
+        ));
+        let signed = user.path(&format!("{name}.crt"));
+        fs::rename(user.path(&format!("{name}/{kind}.crt")), signed).unwrap();
+        user.succeed(&format!(
+            "install {name}.crt cluster/ca.crt cluster/crl.pem --yes --certs {name}"
+        ));
+    };
+    get("agent", "localhost", "a");
+    get("leader", "", "lost");
+    get("leader", "", "good");
+    let agent = agent(&user, "--certs a");
+    let target = recording::http();
+    let run = |name: &str| leader(&user, &format!("--certs {name}"), &agent, &target);
+    let (code, stderr) = run("lost");
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!stderr.contains("last used"), "{stderr}");
+
+    user.succeed("revoke lost --yes --certs cluster");
+    let list = fs::read(user.path("cluster/crl.pem")).unwrap();
+    assert_ne!(fs::read(user.path("a/crl.pem")).unwrap(), list);
+    user.succeed("install cluster/crl.pem --certs good");
+    let (code, stderr) = run("good");
+    assert_eq!(code, 0, "{stderr}");
+    let serial = fs::read(user.path("lost/leader.crt")).unwrap();
+    let serial = Serial::read(&CertificateDer::from_pem_slice(&serial).unwrap()).unwrap();
+    let mut lines = stderr.lines().filter(|line| line.contains("last used at"));
+    let line = lines.next().unwrap_or_else(|| panic!("{stderr}"));
+    let who = format!("by leader \"lost\" (serial {serial}) from 127.0.0.1, test ");
+    assert!(line.contains(&who) && line.contains(" INFO "), "{line}");
+    assert_eq!(lines.next(), None, "{stderr}");
+    assert!(stderr.contains("has got the list of revoked"), "{stderr}");
+    assert_eq!(fs::read(user.path("a/crl.pem")).unwrap(), list);
+
+    let (code, stderr) = run("lost");
+    let reason = "the certificate of this leader has been revoked";
+    assert!(code == 1 && stderr.contains(reason), "{code}: {stderr}");
+}
+
+/// Whatever it was told to use itself: a plugin could use the others somewhere else.
+#[test]
+fn an_agent_looks_for_other_keys_in_the_usual_places() {
+    let [admin, machine] = [User::new(), User::new()];
+    admin.succeed("init --cluster --certs cluster");
+    admin.succeed("request --as leader --certs cluster");
+    admin.succeed("sign cluster/leader.csr --as leader --name a --yes --certs cluster");
+    let said = machine.succeed("request localhost --certs own");
+    follow(&said, &machine, &admin, "cluster", "");
+    let agent = agent(&machine, "--certs own");
+    let target = recording::http();
+    let plugin = format!(
+        "function generate() return {{ method = 'GET', url = 'http://{}/' }} end",
+        target.addr
+    );
+    fs::write(admin.path("plugin.lua"), plugin).unwrap();
+    let run = || {
+        leader(
+            &admin,
+            "--certs cluster --plugin plugin.lua",
+            &agent,
+            &target,
+        )
+    };
+    let (code, stderr) = run();
+    assert_eq!(code, 0, "{stderr}");
+    for name in [
+        ".config/netanvil/operator.key",
+        ".config/netanvil/old/ca.key",
+    ] {
+        let key = machine.path(name);
+        fs::create_dir_all(key.parent().unwrap()).unwrap();
+        fs::write(&key, "-----BEGIN PRIVATE KEY-----\n").unwrap();
+        let before = target.requests().len();
+        let (code, stderr) = run();
+        assert!(code == 2 && stderr.contains(name), "{code}: {stderr}");
+        assert_eq!(target.requests().len(), before);
+        fs::remove_file(&key).unwrap();
+        let (code, stderr) = run();
+        assert_eq!(code, 0, "{stderr}");
+    }
+}
+
+/// Where the CA is, everything happens at once.
+#[test]
+fn a_try_out_is_renewed_and_revoked_in_one_step() {
+    let user = User::new();
+    user.succeed("init");
+    let dir = user.path(".config/netanvil");
+    let running = agent(&user, "");
+    let target = recording::http();
+    let serial = |kind: &str| {
+        let pem = fs::read(dir.join(format!("{kind}.crt"))).unwrap();
+        Serial::read(&CertificateDer::from_pem_slice(&pem).unwrap()).unwrap()
+    };
+    let before = ["agent", "leader"].map(serial);
+    let ca = fs::read(dir.join("ca.crt")).unwrap();
+    let said = user.succeed("renew leader agent ca --certs .config/netanvil");
+    assert!(said.contains("Its key is the same"), "{said}");
+    assert!(
+        said.contains("Certificate for the agent localhost"),
+        "{said}"
+    );
+    assert!(!said.contains("when the CA ends"), "{said}");
+    let after = ["agent", "leader"].map(serial);
+    assert!(before[0] != after[0] && before[1] != after[1]);
+    assert_ne!(fs::read(dir.join("ca.crt")).unwrap(), ca);
+    let shown = || {
+        let client = https(&Files {
+            trusted: dir.join("ca.crt"),
+            certificate: dir.join("leader.crt"),
+            key: dir.join("leader.key"),
+        });
+        let url = format!("https://localhost:{}/info", running.port);
+        let answer = client.get(url).send().unwrap();
+        assert_eq!(answer.status().as_u16(), 200);
+        let info = answer.extensions().get::<TlsInfo>().unwrap();
+        Serial::read(info.peer_certificate().unwrap()).unwrap()
+    };
+    soon("the agent shows its old certificate", || {
+        shown() == after[0]
+    });
+
+    // Each of them has the same name here, and all have to go.
+    let said = user.succeed("list");
+    let in_use = said.lines().filter(|line| line.contains("  until "));
+    // Four are here, and two more were renewed.
+    assert_eq!(in_use.count(), 4 + 6, "{said}");
+    assert!(!said.contains("For new ones"), "{said}");
+    user.succeed("revoke localhost --yes");
+    let said = user.succeed("list");
+    assert_eq!(said.matches("  revoked 20").count(), 4 + 6, "{said}");
+    let advice = "For new ones: netanvil-cli certs renew agent server leader operator\n";
+    assert!(said.contains(advice), "{said}");
+    let (code, stderr) = leader(&user, "", &running, &target);
+    assert!(
+        code == 2 && stderr.contains("it has been revoked"),
+        "{stderr}"
+    );
+}
+
+/// Nobody should find that out from a test that fails.
+#[test]
+fn a_leader_and_an_agent_say_when_it_is_time_for_the_next_certificate() {
+    let user = User::new();
+    let days = |days: u64| Duration::from_secs(days * 24 * 60 * 60);
+    let now = SystemTime::now();
+    // They are valid for 365 and for 90 days.
+    let [first, second] = [now - days(350), now - days(75)];
+    let ca = Ca::new(Scope::ThisMachine, first).unwrap();
+    for (kind, since) in [(Kind::Agent, first), (Kind::Leader, second)] {
+        let places = Places::new(Some(user.path(kind.as_str()))).unwrap();
+        let dir = places.for_new_files().unwrap();
+        dir.init(&ca, &[kind], since).unwrap();
+    }
+    let target = recording::http();
+    let agent = agent(&user, "--certs agent");
+    let own = "the certificate in agent/agent.crt is only valid until ";
+    soon("the agent says nothing", || agent.has_said(own));
+    let (code, stderr) = leader(&user, "--certs leader", &agent, &target);
+    assert_eq!(code, 0, "{stderr}");
+    for (what, remedy) in [
+        (
+            "the certificate in leader/leader.crt is only valid until ".into(),
+            "For another one: netanvil-cli certs renew leader --certs leader",
+        ),
+        (
+            format!(
+                "localhost:{}: its certificate is only valid until ",
+                agent.port
+            ),
+            "For the next one, on its machine: netanvil-cli certs renew agent",
+        ),
+    ] {
+        let mut lines = stderr.lines();
+        let line = lines.find(|line| line.contains(&what));
+        let line = line.unwrap_or_else(|| panic!("{what}: {stderr}"));
+        assert!(line.contains("WARN") && line.contains(remedy), "{line}");
+    }
 }
 
 /// Its agents keep what they have. As certificates of clients, those are of no use
@@ -622,8 +923,9 @@ fn follow(said: &str, machine: &User, admin: &User, cluster: &str, name: &str) {
     run(admin, &format!("{sign} --yes --certs {cluster}"));
     let certificate = copy.replace(".csr", ".crt");
     fs::copy(admin.path(&certificate), machine.path(&certificate)).unwrap();
-    let ca = admin.path(&format!("{cluster}/ca.crt"));
-    fs::copy(ca, machine.path("ca.crt")).unwrap();
+    for name in ["ca.crt", "crl.pem"] {
+        fs::copy(admin.path(cluster).join(name), machine.path(name)).unwrap();
+    }
     run(machine, &format!("{install} --yes"));
 }
 
@@ -664,7 +966,7 @@ fn a_try_out_can_go_on_after_its_end() {
         let line = format!("Certificate for the {kind} localhost\n");
         assert!(stdout.contains(&line), "{stdout}");
     }
-    let done = "What runs with an old certificate has to be started again.";
+    let done = "After that, delete the old keys";
     let (_, left_to_do) = stdout.split_once(done).unwrap();
     let old: Vec<_> = kinds.map(|kind| dir.old_key(kind)).into();
     assert!(old.iter().all(|key| key.exists()));
@@ -887,7 +1189,7 @@ fn certificates_of_two_clusters_do_not_go_unnoticed() {
     assert_eq!(code, 0, "{stderr}");
     assert!(stderr.contains(about_leader), "{stderr}");
     // No key was replaced, so none has to be deleted.
-    assert!(said.contains("has to be started again"), "{said}");
+    assert!(said.contains("go by this in a few seconds"), "{said}");
     assert!(!said.contains(".old"), "{said}");
 
     let target = recording::http();
@@ -925,19 +1227,39 @@ fn values<'a>(example: &'a str, key: &str) -> Vec<&'a str> {
     values.collect()
 }
 
-/// A directory with these files, like a secret that is mounted. There can be one with
-/// the files of the last time.
+/// Give a program the files of a secret as Kubernetes does it: each of them is a link into
+/// a directory, and another directory takes its place in one step.
 fn mount_secret(user: &User, create: &str) {
     let mut words = create.split_whitespace();
     let dir = user.path(words.next().unwrap());
-    let _ = fs::remove_dir_all(&dir);
-    fs::DirBuilder::new().mode(0o755).create(&dir).unwrap();
+    let make_dir = |path: &Path| fs::DirBuilder::new().mode(0o755).create(path).unwrap();
+    if !dir.exists() {
+        make_dir(&dir);
+    }
+    let data = dir.join("..data");
+    let before = fs::read_link(&data).ok();
+    let number: u32 = before.as_ref().map_or(0, |name| {
+        let name = name.to_str().unwrap().trim_start_matches('.');
+        name.parse().unwrap()
+    });
+    let new = PathBuf::from(format!("..{}", number + 1));
+    make_dir(&dir.join(&new));
     while let Some(word) = words.next() {
         assert_eq!(word, "--from-file", "{create}");
         let file = words.next().unwrap();
-        let to = dir.join(Path::new(file).file_name().unwrap());
+        let name = Path::new(file).file_name().unwrap();
+        let to = dir.join(&new).join(name);
         fs::copy(user.path(file), &to).unwrap();
         fs::set_permissions(&to, fs::Permissions::from_mode(0o400)).unwrap();
+        if before.is_none() {
+            symlink(Path::new("..data").join(name), dir.join(name)).unwrap();
+        }
+    }
+    let next = dir.join("..data_tmp");
+    symlink(&new, &next).unwrap();
+    fs::rename(next, data).unwrap();
+    if let Some(before) = before {
+        fs::remove_dir_all(dir.join(before)).unwrap();
     }
 }
 
@@ -969,24 +1291,35 @@ fn the_example_for_kubernetes_works() {
     let user = User::new();
     let run = |line: &str| {
         // Nobody can answer here.
-        let line = line.replace("certs sign ", "certs sign --yes ");
-        let line = line.replace("certs install ", "certs install --yes ");
+        let asks = ["certs sign ", "certs install ", "certs revoke "];
+        let line = asks.iter().fold(line.to_owned(), |line, command| {
+            line.replace(command, &format!("{command}--yes "))
+        });
         let (code, _, stderr) = finish(&mut user.shell(&line));
         assert_eq!(code, 0, "{line}: {stderr}");
     };
-    let commands = commands_of_comments(example);
-    let is_later = |line: &String| line.starts_with("netanvil-cli certs renew ");
-    let (first, later) = commands.split_at(commands.iter().position(is_later).unwrap());
-    let create = "kubectl create secret generic ";
-    for line in first {
-        match line.strip_prefix(create) {
-            Some(secret) => mount_secret(&user, secret),
-            None => run(line),
+    let follow = |lines: &[String]| {
+        for line in lines {
+            match line.strip_prefix("kubectl create secret generic ") {
+                // It gets another content in the same way.
+                Some(secret) => mount_secret(
+                    &user,
+                    secret.trim_end_matches(" --dry-run=client -o yaml | kubectl apply -f -"),
+                ),
+                None => run(line),
+            }
         }
-    }
+    };
+    let commands = commands_of_comments(example);
+    let begin = |command: &str| {
+        let command = format!("netanvil-cli certs {command} ");
+        let mut lines = commands.iter();
+        lines.position(|line| line.starts_with(&command)).unwrap()
+    };
+    let (renew, revoke) = (begin("renew"), begin("revoke"));
+    follow(&commands[..renew]);
     let agent = Service::start(user.command(&format!("{agent_args} --cores 1")));
-    let start_leader = || Service::start(user.command(leader_args));
-    let leader = start_leader();
+    let leader = Service::start(user.command(leader_args));
 
     run("netanvil-cli certs request --as operator --certs me");
     run("netanvil-cli certs sign me/operator.csr --as operator --name me --certs cluster");
@@ -1007,36 +1340,41 @@ fn the_example_for_kubernetes_works() {
     let workers: Vec<_> = workers.split(' ').next().unwrap().split(',').collect();
     assert_eq!(workers.len(), 2);
     // The leader shows its agents what is in the secret.
-    let ask_all = |leader: &Service| {
+    let ask_all = || {
         for worker in &workers {
             ask(worker, "/info", "netanvil-leader/leader", &agent);
         }
         let api = "leader.default.svc.cluster.local:8080";
-        ask(api, "/tests", "me/operator", leader);
+        ask(api, "/tests", "me/operator", &leader);
     };
-    ask_all(&leader);
+    ask_all();
 
-    // The same twice, as nothing may be left that is in the way of the next time.
+    // Nothing is started again, and nothing may be left that is in the way of the next
+    // time.
     let secret = |name: &str| fs::read(user.path("netanvil-leader").join(name)).unwrap();
-    let mut leader = Some(leader);
-    for _ in 0..2 {
-        let before = ["leader.crt", "leader.key", "server.crt"].map(secret);
-        for line in later {
-            if let Some(secret) = line.strip_prefix(create) {
-                let secret = secret.strip_suffix(" --dry-run=client -o yaml | kubectl apply -f -");
-                mount_secret(&user, secret.unwrap());
-            } else if line.starts_with("kubectl ") {
-                assert_eq!(line, "kubectl rollout restart deployment/leader");
-                drop(leader.take());
-                leader = Some(start_leader());
-            } else {
-                run(line);
-            }
+    for is_revoked in [false, false, true] {
+        if is_revoked {
+            follow(&commands[revoke..]);
+            let news = "from now on, trusts what is in netanvil-agents/ca.crt: ";
+            soon("the agent does not know the new list", || {
+                agent.has_said(news)
+            });
         }
-        let after = ["leader.crt", "leader.key", "server.crt"].map(secret);
-        assert!(before[0] != after[0] && before[1] != after[1]);
-        assert_eq!(before[2], after[2]);
-        ask_all(leader.as_ref().unwrap());
+        let before = ["leader.crt", "leader.key", "server.crt", "server.key"].map(secret);
+        follow(&commands[renew..revoke]);
+        let after = ["leader.crt", "leader.key", "server.crt", "server.key"].map(secret);
+        assert!(before.iter().zip(&after).all(|(old, new)| old != new));
+        for name in ["leader", "server"] {
+            let file = format!("netanvil-leader/{name}.crt");
+            let pem = fs::read(user.path(&file)).unwrap();
+            let certificate = CertificateDer::from_pem_slice(&pem).unwrap();
+            let serial = Serial::read(&certificate).unwrap();
+            let news = format!("from now on, uses the new certificate in {file}: number {serial}");
+            soon("the leader goes on with an old certificate", || {
+                leader.has_said(&news)
+            });
+        }
+        ask_all();
     }
 }
 
@@ -1126,17 +1464,24 @@ fn the_manual_explains_what_curl_says() {
     let now = SystemTime::now();
     let earlier = now - Duration::from_secs(100 * 24 * 60 * 60);
     let [ca, another] = [(); 2].map(|_| Ca::new(Scope::ThisMachine, earlier).unwrap());
+    let dir = |name: &str| {
+        let places = Places::new(Some(user.path(name))).unwrap();
+        places.for_new_files().unwrap()
+    };
     for (name, ca, time) in [
         ("own", &ca, now),
+        ("revoked", &ca, now),
         // The certificate of a leader is valid for 90 days.
         ("ended", &ca, earlier),
         ("other", &another, now),
     ] {
-        let places = Places::new(Some(user.path(name))).unwrap();
         let kinds = [Kind::Agent, Kind::Server, Kind::Leader];
-        let dir = places.for_new_files().unwrap();
-        dir.init(ca, &kinds, time).unwrap();
+        dir(name).init(ca, &kinds, time).unwrap();
     }
+    let revoked = fs::read(dir("revoked").certificate(Kind::Leader)).unwrap();
+    let revoked = CertificateDer::from_pem_slice(&revoked).unwrap();
+    let revoked = Serial::read(&revoked).unwrap();
+    dir("own").revoke(&ca, &[revoked], now).unwrap();
     let agent = agent(&user, "--certs own");
     let ask = |ca: &str, client: Option<&str>, host: &str| {
         let mut command = Command::new("curl");
@@ -1162,6 +1507,12 @@ fn the_manual_explains_what_curl_says() {
             Some("ended/leader"),
             "localhost",
             "certificate expired",
+        ),
+        (
+            "own",
+            Some("revoked/leader"),
+            "localhost",
+            "certificate revoked",
         ),
         (
             "own",
@@ -1219,6 +1570,7 @@ fn files_are_private_whatever_the_umask_is() {
             "sign c/agent/agent.csr --as agent --yes --certs cluster",
             "sign leader/leader.csr --as leader --name a --yes --certs cluster",
             "init --ca foreign --certs adopted",
+            "renew agent",
         ] {
             let mut command = user.command(&format!("certs {args}"));
             // SAFETY: it only calls a function that is safe after a fork.
@@ -1236,11 +1588,17 @@ fn files_are_private_whatever_the_umask_is() {
                 if first.contains_key(path) {
                     continue;
                 }
-                let expected = if path.is_dir() { 0o700 } else { 0o600 };
-                assert_eq!(*mode, expected, "{path:?} with umask {umask:o}");
-                let is_key = path.extension().is_some_and(|name| name == "key");
+                let name = path.file_name().unwrap().to_string_lossy();
+                let is_key = name.contains(".key");
                 let has_key = String::from_utf8_lossy(content).contains("PRIVATE KEY");
                 assert_eq!(is_key, has_key, "{path:?}");
+                let expected = match path {
+                    dir if dir.is_dir() => 0o700,
+                    // Services show everybody what is in these.
+                    _ if *mode == 0o644 && !is_key => 0o644,
+                    _ => 0o600,
+                };
+                assert_eq!(*mode, expected, "{path:?} with umask {umask:o}");
             }
             before = after;
         }
@@ -1588,8 +1946,47 @@ fn a_mistake_changes_nothing() {
         (
             "install agent/agent.csr --certs agent --yes",
             1,
-            "there is no certificate in it",
+            "neither a certificate nor a list",
         ),
+        (
+            "install cluster/crl.pem --certs try-out",
+            1,
+            "no CA that this machine trusts has signed this list",
+        ),
+        ("renew --certs try-out", 2, "<KIND>"),
+        ("renew all --certs try-out", 2, "agent, server, leader"),
+        (
+            "renew agent --certs nowhere",
+            1,
+            "no certificates in nowhere",
+        ),
+        (
+            "renew viewer --certs try-out",
+            1,
+            "certs request --as viewer",
+        ),
+        ("renew agent --for 366d --certs try-out", 1, "365 days"),
+        (
+            "renew ca --for 30d --certs try-out",
+            2,
+            "--for is not for the CA",
+        ),
+        ("renew ca --certs agent", 1, "there is no CA in agent"),
+        (
+            "renew agent --for 30d --certs agent",
+            1,
+            "the CA is not here",
+        ),
+        ("revoke localhost --certs try-out", 1, "--yes"),
+        ("revoke --certs try-out", 2, "<NAME|SERIAL>"),
+        (
+            "revoke localhost ann --yes --certs try-out",
+            1,
+            "signed no certificate for \"ann\"",
+        ),
+        // A typing error, and no serial number.
+        ("revoke cafe --yes --certs try-out", 1, "certs list"),
+        ("revoke a --yes --certs agent", 1, "there is no CA in agent"),
         (
             "install try-out/agent.crt try-out/ca.crt --certs agent --yes",
             1,

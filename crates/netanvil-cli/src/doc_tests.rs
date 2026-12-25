@@ -31,13 +31,16 @@ use std::time::Duration;
 use clap::{CommandFactory, FromArgMatches};
 use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
 use netanvil_certs::testing::Machine;
-use netanvil_certs::{Lifetime, Request};
+use netanvil_certs::{files, Files, Lifetime, Request};
 use netanvil_core::controller::autotune::{MAX_EXTENSION, MIN_DELAYS, MIN_INTERVALS, MIN_LIMIT};
 use netanvil_core::controller::{STALL_PATIENCE, WRONG_WAY_PATIENCE};
 use netanvil_core::engine::SETUP_TIMEOUT;
+use netanvil_distributed::client::MAX_ANSWER_BYTES;
 use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_TIMEOUT};
-use netanvil_distributed::TestInfo;
-use netanvil_proto::cluster::{lease_for, MAX_HEARTBEAT};
+use netanvil_distributed::{TestInfo, LOOK_AGAIN};
+use netanvil_proto::cluster::{
+    lease_for, MAX_CA_NAME_BYTES, MAX_HEARTBEAT, MAX_LEADERS, MAX_WORD_BYTES,
+};
 use netanvil_proto::AGENT_START_TIMEOUT;
 use netanvil_serve::{Audit, HealthPort, Kind, Name, Permission, Port, Service, MAX_BODY_BYTES};
 use netanvil_types::{
@@ -1079,6 +1082,22 @@ fn example_commands_work() {
     report("examples do not work", failures);
 }
 
+/// `scdoc` makes no page if a line of text begins like a heading, which can happen when a
+/// paragraph gets other line breaks.
+#[test]
+fn only_headings_of_manual_pages_begin_with_a_hash() {
+    let mut failures = Vec::new();
+    for file in manual_pages() {
+        for (i, line) in read(&file).lines().enumerate() {
+            let text = line.trim_start_matches('#');
+            if text != line && !text.starts_with(' ') {
+                failures.push(format!("{file}:{}: {line}", i + 1));
+            }
+        }
+    }
+    report("lines of text begin like a heading", failures);
+}
+
 #[test]
 fn json_examples_are_valid() {
     let examples = json_examples();
@@ -1677,15 +1696,28 @@ fn limits_of_services() -> Vec<Place> {
         HealthPort::TIMEOUT.as_secs(),
         HealthPort::MAX_HEAD_BYTES / 1024
     );
+    let kept = Service::KEPT_CONNECTIONS_PER_CERTIFICATE;
     places.extend(
         [
             ("**Health.**", probes),
+            (
+                "With one certificate, somebody keeps",
+                format!("at most {kept} connections"),
+            ),
+            (
+                "1. of the certificate with the most connections",
+                format!("more than {kept} and more than"),
+            ),
+            (
+                "1. of the certificate with the most connections",
+                format!("fewer than {kept};"),
+            ),
             (
                 "So connections that somebody opens",
                 format!("With {unproven} places"),
             ),
             (
-                "The endpoints of a leader daemon",
+                "The bodies are the same",
                 format!("A body above {body} MiB is refused"),
             ),
         ]
@@ -1766,8 +1798,77 @@ fn limits_of_certificates() -> Vec<Place> {
     let comments = |file: &str| read(file).replace("\n# ", " ");
     let (prometheus, readme) = ("examples/prometheus.yml", "README.md");
     let kubernetes = "examples/kubernetes.yaml";
-    vec![
+    let architecture = "docs/architecture.md";
+    let (agent, leader, daemon) = (
+        "man/netanvil-cli-agent.1.scd",
+        "man/netanvil-cli-leader.1.scd",
+        "man/netanvil-cli-leader-server.1.scd",
+    );
+    let again = format!("files again every {} seconds", Files::READ_AGAIN.as_secs());
+    let look = format!("very {} seconds", LOOK_AGAIN.as_secs());
+    let mut places: Vec<Place> = [
+        (architecture, "**While certificates are in use.**", &again),
+        (agent, "The agent reads its files again", &again),
+        (leader, "A test that would take longer", &again),
+        (daemon, "The daemon reads its files again", &again),
+        (page, "What runs reads its files again", &again),
+        (
+            architecture,
+            "Agents get the list from their leaders.",
+            &look,
+        ),
+        (daemon, "Every 60 seconds, also between tests,", &look),
+        (page, "From then on, these machines refuse", &look),
+    ]
+    .map(|(page, start, limit)| (page, paragraph(page, start), vec![limit.clone()]))
+    .into();
+    places.extend([
+        (
+            architecture,
+            paragraph(architecture, "Agents get the list from their leaders."),
+            vec![format!("up to {} MB", files::MAX_BYTES >> 20)],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "- A service checks the certificate"),
+            vec![format!(
+                "for {} minutes",
+                Files::LONGEST_LOOK.as_secs() / 60
+            )],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "**Who has used an agent.**"),
+            vec![format!("for up to {MAX_LEADERS} names")],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "What an agent says about itself"),
+            vec![
+                format!("at most {MAX_WORD_BYTES} bytes"),
+                format!("has {MAX_CA_NAME_BYTES},"),
+                format!("has {} KiB", MAX_ANSWER_BYTES / 1024),
+            ],
+        ),
+        (
+            page,
+            paragraph(
+                page,
+                "It looks for others in the directory of its own files",
+            ),
+            vec![format!("more than {} files", Files::MAX_SEARCHED)],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "**Keys beside plugins.**"),
+            vec![format!("more than {} files", Files::MAX_SEARCHED)],
+        ),
         (page, section(page, "# LIFETIMES"), lifetimes),
+        (
+            page,
+            section(page, "# RENEWAL"),
+            vec![format!("at most {} before it ends", Lifetime::LAST_DAYS)],
+        ),
         (
             page,
             entry(&read(page), "request"),
@@ -1797,7 +1898,8 @@ fn limits_of_certificates() -> Vec<Place> {
                 format!("and of the API after {}.", longest(Kind::Server)),
             ],
         ),
-    ]
+    ]);
+    places
 }
 
 /// Where the documentation gives a limit in words, it is that of the program.

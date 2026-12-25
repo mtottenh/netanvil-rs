@@ -110,6 +110,10 @@ give a *--url* for each. For *http* and *https*, see *--dns-mode*.
 	counts as time that the server took. _0_ = unlimited. Default: unlimited
 	for HTTP, _100_ for TCP and Redis.
 
+*--tcp-fast-open*
+	Send the first data of a connection together with the SYN. For HTTP, TCP
+	and Redis. See *TCP FAST OPEN* below.
+
 *--dns-mode* _MODE_
 	Which addresses of the target to connect to: _v4_ or _v6_ only, or
 	_prefer-v4_ or _prefer-v6_ to try those first. Default: as resolved.
@@ -198,6 +202,8 @@ got a connection or not. All of this also applies to Redis and HTTP.
 
 Running out of local
 ports or file descriptors is reported as a client-side error as well.
+
+*--connection-policy* and *--tcp-fast-open* work as for HTTP.
 
 _TCP_NODELAY_ is set on connections in modes where requests wait for replies. It
 is not set for *stream* and *bidir*, where it would send every chunk in a packet
@@ -474,6 +480,49 @@ Redis targets (_redis://HOST:PORT_) are sent one command per request.
 	option for the password itself, because other users of the machine could
 	see it. A leader sends it to its agents over an encrypted connection.
 	It is neither logged nor stored.
+
+# TCP FAST OPEN
+
+With *--tcp-fast-open*, HTTP, TCP and Redis tests open connections as RFC 7413
+describes. The first data leaves together with the SYN, which saves a round trip:
+
+- _http://_, TCP and Redis: the first request. With a password or a database, it
+  is AUTH or SELECT.
+- _https://_: the start of the TLS handshake.
+
+This only matters for new connections, so use it with *--connection-policy*
+_always-new_ or _mixed_, or with *--mode* _crr_.
+
+The kernels of both sides have to allow it in _net.ipv4.tcp_fastopen_: _1_ for
+clients, _2_ for servers, _3_ for both. A test is refused on a machine that does
+not allow it for clients. The server program has to ask for it as well.
+
+A server hands out a cookie on the first connection, which is therefore opened as
+usual. The kernel keeps cookies by the address of the server, for all programs. The
+results say on how many connections the data was accepted, of those on which a
+request was answered, and why not on the others:
+
+- _had no cookie_: normal at the start of a test. If it is most of them, the server
+  does not support Fast Open.
+- _ignored by the server_: it does not accept the cookie, or has too many
+  such connections waiting. The data was sent again after the handshake.
+- _lost on the way_: the SYN was sent again without data. Something between the
+  two may drop SYNs that have some.
+
+With a cookie, nothing is waited for when connecting, so some things look different:
+
+- The round trip of the TCP handshake is part of the TLS handshake or of the time
+  to first byte, and the time to connect in the event log is next to nothing.
+- For _http://_ targets, *--connect-timeout* does not cover the handshake.
+  *--timeout* does.
+- If a host has several addresses and the first one refuses, the request fails
+  instead of trying the next one.
+
+A SYN can arrive twice, and then the server acts on the request in it twice. Keep
+that in mind for requests that change something.
+
+It cannot be combined with *--no-response*, *--mode* _stream_ and _bidir_: without
+a reply to wait for, nobody would learn that the server had refused the connection.
 
 # PAYLOADS
 

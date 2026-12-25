@@ -4,7 +4,7 @@
 //! and agent status. Backed by `TestQueue` for execution and
 //! `ResultStore` for persistence.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{Method, StatusCode};
@@ -17,15 +17,16 @@ use netanvil_proto::{
     HoldResponse, PushSignalRequest, ReleaseResponse, UpdateControllerRequest, UpdateRateRequest,
 };
 use netanvil_serve::{
-    timestamp, About, ApiResponse, Caller, JsonBody, Permission, Refused, Route, Routes, Service,
-    Who,
+    timestamp, About, ApiResponse, Caller, JsonBody, OwnCertificate, Permission, Refused, Route,
+    Routes, Service, Who,
 };
 use netanvil_types::old_format::explain_test;
 use netanvil_types::{ControllerView, TestConfig, HIDDEN};
 use utoipa::OpenApi;
 use utoipa_scalar::Scalar;
 
-use crate::coordinator::{AgentStatus, DistributedProgressUpdate};
+use crate::agents::{AgentStatus, PastUse};
+use crate::coordinator::DistributedProgressUpdate;
 use crate::leader_server;
 use crate::result_store::StoredTestResult;
 use crate::test_info::{Change, TestId, TestInfo, TestStatus};
@@ -34,8 +35,6 @@ use crate::test_queue::{CancelResult, EnqueueError, NotSent, TestQueue};
 /// Shared state for the leader API server.
 pub struct LeaderApiState {
     pub queue: TestQueue,
-    /// The agents as last seen, for the /agents endpoint.
-    pub agents: Arc<Mutex<Vec<AgentStatus>>>,
     /// Prometheus metrics from the latest running test.
     pub leader_metrics: crate::LeaderMetricsState,
 }
@@ -130,8 +129,11 @@ struct ListTestsQuery {
 
 // --- Handlers ---------------------------------------------------------------
 
-async fn prometheus_metrics(State(state): State<Arc<LeaderApiState>>) -> impl IntoResponse {
-    leader_server::handle_prometheus(State(state.leader_metrics.clone())).await
+async fn prometheus_metrics(
+    State(state): State<Arc<LeaderApiState>>,
+    own: OwnCertificate,
+) -> impl IntoResponse {
+    leader_server::handle_prometheus(State(state.leader_metrics.clone()), own).await
 }
 
 async fn create_test(
@@ -146,7 +148,12 @@ async fn create_test(
         EnqueueError::Storage(_) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     })?;
     let info = state.queue.get_info(&id);
-    let body = Json(json!({ "ok": true, "test": info }));
+    // It may wait for hours, and nobody might look at it when it fails.
+    let time = state.queue.longest(&id);
+    let too_short = time.map(|time| state.leader_metrics.too_short(time));
+    let warning = |why| format!("if this test started now, it would fail: {why}");
+    let warnings: Vec<_> = too_short.into_iter().flatten().map(warning).collect();
+    let body = Json(json!({ "ok": true, "test": info, "warnings": warnings }));
     Ok((Extension(About::Test(id.0)), body))
 }
 
@@ -370,22 +377,125 @@ async fn cancel_test(
 }
 
 async fn list_agents(State(state): State<Arc<LeaderApiState>>) -> Json<Value> {
-    let agents = state.agents.lock().unwrap().clone();
-    let enriched: Vec<Value> = agents
-        .iter()
-        .map(|a| {
-            json!({
-                "id": a.id.0,
-                "addr": a.addr,
-                "certificate": a.certificate,
-                "cores": a.cores,
-                "state": match a.state {
-                    Some(state) => format!("{state:?}"),
-                    None => "Unreachable".into(),
-                },
-                "last_seen": a.last_seen.map(timestamp),
-            })
+    let agents = state.leader_metrics.agents().lock().unwrap();
+    let agents: Vec<Value> = agents.iter().map(describe_agent).collect();
+    Json(json!({ "agents": agents }))
+}
+
+fn describe_agent(agent: &AgentStatus) -> Value {
+    let certificate = agent.certificate.as_ref();
+    let last_uses = agent.last_uses.iter().map(|PastUse { said, at, .. }| {
+        json!({
+            "leader": said.leader,
+            "serial": said.serial,
+            "address": said.address,
+            "test": said.test,
+            "at": timestamp(*at),
         })
-        .collect();
-    Json(json!({"agents": enriched}))
+    });
+    json!({
+        "id": agent.id.0,
+        "addr": agent.addr,
+        "certificate": certificate.and_then(|c| c.name.as_ref()),
+        "certificate_until": certificate.map(|c| timestamp(c.until)),
+        "cores": agent.cores,
+        "state": match agent.state {
+            Some(state) => format!("{state:?}"),
+            None => "Unreachable".into(),
+        },
+        "last_seen": agent.last_seen.map(timestamp),
+        "error": agent.error,
+        "last_uses": last_uses.collect::<Vec<_>>(),
+        "revocation_lists": agent.revocation_lists,
+        "warnings": agent.warnings().collect::<Vec<_>>(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use netanvil_proto::cluster::{LastUse, RevocationList, TestRef};
+    use netanvil_types::{NodeId, NodeState};
+
+    use super::*;
+    use crate::client::AgentCertificate;
+
+    /// The manual has these names.
+    #[test]
+    fn an_agent_is_shown_with_all_that_is_known_about_it() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + secs);
+        let said = LastUse {
+            id: "1".into(),
+            leader: "leader1".into(),
+            serial: "4f2a".into(),
+            address: "10.0.0.9".parse().unwrap(),
+            test: Some(TestRef {
+                test_id: "t".into(),
+                leader_id: "l".into(),
+            }),
+            ago_ms: 5,
+            your_address: "10.0.0.1".parse().unwrap(),
+        };
+        let agent = AgentStatus {
+            id: NodeId("a".into()),
+            addr: "a.example:9090".into(),
+            certificate: Some(AgentCertificate {
+                name: Some("a.example".parse().unwrap()),
+                until: at(3),
+                der: Vec::new(),
+            }),
+            cores: 2,
+            state: Some(NodeState::Idle),
+            last_seen: Some(at(2)),
+            error: Some("another version".into()),
+            last_uses: vec![PastUse {
+                said,
+                at: at(1),
+                warning: Some("used by somebody else".into()),
+            }],
+            unknown_uses: 1,
+            revocation_lists: vec![RevocationList {
+                ca: "CA 1".into(),
+                number: Some("7".into()),
+                issued: None,
+            }],
+            about_lists: Some("has another list".into()),
+        };
+        let expected = json!({
+            "id": "a",
+            "addr": "a.example:9090",
+            "certificate": "a.example",
+            "certificate_until": "2027-01-15T08:00:03Z",
+            "cores": 2,
+            "state": "Idle",
+            "last_seen": "2027-01-15T08:00:02Z",
+            "error": "another version",
+            "last_uses": [{
+                "leader": "leader1",
+                "serial": "4f2a",
+                "address": "10.0.0.9",
+                "test": { "test_id": "t", "leader_id": "l" },
+                "at": "2027-01-15T08:00:01Z",
+            }],
+            "revocation_lists": [{ "ca": "CA 1", "number": "7", "issued": null }],
+            "warnings": ["used by somebody else", "has another list"],
+        });
+        assert_eq!(describe_agent(&agent), expected);
+
+        let unknown = json!({
+            "id": "b:1",
+            "addr": "b:1",
+            "certificate": null,
+            "certificate_until": null,
+            "cores": 0,
+            "state": "Unreachable",
+            "last_seen": null,
+            "error": null,
+            "last_uses": [],
+            "revocation_lists": [],
+            "warnings": [],
+        });
+        assert_eq!(describe_agent(&AgentStatus::unknown("b:1")), unknown);
+    }
 }

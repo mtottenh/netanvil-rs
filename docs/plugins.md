@@ -570,6 +570,12 @@ return {
 Everything else, such as the framing, mode and response settings, comes from the
 test configuration (`--url` and CLI flags).
 
+So do connections. A plugin describes a request, and whether that needs a new
+connection is only decided when it is sent. Options such as `--connection-policy`
+and `--tcp-fast-open` therefore work the same with all plugins, and `ctx` has nothing
+about them. With `--tcp-fast-open`, a request can in rare cases reach the target twice
+(see `netanvil-protocols(7)`), which matters if yours change something.
+
 ### Targets
 
 Requests of all protocols but HTTP go to the `--url` targets in turn. A plugin can
@@ -653,6 +659,9 @@ netanvil-cli leader --workers agent1:9090,agent2:9090 \
   --url http://api.example.com --plugin generator.lua \
   --rps 20000 --duration 60s
 ```
+
+An agent takes no plugins if it finds a private key beside its own, such as that of a leader:
+let it run as a user of its own, see *AN AGENT BESIDE A LEADER* in netanvil-cli-certs(1).
 
 A plugin is a program that all agents run, so a leader daemon only takes it from somebody
 with the certificate of an `operator`.

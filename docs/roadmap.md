@@ -23,7 +23,7 @@ in the [archive](archive/README.md).
 
 - [ ] Certificates
   - [x] A record of who did what, and clients that may only change their own tests
-  - [ ] Warnings before a certificate ends, and taking one back
+  - [x] Warnings before a certificate ends, and taking one back
   - [ ] Login at a leader with an SSH key, for a certificate that lasts hours
 - [ ] One place for every rule and list
   - [x] Crates and their dependencies, protocols, plugin languages, control handlers, limits and defaults

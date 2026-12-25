@@ -9,18 +9,19 @@
 //! files are only for the user who runs the leader.
 
 use std::cmp::Reverse;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use netanvil_metrics::histogram::quantile_ns;
 use netanvil_proto::cluster::random_id;
-use netanvil_serve::{Name, Who};
+use netanvil_serve::{timestamp, Name, Who};
 use netanvil_types::{
-    old_format, ClientSignal, Criterion, HeaderCounts, LossRange, Measured, PacketCounterDeltas,
-    SaturationAssessment, TestConfig, Verdict, Waited, WorkerDrops,
+    old_format, ClientSignal, Criterion, FastOpenCounts, HeaderCounts, LossRange, Measured,
+    PacketCounterDeltas, SaturationAssessment, TestConfig, Verdict, Waited, WorkerDrops,
 };
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +37,10 @@ pub struct StoredTestEntry {
     /// Position in the order of submission.
     #[serde(default)]
     pub number: u64,
+    /// Position in the order in which tests ended. The time of that only has whole seconds,
+    /// and a clock can go back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<u64>,
 }
 
 /// Serializable form of `DistributedTestResult`. Percentiles are those of all
@@ -80,6 +85,9 @@ pub struct StoredTestResult {
     /// The fraction of datagrams without a reply. `None` for other protocols.
     #[serde(default)]
     pub packet_loss: Option<LossRange>,
+    /// What came of opening connections with TCP Fast Open, if the test did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_fast_open: Option<FastOpenCounts>,
     pub duration_secs: f64,
     pub request_rate: f64,
     pub error_rate: Option<f64>,
@@ -203,6 +211,7 @@ impl StoredTestResult {
             unanswered: Some(Waited::new(&r.counts, r.abandoned_requests).unanswered),
             packets: Some(r.packets),
             packet_loss: r.packets.loss(),
+            tcp_fast_open: r.counts.fast_open.any(),
             duration_secs: secs,
             request_rate: per_second(r.counts.requests, secs),
             error_rate: r.counts.error_rate(),
@@ -311,15 +320,47 @@ fn worst(a: SaturationAssessment, b: SaturationAssessment) -> SaturationAssessme
 /// The file with the IDs of [`ResultStore::unwanted`], one in each line.
 const UNWANTED: &str = "unwanted";
 
+/// The file with [`ResultStore::complete_since`]. It is there once a test has been removed.
+const COMPLETE_SINCE: &str = "complete-since";
+
+/// The file with [`ResultStore::uses`].
+const USES: &str = "last-uses";
+
 /// Filesystem-backed store for test entries.
 pub struct ResultStore {
     dir: PathBuf,
     max_results: usize,
     /// All tests in the order of submission. Their IDs are the names of their
     /// files.
-    index: Vec<(u64, TestInfo)>,
+    index: Vec<Known>,
+    /// See [`ResultStore::complete_since`].
+    complete_since: String,
     leader_id: String,
     unwanted: Vec<String>,
+    uses: BTreeMap<String, String>,
+}
+
+/// What is known of a stored test without reading its file, see [`StoredTestEntry`].
+struct Known {
+    number: u64,
+    ended: Option<u64>,
+    info: TestInfo,
+}
+
+impl Known {
+    fn new(entry: &StoredTestEntry) -> Self {
+        Self {
+            number: entry.number,
+            ended: entry.ended,
+            info: entry.info.clone(),
+        }
+    }
+
+    /// In the order of submission. Older releases did not number the tests, so the time
+    /// comes first.
+    fn place(&self) -> (&str, u64, &str) {
+        (&self.info.created_at, self.number, &self.info.id.0)
+    }
 }
 
 /// Without the list, an agent may be busy for a minute more when a test begins.
@@ -336,6 +377,22 @@ fn unwanted(path: &Path) -> Vec<String> {
             Vec::new()
         }
     }
+}
+
+/// Without them, this leader goes by the time of its tests until the next one.
+fn uses(path: &Path) -> BTreeMap<String, String> {
+    let read = match fs::read(path) {
+        Ok(json) => serde_json::from_slice(&json).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.to_string()),
+    };
+    read.unwrap_or_else(|e| {
+        tracing::warn!(
+            "cannot read {}, by which IDs agents know their use: {e}",
+            path.display()
+        );
+        BTreeMap::new()
+    })
 }
 
 impl ResultStore {
@@ -369,24 +426,40 @@ impl ResultStore {
                             tracing::error!("cannot remove the password from {path:?}: {e}");
                         }
                     }
-                    index.push((entry.number, entry.info));
+                    index.push(Known::new(&entry));
                 }
                 Err(e) => tracing::error!("cannot read the stored test {path:?}: {e}"),
             }
         }
-        // Older releases did not number them, so the time comes first.
-        index.sort_by(|(m, a), (n, b)| {
-            (&a.created_at, m, &a.id.0).cmp(&(&b.created_at, n, &b.id.0))
-        });
+        index.sort_by(|a, b| a.place().cmp(&b.place()));
         let leader_id = leader_id(&dir)?;
         let unwanted = unwanted(&dir.join(UNWANTED));
+        let uses = uses(&dir.join(USES));
+        let complete_since = match fs::read_to_string(dir.join(COMPLETE_SINCE)) {
+            Ok(time) => time,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Older releases have only removed the oldest ones.
+                let started = index.iter().filter_map(|t| t.info.started_at.clone());
+                started
+                    .min()
+                    .unwrap_or_else(|| timestamp(SystemTime::now()))
+            }
+            Err(e) => return Err(e),
+        };
         Ok(Self {
+            complete_since,
             dir,
             max_results,
             index,
             leader_id,
             unwanted,
+            uses,
         })
+    }
+
+    /// All tests that have ended after this [`timestamp`] are stored here.
+    pub fn complete_since(&self) -> &str {
+        &self.complete_since
     }
 
     /// IDs of tests that somebody has cancelled twice. An agent that could not be
@@ -407,6 +480,26 @@ impl ResultStore {
         self.unwanted = ids;
     }
 
+    /// The ID of the last use by this leader for the address of each agent, if it is known.
+    pub fn uses(&self) -> &BTreeMap<String, String> {
+        &self.uses
+    }
+
+    /// If they cannot be stored, none is known when the leader is started again.
+    pub fn set_uses(&mut self, uses: BTreeMap<String, String>) {
+        if uses == self.uses {
+            return;
+        }
+        let path = self.dir.join(USES);
+        let json = serde_json::to_vec(&uses).expect("only text");
+        if let Err(e) = atomic_write(&path, &json) {
+            tracing::warn!("cannot store by which IDs agents know their use: {e}");
+            // With an old one, this leader would not recognize its own use.
+            let _ = fs::remove_file(&path);
+        }
+        self.uses = uses;
+    }
+
     /// By which agents recognize the leader that uses this directory, also after
     /// a restart.
     pub fn leader_id(&self) -> &str {
@@ -415,26 +508,33 @@ impl ResultStore {
 
     /// All stored tests in the order of submission.
     pub fn list(&self) -> Vec<TestInfo> {
-        self.index.iter().map(|(_, info)| info.clone()).collect()
+        self.index.iter().map(|t| t.info.clone()).collect()
     }
 
     pub fn info(&self, id: &TestId) -> Option<&TestInfo> {
-        let mut all = self.index.iter().map(|(_, info)| info);
+        let mut all = self.index.iter().map(|t| &t.info);
         all.find(|i| i.id == *id)
     }
 
     /// A number for the next test.
     pub fn next_number(&self) -> u64 {
-        self.index.iter().map(|(n, _)| n + 1).max().unwrap_or(1)
+        self.index.iter().map(|t| t.number + 1).max().unwrap_or(1)
+    }
+
+    /// A number for the next test that [ends](StoredTestEntry::ended).
+    pub fn next_end(&self) -> u64 {
+        let ended = self.index.iter().filter_map(|t| t.ended);
+        ended.max().map_or(1, |n| n + 1)
     }
 
     /// Save a test entry (metadata + configuration + optional result) to disk. When this
     /// returns, it survives a crash of the machine.
     pub fn save(&mut self, entry: &StoredTestEntry) -> std::io::Result<()> {
         write_entry(&self.entry_path(&entry.info.id), entry)?;
-        match self.index.iter_mut().find(|(_, i)| i.id == entry.info.id) {
-            Some((_, info)) => *info = entry.info.clone(),
-            None => self.index.push((entry.number, entry.info.clone())),
+        let known = Known::new(entry);
+        match self.index.iter_mut().find(|t| t.info.id == entry.info.id) {
+            Some(old) => *old = known,
+            None => self.index.push(known),
         }
         self.prune();
         Ok(())
@@ -442,13 +542,13 @@ impl ResultStore {
 
     /// Remove a test if it is stored as one that is still to be run.
     pub fn forget_queued(&mut self, id: &TestId) -> std::io::Result<()> {
-        let is_it = |i: &TestInfo| i.id == *id && i.status == TestStatus::Queued;
-        if !self.index.iter().any(|(_, i)| is_it(i)) {
+        let is_it = |t: &Known| t.info.id == *id && t.info.status == TestStatus::Queued;
+        if !self.index.iter().any(is_it) {
             return Ok(());
         }
         match fs::remove_file(self.entry_path(id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => self.index.retain(|(_, i)| !is_it(i)),
+            _ => self.index.retain(|t| !is_it(t)),
         }
         // Without this, the file could be back after a crash of the machine.
         match fs::File::open(&self.dir) {
@@ -472,29 +572,45 @@ impl ResultStore {
 
     /// Remove the finished tests in excess of the maximum.
     fn prune(&mut self) {
-        let finished = self.index.iter().map(|(_, info)| info);
-        let old = in_excess(finished.filter(|i| i.status.is_final()), self.max_results);
+        let is_final = |t: &&Known| t.info.status.is_final();
+        let mut finished: Vec<_> = self.index.iter().filter(is_final).collect();
+        // One that has run for a day was submitted long before those that were cancelled
+        // meanwhile, but its result is the latest. Older releases only stored the time.
+        finished.sort_by_cached_key(|t| (t.ended, t.info.completed_at.clone()));
+        let old = in_excess(finished.iter().map(|t| &t.info), self.max_results);
+        self.forget_until(&old);
         for id in &old {
             if let Err(e) = fs::remove_file(self.entry_path(id)) {
                 tracing::warn!("cannot remove the old test {id}: {e}");
             }
         }
-        self.index.retain(|(_, info)| !old.contains(&info.id));
+        self.index.retain(|t| !old.contains(&t.info.id));
+    }
+
+    /// These tests are about to be removed.
+    fn forget_until(&mut self, old: &HashSet<TestId>) {
+        let old = self.index.iter().filter(|t| old.contains(&t.info.id));
+        let ends = old.filter_map(|t| t.info.completed_at.as_ref());
+        let Some(end) = ends.max().filter(|end| **end > self.complete_since) else {
+            return;
+        };
+        self.complete_since = end.clone();
+        let path = self.dir.join(COMPLETE_SINCE);
+        if let Err(e) = atomic_write(&path, self.complete_since.as_bytes()) {
+            tracing::warn!("cannot store since when all tests are there: {e}");
+        }
     }
 }
 
-/// Which of these finished tests, in the order of submission, have to go so that `max`
-/// are left. It is always the oldest one of whoever has the most, so many tests of one
-/// person do not push out the results of those who have fewer. Those without an owner
-/// count as those of one more person.
+/// Which of these tests, in the order in which they ended, have to go so that `max` are
+/// left. It is always the first one of whoever has the most, so many tests of one person do
+/// not push out the results of those who have fewer. Those without an owner count as those
+/// of one more person.
 pub(crate) fn in_excess<'a>(
     finished: impl Iterator<Item = &'a TestInfo>,
     max: usize,
 ) -> HashSet<TestId> {
-    let mut finished: Vec<_> = finished.collect();
-    // One that has run for a day was submitted long before those that were cancelled
-    // meanwhile, but its result is the latest.
-    finished.sort_by(|a, b| a.completed_at.cmp(&b.completed_at));
+    let finished: Vec<_> = finished.collect();
     let mut owners: Vec<(Option<&Who>, VecDeque<usize>)> = Vec::new();
     for (age, info) in finished.iter().enumerate() {
         let owner = info.submitted_by.as_ref();
@@ -646,17 +762,60 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn entry(number: u64, status: TestStatus) -> StoredTestEntry {
+    pub fn entry(number: u64, status: TestStatus) -> StoredTestEntry {
         StoredTestEntry {
             info: make_info(&format!("t-{number}"), status),
             config: make_config(),
             result: None,
             number,
+            ended: None,
         }
     }
 
     fn ids(store: &ResultStore) -> Vec<String> {
         store.list().into_iter().map(|i| i.id.0).collect()
+    }
+
+    #[test]
+    fn a_store_knows_since_when_it_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = timestamp(SystemTime::now());
+        let mut store = ResultStore::open(dir.path(), 3).unwrap();
+        let opened = store.complete_since().to_string();
+        assert!(before <= opened && opened <= timestamp(SystemTime::now()));
+        let ends = |number| format!("2300-01-0{number}T01:00:00Z");
+        let ended = |number, owner| {
+            let mut test = entry(number, TestStatus::Completed);
+            test.info.submitted_by = Some(who(owner));
+            test.info.started_at = Some(format!("2300-01-0{number}T00:00:00Z"));
+            test.info.completed_at = Some(ends(number));
+            test
+        };
+        for (number, owner, since, left) in [
+            (1, "olga", &opened, "t-1"),
+            (2, "ann", &opened, "t-1 t-2"),
+            (3, "ann", &opened, "t-1 t-2 t-3"),
+            // The oldest one that is left is older.
+            (4, "ann", &ends(2), "t-1 t-3 t-4"),
+            (5, "bob", &ends(3), "t-1 t-4 t-5"),
+            // Those after it have been removed before.
+            (6, "carl", &ends(3), "t-4 t-5 t-6"),
+        ] {
+            store.save(&ended(number, owner)).unwrap();
+            assert_eq!(store.complete_since(), since);
+            assert_eq!(ids(&store).join(" "), left);
+            if number == 3 {
+                // Nothing has been removed yet, for all that is known.
+                let store = ResultStore::open(dir.path(), 3).unwrap();
+                assert_eq!(store.complete_since(), "2300-01-01T00:00:00Z");
+            }
+        }
+        // With a lower limit, several go at once.
+        let mut store = ResultStore::open(dir.path(), 1).unwrap();
+        assert_eq!(store.complete_since(), ends(3));
+        store.save(&ended(7, "ann")).unwrap();
+        assert_eq!(ids(&store), ["t-7"]);
+        assert_eq!(store.complete_since(), ends(6));
     }
 
     #[test]
@@ -710,6 +869,11 @@ pub(crate) mod tests {
                 unanswered: 5,
                 in_flight_drops: 11,
                 generator_errors: 2,
+                fast_open: FastOpenCounts {
+                    accepted: 3,
+                    lost: 1,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             abandoned_requests: 1,
@@ -793,6 +957,8 @@ pub(crate) mod tests {
             (stored.in_flight_drops, stored.abandoned_requests),
             (Some(11), Some(1))
         );
+        let fast_open = stored.tcp_fast_open.unwrap();
+        assert_eq!((fast_open.accepted, fast_open.lost), (3, 1));
         assert_eq!(stored.unanswered, Some(5 + 11 + 1));
         let verdict = stored.verdict.unwrap();
         let actual: Vec<_> = verdict.criteria[1..]
@@ -999,6 +1165,28 @@ pub(crate) mod tests {
         assert_eq!(files, [true, false, false, false, true]);
     }
 
+    /// If the clock was ahead for a while, all later tests would seem to be older.
+    #[test]
+    fn a_wrong_clock_does_not_remove_the_latest_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 3).unwrap();
+        for i in 1..=2 {
+            // Older releases did not store in which order they ended.
+            store.save(&finished(i, "ann", 50 + i)).unwrap();
+        }
+        for (i, year) in [(3, 2036), (4, 2036), (5, 2026), (6, 2026)] {
+            let mut entry = finished(i, "ann", 1);
+            entry.info.completed_at = Some(format!("{year}-01-02T03:04:01Z"));
+            entry.ended = Some(store.next_end());
+            store.save(&entry).unwrap();
+            let latest = [i - 2, i - 1, i].map(|i| format!("t-{i}"));
+            assert_eq!(ids(&store), latest);
+        }
+        drop(store);
+        let store = ResultStore::open(dir.path(), 1).unwrap();
+        assert_eq!(ids(&store), ["t-4", "t-5", "t-6"]);
+    }
+
     #[test]
     fn one_unreadable_file_does_not_hide_the_other_tests() {
         let dir = tempfile::tempdir().unwrap();
@@ -1093,6 +1281,28 @@ pub(crate) mod tests {
         std::fs::remove_file(dir.path().join(UNWANTED)).unwrap();
         std::fs::create_dir(dir.path().join(UNWANTED)).unwrap();
         assert!(open().unwanted().is_empty());
+    }
+
+    /// Not knowing an ID is better than going by an old one.
+    #[test]
+    fn the_ids_of_uses_are_known_or_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ResultStore::open(dir.path(), 10).unwrap();
+        let uses = |id: &str| BTreeMap::from([("a:1".to_string(), id.to_string())]);
+        assert!(open().uses().is_empty());
+        open().set_uses(uses("1"));
+        assert_eq!(open().uses(), &uses("1"));
+        let mut store = open();
+        // Nothing can be written, for example because the disk is full.
+        fs::create_dir(dir.path().join("last-uses.tmp")).unwrap();
+        store.set_uses(uses("2"));
+        assert_eq!(store.uses(), &uses("2"));
+        assert!(open().uses().is_empty());
+        fs::remove_dir(dir.path().join("last-uses.tmp")).unwrap();
+        store.set_uses(uses("3"));
+        assert_eq!(open().uses(), &uses("3"));
+        fs::write(dir.path().join(USES), "[").unwrap();
+        assert!(open().uses().is_empty());
     }
 
     #[test]

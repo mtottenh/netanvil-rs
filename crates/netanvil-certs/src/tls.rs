@@ -1,24 +1,34 @@
 //! Connections on which both sides prove who they are.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use netanvil_serve::{Credentials, Kind, Mark, Usage};
+use netanvil_serve::{timestamp, Kind, Mark, RevocationList, Serial, Usage};
+use rcgen::CertificateParams;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{Resumption, WebPkiServerVerifier};
+use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{
+    CertificateDer, PrivateKeyDer, ServerName, SignatureVerificationAlgorithm, TrustAnchor,
+    UnixTime,
+};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
-use rustls::sign::{CertifiedKey, SingleCertAndKey};
+use rustls::server::WebPkiClientVerifier;
+use rustls::sign::CertifiedKey;
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, OtherError,
-    RootCertStore, ServerConfig, SignatureScheme,
+    CertificateError, DigitallySignedStruct, DistinguishedName, OtherError, RootCertStore,
+    SignatureScheme,
+};
+use webpki::{
+    EndEntityCert, KeyUsage, RevocationCheckDepth, RevocationOptionsBuilder, UnknownStatusPolicy,
+    VerifiedPath,
 };
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -26,8 +36,14 @@ use crate::certificate::{
     addresses, check_addresses, how_to_renew, how_to_request, point_in_time, utc,
 };
 use crate::files::{self, Rule};
-use crate::keys::has_passphrase;
-use crate::{Address, Details, Error};
+use crate::keys::{has_passphrase, to_pem};
+use crate::{Address, Details, Error, Fingerprint, List, Number, Scope};
+
+/// The name of the file with the lists of revoked certificates.
+pub(crate) const LISTS: &str = "crl.pem";
+
+/// Whoever changes something in a directory locks this name in it.
+pub(crate) const LOCK: &str = "certs";
 
 /// What one side of a connection needs, in PEM form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,114 +56,85 @@ pub struct Files {
 }
 
 impl Files {
-    /// For a service of this kind. Nobody can talk to it without a certificate of a
-    /// CA that it trusts. What such a client may do is not decided here.
-    pub fn server(&self, kind: Kind, now: SystemTime) -> Result<Arc<ServerConfig>, Error> {
-        let own = self.load(kind, now)?;
-        let provider = provider();
-        let clients = Clients::new(&own.cas, &provider).map_err(Error::file(&self.trusted))?;
-        let mut config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_client_cert_verifier(Arc::new(clients))
-            .with_cert_resolver(Arc::new(SingleCertAndKey::from(own.certificate)));
-        // A client that comes back would keep the certificate of its last visit,
-        // without another look at it.
-        config.session_storage = Arc::new(NoServerSessionStorage {});
-        config.send_tls13_tickets = 0;
-        Ok(Arc::new(config))
-    }
-
-    /// For a client of this kind. It only talks to services of the kind `server`
-    /// with a certificate of a CA that it trusts.
-    pub fn client(&self, kind: Kind, server: Kind, now: SystemTime) -> Result<Credentials, Error> {
-        let own = self.load(kind, now)?;
-        let provider = provider();
-        let servers = Servers::new(server, &own.cas, &provider);
-        let servers = servers.map_err(Error::file(&self.trusted))?;
-        let mut config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(servers))
-            .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(own.certificate)));
-        config.resumption = Resumption::disabled();
-        Ok(Credentials {
-            tls: Arc::new(config),
-            until: own.until,
-        })
-    }
-
-    fn load(&self, kind: Kind, now: SystemTime) -> Result<Identity, Error> {
-        let dir = self.dir(kind);
-        let own = self.check(self.read()?, kind, dir, now)?;
-        if is_of_another_ca(&own.cas, &own.certificate.cert, kind) {
-            let remedy = match dir {
-                Some(_) => format!(
-                    ". To have one of these sign the next: {}",
-                    how_to_renew(kind, dir)
-                ),
-                None => String::new(),
-            };
-            tracing::warn!(
-                "no CA in {} has signed {}. That is only right if the other side trusts \
-                 others{remedy}",
-                self.trusted.display(),
-                self.certificate.display()
-            );
-        }
-        Ok(own)
+    /// Where the lists of revoked certificates are: beside the CAs that have signed
+    /// them.
+    pub fn lists(&self) -> PathBuf {
+        files::above(&self.trusted).join(LISTS)
     }
 
     /// The directory of these files if they have the names that they have in a
     /// [`Dir`](crate::Dir). Otherwise no command replaces them.
-    fn dir(&self, kind: Kind) -> Option<&Path> {
+    pub(crate) fn dir(&self, kind: Kind) -> Option<&Path> {
         let dir = files::above(&self.key);
         let names = [self.key.clone(), self.certificate.clone()];
         let usual = ["key", "crt"].map(|ending| dir.join(format!("{kind}.{ending}")));
         (names == usual).then_some(dir)
     }
 
-    fn read(&self) -> Result<Content, Error> {
-        for path in [&self.trusted, &self.certificate, &self.key] {
+    pub(crate) fn read_trust(&self) -> Result<TrustContent, Error> {
+        files::check_dir(files::above(&self.trusted))?;
+        let lists = self.lists();
+        Ok(TrustContent {
+            cas: files::read(&self.trusted, Rule::Trusted)?,
+            lists: match files::exists(&lists)? {
+                true => Some(files::read(&lists, Rule::Trusted)?),
+                false => None,
+            },
+        })
+    }
+
+    pub(crate) fn read_own(&self) -> Result<OwnContent, Error> {
+        for path in [&self.certificate, &self.key] {
             files::check_dir(files::above(path))?;
         }
-        Ok(Content {
-            trusted: files::read(&self.trusted, Rule::Trusted)?,
+        Ok(OwnContent {
             certificate: files::read(&self.certificate, Rule::Trusted)?,
             key: files::read(&self.key, Rule::Secret)?,
         })
     }
 
-    /// Whether this can be used. The paths are for errors, and so is `dir`, where a
-    /// command can replace the certificate.
-    pub(crate) fn check(
-        &self,
-        content: Content,
-        kind: Kind,
-        dir: Option<&Path>,
-        now: SystemTime,
-    ) -> Result<Identity, Error> {
-        let cas = certificates(&content.trusted)
+    /// Whom to believe, if this is in the files. The paths are for errors.
+    pub(crate) fn trust(&self, content: &TrustContent) -> Result<Trust, Error> {
+        let cas = certificates(&content.cas)
             .and_then(|all| {
                 all.into_iter()
                     .map(TrustedCa::read)
                     .collect::<Result<Vec<_>, _>>()
             })
             .map_err(Error::file(&self.trusted))?;
+        let lists = match &content.lists {
+            Some(pem) => List::all(pem),
+            None => Ok(Vec::new()),
+        };
+        lists
+            .and_then(|lists| Trust::new(cas, lists))
+            .map_err(Error::file(&self.lists()))
+    }
+
+    /// Whether anybody could be believed now.
+    pub(crate) fn check_cas(&self, trust: &Trust, now: SystemTime) -> Result<(), Error> {
         // Others may be there for later, or still.
-        let checked = cas.iter().map(|ca| {
-            let remedy = "everybody needs a certificate of a new CA (netanvil-cli certs init)";
-            ca.validity.check("the CA", now, remedy)
-        });
+        let checked = trust.cas.iter().map(|ca| ca.check_dates(now));
         checked
             .reduce(|one, other| one.or(other))
             .unwrap_or(Ok(()))
-            .map_err(Error::file(&self.trusted))?;
+            .map_err(Error::file(&self.trusted))
+    }
 
+    /// Who somebody of this kind is, if this is in the files. The paths are for errors,
+    /// and so is `dir`, where a command can replace the certificate.
+    pub(crate) fn own(
+        &self,
+        content: &OwnContent,
+        kind: Kind,
+        dir: Option<&Path>,
+        now: SystemTime,
+    ) -> Result<Own, Error> {
         let certificate = Error::file(&self.certificate);
         let chain = certificates(&content.certificate).map_err(&certificate)?;
-        let until = check_own(&chain[0], kind, dir, now).map_err(&certificate)?;
+        let validity = check_own(&chain[0], kind, dir, now).map_err(&certificate)?;
+        let mark = Mark::read(&chain[0]).map_err(&certificate)?;
+        let serial = Serial::read(&chain[0]).map_err(&certificate)?;
         let key = PrivateKeyDer::from_pem_slice(&content.key).map_err(|_| {
             Error::file(&self.key)(match has_passphrase(&content.key) {
                 true => "it has a passphrase, but nobody can be asked for it".into(),
@@ -172,48 +159,350 @@ impl Files {
                 _ => format!("cannot use this key: {e}"),
             })
         })?;
-        Ok(Identity {
-            cas,
-            certificate,
-            until,
+        Ok(Own {
+            certificate: Arc::new(certificate),
+            mark,
+            validity,
+            serial,
         })
     }
 }
 
-/// What is in [`Files`]. It has no `Debug`, because of the key.
-pub(crate) struct Content {
-    pub trusted: Vec<u8>,
+/// What is in the files that say whom to believe.
+#[derive(PartialEq, Eq)]
+pub(crate) struct TrustContent {
+    pub cas: Vec<u8>,
+    pub lists: Option<Vec<u8>>,
+}
+
+/// What is in the other [`Files`]. It has no `Debug`, because of the key.
+#[derive(PartialEq, Eq)]
+pub(crate) struct OwnContent {
     pub certificate: Vec<u8>,
     pub key: Vec<u8>,
 }
 
-/// One side of a connection.
-pub(crate) struct Identity {
-    /// Whom it trusts. At least one.
-    pub cas: Vec<TrustedCa>,
-    /// Its own certificate, with the key.
-    pub certificate: CertifiedKey,
-    /// When that ends.
-    pub until: SystemTime,
+/// Who one side of a connection is.
+#[derive(Clone)]
+pub(crate) struct Own {
+    /// The certificate, with the key.
+    pub certificate: Arc<CertifiedKey>,
+    /// Only an agent can be there without one.
+    pub mark: Option<Mark>,
+    pub validity: Validity,
+    pub serial: Serial,
 }
 
-pub(crate) struct TrustedCa {
-    pub der: CertificateDer<'static>,
-    validity: Validity,
+/// Whom one side of a connection believes.
+#[derive(Clone, Default)]
+pub(crate) struct Trust {
+    /// None of them means nobody.
+    pub cas: Vec<TrustedCa>,
+    /// The lists of those between one of these and a certificate. If one was in a file,
+    /// nobody can say in advance whether it is genuine: that shows in a connection.
+    pub others: Vec<List>,
+}
+
+/// How much of the file with all lists those of CAs between others may fill. Otherwise
+/// such a CA could make one that leaves no room for the list that revokes it.
+const ROOM_FOR_OTHERS: usize = files::MAX_BYTES as usize / 2;
+
+/// So many characters of the name of a CA are told to others.
+const MAX_NAME: usize = 256;
+
+impl Trust {
+    pub fn new(mut cas: Vec<TrustedCa>, lists: Vec<List>) -> Result<Self, String> {
+        let mut others = Vec::new();
+        for list in lists {
+            let (mut is_named, mut is_genuine) = (false, false);
+            for ca in &mut cas {
+                is_named |= list.names(&parse(&ca.der)?);
+                is_genuine |= ca.take(&list)?;
+            }
+            match (is_named, is_genuine) {
+                (true, false) => {
+                    return Err(
+                        "there is a list of revoked certificates in it that a CA with the \
+                                same name has signed, but with another key"
+                            .into(),
+                    )
+                }
+                (true, true) => {}
+                (false, _) => others.push(list),
+            }
+        }
+        Ok(Self {
+            cas,
+            others: List::newest(others),
+        })
+    }
+
+    /// The lists with their CAs, for people.
+    pub fn lists_by_ca(&self) -> impl Iterator<Item = (String, &List)> {
+        let of_cas = self
+            .cas
+            .iter()
+            .filter_map(|ca| Some((ca.to_string(), ca.list()?)));
+        let of_others = self.others.iter().map(|list| (list.name_of_ca(), list));
+        of_cas.chain(of_others)
+    }
+
+    /// All lists, each of them once.
+    pub fn lists(&self) -> impl Iterator<Item = &List> {
+        let of_cas = self.cas.iter().enumerate().filter_map(|(n, ca)| {
+            let list = ca.list.as_ref()?;
+            // One CA can be there with two certificates.
+            let is_first = self.cas[..n]
+                .iter()
+                .all(|ca| ca.list.as_ref() != Some(list));
+            is_first.then_some(list)
+        });
+        of_cas.chain(&self.others)
+    }
+
+    /// The newest list that this CA has signed, whether it is one of these or not.
+    fn list_of(&self, ca: &CertificateDer) -> Result<Option<&List>, String> {
+        let ca = parse(ca)?;
+        let mut newest: Option<&List> = None;
+        for list in self.lists() {
+            if newest.is_none_or(|newest| list.is_newer_than(newest)) && list.is_signed_by(&ca)? {
+                newest = Some(list);
+            }
+        }
+        Ok(newest)
+    }
+
+    /// Go by a list that somebody has brought if it is genuine and newer than the present
+    /// one of the same CA. That has to be one of these, or one of those `between` them and
+    /// the certificate of whoever has brought it. Returns whether something is new.
+    pub fn take(&mut self, list: &List, between: &[CertificateDer]) -> Result<bool, String> {
+        let (mut is_known, mut is_new) = (false, false);
+        for ca in &mut self.cas {
+            let signer = parse(&ca.der)?;
+            // Two CAs can have the same name, but no file can have the lists of both then.
+            is_known |= list.names(&signer);
+            if list.is_signed_by(&signer)? && list.may_replace(ca.list()) {
+                ca.list = Some(list.clone());
+                is_new = true;
+            }
+        }
+        if is_known {
+            return Ok(is_new);
+        }
+        for ca in between {
+            let signer = parse(ca)?;
+            // `webpki` accepts nothing of a CA with a list that it may not sign.
+            let usage = signer.key_usage().ok().flatten();
+            let may_sign = usage.is_none_or(|usage| usage.value.crl_sign());
+            let is_genuine = may_sign && list.is_signed_by(&signer)?;
+            if !is_genuine || !list.may_replace(self.list_of(ca)?) {
+                continue;
+            }
+            let is_older = |other: &List| other.is_signed_by(&signer).unwrap_or(false);
+            let others = self.others.iter().filter(|other| !is_older(other));
+            let others: Vec<_> = others.chain([list]).cloned().collect();
+            if List::to_pem(&others).len() <= ROOM_FOR_OTHERS {
+                self.others = others;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The newest list of each of these CAs, and of those `between` them and a certificate,
+    /// for others to compare.
+    pub fn newest_lists(&self, between: &[CertificateDer]) -> Vec<RevocationList> {
+        let of_cas = self.cas.iter().map(|ca| (ca.name.clone(), ca.list()));
+        let of_others = between.iter().filter_map(|ca| {
+            let name = parse(ca).ok()?.subject().to_string();
+            Some((name, self.list_of(ca).ok()?))
+        });
+        let mut newest = Vec::new();
+        for (ca, list) in of_cas.chain(of_others) {
+            let one = RevocationList {
+                // Nobody has to read or keep more than that.
+                ca: ca.chars().take(MAX_NAME).collect(),
+                number: list.map(|list| list.number().to_string()),
+                issued: list.map(|list| timestamp(list.issued())),
+            };
+            // One CA can be there with two certificates.
+            if !newest.contains(&one) {
+                newest.push(one);
+            }
+        }
+        newest
+    }
+
+    /// These lists in PEM form. Those of others in the file are left out: nobody could say
+    /// whether they are genuine.
+    pub fn lists_for_others(&self, between: &[CertificateDer]) -> String {
+        let of_cas = self.cas.iter().filter_map(TrustedCa::list);
+        let of_others = between.iter().filter_map(|ca| self.list_of(ca).ok()?);
+        let mut lists: Vec<&List> = Vec::new();
+        for list in of_cas.chain(of_others) {
+            if !lists.contains(&list) {
+                lists.push(list);
+            }
+        }
+        List::to_pem(lists)
+    }
+
+    /// The same for one that somebody has brought, where anything else is a mistake.
+    pub fn take_new(&mut self, list: &List) -> Result<(), String> {
+        let mut is_genuine = false;
+        for ca in &mut self.cas {
+            if !ca.take(list)? {
+                continue;
+            }
+            is_genuine = true;
+            if let Some(present) = ca.list.as_ref().filter(|p| p.is_newer_than(list)) {
+                return Err(format!(
+                    "this list of revoked certificates has the number {}, but this machine has a \
+                     newer one with the number {}",
+                    list.number(),
+                    present.number()
+                ));
+            }
+        }
+        match is_genuine {
+            true => Ok(()),
+            false => Err("no CA that this machine trusts has signed this list".into()),
+        }
+    }
+
+    /// Go on with the lists of before where these are older or missing. Returns the CAs
+    /// for which that is so: whoever starts with these files does not know what was
+    /// revoked since.
+    pub fn keep(&mut self, before: &Self) -> Result<Vec<Kept>, String> {
+        let mut kept = Vec::new();
+        let mut keep = |ca, in_files: Option<List>, list: &List| {
+            kept.push(Kept {
+                ca,
+                was: in_files.map(|list| list.number().clone()),
+                list: list.clone(),
+            })
+        };
+        for list in before.lists() {
+            let mut is_known = false;
+            for ca in &mut self.cas {
+                let signer = parse(&ca.der)?;
+                is_known |= list.names(&signer);
+                if list.is_signed_by(&signer)? && list.replaces(ca.list()) {
+                    let old = ca.list.replace(list.clone());
+                    keep(ca.to_string(), old, list);
+                }
+            }
+            if is_known {
+                continue;
+            }
+            match self.others.iter_mut().find(|other| other.has_same_ca(list)) {
+                Some(present) if list.replaces(Some(present)) => {
+                    let old = std::mem::replace(present, list.clone());
+                    keep(list.name_of_ca(), Some(old), list);
+                }
+                // That of a CA that is not trusted any more goes with this CA.
+                None if before.others.contains(list) => {
+                    self.others.push(list.clone());
+                    keep(list.name_of_ca(), None, list);
+                }
+                _ => {}
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Whether the CA of this certificate has revoked it, as far as one of these lists
+    /// says so. Whoever sees the certificate checks more than that.
+    pub fn has_revoked(&self, certificate: &CertificateDer) -> bool {
+        parse(certificate).is_ok_and(|one| self.lists().any(|list| list.has_revoked(&one)))
+    }
+}
+
+/// A list in use that is newer than the one in the files.
+pub(crate) struct Kept {
+    /// Its CA, for people.
+    pub ca: String,
+    /// The number of the one in the files, if there is one.
+    pub was: Option<Number>,
+    pub list: List,
+}
+
+/// A CA that somebody trusts.
+#[derive(Clone)]
+pub struct TrustedCa {
+    pub(crate) der: CertificateDer<'static>,
+    /// It keeps that if it is renewed, and all that it signs has it.
+    name: String,
+    pub(crate) validity: Validity,
+    pub(crate) list: Option<List>,
+}
+
+/// For people, who can compare it.
+impl fmt::Display for TrustedCa {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fingerprint().fmt(f)
+    }
 }
 
 impl TrustedCa {
+    pub fn fingerprint(&self) -> Fingerprint {
+        Fingerprint::of(&self.der)
+    }
+
+    /// When its certificate ends, and with it all that it has signed.
+    pub fn until(&self) -> SystemTime {
+        self.validity.until
+    }
+
+    /// Whether it can only vouch for servers on this machine.
+    pub(crate) fn is_for_this_machine(&self) -> bool {
+        // Whatever cannot be read does not say so.
+        let params = CertificateParams::from_ca_cert_der(&self.der);
+        params.is_ok_and(|params| params.name_constraints == Scope::ThisMachine.limits())
+    }
+
+    /// Whether it is still allowed to vouch for anybody. The error is for those on this
+    /// machine.
+    pub(crate) fn check_dates(&self, now: SystemTime) -> Result<(), String> {
+        let remedy = "give it another life where it is (netanvil-cli certs renew ca), and \
+                      install its new ca.crt here";
+        self.validity.check(&format!("the CA {self}"), now, remedy)
+    }
+
+    /// The newest list that it has signed. Without one, nobody knows whether it has
+    /// revoked anything.
+    pub fn list(&self) -> Option<&List> {
+        self.list.as_ref()
+    }
+
+    pub(crate) fn pem(&self) -> String {
+        to_pem("CERTIFICATE", &self.der)
+    }
+
     /// With the key of anything else, its owner could sign for others.
-    pub fn read(der: CertificateDer<'static>) -> Result<Self, String> {
+    pub(crate) fn read(der: CertificateDer<'static>) -> Result<Self, String> {
         if !is_ca(&der)? {
             return Err("there is a certificate in it that is not that of a CA".into());
         }
         let validity = Validity::of(&der)?;
-        Ok(Self { der, validity })
+        Ok(Self {
+            name: parse(&der)?.subject().to_string(),
+            der,
+            validity,
+            list: None,
+        })
     }
 
-    pub fn until(&self) -> SystemTime {
-        self.validity.until
+    /// Go by this list if it is newer than the present one. Returns whether this CA has
+    /// signed it.
+    pub(crate) fn take(&mut self, list: &List) -> Result<bool, String> {
+        if !list.is_signed_by(&parse(&self.der)?)? {
+            return Ok(false);
+        }
+        if list.replaces(self.list()) {
+            self.list = Some(list.clone());
+        }
+        Ok(true)
     }
 }
 
@@ -228,11 +517,11 @@ pub(crate) fn parse<'a>(certificate: &'a CertificateDer) -> Result<X509Certifica
     Ok(certificate)
 }
 
-/// Whether everybody who trusts these CAs believes a certificate: that of a client,
-/// or of a server at each of its addresses. In the `chain`, those between it and the
-/// CA come after it, if there are any.
+/// Whether everybody who trusts the same believes a certificate: that of a client, or
+/// of a server at each of its addresses. In the `chain`, those between it and the CA
+/// come after it, if there are any.
 pub(crate) fn believe(
-    cas: &[TrustedCa],
+    trust: &Trust,
     chain: &[CertificateDer],
     details: &Details,
     now: SystemTime,
@@ -241,20 +530,16 @@ pub(crate) fn believe(
     // Without an address, there would be nothing to ask for.
     check_addresses(kind, &details.addresses)?;
     let (certificate, others) = chain.split_first().ok_or("there is no certificate")?;
-    let now = now
-        .duration_since(UNIX_EPOCH)
-        .map(UnixTime::since_unix_epoch)
-        .map_err(|_| "the clock of this machine is wrong")?;
-    let provider = provider();
+    let now = unix_time(now)?;
     let verified = match kind.usage() {
         Usage::Client => {
-            let clients = Clients::new(cas, &provider)?;
+            let clients = Clients::new(trust)?;
             clients
                 .verify_client_cert(certificate, others, now)
                 .map(drop)
         }
         Usage::Server => {
-            let servers = Servers::new(kind, cas, &provider)?;
+            let servers = Servers::new(kind, trust)?;
             details.addresses.iter().try_for_each(|address| {
                 let name = address.as_server_name();
                 let verified = servers.verify_server_cert(certificate, others, &name, &[], now);
@@ -262,37 +547,40 @@ pub(crate) fn believe(
             })
         }
     };
-    verified.map_err(|e| match is_about_the_ca(&e) {
-        true => "another CA has signed it, or the one between them is missing in the file".into(),
-        false => e.to_string(),
+    verified.map_err(|e| match e {
+        e if is_about_the_ca(&e) => {
+            "another CA has signed it, or the one between them is missing in the file".into()
+        }
+        rustls::Error::InvalidCertificate(CertificateError::Revoked) => {
+            "it has been revoked".into()
+        }
+        rustls::Error::InvalidCertificate(CertificateError::Other(why))
+        | rustls::Error::Other(why) => why.to_string(),
+        e => e.to_string(),
     })
 }
 
 /// Whether none of these CAs has signed a certificate for somebody of this kind,
 /// whatever else may be wrong with it.
-pub(crate) fn is_of_another_ca(cas: &[TrustedCa], chain: &[CertificateDer], kind: Kind) -> bool {
+pub(crate) fn is_of_another_ca(trust: &Trust, chain: &[CertificateDer], kind: Kind) -> bool {
     let is_unknown = || -> Result<bool, String> {
         let (certificate, others) = chain.split_first().ok_or("there is no certificate")?;
         // It may have ended, which would be said first.
-        let then = Validity::of(certificate)?.from;
-        let then = then.duration_since(UNIX_EPOCH).unwrap_or_default();
-        let then = UnixTime::since_unix_epoch(then);
-        let provider = provider();
-        let verified = match kind.usage() {
-            Usage::Client => Clients::new(cas, &provider)?
-                .verify_client_cert(certificate, others, then)
-                .map(drop),
+        let then = unix_time(Validity::of(certificate)?.from)?;
+        Ok(match kind.usage() {
+            Usage::Client => {
+                let clients = Clients::new(trust)?.trusted;
+                clients.have_not_signed(|ca| ca.verify_client_cert(certificate, others, then))
+            }
             Usage::Server => {
-                let servers = Servers::new(kind, cas, &provider)?.trusted;
+                let servers = Servers::new(kind, trust)?.trusted;
                 // The address comes after the CA.
                 let nowhere = ServerName::from(IpAddr::from([0, 0, 0, 0]));
-                servers.verify(then, |ca| {
+                servers.have_not_signed(|ca| {
                     ca.verify_server_cert(certificate, others, &nowhere, &[], then)
-                        .map(drop)
                 })
             }
-        };
-        Ok(verified.is_err_and(|e| is_about_the_ca(&e)))
+        })
     };
     is_unknown().unwrap_or(false)
 }
@@ -306,23 +594,36 @@ fn is_about_the_ca(error: &rustls::Error) -> bool {
     )
 }
 
+/// The time as `rustls` counts it.
+pub(crate) fn unix_time(time: SystemTime) -> Result<UnixTime, String> {
+    let since = time.duration_since(UNIX_EPOCH);
+    since
+        .map(UnixTime::since_unix_epoch)
+        .map_err(|_| "the clock of this machine is wrong".into())
+}
+
 /// All certificates in a text, which are at least one.
 pub(crate) fn certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
-    let all: Result<Vec<_>, _> = CertificateDer::pem_slice_iter(pem).collect();
-    match all {
-        Ok(all) if !all.is_empty() => Ok(all),
-        Ok(_) => Err("there is no certificate in it".into()),
-        Err(e) => Err(format!("a certificate is damaged: {e}")),
+    let all = certificates_in(pem)?;
+    match all.is_empty() {
+        true => Err("there is no certificate in it".into()),
+        false => Ok(all),
     }
 }
 
-/// Whether the other side accepts the own certificate, and until when.
+/// The same if there may be none.
+pub(crate) fn certificates_in(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
+    let all: Result<_, _> = CertificateDer::pem_slice_iter(pem).collect();
+    all.map_err(|e| format!("a certificate is damaged: {e}"))
+}
+
+/// Whether the other side accepts the own certificate, and how long it does.
 fn check_own(
     certificate: &CertificateDer,
     kind: Kind,
     dir: Option<&Path>,
     now: SystemTime,
-) -> Result<SystemTime, String> {
+) -> Result<Validity, String> {
     let ask = |wrong| format!("{wrong}. To ask for one: {}", how_to_request(kind, dir));
     if let Some(mark) = Mark::read(certificate)? {
         check_kind(&mark, kind).map_err(ask)?;
@@ -342,7 +643,7 @@ fn check_own(
         None => "replace it by the next one".into(),
     };
     validity.check("this certificate", now, &remedy)?;
-    Ok(validity.until)
+    Ok(validity)
 }
 
 /// Who a server is that should be one of this kind. `None` is an agent whose
@@ -442,12 +743,12 @@ pub(crate) fn check_kind(mark: &Mark, kind: Kind) -> Result<(), String> {
 /// When a certificate is valid.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Validity {
-    from: SystemTime,
-    until: SystemTime,
+    pub from: SystemTime,
+    pub until: SystemTime,
 }
 
 impl Validity {
-    pub(crate) fn of(certificate: &CertificateDer) -> Result<Self, String> {
+    pub fn of(certificate: &CertificateDer) -> Result<Self, String> {
         let certificate = parse(certificate)?;
         Ok(Self {
             from: point_in_time(certificate.validity().not_before)?,
@@ -469,24 +770,14 @@ impl Validity {
             utc(now)
         ))
     }
-
-    /// The same for the other side of a connection.
-    fn verify(&self, time: UnixTime) -> Result<(), CertificateError> {
-        let [not_before, not_after] = [self.from, self.until].map(|limit| {
-            let since = limit.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
-            UnixTime::since_unix_epoch(since)
-        });
-        if time < not_before {
-            return Err(CertificateError::NotValidYetContext { time, not_before });
-        }
-        if time >= not_after {
-            return Err(CertificateError::ExpiredContext { time, not_after });
-        }
-        Ok(())
-    }
 }
 
-fn provider() -> Arc<CryptoProvider> {
+/// Signatures of other kinds count for nothing.
+fn algorithms() -> &'static [&'static dyn SignatureVerificationAlgorithm] {
+    provider().signature_verification_algorithms.all
+}
+
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     #[allow(
         deprecated,
         reason = "it lacks a way to exchange keys that is not needed among our own programs"
@@ -494,72 +785,317 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// The CAs that somebody trusts. Each has a `webpki` of its own, as that does not
-/// say which one has vouched for a certificate.
-struct Trusted<V: ?Sized>(Vec<(Validity, Arc<V>)>);
+/// The CAs that somebody trusts, with what they have revoked.
+struct Trusted<V: ?Sized> {
+    /// Each has a verifier of its own, as those do not say which one has vouched for a
+    /// certificate. They do not know the lists.
+    cas: Vec<(TrustAnchor<'static>, Arc<V>)>,
+    trust: Trust,
+    usage: KeyUsage,
+    without_list: Mutex<Vec<CaWithoutList>>,
+}
+
+/// A CA between a trusted one and a certificate that somebody uses, if there is no list
+/// of it here. Whatever it has revoked is still accepted then.
+#[derive(Clone)]
+pub(crate) struct CaWithoutList {
+    pub id: Fingerprint,
+    /// Whoever makes a certificate chooses the names in it.
+    pub name: String,
+}
+
+/// How somebody has come to trust a certificate.
+struct Way {
+    ca: Validity,
+    /// The CAs between that one and the certificate.
+    between: Vec<CertificateDer<'static>>,
+}
 
 impl<V: ?Sized> Trusted<V> {
     fn new<E: fmt::Display>(
-        cas: &[TrustedCa],
+        trust: &Trust,
+        usage: Usage,
         verifier: impl Fn(Arc<RootCertStore>) -> Result<Arc<V>, E>,
     ) -> Result<Self, String> {
-        let each = cas.iter().map(|ca| {
+        let each = trust.cas.iter().map(|ca| {
             let mut roots = RootCertStore::empty();
             roots
                 .add(ca.der.clone())
                 .map_err(|e| format!("this CA cannot be used: {e}"))?;
+            let ca = roots.roots[0].clone();
             let verifier = verifier(Arc::new(roots));
             let verifier = verifier.map_err(|e| format!("this CA cannot be used: {e}"))?;
-            Ok((ca.validity, verifier))
+            Ok((ca, verifier))
         });
-        each.collect::<Result<_, String>>().map(Self)
+        Ok(Self {
+            cas: each.collect::<Result<_, String>>()?,
+            trust: trust.clone(),
+            usage: match usage {
+                Usage::Client => KeyUsage::client_auth(),
+                Usage::Server => KeyUsage::server_auth(),
+            },
+            without_list: Mutex::default(),
+        })
     }
 
     /// One of them, for what does not depend on the CA.
     fn any(&self) -> &V {
-        &self.0.first().expect("there is no file without a CA").1
+        &self.cas.first().expect("there is no file without a CA").1
     }
 
-    /// Whether one of the CAs vouches for a certificate, and is still allowed to:
-    /// `webpki` does not look at the dates of a CA.
+    /// Whether none of the CAs has signed a certificate, whatever may be wrong with it.
+    fn have_not_signed<T>(&self, verify: impl Fn(&V) -> Result<T, rustls::Error>) -> bool {
+        let mut verified = self.cas.iter().map(|(_, verifier)| verify(verifier));
+        verified.all(|verified| verified.is_err_and(|e| is_about_the_ca(&e)))
+    }
+
+    /// Whether one of the CAs vouches for a certificate, which came with these `others`,
+    /// and is still allowed to: `webpki` does not look at the dates of a CA. Nothing on
+    /// the way may have been revoked.
     fn verify<T>(
         &self,
+        certificate: &CertificateDer,
+        others: &[CertificateDer],
         now: UnixTime,
         verify: impl Fn(&V) -> Result<T, rustls::Error>,
-    ) -> Result<T, rustls::Error> {
+    ) -> Result<(T, Way), rustls::Error> {
         let unknown = rustls::Error::from(CertificateError::UnknownIssuer);
         let mut refused = unknown.clone();
-        for (ca, verifier) in &self.0 {
-            let verified = verify(verifier).and_then(|verified| {
-                ca.verify(now)?;
-                Ok(verified)
+        let time = UNIX_EPOCH + Duration::from_secs(now.as_secs());
+        for ((anchor, verifier), ca) in self.cas.iter().zip(&self.trust.cas) {
+            let verified = verify(verifier).map_err(|e| about_dates(e, certificate, time));
+            let verified = verified.and_then(|verified| {
+                ca.check_dates(time).map_err(Unclear)?;
+                let between = self.look_into_lists(anchor, ca, certificate, others, now)?;
+                let ca = ca.validity;
+                Ok((verified, Way { ca, between }))
             });
             match verified {
                 Err(e) if e == unknown => {}
                 Err(e) => refused = e,
-                verified => return verified,
+                Ok((verified, way)) => {
+                    self.note_missing_lists(&way.between);
+                    return Ok((verified, way));
+                }
             }
         }
         Err(refused)
     }
+
+    /// Whether a certificate that comes from this CA is in a list, or one of the CAs
+    /// between them. Returns those.
+    fn look_into_lists(
+        &self,
+        anchor: &TrustAnchor<'_>,
+        ca: &TrustedCa,
+        certificate: &CertificateDer,
+        others: &[CertificateDer],
+        now: UnixTime,
+    ) -> Result<Vec<CertificateDer<'static>>, rustls::Error> {
+        // More than a certificate can have, unless somebody wants to keep others busy.
+        const MAX_WAYS: usize = 8;
+        let certificate = EndEntityCert::try_from(certificate).map_err(unclear)?;
+        // `webpki` tries all ways if there are several, and what it says in the end can be
+        // about something else.
+        let (tried, why) = (Cell::new(0), Cell::new(None));
+        let check = |way: &VerifiedPath| {
+            if tried.replace(tried.get() + 1) >= MAX_WAYS {
+                return Err(webpki::Error::UnknownRevocationStatus);
+            }
+            let checked = self.check_status(anchor, ca, way, now);
+            checked.inspect_err(|e| why.set(Some(e.clone())))
+        };
+        let way = certificate.verify_for_usage(
+            algorithms(),
+            slice::from_ref(anchor),
+            others,
+            now,
+            self.usage,
+            None,
+            Some(&check),
+        );
+        match way {
+            Ok(way) => {
+                let between = way.intermediate_certificates();
+                Ok(between.map(|ca| ca.der().into_owned()).collect())
+            }
+            Err(e) => match why.take().unwrap_or(e) {
+                webpki::Error::CertRevoked => Err(CertificateError::Revoked.into()),
+                e => Err(unclear(e)),
+            },
+        }
+    }
+
+    /// The same for one way that is good otherwise. Each CA counts for itself: if there is
+    /// a list of it, that has to have an answer about what the CA has signed on this way.
+    /// If there is none, nobody can know whether the CA has revoked anything.
+    fn check_status(
+        &self,
+        anchor: &TrustAnchor<'_>,
+        ca: &TrustedCa,
+        way: &VerifiedPath<'_>,
+        now: UnixTime,
+    ) -> Result<(), webpki::Error> {
+        use {RevocationCheckDepth as Depth, UnknownStatusPolicy as Unknown};
+        let between: Vec<_> = way.intermediate_certificates().map(|ca| ca.der()).collect();
+        // From the CA that has signed the certificate up to the trusted one.
+        let mut lists = Vec::new();
+        for ca in &between {
+            // If nobody can check a list that says that it is of this CA, nobody knows.
+            let list = self.trust.list_of(ca);
+            lists.push(list.map_err(|_| webpki::Error::UnknownRevocationStatus)?);
+        }
+        lists.push(ca.list());
+
+        let ask = |lists: &[Option<&List>], depth, unknown| {
+            let lists: Vec<_> = lists.iter().flatten().map(|list| list.parsed()).collect();
+            let Ok(options) = RevocationOptionsBuilder::new(&lists) else {
+                // There is none.
+                return Ok(());
+            };
+            let options = options.with_depth(depth).with_status_policy(unknown);
+            let verified = way.end_entity().verify_for_usage(
+                algorithms(),
+                slice::from_ref(anchor),
+                &between,
+                now,
+                self.usage,
+                Some(options.build()),
+                None,
+            );
+            verified.map(drop)
+        };
+        ask(&lists[..1], Depth::EndEntity, Unknown::Deny)?;
+        // The same for the CAs in between. `webpki` cannot ask about one of them alone, so
+        // it must not mind that another one has no list. But a list that is only for some
+        // certificates may have no answer.
+        let mut of_cas = lists[1..].iter().flatten().peekable();
+        if of_cas.peek().is_none() {
+            return Ok(());
+        }
+        let unknown = match of_cas.any(|list| list.scope().is_some()) {
+            true => Unknown::Deny,
+            false => Unknown::Allow,
+        };
+        ask(&lists, Depth::Chain, unknown)
+    }
+
+    /// Remember which of these CAs have no list here, as nobody would notice otherwise.
+    fn note_missing_lists(&self, between: &[CertificateDer]) {
+        // Whoever has the key of a CA can make as many others as he likes.
+        const MAX_NOTED: usize = 100;
+        for ca in between {
+            if !self.trust.list_of(ca).is_ok_and(|list| list.is_none()) {
+                continue;
+            }
+            let id = Fingerprint::of(ca);
+            let mut noted = self.without_list.lock().unwrap();
+            if noted.len() < MAX_NOTED && noted.iter().all(|other| other.id != id) {
+                let name = parse(ca).map(|ca| ca.subject().to_string());
+                let name = name.unwrap_or_default();
+                noted.push(CaWithoutList { id, name });
+            }
+        }
+    }
+
+    fn without_list(&self) -> Vec<CaWithoutList> {
+        self.without_list.lock().unwrap().clone()
+    }
+}
+
+/// Why a certificate does not count here, although a trusted CA has signed it, if it is
+/// not revoked. `rustls` has no error for that, or none that helps.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Unclear(String);
+
+impl From<Unclear> for rustls::Error {
+    fn from(why: Unclear) -> Self {
+        CertificateError::Other(OtherError(Arc::new(why))).into()
+    }
+}
+
+/// `webpki` does not say whose dates are wrong, and people would look at the certificate.
+fn about_dates(
+    error: rustls::Error,
+    certificate: &CertificateDer,
+    now: SystemTime,
+) -> rustls::Error {
+    use CertificateError::{ExpiredContext, NotValidYetContext};
+    let date = |time: &UnixTime| utc(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
+    let of_ca = match &error {
+        rustls::Error::InvalidCertificate(ExpiredContext { not_after, .. }) => {
+            format!("was valid until {}", date(not_after))
+        }
+        rustls::Error::InvalidCertificate(NotValidYetContext { not_before, .. }) => {
+            format!("is not valid before {}", date(not_before))
+        }
+        _ => return error,
+    };
+    match Validity::of(certificate) {
+        Ok(own) if (own.from..own.until).contains(&now) => Unclear(format!(
+            "a CA between it and the trusted one {of_ca}, and here it is {}",
+            utc(now)
+        ))
+        .into(),
+        _ => error,
+    }
+}
+
+fn unclear(error: webpki::Error) -> rustls::Error {
+    let why = format!(
+        "no list of revoked certificates here says whether it, or a CA between it and the \
+         trusted one, has been revoked ({error}). The newest crl.pem of each CA has to be here"
+    );
+    Unclear(why).into()
 }
 
 /// Lets clients in that have a certificate of a trusted CA.
-struct Clients {
+pub(crate) struct Clients {
     trusted: Trusted<dyn ClientCertVerifier>,
     names: Vec<DistinguishedName>,
 }
 
 impl Clients {
-    fn new(cas: &[TrustedCa], provider: &Arc<CryptoProvider>) -> Result<Self, String> {
-        let trusted: Trusted<dyn ClientCertVerifier> = Trusted::new(cas, |roots| {
-            WebPkiClientVerifier::builder_with_provider(roots, provider.clone()).build()
+    pub fn new(trust: &Trust) -> Result<Self, String> {
+        let provider = provider();
+        let trusted: Trusted<dyn ClientCertVerifier> = Trusted::new(trust, Usage::Client, |ca| {
+            WebPkiClientVerifier::builder_with_provider(ca, provider.clone()).build()
         })?;
-        let verifiers = trusted.0.iter().map(|(_, verifier)| verifier);
+        let verifiers = trusted.cas.iter().map(|(_, verifier)| verifier);
         let names = verifiers.flat_map(|verifier| verifier.root_hint_subjects().to_vec());
         Ok(Self {
             names: names.collect(),
             trusted,
+        })
+    }
+
+    /// Those that have vouched for a client so far.
+    pub fn cas_without_list(&self) -> Vec<CaWithoutList> {
+        self.trusted.without_list()
+    }
+
+    /// The CAs between a trusted one and the certificate of a client, which comes first
+    /// in the `chain`. If this is an error, the client is not let in.
+    pub fn between(
+        &self,
+        chain: &[CertificateDer],
+        now: UnixTime,
+    ) -> Result<Vec<CertificateDer<'static>>, rustls::Error> {
+        let none = rustls::Error::NoCertificatesPresented;
+        let (certificate, others) = chain.split_first().ok_or(none)?;
+        self.verify(certificate, others, now)
+            .map(|(_, way)| way.between)
+    }
+
+    fn verify(
+        &self,
+        certificate: &CertificateDer,
+        others: &[CertificateDer],
+        now: UnixTime,
+    ) -> Result<(ClientCertVerified, Way), rustls::Error> {
+        self.trusted.verify(certificate, others, now, |ca| {
+            ca.verify_client_cert(certificate, others, now)
         })
     }
 }
@@ -581,9 +1117,8 @@ impl ClientCertVerifier for Clients {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        self.trusted.verify(now, |ca| {
-            ca.verify_client_cert(end_entity, intermediates, now)
-        })
+        let verified = self.verify(end_entity, intermediates, now);
+        verified.map(|(verified, _)| verified)
     }
 
     fn verify_tls12_signature(
@@ -615,22 +1150,78 @@ impl ClientCertVerifier for Clients {
 
 /// Talks to servers of one kind that have a certificate of a trusted CA for their
 /// address.
-struct Servers {
-    kind: Kind,
-    trusted: Trusted<WebPkiServerVerifier>,
+pub(crate) struct Servers {
+    pub kind: Kind,
+    trusted: Arc<Trusted<WebPkiServerVerifier>>,
     /// Agents that do not say what they are, for one warning about each.
-    unmarked: Mutex<HashSet<String>>,
+    unmarked: Arc<Mutex<HashSet<String>>>,
+    accepted: Mutex<Unchanged>,
+}
+
+/// A time in which no certificate begins or ends, so far as somebody has looked at
+/// them.
+#[derive(Debug, Clone, Copy, Default)]
+struct Unchanged {
+    from: Option<SystemTime>,
+    until: Option<SystemTime>,
+}
+
+impl Unchanged {
+    fn note(&mut self, date: SystemTime, now: SystemTime) {
+        match date <= now {
+            true => self.from = self.from.max(Some(date)),
+            false => self.until = Some(self.until.map_or(date, |until| until.min(date))),
+        }
+    }
+
+    fn has(&self, now: SystemTime) -> bool {
+        self.from.is_none_or(|from| from <= now) && self.until.is_none_or(|until| now < until)
+    }
 }
 
 impl Servers {
-    fn new(kind: Kind, cas: &[TrustedCa], provider: &Arc<CryptoProvider>) -> Result<Self, String> {
+    pub fn new(kind: Kind, trust: &Trust) -> Result<Self, String> {
+        let provider = provider();
         Ok(Self {
             kind,
-            trusted: Trusted::new(cas, |roots| {
-                WebPkiServerVerifier::builder_with_provider(roots, provider.clone()).build()
-            })?,
-            unmarked: Mutex::default(),
+            trusted: Arc::new(Trusted::new(trust, Usage::Server, |ca| {
+                WebPkiServerVerifier::builder_with_provider(ca, provider.clone()).build()
+            })?),
+            unmarked: Arc::default(),
+            accepted: Mutex::default(),
         })
+    }
+
+    /// The same without what it has seen so far.
+    pub fn afresh(&self) -> Self {
+        Self {
+            kind: self.kind,
+            trusted: self.trusted.clone(),
+            unmarked: self.unmarked.clone(),
+            accepted: Mutex::default(),
+        }
+    }
+
+    /// Those that have vouched for a server so far.
+    pub fn cas_without_list(&self) -> Vec<CaWithoutList> {
+        self.trusted.without_list()
+    }
+
+    /// Whether each server that it has accepted would still be accepted now.
+    pub fn still_accepts_all(&self, now: SystemTime) -> bool {
+        self.accepted.lock().unwrap().has(now)
+    }
+
+    /// Remember the dates of what was accepted.
+    fn accept(&self, certificate: &CertificateDer, way: &Way, now: UnixTime) {
+        let now = UNIX_EPOCH + Duration::from_secs(now.as_secs());
+        let all = [certificate].into_iter().chain(&way.between);
+        let all = all.filter_map(|certificate| Validity::of(certificate).ok());
+        let mut accepted = self.accepted.lock().unwrap();
+        for one in all.chain([way.ca]) {
+            accepted.note(one.from, now);
+            accepted.note(one.until, now);
+        }
     }
 
     fn check_mark(&self, certificate: &CertificateDer, name: &str) -> Result<(), String> {
@@ -674,7 +1265,7 @@ impl ServerCertVerifier for Servers {
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         let name = server_name.to_str();
-        let verified = self.trusted.verify(now, |ca| {
+        let verified = self.trusted.verify(end_entity, intermediates, now, |ca| {
             ca.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
         });
         let verified = verified.map_err(|e| match e {
@@ -684,9 +1275,14 @@ impl ServerCertVerifier for Servers {
             rustls::Error::InvalidCertificate(
                 CertificateError::InvalidPurpose | CertificateError::InvalidPurposeContext { .. },
             ) => WrongServer(not_a_server(end_entity, self.kind)).into(),
+            rustls::Error::InvalidCertificate(CertificateError::Other(why)) => {
+                WrongServer(format!("its certificate does not count here: {why}")).into()
+            }
             e => e,
-        })?;
+        });
+        let (verified, way) = verified?;
         self.check_mark(end_entity, &name).map_err(WrongServer)?;
+        self.accept(end_entity, &way, now);
         Ok(verified)
     }
 

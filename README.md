@@ -126,18 +126,23 @@ netanvil-cli certs sign 10.0.0.3.csr --as agent
 netanvil-cli certs sign leader1.csr --as leader --name leader1
 ```
 
-Copy each result back to the machine with its key, together with `ca.crt`, and put
-them in their places. This shows the fingerprint of the CA, which is the one that
-`certs init` has shown, and asks before the machine trusts it:
+Copy each result back to the machine with its key, together with `ca.crt` and
+`crl.pem`, and put them in their places. This shows the fingerprint of the CA, which is
+the one that `certs init` has shown, and asks before the machine trusts it:
 
 ```sh
-netanvil-cli certs install 10.0.0.2.crt ca.crt
+netanvil-cli certs install 10.0.0.2.crt ca.crt crl.pem
 ```
 
-The output of each command says how to go on, and netanvil-cli-certs(1) has the
-details. A certificate ends after a while, for example that of a leader after 90 days,
-and `netanvil-cli certs list` shows when. On the machine that needs the next one,
-`netanvil-cli certs renew leader` begins with the same steps again.
+The output of each command says how to go on. A certificate ends after a while, for
+example that of a leader after 90 days, and agents and leaders say in their logs when it
+is time for the next one: `netanvil-cli certs renew leader` begins with the same steps
+again. `certs revoke` takes one away before it ends, and leaders tell their agents.
+netanvil-cli-certs(1) has the details.
+
+Agents run the plugins of others. So an agent that can read the key of a leader takes no
+plugins: on a machine with both, let them run as two users. For the try-out above, that is
+not necessary, because its keys are of no use for other machines.
 
 | Kind | Who has it | What it is good for |
 |---|---|---|
@@ -215,12 +220,12 @@ Key API endpoints:
 | `/tests` | POST | Enqueue a new test |
 | `/tests` | GET | List tests (filter by status) |
 | `/tests/{id}` | GET | Test info and live progress |
-| `/tests/{id}` | DELETE | Cancel a running test |
+| `/tests/{id}` | DELETE | Cancel a queued or running test |
 | `/tests/{id}/result` | GET | Final aggregated result |
 | `/tests/{id}/hold` | PUT | Freeze rate at a given RPS |
 | `/tests/{id}/hold` | DELETE | Resume dynamic rate control |
 | `/tests/{id}/signal` | PUT | Push an external signal value |
-| `/agents` | GET | List discovered agents |
+| `/agents` | GET | State of the agents, who has used each of them last, and warnings |
 | `/health` | GET | Always `ok`. For probes, which have no certificate, use `--health-listen` |
 
 See [Security](docs/architecture.md#security) for who can do what, and what

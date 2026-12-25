@@ -6,7 +6,7 @@
 //! the section on security in `docs/architecture.md`:
 //!
 //! - [`Access`] has the certificate of a service, and the CA whose clients it talks
-//!   to. Nobody else gets an answer.
+//!   to. Nobody else gets an answer. A client is checked again for each request.
 //! - A [`Mark`] in a certificate says who its owner is. [`Port`] says whose
 //!   certificates count at a service: whoever controls an agent has no say in the
 //!   API of a leader.
@@ -14,9 +14,11 @@
 //!   cannot be added.
 //! - [`Kind::permissions`] is the only list of who may do what.
 //! - [`Caller`] is a client as a handler sees it: a name, and what it may do.
+//!   [`ClientAddress`] is where it comes from.
 //! - [`Audit`] is the record of who has changed something.
 //! - [`Service`] accepts connections and applies the limits.
-//! - [`Credentials`] is the counterpart of [`Access`] for those who use a service.
+//! - [`ClientTls`] is the counterpart of [`ServerTls`] for those who use a service.
+//! - [`OwnCertificate`] tells programs when somebody has to renew one.
 //! - [`HealthPort`] is for those without a certificate who can restart a service. It
 //!   says nothing else.
 //! - [`JsonBody`], [`ApiResponse`] and [`Refused`] are the form of what they accept
@@ -25,6 +27,7 @@
 mod access;
 mod answer;
 mod audit;
+mod ends;
 mod guard;
 mod health;
 mod limits;
@@ -34,9 +37,13 @@ mod server;
 #[cfg(test)]
 mod tests;
 
-pub use access::{is_loopback, Access, Caller, Credentials, Port, Who};
+pub use access::{
+    is_loopback, Access, Caller, Certificates, ClientAddress, ClientTls, Port, RevocationList,
+    ServerTls, Who,
+};
 pub use answer::{without_values, ApiResponse, JsonBody, Refused};
 pub use audit::{timestamp, About, Audit};
+pub use ends::{unix_seconds, OwnCertificate};
 pub use guard::MAX_BODY_BYTES;
 pub use health::HealthPort;
 pub use mark::{Kind, Mark, Name, Serial, Usage};

@@ -1889,6 +1889,8 @@ mod tests {
             assert_eq!(queue.cancel(&id, &olga), Ok(CancelResult::Cancelled));
             assert!(queue.get_info(&id).unwrap().not_stored.is_some());
             assert_eq!(queue.get_entry(&id).is_some(), is_kept);
+            // An answer with it needs a place.
+            assert_eq!(queue.size_of_entry(&id), bytes);
         }
     }
 }

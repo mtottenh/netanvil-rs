@@ -1399,11 +1399,15 @@ fn a_client_gets_one_large_answer_at_a_time() {
 /// As long as the number in its path, which nobody knows before.
 #[utoipa::path(get, path = "/any/{length}", responses((status = 200)))]
 async fn get_any(
+    State(made): State<Made>,
     caller: Caller,
     answers: LargeAnswers,
     Path(length): Path<usize>,
 ) -> Result<axum::response::Response, Refused> {
-    let text = async { Ok(" ".repeat(length)) };
+    let text = async {
+        made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(" ".repeat(length))
+    };
     answers.send(&caller, text).await
 }
 
@@ -1411,7 +1415,8 @@ async fn get_any(
 fn only_a_large_answer_keeps_its_place() {
     let service = bind(Port::LeaderServer);
     let routes = Routes::default().add_large(Permission::ReadTests, route!(get_any));
-    let addr = serve(service, routes);
+    let made = Made::default();
+    let addr = serve(service, routes.with_state(made.clone()));
     let ask = move |length: usize| {
         let mut stream = connect(addr, Some("viewer:ann"));
         let request = format!("GET /any/{length} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
@@ -1424,6 +1429,8 @@ fn only_a_large_answer_keeps_its_place() {
     let next = std::thread::spawn(move || ask(1000));
     std::thread::sleep(A_WHILE);
     assert!(!next.is_finished());
+    // It takes memory as soon as it is made.
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 4);
     large.read_to_end(&mut Vec::new()).unwrap();
     next.join().unwrap();
 }

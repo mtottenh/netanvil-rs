@@ -29,6 +29,7 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 libc = { workspace = true }
+hostname = "0.4"
 signal-hook-registry = "1.4"
 rustls = { version = "0.23", features = ["ring"] }
 tempfile = "3"

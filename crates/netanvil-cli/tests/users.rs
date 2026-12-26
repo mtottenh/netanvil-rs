@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use clients::https;
 use home::{
     command_in, finish, has_openssh, in_the_readme, soon, terminal, with, Running, Service, User,
+    PUBLIC_KEY,
 };
 use netanvil_certs::{Details, Files};
 use netanvil_login::roles;
@@ -661,6 +662,49 @@ fn whoever_cannot_log_in_is_told_why() {
     let why = refused["error"].as_str().unwrap();
     let expected = "belongs to ann, but somebody wanted to log in with it as bob";
     assert!(why.contains(expected), "{why}");
+}
+
+/// Otherwise both would run the tests that wait there.
+#[test]
+fn a_directory_belongs_to_one_daemon_at_a_time() {
+    let machine = User::new();
+    machine.succeed("init");
+    fs::write(machine.path("ann.pub"), PUBLIC_KEY).unwrap();
+    let users =
+        |args: &str| machine.run(&format!("netanvil-cli users --results-dir results {args}"));
+    users("add ann --as operator --ssh-key ann.pub");
+    let start = || Service::start(machine.shell(DAEMON));
+    let first = start();
+    soon("the daemon has not begun", || {
+        first.has_said("loaded test history")
+    });
+    // The second time after commands that have changed files there.
+    for _ in 0..2 {
+        let before = machine.contents();
+        let (code, _, error) = finish(&mut machine.shell(DAEMON));
+        assert_eq!(code, 1, "{error}");
+        let other = format!("--results-dir results: process {} on ", first.id());
+        for expected in [&other, "--listen 127.0.0.1:0, since 20"] {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(machine.contents(), before);
+        // These are for a daemon that runs.
+        users("set ann --as viewer");
+        users("reset-ca");
+        assert!(users("list").contains("ann  viewer"));
+    }
+    // It has no time to clean up.
+    drop(first);
+    let next = start();
+    let (_, _, error) = finish(&mut machine.shell(DAEMON));
+    assert!(
+        error.contains(&format!("process {} on ", next.id())),
+        "{error}"
+    );
+    // Another one has its own.
+    let others = with(DAEMON, &[("results-dir results", "results-dir others")]);
+    machine.run("netanvil-cli users add ann --as operator --ssh-key ann.pub --results-dir others");
+    Service::start(machine.shell(&others));
 }
 
 /// Whoever has just logged in wants to see that it is good for something.

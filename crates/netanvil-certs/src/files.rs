@@ -333,6 +333,28 @@ pub(crate) fn try_lock(path: &Path) -> Result<Option<File>, Error> {
     }
 }
 
+/// Have this for one process alone, until the result is dropped or the process has ended,
+/// however that happens. `who` tells people which process it is, in one line. If another one
+/// has it, the inner error is what that one has said about itself.
+pub fn occupy(path: &Path, who: &str) -> Result<Result<File, String>, Error> {
+    let (mut lock, path) = lock_file(path)?;
+    match lock.try_lock() {
+        Ok(()) => {
+            // Only the lock counts, so a full disk is no reason to do without it.
+            let _ = lock.set_len(0).and_then(|()| writeln!(lock, "{who}"));
+            Ok(Ok(lock))
+        }
+        Err(TryLockError::WouldBlock) => {
+            let other = std::fs::read_to_string(&path).unwrap_or_default();
+            Ok(Err(match other.trim_end() {
+                "" => "a process that could not write there who it is".into(),
+                other => other.into(),
+            }))
+        }
+        Err(TryLockError::Error(e)) => Err(Error::io(&path)(e)),
+    }
+}
+
 /// Not the file itself, as `replace` puts another one in its place. It stays, because
 /// others may already wait for it.
 fn lock_file(path: &Path) -> Result<(File, PathBuf), Error> {
@@ -696,6 +718,27 @@ mod tests {
         second.lock().unwrap();
         let mode = second.metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, FOR_ITS_OWNER);
+    }
+
+    #[test]
+    fn whoever_wants_what_another_one_has_hears_who_that_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon");
+        let first = occupy(&path, "the first one").unwrap().unwrap();
+        for _ in 0..2 {
+            let other = occupy(&path, "somebody else").unwrap().unwrap_err();
+            assert_eq!(other, "the first one");
+        }
+        occupy(&dir.path().join("other"), "me").unwrap().unwrap();
+        drop(first);
+        let next = occupy(&path, "next").unwrap().unwrap();
+        assert_eq!(occupy(&path, "").unwrap().unwrap_err(), "next");
+        // Its disk was full, for example.
+        next.set_len(0).unwrap();
+        let other = occupy(&path, "").unwrap().unwrap_err();
+        assert!(other.contains("could not write"), "{other}");
+        let lock = path.with_extension("lock").metadata().unwrap();
+        assert_eq!(lock.permissions().mode() & 0o7777, FOR_ITS_OWNER);
     }
 
     #[test]

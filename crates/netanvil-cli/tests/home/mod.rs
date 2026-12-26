@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 pub const PROGRAM: &str = env!("CARGO_BIN_EXE_netanvil-cli");
 
+/// Of an SSH key. Nobody has the other half of it.
+pub const PUBLIC_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g ann@example\n";
+
 /// Somebody with a home directory of their own, where all commands are run.
 pub struct User {
     pub home: tempfile::TempDir,
@@ -186,6 +189,11 @@ impl Service {
             port: port.expect("the service says nothing").unwrap(),
             log: so_far,
         }
+    }
+
+    /// The ID of its process.
+    pub fn id(&self) -> u32 {
+        self._process.0.id()
     }
 
     /// Whether this is in its log by now.

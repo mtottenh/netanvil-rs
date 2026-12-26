@@ -42,10 +42,17 @@ workload) where an external scheduler or UI drives test execution.
 	After a restart, the daemon runs the tests that
 	were still queued and marks one that was running as failed. The files _leader-id_,
 	_unwanted_, _last-uses_ and _complete-since_ let it recognize and end its earlier tests
-	on the agents, so two daemons must not share a directory. If a test cannot be stored,
+	on the agents. If a test cannot be stored,
 	for example because the disk is full, it is not accepted or not started. The result of
 	one that was already running is only kept until the daemon ends, and _not_stored_ in
 	the answers of the API says why. Default: _/opt/netanvil-rs/results_.
+
+	Each daemon needs a directory of its own, as two of them would both run the tests that
+	wait there. So a second one does not start, and names the process that has the directory
+	already. This is what _daemon.lock_ is for. The file stays when the daemon has ended, but
+	then it does not count any more, even if the process was killed. On a network file
+	system, that can take a minute or two after a machine has crashed. If its server never
+	notices that the machine is gone for good, delete the file.
 
 *--max-results* _N_
 	How many tests are kept after their end, with their results. That includes

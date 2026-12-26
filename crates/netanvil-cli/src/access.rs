@@ -1,14 +1,16 @@
 //! Arguments about certificates. Every service needs one, and so does each of its
 //! clients.
 
+use std::fs::File;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use netanvil_certs::files::{self, quoted};
-use netanvil_certs::{Clock, Files, Places, UserCa};
+use netanvil_certs::{utc, Clock, Files, Places, UserCa};
 use netanvil_login::{Entrance, SshKey};
 use netanvil_serve::{Access, Audit, ClientTls, Kind, Usage};
 
@@ -97,6 +99,26 @@ pub struct DaemonFiles {
 impl DaemonFiles {
     pub fn results(&self) -> &Path {
         &self.results_dir
+    }
+
+    /// Two daemons with one directory would run each other's tests. So this process has it
+    /// alone, until the result is dropped or the process has ended, however that happens.
+    pub fn occupy(&self, listen: &str) -> Result<File> {
+        let host = hostname::get().map(|name| name.to_string_lossy().into_owned());
+        let me = format!(
+            "process {} on {}, --listen {listen}, since {}",
+            std::process::id(),
+            host.unwrap_or_else(|_| "an unknown host".into()),
+            utc(SystemTime::now())
+        );
+        let place = self.results_dir.join("daemon");
+        files::occupy(&place, &me)?.map_err(|other| {
+            anyhow!(
+                "another leader daemon uses --results-dir {}: {other}. Each of them needs a \
+                 directory of its own",
+                self.results_dir.display()
+            )
+        })
     }
 
     /// The list of users.

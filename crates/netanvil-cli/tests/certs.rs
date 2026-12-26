@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 use clients::https;
 use home::{
     command_in, commands, commands_of_blocks, commands_of_comments, finish, has_openssh,
-    in_the_readme, soon, terminal, values, with, Running, Service, User,
+    in_the_readme, soon, terminal, values, with, Running, Service, User, PUBLIC_KEY,
 };
 use logins::log_in;
 use netanvil_certs::{Ca, Files, Places, Scope};
@@ -1098,9 +1098,6 @@ fn mount_secret(user: &User, create: &str) {
         fs::remove_dir_all(dir.join(before)).unwrap();
     }
 }
-
-/// Nobody has the other half of it.
-const PUBLIC_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g ann@example\n";
 
 /// Each kind of client has something to ask for, and `install` shows what.
 #[test]

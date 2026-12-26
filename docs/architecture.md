@@ -1717,6 +1717,12 @@ the next test. Every test is one file in
 the results directory. The list of tests is read from these files at the start,
 so there is no index that could disagree with them.
 
+A daemon has this directory for itself. It locks `daemon.lock` there before it touches
+anything else, and the kernel frees that when the process has ended, however that happens. A
+second one would run the same tests again, and end those of the first on the agents, because
+both would have the same ID. Commands like `netanvil-cli users` can work there all the time,
+as they only change files that they replace as a whole.
+
 If the disk is full, a test whose start cannot be stored fails without being
 started. A test that ended keeps its final state in memory. If the disk still says
 that it is queued, its file is removed, which needs no space: nobody expects a test

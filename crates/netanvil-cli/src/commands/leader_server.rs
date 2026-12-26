@@ -53,6 +53,8 @@ pub fn run(
          volume of a container, name a directory that does not exist yet. It stays as it is if a \
          pod has fsGroupChangePolicy: OnRootMismatch",
     )?;
+    // Until this process ends. Before that, nothing in it may be touched.
+    let _ours = daemon.occupy(&listen)?;
     // Without a record of who does what, there is no leader for several people.
     let audit_log = audit_log.unwrap_or_else(|| results.join("audit.jsonl"));
     let audit = Audit::to(audit_log.clone())

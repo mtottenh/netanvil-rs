@@ -438,16 +438,15 @@ pub(crate) fn unfinished_dir(place: &Path) -> Result<UnfinishedDir, Error> {
     let error = Error::io(place);
     let new = unfinished(place, |new, place| {
         let dir = new.tempdir_in(place)?;
-        let lock = match File::open(dir.path()) {
+        // The umask can have taken away the right to open it.
+        let lock = match only_for_its_owner(dir.path()).and_then(|()| File::open(dir.path())) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             lock => lock?,
         };
         let is_mine = claim(&lock, dir.path())?;
         Ok(is_mine.then_some(UnfinishedDir { dir, _lock: lock }))
     });
-    let new = new.map_err(&error)?;
-    only_for_its_owner(new.path()).map_err(&error)?;
-    Ok(new)
+    new.map_err(error)
 }
 
 /// Make something in this directory that is not complete yet. `new` returns `None` if somebody

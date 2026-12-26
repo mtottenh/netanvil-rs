@@ -68,9 +68,9 @@ A role also decides how long a login lasts:
 
 *remove* _NAME_...
 	Take users out of the list. This ends their certificates as well. Their tests go on, and
-	the command names those that are waiting or running, so that an operator can stop them. If
-	somebody of the same name is added later, that is another user, who has nothing to do with
-	the tests of the first one.
+	the command names all that are waiting or running, so that an operator can stop them: the
+	daemon accepts no others once the list has changed. If somebody of the same name is added
+	later, that is another user, who has nothing to do with the tests of the first one.
 
 *list*
 	Show all users with their role, last day, the time of the last change, their ID, and the

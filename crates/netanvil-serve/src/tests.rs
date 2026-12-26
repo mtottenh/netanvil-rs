@@ -33,7 +33,7 @@ use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{
     connection, route, About, Access, Answer, ApiResponse, Audit, Caller, ClientAddress, Door,
-    Kind, LoggedIn, OwnCertificate, Path, Permission, Port, Query, Refused, Route, Routes,
+    Kind, LoggedIn, Look, OwnCertificate, Path, Permission, Port, Query, Refused, Route, Routes,
     ServerTls, Service, Visit, LOGIN_PROTOCOL, MAX_BODY_BYTES,
 };
 
@@ -1276,6 +1276,26 @@ fn nobody_begins_something_without_a_look_at_the_files() {
         assert_eq!(status(request), if begins { 503 } else { 200 }, "{request}");
         tls.has_disk.store(true, Ordering::Relaxed);
     }
+}
+
+/// Somebody is removed while a handler stores what he has begun.
+#[test]
+fn a_handler_can_look_once_more() {
+    #[utoipa::path(post, path = "/begin", responses((status = 200)))]
+    async fn begin(State(tls): State<Arc<Tls>>, look: Look) -> Result<&'static str, Refused> {
+        look.again().await?;
+        *tls.unseen.lock().unwrap() = Some("this is nobody any more");
+        look.again().await?;
+        Ok("begun")
+    }
+    let tls = Tls::new();
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access_with(tls.clone()));
+    let routes = Routes::default().add(Permission::SubmitTest, route!(begin));
+    let addr = serve(service.unwrap(), routes.with_state(tls));
+    let request = format!("POST /begin HTTP/1.1\r\nHost: x\r\n{JSON}Content-Length: 2\r\n\r\n{{}}");
+    let answer = ask(&mut connect(addr, Some(OPERATOR)), &request).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+    assert!(answer.contains("this is nobody any more"), "{answer}");
 }
 
 #[test]

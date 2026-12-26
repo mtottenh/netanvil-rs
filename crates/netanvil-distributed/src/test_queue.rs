@@ -74,6 +74,50 @@ impl QueueEntry {
     }
 }
 
+/// A test that is stored, but not in the queue yet. It does not run, and nobody else sees it.
+/// If this is dropped, it is forgotten.
+pub struct StoredTest {
+    queue: TestQueue,
+    /// Until it is in the queue.
+    entry: Option<QueueEntry>,
+}
+
+impl StoredTest {
+    /// Let it run after those that were stored before it.
+    pub fn enqueue(mut self) -> TestId {
+        let entry = self.entry.take().expect("only this takes it");
+        let id = entry.info.id.clone();
+        let mut inner = self.queue.lock();
+        if let Some(stored) = entry.stored(None) {
+            inner.store.has_written(&stored);
+        }
+        // A later one can have been faster.
+        let is_before = |other: &QueueEntry| other.number < entry.number;
+        let place = inner.pending.partition_point(is_before);
+        inner.pending.insert(place, entry);
+        self.queue.changed.notify_one();
+        id
+    }
+}
+
+impl Drop for StoredTest {
+    fn drop(&mut self) {
+        let Some(QueueEntry { info, to_store, .. }) = self.entry.take() else {
+            return;
+        };
+        if to_store.is_none() {
+            return;
+        }
+        if let Err(e) = self.queue.lock().store.take_back(&info.id) {
+            tracing::error!(
+                test_id = %info.id,
+                "a test was not accepted, but its file cannot be removed. As long as that is \
+                 there, the test runs when the leader is started again: {e}"
+            );
+        }
+    }
+}
+
 /// What is left of a test that is only in memory.
 struct Finished {
     info: TestInfo,
@@ -218,6 +262,11 @@ impl TestQueue {
     /// without queueing anything when they may not do that, or when the test is not
     /// valid or cannot be stored.
     pub fn enqueue(&self, config: TestConfig, by: &Caller) -> Result<TestId, EnqueueError> {
+        Ok(self.store(config, by)?.enqueue())
+    }
+
+    /// The first half of that, for whoever has something else to do before the test may run.
+    pub fn store(&self, config: TestConfig, by: &Caller) -> Result<StoredTest, EnqueueError> {
         by.require(Permission::SubmitTest)?;
         if config.plugin.is_some() {
             by.require(Permission::SubmitPlugin)?;
@@ -226,7 +275,7 @@ impl TestQueue {
         // From here on, only the configuration in memory has them.
         let mut to_store = config.clone();
         to_store.withhold_secrets();
-        self.enqueue_inner(config, Some((to_store, by)))
+        self.new_test(config, Some((to_store, by)))
     }
 
     /// Enqueue a test of the user of this process, which is not stored and belongs to
@@ -235,14 +284,14 @@ impl TestQueue {
         config
             .validate()
             .map_err(|e| EnqueueError::Invalid(e.to_string()))?;
-        self.enqueue_inner(config, None)
+        Ok(self.new_test(config, None)?.enqueue())
     }
 
-    fn enqueue_inner(
+    fn new_test(
         &self,
         config: TestConfig,
         submitted: Option<(TestConfig, &Caller)>,
-    ) -> Result<TestId, EnqueueError> {
+    ) -> Result<StoredTest, EnqueueError> {
         let mut inner = self.lock();
         let id = std::iter::repeat_with(TestId::generate)
             .find(|id| inner.info(id).is_none())
@@ -252,7 +301,7 @@ impl TestQueue {
             info: TestInfo {
                 submitted_by: by.map(|by| by.who().clone()),
                 plugin_sha256: to_store.as_ref().and_then(plugin_sha256),
-                ..TestInfo::queued(id.clone(), config.summary())
+                ..TestInfo::queued(id, config.summary())
             },
             config,
             to_store,
@@ -260,12 +309,14 @@ impl TestQueue {
         };
         // First, so that a test which the client knows of is never forgotten.
         if let Some(stored) = entry.stored(None) {
-            inner.store.save(&stored)?;
+            inner.store.write(&stored)?;
         }
         inner.next_number += 1;
-        inner.pending.push_back(entry);
-        self.changed.notify_one();
-        Ok(id)
+        drop(inner);
+        Ok(StoredTest {
+            queue: self.clone(),
+            entry: Some(entry),
+        })
     }
 
     /// How long a test that is not finished can keep the agents busy, once it has started.

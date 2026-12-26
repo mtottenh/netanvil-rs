@@ -279,14 +279,31 @@ impl ResultStore {
     /// Save a test entry (metadata + configuration + optional result) to disk. When this
     /// returns, it survives a crash of the machine.
     pub fn save(&mut self, entry: &StoredTestEntry) -> std::io::Result<()> {
-        write_entry(&self.entry_path(&entry.info.id), entry)?;
+        self.write(entry)?;
+        self.has_written(entry);
+        Ok(())
+    }
+
+    /// Only write the file. A new test is unknown here until [`has_written`](Self::has_written)
+    /// is called.
+    pub fn write(&self, entry: &StoredTestEntry) -> std::io::Result<()> {
+        write_entry(&self.entry_path(&entry.info.id), entry)
+    }
+
+    /// This entry is in its [file](Self::write) now.
+    pub fn has_written(&mut self, entry: &StoredTestEntry) {
         let known = Known::new(entry);
         match self.index.iter_mut().find(|t| t.info.id == entry.info.id) {
             Some(old) => *old = known,
             None => self.index.push(known),
         }
         self.prune();
-        Ok(())
+    }
+
+    /// Remove the [file](Self::write) of a test that is still unknown here.
+    pub fn take_back(&self, id: &TestId) -> std::io::Result<()> {
+        remove(&self.entry_path(id))?;
+        self.sync()
     }
 
     /// Remove a test if it is stored as one that is still to be run.
@@ -295,11 +312,13 @@ impl ResultStore {
         if !self.index.iter().any(is_it) {
             return Ok(());
         }
-        match fs::remove_file(self.entry_path(id)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => self.index.retain(|t| !is_it(t)),
-        }
-        // Without this, the file could be back after a crash of the machine.
+        remove(&self.entry_path(id))?;
+        self.index.retain(|t| !is_it(t));
+        self.sync()
+    }
+
+    /// Without this, a removed file could be back after a crash of the machine.
+    fn sync(&self) -> std::io::Result<()> {
         match fs::File::open(&self.dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             dir => dir?.sync_all(),
@@ -348,6 +367,14 @@ impl ResultStore {
         if let Err(e) = atomic_write(&path, self.complete_since.as_bytes()) {
             tracing::warn!("cannot store since when all tests are there: {e}");
         }
+    }
+}
+
+/// Remove a file, if it is still there.
+fn remove(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 

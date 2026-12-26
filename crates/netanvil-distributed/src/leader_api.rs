@@ -20,7 +20,7 @@ use netanvil_proto::{
     UpdateControllerRequest, UpdateRateRequest,
 };
 use netanvil_serve::{
-    route, timestamp, About, ApiResponse, Caller, JsonBody, Path, Permission, Query, Refused,
+    route, timestamp, About, ApiResponse, Caller, JsonBody, Look, Path, Permission, Query, Refused,
     Route, Routes, Service,
 };
 use netanvil_types::old_format::explain_test;
@@ -235,14 +235,19 @@ struct Use {
 async fn create_test(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
+    look: Look,
     request: Request,
 ) -> Result<(Extension<About>, Json<Submitted>), Refused> {
     let config: TestConfig = JsonBody::read(request, explain_test).await?;
-    let id = state.queue.enqueue(config, &caller).map_err(|e| match e {
+    let stored = state.queue.store(config, &caller).map_err(|e| match e {
         EnqueueError::NotAllowed(refused) => refused,
         EnqueueError::Invalid(e) => Refused::invalid(format!("invalid test: {e}")),
         EnqueueError::Storage(_) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     })?;
+    // Whoever has removed the client from the list of users since then has also looked for
+    // stored tests of theirs, and may have missed this one.
+    look.again().await?;
+    let id = stored.enqueue();
     let test = state.queue.get_info(&id);
     // It may wait for hours, and nobody might look at it when it fails.
     let time = state.queue.longest(&id);

@@ -1025,7 +1025,7 @@ build without it.
 | Somebody on the network without a certificate | Connect to every open port | There is no answer without one, except from a health port, which only says whether a restart would help. Limits apply before that |
 | Somebody with a certificate for something else from the same CA | Get through the TLS handshake | Services look for a mark in the certificate that says what kind of client it is, and refuse all others |
 | Somebody whose certificate has ended or was revoked | Keep a connection open from before | Each request is checked again. A machine only knows what was revoked if it has the new list, which leaders give to their agents |
-| Somebody who is not a user of a leader daemon any more | Use the certificate of the last login | Each request is compared with the list of users, which is read every 10 seconds and before each new test |
+| Somebody who is not a user of a leader daemon any more | Use the certificate of the last login | Each request is compared with the list of users, which is read every 10 seconds, and twice for each new test |
 | Somebody who wants to be a user | Try to log in, any number of times | A login needs a proof that only this connection can use, and a place among few |
 | Somebody with a copy of a leader's key | Everything on every agent, until that certificate is revoked | Agents tell each leader who has used them last with its name. A leader daemon knows what it has done itself, and warns about the rest |
 | Somebody with a copy of the key for the API of a leader daemon | Pose as this daemon at its address, and get the tests that are sent there | Only the end of that certificate, after 90 days at most, as users do not know what was revoked. So they are told another address |
@@ -1362,14 +1362,20 @@ cluster. No agent, no other leader and no test trusts it, so its key can be on a
 many people reach. The other way round, the API of a leader daemon trusts nobody else: with
 two ways in, taking somebody out of the list would only close one of them. A certificate says
 whose entry in the list it is for, and with which proof it was given. For each request, all of
-that is compared with the list. The leader reads that every 10 seconds, and once more before it
-accepts a test, because a test goes on without its owner. So somebody who was removed and added
-again needs a new login, and a lost SSH key ends the certificates that it has led to and no
-others. What has ended stays so: each proof in the list has a random number, which is another
-one after a change that ends its certificates, and the certificates contain a hash of that. So
-nobody comes back with an old certificate because a role, a key or a last day is again as it was
-before. If somebody could have a copy of a certificate and its key, but nothing else has to
-change, `users set --end-logins` draws new numbers as well.
+that is compared with the list. So somebody who was removed and added again needs a new login,
+and a lost SSH key ends the certificates that it has led to and no others. What has ended stays
+so: each proof in the list has a random number, which is another one after a change that ends
+its certificates, and the certificates contain a hash of that. So nobody comes back with an old
+certificate because a role, a key or a last day is again as it was before. If somebody could
+have a copy of a certificate and its key, but nothing else has to change,
+`users set --end-logins` draws new numbers as well.
+
+The leader reads the list every 10 seconds, which is soon enough for whatever ends with its
+client. A test goes on without its owner, so the leader reads the list twice more for each new
+one: before it stores the test, and when that is done, before the test can run. If its owner
+is not in the list any more, the test is removed again. So each test of somebody who was
+removed was stored before that, and `users remove` finds and names all of them, although it
+only sees the files of the daemon.
 
 Whoever logs in has no certificate, so this is the one thing that a service does for somebody
 who has none. It is kept apart from the rest. The client says in the first message of the TLS

@@ -42,8 +42,8 @@ mod server;
 mod tests;
 
 pub use access::{
-    is_loopback, Access, Caller, Certificates, ClientAddress, ClientTls, Port, RevocationList,
-    ServerTls, Who,
+    is_loopback, Access, Caller, Certificates, ClientAddress, ClientTls, Look, Port,
+    RevocationList, ServerTls, Who,
 };
 pub use answer::{without_values, ApiResponse, JsonBody, Path, Query, Refused};
 pub use audit::{timestamp, About, Audit, LoggedIn};

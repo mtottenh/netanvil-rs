@@ -119,8 +119,8 @@ pub trait ServerTls: Send + Sync {
     fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), Refused>;
 
     /// Read everything that [`check`](Self::check) goes by, which else happens from time to
-    /// time. This comes before somebody begins what goes on without him, and nobody else waits
-    /// for it. An error is the answer to the client.
+    /// time. This comes before somebody begins what goes on without him, and [again](Look)
+    /// when that is stored. Nobody else waits for it. An error is the answer to the client.
     ///
     /// Whoever has another way to end that needs nothing here.
     fn look(&self) -> Pin<Box<dyn Future<Output = Result<(), Refused>> + Send + '_>> {
@@ -446,6 +446,28 @@ impl Caller {
             self.kind,
             self.who.name
         )
+    }
+}
+
+/// For a handler that begins something which goes on without its client: whether the client
+/// may still do that. The guard has asked for it before, but whoever has taken the permission
+/// away since then may also have looked already for what the client has begun.
+pub struct Look(Peer);
+
+impl Look {
+    /// To be called when others can find what was begun. If this is an error, it has to go
+    /// again. See [`ServerTls::look`].
+    pub async fn again(&self) -> Result<(), Refused> {
+        self.0.look_and_check().await
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Look {
+    type Rejection = Refused;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Refused> {
+        let peer = parts.extensions.get::<Peer>().cloned();
+        peer.map(Self).ok_or_else(Refused::unknown_client)
     }
 }
 

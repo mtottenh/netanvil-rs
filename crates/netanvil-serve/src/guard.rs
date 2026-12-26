@@ -47,6 +47,12 @@ impl Peer {
         let holder = self.client.holder();
         holder.is_none_or(|holder| self.place.prove(holder, limits))
     }
+
+    /// Whether the client may begin something now, see [`ServerTls::look`].
+    pub async fn look_and_check(&self) -> Result<(), Refused> {
+        self.service.look().await?;
+        self.service.check(&self.client.certificates)
+    }
 }
 
 pub(crate) struct Guard {

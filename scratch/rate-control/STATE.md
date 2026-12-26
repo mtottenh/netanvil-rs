@@ -44,7 +44,7 @@ Marked **(!)**: state that is read after the time it belongs to.
 | `level: Option` | How bad it was at the cut. `None`: a command whose first window has not ended | the wait | counts `worse` |
 | `worse[slot]` | Windows in a row at least twice as bad as `level` | the wait | a cut ahead of the feedback, while waiting |
 | `escalated` | After a cut: it came before the wait of the last one was over. After a command: a limit was exceeded in its first window | the wait | forbids a cut ahead; after a command it also decides whether the wait follows the latency |
-| `floored` **(!)** | The known-good floor limited this cut | the episode | the next cut below the floor discards the floor, also in a later episode |
+| `floored` **(!)** | The known-good floor limited this cut | the episode | the next cut below the floor discards the floor, also in a later episode. Proven by the second opposing review (`review/fault-b-and-floor-with-tests.patch`): after a floor that held, one bad window gives it up |
 | `commanded` | No constraint asked for it | the wait | `awaits_command`, `see_command` |
 
 Combinations that the types allow and the code never makes: `commanded` with

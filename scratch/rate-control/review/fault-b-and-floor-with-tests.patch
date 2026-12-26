@@ -1,0 +1,188 @@
+diff --git a/crates/netanvil-core/src/controller/arbiter.rs b/crates/netanvil-core/src/controller/arbiter.rs
+index 3c5e81b0..9a45b1d3 100644
+--- a/crates/netanvil-core/src/controller/arbiter.rs
++++ b/crates/netanvil-core/src/controller/arbiter.rs
+@@ -572,6 +572,10 @@ impl Arbiter {
+                     RECOVERY_ALPHA * secs + (1.0 - RECOVERY_ALPHA) * old
+                 }));
+                 self.cut_severity.fill(0.0);
++                if let Some(backoff) = &mut self.backoff {
++                    backoff.peak.fill(0.0);
++                    backoff.floored = false;
++                }
+             }
+         }
+         let slowest = (0..self.constraints.len())
+@@ -1027,3 +1031,91 @@ impl RateController for Arbiter {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::super::clock::TestClock;
++    use super::*;
++
++    const DELAY: Duration = Duration::from_secs(6);
++
++    fn secs(s: u64) -> Duration {
++        Duration::from_secs(s)
++    }
++
++    /// Without constraints: slot 0 is the one for missing completions. It was cut
++    /// at the returned time for a violation as severe as `severity`.
++    fn after_a_cut(severity: f64) -> (Arbiter, Instant) {
++        let clock = Arc::new(TestClock::new());
++        let start = clock.now();
++        let cooldown = CooldownPolicyConfig {
++            feedback_delay: Some(DELAY),
++            ..Default::default()
++        };
++        let mut arbiter = Arbiter::new(ArbiterConfig {
++            constraints: Vec::new(),
++            initial_rps: 1000.0,
++            bounds: BoundsConfig {
++                min_rps: 1.0,
++                max_rps: 1e6,
++            },
++            warmup: None,
++            growth: Growth::new(Default::default()),
++            cooldown,
++            known_good: KnownGoodRate::new(Default::default(), start),
++            limits: Default::default(),
++            timing: ControlTiming {
++                control_interval: secs(3),
++                metrics_delay: Duration::ZERO,
++                request_timeout: secs(30),
++                test_duration: secs(600),
++            },
++            clock,
++            trace: TraceRecorder::Noop,
++        });
++        assert!(arbiter.may_cut(0, severity, severity, start));
++        arbiter.start_backoff(0, false, &[severity], &[severity], start);
++        (arbiter, start)
++    }
++
++    #[test]
++    fn one_cut_per_feedback_delay() {
++        let (mut arbiter, start) = after_a_cut(1.6);
++        assert!(!arbiter.may_cut(0, 1.6, 1.6, start + secs(3)));
++        assert!(arbiter.may_cut(0, 1.6, 1.6, start + secs(6)));
++    }
++
++    #[test]
++    fn a_violation_that_shrinks_is_given_another_delay() {
++        let (mut arbiter, start) = after_a_cut(2.0);
++        let later = start + secs(6);
++        assert!(!arbiter.may_cut(0, 1.5, 1.5, later));
++        assert!(!arbiter.may_cut(0, 1.5, 1.5, later + secs(3)));
++        // From there on it has to shrink again.
++        assert!(arbiter.may_cut(0, 1.4, 1.4, later + secs(6)));
++    }
++
++    #[test]
++    fn what_only_smoothing_remembers_is_not_cut() {
++        let (mut arbiter, start) = after_a_cut(2.0);
++        assert!(!arbiter.may_cut(0, 2.0, 0.4, start + secs(6)));
++    }
++
++    /// Open fault B: an outage that is long over makes the first cut of the next
++    /// violation wait.
++    #[test]
++    fn the_peak_of_an_episode_that_is_over_does_not_delay_the_next_first_cut() {
++        // An outage: nothing is answered, which is infinitely bad.
++        let (mut arbiter, start) = after_a_cut(f64::INFINITY);
++        arbiter.may_cut(0, 10.0, f64::INFINITY, start + secs(3));
++        // It ends: a window with answers and without a violation.
++        arbiter.tick(&MetricsSummary {
++            total_requests: 3000,
++            window_duration: secs(3),
++            ..Default::default()
++        });
++        assert!(arbiter.episode.is_none());
++        // Ten minutes later, another severe violation.
++        assert!(arbiter.may_cut(0, 5.0, 5.0, start + secs(630)));
++    }
++}
+diff --git a/crates/netanvil-core/tests/control_policies.rs b/crates/netanvil-core/tests/control_policies.rs
+index 8fb1d43a..c102ef3f 100644
+--- a/crates/netanvil-core/tests/control_policies.rs
++++ b/crates/netanvil-core/tests/control_policies.rs
+@@ -740,3 +740,76 @@ fn a_target_that_did_not_respond_in_time_is_assumed_to_be_slow() {
+     let ki = constraint_state(&sim, "ki_per_s").unwrap();
+     assert_between("assumed dead time", 1.0 / (10.0 * ki), 18.0, 27.0);
+ }
++
++/// Open fault B: what was learned about a violation must end with it.
++#[test]
++fn an_outage_that_is_over_does_not_delay_the_first_cut_of_the_next_violation() {
++    let first_cut = |outage: bool| {
++        let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(30.0) } });
++        let mut sim = controller(load_limit(json!({})), 1000.0, extra, 3.0);
++        let run = sim.run(720.0, |t, rate, dt| {
++            let load = match t {
++                t if outage && (30.0..36.0).contains(&t) => 2000.0,
++                t if t >= 630.0 => 500.0,
++                _ => 50.0,
++            };
++            with_load(rate, dt, load)
++        });
++        time_to_cut(&run, 630.0)
++    };
++    assert_eq!(first_cut(false), Some(3.0));
++    assert_eq!(first_cut(true), Some(3.0), "after an outage that ended ten minutes ago");
++}
++
++// ---------------------------------------------------------------------------
++// ATTACK 2 (K1): state of an episode that is over, other than `peak`
++// ---------------------------------------------------------------------------
++
++fn floor_of(sim: &Loop) -> Option<f64> {
++    state(sim, "netanvil_arbiter_floor_requests_per_second")
++}
++
++/// `Backoff.floored` outlives its episode like `peak` did. The floor stopped the
++/// last cut of the first violation, and the violation ended there: the floor
++/// held. A single bad window later is then taken for "already waited at the
++/// floor, and the violation persists": the floor is given up for good and the
++/// rate is cut below it at once.
++fn one_bad_window_after_the_floor_held(floor: Value, quiet_secs: f64) -> (f64, Option<f64>) {
++    let mut extra = json!({ "cooldown": { "feedback_delay": secs(9.0) } });
++    if !floor.is_null() {
++        extra["floor"] = floor;
++    }
++    let mut sim = controller(load_limit(json!({})), 1000.0, extra, 3.0);
++    sim.run(60.0, |_, rate, dt| with_load(rate, dt, 97.0));
++    assert_eq!(floor_of(&sim), Some(800.0));
++    // 900, 810, and the third cut stops at the floor. There the violation ends.
++    sim.run(24.0, |_, rate, dt| with_load(rate, dt, 130.0));
++    assert_eq!(sim.rate().round(), 800.0);
++    assert_eq!(floor_of(&sim), Some(800.0));
++    sim.run(quiet_secs, |_, rate, dt| with_load(rate, dt, 97.0));
++    assert_eq!(sim.rate().round(), 800.0, "held at the floor");
++    assert_eq!(floor_of(&sim), Some(800.0), "the floor has not decayed");
++    // One bad window, long after the feedback delay of the last cut.
++    sim.run(3.0, |_, rate, dt| with_load(rate, dt, 130.0));
++    sim.run(30.0, |_, rate, dt| with_load(rate, dt, 97.0));
++    (sim.rate().round(), floor_of(&sim))
++}
++
++#[test]
++fn a_floor_that_held_is_not_given_up_for_one_bad_window_18_s_later() {
++    // Default floor: 0.8 of the proven rate. It decays by 5% after 60 s, which
++    // is in the 30 s after the bad window here.
++    assert_eq!(
++        one_bad_window_after_the_floor_held(Value::Null, 18.0),
++        (800.0, Some(760.0))
++    );
++}
++
++#[test]
++fn a_floor_that_held_is_not_given_up_for_one_bad_window_five_minutes_later() {
++    let floor = json!({ "fraction": 0.8, "window": secs(900.0) });
++    assert_eq!(
++        one_bad_window_after_the_floor_held(floor, 300.0),
++        (800.0, Some(800.0))
++    );
++}

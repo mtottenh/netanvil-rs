@@ -123,6 +123,30 @@ whose rates are the same; "missing" are controllers of tests that stopped at a f
 | `life-backoff-none-with-episode` | 0 | 29 | 559 | 383 | 0 | 79.00% |  |
 | `life-cut-severity-only-in-episode` | 0 | 0 | 16 | 12 | 0 | nan |  |
 
+### The fix of B in three forms, after the second opposing review
+
+The reset where an episode ends in `tick`, on main at 3ac92acd. Tests: the outage
+(`an_outage_that_is_over_does_not_delay_the_first_cut_of_the_next_violation`, first review) and the floor
+(`a_floor_that_held_is_not_given_up_for_one_bad_window_18_s_later` and `..._five_minutes_later`, second
+review). The seven suites pass in every row; the three tests are extra.
+
+| Form | Outage test | Two floor tests | Differ from main: scenarios | random | State only |
+|---|---|---|---|---|---|
+| main | fails: first cut after 33 s, not 3 s | fail: (720, floor 576), not (800, 760) and (800, 800) | | | |
+| `peak` (three lines, `review/fault-b-in-place-with-tests.patch`) | passes | fail, as on main | 2 | 165 | 113 |
+| `peak` and `floored` (four lines, `review/fault-b-and-floor-with-tests.patch`) | passes | pass | 2 | 166 | 113 |
+| One function of `Backoff`: `peak`, `worse`, `floored`, and `escalated` after a cut (`review/fault-b-as-one-function-with-tests.patch`) | passes | pass | 2 | 268 | 190 |
+
+Between the forms: `floored` changes 2 controllers, both with random input (1 in state only). `worse` and
+`escalated` change 113 more, all with random input (87 in state only). So a stale `worse` or `escalated`
+does change decisions, but I have no scenario that shows whether it does harm. The one function equals
+`life-episode-scoped` above. Its pattern names every field of `Backoff` without `..`, so a new field does
+not compile until the function says whether it ends with the violation.
+
+The floor tests need the rate to be at the floor still. With the default window of the floor (60 s) that
+is about half a minute after the episode; the test with five minutes sets `floor.window` to 900 s and
+keeps the load just below the limit.
+
 ## Scenarios (`crates/netanvil-core/tests/scratch_rate_control.rs`)
 
 All on a simulated queue with a pool of about 1,000 requests per second, control
@@ -229,6 +253,10 @@ than a day old (not 1c5f48db, 1858ff98 and 0ebf839a). Three follow none: 3e82552
 nine commits on what a failed request says about the latency (3e82552d to
 4494560e, 53 hours), and seven on the wait after a command (f504b211 to e5c4b82e,
 7 hours).
+
+A helper agent sorted the same commits without my view of the code and counts state and interaction as
+7 of 34 items; I count 11 of 36. Before reading the history I had expected few fixes in the small helper
+modules (`view-before-history.md`, written before I read a commit message); they have the most.
 
 ## Deliberate slips in the prototype (`review/mutants.py`)
 

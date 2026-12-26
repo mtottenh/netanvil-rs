@@ -260,6 +260,7 @@ mod tests {
             latency_sum_ns: 9.5e10,
             backpressure_drops: 70,
             saturation: SaturationInfo {
+                connection_wait_mean_ns: 1_500_000,
                 workers_behind: Some(2),
                 ..Default::default()
             },
@@ -283,6 +284,38 @@ mod tests {
             "netanvil_workers_behind 2",
         ] {
             assert!(body.lines().any(|l| l == line), "{line} is not in {body}");
+        }
+    }
+
+    #[test]
+    fn waits_for_connections_are_no_saturation_of_the_client() {
+        use netanvil_types::{ClientSignal, SaturationAssessment};
+        for (assessment, signal, saturated, too_few) in [
+            (
+                SaturationAssessment::WaitedForConnections,
+                ClientSignal::TooFewConnections,
+                0,
+                1,
+            ),
+            (
+                SaturationAssessment::BothSaturated,
+                ClientSignal::LateStarts,
+                1,
+                0,
+            ),
+        ] {
+            let mut progress = progress();
+            progress.saturation.assessment = assessment;
+            progress.saturation.client_signals = vec![signal];
+            let state = SharedState::new();
+            state.update_from_progress(&progress);
+            let body = crate::prometheus::exposition(&state);
+            for line in [
+                format!("netanvil_client_saturated {saturated}"),
+                format!("netanvil_too_few_connections {too_few}"),
+            ] {
+                assert!(body.lines().any(|l| l == line), "{line} is not in {body}");
+            }
         }
     }
 
@@ -379,6 +412,7 @@ mod tests {
         assert_eq!(m.service_time_p99_ms, Some(15.0));
         let prometheus = crate::prometheus::exposition(&state);
         assert!(prometheus.contains("\nnetanvil_service_time_p99_seconds 0.015"));
+        assert!(prometheus.contains("\nnetanvil_connection_wait_mean_nanoseconds 1500000\n"));
 
         // Reset (simulates test completion).
         state.reset_metrics();

@@ -13,6 +13,7 @@ pub mod leader_client;
 pub mod leader_server;
 pub mod live;
 pub mod node_window;
+mod pace;
 pub mod result_store;
 pub mod signal;
 pub mod test_info;

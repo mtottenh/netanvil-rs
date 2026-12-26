@@ -104,7 +104,12 @@ give a *--url* for each. For *http* and *https*, see *--dns-mode*.
 *--max-connections* _N_
 	Connections per core and target, for HTTP, TCP and Redis. A request that
 	finds all of them busy waits for one, and the wait is part of its
-	latency. If it waits for most of the request timeout, it may fail with a
+	latency, but not of its service time. The result says how long
+	requests waited, and that there were too few connections if this took
+	longer than the target needed to answer. That does not mean
+	that the target is not at fault: a faster one would have ended the
+	waits as well. If its mean service time is much higher than the usual
+	one, look for pauses and slow requests first. If a request waits for most of the request timeout, it may fail with a
 	client-side error rather than as a timeout of the target. The streams of
 	an HTTP/2 connection are limited by the server instead, so waiting for one
 	counts as time that the server took. _0_ = unlimited. Default: unlimited
@@ -184,8 +189,8 @@ by *netanvil-test-server*(1).
 The connection limit applies per core and target. All targets together are
 limited to the core's share of half the open files limit (*ulimit -n*), whose
 soft limit is raised to the hard limit at startup. A request that finds all
-connections busy waits for one, and the wait is part of its latency. If it gets
-one so late that the reply would probably not arrive within *--timeout*, it is not
+connections busy waits for one, and the wait is part of its latency, but not of its
+service time. If it gets one so late that the reply would probably not arrive within *--timeout*, it is not
 sent and fails with a client-side error. Sent all the same, it would time out and
 cost the connection, and with more requests than the connections can carry, hardly
 any would be answered. Like a timeout, it counts as slower than all requests that
@@ -303,7 +308,7 @@ now and then to notice when it comes back: one per *--udp-loss-timeout*, or up t
 16 if the server usually answers fast.
 
 When all sockets are taken, further requests wait for one, and the wait is part
-of their latency. They fail with a client-side error after twice the
+of their latency, but not of their service time. They fail with a client-side error after twice the
 *--udp-loss-timeout*, or when they get a socket so late that a reply is not to be
 expected within *--timeout*. How long it may take is judged by some hundred of the
 latest replies from the same target: as long as the slowest of them, except for a
@@ -350,7 +355,7 @@ handling them takes the time that is needed to send others. The number of errors
 keeps growing in the progress lines. In the result, *Total errors* is much higher
 than the number of lost datagrams in *Packet loss*, as most requests were not
 sent, *Total delay* has a maximum of about the length of the pause, and the
-assessment is "CLIENT SATURATED" with too few connections. Set *--max-in-flight* a
+assessment says that there were too few connections. Set *--max-in-flight* a
 little higher than *--udp-max-sockets*, so that only a few requests can wait, or
 use more *--cores* or a lower rate. The limit has a price: of a short burst, it
 also drops requests that would have got a socket in time. For UDP, *--udp-matching
@@ -377,7 +382,7 @@ If datagrams get lost and a few replies are also very slow, a lost request keeps
 socket for nearly all of *--timeout*, as its reply could still come. With too few
 sockets much less is sent than *--rps* asks for. Then *Total errors* is much higher
 than the number of lost datagrams, *Packet loss* is about far fewer datagrams than
-there were requests, and the assessment is "CLIENT SATURATED" with too few
+there were requests, and the assessment says that there were too few
 connections, or sometimes "SERVER SATURATED". Raise *--udp-max-sockets*, or use more
 *--cores*: besides those for answered requests, it takes about as many sockets as
 datagrams get lost within *--timeout*, and some to spare. A shorter

@@ -88,6 +88,12 @@ impl ConnectionWait {
         self.start
     }
 
+    /// Whether the timeout has passed. What is there already is looked at before a
+    /// request ends, but nothing new must begin: nobody would wait for the reply.
+    pub fn is_out_of_time(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start) >= self.timeout.get()
+    }
+
     pub(crate) fn timeout(&self) -> Duration {
         self.timeout.get()
     }
@@ -126,7 +132,8 @@ impl ConnectionWait {
         let waited = now - self.start;
         let needed = replies.probes.time_to_reply(timeout, now);
         self.had_enough_time.set(!needed.is_zero());
-        if timeout.saturating_sub(waited) < needed {
+        // Its time can be over even if nothing is known about the target.
+        if self.is_out_of_time(now) || timeout - waited < needed {
             self.is_for(replies);
             return Err(self.timed_out().unwrap_or(ExecutionError::Timeout));
         }

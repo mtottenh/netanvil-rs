@@ -291,7 +291,7 @@ fn targets_are_offered_x25519_first_for_the_key_exchange() {
             Full
         };
         for (server, group, kind) in [
-            // A server built on rustls takes P-384 whenever it is offered.
+            // A server with this version of rustls takes P-384 whenever it is offered.
             (&[SECP384R1, SECP256R1, X25519][..], secp384r1, other_key),
             // This one has no preference of its own between the two.
             (&[SECP256R1, X25519][..], X, Full),

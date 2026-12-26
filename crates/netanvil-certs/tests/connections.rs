@@ -567,6 +567,14 @@ fn what_cannot_work_is_said_at_the_start() {
             .unwrap();
         assert!(error.to_string().contains(reason), "{error}");
     }
+    // The next login can be of another kind, but this is none.
+    let viewer = forger.files("viewer", &["netanvil:viewer:x"], &[ClientAuth]);
+    let error = viewer
+        .client(Kind::Operator, Kind::Agent, Clock::new(now))
+        .err()
+        .unwrap();
+    let reason = "is of kind viewer (x), but has to be one of kind operator";
+    assert!(error.to_string().contains(reason), "{error}");
 
     // Somebody else could put another CA there.
     let shared = machine.tmp.path().join("shared");

@@ -353,6 +353,15 @@ fn only_metrics(port: Port) -> SocketAddr {
 
 type Connection = StreamOwned<ClientConnection, TcpStream>;
 
+/// Until the client is through its handshake. The service may not have looked at its
+/// certificate yet.
+fn shake_hands(mut stream: Connection) -> Connection {
+    while stream.conn.is_handshaking() {
+        stream.conn.complete_io(&mut stream.sock).unwrap();
+    }
+    stream
+}
+
 /// The handshake begins when something is sent.
 fn connect(addr: SocketAddr, kind: Option<&str>) -> Connection {
     connect_with(addr, CA.client_config(kind))
@@ -1877,10 +1886,7 @@ fn nobody_can_occupy_a_service_without_a_certificate_that_counts() {
     dripper.join().unwrap();
 
     // Nor does it help to have proven that one is somebody else.
-    let mut stranger = connect(addr, Some(LEADER));
-    while stranger.conn.is_handshaking() {
-        stranger.conn.complete_io(&mut stranger.sock).unwrap();
-    }
+    let stranger = shake_hands(connect(addr, Some(LEADER)));
     ends_soon(&stranger.sock);
 
     // Whoever has a certificate that counts can stay, but not begin a request and
@@ -1917,40 +1923,46 @@ fn is_closed(stream: &TcpStream) -> bool {
     }
 }
 
-/// A client whose certificate counts can stay before it has asked for anything.
 #[test]
 fn unfinished_handshakes_do_not_keep_others_out() {
-    let see = "GET /see HTTP/1.1\r\nHost: x\r\n\r\n";
+    let addr = small_service(Port::LeaderServer);
+    // A ClientHello that says it is longer.
+    let others: Vec<_> = (0..200)
+        .map(|_| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(&[22, 3, 1, 2, 0, 1]).unwrap();
+            stream
+        })
+        .collect();
+    ask(&mut connect(addr, Some(OPERATOR)), &request("/see")).unwrap();
+
+    // It took the place of an eighth for a moment.
+    let started = Instant::now();
+    loop {
+        let open = others.iter().filter(|other| !is_closed(other)).count();
+        if open == 7 {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{open}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A client whose certificate counts can stay before it has asked for anything.
+#[test]
+fn a_certificate_that_does_not_count_keeps_no_place() {
+    let see = request("/see");
     for (kind, stays) in [(OPERATOR, true), (LEADER, false)] {
         let addr = small_service(Port::LeaderServer);
-        let mut first = connect(addr, Some(kind));
-        while first.conn.is_handshaking() {
-            first.conn.complete_io(&mut first.sock).unwrap();
-        }
+        let mut first = shake_hands(connect(addr, Some(kind)));
         // The service has seen its certificate when it knows the next one.
-        let answer = ask(&mut connect(addr, Some(kind)), see).unwrap();
+        let answer = ask(&mut connect(addr, Some(kind)), &see).unwrap();
         assert_eq!(answer.contains(" 200 "), stays, "{answer}");
-        // A ClientHello that says it is longer.
-        let others: Vec<_> = (0..200)
-            .map(|_| {
-                let mut stream = TcpStream::connect(addr).unwrap();
-                stream.write_all(&[22, 3, 1, 2, 0, 1]).unwrap();
-                stream
-            })
-            .collect();
-        assert!(ask(&mut connect(addr, Some(kind)), see).is_some());
-        assert_eq!(ask(&mut first, see).is_some(), stays);
-
-        // Another one took the place of an eighth for a moment.
-        let started = Instant::now();
-        loop {
-            let open = others.iter().filter(|other| !is_closed(other)).count();
-            if open == 7 {
-                break;
-            }
-            assert!(started.elapsed() < Duration::from_secs(10), "{open}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // After this many who get as far as it, one of a million would have kept its place.
+        let others = (0..60).map(|_| shake_hands(connect(addr, Some(LEADER))));
+        let _others: Vec<_> = others.collect();
+        assert!(ask(&mut connect(addr, Some(kind)), &see).is_some());
+        assert_eq!(ask(&mut first, &see).is_some(), stays);
     }
 }
 
@@ -2620,12 +2632,6 @@ fn a_message_for_a_login_is_short() {
 fn whoever_logs_in_has_more_time() {
     let patience = Duration::from_millis(300);
     let addr = service_with_door(|s| s.guard.limits.unproven = patience);
-    let shake_hands = |mut stream: Connection| {
-        while stream.conn.is_handshaking() {
-            stream.conn.complete_io(&mut stream.sock).unwrap();
-        }
-        stream
-    };
     let is_over = |mut stream: Connection| {
         // An error if it was reset.
         let ended = stream.read_to_end(&mut Vec::new());

@@ -1553,7 +1553,7 @@ the service only sees its certificate, and all its users can do the same.
 | What | Limit |
 |------|-------|
 | Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, another one makes room for the new one as described below, or the new client gets status 503. A certificate that is accepted counts from the end of the handshake |
-| Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, a random one of them has to make room for the new one |
+| Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, one of them has to make room for the new one, as described below |
 | Head of a request | 16 KiB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
 | Other certificates that come with that of a client or a service | 3: those of the CAs between it and the one in `ca.crt`, and maybe that itself. Nobody needs more, and looking at them takes time |
@@ -1561,15 +1561,20 @@ the service only sees its certificate, and all its users can do the same.
 | Logging in | One message of 16 KiB for each connection, and 120 seconds for all of it, in which somebody may have to type a passphrase. A method has 10 seconds for each message |
 | Logins that need another message | 100, and 4 from one address. For a new one, the oldest from the same address has to make room, or else a random one. Each ends after 15 minutes |
 
-So connections that somebody opens and leaves open keep nobody out. Opening new ones
-all the time still can, if it is fast enough: with *n* places, *r* new connections per
-second and a client that needs the time *t* to prove who it is, that client gets
-through with a probability of about e^(-r·t/n). A TLS handshake takes several round
-trips. With 4096 places and *t* = 100 ms, that is 98% at 1000 connections per second,
-30% at 50,000. A client behind the same address as the attacker has only a quarter of
-the places. Connections that are already proven stay open. There is no limit for loopback
-addresses, so everybody who comes through a proxy or a tunnel on the same machine shares all
-places with everybody else there. Such a proxy needs a limit for each of its own clients.
+If a new connection needs the place of one that is not proven, that is taken from the kind
+which has the most connections (there are six kinds, see below), and there from the older one
+of two random ones. Connections that are already proven stay open.
+
+So connections that somebody opens and leaves open keep nobody out, and whoever is in the
+middle of a handshake or a login does not have to go for those who have only just come.
+Opening new ones all the time still can keep others out, if it is fast enough: with *n*
+places, *r* others per second that get as far as a client, and the time *t* that it needs for
+its next step, it loses its place with a probability of about tanh²(r·t/n). With 4096 places
+and *t* = 100 ms, that is 0.1% at 1000 connections per second, 6% at 10,000, 71% at 50,000. A
+client behind the same address as the attacker has only a quarter of the places. There is no
+limit for loopback addresses, so everybody who comes through a proxy or a tunnel on the same
+machine shares all places with everybody else there. Such a proxy needs a limit for each of
+its own clients.
 
 As long as nobody has proven who is at the other end, a connection takes turns with the
 others. A TLS handshake keeps the thread that answers everybody busy for up to a few

@@ -153,16 +153,8 @@ pub(crate) struct Holder {
 }
 
 impl Connections {
-    /// If there are too many unproven connections already, a random one of them
-    /// has to make room.
-    ///
-    /// Nobody can keep others out with connections that stay open, or by
-    /// opening new ones slowly. But a client that needs the time `t` to prove
-    /// who it is loses its place with a probability of `1 - exp(-r * t / n)` if
-    /// others open `r` connections per second and there are `n` places. Whoever
-    /// can open many thousands per second can still keep most clients out,
-    /// until they stop. It is not the oldest connection that has to go, because
-    /// then every client would be out after `n` new connections.
+    /// If there are too many unproven connections already, one of them has to make room, see
+    /// [`who_has_to_go`].
     pub fn admit(&self, ip: IpAddr, limits: &Limits) -> Slot {
         let client = network(ip);
         let mut places = self.0.lock().unwrap();
@@ -185,9 +177,12 @@ impl Connections {
         let has_too_many = !is_loopback(client) && count(unproven.iter(), client) >= limit;
         if has_too_many || unproven.len() >= limits.unproven_connections {
             // Whoever has too many only takes from its own.
-            let may_go = |i: &usize| !has_too_many || unproven[*i].client == client;
-            let may_go = (0..unproven.len()).filter(may_go).collect();
-            if let Some(i) = one_of(may_go, random.hash_one(number)) {
+            let may_go = |open: &Open| !has_too_many || open.client == client;
+            let all = unproven.iter().enumerate();
+            let all = all.filter(|(_, open)| may_go(open));
+            let all = all.map(|(i, open)| (open.standing.kind(), open.number, i));
+            let two = [0, 1].map(|n| random.hash_one((number, n)));
+            if let Some(i) = who_has_to_go(all, two) {
                 unproven.swap_remove(i).close.notify_one();
             }
         }
@@ -281,13 +276,40 @@ fn whose_turn<'a>(all: impl Iterator<Item = &'a Standing>, last: usize) -> Optio
     next.map(|(i, ..)| i)
 }
 
+/// Which of these unproven connections makes room for a new one. They are given with their
+/// kind, their number and their place in a list, and the last one is returned.
+///
+/// It is one of the kind that has the most of them. So whoever is in the middle of a handshake
+/// or a login only has to go for others who have got as far, and nobody takes the places of
+/// the other kinds with many connections that go no further.
+///
+/// Of two random ones, the older one has to go. If as many others get as far as would fill all
+/// places of this kind `x` times until a client is at the next step, the client loses its own
+/// with a probability of `tanh²(x)`: 1% if `x` is a tenth, and 58% if it is one. So nobody can
+/// keep others out with connections that stay open, or by opening new ones slowly. Whoever can
+/// open many thousands per second can still keep most clients out, until they stop. The oldest
+/// one of all does not have to go, because then every client would be out that needs longer
+/// than others need to fill all places once.
+fn who_has_to_go(
+    open: impl Iterator<Item = (usize, u64, usize)>,
+    random: [u64; 2],
+) -> Option<usize> {
+    let mut kinds = [(); Standing::KINDS].map(|()| Vec::new());
+    for (kind, number, i) in open {
+        kinds[kind].push((number, i));
+    }
+    let most = kinds.into_iter().max_by_key(Vec::len)?;
+    let two = random.into_iter().filter_map(|r| one_of(&most, r));
+    two.min().map(|(_, i)| i)
+}
+
 fn count<'a>(open: impl Iterator<Item = &'a Open>, client: IpAddr) -> usize {
     open.filter(|o| o.client == client).count()
 }
 
-fn one_of<T>(mut all: Vec<T>, random: u64) -> Option<T> {
-    let number = all.len() as u64;
-    (number > 0).then(|| all.swap_remove((random % number) as usize))
+fn one_of<T: Copy>(all: &[T], random: u64) -> Option<T> {
+    let i = random.checked_rem(all.len() as u64)?;
+    all.get(i as usize).copied()
 }
 
 /// Which of these connections, given with their place in a list, could make room for one
@@ -392,7 +414,7 @@ impl Place {
                 let own: Vec<_> = own.map(|(i, p)| (*i, p.open.client)).collect();
                 may_go = where_it_has_more(&own, client);
             }
-            let Some(i) = one_of(may_go, random.hash_one(self.number)) else {
+            let Some(i) = one_of(&may_go, random.hash_one(self.number)) else {
                 return false;
             };
             proven.swap_remove(i).open.close.notify_one();
@@ -595,24 +617,81 @@ mod tests {
         assert!(local[499].place.prove(operator("o"), &limits));
     }
 
-    /// With the oldest one, nobody would be left who has seen that many others.
+    /// With any of all, 26% would be out after 30 others. With the oldest one, nobody would be
+    /// left after 200.
     #[test]
-    fn a_random_connection_makes_room() {
+    fn the_older_one_of_two_makes_room() {
         let limits = Limits {
             unproven_connections: 100,
             ..Default::default()
         };
         let connections = Connections::default();
-        let admit = || connections.admit("127.0.0.1".parse().unwrap(), &limits);
-        let rounds = 2000;
-        let survived = (0..rounds).filter(|_| {
-            let honest = admit();
-            let _others: Vec<_> = (0..150).map(|_| admit()).collect();
-            is_open(&honest)
+        let mut all = Vec::new();
+        let mut left = [30, 100, 200].map(|others| (others, 0));
+        for n in 0..10_000 {
+            all.push(connections.admit("127.0.0.1".parse().unwrap(), &limits));
+            // Before, there were enough places for all.
+            if n >= 1000 {
+                for (others, left) in &mut left {
+                    *left += i32::from(is_open(&all[n - *others]));
+                }
+            }
+        }
+        let left = left.map(|(_, left)| f64::from(left) / 9000.0);
+        let expected = [0.88..0.95, 0.37..0.47, 0.045..0.095];
+        let are_expected = left.iter().zip(expected).all(|(left, e)| e.contains(left));
+        assert!(are_expected, "{left:?}");
+    }
+
+    /// Of each case: the kinds of the connections, from the oldest to the newest as in
+    /// [`known_addresses_and_whoever_has_begun_come_first`], and which of them can have to go.
+    #[test]
+    fn the_kind_with_the_most_connections_makes_room() {
+        for (open, expected) in [
+            ("", ""),
+            ("n", "^"),
+            ("nnn", "^^^"),
+            ("nnnhhl", "^^^"),
+            ("nnhhhl", "  ^^^"),
+            ("lnlhl", "^ ^ ^"),
+            // Whose address is known is another kind.
+            ("nNnN N", " ^ ^ ^"),
+            ("LLHHNnn", "     ^^"),
+        ] {
+            let kind = |(i, letter)| Some(("LHNlhn".find(letter)?, i as u64, i));
+            let all: Vec<_> = open.chars().enumerate().filter_map(kind).collect();
+            let mut may_go = [false; 7];
+            for two in (0..6).flat_map(|a| (0..6).map(move |b| [a, b])) {
+                if let Some(i) = who_has_to_go(all.iter().copied(), two) {
+                    may_go[i] = true;
+                }
+            }
+            let may_go = may_go.map(|may_go| if may_go { '^' } else { ' ' });
+            assert_eq!(String::from_iter(may_go).trim_end(), expected, "{open}");
+        }
+    }
+
+    /// One is in the middle of a handshake, and one has to type a passphrase to log in.
+    #[test]
+    fn new_connections_do_not_end_what_somebody_has_begun() {
+        let limits = small();
+        let connections = Connections::default();
+        let admit = |client: u8| connections.admit([192, 0, 2, client].into(), &limits);
+        let [handshake, login] = [1, 2].map(admit);
+        handshake.place.wait_for_turn();
+        login.place.log_in();
+        // They have the other six places.
+        let new: Vec<_> = (3..=200).map(admit).collect();
+        assert!(is_open(&handshake) && is_open(&login));
+        assert_eq!(new.iter().filter(|slot| is_open(slot)).count(), 6);
+        // It has to go for those who get as far as it.
+        let logins = (3..=200).map(|client| {
+            let slot = admit(client);
+            slot.place.log_in();
+            slot
         });
-        // Each round begins with no connection, so 51 have to make room: 60%.
-        let survived = survived.count() as f64 / rounds as f64;
-        assert!((0.53..0.67).contains(&survived), "{survived}");
+        let _logins: Vec<_> = logins.collect();
+        assert!(is_open(&handshake) && !is_open(&login));
     }
 
     #[test]

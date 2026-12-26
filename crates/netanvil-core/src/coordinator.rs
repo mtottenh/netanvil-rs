@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use netanvil_metrics::{AggregateMetrics, LatencyBuckets};
+use netanvil_types::text::printable;
 use netanvil_types::{
     Counts, FailureKind, FirstErrors, HoldCommand, MetricsSnapshot, MetricsSummary, NetAnvilError,
     RateController, RateDecision, Result, SaturationInfo,
@@ -238,7 +239,9 @@ impl Coordinator {
     pub fn run(&mut self) -> Result<TestResult> {
         let result = self.run_to_completion();
         if let Err(error) = &result {
-            tracing::error!(%error, "test failed, stopping all threads");
+            // Which can be in the words of a plugin.
+            let error = error.to_string();
+            tracing::error!(error = %printable(&error), "test failed, stopping all threads");
             abort(&self.timer_handle, &self.io_workers);
             self.threads.await_abort();
         }

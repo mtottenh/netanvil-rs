@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use base64::prelude::{Engine, BASE64_STANDARD as BASE64};
 use hdrhistogram::Histogram;
 use netanvil_types::config::ResponseSignalConfig;
+use netanvil_types::text::printable;
 use netanvil_types::{
     ConnectionWaits, Counts, ExecutionResult, FailureKind, FirstErrors, GenerateError,
     HeaderCounts, MetricsCollector, MetricsSnapshot, NoopPacketSource, Outcome,
@@ -407,6 +408,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
         // A broken generator tends to fail on every request, so log at
         // exponentially growing intervals.
         if total.is_power_of_two() {
+            let error = printable(&error.0);
             tracing::error!(%error, total, "generate() failed; no request was sent");
         }
     }

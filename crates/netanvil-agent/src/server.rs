@@ -17,6 +17,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::Json;
 use netanvil_types::old_format::explain_test;
+use netanvil_types::text::printable;
 use netanvil_types::{NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig};
 
 use netanvil_api::control::{self, Controls, Needed, Purpose, RunningTest};
@@ -308,7 +309,7 @@ async fn post_test_start(
         StartError::Failed(e) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e),
     });
     if let Err(refused) = &refused {
-        tracing::warn!("test rejected: {}", refused.error);
+        tracing::warn!("test rejected: {}", printable(&refused.error));
     }
     refused.map(|()| Json(ApiResponse::success()))
 }

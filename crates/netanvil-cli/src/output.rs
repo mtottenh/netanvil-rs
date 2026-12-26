@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::Context;
 use netanvil_proto::result::NoResult;
 use netanvil_proto::ResultDocument;
+use netanvil_types::text::printable;
 use netanvil_types::Verdict;
 use serde::Serialize;
 
@@ -154,7 +155,8 @@ fn judge(out: &mut String, verdict: &Verdict, error: Option<&anyhow::Error>) -> 
         writeln!(out, "  Note: {note}")?;
     }
     if let Some(error) = error {
-        writeln!(out, "  Not the complete result: {error:#}")?;
+        let error = format!("{error:#}");
+        writeln!(out, "  Not the complete result: {}", printable(&error))?;
     }
     Ok(())
 }

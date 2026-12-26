@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 use netanvil_proto::cluster::{LastUse, TestRef};
 use netanvil_proto::{LiveView, ResultDocument};
 use netanvil_serve::{timestamp, Caller, ClientTls, Permission, Refused, Who};
+use netanvil_types::text::printable;
 use netanvil_types::{
     ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
 };
@@ -176,7 +177,7 @@ impl TestQueue {
             } else {
                 "the leader ended while the test was running, or could not store its result".into()
             };
-            tracing::warn!(test_id = %info.id, "the test has failed: {error}");
+            tracing::warn!(test_id = %info.id, "the test has failed: {}", printable(&error));
             entry.info.status = TestStatus::Failed;
             entry.info.completed_at = Some(timestamp(SystemTime::now()));
             entry.info.error = Some(error);
@@ -803,7 +804,10 @@ impl QueueInner {
     ) -> Result<(), NotStored> {
         let info = &mut entry.info;
         match (&error, &result) {
-            (Some(error), _) => tracing::error!(test_id = %info.id, %status, "test ended: {error}"),
+            (Some(error), _) => {
+                let error = printable(error);
+                tracing::error!(test_id = %info.id, %status, "test ended: {error}")
+            }
             (None, Some(r)) => tracing::info!(
                 test_id = %info.id,
                 %status,

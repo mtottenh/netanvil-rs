@@ -326,7 +326,9 @@ _ca.crt_
 	another, use two directories.
 
 _agent.key_, _agent.crt_
-	Key and certificate of the agent on this machine.
+	Key and certificate of the agent on this machine. If there are other CAs
+	between one in _ca.crt_ and this certificate, those of the CAs come after it in
+	the same file. There can be at most 3 other certificates in it.
 
 _server.key_, _server.crt_
 	The same for the APIs of a leader and of tests, and for the metrics of a
@@ -438,7 +440,7 @@ _unsupported certificate_
 
 _certificate unknown_
 	The client has shown something else that is of no use for it, for example the
-	certificate of the CA.
+	certificate of the CA, or its own together with more than 3 others.
 
 When the client has refused the service, these are:
 

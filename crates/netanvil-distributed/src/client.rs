@@ -496,7 +496,8 @@ fn meaning(
             "{certificate} was valid until {}: {RENEW} {kind}",
             timestamp(until)
         ),
-        // Services only say so in these two cases.
+        // Services only say so in these two cases, as nothing here starts with a certificate
+        // that brings too many others along.
         AlertReceived(AlertDescription::CertificateUnknown) => format!(
             "it knows the CA of {certificate}, but does not accept the certificate: this CA has \
              ended by the ca.crt there, or the crl.pem there does not say whether the \

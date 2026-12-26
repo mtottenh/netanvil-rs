@@ -1616,7 +1616,8 @@ proxy, cannot be told apart from it before the end of a handshake. And a leader 
 back with a new address is as unknown as everybody else. In a flood from the same address, or
 from thousands of others, its connection then has the same chance as all new ones, which is
 the share of them for which the service has time. It tries that several times before its lease
-ends.
+ends. On the machine on which this was measured, one in twenty of such leaders did not get
+through in time with 1,500 new connections per second, and a third of them with 5,000.
 
 With one certificate, somebody keeps at most 32 connections when others need a place.
 A client that has proven who it is and finds none, or none for its address, takes that

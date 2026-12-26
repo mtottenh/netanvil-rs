@@ -1679,9 +1679,11 @@ room, so a client gets on faster with another connection than by waiting for the
 `login` opens one every 250 ms until one of them is through its handshake, for 10 seconds at
 most. Whoever comes from a known address hardly notices any of this.
 
-The service remembers 1024 addresses, for each certificate the last 32. If there are more,
-the one goes from which nobody has proven anything for the longest time, and a service that
-starts knows none. To be known gives no rights, only an earlier turn, and there are two cases
+The service remembers 1024 addresses, for each certificate the last 32. A successful login
+counts like a certificate of that user, and all of these together count as one here. So the
+first request after it is not one of a stranger any more. If there are more addresses, the one
+goes from which nobody has proven anything for the longest time, and a service that starts
+knows none. To be known gives no rights, only an earlier turn, and there are two cases
 in which it does not help. Whoever shares the address of a leader, for example behind the same
 proxy, cannot be told apart from it before the end of a handshake. And a leader that comes
 back with a new address is as unknown as everybody else. In a flood from the same address, or

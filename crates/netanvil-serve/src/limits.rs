@@ -223,10 +223,10 @@ impl Places {
     /// Somebody has proven from there who that is. For each holder, the service remembers as
     /// many clients as it may have connections in any case, so nobody can make it forget
     /// all others.
-    fn remember(&mut self, client: IpAddr, holder: &Holder, limits: &Limits) {
+    fn remember(&mut self, client: IpAddr, holder: &str, limits: &Limits) {
         let known = Known {
             client,
-            holder: holder.id.clone(),
+            holder: holder.into(),
         };
         self.known.retain(|k| *k != known);
         let is_own = |k: &Known| k.holder == known.holder;
@@ -448,9 +448,18 @@ impl Place {
             proven.swap_remove(i).open.close.notify_one();
         }
         let open = unproven.swap_remove(i);
-        places.remember(client, &holder, limits);
+        places.remember(client, &holder.id, limits);
         places.proven.push(Proven { open, holder });
         true
+    }
+
+    /// This user has just logged in on the connection, and will come back with a certificate.
+    pub fn remember(&self, user: &str, limits: &Limits) {
+        let mut places = self.connections.0.lock().unwrap();
+        let own = places.unproven.iter().find(|o| o.number == self.number);
+        if let Some(client) = own.map(|own| own.client) {
+            places.remember(client, user, limits);
+        }
     }
 
     pub fn is_proven(&self) -> bool {
@@ -471,6 +480,14 @@ impl Place {
         let places = self.connections.0.lock().unwrap();
         let own = places.unproven.iter().find(|o| o.number == self.number);
         own.is_some_and(|own| own.standing.stage == Stage::Login)
+    }
+
+    /// Whether somebody has proven from there who that is.
+    #[cfg(test)]
+    pub fn is_known(&self) -> bool {
+        let places = self.connections.0.lock().unwrap();
+        let own = places.unproven.iter().find(|o| o.number == self.number);
+        own.unwrap().standing.is_known
     }
 
     fn wait_for_turn(&self) {
@@ -1115,13 +1132,8 @@ mod tests {
         };
         let connections = Connections::default();
         let admit = |client: u8| connections.admit([192, 0, 2, client].into(), &limits);
-        let is_known = |slot: &Slot| {
-            let places = slot.place.connections.0.lock().unwrap();
-            let mut all = places.unproven.iter();
-            let own = all.find(|open| open.number == slot.place.number);
-            own.unwrap().standing.is_known
-        };
-        let known = || -> Vec<_> { (1..20).filter(|i| is_known(&admit(*i))).collect() };
+        let is_known = |client: &u8| admit(*client).place.is_known();
+        let known = || -> Vec<_> { (1..20).filter(is_known).collect() };
         let prove = |client, holder| {
             assert!(admit(client).place.prove(operator(holder), &limits));
         };
@@ -1129,7 +1141,7 @@ mod tests {
         let other = admit(1);
         assert!(known().is_empty());
         prove(1, "a");
-        assert!(is_known(&other), "it waits already");
+        assert!(other.place.is_known(), "it waits already");
         prove(2, "a");
         prove(3, "a");
         prove(3, "a");
@@ -1150,6 +1162,23 @@ mod tests {
             prove(client, "a");
         }
         assert_eq!(known(), [6, 7, 9, 10, 11]);
+        // Whoever logs in shares the limit with the certificates that he gets.
+        for client in 12..15 {
+            let slot = admit(client);
+            slot.place.remember("a", &limits);
+            assert!(slot.place.is_known() && !slot.place.is_proven());
+        }
+        assert_eq!(known(), [6, 7, 12, 13, 14]);
+        // If the connection has had to make room for another one, nobody comes back from there.
+        let closed = admit(15);
+        let few = Limits {
+            unproven_connections: 1,
+            ..limits
+        };
+        let _newer = connections.admit([192, 0, 2, 16].into(), &few);
+        assert!(!is_open(&closed));
+        closed.place.remember("e", &limits);
+        assert_eq!(known(), [6, 7, 12, 13, 14]);
     }
 
     /// Otherwise it would be of use to open one after the other.

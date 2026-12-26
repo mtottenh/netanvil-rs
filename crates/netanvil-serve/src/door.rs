@@ -23,7 +23,7 @@ use rustls::ProtocolVersion;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::server::TlsStream;
 
-use crate::limits::Limits;
+use crate::limits::{Limits, Place};
 use crate::server::Ended;
 use crate::{Refused, Service};
 
@@ -39,12 +39,25 @@ pub trait Door: Send + Sync {
     /// For such a connection. It has the certificate of the service, and asks for none.
     fn config(&self) -> Arc<rustls::ServerConfig>;
 
-    /// Answer the only message of a connection with a text in JSON. If the client hangs
-    /// up, nobody waits for that any more.
-    fn answer(&self, visit: Visit) -> Pin<Box<dyn Future<Output = Answer> + Send + '_>>;
+    /// Answer the only message of a connection. If the client hangs up, nobody waits for
+    /// that any more.
+    fn answer(
+        &self,
+        visit: Visit,
+    ) -> Pin<Box<dyn Future<Output = Result<Answer, Refused>> + Send + '_>>;
 }
 
-pub type Answer = Result<String, Refused>;
+/// What whoever wants to log in is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// In JSON.
+    pub text: String,
+    /// Who that is, once the login is over: the same as [`ServerTls::user`] knows from the
+    /// certificate.
+    ///
+    /// [`ServerTls::user`]: crate::ServerTls::user
+    pub user: Option<String>,
+}
 
 /// Somebody who wants to log in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,11 +80,13 @@ pub fn connection<T>(tls: &rustls::ConnectionCommon<T>) -> Result<[u8; 32], rust
     tls.export_keying_material([0; 32], b"EXPORTER-netanvil-login", None)
 }
 
-/// Serve a connection on which somebody logs in.
+/// Serve a connection on which somebody logs in. If that works, the service remembers from
+/// where it was, so that the first request with the new certificate goes first as well.
 pub(crate) async fn converse(
     stream: TlsStream<impl AsyncRead + AsyncWrite + Unpin>,
     client: SocketAddr,
     door: &dyn Door,
+    place: &Place,
     limits: &Limits,
 ) -> Ended {
     let connection = connection(stream.get_ref().1)?;
@@ -87,8 +102,12 @@ pub(crate) async fn converse(
             }
             Err(refused) => Err(refused),
         };
-        let json = [(header::CONTENT_TYPE, "application/json")];
-        let answer = answer.map(|text| (json, text));
+        let answer = answer.map(|Answer { text, user }| {
+            if let Some(user) = user {
+                place.remember(&user, limits);
+            }
+            ([(header::CONTENT_TYPE, "application/json")], text)
+        });
         Ok::<Response, Infallible>(answer.into_response())
     };
     http1::Builder::new()

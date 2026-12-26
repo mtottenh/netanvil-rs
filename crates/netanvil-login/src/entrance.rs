@@ -97,8 +97,9 @@ impl Entrance {
         netanvil_certs::keep_fresh(self, |entrance| &entrance.0.looks, Self::refresh, who)
     }
 
-    /// Deal with a message of somebody who wants to log in.
-    async fn log_in(&self, visit: Visit) -> Result<Reply, Failure> {
+    /// Deal with a message of somebody who wants to log in. Returns the user as well once he has
+    /// done so.
+    async fn log_in(&self, visit: Visit) -> Result<(Reply, Option<String>), Failure> {
         let Inner {
             tls,
             issuer,
@@ -131,17 +132,19 @@ impl Entrance {
                         desk.keep(network(client.ip()), login, rest)?
                     }
                 };
-                Ok(Reply::Again(Again {
+                let again = Again {
                     id: id.to_string(),
                     after: whole_seconds(wait),
                     reply,
-                }))
+                };
+                Ok((Reply::Again(again), None))
             }
             Outcome::Proven(proven) => {
                 let inner = self.0.clone();
                 // If the client hangs up, it is recorded all the same that he has logged in.
                 let given = disk.run(move || inner.finish(proven, client)).await;
-                given.map_err(unavailable)?.map(Reply::Certificate)
+                let (certificate, user) = given.map_err(unavailable)??;
+                Ok((Reply::Certificate(certificate), Some(user)))
             }
         }
     }
@@ -174,16 +177,19 @@ impl Inner {
         notices
     }
 
-    fn finish(&self, proven: Proven, client: SocketAddr) -> Result<String, Failure> {
+    /// The certificate, and whose it is.
+    fn finish(&self, proven: Proven, client: SocketAddr) -> Result<(String, String), Failure> {
+        let mut owner = String::new();
         let record = |granted: &Granted| {
             let Granted {
                 user,
                 proof,
                 certificate,
             } = granted;
+            owner = user.id().to_string();
             let who = Who {
                 name: user.name.clone(),
-                user: Some(user.id().to_string()),
+                user: Some(owner.clone()),
                 serial: certificate.serial.clone(),
             };
             let login = LoggedIn {
@@ -197,7 +203,7 @@ impl Inner {
         let certificate = self.issuer.finish(proven, || self.tls.now(), record)?;
         // He may have been added to the list just now.
         netanvil_certs::log(self.refresh());
-        Ok(certificate)
+        Ok((certificate, owner))
     }
 }
 
@@ -206,12 +212,17 @@ impl Door for Entrance {
         self.0.tls.door()
     }
 
-    fn answer(&self, visit: Visit) -> Pin<Box<dyn Future<Output = Answer> + Send + '_>> {
+    fn answer(
+        &self,
+        visit: Visit,
+    ) -> Pin<Box<dyn Future<Output = Result<Answer, Refused>> + Send + '_>> {
         Box::pin(async move {
             let client = visit.client;
-            let reply = self.log_in(visit).await;
-            let reply = reply.and_then(|r| serde_json::to_string(&r).map_err(unavailable));
-            reply.map_err(|failure| {
+            let answer = self.log_in(visit).await.and_then(|(reply, user)| {
+                let text = serde_json::to_string(&reply).map_err(unavailable)?;
+                Ok(Answer { text, user })
+            });
+            answer.map_err(|failure| {
                 let refused = refused(&failure);
                 let why = failure.reason();
                 self.0.audit.record_refused_login(client, &refused, why);
@@ -367,10 +378,11 @@ impl List {
 #[cfg(test)]
 mod tests {
     use netanvil_certs::testing::Machine;
+    use rustls::pki_types::pem::PemObject;
     use serde_json::{json, Value};
 
     use super::*;
-    use crate::{Binding, BoxFuture, Exchange, Step, Subject, Unproven};
+    use crate::{Binding, BoxFuture, Exchange, Proof, Step, Subject, Unproven, User};
 
     /// Asks for a second message, and the content of that is the subject.
     struct Asks;
@@ -420,13 +432,19 @@ mod tests {
     }
 
     async fn say(entrance: &Entrance, message: Value) -> Result<Value, Refused> {
+        let answer = ask(entrance, message).await;
+        answer.map(|(reply, _)| reply)
+    }
+
+    /// The reply, and who has logged in.
+    async fn ask(entrance: &Entrance, message: Value) -> Result<(Value, Option<String>), Refused> {
         let visit = Visit {
             client: ([192, 0, 2, 1], 1234).into(),
             connection: [7; 32],
             message: message.to_string().into(),
         };
-        let answer = entrance.answer(visit).await;
-        answer.map(|answer| serde_json::from_str(&answer).unwrap())
+        let Answer { text, user } = entrance.answer(visit).await?;
+        Ok((serde_json::from_str(&text).unwrap(), user))
     }
 
     fn start() -> Value {
@@ -468,6 +486,32 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(logins(), 0);
+    }
+
+    /// The service remembers from where that was, until he comes with the certificate.
+    #[tokio::test]
+    async fn the_last_answer_says_who_has_logged_in() {
+        let (machine, tmp) = (Machine::new(), tempfile::tempdir().unwrap());
+        let entrance = entrance(&machine, tmp.path());
+        let proof = Proof {
+            method: "asks".into(),
+            subject: json!("somebody").to_string(),
+        };
+        let ann = User::new("ann".parse().unwrap(), Kind::Viewer, proof, machine.now()).unwrap();
+        let user = Some(ann.id().to_string());
+        let add = |users: &mut Vec<User>| {
+            users.push(ann);
+            Ok(())
+        };
+        Users::change(&entrance.0.list.path, || machine.now(), add).unwrap();
+
+        let (again, nobody) = ask(&entrance, start()).await.unwrap();
+        assert_eq!(nobody, None);
+        let (reply, owner) = ask(&entrance, next(&again)).await.unwrap();
+        assert_eq!(owner, user);
+        let certificate = reply["certificate"].as_str().unwrap();
+        let certificate = CertificateDer::from_pem_slice(certificate.as_bytes()).unwrap();
+        assert_eq!(entrance.user(&certificate), user);
     }
 
     /// Its end takes a while, and then there is an error in the program.

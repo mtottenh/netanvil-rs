@@ -36,6 +36,7 @@ use crate::access::Rules;
 use crate::changes::Changes;
 use crate::guard::{require, Guard, Peer, Purpose};
 use crate::limits::{Connections, Limits};
+use crate::server::over_tls;
 use crate::{
     connection, route, work_on, About, Access, Answer, ApiResponse, Audit, Caller, ClientAddress,
     Door, JsonBody, Kind, LargeAnswers, LoggedIn, Look, OwnCertificate, Path, Permission, Port,
@@ -2818,7 +2819,8 @@ fn the_documentation_has_every_route_and_who_may_use_it() {
     assert!(page.contains("Says how long the body is."), "{page}");
 }
 
-/// Says what it knows about whoever comes, and how long the message was.
+/// Says what it knows about whoever comes, and how long the message was. "I am NAME" is a
+/// login.
 struct Doorkeeper(Arc<ServerConfig>);
 
 impl Door for Doorkeeper {
@@ -2826,13 +2828,19 @@ impl Door for Doorkeeper {
         self.0.clone()
     }
 
-    fn answer(&self, visit: Visit) -> Pin<Box<dyn Future<Output = Answer> + Send + '_>> {
+    fn answer(
+        &self,
+        visit: Visit,
+    ) -> Pin<Box<dyn Future<Output = Result<Answer, Refused>> + Send + '_>> {
         Box::pin(async move {
-            assert!(visit.client.ip().is_loopback());
-            match &visit.message[..] {
-                b"no" => Err(Refused::forbidden("not you")),
-                message => Ok(json!([visit.connection, message.len()]).to_string()),
+            let message = std::str::from_utf8(&visit.message).unwrap();
+            if message == "no" {
+                return Err(Refused::forbidden("not you"));
             }
+            Ok(Answer {
+                text: json!([visit.connection, message.len()]).to_string(),
+                user: message.strip_prefix("I am ").map(Into::into),
+            })
         })
     }
 }
@@ -2935,6 +2943,42 @@ fn nobody_gets_in_through_the_door_without_saying_so() {
     // Where nobody can log in, it does not help to want it.
     for request in [see, &login("hello")] {
         assert_eq!(converse(visitor(without, None), request).0, "");
+    }
+}
+
+/// So the first request with the new certificate does not wait for all strangers.
+#[tokio::test]
+async fn a_service_remembers_from_where_somebody_has_logged_in() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut service = bind(Port::LeaderServer);
+    service.set_door(Arc::new(Doorkeeper(CA.door_config().into())));
+    let (guard, connections) = (service.guard, Connections::default());
+    for (client, message, is_known) in [
+        // A login can need several messages.
+        (1, "hello", false),
+        (2, "no", false),
+        (3, "I am ann", true),
+    ] {
+        let address = SocketAddr::from(([192, 0, 2, client], 1234));
+        let slot = connections.admit(address.ip(), &guard.limits);
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let talk = async {
+            let config = wants(&[LOGIN_PROTOCOL], CA.client_config(None));
+            let name = "localhost".try_into().unwrap();
+            let tls = tokio_rustls::TlsConnector::from(Arc::new(config));
+            let mut stream = tls.connect(name, ours).await.unwrap();
+            stream.write_all(login(message).as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            let _ = stream.read_to_string(&mut answer).await;
+            answer
+        };
+        let served = over_tls(theirs, address, Router::new(), &guard, &slot);
+        let (_, answer) = tokio::join!(served, talk);
+        assert!(answer.starts_with("HTTP/1.1 "), "{answer}");
+        drop(slot);
+        let next = connections.admit(address.ip(), &guard.limits);
+        assert_eq!(next.place.is_known(), is_known, "{message}");
     }
 }
 

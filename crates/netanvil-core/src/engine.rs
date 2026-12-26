@@ -880,6 +880,9 @@ async fn run_worker<E, F>(
         None => Rc::new(NoopEventRecorder),
     };
 
+    // A worker of a simulation that has computed until here is ahead of the
+    // others. It is only ready when their clock has come this far.
+    netanvil_clock::catch_up().await;
     io_worker_loop(
         worker,
         generator,

@@ -564,18 +564,24 @@ fn there_can_be_several_ways_to_the_trusted_ca() {
     }
 }
 
-/// Each side has to deal with what the other one shows before that has proven anything.
+/// Each side has to deal with what the other one shows before that has proven anything. So
+/// their number comes first, whoever has signed them.
 #[test]
 fn a_certificate_brings_along_a_few_others_at_most() {
-    let cluster = Cluster::new();
-    let (between, _) = cluster.with_ca_between();
+    let [cluster, stranger] = [(); 2].map(|()| Cluster::new());
+    let [of_cluster, of_stranger] = [&cluster, &stranger].map(|c| c.with_ca_between().0);
     let (leader, agent) = (cluster.leader(), cluster.agent());
-    for (number, is_accepted) in [(3, true), (4, false)] {
+    for (from, between, number, refusal) in [
+        (&cluster, &of_cluster, 3, None),
+        (&cluster, &of_cluster, 4, Some(TOO_MANY)),
+        (&stranger, &of_stranger, 3, Some("UnknownIssuer")),
+        (&stranger, &of_stranger, 4, Some(TOO_MANY)),
+    ] {
         let others = vec![between.der().clone(); number];
         let shows = |kind| {
-            let key = cluster.machine.dir.key(kind);
+            let key = from.machine.dir.key(kind);
             let key = PrivateKeyDer::from_pem_file(key).unwrap();
-            let shown = [&[cluster.machine.own(kind)], &others[..]].concat();
+            let shown = [&[from.machine.own(kind)], &others[..]].concat();
             let provider = leader.config().crypto_provider().clone();
             let shown = CertifiedKey::from_der(shown, key, &provider).unwrap();
             Arc::new(SingleCertAndKey::from(shown))
@@ -588,11 +594,13 @@ fn a_certificate_brings_along_a_few_others_at_most() {
             (client.into(), agent.config(), "server: "),
             (leader.config(), server.into(), "client: "),
         ] {
-            match connect(&client, &server, "localhost") {
-                Ok(_) => assert!(is_accepted, "{who_refuses}"),
-                Err(error) => {
-                    assert!(!is_accepted && error.starts_with(who_refuses), "{error}");
-                    assert!(error.contains(TOO_MANY), "{error}");
+            let error = connect(&client, &server, "localhost").err();
+            let error = error.unwrap_or_default();
+            match refusal {
+                None => assert_eq!(error, ""),
+                Some(why) => {
+                    assert!(error.starts_with(who_refuses), "{error}");
+                    assert!(error.contains(why), "{error}");
                 }
             }
         }

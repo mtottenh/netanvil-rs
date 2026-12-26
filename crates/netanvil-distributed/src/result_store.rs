@@ -51,6 +51,10 @@ pub(crate) const CANCELLED: &str = "the test was cancelled";
 /// The file with the IDs of [`ResultStore::unwanted`], one in each line.
 const UNWANTED: &str = "unwanted";
 
+/// How many of them are known. An agent does not wait long for the last requests of a test,
+/// so only the latest ones matter.
+const MAX_UNWANTED: usize = 100;
+
 /// The file with [`ResultStore::complete_since`]. It is there once a test has been removed.
 const COMPLETE_SINCE: &str = "complete-since";
 
@@ -126,11 +130,16 @@ pub struct Files {
     pub before_write: Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>,
 }
 
+fn latest_unwanted(mut ids: Vec<String>) -> Vec<String> {
+    ids.drain(..ids.len().saturating_sub(MAX_UNWANTED));
+    ids
+}
+
 /// Without the list, an agent may be busy for a minute more when a test begins.
 /// That is no reason not to start.
 fn unwanted(path: &Path) -> Vec<String> {
     match fs::read_to_string(path) {
-        Ok(ids) => ids.lines().map(String::from).collect(),
+        Ok(ids) => latest_unwanted(ids.lines().map(String::from).collect()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
             tracing::warn!(
@@ -244,13 +253,14 @@ impl ResultStore {
 
     /// IDs of tests that somebody has cancelled twice. An agent that could not be
     /// told may still wait for the last requests of one, whatever has become of
-    /// this leader meanwhile.
+    /// this leader meanwhile. These are the latest ones.
     pub fn unwanted(&self) -> &[String] {
         &self.unwanted
     }
 
     /// If they cannot be stored, they are forgotten when the leader ends.
     pub fn set_unwanted(&mut self, ids: Vec<String>) {
+        let ids = latest_unwanted(ids);
         if ids == self.unwanted {
             return;
         }
@@ -1244,6 +1254,21 @@ pub(crate) mod tests {
         }
         assert_eq!(ids(&store), ["t-2"]);
         assert_eq!(ids(&ResultStore::open(dir.path(), 10).unwrap()), ["t-2"]);
+    }
+
+    #[test]
+    fn only_the_latest_unwanted_tests_are_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids: Vec<_> = (0..1_000).map(|i| format!("t-{i}")).collect();
+        let latest = &ids[1_000 - MAX_UNWANTED..];
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        store.set_unwanted(ids.clone());
+        assert_eq!(store.unwanted(), latest);
+        let open = || ResultStore::open(dir.path(), 10).unwrap();
+        assert_eq!(open().unwanted(), latest);
+        // Another release may have stored more.
+        std::fs::write(dir.path().join(UNWANTED), ids.join("\n")).unwrap();
+        assert_eq!(open().unwanted(), latest);
     }
 
     #[test]

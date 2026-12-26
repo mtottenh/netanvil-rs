@@ -47,6 +47,7 @@ use netanvil_serve::{
     Audit, HealthPort, Kind, Name, Permission, Port, Route, Service, LOGIN_PATH, MAX_BODY_BYTES,
     MAX_COMMAND_BYTES, MAX_VALUES,
 };
+use netanvil_types::criteria::Counted;
 use netanvil_types::{
     InFlightCap, PluginLimits, PluginType, Protocol, RateChangeLimitsConfig, RateConfig,
     SubmissionPolicy, TestConfig, CONTROL_INTERVALS, MAX_DURATION, POLICY_TICK, SIGNAL_LIFETIME,
@@ -55,6 +56,7 @@ use netanvil_types::{
 use super::{Cli, Commands};
 use crate::access::Certificates;
 use crate::commands::{self, certs};
+use crate::rate_args::RateMode;
 
 /// Examples that are expected to fail: those that are wrong on purpose, for
 /// instance to show an error, and those that are ahead of the program. Each has
@@ -1620,7 +1622,8 @@ fn manual_pages_give_the_defaults_of_the_program() {
 fn entry(page: &str, option: &str) -> String {
     let start = format!("*{option}*");
     let lines = page.lines().skip_while(|line| !line.starts_with(&start));
-    let lines = lines.skip(1).take_while(|line| line.starts_with('\t'));
+    let lines = lines.skip(1);
+    let lines = lines.take_while(|line| line.is_empty() || line.starts_with('\t'));
     lines.collect::<Vec<_>>().join("\n")
 }
 
@@ -1696,12 +1699,53 @@ fn lists_of_protocols_and_plugin_types_are_complete() {
             lists.push((place, entry(&text, option), quoted("_", items.clone())));
         }
     }
+    report_incomplete(lists);
+}
+
+/// Places with a list, what is written there, and what has to be in it.
+fn report_incomplete(lists: Vec<(String, String, Vec<String>)>) {
     let mut failures = Vec::new();
     for (place, text, items) in lists {
         let missing = items.iter().filter(|item| !text.contains(*item));
         failures.extend(missing.map(|item| format!("{place}: {item} is missing")));
     }
     report("incomplete lists", failures);
+}
+
+#[test]
+fn lists_of_rate_modes_and_metrics_are_complete() {
+    let quoted = |names: Vec<&str>| names.iter().map(|name| format!("_{name}_")).collect();
+    let modes: Vec<_> = RateMode::ALL.iter().map(|mode| mode.name()).collect();
+    let metrics: Vec<_> = Counted::ALL.iter().map(|metric| metric.name()).collect();
+    let mut lists = Vec::new();
+    for (page, options) in [
+        (
+            "man/netanvil-cli-test.1.scd",
+            &["--rate-mode", "--require"][..],
+        ),
+        ("man/netanvil-cli-leader.1.scd", &["--rate-mode"]),
+        ("man/netanvil-rate-control.7.scd", &["--rate-mode"]),
+    ] {
+        let text = read(page);
+        for option in options {
+            let names = match *option {
+                "--require" => metrics.clone(),
+                _ => modes.clone(),
+            };
+            lists.push((
+                format!("{page}, {option}"),
+                entry(&text, option),
+                quoted(names),
+            ));
+        }
+    }
+    let command = Cli::command();
+    let test = command.find_subcommand("test").unwrap();
+    let mode = test.get_arguments().find(|a| a.get_id() == "rate_mode");
+    let help = mode.unwrap().get_help().unwrap().to_string();
+    let in_help = modes.iter().map(|name| format!("{name:?}")).collect();
+    lists.push(("the help on --rate-mode".into(), help, in_help));
+    report_incomplete(lists);
 }
 
 /// The part of a file under a heading, up to the next one of any level.

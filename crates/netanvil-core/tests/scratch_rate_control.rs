@@ -501,3 +501,35 @@ fn unintended_gains_during_an_overshoot() {
     // After it: the rate of the last one.
     assert_between("failure rate, not stuck", believed_at_the_end[1], 400.0, 600.0);
 }
+
+// ---------------------------------------------------------------------------
+// Fault B: what the direct fixes do to a violation that comes and goes
+// ---------------------------------------------------------------------------
+
+/// Number of cuts while a limit is exceeded in `bad` of every `period`
+/// windows. The feedback delay is 30 s, so one cut is what the rule of "one cut
+/// per feedback delay" allows within the 27 s of this run.
+fn cuts_of_a_violation_that_comes_and_goes_in(period: u64, bad: u64) -> usize {
+    let smoother = json!({ "smoother": { "type": "None" } });
+    let limit = threshold("load", json!({ "name": "load" }), 100.0, smoother);
+    let extra = json!({ "floor": null, "cooldown": { "feedback_delay": secs(30.0) } });
+    let config = adaptive(1.0, 1_000_000.0, 1000.0, json!([limit]), extra);
+    let mut sim = Loop::new(config, 3.0, 1.0);
+    let run = sim.run(27.0, |t, rate, dt| {
+        let mut m = window(rate, dt);
+        let load = if ((t / 3.0).round() as u64) % period < bad { 150.0 } else { 50.0 };
+        m.external_signals.push(("load".into(), load));
+        m
+    });
+    run.windows(2).filter(|w| w[1].1 < w[0].1 * 0.99).count()
+}
+
+#[test]
+fn fault_b_cuts_of_a_violation_that_comes_and_goes() {
+    for (period, bad) in [(2, 1), (3, 2), (4, 3), (3, 1)] {
+        println!(
+            "limit exceeded in {bad} of every {period} windows: {} cuts within one feedback delay",
+            cuts_of_a_violation_that_comes_and_goes_in(period, bad)
+        );
+    }
+}

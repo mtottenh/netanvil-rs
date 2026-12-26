@@ -62,10 +62,18 @@ impl Progress {
     ///
     /// Requests that share a connection may be credited with each other's
     /// bytes, but every byte counts for exactly one of them.
-    pub(crate) fn sending(&self, traffic: Rc<Traffic>) {
+    ///
+    /// Fails if the request must not be sent, because it took all of its timeout until
+    /// there was a connection.
+    pub(crate) fn sending(&self, traffic: Rc<Traffic>) -> Result<(), ExecutionError> {
+        let now = Instant::now();
+        if self.wait.is_out_of_time(now) {
+            return Err(self.timed_out());
+        }
         self.credit_traffic();
         self.traffic.replace(Some(traffic));
-        self.sent_at.set(Some(Instant::now()));
+        self.sent_at.set(Some(now));
+        Ok(())
     }
 
     fn credit_traffic(&self) {

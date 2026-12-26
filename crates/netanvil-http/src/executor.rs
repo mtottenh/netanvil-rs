@@ -265,12 +265,16 @@ impl HttpExecutor {
                     (conn, false)
                 }
             };
+            if let Err(e) = progress.sending(conn.traffic()) {
+                // Others can use it.
+                origin.finished(conn);
+                return Err(e);
+            }
             if conn.is_last() && !asks_to_close && !self.leaves_connections_open() {
                 let close = HeaderValue::from_static("close");
                 request.headers_mut().append(CONNECTION, close);
             }
             address(&mut request, target, conn.is_h2())?;
-            progress.sending(conn.traffic());
             let SendFailure { error, retry } = match conn.send(request, spec.body.as_ref()).await {
                 Ok(response) => {
                     progress.fast_open.set(conn.take_fast_open());

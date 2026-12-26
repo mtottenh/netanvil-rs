@@ -187,7 +187,7 @@ fn whoever_checks_the_limit_on_open_files_knows_of_those_of_the_view() {
         let mut terminal = Terminal::run(&mut script, SIZE, Some(result.file()), None);
         assert_eq!(terminal.end().code(), Some(2));
         let error = result.json()["error"].as_str().unwrap().to_string();
-        let number = error.split("may have 25 and has ").nth(1);
+        let number = error.split("may have 25 and has or needs ").nth(1);
         let number = number.unwrap_or_else(|| panic!("{error}"));
         number.split(' ').next().unwrap().parse().unwrap()
     };

@@ -1671,9 +1671,16 @@ rate of those that it did send. A share that is too small to schedule is a rate 
 An agent that starts everything still starts fewer requests than were due in every
 second window, by chance or because its report was made a little earlier. So an agent
 only counts as too weak if it started less than 95% of what was due and chance does not
-explain this. One window can be enough at a high rate; at a low one, the last windows
-are judged together. Around a change of the rate, only what was due in any case counts.
-The limit goes away once the share is below it. Until then it rises with every report,
+explain this, nor that the counts in a report are up to 0.1 s old. One window can be
+enough at a high rate; at a low one, or if little is missing, the last windows are
+judged together. Around a change of the rate, only what was due in any case counts. So
+an agent that is too weak only for bursts of up to two control intervals, 6 s by
+default, is not noticed: each window then also counts as one of the lower rate.
+
+If all agents are limited, they get more than that in proportion to their limits, so
+that none is much further behind than the others.
+
+A limit goes away once the share is below it. Until then it rises with every report,
 by 10% if the agent is not saturated any more, and by 2% if it still says so but
 starts everything, for example because it is always a little late. So an agent that was
 busy with something else for a few seconds has its share back after some minutes, and

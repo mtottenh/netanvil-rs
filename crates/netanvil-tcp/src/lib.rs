@@ -13,6 +13,10 @@
 //! - [`transformer`] -- [`TcpNoopTransformer`] implementing [`RequestTransformer`].
 //! - [`protocol`] -- Test server protocol header encode/decode.
 
+// What time it is and every wait come from netanvil-clock, so that tests can put
+// the threads of this crate on a simulated clock. clippy.toml lists the calls.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod conn;
 pub mod executor;
 pub mod framing;

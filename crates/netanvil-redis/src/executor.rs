@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use compio::buf::BufResult;
@@ -253,7 +253,7 @@ impl RedisExecutor {
         vacancy: Vacancy<SocketAddr, Conn>,
         attempt: &Attempt,
     ) -> Result<Lease<SocketAddr, Conn>, ExecutionError> {
-        let connecting = Instant::now();
+        let connecting = netanvil_clock::now();
         let stream = self.config.connect.tcp_socket(target);
         let mut lease = vacancy.fill(Conn {
             stream: stream.map_err(classify_connect)?,
@@ -264,7 +264,7 @@ impl RedisExecutor {
         connect(&lease.conn().stream, target)
             .await
             .map_err(classify_connect)?;
-        attempt.connected(connecting.elapsed());
+        attempt.connected(netanvil_clock::since(connecting));
         Ok(lease)
     }
 

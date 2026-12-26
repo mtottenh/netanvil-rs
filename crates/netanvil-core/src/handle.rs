@@ -19,7 +19,7 @@ pub struct IoWorkerHandle {
     /// Returns consumed snapshots, so that the worker can reuse their buffers.
     pub recycle_tx: flume::Sender<MetricsSnapshot>,
     pub control_tx: flume::Sender<WorkerControl>,
-    pub thread: Option<std::thread::JoinHandle<()>>,
+    pub thread: Option<netanvil_clock::thread::JoinHandle>,
     pub core_id: usize,
     /// The CPU that the worker is pinned to.
     pub cpu: Option<CpuId>,

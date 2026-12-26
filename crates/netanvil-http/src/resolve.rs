@@ -200,6 +200,7 @@ impl Threads {
 mod tests {
     use super::*;
     use futures_util::future::join_all;
+    use netanvil_clock::sim;
     use std::time::Duration;
 
     thread_local! {
@@ -212,7 +213,7 @@ mod tests {
         STARTED.set(STARTED.get() + 1);
         RUNNING.set(RUNNING.get() + 1);
         MOST.set(MOST.get().max(RUNNING.get()));
-        compio::time::sleep(Duration::from_millis(20)).await;
+        netanvil_clock::sleep(Duration::from_millis(20)).await;
         RUNNING.set(RUNNING.get() - 1);
         host.parse()
             .map(|addr| vec![addr])
@@ -307,41 +308,45 @@ mod tests {
         assert_eq!((LEFT.get(), threads.started.get()), (0, 3));
     }
 
-    #[compio::test]
-    async fn one_lookup_serves_all_who_wait_for_it() {
-        let resolver = Resolver::new(Rc::default());
-        let same = (0..500).map(|_| resolver.share("1.1.1.1:0", slow));
-        for result in join_all(same).await {
-            assert_eq!(result.unwrap()[0].to_string(), "1.1.1.1:0");
-        }
-        assert_eq!(STARTED.get(), 1);
-        // Not remembered, and failures reach everyone too.
-        assert!(resolver.share("1.1.1.1:0", slow).await.is_ok());
-        let failures = join_all((0..5).map(|_| resolver.share("x", slow))).await;
-        assert!(failures.iter().all(Result::is_err));
-        assert_eq!(STARTED.get(), 3);
+    #[test]
+    fn one_lookup_serves_all_who_wait_for_it() {
+        sim::run(async {
+            let resolver = Resolver::new(Rc::default());
+            let same = (0..500).map(|_| resolver.share("1.1.1.1:0", slow));
+            for result in join_all(same).await {
+                assert_eq!(result.unwrap()[0].to_string(), "1.1.1.1:0");
+            }
+            assert_eq!(STARTED.get(), 1);
+            // Not remembered, and failures reach everyone too.
+            assert!(resolver.share("1.1.1.1:0", slow).await.is_ok());
+            let failures = join_all((0..5).map(|_| resolver.share("x", slow))).await;
+            assert!(failures.iter().all(Result::is_err));
+            assert_eq!(STARTED.get(), 3);
+        });
     }
 
-    #[compio::test]
-    async fn different_lookups_are_limited_and_can_be_given_up() {
-        let resolver = Resolver::new(Rc::default());
-        let look_up = |port: usize| {
-            let host = format!("1.1.1.1:{port}");
-            let resolver = &resolver;
-            async move { resolver.share(&host, slow).await }
-        };
-        let results = join_all((0..3 * MAX_LOOKUPS).map(look_up)).await;
-        assert!(results.iter().all(Result::is_ok));
-        assert_eq!(MOST.get(), MAX_LOOKUPS);
-        assert_eq!(STARTED.get(), 3 * MAX_LOOKUPS);
+    #[test]
+    fn different_lookups_are_limited_and_can_be_given_up() {
+        sim::run(async {
+            let resolver = Resolver::new(Rc::default());
+            let look_up = |port: usize| {
+                let host = format!("1.1.1.1:{port}");
+                let resolver = &resolver;
+                async move { resolver.share(&host, slow).await }
+            };
+            let results = join_all((0..3 * MAX_LOOKUPS).map(look_up)).await;
+            assert!(results.iter().all(Result::is_ok));
+            assert_eq!(MOST.get(), MAX_LOOKUPS);
+            assert_eq!(STARTED.get(), 3 * MAX_LOOKUPS);
 
-        STARTED.set(0);
-        let given_up = join_all((0..3 * MAX_LOOKUPS).map(look_up));
-        let timeout = Duration::from_millis(5);
-        assert!(compio::time::timeout(timeout, given_up).await.is_err());
-        // Those that were running finish; the others never start.
-        assert!(look_up(9999).await.is_ok());
-        assert_eq!(STARTED.get(), MAX_LOOKUPS + 1);
-        assert!(resolver.0.lookups.borrow().is_empty());
+            STARTED.set(0);
+            let given_up = join_all((0..3 * MAX_LOOKUPS).map(look_up));
+            let timeout = Duration::from_millis(5);
+            assert!(netanvil_clock::timeout(timeout, given_up).await.is_err());
+            // Those that were running finish; the others never start.
+            assert!(look_up(9999).await.is_ok());
+            assert_eq!(STARTED.get(), MAX_LOOKUPS + 1);
+            assert!(resolver.0.lookups.borrow().is_empty());
+        });
     }
 }

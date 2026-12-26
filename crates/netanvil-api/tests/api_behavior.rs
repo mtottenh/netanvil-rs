@@ -1,15 +1,29 @@
-//! Integration tests for the HTTP control API.
+//! What the control API answers, and what it gives the test.
 //!
-//! These tests start a real load test with the API server, then make
-//! HTTP requests to verify control and metrics endpoints.
+//! Most tests ask a server that is a task of their own runtime, over connections
+//! in memory and on a clock that only moves when they wait. Its routes, the
+//! certificates of both sides and the checks of each request are those of a
+//! server on the network. Either they hold the test side themselves, or a test
+//! that sends nothing has it (`fake_test`), whose numbers follow from its rate
+//! and the time.
+//!
+//! Three tests ask a server on a thread of its own, over a socket, with a real
+//! load test behind it. They prove that such a test is connected to the API.
 
+mod fake_test;
+
+use axum::body::Body;
+use axum::http::{header, Request};
 use netanvil_certs::testing;
-use netanvil_serve::Kind;
-use netanvil_test_servers::recording;
+use netanvil_serve::{ClientTls, Kind, Local};
+use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fake_test::{Ended, FakeTest, Received};
 use netanvil_api::{ControlServer, SharedState, TestSide};
 use netanvil_core::{GenericTestBuilder, HealthCounters, WorkerCommand};
 use netanvil_http::HttpExecutor;
@@ -181,21 +195,120 @@ fn http_test(
 }
 
 // ---------------------------------------------------------------------------
+// A server in the process of the test
+// ---------------------------------------------------------------------------
+
+/// A control server that is a task of the runtime of the test. Its clients reach
+/// it over connections in memory.
+struct Api {
+    local: Local,
+    /// Where its clients take it to be.
+    url: String,
+}
+
+impl Api {
+    /// Serve the API of the test that shows its numbers in `state`. Has to be
+    /// called in a tokio runtime.
+    fn of(state: SharedState) -> (Self, TestSide) {
+        let access = testing::access(Kind::Server);
+        // Nobody connects to this port.
+        let (mut server, test) = ControlServer::new("127.0.0.1:0", access, state).unwrap();
+        let url = format!("https://{}", server.local_addr().unwrap());
+        let local = server.local();
+        tokio::spawn(async move { server.serve().await.unwrap() });
+        (Self { local, url }, test)
+    }
+
+    /// The answer to a request of an operator: its status and its body, which is
+    /// always JSON.
+    async fn request(&self, method: &str, path: &str, body: &str) -> (u16, Value) {
+        self.request_as(Kind::Operator, method, path, body).await
+    }
+
+    /// The same for a client with a certificate of this kind.
+    async fn request_as(&self, kind: Kind, method: &str, path: &str, body: &str) -> (u16, Value) {
+        let uri = format!("{}{path}", self.url);
+        let mut request = Request::builder().method(method).uri(uri);
+        if !body.is_empty() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        let request = request.body(Body::from(body.to_owned())).unwrap();
+        let client = testing::client(kind, Kind::Server);
+        let answer = self.local.request(client.config(), request).await;
+        let answer = answer.unwrap();
+        let body = serde_json::from_slice(answer.body()).unwrap();
+        (answer.status().as_u16(), body)
+    }
+}
+
+/// An API whose test is played by whoever holds the other side.
+fn api_alone() -> (Api, TestSide) {
+    Api::of(SharedState::new())
+}
+
+/// How far into a test its API is asked: the numbers of two control intervals
+/// are there, and nothing else happens at this time.
+const INTO_THE_TEST: Duration = Duration::from_millis(2500);
+
+/// The API of a test that sends nothing, at the time [`INTO_THE_TEST`].
+async fn api_of_a_test(duration: Duration, rps: f64) -> (Api, FakeTest) {
+    let state = SharedState::new();
+    let (api, test) = Api::of(state.clone());
+    let config = TestConfig {
+        targets: vec!["http://target/".into()],
+        duration,
+        rate: RateConfig::Static { rps },
+        control_interval: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let test = FakeTest::start(config, state, test);
+    tokio::time::sleep(INTO_THE_TEST).await;
+    (api, test)
+}
+
+/// The answer to a request that asks for nothing but success.
+fn ok() -> Value {
+    json!({ "ok": true })
+}
+
+fn refused(error: &str) -> Value {
+    json!({ "ok": false, "error": error })
+}
+
+/// Why a test takes no commands after its requests, and before them.
+const ENDING: &str = "the test is ending and sends no more requests";
+const NOT_STARTED: &str = "the test has not started yet";
+
+/// What `GET /status` says about a test that keeps to this rate: the time since
+/// its start and until its end, and what it has sent.
+fn shown(state: &str, secs: (f64, f64), rps: f64, requests: u64) -> Value {
+    json!({
+        "state": state,
+        "elapsed_secs": secs.0,
+        "remaining_secs": secs.1,
+        "target_rps": rps,
+        "request_rate_rps": rps,
+        "total_requests": requests,
+        "total_errors": 0,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
-#[test]
-fn get_status_returns_running() {
-    let target = start_target_server();
-    with_api_test(target, Duration::from_secs(8), 50.0, |api_addr| {
-        let (status, body) = http_get(api_addr, "/status");
-        assert_eq!(status, 200);
-
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(json["state"], "running");
-        assert!(json["elapsed_secs"].as_f64().unwrap() > 0.0);
-        assert!(json["total_requests"].as_u64().unwrap() > 0);
-    });
+#[tokio::test(start_paused = true)]
+async fn get_status_returns_running() {
+    let (api, test) = api_of_a_test(Duration::from_secs(8), 50.0).await;
+    // The numbers are those of the second control interval.
+    let running = shown("running", (2.0, 6.0), 50.0, 100);
+    assert_eq!(api.request("GET", "/status", "").await, (200, running));
+    let expected = Ended {
+        after: Duration::from_secs(8),
+        requests: 400,
+        received: vec![],
+    };
+    assert_eq!(test.end().await, expected);
 }
 
 #[test]
@@ -252,15 +365,16 @@ fn put_rate_changes_target_rps() {
     });
 }
 
-#[test]
-fn a_second_stop_is_for_those_who_do_not_want_to_wait() {
-    let (api_addr, test) = server_alone();
-    let stop = || {
-        let _ = http_post(&api_addr, "/stop");
-        test.commands.recv_timeout(Duration::from_secs(5)).unwrap()
-    };
-    assert!(matches!(stop(), WorkerCommand::Stop));
-    assert!(matches!(stop(), WorkerCommand::StopNow));
+#[tokio::test(start_paused = true)]
+async fn a_second_stop_is_for_those_who_do_not_want_to_wait() {
+    let (api, test) = api_alone();
+    assert_eq!(api.request("POST", "/stop", "").await, (200, ok()));
+    let command = test.commands.try_recv();
+    assert!(matches!(command, Ok(WorkerCommand::Stop)), "{command:?}");
+    assert_eq!(api.request("POST", "/stop", "").await, (200, ok()));
+    let command = test.commands.try_recv();
+    assert!(matches!(command, Ok(WorkerCommand::StopNow)), "{command:?}");
+    assert!(test.commands.is_empty());
 }
 
 /// Every request that needs a running test.
@@ -274,25 +388,6 @@ const FOR_RUNNING_TESTS: &[(&str, &str, &str)] = &[
     ("PUT", "/headers", r#"{"headers": []}"#),
     ("PUT", "/signal", r#"{"name": "load", "value": 5}"#),
 ];
-
-fn request(addr: &str, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
-    let mut stream = connect(addr, Duration::from_secs(30));
-    let json = match body {
-        "" => "",
-        _ => "Content-Type: application/json\r\n",
-    };
-    let length = body.len();
-    write!(
-        stream,
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{json}Content-Length: {length}\r\n\
-         Connection: close\r\n\r\n{body}"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    let (status, body) = parse_http_response(&response);
-    (status, serde_json::from_str(&body).unwrap())
-}
 
 /// They can tell what the target answers, and quote a plugin.
 #[test]
@@ -327,143 +422,153 @@ fn messages_of_errors_are_only_for_those_who_may_change_the_test() {
     });
 }
 
-/// A server whose test is played by whoever holds the other side.
-fn server_alone() -> (String, TestSide) {
-    let (access, state) = (testing::access(Kind::Server), SharedState::new());
-    let (server, test) = ControlServer::new("127.0.0.1:0", access, state).unwrap();
-    let addr = server.local_addr().unwrap().to_string();
-    let _server_handle = server.spawn();
-    (addr, test)
-}
-
 /// Such a command would have no effect.
-#[test]
-fn a_test_that_is_ending_takes_no_more_commands() {
-    let (addr, test) = server_alone();
+#[tokio::test(start_paused = true)]
+async fn a_test_that_is_ending_takes_no_more_commands() {
+    let (api, test) = api_alone();
     let (commands, mut pushed_signals) = (test.commands, test.pushed_signals);
     // Without waiting for the first numbers.
-    let (status, answer) = request(&addr, "GET", "/status", "");
-    assert_eq!((status, &answer["state"]), (200, &"running".into()));
+    let no_numbers = |state| shown(state, (0.0, 0.0), 0.0, 0);
+    let answer = api.request("GET", "/status", "").await;
+    assert_eq!(answer, (200, no_numbers("running")));
     (test.on_drain)();
     for (method, path, body) in FOR_RUNNING_TESTS {
-        let (status, answer) = request(&addr, method, path, body);
-        assert_eq!(status, 409, "{method} {path}: {answer}");
-        assert_eq!(answer["ok"], false);
-        assert!(answer["error"].as_str().unwrap().contains("ending"));
+        let answer = api.request(method, path, body).await;
+        assert_eq!(answer, (409, refused(ENDING)), "{method} {path}");
     }
     assert!(commands.is_empty());
     assert!(pushed_signals().is_empty());
-    let (status, answer) = request(&addr, "GET", "/status", "");
-    assert_eq!((status, &answer["state"]), (200, &"draining".into()));
+    let answer = api.request("GET", "/status", "").await;
+    assert_eq!(answer, (200, no_numbers("draining")));
 
     // Whoever stops it could not know that. The coordinator ignores the first
     // command.
-    assert_eq!(request(&addr, "POST", "/stop", "").0, 200);
+    assert_eq!(api.request("POST", "/stop", "").await, (200, ok()));
     let command = commands.try_recv();
     assert!(matches!(command, Ok(WorkerCommand::Stop)), "{command:?}");
-    assert_eq!(request(&addr, "POST", "/stop", "").0, 200);
+    assert_eq!(api.request("POST", "/stop", "").await, (200, ok()));
     let command = commands.try_recv();
     assert!(matches!(command, Ok(WorkerCommand::StopNow)), "{command:?}");
+    assert!(commands.is_empty());
 }
 
 /// What is right for them depends on the protocol, which is not known yet.
-#[test]
-fn targets_and_headers_need_a_test_whose_protocol_is_known() {
-    let (addr, TestSide { commands, .. }) = server_alone();
+#[tokio::test(start_paused = true)]
+async fn targets_and_headers_need_a_test_whose_protocol_is_known() {
+    let (api, TestSide { commands, .. }) = api_alone();
     for (path, body) in [
         ("/targets", r#"{"targets": ["http://localhost/"]}"#),
         ("/headers", r#"{"headers": []}"#),
     ] {
-        let (status, answer) = request(&addr, "PUT", path, body);
-        assert_eq!(status, 409, "{path}: {answer}");
-        assert!(answer["error"].as_str().unwrap().contains("not started"));
+        let answer = api.request("PUT", path, body).await;
+        assert_eq!(answer, (409, refused(NOT_STARTED)), "{path}");
     }
     assert!(commands.is_empty());
 }
 
-#[test]
-fn a_test_that_was_stopped_takes_no_more_commands() {
-    let (addr, _test) = server_alone();
-    assert_eq!(request(&addr, "POST", "/stop", "").0, 200);
+#[tokio::test(start_paused = true)]
+async fn a_test_that_was_stopped_takes_no_more_commands() {
+    let (api, test) = api_alone();
+    assert_eq!(api.request("POST", "/stop", "").await, (200, ok()));
     for (method, path, body) in FOR_RUNNING_TESTS {
-        let (status, answer) = request(&addr, method, path, body);
-        assert_eq!(status, 409, "{method} {path}: {answer}");
+        let answer = api.request(method, path, body).await;
+        assert_eq!(answer, (409, refused(ENDING)), "{method} {path}");
     }
+    let command = test.commands.try_recv();
+    assert!(matches!(command, Ok(WorkerCommand::Stop)), "{command:?}");
+    assert!(test.commands.is_empty());
 }
 
-#[test]
-fn a_test_that_is_gone_takes_no_more_commands() {
-    let (addr, test) = server_alone();
+#[tokio::test(start_paused = true)]
+async fn a_test_that_is_gone_takes_no_more_commands() {
+    let (api, test) = api_alone();
     drop(test);
     for (method, path, body) in FOR_RUNNING_TESTS {
-        let (status, answer) = request(&addr, method, path, body);
-        assert_eq!(status, 409, "{method} {path}: {answer}");
+        let answer = api.request(method, path, body).await;
+        assert_eq!(answer, (409, refused(ENDING)), "{method} {path}");
     }
-    assert_eq!(request(&addr, "POST", "/stop", "").0, 409);
+    let answer = api.request("POST", "/stop", "").await;
+    assert_eq!(answer, (409, refused("the test has ended")));
 }
 
 /// The coordinator drops a question that it does not get to any more.
-#[test]
-fn a_question_without_an_answer_says_why() {
-    let (addr, test) = server_alone();
-    let ends = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+#[tokio::test(start_paused = true)]
+async fn a_question_without_an_answer_says_why() {
+    let (api, test) = api_alone();
+    let ends = Arc::new(AtomicBool::new(false));
     let is_ending = ends.clone();
-    std::thread::spawn(move || {
+    tokio::spawn(async move {
         let mut on_drain = Some(test.on_drain);
-        for command in test.commands {
-            if is_ending.load(std::sync::atomic::Ordering::SeqCst) {
+        while let Ok(command) = test.commands.recv_async().await {
+            if is_ending.load(Ordering::SeqCst) {
                 on_drain.take().unwrap()();
             }
             drop(command);
         }
     });
-    let ask = || request(&addr, "GET", "/controller", "");
-    let (status, answer) = ask();
-    assert_eq!(status, 409, "{answer}");
-    assert_eq!(answer["error"], "the test has not started yet");
-    ends.store(true, std::sync::atomic::Ordering::SeqCst);
-    let (status, answer) = request(&addr, "PUT", "/controller", r#"{"action": "a"}"#);
-    assert_eq!(status, 409, "{answer}");
-    assert!(answer["error"].as_str().unwrap().contains("ending"));
+    let asked = tokio::time::Instant::now();
+    let answer = api.request("GET", "/controller", "").await;
+    assert_eq!(answer, (409, refused(NOT_STARTED)));
+    ends.store(true, Ordering::SeqCst);
+    let change = r#"{"action": "a"}"#;
+    let answer = api.request("PUT", "/controller", change).await;
+    assert_eq!(answer, (409, refused(ENDING)));
+    // Whoever asked heard of it at once, both times.
+    assert_eq!(asked.elapsed(), Duration::ZERO);
+}
+
+/// A coordinator that is there but does not get to the question has ten seconds.
+#[tokio::test(start_paused = true)]
+async fn a_question_that_a_running_test_does_not_answer_is_given_up() {
+    let (api, test) = api_alone();
+    let asked = tokio::time::Instant::now();
+    let answer = api.request("GET", "/controller", "").await;
+    assert_eq!(answer, (500, refused("timeout waiting for coordinator")));
+    assert_eq!(asked.elapsed(), Duration::from_secs(10));
+    assert_eq!(test.commands.len(), 1, "nobody has read it");
 }
 
 /// Nor does a question wait that nobody will ever read.
-#[test]
-fn a_question_does_not_outlast_the_test() {
-    let (addr, test) = server_alone();
-    let end = std::thread::spawn(move || {
+#[tokio::test(start_paused = true)]
+async fn a_question_does_not_outlast_the_test() {
+    let (api, test) = api_alone();
+    let end = tokio::spawn(async move {
         while test.commands.is_empty() {
-            std::thread::sleep(Duration::from_millis(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         (test.on_drain)();
         test.commands
     });
-    let asked = Instant::now();
-    let (status, answer) = request(&addr, "GET", "/controller", "");
-    assert_eq!(status, 409, "{answer}");
-    let took = asked.elapsed();
-    assert!(took < Duration::from_secs(5), "{took:?}");
-    assert_eq!(end.join().unwrap().len(), 1, "nobody has read it");
+    let asked = tokio::time::Instant::now();
+    let answer = api.request("GET", "/controller", "").await;
+    assert_eq!(answer, (409, refused(ENDING)));
+    // Whoever waits for an answer looks that often whether there still is a test.
+    assert_eq!(asked.elapsed(), Duration::from_millis(100));
+    assert_eq!(end.await.unwrap().len(), 1, "nobody has read it");
 }
 
-#[test]
-fn a_hold_can_be_released() {
-    let (addr, TestSide { commands, .. }) = server_alone();
-    assert_eq!(request(&addr, "PUT", "/hold", r#"{"rps": 7}"#).0, 200);
+#[tokio::test(start_paused = true)]
+async fn a_hold_can_be_released() {
+    let (api, TestSide { commands, .. }) = api_alone();
+    let held = json!({ "ok": true, "held_rps": 7.0, "controller_paused": true });
+    let answer = api.request("PUT", "/hold", r#"{"rps": 7}"#).await;
+    assert_eq!(answer, (200, held));
     let command = commands.try_recv();
     let held = matches!(command, Ok(WorkerCommand::Hold(HoldCommand::Hold(rps))) if rps == 7.0);
     assert!(held, "{command:?}");
-    assert_eq!(request(&addr, "DELETE", "/hold", "").0, 200);
+    let resumed = json!({ "ok": true, "resumed": true });
+    assert_eq!(api.request("DELETE", "/hold", "").await, (200, resumed));
     let command = commands.try_recv();
     let released = matches!(command, Ok(WorkerCommand::Hold(HoldCommand::Release)));
     assert!(released, "{command:?}");
+    assert!(commands.is_empty());
 }
 
-#[test]
-fn the_coordinator_gets_the_parameters_of_an_action() {
-    let (addr, TestSide { commands, .. }) = server_alone();
-    let coordinator = std::thread::spawn(move || {
-        let command = commands.recv_timeout(Duration::from_secs(20)).unwrap();
+#[tokio::test(start_paused = true)]
+async fn the_coordinator_gets_the_parameters_of_an_action() {
+    let (api, TestSide { commands, .. }) = api_alone();
+    let coordinator = tokio::spawn(async move {
+        let command = commands.recv_async().await.unwrap();
         let WorkerCommand::ControllerUpdate {
             action,
             params,
@@ -472,182 +577,151 @@ fn the_coordinator_gets_the_parameters_of_an_action() {
         else {
             panic!("{command:?}")
         };
-        response_tx.send(Ok(serde_json::json!("done"))).unwrap();
-        (action, params)
+        response_tx.send(Ok(json!("done"))).unwrap();
+        (action, params, commands)
     });
     let body = r#"{"kp": 1.5, "action": "set_gains", "ki_per_s": [2]}"#;
-    let (status, answer) = request(&addr, "PUT", "/controller", body);
-    assert_eq!((status, answer), (200, serde_json::json!("done")));
-    let (action, params) = coordinator.join().unwrap();
+    let answer = api.request("PUT", "/controller", body).await;
+    assert_eq!(answer, (200, json!("done")));
+    let (action, params, commands) = coordinator.await.unwrap();
     assert_eq!(action, "set_gains");
-    assert_eq!(params, serde_json::json!({"kp": 1.5, "ki_per_s": [2]}));
-    let (status, answer) = request(&addr, "PUT", "/controller", r#"{"kp": 1.5}"#);
-    assert_eq!(status, 400);
+    assert_eq!(params, json!({"kp": 1.5, "ki_per_s": [2]}));
+    let (status, answer) = api.request("PUT", "/controller", r#"{"kp": 1.5}"#).await;
+    assert_eq!((status, &answer["ok"]), (400, &false.into()), "{answer}");
     assert!(answer["error"].as_str().unwrap().contains("`action`"));
+    assert!(commands.is_empty());
 }
 
-#[test]
-fn post_stop_terminates_test_early() {
-    let target = start_target_server();
-    let shared_state = SharedState::new();
-    let access = testing::access(Kind::Server);
-    let (server, test) = ControlServer::new("127.0.0.1:0", access, shared_state.clone()).unwrap();
-    let api_addr = format!("127.0.0.1:{}", server.local_addr().unwrap().port());
-    let _server_handle = server.spawn();
-
-    let config = TestConfig {
-        targets: vec![format!("http://{}/", target)],
-        duration: Duration::from_secs(60), // long test
-        rate: RateConfig::Static { rps: 50.0 },
-        cores: 1,
-        timeout: Some(Duration::from_secs(5)),
-        control_interval: Duration::from_secs(1),
-        ..Default::default()
+#[tokio::test(start_paused = true)]
+async fn post_stop_terminates_test_early() {
+    let started = tokio::time::Instant::now();
+    let (api, test) = api_of_a_test(Duration::from_secs(60), 50.0).await;
+    assert_eq!(api.request("POST", "/stop", "").await, (200, ok()));
+    // The test hears of it at once, not at its next control interval, and has
+    // sent what was due until then.
+    let expected = Ended {
+        after: INTO_THE_TEST,
+        requests: 125,
+        received: vec![(INTO_THE_TEST, Received::Stop)],
     };
-
-    // Send stop after 2 seconds (must be > control_interval for coordinator to process)
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(2));
-        let _ = http_post(&api_addr, "/stop");
-    });
-
-    let progress_state = shared_state.clone();
-    let start = std::time::Instant::now();
-    let result = connected(http_test(config), test)
-        .on_progress(move |update| progress_state.update_from_progress(update))
-        .run()
-        .unwrap();
-
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "test should stop early via API, took {:?}",
-        elapsed
-    );
-    assert!(result.total_requests > 0);
+    assert_eq!(test.end().await, expected);
+    assert_eq!(started.elapsed(), INTO_THE_TEST);
+    let draining = shown("draining", (2.5, 57.5), 50.0, 125);
+    assert_eq!(api.request("GET", "/status", "").await, (200, draining));
 }
 
-#[test]
-fn put_targets_accepted() {
-    let target = start_target_server();
-    with_api_test(target, Duration::from_secs(5), 50.0, |api_addr| {
-        let (status, body) = http_put(
-            api_addr,
-            "/targets",
-            r#"{"targets": ["http://new-target/"]}"#,
-        );
-        assert_eq!(status, 200);
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(json["ok"], true);
-    });
+#[tokio::test(start_paused = true)]
+async fn put_targets_accepted() {
+    let (api, test) = api_of_a_test(Duration::from_secs(5), 50.0).await;
+    let body = r#"{"targets": ["http://new-target/"]}"#;
+    assert_eq!(api.request("PUT", "/targets", body).await, (200, ok()));
+    let targets = Received::Targets(vec!["http://new-target/".into()]);
+    assert_eq!(test.end().await.received, [(INTO_THE_TEST, targets)]);
 }
 
-#[test]
-fn put_headers_accepted() {
-    let target = start_target_server();
-    with_api_test(target, Duration::from_secs(5), 50.0, |api_addr| {
-        let (status, body) = http_put(
-            api_addr,
-            "/headers",
-            r#"{"headers": [["X-Custom", "value"]]}"#,
-        );
-        assert_eq!(status, 200);
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(json["ok"], true);
-    });
+#[tokio::test(start_paused = true)]
+async fn put_headers_accepted() {
+    let (api, test) = api_of_a_test(Duration::from_secs(5), 50.0).await;
+    let body = r#"{"headers": [["X-Custom", "value"]]}"#;
+    assert_eq!(api.request("PUT", "/headers", body).await, (200, ok()));
+    let headers = Received::Headers(vec![("X-Custom".into(), "value".into())]);
+    assert_eq!(test.end().await.received, [(INTO_THE_TEST, headers)]);
 }
 
 /// Headers that a test could not have started with are refused, and the running
 /// test keeps the ones it had.
-#[test]
-fn put_headers_refuses_invalid_ones() {
-    let target = recording::http_with_headers();
-    let seen = target.clone();
-    with_api_test(
-        target.addr,
-        Duration::from_secs(120),
-        50.0,
-        move |api_addr| {
-            let put = |headers: serde_json::Value| {
-                let body = serde_json::json!({ "headers": headers }).to_string();
-                http_put(api_addr, "/headers", &body)
-            };
-            let text = |request: &Vec<u8>| String::from_utf8_lossy(request).into_owned();
-            let wait_for = |what: &str, done: &dyn Fn(Vec<Vec<u8>>) -> bool| {
-                let deadline = Instant::now() + Duration::from_secs(60);
-                while !done(seen.requests()) {
-                    assert!(Instant::now() < deadline, "no {what}");
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            };
-            let wait_for_header = |header: &str| {
-                wait_for(header, &|requests| {
-                    requests.last().is_some_and(|r| text(r).contains(header))
-                })
-            };
+#[tokio::test(start_paused = true)]
+async fn put_headers_refuses_invalid_ones() {
+    let (api, test) = api_of_a_test(Duration::from_secs(120), 50.0).await;
+    let put = |headers: Value| {
+        let body = json!({ "headers": headers }).to_string();
+        let api = &api;
+        async move { api.request("PUT", "/headers", &body).await }
+    };
+    let header = |name: &str, value: &str| vec![(name.to_string(), value.to_string())];
+    let second = Duration::from_secs(1);
 
-            assert_eq!(put(serde_json::json!([["x-old", "1"]])).0, 200);
-            wait_for_header("x-old: 1");
+    assert_eq!(put(json!([["x-old", "1"]])).await, (200, ok()));
+    tokio::time::sleep(second).await;
+    assert_eq!(test.headers(), header("x-old", "1"));
 
-            let refused = [
-                ("bad name", "1", "invalid header name (header 2)"),
-                ("x-bad-value", "a\nb", "x-bad-value"),
-                ("host", "a b", "host"),
-                // The requests of this test have no body.
-                ("content-length", "5", "content-length"),
-            ];
-            for (name, value, expected) in refused {
-                let (status, body) = put(serde_json::json!([["x-fine", "1"], [name, value]]));
-                assert_eq!(status, 400, "{body}");
-                assert!(body.contains(expected), "{body}");
-            }
-            let before = seen.requests().len();
-            wait_for("further requests", &|requests| requests.len() > before + 20);
-            for request in &seen.requests()[before..] {
-                let request = text(request);
-                assert!(request.contains("x-old: 1"), "{request}");
-                assert!(!request.contains("x-fine"), "{request}");
-            }
+    let refused = [
+        ("bad name", "1", "invalid header name (header 2)"),
+        ("x-bad-value", "a\nb", "x-bad-value"),
+        ("host", "a b", "host"),
+        // The requests of this test have no body.
+        ("content-length", "5", "content-length"),
+    ];
+    for (name, value, expected) in refused {
+        let (status, answer) = put(json!([["x-fine", "1"], [name, value]])).await;
+        assert_eq!((status, &answer["ok"]), (400, &false.into()), "{answer}");
+        let error = answer["error"].as_str().unwrap();
+        assert!(error.contains(expected), "{answer}");
+    }
+    tokio::time::sleep(20 * second).await;
+    assert_eq!(test.headers(), header("x-old", "1"));
 
-            assert_eq!(put(serde_json::json!([["x-new", "2"]])).0, 200);
-            wait_for_header("x-new: 2");
-            http_post(api_addr, "/stop");
-        },
-    );
+    assert_eq!(put(json!([["x-new", "2"]])).await, (200, ok()));
+    assert_eq!(api.request("POST", "/stop", "").await, (200, ok()));
+    // Of the six requests about headers, the test has got the two that were not
+    // refused.
+    let stopped = INTO_THE_TEST + 21 * second;
+    let expected = [
+        (INTO_THE_TEST, Received::Headers(header("x-old", "1"))),
+        (stopped, Received::Headers(header("x-new", "2"))),
+        (stopped, Received::Stop),
+    ];
+    let ended = test.end().await;
+    assert_eq!(ended.received, expected);
+    assert_eq!(ended.after, stopped);
 }
 
-#[test]
-fn not_found_for_unknown_path() {
-    let target = start_target_server();
-    with_api_test(target, Duration::from_secs(5), 50.0, |api_addr| {
-        let (status, body) = http_get(api_addr, "/nonexistent");
-        assert_eq!(status, 404);
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(json["ok"], false);
-    });
+/// Not the answer of a handler: the service gives it in which the API runs.
+#[tokio::test(start_paused = true)]
+async fn not_found_for_unknown_path() {
+    let (api, _test) = api_alone();
+    let answer = api.request("GET", "/nonexistent", "").await;
+    assert_eq!(answer, (404, refused("not found")));
 }
 
-#[test]
-fn put_rate_rejects_invalid_json() {
-    let target = start_target_server();
-    with_api_test(target, Duration::from_secs(5), 50.0, |api_addr| {
-        let (status, body) = http_put(api_addr, "/rate", "not json");
-        assert_eq!(status, 400);
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(json["ok"], false);
-        assert!(json["error"].as_str().unwrap().contains("invalid JSON"));
-    });
+#[tokio::test(start_paused = true)]
+async fn put_rate_rejects_invalid_json() {
+    let (api, test) = api_of_a_test(Duration::from_secs(5), 50.0).await;
+    let (status, answer) = api.request("PUT", "/rate", "not json").await;
+    assert_eq!((status, &answer["ok"]), (400, &false.into()), "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("invalid JSON"));
+    // Nor is a rate taken from somebody who may only look at the test.
+    let rate = r#"{"rps": 200}"#;
+    let answer = api.request_as(Kind::Viewer, "PUT", "/rate", rate).await;
+    let no_permission = "to change and stop all tests and see everything in them you need a \
+                         certificate of kind operator, and yours is of kind viewer (localhost). \
+                         To ask for one: netanvil-cli certs request --as operator";
+    assert_eq!(answer, (403, refused(no_permission)));
+    // The test has heard nothing of either, and has kept its rate.
+    let expected = Ended {
+        after: Duration::from_secs(5),
+        requests: 250,
+        received: vec![],
+    };
+    assert_eq!(test.end().await, expected);
 }
 
-#[test]
-fn unusable_rates_are_rejected() {
-    let target = start_target_server();
-    with_api_test(target, Duration::from_secs(5), 50.0, |api_addr| {
-        for path in ["/rate", "/hold"] {
-            for (rps, expected) in [("-1", 400), ("1e300", 400), ("0", 200), ("50", 200)] {
-                let (status, body) = http_put(api_addr, path, &format!(r#"{{"rps": {rps}}}"#));
-                assert_eq!(status, expected, "{path} {rps}: {body}");
-            }
+#[tokio::test(start_paused = true)]
+async fn unusable_rates_are_rejected() {
+    let (api, test) = api_of_a_test(Duration::from_secs(5), 100.0).await;
+    for path in ["/rate", "/hold"] {
+        for (rps, expected) in [("-1", 400), ("1e300", 400), ("0", 200), ("50", 200)] {
+            let body = format!(r#"{{"rps": {rps}}}"#);
+            let (status, answer) = api.request("PUT", path, &body).await;
+            assert_eq!(status, expected, "{path} {rps}: {answer}");
+            assert_eq!(answer["ok"], expected == 200, "{path} {rps}: {answer}");
         }
-    });
+    }
+    // The test has got the rates that can be used, in the order of the requests.
+    let held = [0.0, 50.0, 0.0, 50.0].map(|rps| (INTO_THE_TEST, Received::Hold(rps)));
+    let ended = test.end().await;
+    assert_eq!(ended.received, held);
+    // It was paused for no time, and has kept to the last rate for the second
+    // half of its five seconds: 250 requests before, and 125 since.
+    assert_eq!(ended.requests, 375);
 }

@@ -2,13 +2,17 @@
 //!
 //! Validates that generators which opt into response callbacks receive
 //! ExecutionResult deliveries via the io_worker response channel.
+//!
+//! The worker runs on a simulated clock (`netanvil_clock::sim`), so the tests
+//! take no time.
 
 mod common;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use netanvil_clock::sim;
 use netanvil_core::io_worker::{io_worker_loop, WorkerMetrics};
 use netanvil_core::ScheduledRequest;
 use netanvil_http::NoopTransformer;
@@ -17,6 +21,10 @@ use netanvil_types::{
     EventRecorder, ExecutionResult, HttpRequestSpec, NoopEventRecorder, RequestContext,
     RequestExecutor, RequestGenerator, TimingBreakdown,
 };
+
+/// What a worker takes to end after its last snapshot: `CLOSE_TURNS` times
+/// `CLOSE_TURN` of the worker.
+const CLOSING: Duration = Duration::from_millis(20);
 
 // ---------------------------------------------------------------------------
 // Mock executor that returns configurable status codes
@@ -135,27 +143,8 @@ impl RequestGenerator for NoResponseGenerator {
 
 #[test]
 fn response_callbacks_receive_statuses() {
-    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
-
     let (fire_tx, fire_rx) = flume::bounded(128);
     let (metrics_tx, _metrics_rx) = flume::unbounded();
-
-    // Send fire events from a separate thread with a delay before Stop,
-    // so spawned async tasks have time to complete before the worker exits.
-    std::thread::spawn(move || {
-        let now = Instant::now();
-        for _ in 0..10 {
-            fire_tx
-                .send(ScheduledRequest {
-                    intended_time: now,
-                    sent_time: now,
-                })
-                .unwrap();
-        }
-        // Give async tasks time to execute before sending Stop
-        std::thread::sleep(Duration::from_millis(100));
-        drop(fire_tx);
-    });
 
     // Wrap generator in shared state so we can inspect after the worker exits.
     // We use a wrapper that delegates to the inner generator.
@@ -196,7 +185,20 @@ fn response_callbacks_receive_statuses() {
     let statuses_clone = captured_statuses.clone();
     let count_clone = callback_count.clone();
 
-    rt.block_on(async {
+    sim::run(async {
+        let now = netanvil_clock::now();
+        for _ in 0..10 {
+            fire_tx
+                .send(ScheduledRequest {
+                    intended_time: now,
+                    sent_time: now,
+                })
+                .unwrap();
+        }
+        // The requests have long completed when the test ends.
+        let test_takes = Duration::from_millis(100);
+        sim::after(test_takes, move || drop(fire_tx));
+
         let generator = Wrapper {
             statuses: statuses_clone,
             count: count_clone,
@@ -215,6 +217,7 @@ fn response_callbacks_receive_statuses() {
             Rc::new(netanvil_core::in_flight::InFlightLimit::new(None)),
         )
         .await;
+        assert_eq!(sim::elapsed(), test_takes + CLOSING);
     });
 
     let statuses = captured_statuses.borrow();
@@ -231,23 +234,21 @@ fn response_callbacks_receive_statuses() {
 
 #[test]
 fn no_response_generator_has_zero_overhead() {
-    let rt = compio::runtime::RuntimeBuilder::new().build().unwrap();
-
     let (fire_tx, fire_rx) = flume::bounded(128);
     let (metrics_tx, _metrics_rx) = flume::unbounded();
 
-    let now = Instant::now();
-    for _ in 0..5 {
-        fire_tx
-            .send(ScheduledRequest {
-                intended_time: now,
-                sent_time: now,
-            })
-            .unwrap();
-    }
-    drop(fire_tx);
+    sim::run(async {
+        let now = netanvil_clock::now();
+        for _ in 0..5 {
+            fire_tx
+                .send(ScheduledRequest {
+                    intended_time: now,
+                    sent_time: now,
+                })
+                .unwrap();
+        }
+        drop(fire_tx);
 
-    rt.block_on(async {
         let generator = NoResponseGenerator;
 
         // Verify wants_responses is false

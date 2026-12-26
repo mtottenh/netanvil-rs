@@ -25,7 +25,7 @@ pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> Instant {
-        Instant::now()
+        netanvil_clock::now()
     }
 }
 
@@ -43,7 +43,7 @@ impl Default for TestClock {
 impl TestClock {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(Instant::now()),
+            inner: Mutex::new(netanvil_clock::now()),
         }
     }
 

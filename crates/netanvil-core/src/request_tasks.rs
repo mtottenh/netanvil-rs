@@ -133,61 +133,65 @@ impl<R> Inbox<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_clock::sim;
     use std::pin::Pin;
     use std::time::Duration;
 
     type Request = Pin<Box<dyn Future<Output = Result<(), Panic>>>>;
 
-    async fn turn() {
-        compio::time::sleep(Duration::from_millis(5)).await;
+    #[test]
+    fn tasks_are_used_again() {
+        let request_takes = Duration::from_millis(5);
+        sim::run(async move {
+            let tasks = Rc::new(RequestTasks::<Request>::default());
+            let ran = Rc::new(Cell::new(0));
+            for in_flight in [1, 3, 2, 3] {
+                let before = ran.get();
+                for _ in 0..in_flight {
+                    let ran = ran.clone();
+                    let request = async move {
+                        ran.set(ran.get() + 1);
+                        netanvil_clock::sleep(request_takes).await;
+                        Ok(())
+                    };
+                    tasks.start(Box::pin(request), |request| request);
+                }
+                assert!(!tasks.all_started());
+                sim::settled().await;
+                assert!(tasks.all_started());
+                assert_eq!(ran.get(), before + in_flight);
+                // The requests end at the same instant as this wait.
+                netanvil_clock::sleep(request_takes).await;
+                sim::settled().await;
+                assert_eq!(tasks.idle.borrow().len(), tasks.handles.borrow().len());
+            }
+            assert_eq!(tasks.handles.borrow().len(), 3);
+        });
     }
 
-    #[compio::test]
-    async fn tasks_are_used_again() {
-        let tasks = Rc::new(RequestTasks::<Request>::default());
-        let ran = Rc::new(Cell::new(0));
-        for in_flight in [1, 3, 2, 3] {
-            let before = ran.get();
-            for _ in 0..in_flight {
-                let ran = ran.clone();
+    #[test]
+    fn cancelled_requests_are_dropped() {
+        sim::run(async {
+            let tasks = Rc::new(RequestTasks::<Request>::default());
+            let witness = Rc::new(());
+            for idle in [true, false] {
+                let held = witness.clone();
                 let request = async move {
-                    ran.set(ran.get() + 1);
-                    turn().await;
+                    if !idle {
+                        std::future::pending::<()>().await;
+                    }
+                    drop(held);
                     Ok(())
                 };
                 tasks.start(Box::pin(request), |request| request);
             }
-            assert!(!tasks.all_started());
-            compio::time::sleep(Duration::from_millis(2)).await;
-            assert!(tasks.all_started());
-            assert_eq!(ran.get(), before + in_flight);
-            compio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert_eq!(tasks.handles.borrow().len(), 3);
-        assert_eq!(tasks.idle.borrow().len(), 3);
-    }
-
-    #[compio::test]
-    async fn cancelled_requests_are_dropped() {
-        let tasks = Rc::new(RequestTasks::<Request>::default());
-        let witness = Rc::new(());
-        for idle in [true, false] {
-            let held = witness.clone();
-            let request = async move {
-                if !idle {
-                    std::future::pending::<()>().await;
-                }
-                drop(held);
-                Ok(())
-            };
-            tasks.start(Box::pin(request), |request| request);
-        }
-        turn().await;
-        assert_eq!(Rc::strong_count(&witness), 2);
-        tasks.cancel_all();
-        turn().await;
-        assert_eq!(Rc::strong_count(&witness), 1, "the request still exists");
-        assert_eq!(Rc::strong_count(&tasks), 1, "a task still exists");
+            sim::settled().await;
+            assert_eq!(Rc::strong_count(&witness), 2);
+            tasks.cancel_all();
+            sim::settled().await;
+            assert_eq!(Rc::strong_count(&witness), 1, "the request still exists");
+            assert_eq!(Rc::strong_count(&tasks), 1, "a task still exists");
+        });
     }
 
     #[compio::test]

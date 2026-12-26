@@ -5,7 +5,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use compio::net::UdpSocket;
 use netanvil_types::{ClientError, ConnectionUse, ExecutionError};
@@ -198,7 +198,7 @@ impl UdpSockets {
             return Ok(checkout);
         }
         let limit = self.pool.exhausted_limit(&target);
-        let start = Instant::now();
+        let start = netanvil_clock::now();
         let requests = self.reclaimer.waiting(target);
         let wait = attempt.wait();
         let next = wait.begins(limit, &requests.replies);
@@ -212,7 +212,7 @@ impl UdpSockets {
         for is_last in [false, true] {
             self.reclaimer.reclaim(waiting);
             let checkout = if is_last {
-                let left = (2 * self.loss_timeout).saturating_sub(start.elapsed());
+                let left = (2 * self.loss_timeout).saturating_sub(netanvil_clock::since(start));
                 within(left, acquire.as_mut()).await
             } else {
                 until(self.loss_timeout, acquire.as_mut()).await.ok()
@@ -222,7 +222,7 @@ impl UdpSockets {
                 if wait.can_be_answered(&requests.replies) && !requests.turns_away(start) {
                     if requests
                         .replies
-                        .selects_sample(wait.timeout(), Instant::now())
+                        .selects_sample(wait.timeout(), netanvil_clock::now())
                     {
                         self.pool.serve_newest_next(&target);
                     }
@@ -239,115 +239,126 @@ impl UdpSockets {
 
 #[cfg(test)]
 mod tests {
+    use netanvil_clock::{blocking, sim};
     use std::io::Write;
 
     use compio::io::AsyncRead;
 
     use super::*;
 
-    #[compio::test]
-    async fn new_sockets_avoid_ports_that_were_closed_recently() {
-        for port in (1..=u16::MAX).step_by(2) {
-            note_closed(port);
-        }
-        let sockets = UdpSockets::new(Default::default(), 0, Duration::from_secs(1));
-        // As after failures. It has to search longer again now.
-        sockets.port_tries.set(MIN_PORT_TRIES);
-        let open = |_| sockets.open("127.0.0.1:9".parse().unwrap()).unwrap();
-        let opened: Vec<_> = (0..200).map(open).collect();
-        // Half of them if it did not look.
-        let avoided = opened.iter().filter(|(_, port)| port % 2 == 1).count();
-        assert!(avoided < 30, "{avoided}");
+    #[test]
+    fn new_sockets_avoid_ports_that_were_closed_recently() {
+        sim::run(async {
+            for port in (1..=u16::MAX).step_by(2) {
+                note_closed(port);
+            }
+            let sockets = UdpSockets::new(Default::default(), 0, Duration::from_secs(1));
+            // As after failures. It has to search longer again now.
+            sockets.port_tries.set(MIN_PORT_TRIES);
+            let open = |_| sockets.open("127.0.0.1:9".parse().unwrap()).unwrap();
+            let opened: Vec<_> = (0..200).map(open).collect();
+            // Half of them if it did not look.
+            let avoided = opened.iter().filter(|(_, port)| port % 2 == 1).count();
+            assert!(avoided < 30, "{avoided}");
+        });
     }
 
     /// It would be free after another while, if the time were not over.
-    #[compio::test]
-    async fn the_second_look_for_a_socket_does_not_start_the_time_again() {
-        let loss_timeout = Duration::from_millis(500);
-        let sockets = Rc::new(UdpSockets::new(Default::default(), 1, loss_timeout));
-        let target = "127.0.0.1:9".parse().unwrap();
-        let attempt = Attempt::start();
-        let lease = sockets.acquire(target, &attempt).await.unwrap();
-        let attempt = Attempt::start();
-        attempt.wait().set_timeout(Duration::from_secs(60));
-        let mut second = pin!(sockets.acquire(target, &attempt));
-        assert!(futures::poll!(second.as_mut()).is_pending());
-        std::thread::sleep(2 * loss_timeout);
-        let release = compio::runtime::spawn(async move {
-            compio::time::sleep(loss_timeout).await;
-            lease.release();
+    #[test]
+    fn the_second_look_for_a_socket_does_not_start_the_time_again() {
+        sim::run(async {
+            let loss_timeout = Duration::from_millis(500);
+            let sockets = Rc::new(UdpSockets::new(Default::default(), 1, loss_timeout));
+            let target = "127.0.0.1:9".parse().unwrap();
+            let attempt = Attempt::start();
+            let lease = sockets.acquire(target, &attempt).await.unwrap();
+            let attempt = Attempt::start();
+            attempt.wait().set_timeout(Duration::from_secs(60));
+            let mut second = pin!(sockets.acquire(target, &attempt));
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            blocking::sleep(2 * loss_timeout);
+            let release = compio::runtime::spawn(async move {
+                netanvil_clock::sleep(loss_timeout).await;
+                lease.release();
+            });
+            assert!(second.await.is_err());
+            release.await.unwrap();
         });
-        assert!(second.await.is_err());
-        release.await.unwrap();
     }
 
     /// The socket is free when this thread looks at the clock again, for the last time. But
     /// whoever has it only hears in the next turn of the event loop that it has its reply.
-    #[compio::test]
-    async fn a_socket_counts_if_the_reply_that_frees_it_is_noticed_late() {
-        let loss_timeout = Duration::from_millis(50);
-        let sockets = Rc::new(UdpSockets::new(Default::default(), 1, loss_timeout));
-        let target = "127.0.0.1:9".parse().unwrap();
-        // Each time, the choice could be right by accident.
-        for _ in 0..10 {
-            let attempt = Attempt::start();
-            let lease = sockets.acquire(target, &attempt).await.unwrap();
-            let (socket, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
-            let mut socket = compio::net::UnixStream::from_std(socket).unwrap();
-            let first = compio::runtime::spawn(async move {
-                let reply = socket.read(Vec::with_capacity(1)).await;
-                assert_eq!(reply.0.unwrap(), 1);
-                lease.release();
-            });
-            let attempt = Attempt::start();
-            attempt.wait().set_timeout(Duration::from_secs(60));
-            let mut second = pin!(sockets.acquire(target, &attempt));
-            assert!(futures::poll!(second.as_mut()).is_pending());
-            compio::time::sleep(loss_timeout + Duration::from_millis(5)).await;
-            // The first look is over.
-            assert!(futures::poll!(second.as_mut()).is_pending());
-            server.write_all(b"r").unwrap();
-            std::thread::sleep(loss_timeout);
-            let second = second.await;
-            assert!(second.is_ok(), "{:?}", second.err());
-            first.await.unwrap();
-        }
+    #[test]
+    fn a_socket_counts_if_the_reply_that_frees_it_is_noticed_late() {
+        sim::run(async {
+            let loss_timeout = Duration::from_millis(50);
+            let sockets = Rc::new(UdpSockets::new(Default::default(), 1, loss_timeout));
+            let target = "127.0.0.1:9".parse().unwrap();
+            // Each time, the choice could be right by accident.
+            for _ in 0..10 {
+                let attempt = Attempt::start();
+                let lease = sockets.acquire(target, &attempt).await.unwrap();
+                let (socket, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+                let mut socket = compio::net::UnixStream::from_std(socket).unwrap();
+                let first = compio::runtime::spawn(async move {
+                    let reply = socket.read(Vec::with_capacity(1)).await;
+                    assert_eq!(reply.0.unwrap(), 1);
+                    lease.release();
+                });
+                let attempt = Attempt::start();
+                attempt.wait().set_timeout(Duration::from_secs(60));
+                let mut second = pin!(sockets.acquire(target, &attempt));
+                assert!(futures::poll!(second.as_mut()).is_pending());
+                netanvil_clock::sleep(loss_timeout + Duration::from_millis(5)).await;
+                // The first look is over.
+                assert!(futures::poll!(second.as_mut()).is_pending());
+                server.write_all(b"r").unwrap();
+                blocking::sleep(loss_timeout);
+                let second = second.await;
+                assert!(second.is_ok(), "{:?}", second.err());
+                first.await.unwrap();
+            }
+        });
     }
 
     /// It is free when this thread looks at the clock again, for the last time.
-    #[compio::test]
-    async fn a_socket_in_time_counts_even_if_it_is_noticed_late() {
-        let loss_timeout = Duration::from_millis(50);
-        let sockets = Rc::new(UdpSockets::new(Default::default(), 1, loss_timeout));
-        let target = "127.0.0.1:9".parse().unwrap();
-        // Each time, the choice could be right by accident.
-        for _ in 0..10 {
-            let attempt = Attempt::start();
-            let lease = sockets.acquire(target, &attempt).await.unwrap();
-            let attempt = Attempt::start();
-            attempt.wait().set_timeout(Duration::from_secs(60));
-            let mut second = pin!(sockets.acquire(target, &attempt));
-            assert!(futures::poll!(second.as_mut()).is_pending());
-            compio::time::sleep(loss_timeout + Duration::from_millis(5)).await;
-            // The first look is over.
-            assert!(futures::poll!(second.as_mut()).is_pending());
-            lease.release();
-            std::thread::sleep(loss_timeout);
-            // The event loop hands out that the time is over.
-            compio::time::sleep(Duration::from_millis(1)).await;
-            let second = second.await;
-            assert!(second.is_ok(), "{:?}", second.err());
-        }
+    #[test]
+    fn a_socket_in_time_counts_even_if_it_is_noticed_late() {
+        sim::run(async {
+            let loss_timeout = Duration::from_millis(50);
+            let sockets = Rc::new(UdpSockets::new(Default::default(), 1, loss_timeout));
+            let target = "127.0.0.1:9".parse().unwrap();
+            // Each time, the choice could be right by accident.
+            for _ in 0..10 {
+                let attempt = Attempt::start();
+                let lease = sockets.acquire(target, &attempt).await.unwrap();
+                let attempt = Attempt::start();
+                attempt.wait().set_timeout(Duration::from_secs(60));
+                let mut second = pin!(sockets.acquire(target, &attempt));
+                assert!(futures::poll!(second.as_mut()).is_pending());
+                netanvil_clock::sleep(loss_timeout + Duration::from_millis(5)).await;
+                // The first look is over.
+                assert!(futures::poll!(second.as_mut()).is_pending());
+                lease.release();
+                blocking::sleep(loss_timeout);
+                // The event loop hands out that the time is over.
+                netanvil_clock::sleep(Duration::from_millis(1)).await;
+                let second = second.await;
+                assert!(second.is_ok(), "{:?}", second.err());
+            }
+        });
     }
 
-    #[compio::test]
-    async fn a_closed_socket_is_noted() {
-        let sockets = UdpSockets::new(Default::default(), 0, Duration::from_secs(1));
-        let target = "127.0.0.1:9".parse().unwrap();
-        let attempt = Attempt::start();
-        let mut lease = sockets.acquire(target, &attempt).await.unwrap();
-        let port = lease.conn().socket.local_addr().unwrap().port();
-        drop(lease);
-        assert!(is_recently_closed(port));
+    #[test]
+    fn a_closed_socket_is_noted() {
+        sim::run(async {
+            let sockets = UdpSockets::new(Default::default(), 0, Duration::from_secs(1));
+            let target = "127.0.0.1:9".parse().unwrap();
+            let attempt = Attempt::start();
+            let mut lease = sockets.acquire(target, &attempt).await.unwrap();
+            let port = lease.conn().socket.local_addr().unwrap().port();
+            drop(lease);
+            assert!(is_recently_closed(port));
+        });
     }
 }

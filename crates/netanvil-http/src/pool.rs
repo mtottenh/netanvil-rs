@@ -542,6 +542,7 @@ impl Origin {
         loop {
             if self.is_h2.get() {
                 if let Some(conn) = self.shared_h2() {
+                    self.has_connection(progress);
                     return Ok(self.reuse(conn, asks_to_close));
                 }
                 let opening = self.h2_opening.borrow().clone();
@@ -554,6 +555,7 @@ impl Origin {
                     if let Some(lead) = &lead {
                         lead.got_slot();
                     }
+                    self.has_connection(progress);
                     return Ok(Checkout::Open(Permit {
                         slot,
                         lead,
@@ -583,11 +585,17 @@ impl Origin {
                     Grant::Conn(_) | Grant::Failed(_) | Grant::Retry => continue,
                 }
             };
-            // Without a limit, nobody will ever have to wait.
-            if self.limit > 0 {
-                progress.wait.has_connection(&self.replies);
-            }
+            self.has_connection(progress);
             return Ok(checkout);
+        }
+    }
+
+    /// The request uses a connection from now on, or waits until it is open. How that ends
+    /// says something about the target.
+    fn has_connection(&self, progress: &Progress) {
+        // Without a limit, nobody will ever have to wait.
+        if self.limit > 0 {
+            progress.wait.has_connection(&self.replies);
         }
     }
 
@@ -623,6 +631,7 @@ impl Origin {
     ) -> Result<Grant, ExecutionError> {
         let mut wait = self.wait(&opening.waiters);
         if opening.has_slot.get() {
+            self.has_connection(progress);
             return Ok(wait.await);
         }
         self.will_serve(progress.wait.begins(self.limit, &self.replies));
@@ -637,7 +646,10 @@ impl Origin {
         self.will_serve(progress.wait.ends(&self.replies)?);
         match grant {
             Some(grant) => Ok(grant),
-            None => Ok(wait.await),
+            None => {
+                self.has_connection(progress);
+                Ok(wait.await)
+            }
         }
     }
 

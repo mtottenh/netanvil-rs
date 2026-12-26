@@ -549,6 +549,41 @@ fn all_that_need_the_next_http2_connection_wait_for_the_limit() {
     assert_eq!(results.iter().filter(gave_up).count(), 6, "{results:?}");
 }
 
+/// It keeps all connections busy, so that others wait for one is its fault too.
+#[test]
+fn a_target_that_never_replies_is_to_blame_over_http2_too() {
+    let silent = raw_server(|_, stream| while read_request(&stream).is_some() {});
+    let timeout = Duration::from_millis(300);
+    let gave_up = |connection_policy, http_version| {
+        block_on(async {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                connection_policy,
+                http_version,
+                max_connections: 1,
+                request_timeout: timeout,
+                ..Default::default()
+            });
+            let request = |i: u64| {
+                let (executor, spec) = (&executor, get(silent.url()));
+                async move {
+                    sleep_ms(i * 10).await;
+                    send(executor, spec).await
+                }
+            };
+            let results = join_all((0..200).map(request)).await;
+            let of_client =
+                |r: &&ExecutionResult| matches!(r.error, Some(ExecutionError::Client(_)));
+            assert!(results.iter().all(|r| r.error.is_some()));
+            results.iter().filter(of_client).count()
+        })
+    };
+    // That is certain only after a while: about 45 were sent until then.
+    for policy in [fixed(10), fixed(100), ConnectionPolicy::KeepAlive] {
+        let count = gave_up(policy.clone(), HttpVersion::Http2c);
+        assert!(count < 100, "{count} of 200 with {policy:?}");
+    }
+}
+
 /// hyper lets requests wait for a stream, and does not say how many. With a connection for
 /// each request, they wait for that.
 #[test]

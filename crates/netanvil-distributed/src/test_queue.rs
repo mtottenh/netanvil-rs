@@ -18,7 +18,8 @@ use netanvil_serve::{
 };
 use netanvil_types::text::printable;
 use netanvil_types::{
-    ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
+    ControllerView, HoldCommand, MetricsSource, NetAnvilError, SignalName, SignalStore,
+    SubmissionPolicy, TestConfig,
 };
 use tokio::sync::oneshot::Receiver;
 
@@ -132,6 +133,8 @@ struct RunningTest {
     /// Live progress from the coordinator.
     progress: Arc<Mutex<Option<LiveView>>>,
     commands: flume::Sender<LeaderCommand>,
+    /// What its coordinator knows of them, or will know when it gets the commands.
+    signals: SignalStore,
     /// It generates no more load, or was cancelled. Changes come too late.
     is_ending: Arc<AtomicBool>,
     /// A client has cancelled it, before the end of its load or after.
@@ -143,13 +146,13 @@ struct RunningTest {
 pub enum NotSent {
     NotRunning,
     Ending,
-    /// Not for this client.
-    NotAllowed(Refused),
+    /// Not for this client, or not now.
+    Refused(Refused),
 }
 
 impl From<Refused> for NotSent {
     fn from(refused: Refused) -> Self {
-        Self::NotAllowed(refused)
+        Self::Refused(refused)
     }
 }
 
@@ -522,17 +525,23 @@ impl TestQueue {
     pub fn send_signal(
         &self,
         id: &TestId,
-        name: String,
+        name: SignalName,
         value: f64,
         by: &Caller,
     ) -> Result<(), NotSent> {
         by.require(Permission::PushSignal)?;
+        let at = Instant::now();
+        let mut inner = self.lock();
+        if let Some(running) = inner.running_mut(id) {
+            let pushed = running.signals.push(name.clone(), value, at);
+            pushed.map_err(|e| Refused::new(StatusCode::TOO_MANY_REQUESTS, e.to_string()))?;
+        }
         let command = LeaderCommand::Signal {
             name: name.clone(),
             value,
+            at,
         };
-        let mut inner = self.lock();
-        inner.send(id, command)?.got_signal(by.who(), &name);
+        inner.send(id, command)?.got_signal(by.who(), name.as_str());
         Ok(())
     }
 
@@ -772,6 +781,7 @@ impl TestQueue {
                 entry: entry.clone(),
                 progress,
                 commands: coordinator.commands(),
+                signals: SignalStore::default(),
                 is_ending,
                 was_cancelled: false,
             });
@@ -1398,6 +1408,7 @@ mod tests {
             entry: inner.take_first(&id).unwrap(),
             progress: Arc::default(),
             commands: flume::unbounded().0,
+            signals: SignalStore::default(),
             is_ending: Arc::new(is_ending.into()),
             was_cancelled: false,
         });
@@ -1879,6 +1890,7 @@ mod tests {
             entry,
             progress: Arc::default(),
             commands: flume::unbounded().0,
+            signals: SignalStore::default(),
             is_ending: Arc::default(),
             was_cancelled: false,
         });

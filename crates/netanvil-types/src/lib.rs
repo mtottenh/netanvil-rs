@@ -69,7 +69,10 @@ pub use request::{
     ClientError, Delays, ExecutionError, ExecutionResult, FastOpen, HttpRequestSpec,
     LatencyEvidence, Outcome, ProtocolSpec, RequestContext, TimingBreakdown,
 };
-pub use signal::{read_answer, MetricsSource, SignalStore, MAX_SIGNAL_BYTES, SIGNAL_LIFETIME};
+pub use signal::{
+    read_answer, MetricsSource, SignalName, SignalStore, TooManySignals, MAX_SIGNALS,
+    MAX_SIGNAL_BYTES, SIGNAL_LIFETIME,
+};
 pub use submission::{Artifacts, SubmissionPolicy};
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{

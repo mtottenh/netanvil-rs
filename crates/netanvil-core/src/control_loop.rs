@@ -169,8 +169,34 @@ impl Signals {
         for source in [&mut self.polled, &mut self.pushed].into_iter().flatten() {
             override_signals(&mut summary.external_signals, source());
         }
-        if !summary.external_signals.is_empty() {
-            tracing::info!(signals = ?summary.external_signals, "external signals for rate controller");
+        log_signals(&summary.external_signals);
+    }
+}
+
+/// Say what a rate controller gets, which happens in each control interval.
+pub fn log_signals(signals: &[(String, f64)]) {
+    if !signals.is_empty() {
+        let signals = Shown(signals);
+        tracing::info!(%signals, "external signals for rate controller");
+    }
+}
+
+/// The first few signals. Nobody asks for more in a test.
+struct Shown<'a>(&'a [(String, f64)]);
+
+impl Shown<'_> {
+    const MOST: usize = 10;
+}
+
+impl std::fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, (name, value)) in self.0.iter().take(Self::MOST).enumerate() {
+            let comma = if i > 0 { ", " } else { "" };
+            write!(f, "{comma}{name:?}: {value}")?;
+        }
+        match self.0.len().saturating_sub(Self::MOST) {
+            0 => Ok(()),
+            others => write!(f, " and {others} others"),
         }
     }
 }

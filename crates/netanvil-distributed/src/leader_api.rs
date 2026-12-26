@@ -88,7 +88,7 @@ type Answer<T> = Result<Json<T>, Refused>;
 /// Why the queue has not passed something on to this test.
 fn not_sent(state: &LeaderApiState, id: &TestId, why: NotSent) -> Refused {
     match why {
-        NotSent::NotAllowed(refused) => refused,
+        NotSent::Refused(refused) => refused,
         _ if state.queue.get_info(id).is_none() => no_such_test(),
         NotSent::NotRunning => Refused::conflict("test not running"),
         NotSent::Ending => Refused::conflict("the test is ending and sends no more requests"),
@@ -554,6 +554,7 @@ async fn put_controller(
         (status = 400, body = ApiResponse, description = "What is wrong with the request"),
         (status = 404, body = ApiResponse, description = "There is no such test"),
         (status = 409, body = ApiResponse, description = "It is not running, or generates no more load"),
+        (status = 429, body = ApiResponse, description = "There are too many signals with other names"),
     ),
     tag = "tests")]
 async fn put_signal(
@@ -562,7 +563,7 @@ async fn put_signal(
     Path(id): Path<String>,
     JsonBody(PushSignalRequest { name, value }): JsonBody<PushSignalRequest>,
 ) -> Result<(Extension<About>, Json<ApiResponse>), Refused> {
-    let (id, about) = (TestId(id), About::Signal(name.clone()));
+    let (id, about) = (TestId(id), About::Signal(name.as_str().into()));
     let sent = state.queue.send_signal(&id, name, value, &caller);
     sent.map_err(|e| not_sent(&state, &id, e))?;
     Ok((Extension(about), Json(ApiResponse::success())))

@@ -363,16 +363,17 @@ async fn put_headers<C: Controls>(
         (status = 200, body = ApiResponse),
         (status = 400, body = ApiResponse),
         (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "There are too many signals with other names"),
     ),
     tag = "control")]
 async fn put_signal<C: Controls>(
     State(controls): State<C>,
     JsonBody(PushSignalRequest { name, value }): JsonBody<PushSignalRequest>,
 ) -> Result<(Extension<About>, Json<ApiResponse>), Refused> {
-    tracing::debug!(%name, value, "received pushed signal");
     let test = controls.test(Purpose::Change)?;
-    let about = Extension(About::Signal(name.clone()));
-    test.shown.push_signal(name, value);
+    let about = Extension(About::Signal(name.as_str().into()));
+    let pushed = test.shown.push_signal(name, value);
+    pushed.map_err(|e| Refused::new(StatusCode::TOO_MANY_REQUESTS, e.to_string()))?;
     Ok((about, Json(ApiResponse::success())))
 }
 

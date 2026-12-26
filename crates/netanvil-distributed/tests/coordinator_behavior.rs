@@ -2244,8 +2244,9 @@ async fn the_controller_sees_windows_of_the_live_agents() {
     });
     let commands = leader.commands();
     let signal = LeaderCommand::Signal {
-        name: "pushed".into(),
+        name: "pushed".to_string().try_into().unwrap(),
         value: 80.0,
+        at: std::time::Instant::now(),
     };
     commands.send(signal).unwrap();
     let mut ticks = 0;

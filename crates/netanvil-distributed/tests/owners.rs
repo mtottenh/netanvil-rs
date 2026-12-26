@@ -16,7 +16,7 @@ use netanvil_distributed::{
 };
 use netanvil_serve::{Access, Audit, Caller, ClientTls, Kind, Permission, Port, Service, Who};
 use netanvil_test_servers::recording;
-use netanvil_types::{PluginConfig, PluginType, TestConfig, HIDDEN};
+use netanvil_types::{PluginConfig, PluginType, SignalName, TestConfig, HIDDEN};
 use serde_json::{json, Value};
 use tokio::task::{spawn_blocking, spawn_local, LocalSet};
 use tokio::time::{sleep, timeout};
@@ -45,6 +45,10 @@ fn lua(source: &str) -> Option<PluginConfig> {
 
 fn open(dir: &Path) -> TestQueue {
     TestQueue::new(ResultStore::open(dir, 100).unwrap())
+}
+
+fn signal(name: &str) -> SignalName {
+    name.to_string().try_into().unwrap()
 }
 
 fn caller(kind: Kind, name: &str) -> Caller {
@@ -147,7 +151,7 @@ async fn a_change_needs_the_owner_or_an_operator() {
         until(&queue, &running, |s| s == TestStatus::Running).await;
 
         let refused = |answer: Result<(), NotSent>| match answer {
-            Err(NotSent::NotAllowed(refused)) => refused.error,
+            Err(NotSent::Refused(refused)) => refused.error,
             other => panic!("{other:?}"),
         };
         async fn update(queue: &TestQueue, id: &TestId, by: &Caller) -> Result<(), NotSent> {
@@ -210,12 +214,12 @@ async fn a_signal_is_for_any_test_but_not_from_anybody() {
         let (agent, _listener) = silent_agent();
         run(&queue, &agent);
         until(&queue, &id, |s| s == TestStatus::Running).await;
-        let push = |by: &Caller| queue.send_signal(&id, "load".into(), 1.0, by);
+        let push = |by: &Caller| queue.send_signal(&id, signal("load"), 1.0, by);
         for kind in [Kind::Signal, Kind::Operator] {
             assert_eq!(push(&caller(kind, "monitoring")), Ok(()));
         }
         for by in [ann, caller(Kind::Viewer, "v"), caller(Kind::Metrics, "m")] {
-            assert!(matches!(push(&by), Err(NotSent::NotAllowed(_))));
+            assert!(matches!(push(&by), Err(NotSent::Refused(_))));
         }
     };
     LocalSet::new().run_until(test).await;
@@ -238,11 +242,11 @@ async fn a_test_remembers_who_has_done_what() {
         for value in 0..500 {
             // It never stops.
             queue
-                .send_signal(&id, "load".into(), value.into(), &program)
+                .send_signal(&id, signal("load"), value.into(), &program)
                 .unwrap();
         }
         queue
-            .send_signal(&id, "memory".into(), 1.0, &program)
+            .send_signal(&id, signal("memory"), 1.0, &program)
             .unwrap();
         queue.send_release(&id, &olga).unwrap();
         for by in [&olga, &ann] {
@@ -301,7 +305,7 @@ async fn a_test_remembers_only_so_many_changes() {
         run(&queue, &agent);
         until(&queue, &id, |s| s == TestStatus::Running).await;
         let program = caller(Kind::Signal, "s");
-        let push = |name: &str| queue.send_signal(&id, name.into(), 1.0, &program);
+        let push = |name: &str| queue.send_signal(&id, signal(name), 1.0, &program);
         let changes = || {
             let info = queue.get_info(&id).unwrap();
             let last = info.changes.last().unwrap();
@@ -312,27 +316,34 @@ async fn a_test_remembers_only_so_many_changes() {
             queue.send_hold(&id, rps.into(), &ann).unwrap();
         }
         // Of a program with that many, only some are kept, so that people are seen.
-        for i in 0..120 {
+        for i in 0..100 {
             push(&format!("load{i}")).unwrap();
         }
-        assert_eq!(changes(), (25, 100, "s: signal load19".into()));
+        let refused = push("load100").unwrap_err();
+        let NotSent::Refused(refused) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(refused.status.as_u16(), 429);
+        assert_eq!(changes(), (25, 80, "s: signal load19".into()));
         push("load0").unwrap();
         let olga = caller(Kind::Operator, "olga");
         queue.send_hold(&id, 1.0, &olga).unwrap();
-        assert_eq!(changes(), (26, 100, "olga: hold at 1 requests/s".into()));
+        assert_eq!(changes(), (26, 80, "olga: hold at 1 requests/s".into()));
         for rps in 6..=130 {
             queue.send_hold(&id, rps.into(), &ann).unwrap();
         }
-        assert_eq!(changes(), (100, 151, "ann: hold at 79 requests/s".into()));
-        for name in ["load0", "unknown"] {
+        assert_eq!(changes(), (100, 131, "ann: hold at 79 requests/s".into()));
+        for name in ["load0", "load99"] {
             push(name).unwrap();
         }
-        assert_eq!(changes().1, 152);
+        assert_eq!(changes().1, 132);
         let another = queue.enqueue(endless(), &ann).unwrap();
         queue.cancel(&id, &ann).unwrap();
         until(&queue, &another, |s| s == TestStatus::Running).await;
-        let long = "x".repeat(100_000);
-        queue.send_signal(&another, long, 1.0, &program).unwrap();
+        let long = "x".repeat(SignalName::MAX_BYTES);
+        queue
+            .send_signal(&another, signal(&long), 1.0, &program)
+            .unwrap();
         let what = queue.get_info(&another).unwrap().changes.remove(0).what;
         assert_eq!(what.len(), 200);
     };

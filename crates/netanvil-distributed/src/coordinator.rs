@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 use futures::future::{join, join_all, LocalBoxFuture};
 use futures::stream::{FuturesUnordered, StreamExt};
 use netanvil_core::clock::Clock;
-use netanvil_core::control_loop::{override_signals, ControlLoop};
+use netanvil_core::control_loop::{log_signals, override_signals, ControlLoop};
 use netanvil_core::Limits;
 use netanvil_core::TraceFile;
 use netanvil_metrics::histogram::quantile_ns;
@@ -31,8 +31,8 @@ use netanvil_serve::{unix_seconds, Name};
 use netanvil_types::text::printable;
 use netanvil_types::{
     ControllerView, Criterion, FailureKind, HoldCommand, Measured, MetricsSummary, NetAnvilError,
-    NodeId, NodeState, Placement, RateConfig, RateController, Result, SaturationInfo, SignalStore,
-    TestConfig, Verdict,
+    NodeId, NodeState, Placement, RateConfig, RateController, Result, SaturationInfo, SignalName,
+    SignalStore, TestConfig, Verdict,
 };
 
 use tokio::time::Instant;
@@ -87,8 +87,10 @@ pub enum LeaderCommand {
     CancelNow,
     Hold(HoldCommand),
     Signal {
-        name: String,
+        name: SignalName,
         value: f64,
+        /// When it has arrived. This can wait for a while.
+        at: std::time::Instant,
     },
     UpdateController {
         action: String,
@@ -1102,9 +1104,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 &mut summary.external_signals,
                 polled.into_iter().chain(pushed),
             );
-            if !summary.external_signals.is_empty() {
-                tracing::info!(signals = ?summary.external_signals, "external signals for rate controller");
-            }
+            log_signals(&summary.external_signals);
             self.judge_paces();
             self.control.update(Some(&summary));
             self.latest_window = Some(self.window(&summary));
@@ -1736,9 +1736,10 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 self.stop_now = true;
             }
             LeaderCommand::Hold(command) => self.control.hold(command),
-            LeaderCommand::Signal { name, value } => {
-                self.pushed_signals
-                    .push(name, value, std::time::Instant::now());
+            LeaderCommand::Signal { name, value, at } => {
+                if let Err(e) = self.pushed_signals.push(name, value, at) {
+                    tracing::warn!("{e}");
+                }
             }
             LeaderCommand::UpdateController {
                 action,

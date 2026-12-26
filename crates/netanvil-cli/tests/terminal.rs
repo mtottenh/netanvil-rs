@@ -1288,8 +1288,9 @@ fn a_login_can_end_while_somebody_watches() {
     let again = format!("netanvil-cli login --out {}", dir.display());
     let ended = format!("your login has ended, so log in again: {again}. It was good until 20");
     terminal.wait_for_text(&format!("No answer from the leader: {ended}"));
-    // The log has it as well, for whoever has less room.
-    terminal.send("l");
+    // The log has it as well, for whoever has less room. (With "l", it would be that of a
+    // worker if one is late.)
+    terminal.send("6");
     terminal.wait_for_text(&format!("To log in again: {again}"));
     let (code, said) = refusal(&mut leader.watch_as(Kind::Viewer, ""));
     assert_eq!(code, Some(2), "{said}");

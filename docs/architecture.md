@@ -1408,10 +1408,12 @@ client, so that no place goes back and forth. So nobody can keep all others out 
 certificate, nobody can keep out the owner of a certificate with a copy of it from elsewhere,
 and clients that only look at something never keep out those who control it.
 
-At most 128 connections wait until they are accepted. More would let more clients in
-during a flood, but later: each would wait for as long as the service needs for all
-those before it, which can be several seconds, while a leader gives an agent one
-second to answer. If the leader had to connect again, it would lose the agent.
+At most 1024 connections wait until they are accepted, or fewer if the system does not
+allow that many (`net.core.somaxconn`). If there are more, the system ignores some, and
+their clients try again after a second, which is as long as a leader waits for the answer
+of an agent. The service accepts 16 connections, then the others go on, so the last one in
+the queue waits for 64 steps of handshakes at most. A longer queue would let more clients
+in during a flood, but some of them later than that second.
 
 An unproven connection costs about 5 KB. With an unfinished TLS handshake it costs up to
 70 KB, so all of them together add up to about 280 MB. Nothing is kept of a request

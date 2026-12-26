@@ -23,7 +23,7 @@ use crate::{Access, Audit, Permission, Port, Routes};
 
 /// A service that listens. It talks to nobody without a certificate.
 pub struct Service {
-    listener: std::net::TcpListener,
+    pub(crate) listener: std::net::TcpListener,
     pub(crate) guard: Guard,
 }
 
@@ -42,6 +42,13 @@ impl Service {
     /// Connections of all others, if the process may open enough files. They do not
     /// take places from those who have proven it.
     pub const MAX_UNPROVEN_CONNECTIONS: usize = 4096;
+
+    /// Connections that can wait until they are accepted, if the system allows that many.
+    pub const WAITING_CONNECTIONS: usize = 1024;
+
+    /// So many of them are accepted before anybody else goes on. With one at a time, they
+    /// would wait for as many steps of handshakes.
+    pub const ACCEPTED_AT_ONCE: usize = 16;
 
     /// How long a connection lasts without a certificate that counts here, and how
     /// long the head of a request may take in any case.
@@ -106,6 +113,7 @@ impl Service {
         let guard = Arc::new(self.guard);
         let router = routes.into_router(guard.clone());
         let connections = Connections::default();
+        let mut accepted = 0;
         loop {
             let (stream, client) = clients.next().await;
             let slot = connections.admit(client.ip(), &guard.limits);
@@ -117,7 +125,10 @@ impl Service {
             });
             // Those that had to make room are closed by their own tasks. Without
             // this, new ones could come faster than the descriptors get free.
-            tokio::task::yield_now().await;
+            accepted = (accepted + 1) % Self::ACCEPTED_AT_ONCE;
+            if accepted == 0 {
+                tokio::task::yield_now().await;
+            }
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -14,7 +15,7 @@ use utoipa::ToSchema;
 
 use crate::guard::Peer;
 use crate::limits::Holder;
-use crate::{Kind, Mark, Name, Permission, Refused, Serial};
+use crate::{Kind, Mark, Name, Permission, Refused, Serial, Service};
 
 /// What a service is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,6 +400,12 @@ pub(crate) fn listen(address: &str) -> io::Result<TcpListener> {
         Err(_) => resolve(address)?,
     };
     let listener = TcpListener::bind(&addrs[..])?;
+    // The standard library lets 128 wait.
+    let waiting = Service::WAITING_CONNECTIONS as libc::c_int;
+    // SAFETY: it only gets numbers, and the descriptor is open as long as the listener is there.
+    if unsafe { libc::listen(listener.as_raw_fd(), waiting) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     listener.set_nonblocking(true)?;
     Ok(listener)
 }
@@ -420,8 +427,21 @@ pub fn is_loopback(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpStream;
+
     use super::*;
     use crate::tests::Ca;
+
+    /// The system ignores those for whom there is no room, so they try again until their own
+    /// time is over.
+    #[test]
+    fn many_can_wait_until_they_are_accepted() {
+        let listener = listen("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connect = |_| TcpStream::connect_timeout(&addr, Duration::from_secs(10));
+        let waiting: Result<Vec<_>, _> = (0..500).map(connect).collect();
+        waiting.unwrap();
+    }
 
     #[test]
     fn a_port_alone_is_for_everybody() {

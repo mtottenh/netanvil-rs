@@ -65,7 +65,9 @@ Four operational modes are exposed as subcommands:
 *RUST_LOG*
 	Controls log verbosity via the tracing-subscriber crate. Takes
 	precedence over *--debug*. Examples: *RUST_LOG=info*,
-	*RUST_LOG=netanvil_core=debug,netanvil_http=info*.
+	*RUST_LOG=netanvil_core=debug,netanvil_http=info*. A line of the log has up to
+	8 KiB. After 1,000 lines of the same kind within a minute, the log says that the
+	others are left out, except for those of the audit log and at the level _debug_.
 
 # RESULTS
 

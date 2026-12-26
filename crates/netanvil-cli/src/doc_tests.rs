@@ -1696,7 +1696,7 @@ fn limits_of_services() -> Vec<Place> {
     let unproven = Service::MAX_UNPROVEN_CONNECTIONS;
     let (head, body) = (Service::MAX_HEAD_BYTES / 1024, MAX_BODY_BYTES / 1024 / 1024);
     let command = MAX_COMMAND_BYTES / 1024;
-    let waiting = TestQueue::MAX_WAITING_BYTES / 1024 / 1024;
+    let waiting = TestQueue::MAX_WAITING_MEMORY / 1024 / 1024;
     let tests = format!("{},000 tests", TestQueue::MAX_WAITING_TESTS / 1000);
     let targets = format!("{},000 targets", TestQueue::MAX_TARGETS / 1000);
     let values = format!("{},000,000 values", MAX_VALUES / 1_000_000);
@@ -1772,7 +1772,7 @@ fn limits_of_services() -> Vec<Place> {
                 format!("Each endpoint has {} places", Service::LARGE_BODIES),
                 format!("within {for_body} seconds is refused"),
                 values.clone(),
-                format!("They can have up to {waiting} MiB together"),
+                format!("They can take up to {waiting} MiB of memory together"),
                 format!("at most {targets}"),
                 format!("- {tests} of one person can wait"),
             ],
@@ -1782,7 +1782,7 @@ fn limits_of_services() -> Vec<Place> {
     let limits = [
         format!("{command} KiB"),
         format!("{body} MiB and {values}"),
-        format!("{waiting} MiB together"),
+        format!("{waiting} MiB of memory together"),
         tests,
         targets,
     ];

@@ -464,14 +464,24 @@ Apart from the names:
 - A test can still have up to 64 MiB, but no more than 2,000,000 values. This concerns
   a plugin above 2 MB as an array of numbers: write it as base64 text.
 - A test for agents can have at most 500,000 targets.
-- Up to 1,000 tests of one person can wait, with 128 MiB together. `POST /tests` answers
-  429 if there are more, and 503 if others are just submitting several large ones. Such
+- Up to 1,000 tests of one person can wait, which take up to 128 MiB of memory together.
+  `POST /tests` answers 429 if there are more, and 503 if others are just submitting several large ones. Such
   a test can be submitted again later. Those that are waiting during the upgrade stay. See
   [the limits](architecture.md#limits-for-large-tests).
 - A program that submits tests, however small, should send their `Content-Length`. The
   service cannot know how large a body with `Transfer-Encoding: chunked` will be, so it
   counts as a large one: one person can only submit one at a time, and may have to wait
   for others.
+- A test can have at most 1,000 `criteria`, 1,000 `tracked_response_headers`, 1,000
+  `response_signal_headers` and 100 `constraints`. The name of a signal and the `id` of
+  a constraint can have up to 256 bytes.
+- `PUT /signal` answers 400 if the name has more than 256 bytes, and 429 if a test gets
+  more than 100 different ones within 9 seconds. `PUT /rate` and other changes are
+  answered with 429 if a test cannot take them as fast as they come.
+- The values of all tracked headers of a node can have 256 KiB together. Beyond that they
+  are counted as other values, as they already are beyond 100 values of a header.
+- A line of the log is cut after 8 KiB. If the same place in the program writes more
+  than 1,000 lines within a minute, the rest of them is left out, which the log says.
 - The ID of a test ends with 8 random characters instead of 4.
 
 #### Gains of a setpoint

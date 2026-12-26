@@ -483,7 +483,8 @@ the signal was beyond its limit or target at the end even at the lowest rate.
 
 Signals can also be pushed with *PUT /signal* on the control API. A pushed value
 is used until it is replaced, for at most 9 seconds. A source that stops pushing
-is then treated as described in *Missing data*.
+is then treated as described in *Missing data*. The name of a signal can have up to
+256 bytes, and 100 different ones can be pushed to a test within that time.
 
 # CONTROL TRACE
 

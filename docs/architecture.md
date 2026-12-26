@@ -1456,16 +1456,30 @@ large tests must not get in its way:
 - A test for agents can have at most 500,000 targets, whether a daemon or
   `netanvil-cli leader` gives it to them. Each agent looks at all of them before it is
   ready, which has to happen in time.
-- One person gets one large answer at a time of `GET /tests`, one of `GET /tests/{id}`,
-  one of its result, and one of `GET /tests/{id}/controller` and `GET /controller`, which are as long as the
-  test wants. An error never has more than 64 KiB, and a test of an old release comes
-  back in the current format without the rest of long lists, or not at all if it has more
-  than 1 MiB or 5,000 values. Of what an agent says about an error, 4 KiB are kept. So nobody can keep much
-  memory by not reading answers.
-- 1,000 tests of one person can wait. They can have up to 128 MiB together, and count as
-  4 KiB if they are smaller, but one test can always wait. Beyond that, `POST /tests`
-  answers 429. Tests that have waited since before the daemon was started stay in any
-  case.
+- The same goes for answers above 256 KiB: they are made on another thread, each
+  endpoint makes one at a time, and one person gets one at a time from it. That concerns
+  tests, their lists and results, the state of the controller, the list of agents, and
+  metrics. An answer below that never waits for a client. So nobody can keep much memory
+  by not reading answers, or by asking again and again.
+- 1,000 tests of one person can wait. They can take up to 128 MiB of memory together,
+  but one test can always wait. A test counts with its size as JSON and 60 bytes for
+  each value in it, or as 8 KiB if that is less. Beyond that, `POST /tests` answers 429.
+  Tests that have waited since before the daemon was started stay in any case.
+
+What is kept longer than a request has a limit of its own, whoever has sent it:
+
+| What | Limit |
+|------|-------|
+| Error of a test | 64 KiB. Of what an agent says about one, 4 KiB |
+| Messages of failed requests | The first one of each kind, 200 characters each |
+| Tracked headers and headers with signals | 1,000 each per test |
+| Values of the tracked headers | 100 per header, 256 bytes each, and 256 KiB for all headers together. Others are counted without their text |
+| Criteria | 1,000 per test |
+| Constraints | 100 per test, with IDs of up to 256 bytes |
+| Signals from outside | Names of up to 256 bytes, and 100 different ones per test within 9 seconds. Then `PUT /signal` answers 429 |
+| Changes that a running test has not taken yet | 100 at an agent or a `test`, 1,000 at a leader daemon. Then they are refused with 429. A test can be ended in any case |
+| Test of an old release | Comes back in the current format without the rest of long lists, or not at all if it has more than 1 MiB or 5,000 values |
+| Line of the log | 8 KiB. The same place in the program writes up to 1,000 lines per minute, except for those of the audit log and at the level `debug` |
 
 A leader daemon runs its tests on a thread of their own, which does nothing for the
 clients of the API. Whatever takes long with a file of a test is done without holding

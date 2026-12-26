@@ -35,6 +35,7 @@ use netanvil_serve::{
 
 use crate::cluster;
 use crate::lifecycle::{Agent, By, Outcome, StartError};
+use crate::runner::TestRunner;
 
 /// Agent server: long-lived HTTP server that accepts tests on demand.
 ///
@@ -81,6 +82,13 @@ impl AgentServer {
     /// The address that the agent listens on.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.service.local_addr()
+    }
+
+    /// The way in for clients in this process, whose connections are made in
+    /// memory: for tests on a clock that they have paused.
+    #[cfg(feature = "testing")]
+    pub fn local(&mut self) -> netanvil_serve::Local {
+        self.service.local()
     }
 
     /// Also serve metrics, and nothing else, on another port. Returns the address.
@@ -133,6 +141,12 @@ impl AgentServer {
         self.agent.start_timeout = timeout;
     }
 
+    /// What prepares and runs the tests, in place of
+    /// [`OnItsThread`](crate::runner::OnItsThread).
+    pub fn set_runner(&mut self, runner: Arc<dyn TestRunner>) {
+        self.agent.runner = runner;
+    }
+
     /// Run the agent server (blocking). Call from the main thread.
     ///
     /// A single tokio `current_thread` runtime does all control-plane HTTP
@@ -148,26 +162,30 @@ impl AgentServer {
             .build()?;
         // Without a file for a connection, it would listen but answer nobody.
         std::fs::File::open("/dev/null")?;
+        rt.block_on(self.serve())
+    }
+
+    /// Serve on the runtime of the caller, until one of the listeners fails.
+    /// [`run`](Self::run) does this on a runtime of its own.
+    pub async fn serve(self) -> std::io::Result<()> {
         let Self {
             service,
             metrics,
             health,
             agent,
         } = self;
-        rt.block_on(async move {
-            let metrics = metrics.map(|service| service.serve(routes().with_state(agent.clone())));
-            let health = health.map(|port| {
-                let agent = agent.clone();
-                port.serve(move || !agent.needs_restart())
-            });
-            let watching = agent.clone().watch_certificates();
-            tokio::select! {
-                ended = service.serve(routes().with_state(agent)) => ended,
-                ended = if_any(metrics) => ended,
-                ended = if_any(health) => ended,
-                never = watching => match never {},
-            }
-        })
+        let metrics = metrics.map(|service| service.serve(routes().with_state(agent.clone())));
+        let health = health.map(|port| {
+            let agent = agent.clone();
+            port.serve(move || !agent.needs_restart())
+        });
+        let watching = agent.clone().watch_certificates();
+        tokio::select! {
+            ended = service.serve(routes().with_state(agent)) => ended,
+            ended = if_any(metrics) => ended,
+            ended = if_any(health) => ended,
+            never = watching => match never {},
+        }
     }
 }
 

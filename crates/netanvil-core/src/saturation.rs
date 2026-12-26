@@ -197,7 +197,7 @@ impl SaturationDetector {
 
     /// A worker has reported.
     pub fn observe(&mut self, worker: usize, report: &MetricsSnapshot) {
-        self.observe_at(worker, report, Instant::now());
+        self.observe_at(worker, report, netanvil_clock::now());
     }
 
     pub(crate) fn observe_at(

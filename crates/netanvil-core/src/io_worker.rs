@@ -165,7 +165,7 @@ pub async fn io_worker_loop<G, T, E, M>(
         tasks: tasks.clone(),
         send_permit: config.permit.clone(),
         request_seq: 0,
-        spin: Spin::new(config.spin, Instant::now()),
+        spin: Spin::new(config.spin, netanvil_clock::now()),
         poller: Poller::new(),
     };
     if let Some(ready_tx) = config.ready_tx.take() {
@@ -177,7 +177,7 @@ pub async fn io_worker_loop<G, T, E, M>(
 
     tasks.cancel_all();
     let cancelled =
-        compio::time::timeout(CANCEL_TIMEOUT, poll_fn(|cx| in_flight_limit.poll_idle(cx)));
+        netanvil_clock::timeout(CANCEL_TIMEOUT, poll_fn(|cx| in_flight_limit.poll_idle(cx)));
     if cancelled.await.is_err() {
         tracing::warn!(core_id, "cancelled requests did not end in time");
     }
@@ -200,7 +200,7 @@ async fn end_background_tasks() {
         // queue can keep this one waiting forever.
         let _ = compio::runtime::spawn(async {}).await;
         // Tasks that were cancelled by the end of those are next.
-        compio::time::sleep(CLOSE_TURN).await;
+        netanvil_clock::sleep(CLOSE_TURN).await;
     }
 }
 
@@ -244,7 +244,7 @@ impl<'a> Inbox<'a> {
     fn try_due(&mut self, clock: &mut Instant) -> Option<ScheduledRequest> {
         let due = self.next_due()?;
         if due > *clock {
-            *clock = Instant::now();
+            *clock = netanvil_clock::now();
         }
         (due <= *clock).then(|| self.try_request())?
     }
@@ -283,7 +283,7 @@ impl<'a> Inbox<'a> {
     ) -> bool {
         let mut request = pin!(self.request_rx.recv_async());
         let mut control = pin!(self.control_rx.recv_async());
-        let mut timer = pin!(compio::time::sleep_until(until));
+        let mut timer = pin!(netanvil_clock::sleep_until(until));
 
         poll_fn(|cx| {
             if self.requests_open && self.pending_request.is_none() {
@@ -361,7 +361,7 @@ where
     fn run(mut self) -> impl Future<Output = Result<(), Panic>> {
         async move {
             // First of all, so that the wait for the first poll is measured.
-            self.context.dispatch_time = Instant::now();
+            self.context.dispatch_time = netanvil_clock::now();
 
             let execution = async { self.executor.execute(&self.spec, &self.context).await };
             let result = match catch_panic(pin!(execution)).await {
@@ -415,10 +415,10 @@ where
 {
     async fn run(mut self, config: IoWorkerConfig) {
         let mut inbox = Inbox::new(&config.fire_rx, &config.control_rx);
-        let mut next_report = Instant::now() + config.metrics_interval;
+        let mut next_report = netanvil_clock::now() + config.metrics_interval;
         let count_interval = config.counting.as_ref().map(|c| c.interval);
         // When the first counts are due, which sets the cadence.
-        let mut first_count = count_interval.map(|interval| Instant::now() + interval);
+        let mut first_count = count_interval.map(|interval| netanvil_clock::now() + interval);
         let mut next_count = first_count;
         // Set once dispatch has stopped.
         let mut drain_deadline: Option<Instant> = None;
@@ -463,27 +463,27 @@ where
                         inbox.requests_open = false;
                         // The coordinator shows the state at the end of the
                         // sending, however long the wait for answers is.
-                        next_report = next_report.min(Instant::now());
+                        next_report = next_report.min(netanvil_clock::now());
                         // The last ones may not be due yet. They count, so they
                         // have to be sent, however short the timeout is.
-                        let last_due = Instant::now().max(at + HANDOUT_LEAD);
+                        let last_due = netanvil_clock::now().max(at + HANDOUT_LEAD);
                         drain_deadline.get_or_insert(last_due + config.drain_timeout);
                     }
                     WorkerControl::Abort => {
-                        drain_deadline = Some(Instant::now());
+                        drain_deadline = Some(netanvil_clock::now());
                         aborted = true;
                     }
                 }
             }
 
             if abandon_late {
-                let late = Instant::now() - HANDOUT_LEAD;
+                let late = netanvil_clock::now() - HANDOUT_LEAD;
                 while inbox.next_due().is_some_and(|due| due < late) {
                     self.abandon_next(&mut inbox, &mut unstarted);
                 }
             }
 
-            let now = Instant::now();
+            let now = netanvil_clock::now();
             let warmup_ends = self.warming_up && self.measure_from.is_some_and(|t| now >= t);
             if now >= next_report || warmup_ends {
                 while let Ok(spent) = config.recycle_rx.try_recv() {
@@ -529,7 +529,7 @@ where
                 let mut clock = now;
                 for _ in 0..MAX_BATCH {
                     // It may have arrived since the late ones were abandoned.
-                    let late = || Instant::now() - HANDOUT_LEAD;
+                    let late = || netanvil_clock::now() - HANDOUT_LEAD;
                     if abandon_late && inbox.next_due().is_some_and(|due| due < late()) {
                         self.abandon_next(&mut inbox, &mut unstarted);
                         continue;
@@ -538,14 +538,14 @@ where
                         break;
                     };
                     self.start_request(request);
-                    if now.elapsed() > MAX_BATCH_TIME {
+                    if netanvil_clock::since(now) > MAX_BATCH_TIME {
                         break;
                     }
                 }
             }
 
             let next_due = inbox.next_due();
-            let now = Instant::now();
+            let now = netanvil_clock::now();
             let get_ready_at = next_due.map(|due| self.spin.wake_for(due, now));
             if new_targets.is_some() || next_due.is_some_and(|due| due <= now) {
                 self.poller.poll().await;
@@ -561,11 +561,11 @@ where
                 // Once no more requests can arrive, the last completion matters too.
                 let limit = inbox.is_finished().then_some(&*self.limit);
                 if inbox.wait(wake_at, limit, &self.tasks).await {
-                    self.spin.woke_up(wake_at, Instant::now());
+                    self.spin.woke_up(wake_at, netanvil_clock::now());
                 }
             }
             if inbox.is_finished() {
-                drain_deadline.get_or_insert_with(|| Instant::now() + config.drain_timeout);
+                drain_deadline.get_or_insert_with(|| netanvil_clock::now() + config.drain_timeout);
             }
         }
 
@@ -641,7 +641,7 @@ where
         let metrics = phase.metrics.clone();
         let outstanding = phase.outstanding.clone();
 
-        let dequeued = Instant::now();
+        let dequeued = netanvil_clock::now();
         let context = RequestContext {
             // Interleaved rather than a range per core: any number of requests
             // stays unique, and IDs stay small enough for scripts that hold
@@ -796,7 +796,7 @@ fn panicked_result(context: &RequestContext, payload: &(dyn Any + Send)) -> Exec
         actual_time: context.actual_time,
         dispatch_time: context.dispatch_time,
         timing: TimingBreakdown {
-            total: context.dispatch_time.elapsed(),
+            total: netanvil_clock::since(context.dispatch_time),
             ..Default::default()
         },
         status: None,
@@ -821,14 +821,17 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_clock::{blocking, sim};
 
-    /// Takes as long to drop as a socket does on a busy machine.
+    /// What it takes to drop a socket on a busy machine.
+    const DROP: Duration = Duration::from_micros(50);
+
+    /// Takes as long to drop as a socket.
     struct Slow(#[allow(dead_code)] Rc<()>);
 
     impl Drop for Slow {
         fn drop(&mut self) {
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_micros(50) {}
+            blocking::sleep(DROP);
         }
     }
 
@@ -840,18 +843,23 @@ mod tests {
         })
     }
 
-    #[compio::test]
-    async fn waits_for_every_cancelled_task_to_be_dropped() {
-        let alive = Rc::new(());
-        let slow = || Slow(alive.clone());
-        let tasks: Vec<_> = (0..2000).map(|_| waiting(slow())).collect();
-        // One that ends another when it ends.
-        let nested = waiting(waiting(slow()));
-        compio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(Rc::strong_count(&alive), 2002);
+    #[test]
+    fn waits_for_every_cancelled_task_to_be_dropped() {
+        sim::run(async {
+            let alive = Rc::new(());
+            let slow = || Slow(alive.clone());
+            let tasks: Vec<_> = (0..2000).map(|_| waiting(slow())).collect();
+            // One that ends another when it ends.
+            let nested = waiting(waiting(slow()));
+            sim::settled().await;
+            assert_eq!(Rc::strong_count(&alive), 2002);
 
-        drop((tasks, nested));
-        end_background_tasks().await;
-        assert_eq!(Rc::strong_count(&alive), 1);
+            drop((tasks, nested));
+            end_background_tasks().await;
+            assert_eq!(Rc::strong_count(&alive), 1);
+            // The first turn takes as long as the 2000 tasks take to be dropped.
+            // The one that another task ended is dropped in the wait after it.
+            assert_eq!(sim::elapsed(), 2000 * DROP + CLOSE_TURNS * CLOSE_TURN);
+        });
     }
 }

@@ -27,7 +27,12 @@ netanvil-proto = { workspace = true }
 netanvil-serve = { workspace = true }
 
 [dev-dependencies]
-netanvil-agent = { workspace = true, features = ["luajit"] }
+# With the runner whose tests send nothing, for the tests on a paused clock.
+netanvil-agent = { workspace = true, features = ["luajit", "testing"] }
+# They let the clock of the agents' permits to send follow that paused clock.
+netanvil-clock = { workspace = true, features = ["sim"] }
+# And they reach the agents over connections in memory.
+netanvil-serve = { workspace = true, features = ["testing"] }
 netanvil-certs = { workspace = true, features = ["testing"] }
 netanvil-http = { workspace = true }
 netanvil-dns = { workspace = true }

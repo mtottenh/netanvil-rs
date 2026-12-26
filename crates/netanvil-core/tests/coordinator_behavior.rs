@@ -1,9 +1,16 @@
 //! Tests of the coordinator against channels instead of real threads.
+//!
+//! The coordinator runs on the thread of the test, on a simulated clock
+//! (`netanvil_clock::sim`). What its threads and the user would do meanwhile is
+//! scheduled before, and happens while the coordinator waits. So the tests take
+//! no time, and the times that they check are exact. Only tests of what the
+//! machine does itself are on the real clock: see the end of the file.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use netanvil_clock::sim::Sim;
 use netanvil_core::coordinator::{Coordinator, ProgressUpdate};
 use netanvil_core::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use netanvil_core::timer_thread::{TimerStats, TimerThreadHandle};
@@ -17,6 +24,20 @@ use netanvil_types::{
     MetricsSnapshot, MetricsSummary, RateController, RateDecision, SaturationAssessment,
     ServerSignal, TimingBreakdown,
 };
+
+/// As `LIMIT_CHECK_INTERVAL` of the coordinator.
+const LIMIT_CHECK: Duration = Duration::from_millis(100);
+
+/// As `EXIT_GRACE` of the thread watcher.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+fn ms(millis: u64) -> Duration {
+    Duration::from_millis(millis)
+}
+
+fn now() -> Instant {
+    netanvil_clock::now()
+}
 
 /// 100 rps until the first tick, then 1000.
 struct JumpingRate(f64);
@@ -47,8 +68,9 @@ struct Fake {
     timer_stats: TimerStats,
 }
 
+/// A coordinator of a test that starts now.
 fn fake(duration: Duration) -> Fake {
-    fake_with(duration, Duration::from_millis(200))
+    fake_with(duration, ms(200))
 }
 
 fn fake_with(duration: Duration, control_interval: Duration) -> Fake {
@@ -76,7 +98,7 @@ fn fake_with(duration: Duration, control_interval: Duration) -> Fake {
             stats: timer_stats.clone(),
         },
         events_rx,
-        Instant::now(),
+        now(),
         duration,
         control_interval,
     );
@@ -96,20 +118,35 @@ fn fake_with(duration: Duration, control_interval: Duration) -> Fake {
     }
 }
 
+/// What a thread says when it ends.
+fn exit(error: Option<&str>) -> ThreadEvent {
+    ThreadEvent::Exited(ThreadExit {
+        thread: "fake".into(),
+        error: error.map(String::from),
+    })
+}
+
 impl Fake {
     fn thread_exits(&self, error: Option<&str>) {
-        let exit = ThreadExit {
-            thread: "fake".into(),
-            error: error.map(String::from),
+        self.events_tx.send(exit(error)).unwrap();
+    }
+
+    /// Let the worker tell how many requests it has counted when the clock is
+    /// this far from its start.
+    fn counts_at(&self, sim: &Sim, offset: Duration, requests: u64) {
+        let counts_tx = self.counts_tx.clone();
+        let counts = Counts {
+            requests,
+            ..Default::default()
         };
-        self.events_tx.send(ThreadEvent::Exited(exit)).unwrap();
+        sim.at(offset, move || counts_tx.send(counts).unwrap());
     }
 }
 
 /// Metrics of `n` requests that took 1ms and were started on time.
 fn snapshot(n: u64) -> MetricsSnapshot {
     let collector = HdrMetricsCollector::new(0, vec![], false);
-    let now = Instant::now();
+    let now = now();
     for request_id in 0..n {
         collector.record(&ExecutionResult {
             request_id,
@@ -118,7 +155,7 @@ fn snapshot(n: u64) -> MetricsSnapshot {
             actual_time: now,
             dispatch_time: now,
             timing: TimingBreakdown {
-                total: Duration::from_millis(1),
+                total: ms(1),
                 ..Default::default()
             },
             status: Some(200),
@@ -130,12 +167,16 @@ fn snapshot(n: u64) -> MetricsSnapshot {
             response_body: None,
         });
     }
-    collector.snapshot()
+    let mut snapshot = collector.snapshot();
+    // The collector itself asks the real clock.
+    (snapshot.window_start, snapshot.window_end) = (now, now);
+    snapshot
 }
 
 #[test]
 fn achieved_rate_refers_to_the_elapsed_time_and_the_target_in_force() {
-    let mut fake = fake(Duration::from_millis(100));
+    let _sim = Sim::start();
+    let mut fake = fake(ms(100));
     fake.metrics_tx.send(snapshot(5)).unwrap();
     fake.thread_exits(None);
     fake.thread_exits(None);
@@ -144,19 +185,18 @@ fn achieved_rate_refers_to_the_elapsed_time_and_the_target_in_force() {
     // The only tick ends a window at 100 rps and starts one at 1000 rps. It is
     // shorter than the smoothing window.
     let progress = fake.progress.borrow();
-    let elapsed = progress[0].elapsed.as_secs_f64();
-    let requests = progress[0].current_rps * elapsed;
-    assert!((4.9..7.5).contains(&requests), "{requests}");
+    assert_eq!(progress.len(), 1);
+    assert_eq!(progress[0].elapsed, ms(100));
+    assert_eq!(progress[0].current_rps, 50.0);
     // 5 of the 10 requests that were due in 100ms.
-    let achieved = progress[0].saturation.rate_achievement;
-    assert!((achieved - 0.5).abs() < 1e-6, "{achieved}");
-    let achieved = result.saturation.rate_achievement;
-    assert!((achieved - 0.5).abs() < 1e-6, "{achieved}");
+    assert_eq!(progress[0].saturation.rate_achievement, 0.5);
+    assert_eq!(result.saturation.rate_achievement, 0.5);
 }
 
 #[test]
 fn load_withheld_at_the_in_flight_limit_shows_in_the_final_assessment() {
-    let mut fake = fake(Duration::from_millis(10));
+    let _sim = Sim::start();
+    let mut fake = fake(ms(10));
     let mut withheld = snapshot(100);
     withheld.counts.in_flight_drops = 900;
     fake.metrics_tx.send(withheld).unwrap();
@@ -172,7 +212,8 @@ fn load_withheld_at_the_in_flight_limit_shows_in_the_final_assessment() {
 
 #[test]
 fn a_server_that_never_answered_is_saturated() {
-    let mut fake = fake(Duration::from_millis(10));
+    let _sim = Sim::start();
+    let mut fake = fake(ms(10));
     let mut unanswered = snapshot(0);
     unanswered.abandoned_requests = 42;
     unanswered.in_flight_count = 42;
@@ -189,11 +230,12 @@ fn a_server_that_never_answered_is_saturated() {
 
 #[test]
 fn warmup_reaches_the_controller_but_not_the_results() {
-    let mut fake = fake(Duration::from_millis(100));
-    fake.coordinator.warmup_duration(Duration::from_millis(50));
+    let sim = Sim::start();
+    let mut fake = fake(ms(100));
+    fake.coordinator.warmup_duration(ms(50));
     let mut warmup = snapshot(7);
     warmup.warmup = true;
-    warmup.last_start = Some(Instant::now() + Duration::from_secs(1));
+    warmup.last_start = Some(now() + Duration::from_secs(1));
     fake.metrics_tx.send(warmup.clone()).unwrap();
     fake.metrics_tx.send(snapshot(5)).unwrap();
     fake.coordinator.tick();
@@ -204,97 +246,68 @@ fn warmup_reaches_the_controller_but_not_the_results() {
     fake.thread_exits(None);
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();
+    assert_eq!(sim.elapsed(), ms(100));
     assert_eq!(result.total_requests, 5);
-    assert_eq!(result.duration, Duration::from_millis(50));
+    assert_eq!(result.duration, ms(50));
     assert_eq!(result.request_rate, 100.0);
 }
 
 /// Snapshots are merged in the ticks, which can be far apart.
 #[test]
 fn limits_wait_neither_for_a_snapshot_nor_for_a_tick() {
+    let sim = Sim::start();
     let planned = Duration::from_secs(20);
     let mut fake = fake_with(planned, planned);
     fake.coordinator.set_limits(Limits {
         requests: Some(10),
         ..Default::default()
     });
-    let counted = |requests| Counts {
-        requests,
-        ..Default::default()
-    };
-    let counts_tx = fake.counts_tx.clone();
+    // Each includes the one before: 4 and 9 are not 13. There are checks in
+    // between.
+    fake.counts_at(&sim, ms(250), 4);
+    fake.counts_at(&sim, ms(500), 9);
+    fake.counts_at(&sim, ms(750), 10);
     let metrics_tx = fake.metrics_tx.clone();
-    let start = Instant::now();
-    let worker = std::thread::spawn(move || {
-        // Each includes the one before: 4 and 9 are not 13. There are checks in
-        // between.
-        for requests in [4, 9] {
-            std::thread::sleep(Duration::from_millis(250));
-            counts_tx.send(counted(requests)).unwrap();
-        }
-        std::thread::sleep(Duration::from_millis(250));
-        let reached = start.elapsed();
-        counts_tx.send(counted(10)).unwrap();
-        metrics_tx.send(snapshot(10)).unwrap();
-        reached
-    });
+    sim.at(ms(750), move || metrics_tx.send(snapshot(10)).unwrap());
     fake.thread_exits(None);
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();
-    let took = start.elapsed();
-    let reached = worker.join().unwrap();
-    assert!(
-        (reached..planned / 2).contains(&took),
-        "{reached:?}, {took:?}"
-    );
+    // The first check after the limit was reached.
+    assert_eq!(sim.elapsed(), 8 * LIMIT_CHECK);
     assert_eq!(result.total_requests, 10);
 }
 
 /// A command wakes the coordinator between two checks. If the next ones were
 /// counted from then, they would come just before the workers report instead of
-/// after. A busy machine can delay a check, but not each time.
+/// after.
 #[test]
 fn commands_do_not_move_the_checks_of_limits() {
-    let ms = Duration::from_millis;
-    let took = |_| {
-        let mut fake = fake(ms(3000));
-        fake.coordinator.set_limits(Limits {
-            requests: Some(10),
-            ..Default::default()
-        });
-        let (tx, rx) = flume::unbounded();
-        fake.coordinator.set_external_commands(rx);
-        let counts_tx = fake.counts_tx.clone();
-        fake.thread_exits(None);
-        fake.thread_exits(None);
-        let start = Instant::now();
-        // The ticks are at 200 and 400 ms.
-        let at = move |time| std::thread::sleep((start + time) - Instant::now());
-        let worker = std::thread::spawn(move || {
-            at(ms(250));
-            tx.send(WorkerCommand::UpdateMetadata(vec![])).unwrap();
-            at(ms(290));
-            let requests = 10;
-            counts_tx
-                .send(Counts {
-                    requests,
-                    ..Default::default()
-                })
-                .unwrap();
-            tx
-        });
-        fake.coordinator.run().unwrap();
-        let took = start.elapsed();
-        drop(worker.join());
-        took
-    };
-    let fastest = (0..5).map(took).min().unwrap();
-    assert!(fastest < ms(340), "{fastest:?}");
+    let sim = Sim::start();
+    let mut fake = fake(ms(3000));
+    fake.coordinator.set_limits(Limits {
+        requests: Some(10),
+        ..Default::default()
+    });
+    let (tx, rx) = flume::unbounded();
+    fake.coordinator.set_external_commands(rx);
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    // The ticks are at 200 and 400 ms.
+    let command_tx = tx.clone();
+    sim.at(ms(250), move || {
+        let command = WorkerCommand::UpdateMetadata(vec![]);
+        command_tx.send(command).unwrap();
+    });
+    fake.counts_at(&sim, ms(290), 10);
+    fake.coordinator.run().unwrap();
+    // The check after the command, which is not at 350 ms.
+    assert_eq!(sim.elapsed(), 3 * LIMIT_CHECK);
 }
 
 /// The wait for answers can be long, and what was sent is known before.
 #[test]
 fn progress_is_complete_while_a_test_that_reached_a_limit_waits() {
+    let sim = Sim::start();
     let mut fake = fake(Duration::from_secs(5));
     fake.coordinator.set_drain_timeout(Duration::from_secs(5));
     fake.coordinator.set_limits(Limits {
@@ -312,39 +325,26 @@ fn progress_is_complete_while_a_test_that_reached_a_limit_waits() {
     let mut last = snapshot(errors);
     last.counts.errors = errors;
     last.in_flight_count = 1;
+    // The worker reports when it hears of the end. Both threads end 600 ms
+    // later.
     let (metrics_tx, events_tx) = (fake.metrics_tx.clone(), fake.events_tx.clone());
-    let (draining_tx, draining_rx) = flume::bounded(1);
-    fake.coordinator
-        .on_drain(move || draining_tx.send(()).unwrap());
-    let progress = fake.progress.clone();
-    let seen_at = Rc::new(RefCell::new(None));
-    let first_seen = seen_at.clone();
-    fake.coordinator.on_progress(move |update| {
-        if update.counts.errors == errors {
-            first_seen.borrow_mut().get_or_insert_with(Instant::now);
-        }
-        progress.borrow_mut().push(update.clone());
-    });
-    let threads = std::thread::spawn(move || {
-        draining_rx.recv().unwrap();
+    fake.coordinator.on_drain(move || {
         metrics_tx.send(last).unwrap();
-        std::thread::sleep(Duration::from_millis(600));
-        let ended = Instant::now();
-        for _ in 0..2 {
-            let exit = ThreadExit {
-                thread: "fake".into(),
-                error: None,
-            };
-            events_tx.send(ThreadEvent::Exited(exit)).unwrap();
-        }
-        ended
+        netanvil_clock::sim::after(ms(600), move || {
+            for _ in 0..2 {
+                events_tx.send(exit(None)).unwrap();
+            }
+        });
     });
     let result = fake.coordinator.run().unwrap();
-    let ended = threads.join().unwrap();
+    assert_eq!(sim.elapsed(), ms(600));
     let progress = fake.progress.borrow();
+    // The tick that found the limit reached, at the start, and one more when
+    // the time for the last reports was over.
+    let shown_at: Vec<_> = progress.iter().map(|update| update.elapsed).collect();
+    assert_eq!(shown_at, [Duration::ZERO, LIMIT_CHECK]);
     let shown = progress.last().unwrap();
     assert_eq!(shown.counts.errors, errors, "{shown:?}");
-    assert!(seen_at.borrow().unwrap() < ended);
     let signals = &shown.saturation.server_signals;
     assert_eq!(*signals, [ServerSignal::Errors], "{shown:?}");
     assert_eq!(result.total_errors, errors);
@@ -353,7 +353,8 @@ fn progress_is_complete_while_a_test_that_reached_a_limit_waits() {
 /// Whatever arrives in or after which tick.
 #[test]
 fn every_snapshot_is_in_the_total_once() {
-    let mut fake = fake(Duration::from_millis(100));
+    let _sim = Sim::start();
+    let mut fake = fake(ms(100));
     for sizes in [[1, 2], [4, 8], [16, 32]] {
         for size in sizes {
             fake.metrics_tx.send(snapshot(size)).unwrap();
@@ -381,6 +382,7 @@ fn every_snapshot_is_in_the_total_once() {
 
 #[test]
 fn consumed_histograms_go_back_to_the_worker_empty() {
+    let _sim = Sim::start();
     let mut fake = fake(Duration::from_secs(1));
     fake.metrics_tx.send(snapshot(3)).unwrap();
     fake.coordinator.tick();
@@ -392,11 +394,14 @@ fn consumed_histograms_go_back_to_the_worker_empty() {
 
 #[test]
 fn a_failed_thread_aborts_all_others() {
+    let sim = Sim::start();
     let mut fake = fake(Duration::from_secs(3600));
     fake.thread_exits(Some("deliberate"));
     fake.thread_exits(None);
     let error = fake.coordinator.run().unwrap_err();
     assert!(error.to_string().contains("deliberate"), "{error}");
+    // At once.
+    assert_eq!(sim.elapsed(), Duration::ZERO);
     let aborted = |c: &TimerCommand| matches!(c, TimerCommand::Abort);
     assert!(fake.command_rx.drain().any(|c| aborted(&c)));
     assert!(matches!(
@@ -407,9 +412,11 @@ fn a_failed_thread_aborts_all_others() {
 
 #[test]
 fn a_thread_that_does_not_stop_costs_one_grace_period_but_not_the_result() {
-    let begin = Instant::now();
-    let mut fake = fake(Duration::from_millis(10));
-    let warmup_length = Duration::from_millis(5);
+    let sim = Sim::start();
+    let begin = sim.now();
+    let planned = ms(10);
+    let mut fake = fake(planned);
+    let warmup_length = ms(5);
     fake.coordinator.warmup_duration(warmup_length);
     let mut warmup = snapshot(7);
     warmup.warmup = true;
@@ -423,10 +430,8 @@ fn a_thread_that_does_not_stop_costs_one_grace_period_but_not_the_result() {
     let measured = begin + 2 * warmup_length;
     fake.timer_stats.count_dispatched(0, 38, measured);
     fake.thread_exits(None); // only one of two
-    let start = Instant::now();
     let result = fake.coordinator.run().unwrap();
-    let elapsed = start.elapsed().as_secs_f64();
-    assert!((5.0..8.0).contains(&elapsed), "{elapsed}");
+    assert_eq!(sim.elapsed(), planned + EXIT_GRACE);
     assert_eq!(result.total_requests, 5);
     assert_eq!(result.stuck_threads, 1);
     assert_eq!(result.abandoned_requests, 32);
@@ -446,9 +451,10 @@ fn a_thread_that_does_not_stop_costs_one_grace_period_but_not_the_result() {
 /// its last requests.
 #[test]
 fn requests_that_no_worker_has_seen_are_abandoned() {
-    let mut fake = fake(Duration::from_millis(10));
+    let _sim = Sim::start();
+    let mut fake = fake(ms(10));
     fake.metrics_tx.send(snapshot(5)).unwrap();
-    fake.timer_stats.count_dispatched(0, 14, Instant::now());
+    fake.timer_stats.count_dispatched(0, 14, now());
     fake.thread_exits(None);
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();
@@ -459,7 +465,8 @@ fn requests_that_no_worker_has_seen_are_abandoned() {
 /// still unanswered.
 #[test]
 fn requests_of_the_warmup_are_not_abandoned() {
-    let start = Instant::now();
+    let sim = Sim::start();
+    let start = sim.now();
     let mut fake = fake(Duration::from_secs(3600));
     let warmup = Duration::from_secs(1800);
     fake.coordinator.warmup_duration(warmup);
@@ -481,9 +488,10 @@ fn requests_of_the_warmup_are_not_abandoned() {
 
 #[test]
 fn live_throughput_does_not_depend_on_the_warmup() {
-    let duration = Duration::from_millis(1000);
+    let _sim = Sim::start();
+    let duration = ms(1000);
     let mut fake = fake_with(duration, duration);
-    fake.coordinator.warmup_duration(Duration::from_millis(900));
+    fake.coordinator.warmup_duration(ms(900));
     let mut report = snapshot(1);
     report.counts.bytes_sent = 125_000;
     report.counts.bytes_received = 250_000;
@@ -493,16 +501,14 @@ fn live_throughput_does_not_depend_on_the_warmup() {
     fake.coordinator.run().unwrap();
     let progress = fake.progress.borrow();
     let update = progress.last().unwrap();
-    let warmup = update.elapsed - update.measured;
-    assert_eq!(warmup, Duration::from_millis(900));
-    let (sent, received) = update.throughput_mbps();
-    let expected = 1.0 / update.measured.as_secs_f64();
-    assert!((sent / expected - 1.0).abs() < 1e-9, "{sent}, {expected}");
-    assert_eq!(received, 2.0 * sent);
+    assert_eq!((update.elapsed, update.measured), (ms(1000), ms(100)));
+    // One megabit and two in the 100 ms after the warmup.
+    assert_eq!(update.throughput_mbps(), (10.0, 20.0));
 }
 
 #[test]
 fn a_stop_command_reaches_busy_workers_directly() {
+    let _sim = Sim::start();
     let mut fake = fake(Duration::from_secs(3600));
     let (tx, rx) = flume::unbounded();
     fake.coordinator.set_external_commands(rx);
@@ -516,6 +522,7 @@ fn a_stop_command_reaches_busy_workers_directly() {
 
 #[test]
 fn the_end_of_the_load_elsewhere_cuts_nothing_off() {
+    let _sim = Sim::start();
     let mut fake = fake(Duration::from_secs(3600));
     let (tx, rx) = flume::unbounded();
     fake.coordinator.set_external_commands(rx);
@@ -532,6 +539,7 @@ fn the_end_of_the_load_elsewhere_cuts_nothing_off() {
 
 #[test]
 fn invalid_external_rates_are_ignored() {
+    let _sim = Sim::start();
     let mut fake = fake(Duration::from_secs(1));
     let (tx, rx) = flume::unbounded();
     fake.coordinator.set_external_commands(rx);
@@ -555,8 +563,9 @@ fn invalid_external_rates_are_ignored() {
 #[test]
 fn a_ramp_is_judged_by_the_target_in_force() {
     // One tick, at the end. 100 rps were in force, the controller now wants 1000.
-    let mut fake = fake(Duration::from_millis(200));
-    fake.timer_stats.count_dispatched(0, 20, Instant::now());
+    let _sim = Sim::start();
+    let mut fake = fake(ms(200));
+    fake.timer_stats.count_dispatched(0, 20, now());
     fake.metrics_tx.send(snapshot(20)).unwrap();
     fake.thread_exits(None);
     fake.thread_exits(None);
@@ -571,6 +580,7 @@ fn a_ramp_is_judged_by_the_target_in_force() {
 
 #[test]
 fn the_latest_in_flight_count_is_kept_between_reports() {
+    let _sim = Sim::start();
     let mut fake = fake(Duration::from_secs(1));
     for count in [3, 7] {
         let mut report = snapshot(1);
@@ -598,6 +608,7 @@ fn the_latest_in_flight_count_is_kept_between_reports() {
 /// They are about a moment, and the result is about the whole test.
 #[test]
 fn a_result_does_not_tell_who_waited_at_the_end() {
+    let _sim = Sim::start();
     let mut report = snapshot(5);
     report.connections = Some(ConnectionUse {
         waiting: 3,
@@ -627,6 +638,7 @@ impl WorkersObserver for Listener {
 
 #[test]
 fn the_observer_hears_of_the_workers_before_the_progress() {
+    let _sim = Sim::start();
     let mut fake = fake(Duration::from_secs(1));
     let told = Rc::new(RefCell::new(Vec::new()));
     fake.coordinator
@@ -670,13 +682,14 @@ impl WorkersObserver for Due {
 /// Also if the workers have reported just before the rate changes.
 #[test]
 fn a_report_is_compared_with_the_rate_of_its_time() {
+    let _sim = Sim::start();
     let mut fake = fake(Duration::from_millis(200));
     let due = Rc::new(RefCell::new(Vec::new()));
     fake.coordinator.watch_workers(Box::new(Due(due.clone())));
     let (commands, received) = flume::unbounded();
     fake.coordinator.set_external_commands(received);
     fake.metrics_tx.send(snapshot(1)).unwrap();
-    std::thread::sleep(Duration::from_millis(5));
+    netanvil_clock::blocking::sleep(ms(5));
     let faster = WorkerCommand::Hold(HoldCommand::Hold(1e6));
     commands.send(faster).unwrap();
     fake.thread_exits(None);
@@ -692,22 +705,19 @@ fn a_report_is_compared_with_the_rate_of_its_time() {
 /// coordinator can be late for the end of it, and so can the timer.
 #[test]
 fn drops_during_the_warmup_are_not_in_the_result() {
-    let start = Instant::now();
-    let mut fake = fake(Duration::from_millis(500));
-    let warmup = Duration::from_millis(400);
+    let sim = Sim::start();
+    let start = sim.now();
+    let mut fake = fake(ms(500));
+    let warmup = ms(400);
     fake.coordinator.warmup_duration(warmup);
-    let measured = start + warmup + Duration::from_millis(50);
+    let measured = start + warmup + ms(50);
     // Before the coordinator could notice the end of the warmup.
     fake.timer_stats.count_drops(0, 3, measured);
     let stats = fake.timer_stats.clone();
-    let later = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(450));
-        stats.count_drops(0, 7, start);
-    });
+    sim.at(ms(450), move || stats.count_drops(0, 7, start));
     fake.thread_exits(None);
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();
-    later.join().unwrap();
     assert_eq!(fake.timer_stats.total().dropped, 10);
     assert_eq!(result.saturation.backpressure_drops, 3);
 }
@@ -716,7 +726,8 @@ fn drops_during_the_warmup_are_not_in_the_result() {
 /// a request does not make a test longer, or no rate would ever be reached.
 #[test]
 fn the_time_of_a_test_includes_requests_that_were_sent_late() {
-    let planned = Duration::from_millis(100);
+    let _sim = Sim::start();
+    let planned = ms(100);
     let duration_with = |last_start: Instant, fake: &mut Fake| {
         let mut report = snapshot(5);
         report.last_start = Some(last_start);
@@ -727,23 +738,23 @@ fn the_time_of_a_test_includes_requests_that_were_sent_late() {
         fake.thread_exits(None);
         fake.coordinator.run().unwrap().duration
     };
-    let before = Instant::now();
     let mut on_time = fake(planned);
-    let last = before + planned + Duration::from_micros(50);
+    let last = now() + planned + Duration::from_micros(50);
     assert_eq!(duration_with(last, &mut on_time), planned);
 
     let mut late = fake(planned);
-    let delay = Duration::from_millis(150);
-    let duration = duration_with(Instant::now() + delay, &mut late);
-    assert!((delay..2 * delay).contains(&duration), "{duration:?}");
+    let delay = ms(150);
+    assert_eq!(duration_with(now() + delay, &mut late), delay);
 }
 
 /// Even if the coordinator wakes up late for the start.
 #[test]
 fn drops_right_after_the_start_are_in_the_result() {
-    let mut fake = fake(Duration::from_millis(100));
+    let sim = Sim::start();
+    let mut fake = fake(ms(100));
     fake.coordinator.warmup_duration(Duration::ZERO);
-    fake.timer_stats.count_drops(0, 3, Instant::now());
+    fake.timer_stats.count_drops(0, 3, now() + ms(1));
+    sim.advance(ms(20));
     fake.thread_exits(None);
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();
@@ -752,9 +763,10 @@ fn drops_right_after_the_start_are_in_the_result() {
 
 #[test]
 fn a_test_stopped_during_the_warmup_has_no_drops() {
+    let _sim = Sim::start();
     let mut fake = fake(Duration::from_secs(3600));
     fake.coordinator.warmup_duration(Duration::from_secs(1800));
-    fake.timer_stats.count_drops(0, 7, Instant::now());
+    fake.timer_stats.count_drops(0, 7, now());
     let (tx, rx) = flume::unbounded();
     fake.coordinator.set_external_commands(rx);
     tx.send(WorkerCommand::Stop).unwrap();
@@ -766,18 +778,20 @@ fn a_test_stopped_during_the_warmup_has_no_drops() {
 
 #[test]
 fn the_time_of_a_stopped_test_ends_with_the_stop() {
-    let before = Instant::now();
+    let sim = Sim::start();
+    let start = sim.now();
     let mut fake = fake(Duration::from_secs(3600));
     let (tx, rx) = flume::unbounded();
     fake.coordinator.set_external_commands(rx);
     // Something that takes long, after the timer has been told to stop.
     fake.coordinator
-        .on_progress(|_| std::thread::sleep(Duration::from_millis(300)));
+        .on_progress(|_| netanvil_clock::blocking::sleep(ms(300)));
     fake.metrics_tx.send(snapshot(5)).unwrap();
-    tx.send(WorkerCommand::Stop).unwrap();
+    sim.at(ms(100), move || tx.send(WorkerCommand::Stop).unwrap());
     fake.thread_exits(None);
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();
+    assert_eq!(sim.elapsed(), ms(400));
     let stops: Vec<_> = fake
         .command_rx
         .drain()
@@ -786,14 +800,14 @@ fn the_time_of_a_stopped_test_ends_with_the_stop() {
             _ => None,
         })
         .collect();
-    assert!(!stops.is_empty());
-    for at in stops {
-        assert!(result.duration <= at - before, "{:?}", result.duration);
-    }
+    // When the command was carried out, and again at the end.
+    assert_eq!(stops, [start + ms(100); 2]);
+    assert_eq!(result.duration, ms(100));
 }
 
 #[test]
 fn a_test_that_was_stopped_does_not_pass() {
+    let _sim = Sim::start();
     let mut fake = fake(Duration::from_secs(3600));
     let (tx, rx) = flume::unbounded();
     fake.coordinator.set_external_commands(rx);
@@ -808,8 +822,9 @@ fn a_test_that_was_stopped_does_not_pass() {
     assert!(!verdict.passed);
 }
 
+/// The result of a test in which `report` was all a worker had to say.
 fn result_of(report: MetricsSnapshot) -> netanvil_core::TestResult {
-    let mut fake = fake(Duration::from_millis(10));
+    let mut fake = fake(ms(10));
     fake.metrics_tx.send(report).unwrap();
     fake.thread_exits(None);
     fake.thread_exits(None);
@@ -818,6 +833,7 @@ fn result_of(report: MetricsSnapshot) -> netanvil_core::TestResult {
 
 #[test]
 fn warnings_about_the_rate_are_notes_of_the_verdict() {
+    let _sim = Sim::start();
     let verdict = result_of(snapshot(5)).judge(&[]);
     assert!(verdict.passed);
     assert_eq!(verdict.notes, ["a signal was missing"]);
@@ -825,6 +841,7 @@ fn warnings_about_the_rate_are_notes_of_the_verdict() {
 
 #[test]
 fn a_test_with_an_incomplete_event_log_does_not_pass() {
+    let _sim = Sim::start();
     let mut report = snapshot(5);
     assert!(result_of(report.clone()).judge(&[]).passed);
     report.counts.event_log_drops = 3;
@@ -837,6 +854,7 @@ fn a_test_with_an_incomplete_event_log_does_not_pass() {
 /// Every criterion is about the value that it names.
 #[test]
 fn criteria_are_compared_with_the_values_of_the_result() {
+    let _sim = Sim::start();
     let mut report = snapshot(0);
     report.latency_histogram.record_n(20_000_000, 90).unwrap();
     report
@@ -883,6 +901,7 @@ fn criteria_are_compared_with_the_values_of_the_result() {
 /// Without them, the latencies look better the more requests get no answer.
 #[test]
 fn the_result_says_how_many_requests_the_latencies_do_not_include() {
+    let _sim = Sim::start();
     let mut report = snapshot(1000);
     assert_eq!(result_of(report.clone()).unanswered, 0);
     report.counts.errors = 40;
@@ -895,6 +914,7 @@ fn the_result_says_how_many_requests_the_latencies_do_not_include() {
 
 #[test]
 fn the_in_flight_limit_is_told_apart_from_other_signs_of_a_slow_server() {
+    let _sim = Sim::start();
     let mut withheld = snapshot(1000);
     withheld.counts.in_flight_drops = 180;
     let result = result_of(withheld.clone());
@@ -910,6 +930,7 @@ fn the_in_flight_limit_is_told_apart_from_other_signs_of_a_slow_server() {
 /// One of two workers takes none of its requests, or both take only half.
 #[test]
 fn a_worker_is_named_only_if_it_is_worse_than_the_others() {
+    let _sim = Sim::start();
     let result_with = |drops: [u64; 2]| {
         let stats = TimerStats::new(2);
         let mut coordinator = Coordinator::new(
@@ -923,17 +944,13 @@ fn a_worker_is_named_only_if_it_is_worse_than_the_others() {
             {
                 let (events_tx, events_rx) = flume::unbounded();
                 for _ in 0..3 {
-                    let exit = ThreadExit {
-                        thread: "fake".into(),
-                        error: None,
-                    };
-                    events_tx.send(ThreadEvent::Exited(exit)).unwrap();
+                    events_tx.send(exit(None)).unwrap();
                 }
                 events_rx
             },
-            Instant::now(),
-            Duration::from_millis(10),
-            Duration::from_millis(200),
+            now(),
+            ms(10),
+            ms(200),
         );
         let windows = Rc::new(RefCell::new(Vec::new()));
         let seen = windows.clone();
@@ -942,8 +959,8 @@ fn a_worker_is_named_only_if_it_is_worse_than_the_others() {
             seen.borrow_mut().extend(worst);
         });
         for (worker, dropped) in drops.into_iter().enumerate() {
-            stats.count_dispatched(worker, 1000 - dropped, Instant::now());
-            stats.count_drops(worker, dropped, Instant::now());
+            stats.count_dispatched(worker, 1000 - dropped, now());
+            stats.count_drops(worker, dropped, now());
         }
         let result = coordinator.run().unwrap();
         let info = result.saturation;
@@ -975,4 +992,37 @@ fn worker_without_thread(cpu: Option<usize>) -> IoWorkerHandle {
         core_id: 0,
         cpu: cpu.map(netanvil_topology::CpuId),
     }
+}
+
+// --- On the real clock: what the machine does. ---
+
+/// Outside of a simulation the coordinator sleeps for real, and what another
+/// thread sends ends a wait of any length.
+#[test]
+fn a_real_coordinator_is_woken_by_other_threads() {
+    let long = Duration::from_secs(30);
+    let mut fake = fake(long);
+    fake.coordinator.set_drain_timeout(long);
+    let (tx, rx) = flume::unbounded();
+    fake.coordinator.set_external_commands(rx);
+    let (draining_tx, draining_rx) = flume::bounded(1);
+    fake.coordinator
+        .on_drain(move || draining_tx.send(()).unwrap());
+    let events_tx = fake.events_tx.clone();
+    let start = Instant::now();
+    let others = std::thread::spawn(move || {
+        std::thread::sleep(ms(20));
+        tx.send(WorkerCommand::Stop).unwrap();
+        // Now it waits for its threads.
+        draining_rx.recv().unwrap();
+        std::thread::sleep(ms(20));
+        for _ in 0..2 {
+            events_tx.send(exit(None)).unwrap();
+        }
+    });
+    let result = fake.coordinator.run().unwrap();
+    others.join().unwrap();
+    assert!(result.duration >= ms(20), "{:?}", result.duration);
+    let took = start.elapsed();
+    assert!(ms(40) <= took && took < long / 2, "{took:?}");
 }

@@ -6,6 +6,7 @@ members = [
     "crates/netanvil-sampling",
     "crates/netanvil-metrics",
     "crates/netanvil-topology",
+    "crates/netanvil-clock",
     "crates/netanvil-core",
     "crates/netanvil-http",
     "crates/netanvil-net",
@@ -41,6 +42,7 @@ default-members = [
     "crates/netanvil-sampling",
     "crates/netanvil-metrics",
     "crates/netanvil-topology",
+    "crates/netanvil-clock",
     "crates/netanvil-core",
     "crates/netanvil-http",
     "crates/netanvil-net",
@@ -131,6 +133,7 @@ netanvil-login = { path = "crates/netanvil-login" }
 netanvil-sampling = { path = "crates/netanvil-sampling" }
 netanvil-metrics = { path = "crates/netanvil-metrics" }
 netanvil-topology = { path = "crates/netanvil-topology" }
+netanvil-clock = { path = "crates/netanvil-clock" }
 netanvil-core = { path = "crates/netanvil-core" }
 netanvil-http = { path = "crates/netanvil-http" }
 netanvil-agent = { path = "crates/netanvil-agent", default-features = false }

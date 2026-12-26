@@ -75,8 +75,7 @@ pub struct TestSide {
 /// `SharedState` for reading live metrics.
 pub struct ControlServer {
     service: Service,
-    shared_state: SharedState,
-    command_tx: flume::Sender<WorkerCommand>,
+    state: ControlState,
 }
 
 impl ControlServer {
@@ -94,19 +93,26 @@ impl ControlServer {
         shared_state: SharedState,
     ) -> std::io::Result<(Self, TestSide)> {
         let service = Service::bind(Port::Test, bind_addr, access)?;
-        let (command_tx, commands) = flume::unbounded();
+        let (commands, received) = flume::unbounded();
         let (ending, signals) = (shared_state.clone(), shared_state.clone());
         let test = TestSide {
-            commands,
+            commands: received,
             on_drain: Box::new(move || ending.set_ending()),
             pushed_signals: Box::new(move || signals.pushed_signals()),
         };
-        let server = Self {
-            service,
-            shared_state,
-            command_tx,
-        };
-        Ok((server, test))
+        let state = ControlState(RunningTest {
+            shown: shared_state,
+            commands,
+        });
+        Ok((Self { service, state }, test))
+    }
+
+    /// The way in for clients in this process, whose connections are made in
+    /// memory: for tests on a clock that they have paused. They are answered once
+    /// the server is served on their runtime, see [`serve`](Self::serve).
+    #[cfg(feature = "testing")]
+    pub fn local(&mut self) -> netanvil_serve::Local {
+        self.service.local()
     }
 
     /// The address that the server listens on.
@@ -116,7 +122,7 @@ impl ControlServer {
 
     /// Where the test gets its commands from, for others that control it as well.
     pub fn commands(&self) -> flume::Sender<WorkerCommand> {
-        self.command_tx.clone()
+        self.state.0.commands.clone()
     }
 
     /// Spawn the server on a background thread.
@@ -128,6 +134,14 @@ impl ControlServer {
         ControlServerHandle { _thread: thread }
     }
 
+    /// Serve on the runtime of the caller. Only returns if it cannot start.
+    /// [`spawn`](Self::spawn) does this on a thread and a runtime of its own,
+    /// whose clock no test can pause.
+    #[cfg(feature = "testing")]
+    pub async fn serve(self) -> std::io::Result<()> {
+        self.answer().await
+    }
+
     fn run(self) {
         let _responsive = netanvil_core::priority::stay_responsive();
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -137,15 +151,12 @@ impl ControlServer {
             .build()
             .expect("tokio current_thread runtime for control API");
 
-        rt.block_on(async move {
-            let state = ControlState(RunningTest {
-                shown: self.shared_state,
-                commands: self.command_tx,
-            });
+        rt.block_on(async move { self.answer().await.expect("control API serve") });
+    }
 
-            let served = self.service.serve(routes().with_state(state)).await;
-            served.expect("control API serve");
-        });
+    /// Answer requests on the runtime that this is called in.
+    async fn answer(self) -> std::io::Result<()> {
+        self.service.serve(routes().with_state(self.state)).await
     }
 }
 

@@ -50,7 +50,7 @@ impl Deadlines {
         tasks: &Rc<Tasks>,
         mut future: Pin<&mut F>,
     ) -> Result<F::Output, Elapsed> {
-        let Some(deadline) = Instant::now().checked_add(self.limit) else {
+        let Some(deadline) = netanvil_clock::now().checked_add(self.limit) else {
             return Ok(future.await);
         };
         let entry = Entry {
@@ -74,9 +74,9 @@ impl Deadlines {
             let Some(next) = self.queue.borrow().first_deadline() else {
                 break;
             };
-            compio::time::sleep_until(next).await;
+            netanvil_clock::sleep_until(next).await;
             // By now, that request is usually done and another one the oldest.
-            let now = Instant::now();
+            let now = netanvil_clock::now();
             // The task of a connection may not have got to a reply that is there.
             for _ in 0..MAX_TURNS {
                 if !self.queue.borrow_mut().has_overdue(now) {
@@ -217,6 +217,7 @@ impl Queue {
 mod tests {
     use super::*;
     use compio::io::AsyncRead;
+    use netanvil_clock::{blocking, sim};
     use std::future::pending;
     use std::io::Write;
     use std::pin::pin;
@@ -258,80 +259,86 @@ mod tests {
         assert_eq!(deadlines(&queue), [at[0]]);
     }
 
-    #[compio::test]
-    async fn each_request_gets_its_full_time() {
-        const LIMIT: Duration = Duration::from_millis(60);
-        let tasks = Rc::<Tasks>::default();
-        let limits = Deadlines::new(LIMIT);
-        let mut running = Vec::new();
-        for n in 0..6 {
-            let (tasks, limits) = (tasks.clone(), limits.clone());
-            running.push(compio::runtime::spawn(async move {
-                let start = Instant::now();
-                // Every other one finishes, so the timer is set for a request
-                // that is gone.
-                if n % 2 == 0 {
-                    let work = compio::time::sleep(LIMIT / 4);
-                    assert!(limits.limit(&tasks, pin!(work)).await.is_ok());
-                } else {
-                    let work = pending::<()>();
-                    assert!(limits.limit(&tasks, pin!(work)).await.is_err());
-                    assert!(start.elapsed() >= LIMIT, "{:?}", start.elapsed());
-                }
-            }));
-            compio::time::sleep(LIMIT / 5).await;
-        }
-        for request in running {
-            request.await.unwrap();
-        }
-        // The watcher also works after a time without requests.
-        compio::time::sleep(LIMIT * 2).await;
-        let work = pin!(pending::<()>());
-        assert!(limits.limit(&tasks, work).await.is_err());
-        assert!(limits.queue.borrow().slots.is_empty());
-        tasks.close();
+    #[test]
+    fn each_request_gets_its_full_time() {
+        sim::run(async {
+            const LIMIT: Duration = Duration::from_millis(60);
+            let tasks = Rc::<Tasks>::default();
+            let limits = Deadlines::new(LIMIT);
+            let mut running = Vec::new();
+            for n in 0..6 {
+                let (tasks, limits) = (tasks.clone(), limits.clone());
+                running.push(compio::runtime::spawn(async move {
+                    let start = netanvil_clock::now();
+                    // Every other one finishes, so the timer is set for a request
+                    // that is gone.
+                    if n % 2 == 0 {
+                        let work = netanvil_clock::sleep(LIMIT / 4);
+                        assert!(limits.limit(&tasks, pin!(work)).await.is_ok());
+                    } else {
+                        let work = pending::<()>();
+                        assert!(limits.limit(&tasks, pin!(work)).await.is_err());
+                        assert_eq!(netanvil_clock::since(start), LIMIT);
+                    }
+                }));
+                netanvil_clock::sleep(LIMIT / 5).await;
+            }
+            for request in running {
+                request.await.unwrap();
+            }
+            // The watcher also works after a time without requests.
+            netanvil_clock::sleep(LIMIT * 2).await;
+            let work = pin!(pending::<()>());
+            assert!(limits.limit(&tasks, work).await.is_err());
+            assert!(limits.queue.borrow().slots.is_empty());
+            tasks.close();
+        });
     }
 
-    #[compio::test]
-    async fn the_limit_counts_from_the_start_of_the_request() {
-        const LIMIT: Duration = Duration::from_secs(1000);
-        let tasks = Rc::<Tasks>::default();
-        let limits = Deadlines::new(LIMIT);
-        let before = Instant::now();
-        let mut request = pin!(async {
-            let work = pin!(pending::<()>());
-            limits.limit(&tasks, work).await.is_ok()
+    #[test]
+    fn the_limit_counts_from_the_start_of_the_request() {
+        sim::run(async {
+            const LIMIT: Duration = Duration::from_secs(1000);
+            let tasks = Rc::<Tasks>::default();
+            let limits = Deadlines::new(LIMIT);
+            let before = netanvil_clock::now();
+            let mut request = pin!(async {
+                let work = pin!(pending::<()>());
+                limits.limit(&tasks, work).await.is_ok()
+            });
+            assert!(futures_util::poll!(request.as_mut()).is_pending());
+            let deadline = limits.queue.borrow().first_deadline().unwrap();
+            assert!(before + LIMIT <= deadline && deadline <= netanvil_clock::now() + LIMIT);
+            tasks.close();
         });
-        assert!(futures_util::poll!(request.as_mut()).is_pending());
-        let deadline = limits.queue.borrow().first_deadline().unwrap();
-        assert!(before + LIMIT <= deadline && deadline <= Instant::now() + LIMIT);
-        tasks.close();
     }
 
     /// As with the task of a connection, which reads a reply in several parts.
-    #[compio::test]
-    async fn a_reply_in_time_counts_even_if_it_is_noticed_late() {
-        const LIMIT: Duration = Duration::from_millis(5);
-        let tasks = Rc::<Tasks>::default();
-        let limits = Deadlines::new(LIMIT);
-        for _ in 0..30 {
-            let (socket, mut sender) = std::os::unix::net::UnixStream::pair().unwrap();
-            sender.write_all(b"reply").unwrap();
-            let mut socket = compio::net::UnixStream::from_std(socket).unwrap();
-            let connection = compio::runtime::spawn(async move {
-                for _ in 0..2 {
-                    let received = socket.read(Vec::with_capacity(3)).await;
-                    assert!(received.0.unwrap() > 0);
-                }
-            });
-            let mut connection = pin!(connection);
-            let mut request = pin!(limits.limit(&tasks, connection.as_mut()));
-            // Neither the connection nor the timer runs before the limit is over.
-            assert!(futures_util::poll!(request.as_mut()).is_pending());
-            std::thread::sleep(2 * LIMIT);
-            assert!(request.await.is_ok());
-        }
-        tasks.close();
+    #[test]
+    fn a_reply_in_time_counts_even_if_it_is_noticed_late() {
+        sim::run(async {
+            const LIMIT: Duration = Duration::from_millis(5);
+            let tasks = Rc::<Tasks>::default();
+            let limits = Deadlines::new(LIMIT);
+            for _ in 0..30 {
+                let (socket, mut sender) = std::os::unix::net::UnixStream::pair().unwrap();
+                sender.write_all(b"reply").unwrap();
+                let mut socket = compio::net::UnixStream::from_std(socket).unwrap();
+                let connection = compio::runtime::spawn(async move {
+                    for _ in 0..2 {
+                        let received = socket.read(Vec::with_capacity(3)).await;
+                        assert!(received.0.unwrap() > 0);
+                    }
+                });
+                let mut connection = pin!(connection);
+                let mut request = pin!(limits.limit(&tasks, connection.as_mut()));
+                // Neither the connection nor the timer runs before the limit is over.
+                assert!(futures_util::poll!(request.as_mut()).is_pending());
+                blocking::sleep(2 * LIMIT);
+                assert!(request.await.is_ok());
+            }
+            tasks.close();
+        });
     }
 
     #[test]
@@ -365,64 +372,67 @@ mod tests {
         }
     }
 
-    #[compio::test]
-    async fn a_reply_in_many_parts_counts() {
-        const LIMIT: Duration = Duration::from_millis(5);
-        let tasks = Rc::<Tasks>::default();
-        let limits = Deadlines::new(LIMIT);
-        let reply = [7; 4 * QUIET_TURNS as usize];
-        for _ in 0..10 {
-            let work = pin!(receive(&reply));
-            let mut request = pin!(limits.limit(&tasks, work));
-            assert!(futures_util::poll!(request.as_mut()).is_pending());
-            std::thread::sleep(2 * LIMIT);
-            assert!(request.await.is_ok());
-        }
-        tasks.close();
+    #[test]
+    fn a_reply_in_many_parts_counts() {
+        sim::run(async {
+            const LIMIT: Duration = Duration::from_millis(5);
+            let tasks = Rc::<Tasks>::default();
+            let limits = Deadlines::new(LIMIT);
+            let reply = [7; 4 * QUIET_TURNS as usize];
+            for _ in 0..10 {
+                let work = pin!(receive(&reply));
+                let mut request = pin!(limits.limit(&tasks, work));
+                assert!(futures_util::poll!(request.as_mut()).is_pending());
+                blocking::sleep(2 * LIMIT);
+                assert!(request.await.is_ok());
+            }
+            tasks.close();
+        });
     }
 
-    #[compio::test]
-    async fn a_request_without_a_reply_does_not_take_all_turns() {
-        const LIMIT: Duration = Duration::from_millis(5);
-        let tasks = Rc::<Tasks>::default();
-        let limits = Deadlines::new(LIMIT);
-        // Both in tasks of their own: the event loop polls that of the test in every turn,
-        // which counts as if the request got something.
-        let (of_request, limits) = (tasks.clone(), limits.clone());
-        let request = compio::runtime::spawn(async move {
-            let work = pin!(pending::<()>());
-            let mut request = pin!(limits.limit(&of_request, work));
-            assert!(futures_util::poll!(request.as_mut()).is_pending());
-            std::thread::sleep(2 * LIMIT);
-            assert!(request.await.is_err());
+    #[test]
+    fn a_request_without_a_reply_does_not_take_all_turns() {
+        sim::run(async {
+            const LIMIT: Duration = Duration::from_millis(5);
+            let tasks = Rc::<Tasks>::default();
+            let limits = Deadlines::new(LIMIT);
+            // Both in tasks of their own: the event loop polls that of the test in every turn,
+            // which counts as if the request got something.
+            let (of_request, limits) = (tasks.clone(), limits.clone());
+            let request = compio::runtime::spawn(async move {
+                let work = pin!(pending::<()>());
+                let mut request = pin!(limits.limit(&of_request, work));
+                assert!(futures_util::poll!(request.as_mut()).is_pending());
+                blocking::sleep(2 * LIMIT);
+                assert!(request.await.is_err());
+            });
+            let turns = Rc::<Cell<u32>>::default();
+            let counted = turns.clone();
+            let counter = compio::runtime::spawn(async move {
+                loop {
+                    take_turn().await;
+                    counted.set(counted.get() + 1);
+                }
+            });
+            request.await.unwrap();
+            drop(counter);
+            let turns = turns.get();
+            assert!((QUIET_TURNS..MAX_TURNS).contains(&turns), "{turns}");
+            tasks.close();
         });
-        let turns = Rc::<Cell<u32>>::default();
-        let counted = turns.clone();
-        let counter = compio::runtime::spawn(async move {
-            loop {
-                take_turn().await;
-                counted.set(counted.get() + 1);
-            }
-        });
-        request.await.unwrap();
-        drop(counter);
-        let turns = turns.get();
-        assert!((QUIET_TURNS..MAX_TURNS).contains(&turns), "{turns}");
-        tasks.close();
     }
 
     #[test]
     fn a_limit_shorter_than_anything_does_not_block_the_thread() {
         let (done_tx, done) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let runtime = compio::runtime::Runtime::new().unwrap();
-            runtime.block_on(async {
+            sim::run(async {
                 let tasks = Rc::<Tasks>::default();
                 let limits = Deadlines::new(Duration::from_nanos(1));
                 for _ in 0..3 {
                     let work = pin!(pending::<()>());
                     assert!(limits.limit(&tasks, work).await.is_err());
-                    compio::time::sleep(Duration::from_millis(1)).await;
+                    netanvil_clock::sleep(Duration::from_millis(1)).await;
                 }
             });
             done_tx.send(()).unwrap();
@@ -430,11 +440,13 @@ mod tests {
         done.recv_timeout(Duration::from_secs(20)).unwrap();
     }
 
-    #[compio::test]
-    async fn a_limit_beyond_the_clock_is_none() {
-        let tasks = Rc::<Tasks>::default();
-        let limits = Deadlines::new(Duration::MAX);
-        let done = limits.limit(&tasks, pin!(std::future::ready(7))).await;
-        assert!(matches!(done, Ok(7)));
+    #[test]
+    fn a_limit_beyond_the_clock_is_none() {
+        sim::run(async {
+            let tasks = Rc::<Tasks>::default();
+            let limits = Deadlines::new(Duration::MAX);
+            let done = limits.limit(&tasks, pin!(std::future::ready(7))).await;
+            assert!(matches!(done, Ok(7)));
+        });
     }
 }

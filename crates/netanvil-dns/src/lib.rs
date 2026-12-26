@@ -6,6 +6,10 @@
 //! The [`DnsRequestSpec`] type lives in `netanvil-types` so that plugin
 //! crates can implement conversion traits without depending on compio.
 
+// What time it is and every wait come from netanvil-clock, so that tests can put
+// the threads of this crate on a simulated clock. clippy.toml lists the calls.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod counter;
 pub mod executor;
 pub mod generator;

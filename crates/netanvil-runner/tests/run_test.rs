@@ -1340,6 +1340,9 @@ fn an_onlooker_sees_the_workers_and_changes_nothing() {
     assert!(seen[0].len() == 1 && seen[0][0] > 0, "{seen:?}");
 }
 
+/// The gate, the signal and the commands of a caller are those of the engine.
+/// What a test does while it waits, and that the wait is not part of it, is
+/// stated to the millisecond in `engine_with_target.rs` of netanvil-core.
 #[test]
 fn a_ready_test_waits_for_the_go_ahead() {
     let _alone = alone();
@@ -1374,7 +1377,6 @@ fn a_ready_test_waits_for_the_go_ahead() {
 
     let (gate_tx, gate_rx) = flume::bounded(1);
     let started = start(gate_rx, flume::unbounded().1);
-    std::thread::sleep(Duration::from_millis(1500));
     assert!(server.requests().is_empty(), "load before the go-ahead");
     gate_tx.send(Placement::alone(1)).unwrap();
     let result = started.join().unwrap().unwrap();
@@ -1444,30 +1446,6 @@ fn the_http_error_threshold_does_not_apply_to_other_protocols() {
     run_clean(config(TestConfig::default().error_threshold));
     // It would look as if this made an error of that answer.
     rejects(config(3), "error_threshold is only supported for HTTP");
-}
-
-/// The rate controller has to tell a target that hangs from an idle one.
-#[test]
-fn requests_in_flight_are_known_while_nothing_completes() {
-    let _alone = alone();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = format!("http://{}/", listener.local_addr().unwrap());
-    std::thread::spawn(move || listener.incoming().collect::<Vec<_>>());
-    let (seen_tx, seen_rx) = flume::unbounded();
-    let hooks = Hooks::new().on_progress(move |update| {
-        let window = &update.window;
-        let _ = seen_tx.send((window.in_flight, window.latency_p99_ns));
-    });
-    let hanging = TestConfig {
-        duration: Duration::from_secs(2),
-        drain_timeout: Some(Duration::from_millis(100)),
-        rate: RateConfig::Static { rps: 50.0 },
-        ..config(&[target], None)
-    };
-    run(hanging, hooks).unwrap();
-    let (in_flight, latency) = seen_rx.drain().last().unwrap();
-    assert!(in_flight.unwrap() > 20, "{in_flight:?}");
-    assert_eq!(latency, None);
 }
 
 /// Such as those of signals.

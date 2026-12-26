@@ -44,12 +44,12 @@ impl TokenBucket {
             tokens: capacity, // start full — first read is instant
             capacity,
             rate_bytes_per_sec,
-            last_refill: Instant::now(),
+            last_refill: netanvil_clock::now(),
         }
     }
 
     fn refill(&mut self) {
-        let now = Instant::now();
+        let now = netanvil_clock::now();
         let elapsed = now.duration_since(self.last_refill).as_secs_f64();
         self.tokens = (self.tokens + elapsed * self.rate_bytes_per_sec).min(self.capacity);
         self.last_refill = now;
@@ -114,7 +114,7 @@ impl<S: AsyncRead> AsyncRead for ThrottledStream<S> {
         // Wait for tokens if we're in debt from a previous read
         let wait = self.bucket.wait_time();
         if wait > Duration::ZERO {
-            compio::time::sleep(wait).await;
+            netanvil_clock::sleep(wait).await;
         }
 
         // Read from inner stream at full speed
@@ -125,7 +125,7 @@ impl<S: AsyncRead> AsyncRead for ThrottledStream<S> {
             if *n > 0 {
                 let debt_sleep = self.bucket.consume(*n);
                 if debt_sleep > Duration::ZERO {
-                    compio::time::sleep(debt_sleep).await;
+                    netanvil_clock::sleep(debt_sleep).await;
                 }
             }
         }

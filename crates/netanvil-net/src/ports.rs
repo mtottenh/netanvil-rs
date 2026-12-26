@@ -30,6 +30,10 @@ fn is_recent(closed_at: u32, now: u32) -> bool {
 
 /// Wraps around after 49 days. A port that was closed that long ago is then
 /// avoided for no reason, which does no harm.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the ports are those of the process, and the kernel keeps their state in real time"
+)]
 fn now_ms() -> u32 {
     static START: OnceLock<Instant> = OnceLock::new();
     let start = START.get_or_init(Instant::now);

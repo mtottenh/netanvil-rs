@@ -8,6 +8,7 @@ description = "HTTP executor for load testing using compio and hyper"
 
 [dependencies]
 netanvil-types = { workspace = true }
+netanvil-clock = { workspace = true }
 netanvil-metrics = { workspace = true }
 netanvil-net = { workspace = true }
 netanvil-topology = { workspace = true }
@@ -31,6 +32,7 @@ socket2 = { version = "0.6", features = ["all"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+netanvil-clock = { workspace = true, features = ["sim"] }
 netanvil-test-servers = { workspace = true }
 compio = { workspace = true }
 io-uring = "0.7"
@@ -41,3 +43,7 @@ tokio-rustls = "0.26"
 rustls-pemfile = "2"
 tempfile = "3"
 hyper-util = { version = "0.1", features = ["http1", "http2", "tokio", "server-auto"] }
+
+# Denied in the library, see clippy.toml. Tests may use the real clock.
+[lints.clippy]
+disallowed_methods = "allow"

@@ -20,7 +20,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::ProtocolVersion;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::server::TlsStream;
 
 use crate::limits::Limits;
@@ -69,7 +69,7 @@ pub fn connection<T>(tls: &rustls::ConnectionCommon<T>) -> Result<[u8; 32], rust
 
 /// Serve a connection on which somebody logs in.
 pub(crate) async fn converse(
-    stream: TlsStream<TcpStream>,
+    stream: TlsStream<impl AsyncRead + AsyncWrite + Unpin>,
     client: SocketAddr,
     door: &dyn Door,
     limits: &Limits,

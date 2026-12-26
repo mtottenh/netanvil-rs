@@ -38,7 +38,7 @@ use netanvil_core::engine::SETUP_TIMEOUT;
 use netanvil_distributed::client::MAX_ANSWER_BYTES;
 use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_TIMEOUT};
 use netanvil_distributed::{TestInfo, TestQueue, LOOK_AGAIN};
-use netanvil_login::{roles, Entrance, Issuer};
+use netanvil_login::{roles, Entrance, Issuer, Leader};
 use netanvil_proto::cluster::{
     lease_for, MAX_CA_NAME_BYTES, MAX_HEARTBEAT, MAX_LEADERS, MAX_WORD_BYTES,
 };
@@ -1838,8 +1838,21 @@ fn limits_of_services() -> Vec<Place> {
         HealthPort::TIMEOUT.as_secs(),
         HealthPort::MAX_HEAD_BYTES / 1024
     );
-    let kept = Service::KEPT_CONNECTIONS_PER_CERTIFICATE;
     let stuck = Service::STUCK.as_secs();
+    let (in_line, at_once) = (Service::WAITING_CONNECTIONS, Service::ACCEPTED_AT_ONCE);
+    places.push((
+        architecture,
+        paragraph_with(architecture, "connections wait until they are accepted"),
+        vec![
+            format!("At most {in_line} connections wait"),
+            format!("accepts {at_once} connections"),
+            format!("waits for {} steps", in_line / at_once),
+        ],
+    ));
+    let (known, kept) = (
+        Service::KNOWN_CLIENTS,
+        Service::KEPT_CONNECTIONS_PER_CERTIFICATE,
+    );
     places.extend(
         [
             (
@@ -1851,6 +1864,10 @@ fn limits_of_services() -> Vec<Place> {
                 format!("for up to {for_body} seconds"),
             ),
             ("**Health.**", probes),
+            (
+                "The service remembers",
+                format!("remembers {known} addresses, for each certificate the last {kept}."),
+            ),
             (
                 "With one certificate, somebody keeps",
                 format!("at most {kept} connections"),
@@ -2343,6 +2360,24 @@ fn limits_of_logins() -> Vec<Place> {
                 format!("and {} seconds for all", Service::LOGIN_TIMEOUT.as_secs()),
                 format!("has {} seconds for each", Issuer::PATIENCE.as_secs()),
             ],
+        ),
+        (
+            architecture,
+            paragraph_with(architecture, "`login` opens"),
+            vec![
+                format!("one every {} ms ", Leader::PAUSE.as_millis()),
+                format!("for {} seconds at most", Leader::PATIENCE.as_secs()),
+            ],
+        ),
+        (
+            login,
+            paragraph(login, "If the leader does not answer"),
+            vec![format!("others for {} seconds", Leader::PATIENCE.as_secs())],
+        ),
+        (
+            daemon,
+            paragraph(daemon, "Strangers with thousands of addresses"),
+            vec![format!("itself for {} seconds", Leader::PATIENCE.as_secs())],
         ),
         (
             architecture,

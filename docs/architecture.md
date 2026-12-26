@@ -1624,7 +1624,7 @@ the service only sees its certificate, and all its users can do the same.
 | What | Limit |
 |------|-------|
 | Connections of clients that have proven who they are, per service | 256, and 64 from one address other than loopback. Beyond that, another one makes room for the new one as described below, or the new client gets status 503. A certificate that is accepted counts from the end of the handshake |
-| Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, a random one of them has to make room for the new one |
+| Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, one of them has to make room for the new one, as described below |
 | Head of a request | 16 KiB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
 | Other certificates that come with that of a client or a service | 3: those of the CAs between it and the one in `ca.crt`, and maybe that itself. Nobody needs more, and looking at them takes time |
@@ -1632,15 +1632,63 @@ the service only sees its certificate, and all its users can do the same.
 | Logging in | One message of 16 KiB for each connection, and 120 seconds for all of it, in which somebody may have to type a passphrase. A method has 10 seconds for each message |
 | Logins that need another message | 100, and 4 from one address. For a new one, the oldest from the same address has to make room, or else a random one. Each ends after 15 minutes |
 
-So connections that somebody opens and leaves open keep nobody out. Opening new ones
-all the time still can, if it is fast enough: with *n* places, *r* new connections per
-second and a client that needs the time *t* to prove who it is, that client gets
-through with a probability of about e^(-r·t/n). A TLS handshake takes several round
-trips. With 4096 places and *t* = 100 ms, that is 98% at 1000 connections per second,
-30% at 50,000. A client behind the same address as the attacker has only a quarter of
-the places. Connections that are already proven stay open. There is no limit for loopback
-addresses, so everybody who comes through a proxy or a tunnel on the same machine shares all
-places with everybody else there. Such a proxy needs a limit for each of its own clients.
+If a new connection needs the place of one that is not proven, that is taken from the kind
+which has the most connections (there are six kinds, see below), and there from the older one
+of two random ones. Connections that are already proven stay open.
+
+So connections that somebody opens and leaves open keep nobody out, and whoever is in the
+middle of a handshake or a login does not have to go for those who have only just come.
+Opening new ones all the time still can keep others out, if it is fast enough: with *n*
+places, *r* others per second that get as far as a client, and the time *t* that it needs for
+its next step, it loses its place with a probability of about tanh²(r·t/n). With 4096 places
+and *t* = 100 ms, that is 0.1% at 1000 connections per second, 6% at 10,000, 71% at 50,000. A
+client behind the same address as the attacker has only a quarter of the places. There is no
+limit for loopback addresses, so everybody who comes through a proxy or a tunnel on the same
+machine shares all places with everybody else there. Such a proxy needs a limit for each of
+its own clients.
+
+As long as nobody has proven who is at the other end, a connection takes turns with the
+others. A TLS handshake keeps the thread that answers everybody busy for up to a few
+milliseconds, in two steps, and thousands can begin at the same moment. (Most of the first
+step is the key exchange with P-384. It takes several times as long as with X25519, but
+the TLS library prefers it as part of the transition to post-quantum cryptography, and
+this is left as it is.) So the service does one step of one of them, then it looks at the
+network and answers whoever has proven who that is, and only then comes the next step. For
+whoever logs in that goes on until the end of the login, but nobody keeps a turn while a
+method looks at a proof.
+
+Three kinds of connections have a turn one after the other: the new ones, those in the
+middle of a handshake, and at a leader daemon those on which somebody logs in. The latter two
+have three turns for each one of a new connection, because each of these leads to further
+steps, and be it only that its client hangs up. So the service finishes what it has begun
+before it begins with more. Each of these kinds is there twice, once for the addresses from
+which somebody has proven before who that is, and once for all others. So a leader that has
+lost its connection is back after a few steps, and everybody else waits for new clients only
+once, whatever their number and that of their addresses.
+
+Of the same kind, the client is next whose open connections have had the fewest turns, and
+then the newest connection. So thousands of connections from one address, or from some
+hundred, do not hold up a client from another one. But with IPv6, where all addresses in the
+same /64 count as one client, everybody with a /48 has 65,536 of them, and then each
+connection can come from a new one. If the service has no time for all, it serves as many as
+it can, and these at once. In the order in which they have come, all of them would give up
+before it is their turn. All that have come since a new one last had a turn count as equally
+new, and one of them is next at random. So each has the same chance, and nobody gets ahead by
+sending its first message at the right moment. The others are closed when they have to make
+room, so a client gets on faster with another connection than by waiting for the first one.
+`login` opens one every 250 ms until one of them is through its handshake, for 10 seconds at
+most. Whoever comes from a known address hardly notices any of this.
+
+The service remembers 1024 addresses, for each certificate the last 32. If there are more,
+the one goes from which nobody has proven anything for the longest time, and a service that
+starts knows none. To be known gives no rights, only an earlier turn, and there are two cases
+in which it does not help. Whoever shares the address of a leader, for example behind the same
+proxy, cannot be told apart from it before the end of a handshake. And a leader that comes
+back with a new address is as unknown as everybody else. In a flood from the same address, or
+from thousands of others, its connection then has the same chance as all new ones, which is
+the share of them for which the service has time. It tries that several times before its lease
+ends. On the machine on which this was measured, one in twenty of such leaders did not get
+through in time with 1,500 new connections per second, and a third of them with 5,000.
 
 With one certificate, somebody keeps at most 32 connections when others need a place.
 A client that has proven who it is and finds none, or none for its address, takes that
@@ -1663,16 +1711,24 @@ them than from each of these addresses. Only revoking the certificate ends that.
 daemon, all certificates of one user count as a single one here, because everybody can log in
 as often as they want.
 
-At most 128 connections wait until they are accepted. More would let more clients in
-during a flood, but later: each would wait for as long as the service needs for all
-those before it, which can be several seconds, while a leader gives an agent one
-second to answer. If the leader had to connect again, it would lose the agent.
+At most 1024 connections wait until they are accepted, or fewer if the system does not
+allow that many (`net.core.somaxconn`). If there are more, the system ignores some, and
+their clients try again after a second, which is as long as a leader waits for the answer
+of an agent. The service accepts 64 connections, then the others go on, so the last one in
+the queue waits for 16 steps of handshakes at most. Nobody goes before others in that queue,
+so if new connections come faster than the service can accept them, a leader that has lost
+its connection gets in as rarely as everybody else. On the machine on which this was
+measured, that was not the case with 10,000 new connections per second, but with 20,000.
 
 An unproven connection costs about 5 KB. With an unfinished TLS handshake it costs up to
 70 KB, so all of them together add up to about 280 MB. Nothing is kept of a request
 without TLS: the client is told at once that it needs it.
+
 Whoever can send that much can also occupy the CPU or the network of the machine, so
-a service that strangers can reach needs a firewall.
+a service that strangers can reach needs a firewall. That of an agent should let nobody
+through but its leaders and whatever reads its metrics, and that of a leader daemon only the
+networks of its users. A limit for the new connections of each address helps against a
+single sender, but not against many.
 
 ### Limits for large tests
 

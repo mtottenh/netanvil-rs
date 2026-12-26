@@ -97,6 +97,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::marker::PhantomData;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::{pin, Pin};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -119,8 +120,9 @@ pub const DEFAULT_LIMIT: Duration = Duration::from_secs(3600);
 /// instead of waiting for it, which would never end.
 pub const DEFAULT_TURNS: u32 = 1_000_000;
 
-/// Turns to take before the event loops look for finished I/O again.
-const TASKS_PER_LOOK: u32 = 64;
+/// Turns to take before the simulation looks for what it may not have seen:
+/// finished I/O, and tasks that were woken without it knowing.
+const TURNS_PER_LOOK: u32 = 64;
 
 static NEXT_SIM: AtomicU64 = AtomicU64::new(1);
 
@@ -138,8 +140,8 @@ thread_local! {
 type Key = (Instant, u64);
 
 enum Due {
-    /// A task waits for this instant.
-    Wake(Waker),
+    /// A task waits for this instant. Its actor has something to run then.
+    Wake(Waker, Option<Rc<Actor>>),
     /// The test wants this to happen.
     Event(Box<dyn FnOnce()>),
     /// The same, and again after every interval.
@@ -161,33 +163,80 @@ struct State {
     /// Whose turn it is. Nobody's at the root: in the code of the test, in an
     /// event, in a wait of the thread itself.
     current: RefCell<Option<Rc<Actor>>>,
-    /// The place of the actor that is asked first for the next turn.
+    /// The place of the actor that is looked at first for the next turn.
     next_turn: Cell<usize>,
+    /// How many actors are known to have something to run.
+    ready: Cell<usize>,
+    /// Counts what has run and may have woken a task without the simulation
+    /// seeing it: turns, events, the code of the test between its waits.
+    activity: Cell<u64>,
+    /// What the wakers of roots tell, from any thread, and how much of it has
+    /// been looked at.
+    wakes: Arc<Wakes>,
+    seen_wakes: Cell<u64>,
+    /// Nobody computes after this instant.
+    busy_until: Cell<Instant>,
+    /// How often an event loop was asked whether it has something to run.
+    asked: Cell<u64>,
     /// Turns since the clock has moved, their limit, and who had the last one.
     turns: Cell<u32>,
     most_turns: Cell<u32>,
     last_name: RefCell<Option<Rc<str>>>,
 }
 
-/// What would be a thread: an event loop with its tasks.
+/// What would be a thread.
 struct Actor {
     name: Rc<str>,
-    /// Gone when the actor has ended.
-    runtime: RefCell<Option<Runtime>>,
-    /// Whether its event loop is asked for finished I/O.
-    io: bool,
+    kind: Kind,
     /// It computes until then: its own clock is there already, and it gets no
     /// turn before the clock of the simulation is.
     busy_until: Cell<Instant>,
-    marker: Rc<Marker>,
-    marker_task: RefCell<Option<compio::runtime::JoinHandle<()>>>,
-    /// Looks whether the root task has ended. If so, returns what tells its
-    /// outcome to whoever started the actor.
-    root: RefCell<Option<Root>>,
+    /// It is known to have something to run.
+    ready: Cell<bool>,
+    /// Set by the waker of its root, from any thread.
+    woken: Arc<AtomicBool>,
+    /// What [`State::activity`] was when its event loop was last seen with
+    /// nothing to run. Nothing that the simulation does not see can have
+    /// woken a task of it while that is still the count.
+    idle_at: Cell<u64>,
+    /// It is in the middle of a turn. Set while it computes with others going
+    /// on, and it cannot have a second turn within the first.
+    running: Cell<bool>,
+    ended: Cell<bool>,
     life: Arc<Life>,
 }
 
-type Root = Box<dyn FnMut() -> Option<Box<dyn FnOnce()>>>;
+/// An event loop that was never seen with nothing to run.
+const NEVER: u64 = u64::MAX;
+
+enum Kind {
+    /// A loop that owns its thread: one future, and no event loop. Gone while
+    /// it is polled, and when the actor has ended.
+    Owned(RefCell<Option<Owned>>),
+    /// An event loop with its tasks.
+    Loop(EventLoop),
+}
+
+struct Owned {
+    /// Polls the future. When that has ended, returns what tells its outcome
+    /// to whoever started the actor.
+    poll: Box<dyn FnMut(&mut Context<'_>) -> Option<Told>>,
+    waker: Waker,
+}
+
+struct EventLoop {
+    /// Gone when the actor has ended.
+    runtime: RefCell<Option<Runtime>>,
+    /// Whether it is asked for finished I/O.
+    io: bool,
+    marker: Rc<Marker>,
+    /// Looks whether the root task has ended. If so, returns what tells its
+    /// outcome to whoever started the actor.
+    root: RefCell<Option<Box<dyn FnMut() -> Option<Told>>>>,
+}
+
+/// Tells whoever started an actor how it ended.
+type Told = Box<dyn FnOnce()>;
 
 /// What the handle of an actor sees of it, from any thread.
 struct Life {
@@ -223,19 +272,59 @@ fn expect_current() -> Rc<State> {
 /// The turn of an actor, until this is dropped.
 struct Turn<'a> {
     state: &'a State,
+    actor: &'a Actor,
     before: Option<Rc<Actor>>,
 }
 
 impl<'a> Turn<'a> {
-    fn of(state: &'a State, actor: &Rc<Actor>) -> Self {
+    fn of(state: &'a State, actor: &'a Rc<Actor>) -> Self {
+        actor.running.set(true);
         let before = state.current.replace(Some(actor.clone()));
-        Self { state, before }
+        Self {
+            state,
+            actor,
+            before,
+        }
     }
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
+        self.actor.running.set(false);
         self.state.current.replace(self.before.take());
+    }
+}
+
+/// Nobody's turn, in the middle of the turn of an actor, until this is
+/// dropped.
+struct AtRoot<'a> {
+    state: &'a State,
+    actor: Option<Rc<Actor>>,
+}
+
+impl<'a> AtRoot<'a> {
+    fn new(state: &'a State) -> Self {
+        let actor = state.current.replace(None);
+        Self { state, actor }
+    }
+}
+
+impl Drop for AtRoot<'_> {
+    fn drop(&mut self) {
+        self.state.current.replace(self.actor.take());
+    }
+}
+
+impl Actor {
+    fn event_loop(&self) -> Option<&EventLoop> {
+        match &self.kind {
+            Kind::Loop(event_loop) => Some(event_loop),
+            Kind::Owned(_) => None,
+        }
+    }
+
+    fn has_io(&self) -> bool {
+        self.event_loop().is_some_and(|event_loop| event_loop.io)
     }
 }
 
@@ -315,13 +404,11 @@ impl State {
         let forever = self.started + self.limit.get() + Duration::from_secs(1);
         let until = from.checked_add(duration).unwrap_or(forever).max(from);
         actor.busy_until.set(until);
+        self.busy_until.set(self.busy_until.get().max(until));
         if self.actors.borrow().len() == 1 {
             // What happens is nobody's turn, and if it waits, this actor gets
             // none: it computes.
-            let _turn = Turn {
-                state: self,
-                before: self.current.replace(None),
-            };
+            let _root = AtRoot::new(self);
             while self.step(Some(until)) {}
             self.set(until);
         }
@@ -336,9 +423,37 @@ impl State {
     /// When the first of the actors that compute is free again.
     fn next_free(&self) -> Option<Instant> {
         let now = self.now.get();
+        if self.busy_until.get() <= now {
+            return None;
+        }
         let actors = self.actors.borrow();
         let busy = actors.iter().map(|actor| actor.busy_until.get());
         busy.filter(|until| *until > now).min()
+    }
+
+    /// Something has run that may have woken tasks of any event loop.
+    fn something_ran(&self) {
+        self.activity.set(self.activity.get() + 1);
+    }
+
+    fn set_ready(&self, actor: &Actor, ready: bool) {
+        if actor.ready.replace(ready) != ready {
+            let count = self.ready.get();
+            self.ready.set(if ready { count + 1 } else { count - 1 });
+        }
+    }
+
+    /// Take in what the wakers of roots have told since the last look.
+    fn see_wakes(&self) {
+        let count = self.wakes.count.load(Ordering::Acquire);
+        if self.seen_wakes.replace(count) == count {
+            return;
+        }
+        for actor in self.actors.borrow().iter() {
+            if actor.woken.swap(false, Ordering::AcqRel) {
+                self.set_ready(actor, true);
+            }
+        }
     }
 
     /// Move the clock to the next thing that is due until `end`, and let it
@@ -367,33 +482,33 @@ impl State {
         self.set(at);
         // Nothing is borrowed here: what happens may schedule, and may wait.
         match due {
-            Due::Wake(waker) => waker.wake(),
+            Due::Wake(waker, actor) => {
+                waker.wake();
+                if let Some(actor) = actor.filter(|actor| !actor.ended.get()) {
+                    self.set_ready(&actor, true);
+                }
+            }
             Due::Event(event) => event(),
             Due::Repeat(interval, mut event) => {
                 event();
                 self.schedule(at + interval, Due::Repeat(interval, event));
             }
         }
+        // A waker is somebody's code as well.
+        self.something_ran();
         true
     }
 
-    fn add_actor(&self, name: &str, io: bool) -> Rc<Actor> {
-        let runtime = Runtime::builder()
-            // One task for each call of `run`, so that actors take turns and a
-            // turn tells whether a task was waiting.
-            .event_interval(1)
-            .build()
-            .expect("cannot create runtime");
-        let marker = Rc::new(Marker::default());
-        let marker_task = runtime.spawn(MarkerTask(marker.clone()));
+    fn add_actor(&self, name: &str, kind: Kind) -> Rc<Actor> {
         let actor = Rc::new(Actor {
             name: name.into(),
-            runtime: RefCell::new(Some(runtime)),
-            io,
+            kind,
             busy_until: Cell::new(self.now.get()),
-            marker,
-            marker_task: RefCell::new(Some(marker_task)),
-            root: RefCell::new(None),
+            ready: Cell::new(false),
+            woken: Arc::default(),
+            idle_at: Cell::new(NEVER),
+            running: Cell::new(false),
+            ended: Cell::new(false),
             life: Arc::new(Life {
                 sim: self.id,
                 state: AtomicU8::new(RUNNING),
@@ -406,14 +521,24 @@ impl State {
     /// The actor has ended: its tasks end with its event loop, as those of a
     /// thread.
     fn end_actor(&self, actor: &Rc<Actor>, how: u8) {
+        if actor.ended.replace(true) {
+            return;
+        }
+        self.set_ready(actor, false);
         self.actors
             .borrow_mut()
             .retain(|other| !Rc::ptr_eq(other, actor));
-        actor.root.borrow_mut().take();
-        drop(actor.marker_task.borrow_mut().take());
-        let runtime = actor.runtime.borrow_mut().take();
         // What the tasks own is dropped here, and may look at the clock.
-        drop(runtime);
+        match &actor.kind {
+            Kind::Owned(root) => drop(root.borrow_mut().take()),
+            Kind::Loop(event_loop) => {
+                drop(event_loop.root.borrow_mut().take());
+                drop(event_loop.marker.task.borrow_mut().take());
+                let runtime = event_loop.runtime.borrow_mut().take();
+                drop(runtime);
+            }
+        }
+        self.something_ran();
         let _ =
             actor
                 .life
@@ -421,52 +546,120 @@ impl State {
                 .compare_exchange(RUNNING, how, Ordering::AcqRel, Ordering::Acquire);
     }
 
-    /// Let the actor run one task. Whether it had one, or has more.
-    fn turn(&self, actor: &Rc<Actor>) -> bool {
-        let Some(runtime) = actor.runtime.borrow().clone() else {
-            return false;
+    /// Let the actor run one task. With `ask`, it is not known to have one: find
+    /// that out. Whether it had one, or has more.
+    fn turn(&self, actor: &Rc<Actor>, ask: bool) -> bool {
+        self.set_ready(actor, false);
+        let (ran, more, ended) = match &actor.kind {
+            Kind::Owned(root) => {
+                let Some(mut owned) = root.borrow_mut().take() else {
+                    return false;
+                };
+                let ended = {
+                    let _turn = Turn::of(self, actor);
+                    (owned.poll)(&mut Context::from_waker(&owned.waker))
+                };
+                if ended.is_none() && !actor.ended.get() {
+                    *root.borrow_mut() = Some(owned);
+                }
+                (true, false, ended)
+            }
+            Kind::Loop(event_loop) => {
+                let Some(runtime) = event_loop.runtime.borrow().clone() else {
+                    return false;
+                };
+                let marker = &event_loop.marker;
+                if ask {
+                    marker.queue(&runtime);
+                }
+                marker.had_turn.set(false);
+                let more = {
+                    let _turn = Turn::of(self, actor);
+                    runtime.enter(|| runtime.run())
+                };
+                drop(runtime);
+                // Without the marker in its queue, nothing tells whether there
+                // was a task: there was one as far as anybody knows.
+                let ran = !marker.had_turn.get();
+                let ended = match &mut *event_loop.root.borrow_mut() {
+                    Some(root) if ran => root(),
+                    _ => None,
+                };
+                (ran, more, ended)
+            }
         };
-        // Behind everything that is waiting for a turn.
-        if let Some(waker) = actor.marker.waker.borrow_mut().take() {
-            waker.wake();
-        }
-        actor.marker.had_turn.set(false);
-        let more = {
-            let _turn = Turn::of(self, actor);
-            runtime.enter(|| runtime.run())
-        };
-        drop(runtime);
-        let ran = !actor.marker.had_turn.get();
         if ran {
             *self.last_name.borrow_mut() = Some(actor.name.clone());
+            self.something_ran();
         }
-        let ended = actor.root.borrow_mut().as_mut().and_then(|root| root());
         if let Some(tell) = ended {
             self.end_actor(actor, ENDED);
             tell();
             return true;
         }
+        if more {
+            self.set_ready(actor, true);
+        } else {
+            // Its queue is empty, and nothing has run since.
+            actor.idle_at.set(self.activity.get());
+        }
         ran || more
     }
 
-    /// The turn of the next actor that has a task to run and does not compute.
-    /// False if there is none.
-    fn turn_next(&self) -> bool {
-        let count = self.actors.borrow().len();
+    /// Whether the actor can have a turn now: it does not compute, and is not
+    /// in the middle of one.
+    fn can_run(&self, actor: &Actor) -> bool {
+        !actor.running.get() && actor.busy_until.get() <= self.now.get()
+    }
+
+    /// The first actor from the place whose turn it is that can run and is
+    /// `wanted`, with its place.
+    fn next_actor(&self, wanted: impl Fn(&Actor) -> bool) -> Option<(usize, Rc<Actor>)> {
+        let actors = self.actors.borrow();
+        let count = actors.len();
         let first = self.next_turn.get();
-        for offset in 0..count {
-            let place = (first + offset) % count;
-            // Actors come and go during turns.
-            let Some(actor) = self.actors.borrow().get(place).cloned() else {
-                continue;
+        let mut places = (0..count).map(|offset| (first + offset) % count);
+        let place = places.find(|place| self.can_run(&actors[*place]) && wanted(&actors[*place]))?;
+        Some((place, actors[place].clone()))
+    }
+
+    fn turn_at(&self, place: usize, actor: &Rc<Actor>, ask: bool) -> bool {
+        let went = self.turn(actor, ask);
+        if went {
+            // The place of an actor that has ended is that of the next one.
+            let ended = actor.ended.get();
+            self.next_turn.set(if ended { place } else { place + 1 });
+        }
+        went
+    }
+
+    /// The turn of the next actor that is known to have something to run.
+    /// False if there is none.
+    fn turn_of_the_ready(&self) -> bool {
+        while self.ready.get() > 0 {
+            // Those that compute have to wait.
+            let Some((place, actor)) = self.next_actor(|actor| actor.ready.get()) else {
+                return false;
             };
-            if actor.busy_until.get() > self.now.get() {
-                continue;
+            // One that was woken for nothing has nothing to run after all.
+            if self.turn_at(place, &actor, false) {
+                return true;
             }
-            if self.turn(&actor) {
-                // The place of an actor that has ended is that of the next one.
-                let ended = actor.runtime.borrow().is_none();
-                self.next_turn.set(if ended { place } else { place + 1 });
+        }
+        false
+    }
+
+    /// Ask the event loops whose tasks may have been woken without the
+    /// simulation seeing it, in the order of the turns, until one has
+    /// something to run. False if none has.
+    fn ask_the_others(&self) -> bool {
+        let unseen = |actor: &Actor| {
+            let asked = actor.event_loop().is_some() && !actor.ready.get();
+            asked && actor.idle_at.get() != self.activity.get()
+        };
+        while let Some((place, actor)) = self.next_actor(unseen) {
+            self.asked.set(self.asked.get() + 1);
+            if self.turn_at(place, &actor, true) {
                 return true;
             }
         }
@@ -476,10 +669,18 @@ impl State {
     /// The event loops that do I/O.
     fn io_runtimes(&self) -> Vec<Runtime> {
         let actors = self.actors.borrow();
-        let with_io = actors.iter().filter(|actor| actor.io);
+        let with_io = actors.iter().filter_map(|actor| actor.event_loop());
         with_io
-            .filter_map(|actor| actor.runtime.borrow().clone())
+            .filter(|event_loop| event_loop.io)
+            .filter_map(|event_loop| event_loop.runtime.borrow().clone())
             .collect()
+    }
+
+    /// What the kernel has finished has woken tasks that nobody has seen.
+    fn io_was_looked_for(&self) {
+        for actor in self.actors.borrow().iter().filter(|actor| actor.has_io()) {
+            actor.idle_at.set(NEVER);
+        }
     }
 
     /// Look for finished I/O without waiting. False if no actor does any.
@@ -488,6 +689,7 @@ impl State {
         for runtime in &runtimes {
             runtime.poll_with(Some(Duration::ZERO));
         }
+        self.io_was_looked_for();
         !runtimes.is_empty()
     }
 
@@ -507,6 +709,9 @@ impl State {
                 }
             }
         }
+        // Another thread may have woken any task.
+        self.something_ran();
+        self.io_was_looked_for();
     }
 
     fn count_turn(&self) {
@@ -540,23 +745,33 @@ impl State {
             !self.in_turn(),
             "a task of a simulation cannot wait like the thread itself"
         );
+        // The code of the test has run since the last wait.
+        self.something_ran();
         let mut looked = false;
         let mut turns_since_look = 0;
         loop {
             let again = match check() {
                 Check::Done(found) => return Some(found),
-                Check::Again => true,
+                Check::Again => {
+                    self.something_ran();
+                    true
+                }
                 Check::Idle => false,
             };
-            if self.turn_next() || again {
+            self.see_wakes();
+            let went = if turns_since_look >= TURNS_PER_LOOK {
+                // Tasks that keep each other busy must not keep out I/O, nor
+                // those that were woken unseen.
+                turns_since_look = 0;
+                self.look_for_io();
+                self.ask_the_others() || self.turn_of_the_ready()
+            } else {
+                self.turn_of_the_ready() || self.ask_the_others()
+            };
+            if went || again {
                 self.count_turn();
                 looked = false;
                 turns_since_look += 1;
-                if turns_since_look >= TASKS_PER_LOOK {
-                    // Tasks that keep each other busy must not keep I/O out.
-                    turns_since_look = 0;
-                    self.look_for_io();
-                }
                 continue;
             }
             turns_since_look = 0;
@@ -616,6 +831,12 @@ impl Sim {
             actors: RefCell::default(),
             current: RefCell::new(None),
             next_turn: Cell::new(0),
+            ready: Cell::new(0),
+            activity: Cell::new(0),
+            wakes: Arc::default(),
+            seen_wakes: Cell::new(0),
+            busy_until: Cell::new(started),
+            asked: Cell::new(0),
             turns: Cell::new(0),
             most_turns: Cell::new(DEFAULT_TURNS),
             last_name: RefCell::new(None),
@@ -721,12 +942,12 @@ impl Sim {
             !state.in_turn(),
             "an event loop cannot be started in a task of a simulation"
         );
-        let actor = state.add_actor("block_on", true);
+        let runtime = new_event_loop(true);
+        let actor = state.add_actor("block_on", Kind::Loop(EventLoop::new(&runtime, true)));
         let _end = EndActor {
             state,
             actor: &actor,
         };
-        let runtime = actor.runtime.borrow().clone().expect("just started");
         let main = Arc::new(MainWaker {
             woken: AtomicBool::new(true),
             thread: std::thread::current().id(),
@@ -736,13 +957,17 @@ impl Sim {
         let mut cx = Context::from_waker(&waker);
         let mut future = pin!(future);
         let output = state.run_world(None, || {
-            let computes = actor.busy_until.get() > state.now.get();
-            if computes || !main.woken.swap(false, Ordering::AcqRel) {
+            if !state.can_run(&actor) || !main.woken.swap(false, Ordering::AcqRel) {
                 return Check::Idle;
             }
             *state.last_name.borrow_mut() = Some(actor.name.clone());
-            let _turn = Turn::of(state, &actor);
-            match runtime.enter(|| future.as_mut().poll(&mut cx)) {
+            let polled = {
+                let _turn = Turn::of(state, &actor);
+                runtime.enter(|| future.as_mut().poll(&mut cx))
+            };
+            // What it has spawned or woken in its event loop is there to run.
+            state.set_ready(&actor, true);
+            match polled {
                 Poll::Ready(output) => Check::Done(output),
                 // It may have started I/O that is finished already, and has to
                 // be looked for before the clock moves.
@@ -898,7 +1123,7 @@ pub(crate) fn now() -> Option<Instant> {
 /// have are not.
 pub(crate) fn event_loop_has_io() -> bool {
     match current() {
-        Some(state) => state.current.borrow().as_ref().is_none_or(|actor| actor.io),
+        Some(state) => (state.current.borrow().as_ref()).is_none_or(|actor| actor.has_io()),
         None => true,
     }
 }
@@ -1007,10 +1232,42 @@ pub(crate) fn recv_either<A, B>(
     Some(state.run_world(Some(deadline), look_at_both))
 }
 
-/// Start an actor on the simulation of this thread: `main` makes the future
-/// that is its root task, and `exited` is told how that ended, after the tasks
-/// of the actor are gone.
-pub(crate) fn spawn_actor<F, Fut, X>(name: &str, main: F, exited: X) -> ActorHandle
+/// An event loop for an actor: one task for each call of `run`, so that actors
+/// take turns.
+fn new_event_loop(io: bool) -> Runtime {
+    let mut proactor = compio::driver::ProactorBuilder::new();
+    if !io {
+        // Nobody would see what a thread of the pool has done. compio panics
+        // if a task wants one.
+        proactor.thread_pool_limit(0);
+    }
+    let mut builder = Runtime::builder();
+    builder.with_proactor(proactor).event_interval(1);
+    builder.build().expect("cannot create runtime")
+}
+
+impl EventLoop {
+    fn new(runtime: &Runtime, io: bool) -> Self {
+        Self {
+            runtime: RefCell::new(Some(runtime.clone())),
+            io,
+            marker: Rc::default(),
+            root: RefCell::new(None),
+        }
+    }
+}
+
+/// Start an actor on the simulation of this thread: `main` makes its future,
+/// and `exited` is told how that ended, after the tasks of the actor are gone.
+///
+/// With an event loop, the future is its root task. Without, it is all there
+/// is, as for a loop that owns its thread.
+pub(crate) fn spawn_actor<F, Fut, X>(
+    name: &str,
+    has_event_loop: bool,
+    main: F,
+    exited: X,
+) -> ActorHandle
 where
     F: FnOnce() -> Fut + 'static,
     Fut: Future + 'static,
@@ -1018,23 +1275,69 @@ where
     X: FnOnce(std::thread::Result<Fut::Output>) + 'static,
 {
     let state = expect_current();
-    let actor = state.add_actor(name, false);
-    let runtime = actor.runtime.borrow().clone().expect("just started");
-    // compio catches what the task panics with.
-    let mut task = Some(runtime.spawn(async move { main().await }));
     let mut exited = Some(exited);
-    *actor.root.borrow_mut() = Some(Box::new(move || {
-        if !task.as_ref()?.is_finished() {
-            return None;
-        }
-        let mut finished = task.take()?;
-        let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(outcome) = Pin::new(&mut finished).poll(&mut cx) else {
-            unreachable!("a finished task has its output");
-        };
+    let mut tell = move |outcome| -> Option<Told> {
         let exited = exited.take()?;
-        Some(Box::new(move || exited(outcome)) as Box<dyn FnOnce()>)
-    }));
+        Some(Box::new(move || exited(outcome)))
+    };
+    let actor = if has_event_loop {
+        let runtime = new_event_loop(false);
+        let actor = state.add_actor(name, Kind::Loop(EventLoop::new(&runtime, false)));
+        let root = Root {
+            future: Box::pin(async move { main().await }),
+            teller: Teller::of(&state, &actor),
+            wakers: None,
+        };
+        // compio catches what the task panics with.
+        let mut task = Some(runtime.spawn(root));
+        let ended = move || {
+            if !task.as_ref()?.is_finished() {
+                return None;
+            }
+            let mut finished = task.take()?;
+            let mut cx = Context::from_waker(Waker::noop());
+            let Poll::Ready(outcome) = Pin::new(&mut finished).poll(&mut cx) else {
+                unreachable!("a finished task has its output");
+            };
+            tell(outcome)
+        };
+        let event_loop = actor.event_loop().expect("just made");
+        *event_loop.root.borrow_mut() = Some(Box::new(ended));
+        actor
+    } else {
+        let actor = state.add_actor(name, Kind::Owned(RefCell::new(None)));
+        let mut main = Some(main);
+        let mut future = None;
+        let poll = move |cx: &mut Context<'_>| {
+            // `main` runs in the first turn, as on the thread that it would have.
+            let polled = catch_unwind(AssertUnwindSafe(|| {
+                let future = match &mut future {
+                    Some(future) => future,
+                    None => future.insert(Box::pin(main.take()?())),
+                };
+                Some(future.as_mut().poll(cx))
+            }));
+            let outcome = match polled {
+                Ok(Some(Poll::Pending)) => return None,
+                Ok(Some(Poll::Ready(output))) => Ok(output),
+                Ok(None) => return None,
+                Err(panic) => Err(panic),
+            };
+            future = None;
+            tell(outcome)
+        };
+        let waker = Waker::from(Arc::new(Teller::of(&state, &actor)));
+        let Kind::Owned(root) = &actor.kind else {
+            unreachable!("just made");
+        };
+        *root.borrow_mut() = Some(Owned {
+            poll: Box::new(poll),
+            waker,
+        });
+        actor
+    };
+    // Its future has not been polled yet.
+    state.set_ready(&actor, true);
     ActorHandle {
         life: actor.life.clone(),
     }
@@ -1115,8 +1418,9 @@ impl Future for Sleep {
             let mut due = this.state.due.borrow_mut();
             match due.get_mut(&key) {
                 // Woken by something else: the task may have moved.
-                Some(Due::Wake(waker)) => {
+                Some(Due::Wake(waker, actor)) => {
                     waker.clone_from(cx.waker());
+                    actor.clone_from(&this.state.current.borrow());
                     true
                 }
                 _ => false,
@@ -1131,7 +1435,8 @@ impl Future for Sleep {
         if was_woken || (!this.behind_others && this.until <= this.state.now.get()) {
             return Poll::Ready(());
         }
-        let wake = Due::Wake(cx.waker().clone());
+        let actor = this.state.current.borrow().clone();
+        let wake = Due::Wake(cx.waker().clone(), actor);
         this.key = Some(this.state.schedule(this.until, wake));
         Poll::Pending
     }
@@ -1166,13 +1471,117 @@ impl Wake for MainWaker {
     }
 }
 
+/// What the wakers of roots tell the simulation, from any thread.
+#[derive(Default)]
+struct Wakes {
+    /// How many times a root was woken.
+    count: AtomicU64,
+}
+
+/// Tells the simulation that the root of an actor was woken: the actor has
+/// something to run. The waker of a loop that owns its thread.
+struct Teller {
+    woken: Arc<AtomicBool>,
+    wakes: Arc<Wakes>,
+}
+
+impl Teller {
+    fn of(state: &State, actor: &Actor) -> Self {
+        Self {
+            woken: actor.woken.clone(),
+            wakes: state.wakes.clone(),
+        }
+    }
+
+    fn tell(&self) {
+        self.woken.store(true, Ordering::Release);
+        self.wakes.count.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl Wake for Teller {
+    fn wake(self: Arc<Self>) {
+        self.tell();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.tell();
+    }
+}
+
+/// The waker of the root task of an event loop: schedules the task there, and
+/// tells the simulation.
+struct RootWaker {
+    task: Waker,
+    teller: Teller,
+}
+
+impl Wake for RootWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.task.wake_by_ref();
+        self.teller.tell();
+    }
+}
+
+/// The root task of an event loop, polled with a [`RootWaker`].
+struct Root<T> {
+    future: Pin<Box<dyn Future<Output = T>>>,
+    teller: Teller,
+    /// The waker of the task, and the one that was made of it.
+    wakers: Option<(Waker, Waker)>,
+}
+
+impl<T> Future for Root<T> {
+    type Output = T;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        let this = &mut *self;
+        let (_, waker) = match &mut this.wakers {
+            // A task keeps its waker.
+            Some(wakers) if wakers.0.will_wake(cx.waker()) => wakers,
+            wakers => {
+                let ours = Arc::new(RootWaker {
+                    task: cx.waker().clone(),
+                    teller: Teller {
+                        woken: this.teller.woken.clone(),
+                        wakes: this.teller.wakes.clone(),
+                    },
+                });
+                wakers.insert((cx.waker().clone(), Waker::from(ours)))
+            }
+        };
+        this.future.as_mut().poll(&mut Context::from_waker(waker))
+    }
+}
+
 /// A task that tells whether it has had its turn. Tasks run in the order in
 /// which they were woken, so if it is the next one to run after being woken, no
 /// other task was waiting.
 #[derive(Default)]
 struct Marker {
     had_turn: Cell<bool>,
+    /// There while the task waits to be woken.
     waker: RefCell<Option<Waker>>,
+    /// The task, once it was needed.
+    task: RefCell<Option<compio::runtime::JoinHandle<()>>>,
+}
+
+impl Marker {
+    /// Put the task behind everything that is waiting for a turn, unless it is
+    /// in the queue already.
+    fn queue(self: &Rc<Self>, runtime: &Runtime) {
+        if let Some(waker) = self.waker.borrow_mut().take() {
+            return waker.wake();
+        }
+        let mut task = self.task.borrow_mut();
+        if task.is_none() {
+            *task = Some(runtime.spawn(MarkerTask(self.clone())));
+        }
+    }
 }
 
 struct MarkerTask(Rc<Marker>);
@@ -1769,8 +2178,8 @@ mod tests {
         }
     }
 
-    /// Start an actor. If it panics, so does the wait of the test during which
-    /// it does.
+    /// Start an actor for a loop that owns its thread. If it panics, so does
+    /// the wait of the test during which it does.
     fn actor<Fut>(name: &str, main: impl FnOnce() -> Fut + Send + 'static) -> thread::JoinHandle
     where
         Fut: Future<Output = ()> + 'static,
@@ -1781,6 +2190,25 @@ mod tests {
             }
         };
         thread::spawn_owned(name.into(), main, exited).unwrap()
+    }
+
+    /// A thread would build its event loop itself. An actor has that of the
+    /// simulation.
+    fn no_runtime() -> std::io::Result<compio::runtime::Runtime> {
+        panic!("the simulation has the event loop")
+    }
+
+    /// Start an actor with an event loop. If it panics, so does the wait of the
+    /// test during which it does.
+    fn event_loop<Fut>(name: &str, main: impl FnOnce() -> Fut + Send + 'static) -> thread::JoinHandle
+    where
+        Fut: Future<Output = ()> + 'static,
+    {
+        let exited = |outcome: thread::Outcome<std::io::Result<()>>| match outcome {
+            Ok(built) => built.unwrap(),
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        thread::spawn_event_loop(name.into(), no_runtime, main, exited).unwrap()
     }
 
     /// Let the other tasks of the event loop run, without waiting for anything.
@@ -1836,9 +2264,7 @@ mod tests {
         let ends = |name: &'static str, done: flume::Sender<_>| {
             thread::spawn_event_loop(
                 name.into(),
-                || -> std::io::Result<compio::runtime::Runtime> {
-                    panic!("the simulation has the event loop")
-                },
+                no_runtime,
                 || async {
                     let tasks: Vec<_> = (1..=3)
                         .map(|n| {
@@ -1946,7 +2372,7 @@ mod tests {
         let log = Shared::default();
         let (tx, rx) = flume::unbounded();
         let busy = log.clone();
-        actor("busy", move || async move {
+        event_loop("busy", move || async move {
             sleep(SECOND).await;
             let before = crate::now();
             // It computes for three seconds.
@@ -2097,8 +2523,9 @@ mod tests {
         let dropped = Arc::new(AtomicBool::new(false));
         let guard = OnDrop(dropped.clone());
         let (done, outcome) = flume::unbounded();
-        let fails = thread::spawn_owned(
+        let fails = thread::spawn_event_loop(
             "fails".into(),
+            no_runtime,
             move || async move {
                 compio::runtime::spawn(async move {
                     let _guard = guard;
@@ -2110,7 +2537,7 @@ mod tests {
                 sleep(SECOND).await;
                 panic!("no more");
             },
-            move |ended: thread::Outcome<()>| {
+            move |ended: thread::Outcome<std::io::Result<()>>| {
                 let panic = ended.unwrap_err();
                 done.send(*panic.downcast::<&str>().unwrap()).unwrap();
             },

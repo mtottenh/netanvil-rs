@@ -70,7 +70,7 @@ where
 {
     #[cfg(feature = "sim")]
     if crate::sim::is_active() {
-        let actor = crate::sim::spawn_actor(&name, main, exited);
+        let actor = crate::sim::spawn_actor(&name, false, main, exited);
         return Ok(JoinHandle(Inner::Actor(actor)));
     }
     let thread = std::thread::Builder::new().name(name).spawn(move || {
@@ -103,7 +103,7 @@ where
     #[cfg(feature = "sim")]
     if crate::sim::is_active() {
         let exited = move |outcome: Outcome<Fut::Output>| exited(outcome.map(Ok));
-        let actor = crate::sim::spawn_actor(&name, main, exited);
+        let actor = crate::sim::spawn_actor(&name, true, main, exited);
         return Ok(JoinHandle(Inner::Actor(actor)));
     }
     let thread = std::thread::Builder::new().name(name).spawn(move || {

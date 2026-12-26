@@ -1849,7 +1849,8 @@ netanvil-plugin         Plugin system core (WASM, Rhai, hybrid generator, limits
 netanvil-plugin-luajit  Lua per-request generator (LuaJIT by default).
 netanvil-plugin-lua54   The same with Lua 5.4, in builds without LuaJIT.
 netanvil-plugin-v8      V8 JavaScript generator (feature-gated).
-netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for testing.
+netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for testing,
+                        and a model of a target that needs no socket.
 netanvil-runner         Turns a TestConfig into a running test, and compares it with
                         the machine.
 netanvil-agent          Remotely controlled node: runs tests on request.
@@ -1872,7 +1873,7 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `plugin` | `types`, `sampling` |
 | `plugin-luajit`, `plugin-v8` | `types`, `plugin` |
 | `plugin-lua54` | `types`, `plugin`, `plugin-luajit` |
-| `test-servers` | `topology` |
+| `test-servers` | `types`, `topology`, `clock` |
 | `runner` | `types`, `topology`, `core`, `net`, `events`, `http`, `tcp`, `udp`, `dns`, `redis`, `plugin`, `plugin-luajit`, `plugin-lua54`, `plugin-v8` |
 | `api` | `types`, `core`, `proto`, `serve` |
 | `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |

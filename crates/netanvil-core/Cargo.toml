@@ -32,6 +32,8 @@ tracing-subscriber = { workspace = true }
 tempfile = "3"
 netanvil-topology = { workspace = true, features = ["testing"] }
 netanvil-clock = { workspace = true, features = ["sim"] }
+# The model of a target for the tests on a simulated clock.
+netanvil-test-servers = { workspace = true }
 
 # Denied in the library, see clippy.toml. Tests may use the real clock.
 [lints.clippy]

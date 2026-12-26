@@ -75,7 +75,7 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-plugin-luajit` — Lua plugins, per-request and hybrid, with LuaJIT. Depends on mlua.
 - `netanvil-plugin-lua54` — The same with Lua 5.4, built from netanvil-plugin-luajit with the feature `lua54`. Not in default-members (link conflict with LuaJIT).
 - `netanvil-plugin-v8` — JavaScript per-request generator. Not in default-members; enabled with `--features v8`.
-- `netanvil-test-servers` — Loopback servers for tests, including ones that record what they receive.
+- `netanvil-test-servers` — Loopback servers for tests, including ones that record what they receive. Its module `model` is a target without a socket, behind `RequestExecutor`, for tests of the engine on a simulated clock.
 - `netanvil-cli` — CLI entry point. Depends on clap.
 
 ### Core Traits (in netanvil-types)

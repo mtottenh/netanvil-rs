@@ -432,9 +432,24 @@ fn only_tests_have_the_helpers_for_tests() {
 /// `clippy.toml` lists.
 const ON_THE_CLOCK: [&str; 7] = ["core", "dns", "http", "net", "redis", "tcp", "udp"];
 
+/// A crate of which only one module is on the clock, with the file of that
+/// module: the model of a target among the servers for tests, which listen on
+/// real sockets and wait on the real clock.
+const PARTLY_ON_THE_CLOCK: [(&str, &str); 1] = [("test-servers", "src/model.rs")];
+
+/// The file of a crate that has to deny the real clock, if it is on the clock.
+fn file_on_the_clock(name: &str) -> Option<&'static str> {
+    let partly = PARTLY_ON_THE_CLOCK.iter().find(|(part, _)| *part == name);
+    match partly {
+        Some((_, file)) => Some(file),
+        None => ON_THE_CLOCK.contains(&name).then_some("src/lib.rs"),
+    }
+}
+
 /// What a crate lacks for clippy to deny the real clock in its library, and
 /// nowhere else. `files` are its `clippy.toml`, which is the same as `rule` in
-/// all of them, its `src/lib.rs` and its `Cargo.toml`.
+/// all of them, the file that is on the clock (`src/lib.rs` for a whole crate)
+/// and its `Cargo.toml`.
 fn real_clock_not_denied(rule: &str, files: [&str; 3]) -> Vec<&'static str> {
     let [own_rule, library, manifest] = files;
     let denied = "\n#![cfg_attr(not(test), deny(clippy::disallowed_methods))]\n";
@@ -445,7 +460,7 @@ fn real_clock_not_denied(rule: &str, files: [&str; 3]) -> Vec<&'static str> {
         found.push("clippy.toml differs");
     }
     if !library.contains(denied) {
-        found.push("src/lib.rs does not deny the calls");
+        found.push("what is on the clock does not deny the calls");
     }
     if !manifest.contains(allowed) {
         found.push("Cargo.toml does not allow the calls elsewhere");
@@ -457,15 +472,15 @@ fn real_clock_not_denied(rule: &str, files: [&str; 3]) -> Vec<&'static str> {
 fn the_real_clock_is_denied_where_tests_simulate_it() {
     let rule = read("crates/netanvil-core/clippy.toml");
     assert!(rule.contains("\"std::time::Instant::now\""), "{rule}");
-    let files = |name: &str| {
+    let files = |name: &str, on_the_clock: &str| {
         let file = |file| root().join(format!("crates/{PREFIX}{name}/{file}"));
-        ["clippy.toml", "src/lib.rs", "Cargo.toml"]
+        ["clippy.toml", on_the_clock, "Cargo.toml"]
             .map(|name| std::fs::read_to_string(file(name)).unwrap_or_default())
     };
     let mut found = Vec::new();
     for (name, dependencies) in &Workspace::load().dependencies {
-        if ON_THE_CLOCK.contains(&name.as_str()) {
-            let files = files(name);
+        if let Some(on_the_clock) = file_on_the_clock(name) {
+            let files = files(name, on_the_clock);
             let missing = real_clock_not_denied(&rule, files.each_ref().map(|file| &**file));
             found.extend(missing.iter().map(|what| format!("{name}: {what}")));
         } else if dependencies.contains("netanvil-clock") {
@@ -475,7 +490,7 @@ fn the_real_clock_is_denied_where_tests_simulate_it() {
     assert_none(&found, "crates/netanvil-core/clippy.toml");
 
     // A crate that is not on the clock has none of it.
-    let files = files("types");
+    let files = files("types", "src/lib.rs");
     let missing = real_clock_not_denied(&rule, files.each_ref().map(|file| &**file));
     assert_eq!(missing.len(), 3, "{missing:?}");
 }

@@ -14,6 +14,10 @@ tracing = { workspace = true }
 clap = { workspace = true }
 tracing-subscriber = { workspace = true }
 netanvil-topology = { workspace = true }
+# For the model of a target, which is an executor of the engine and waits by
+# its clock.
+netanvil-types = { workspace = true }
+netanvil-clock = { workspace = true }
 socket2 = { workspace = true }
 rand = { workspace = true }
 slab = { workspace = true }
@@ -26,14 +30,19 @@ path = "src/bin/test_server.rs"
 
 [dev-dependencies]
 compio = { workspace = true }
+netanvil-clock = { workspace = true, features = ["sim"] }
 netanvil-core = { workspace = true }
-netanvil-types = { workspace = true }
 netanvil-redis = { workspace = true }
 netanvil-tcp = { workspace = true }
 netanvil-udp = { workspace = true }
 serde_json = { workspace = true }
 serial_test = "3"
 socket2 = { workspace = true }
+
+# Denied in the model of a target, see clippy.toml. The servers and the tests
+# use the real clock.
+[lints.clippy]
+disallowed_methods = "allow"
 
 [package.metadata.deb]
 maintainer = "NetAnvil-RS Contributors"

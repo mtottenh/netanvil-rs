@@ -67,9 +67,7 @@ impl Progress {
     /// there was a connection.
     pub(crate) fn sending(&self, traffic: Rc<Traffic>) -> Result<(), ExecutionError> {
         let now = Instant::now();
-        if self.wait.is_out_of_time(now) {
-            return Err(self.timed_out());
-        }
+        self.wait.may_send(now)?;
         self.credit_traffic();
         self.traffic.replace(Some(traffic));
         self.sent_at.set(Some(now));

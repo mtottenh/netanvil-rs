@@ -1386,6 +1386,7 @@ the service only sees its certificate, and all its users can do the same.
 | Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, a random one of them has to make room for the new one |
 | Head of a request | 16 KiB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
+| Other certificates that come with that of a client or a service | 3: those of the CAs between it and the one in `ca.crt`, and maybe that itself. Nobody needs more, and looking at them takes time |
 | Body | Not read before authentication; then 64 MiB within 60 seconds. Never read from clients that can only read something |
 
 So connections that somebody opens and leaves open keep nobody out. Opening new ones

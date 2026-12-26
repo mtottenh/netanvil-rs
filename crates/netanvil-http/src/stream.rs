@@ -561,10 +561,18 @@ enum Transport {
     Tls(Box<TlsStream<SocketIo>>),
 }
 
+/// Bytes of HTTP that a connection has carried, without what TLS adds, until
+/// someone takes them.
+#[derive(Default)]
+pub(crate) struct Traffic {
+    pub(crate) written: Cell<u64>,
+    pub(crate) read: Cell<u64>,
+}
+
 /// What hyper reads HTTP from and writes it to.
 pub(crate) struct HttpStream {
     transport: Transport,
-    written: Rc<Cell<u64>>,
+    traffic: Rc<Traffic>,
 }
 
 impl HttpStream {
@@ -579,13 +587,13 @@ impl HttpStream {
     fn new(transport: Transport) -> Self {
         Self {
             transport,
-            written: Rc::default(),
+            traffic: Rc::default(),
         }
     }
 
-    /// Counts the bytes of HTTP written to this stream, before encryption.
-    pub(crate) fn written(&self) -> Rc<Cell<u64>> {
-        self.written.clone()
+    /// Counts what is written to and read from this stream.
+    pub(crate) fn traffic(&self) -> Rc<Traffic> {
+        self.traffic.clone()
     }
 
     /// Where to announce bodies that shall be written without a copy. None for
@@ -613,12 +621,16 @@ impl HttpStream {
         }
     }
 
-    fn count(&self, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+    fn count_written(&self, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
         if let Poll::Ready(Ok(n)) = &result {
-            self.written.set(self.written.get() + *n as u64);
+            add(&self.traffic.written, *n);
         }
         result
     }
+}
+
+fn add(counter: &Cell<u64>, bytes: usize) {
+    counter.set(counter.get() + bytes as u64);
 }
 
 impl hyper::rt::Read for HttpStream {
@@ -627,12 +639,13 @@ impl hyper::rt::Read for HttpStream {
         cx: &mut Context<'_>,
         mut buf: hyper::rt::ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
-        match &mut self.transport {
+        let n = match &mut self.transport {
             Transport::Plain(io, _) => {
                 let received = ready!(io.poll_received(cx))?;
                 let n = received.len().min(buf.remaining());
                 buf.put_slice(&received[..n]);
                 io.read_pos += n;
+                n
             }
             Transport::Tls(stream) => {
                 let len = buf.remaining().min(TLS_RECORD);
@@ -650,8 +663,10 @@ impl hyper::rt::Read for HttpStream {
                 let n = ready!(read)?;
                 // SAFETY: the first `n` bytes were initialized above.
                 unsafe { buf.advance(n) };
+                n
             }
-        }
+        };
+        add(&self.traffic.read, n);
         Poll::Ready(Ok(()))
     }
 }
@@ -666,7 +681,7 @@ impl hyper::rt::Write for HttpStream {
             Transport::Plain(io, _) => futures_util::AsyncWrite::poll_write(Pin::new(io), cx, buf),
             Transport::Tls(tls) => futures_util::AsyncWrite::poll_write(Pin::new(tls), cx, buf),
         };
-        self.count(result)
+        self.count_written(result)
     }
 
     fn poll_write_vectored(
@@ -680,7 +695,7 @@ impl hyper::rt::Write for HttpStream {
             Transport::Plain(io, _) => Pin::new(io).poll_write_vectored(cx, bufs),
             Transport::Tls(tls) => Pin::new(tls).poll_write_vectored(cx, bufs),
         };
-        self.count(result)
+        self.count_written(result)
     }
 
     /// Bodies are then passed on as they are, not copied behind the head first.

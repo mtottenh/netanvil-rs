@@ -19,6 +19,13 @@ pub struct ControlServerHandle {
 struct ControlState(RunningTest);
 
 impl Controls for ControlState {
+    const NEEDED: Needed = Needed {
+        look: Permission::ReadTests,
+        signal: Permission::PushSignal,
+        // The clients of the API do not have to be those who have started the test.
+        change: Permission::ControlAnyTest,
+    };
+
     fn test(&self, _purpose: Purpose) -> Result<RunningTest, Refused> {
         if self.0.shown.is_ending() || self.0.commands.is_disconnected() {
             return Err(control::is_ending());
@@ -73,6 +80,10 @@ pub struct ControlServer {
 }
 
 impl ControlServer {
+    /// How many files a server has open without any client: the socket that it
+    /// listens on, those of its runtime, and at times those of its certificates.
+    pub const FILES: u64 = 5 + Service::CERTIFICATE_FILES;
+
     /// Listen on a port, or an address and a port, for clients that `access`
     /// lets in. See [`Service::bind`].
     ///
@@ -142,11 +153,5 @@ pub fn route_list() -> Vec<Route> {
 }
 
 fn routes() -> Routes<ControlState> {
-    let needed = Needed {
-        look: Permission::ReadTests,
-        signal: Permission::PushSignal,
-        // The clients of the API do not have to be those who have started the test.
-        change: Permission::ControlAnyTest,
-    };
-    control::routes(needed).docs(Permission::ReadTests, "NetAnvil: a running test")
+    control::routes().docs(Permission::ReadTests, "NetAnvil: a running test")
 }

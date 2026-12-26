@@ -51,6 +51,7 @@ fn response(body: usize) -> ExecutionResult {
         timing: TimingBreakdown::default(),
         status: Some(200),
         bytes_sent: 0,
+        bytes_received: body as u64,
         response_size: body as u64,
         error: None,
         response_headers: None,

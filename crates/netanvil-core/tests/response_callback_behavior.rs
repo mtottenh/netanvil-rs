@@ -49,6 +49,7 @@ impl RequestExecutor for MockExecutor {
             },
             status: Some(self.status),
             bytes_sent: 0,
+            bytes_received: 256,
             response_size: 256,
             error: None,
             response_headers: Some(vec![("X-Test".to_string(), "hello".to_string())]),

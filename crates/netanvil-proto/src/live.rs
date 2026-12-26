@@ -6,7 +6,7 @@
 //! because the same names mean something else there.
 
 use netanvil_metrics::LatencyBuckets;
-use netanvil_types::MetricsSummary;
+use netanvil_types::{ControllerMetric, MetricsSummary};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -28,10 +28,9 @@ pub struct LiveView {
     /// Latencies since the end of the warmup, for Prometheus.
     #[serde(skip)]
     pub latencies: LatencyBuckets,
-    /// Metrics of the rate controller, for Prometheus and with the names that it knows
-    /// them by.
+    /// Metrics of the rate controller, for Prometheus.
     #[serde(skip)]
-    pub controller_state: Vec<(&'static str, f64)>,
+    pub controller_state: Vec<ControllerMetric>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]

@@ -12,6 +12,7 @@ use netanvil_distributed::{
     AgentCertificate, AgentStatus, DistributedCoordinator, DistributedTestResult, LeaderCommand,
     Memory, NodeClient, NodeError, NodeStatus,
 };
+use netanvil_metrics::LatencyHistograms;
 use netanvil_proto::cluster::*;
 use netanvil_proto::LiveView;
 use netanvil_serve::Name;
@@ -1215,12 +1216,39 @@ async fn the_others_take_over_from_a_lost_agent() {
     let agents = last_tick.agents.as_ref().unwrap();
     let active: Vec<_> = agents.iter().map(|a| a.active).collect();
     assert_eq!(active, [true, false, true]);
+    let rates: Vec<_> = agents.iter().map(|a| a.target_rps).collect();
+    assert_eq!(rates, [50.0, 0.0, 50.0]);
     assert_eq!(cluster.get("b").stops, 0, "it hears nothing");
     assert_eq!(
         last_tick.window.as_ref().unwrap().request_rate_rps,
         100.0,
         "without the lost agent"
     );
+}
+
+/// As in the result, during the test and after it.
+#[tokio::test(start_paused = true)]
+async fn live_latencies_do_not_have_those_of_the_warmup() {
+    let warms_up = Fake {
+        lies: Some(|window| {
+            let mut warmup = LatencyHistograms::default();
+            let requests = window.totals.requests.min(200);
+            warmup.response_time.record_n(10_000_000, requests).unwrap();
+            window.measured.requests -= requests;
+            window.warmup = Some(warmup);
+        }),
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[warms_up]);
+    let seen = run(&cluster, coordinator(&cluster, config(9))).await;
+    let during = seen.progress.iter().filter(|view| view.window.is_some());
+    let counts: Vec<_> = during
+        .map(|view| (view.latencies.count(), view.totals.total_requests))
+        .collect();
+    assert!(counts.contains(&(100, 100)), "{counts:?}");
+    for (latencies, requests) in counts {
+        assert_eq!(latencies, requests);
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -52,7 +52,7 @@ I/O Worker (per-core, compio runtime, !Send)
 
 ### Crate Structure
 
-- `netanvil-types` — Traits, data types, `TestSpec` and `TestConfig` with their parsing and validation, pass/fail criteria, the facts about protocols and plugin types (`kinds`). No async runtime or channels.
+- `netanvil-types` — Traits, data types, `TestConfig` with its one JSON form and validation, the reader for tests of older releases (`old_format`), pass/fail criteria, the facts about protocols and plugin types (`kinds`). No async runtime or channels.
 - `netanvil-proto` — Messages between leader, agents and API clients. Depends on types and metrics.
 - `netanvil-topology` — CPUs, cores and their kinds, last-level caches, NUMA domains, sockets, affinity. Facts only, no placement policy. Depends on no other crate of the workspace.
 - `netanvil-sampling` — Samplers for value distributions.
@@ -62,7 +62,7 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-net` — Connection layer shared by TCP, UDP, DNS and Redis. Its connection pool is used by TCP and Redis; HTTP uses its error classification and its rule for reusing connections. Depends on compio.
 - `netanvil-tcp`, `netanvil-udp`, `netanvil-dns`, `netanvil-redis` — One protocol each.
 - `netanvil-events` — Per-request event log (Arrow IPC).
-- `netanvil-serve` — How the network services listen, authenticate and limit their clients, and the form of their answers (axum, rustls). Depends on no other crate of the workspace. Every service has to be run by it.
+- `netanvil-serve` — How the network services listen, authenticate and limit their clients, and the form of their answers (axum, rustls). Makes `GET /docs` from the routes of a service. Depends on no other crate of the workspace. Every service has to be run by it.
 - `netanvil-certs` — Certificates of a cluster: CA, requests, lifetimes, files that only their owner can read (rcgen, rustls, x509-parser). Depends on serve.
 - `netanvil-login` — Login at a leader: list of users, proofs of identity behind a trait (SSH keys), issuer of short-lived certificates. Depends on certs and serve.
 - `netanvil-api` — What a running test answers to, for `test --api-port` and the agent (axum). Depends on types, core, proto and serve.

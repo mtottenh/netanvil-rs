@@ -403,6 +403,7 @@ fn failure(took_ms: u64, status: Option<u16>, error: Option<ExecutionError>) -> 
         },
         status,
         bytes_sent: 0,
+        bytes_received: 0,
         response_size: 0,
         error,
         response_headers: None,

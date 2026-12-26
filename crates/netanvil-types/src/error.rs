@@ -1,3 +1,8 @@
+/// What to do if a process may open too few files.
+pub const MORE_FILES: &str =
+    "Raise the hard limit on open files (LimitNOFILE= of a systemd service, \
+     --ulimit nofile= of a container, or /etc/security/limits.conf)";
+
 /// Errors that can occur in the netanvil-rs framework.
 #[derive(Debug, thiserror::Error)]
 pub enum NetAnvilError {

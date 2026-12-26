@@ -36,6 +36,7 @@ impl RequestExecutor for Late {
             timing: Default::default(),
             status: Some(200),
             bytes_sent: 0,
+            bytes_received: BODY as u64,
             response_size: BODY as u64,
             error: None,
             response_headers: None,

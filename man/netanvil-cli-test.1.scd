@@ -119,8 +119,9 @@ The following rate-mode flags are documented in full in
 	machine is at its power limit, or to save energy.
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _30s_ for HTTP, TCP and Redis, _5s_ for
-	UDP and DNS.
+	Per-request timeout. A reply that has arrived by then still counts, also if
+	this program only gets to it later. Default: _30s_ for HTTP, TCP and Redis,
+	_5s_ for UDP and DNS.
 
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core: _auto_, _unlimited_ or a number.
@@ -305,7 +306,8 @@ With *--api-port*, the test answers to:
 - *GET /status* -- the state of the test and its most important numbers. The state is
   _running_, or _draining_ while the test waits for its last requests.
 - *GET /metrics* -- all numbers as JSON, with the names that they have in the result.
-  _window_ has those of the latest control interval.
+  _window_ has those of the latest control interval. The messages in _first_errors_
+  are _[hidden]_ for those who may not change the test.
 - *GET /metrics/prometheus* -- the same for Prometheus.
 - *PUT /hold* -- hold the rate, for example _{"rps": 500}_. 0 pauses the load.
   *PUT /rate* is an older name.

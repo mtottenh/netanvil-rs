@@ -78,6 +78,7 @@ fn response(body: Vec<u8>) -> ExecutionResult {
         timing: TimingBreakdown::default(),
         status: Some(200),
         bytes_sent: 0,
+        bytes_received: body.len() as u64,
         response_size: body.len() as u64,
         error: None,
         response_headers: Some(vec![("a".into(), "b".into())]),

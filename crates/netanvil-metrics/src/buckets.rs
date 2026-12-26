@@ -1,5 +1,6 @@
 //! Latencies the way Prometheus wants them.
 
+use hdrhistogram::iterators::IterationValue;
 use hdrhistogram::Histogram;
 
 /// Upper bounds in nanoseconds: 0.1 ms to 30 s.
@@ -29,16 +30,21 @@ pub struct LatencyBuckets {
     /// At most as long as each bound.
     counts: [u64; BOUNDS_NS.len()],
     count: u64,
-    /// Accurate to the resolution of the histogram, 0.1%.
-    sum_ns: f64,
+    /// Accurate to the resolution of the histogram, 0.1%. A whole number, so that it is the
+    /// same in whatever order the parts are added and taken away.
+    sum_ns: u128,
 }
 
 impl LatencyBuckets {
     pub fn of(latencies: &Histogram<u64>) -> Self {
+        let in_total = |all: IterationValue<u64>| {
+            let latency = latencies.median_equivalent(all.value_iterated_to());
+            u128::from(latency) * u128::from(all.count_at_value())
+        };
         Self {
             counts: BOUNDS_NS.map(|bound| latencies.count_between(0, bound)),
             count: latencies.len(),
-            sum_ns: latencies.mean() * latencies.len() as f64,
+            sum_ns: latencies.iter_recorded().map(in_total).sum(),
         }
     }
 
@@ -57,7 +63,7 @@ impl LatencyBuckets {
             *sum = sum.saturating_sub(before);
         }
         added.count = added.count.saturating_sub(earlier.count);
-        added.sum_ns = (added.sum_ns - earlier.sum_ns).max(0.0);
+        added.sum_ns = added.sum_ns.saturating_sub(earlier.sum_ns);
         added
     }
 
@@ -72,7 +78,7 @@ impl LatencyBuckets {
     }
 
     pub fn sum_secs(&self) -> f64 {
-        self.sum_ns / 1e9
+        self.sum_ns as f64 / 1e9
     }
 }
 
@@ -100,6 +106,20 @@ mod tests {
 
         let added = all.since(&LatencyBuckets::of(&fast));
         let slow = LatencyBuckets::of(&slow);
-        assert_eq!((added.counts, added.count), (slow.counts, slow.count));
+        assert_eq!(added, slow);
+    }
+
+    /// A counter that falls looks like a restart to Prometheus.
+    #[test]
+    fn taking_the_warmup_away_leaves_exactly_the_rest() {
+        let (mut warmup, mut rest) = (new_latency_histogram(), new_latency_histogram());
+        for i in 0..2000 {
+            warmup.record(1_234_567 * i + 1).unwrap();
+            rest.record(98_765 * i + 1).unwrap();
+        }
+        let mut all = warmup.clone();
+        all.add(&rest).unwrap();
+        let measured = LatencyBuckets::of(&all).since(&LatencyBuckets::of(&warmup));
+        assert_eq!(measured, LatencyBuckets::of(&rest));
     }
 }

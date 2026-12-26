@@ -50,6 +50,7 @@ fn make_result(request_id: u64, with_headers: bool) -> ExecutionResult {
         },
         status: Some(200),
         bytes_sent: 128,
+        bytes_received: 4096,
         response_size: 4096,
         error: None,
         response_headers: if with_headers {

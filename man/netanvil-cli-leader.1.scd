@@ -73,6 +73,11 @@ for both together.
 	Target requests per second, *total across all agents*. Each agent gets a
 	share in proportion to its I/O workers. Default: _100_.
 
+	All agents together send as many requests as one node would. But if an
+	agent falls behind, others take over a part of its rate during the test.
+	The agents learn of that one after the other, so in the end there can be
+	a few more or fewer requests. For an exact number, use *--max-requests*.
+
 *--duration* _DURATION_
 	Test duration. Default: _10s_.
 
@@ -106,8 +111,9 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 	it: see *netanvil-cli-test*(1).
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _30s_ for HTTP, TCP and Redis, _5s_ for
-	UDP and DNS.
+	Per-request timeout. A reply that has arrived by then still counts, also if
+	the agent only gets to it later. Default: _30s_ for HTTP, TCP and Redis,
+	_5s_ for UDP and DNS.
 
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core of each agent: _auto_, _unlimited_

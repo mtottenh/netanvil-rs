@@ -411,7 +411,7 @@ fn ratio(part: u64, total: u64) -> Option<f64> {
 mod tests {
     use super::*;
     use crate::histogram::{new_latency_histogram, MAX_LATENCY_NS};
-    use netanvil_types::HeaderValues;
+    use netanvil_types::{FailureKind, HeaderValues};
 
     fn make_snapshot(latencies_ms: &[u64], errors: u64) -> MetricsSnapshot {
         let mut hist = new_latency_histogram();
@@ -467,6 +467,21 @@ mod tests {
             abandoned_requests: 0,
             warmup: false,
         }
+    }
+
+    #[test]
+    fn first_errors_of_windows_add_up_and_a_new_window_has_none() {
+        let mut snapshot = make_snapshot(&[1], 1);
+        let start = snapshot.window_start;
+        snapshot
+            .first_errors
+            .add(FailureKind::Broken, start, "reset");
+        let (mut window, mut all) = (AggregateMetrics::new(), AggregateMetrics::new());
+        window.merge(&snapshot);
+        all.merge_aggregate(&window);
+        assert_eq!(all.first_errors(), &snapshot.first_errors);
+        window.reset();
+        assert!(window.first_errors().is_empty());
     }
 
     #[test]

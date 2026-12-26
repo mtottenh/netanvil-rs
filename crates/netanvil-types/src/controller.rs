@@ -28,6 +28,16 @@ pub struct ControllerInfo {
 }
 
 /// Full controller state returned by GET /tests/{id}/controller.
+/// A number that a rate controller exports for Prometheus.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ControllerMetric {
+    /// If it ends with `_total`, this is a counter, otherwise a gauge.
+    pub name: &'static str,
+    /// What it means, in a sentence.
+    pub help: &'static str,
+    pub value: f64,
+}
+
 /// Wraps `ControllerInfo` with hold state from the coordinator.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

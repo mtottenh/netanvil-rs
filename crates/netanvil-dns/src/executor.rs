@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use compio::buf::BufResult;
 use compio::io::AsyncWriteExt;
 use compio::net::TcpStream;
-use futures::future::{select, Either};
 use netanvil_net::{
     classify_connect, classify_io, close_socket, connect, Attempt, BufferCache, ConnectOptions,
     ExclusiveSocket, Lease, Metered, StreamReader, UdpSockets, Vacancy, DEFAULT_MAX_SOCKETS,
@@ -232,9 +231,9 @@ impl DnsExecutor {
 
         let mut buf = self.receive_buffers.take();
         loop {
-            let received = match select(pin!(socket.recv(buf)), &mut give_up).await {
-                Either::Left((received, _)) => received,
-                Either::Right((after, _)) => {
+            let received = match give_up.unless(pin!(socket.recv(buf)), || {}).await {
+                Ok(received) => received,
+                Err(after) => {
                     sent.given_up();
                     return Err(ClientError::GaveUp { after }.into());
                 }

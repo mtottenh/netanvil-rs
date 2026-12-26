@@ -234,6 +234,9 @@ fn requests_are_only_repeated_after_a_connection_without_errors() {
         });
         block_on(async {
             let result = send(&executor(5000), get(server.url())).await;
+            // Both frames of every connection.
+            let received = server.accepted() as u64 * (9 + 17);
+            assert_eq!(result.bytes_received, received);
             let error = result.error.unwrap().to_string();
             assert_eq!(error.contains("repeatedly"), is_repeated, "{error}");
         });

@@ -30,7 +30,7 @@ use crate::connect::Endpoint;
 use crate::error::{self, Declined};
 use crate::lifetime::{Lifetime, CLOSE_TIMEOUT};
 use crate::progress::Progress;
-use crate::stream::{CurrentBody, FastOpening, HttpStream, Peer};
+use crate::stream::{CurrentBody, FastOpening, HttpStream, Peer, Traffic};
 use crate::tasks::Tasks;
 
 pub(crate) type HttpRequest = Request<Full<Bytes>>;
@@ -84,7 +84,7 @@ impl Allowance {
 /// What the users of a connection and its tasks know about it.
 struct Shared {
     allowance: Rc<Allowance>,
-    written: Rc<Cell<u64>>,
+    traffic: Rc<Traffic>,
     /// Told about the body of each HTTP/1 request.
     body: Option<CurrentBody>,
     peer: Peer,
@@ -165,7 +165,7 @@ impl Conn {
     ) -> Result<Self, ExecutionError> {
         let shared = Rc::new(Shared {
             allowance,
-            written: stream.written(),
+            traffic: stream.traffic(),
             body: stream.body(),
             peer: stream.peer(),
             fast_opening: stream.fast_opening(),
@@ -345,9 +345,9 @@ impl Conn {
         self.idle_since.set(Instant::now());
     }
 
-    /// Counts the bytes of HTTP written to this connection.
-    pub(crate) fn written(&self) -> Rc<Cell<u64>> {
-        self.users.0.written.clone()
+    /// Counts the bytes of HTTP on this connection.
+    pub(crate) fn traffic(&self) -> Rc<Traffic> {
+        self.users.0.traffic.clone()
     }
 }
 

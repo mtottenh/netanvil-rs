@@ -60,6 +60,7 @@ where
             timing: TimingBreakdown::default(),
             status: Some(200),
             bytes_sent: 1,
+            bytes_received: 2,
             response_size: 2,
             error: None,
             response_headers: Some(vec![("x-session-token".into(), "token".into())]),

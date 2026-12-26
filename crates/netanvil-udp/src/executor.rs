@@ -11,7 +11,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use compio::buf::BufResult;
 use compio::net::UdpSocket;
-use futures::future::{select, Either};
 use netanvil_net::{
     classify_connect, classify_io, Attempt, BufferCache, ConnectOptions, ExclusiveSocket, Message,
     UdpSockets, DEFAULT_MAX_SOCKETS, MAX_DATAGRAM,
@@ -120,6 +119,10 @@ impl<T> PerTarget<T> {
         let opened = Rc::new(open()?);
         self.0.borrow_mut().insert(target, opened.clone());
         Ok(opened)
+    }
+
+    fn get(&self, target: SocketAddr) -> Option<Rc<T>> {
+        self.0.borrow().get(&target).cloned()
     }
 
     /// Requests that use a removed entry keep it until they are done.
@@ -238,8 +241,14 @@ impl RequestExecutor for UdpExecutor {
                 (UdpMatching::Sequenced, _) => self.sequenced(spec, &attempt).await,
             }
         };
+        let timeout = self.config.request_timeout;
+        let receive = || {
+            if let Some(channel) = self.channels.get(spec.target) {
+                channel.receive_queued();
+            }
+        };
         attempt
-            .run(context, self.config.request_timeout, request)
+            .run_and_receive(context, timeout, request, receive)
             .await
     }
 
@@ -284,13 +293,10 @@ impl UdpExecutor {
         let mut give_up = self.exclusive.reclaimer().sent(waiting);
         let received = {
             let receive = pin!(socket.recv(self.receive_buffers.take()));
-            match select(receive, &mut give_up).await {
-                Either::Left((received, _)) => received,
-                Either::Right((after, _)) => {
-                    datagram.given_up();
-                    return Err(ClientError::GaveUp { after }.into());
-                }
-            }
+            give_up.unless(receive, || {}).await.map_err(|after| {
+                datagram.given_up();
+                ClientError::GaveUp { after }
+            })?
         };
         let BufResult(result, buf) = received;
         if let (Ok(len), true) = (&result, self.config.keep_response_bodies) {
@@ -380,13 +386,13 @@ impl UdpExecutor {
         let reclaimer = self.exclusive.reclaimer();
         let waiting = reclaimer.waiting(spec.target);
         let mut give_up = reclaimer.sent(&waiting);
-        let reply = match select(pin!(expectation.reply()), &mut give_up).await {
-            Either::Left((reply, _)) => reply,
-            Either::Right((after, _)) => {
+        let reply = give_up
+            .unless(pin!(expectation.reply()), || channel.receive_queued())
+            .await
+            .map_err(|after| {
                 datagram.given_up();
-                return Err(ClientError::GaveUp { after }.into());
-            }
-        };
+                ClientError::GaveUp { after }
+            })?;
         match reply {
             Reply::Received(len, body) => {
                 if let Some(body) = body {

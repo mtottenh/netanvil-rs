@@ -667,6 +667,72 @@ impl Tally {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_types::FailureKind;
+
+    #[test]
+    fn a_sum_has_everything_of_its_parts() {
+        let part = |n: u64, message: &str| {
+            let mut tally = Tally {
+                backpressure_drops: n,
+                abandoned_requests: Some(n),
+                latency_overflow_count: Some(n),
+                stuck_threads: Some(n),
+                ..Default::default()
+            };
+            tally.counts.requests = n;
+            tally.packets.sent = n;
+            tally.histograms.response_time.record(n).unwrap();
+            tally
+                .first_errors
+                .add(FailureKind::Broken, n as f64, message);
+            tally
+        };
+        let mut sum = part(1, "earlier");
+        sum.add(&part(2, "later"));
+        // What is not known of a part is left out.
+        sum.add(&Tally::default());
+        let counted = [
+            Some(sum.counts.requests),
+            Some(sum.packets.sent),
+            Some(sum.backpressure_drops),
+            sum.abandoned_requests,
+            sum.latency_overflow_count,
+            sum.stuck_threads,
+        ];
+        assert_eq!(counted, [Some(3); 6]);
+        assert_eq!(sum.histograms.response_time.len(), 2);
+        assert_eq!(sum.first_errors.list()[0].message, "earlier");
+    }
+
+    /// The leader calculates with it.
+    #[test]
+    fn the_time_of_an_error_has_to_be_one() {
+        for (at, is_usable) in [(1.0, true), (-1.0, false), (f64::NAN, false)] {
+            let mut errors = FirstErrors::default();
+            errors.add(FailureKind::Broken, at, "reset");
+            let window = WindowReport {
+                first_errors: errors.clone(),
+                ..Default::default()
+            };
+            let report = TestReport {
+                test: TestRef {
+                    test_id: "t".into(),
+                    leader_id: "l".into(),
+                },
+                at_ms: 0,
+                phase: TestPhase::Running,
+                error: None,
+                invalid: false,
+                warnings: Vec::new(),
+                workers: 1,
+                window: Some(window),
+            };
+            assert_eq!(report.check().is_ok(), is_usable, "{at}");
+            let mut result = NodeResult::default();
+            result.tally.first_errors = errors;
+            assert_eq!(result.check(None).is_ok(), is_usable, "{at}");
+        }
+    }
 
     #[test]
     fn an_agent_without_a_version_is_recognized() {

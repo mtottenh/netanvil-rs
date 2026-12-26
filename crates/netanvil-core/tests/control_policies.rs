@@ -64,8 +64,8 @@ fn state(sim: &Loop, name: &str) -> Option<f64> {
     sim.controller
         .controller_state()
         .iter()
-        .find(|(key, _)| *key == name)
-        .map(|(_, value)| *value)
+        .find(|metric| metric.name == name)
+        .map(|metric| metric.value)
 }
 
 fn constraint_state(sim: &Loop, name: &str) -> Option<f64> {

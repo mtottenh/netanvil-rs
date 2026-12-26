@@ -112,6 +112,7 @@ fn behaviour(module: &[u8]) -> Vec<String> {
             timing: TimingBreakdown::default(),
             status: Some(200),
             bytes_sent: 1,
+            bytes_received: 1,
             response_size: 1,
             error: None,
             response_headers: headers,

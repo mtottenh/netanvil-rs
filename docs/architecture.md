@@ -454,9 +454,9 @@ of the targets. A missing file means that a limit is not known, and nothing is
 said about it.
 
 A test is **refused** only if it could not send anything, whatever the target
-does: if the open files are not enough for the runtime of each worker and one
-connection, if there is no local port, or if the test wants TCP Fast Open and the
-kernel does not allow it. All else is a **warning**:
+does: if the open files are not enough for the runtime and the event log of each
+worker, the control API and one connection, if there is no local port, or if the
+test wants TCP Fast Open and the kernel does not allow it. All else is a **warning**:
 
 - *UDP sockets, with a configured limit.* The default limit leaves some local ports
   free: all workers together use nine tenths of them at most.
@@ -1024,7 +1024,7 @@ permission that a client needs for it:
 
 | Permission | For | Who has it |
 |------------|-----|------------|
-| `ReadMetrics` | `GET /metrics`, `/metrics/prometheus` and `/health` of every service | `operator`, `submitter`, `viewer`, `metrics` |
+| `ReadMetrics` | `GET /metrics`, `/metrics/prometheus` and `/health` of every service. The messages of failed requests are only shown to those who may change the test, as a target or a plugin has written them | `operator`, `submitter`, `viewer`, `metrics` |
 | `ReadTests` | Everything else that can be read in the API of a leader or a test | `operator`, `submitter`, `viewer` |
 | `PushSignal` | `PUT .../signal` there | `operator`, `signal` |
 | `SubmitTest` | `POST /tests` | `operator`, `submitter` |

@@ -131,6 +131,8 @@ impl AgentServer {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        // Without a file for a connection, it would listen but answer nobody.
+        std::fs::File::open("/dev/null")?;
         let Self {
             service,
             metrics,
@@ -170,12 +172,7 @@ pub fn route_list() -> Vec<Route> {
 /// Whoever uses an agent can use all of it, except that others can read metrics.
 fn routes() -> Routes<Agent> {
     let drive = Permission::DriveAgent;
-    let needed = Needed {
-        look: drive,
-        signal: drive,
-        change: drive,
-    };
-    let routes = control::routes(needed)
+    let routes = control::routes()
         .add(drive, route!(post_test_start))
         .add(drive, route!(get_test_result))
         .add(drive, route!(get_info));
@@ -183,6 +180,12 @@ fn routes() -> Routes<Agent> {
 }
 
 impl Controls for Agent {
+    const NEEDED: Needed = Needed {
+        look: Permission::DriveAgent,
+        signal: Permission::DriveAgent,
+        change: Permission::DriveAgent,
+    };
+
     fn test(&self, purpose: Purpose) -> Result<RunningTest, Refused> {
         let node = self.lock();
         let test = node.active_test().ok_or_else(no_test)?;

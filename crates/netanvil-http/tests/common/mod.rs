@@ -3,10 +3,12 @@
 
 use std::convert::Infallible;
 use std::future::Future;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use http_body_util::{combinators::BoxBody, BodyExt};
@@ -17,6 +19,7 @@ use netanvil_http::HttpExecutor;
 use netanvil_types::{
     ExecutionResult, HttpRequestSpec, RequestContext, RequestExecutor, TlsClientConfig,
 };
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub fn context() -> RequestContext {
     let now = Instant::now();
@@ -143,6 +146,51 @@ pub struct Seen {
     /// Accepted and not closed yet.
     pub open: AtomicUsize,
     pub handshakes: Mutex<Vec<Handshake>>,
+    /// Bytes of HTTP that arrived and that were sent, without what TLS adds.
+    pub read: AtomicU64,
+    pub written: AtomicU64,
+}
+
+/// Counts what a server reads and writes.
+struct Counting<S> {
+    stream: S,
+    seen: Arc<Seen>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counting<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.stream).poll_read(cx, buf);
+        let read = buf.filled().len() - before;
+        self.seen.read.fetch_add(read as u64, Ordering::SeqCst);
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counting<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = result {
+            self.seen.written.fetch_add(n as u64, Ordering::SeqCst);
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 pub struct HyperServer {
@@ -194,7 +242,8 @@ where
                 let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
                 match acceptor {
                     None => {
-                        let io = TokioIo::new(tcp);
+                        let seen = seen.clone();
+                        let io = TokioIo::new(Counting { stream: tcp, seen });
                         let _ = builder.serve_connection(io, service).await;
                     }
                     Some(acceptor) => {
@@ -206,7 +255,8 @@ where
                                 alpn.map(|p| String::from_utf8_lossy(p).into_owned()),
                                 session.handshake_kind() == Some(rustls::HandshakeKind::Resumed),
                             ));
-                            let io = TokioIo::new(stream);
+                            let seen = seen.clone();
+                            let io = TokioIo::new(Counting { stream, seen });
                             let _ = builder.serve_connection(io, service).await;
                         }
                     }

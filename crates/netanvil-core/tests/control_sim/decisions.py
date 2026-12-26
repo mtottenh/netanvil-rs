@@ -5,55 +5,94 @@
       Runs the tests with simulated targets and records every decision of every
       controller that they build (recorder.rs) into a new directory.
   decisions.py compare <directory before> <directory after>
-      Names the tests in which something changed. Exits with 1 if there are any.
+      Names the tests in which something changed. Exits with 1 if there are any,
+      and with 2 if one of the recordings cannot be used.
 """
 
 import collections
+import glob
 import os
 import re
 import subprocess
 import sys
 
-CORE = [
-    "any_valid_config",
-    "closed_loop_control",
-    "closed_loop_robustness",
-    "control_policies",
-    "controller_behavior",
-    "open_loop_response",
-    "queue_control",
-]
-DISTRIBUTED = ["queue_control"]
+# Written last: the names of the tests that failed, one per line.
+COMPLETE = "complete"
+HERE = os.path.dirname(os.path.abspath(__file__))
+# How a test file includes the recorder, directly or with the simulated targets.
+INCLUDES = re.compile(r"^\s*(pub\s+)?mod\s+(control_sim|recorder)\s*;", re.M)
+
+
+def fail(message):
+    print(message, file=sys.stderr)
+    sys.exit(2)
+
+
+def recorded_tests():
+    """Per package, the test files that build controllers through the recorder."""
+    found = collections.defaultdict(list)
+    crates = os.path.join(HERE, "../../..")
+    paths = [
+        path
+        for pattern in ("*/tests/*.rs", "*/tests/*/main.rs")
+        for path in glob.glob(pattern, root_dir=crates)
+    ]
+    for path in sorted(paths):
+        with open(os.path.join(crates, path), encoding="utf-8") as file:
+            if INCLUDES.search(file.read()):
+                package, _, name = path.split(os.sep)[:3]
+                found[package].append(name.removesuffix(".rs"))
+    return found
 
 
 def record(directory, arguments):
     directory = os.path.abspath(directory)
-    os.makedirs(directory)  # Fails if there is one: it may have other recordings.
+    try:
+        # Not into an existing one, which may have another recording.
+        os.makedirs(directory)
+    except OSError as e:
+        fail(f"cannot create {directory}: {e.strerror}")
     failed = []
-    for package, tests in (("netanvil-core", CORE), ("netanvil-distributed", DISTRIBUTED)):
+    for package, tests in recorded_tests().items():
         command = ["cargo", "test", "--locked", "--no-fail-fast", "-p", package]
         for test in tests:
             command += ["--test", test]
         environment = dict(os.environ, NETANVIL_RECORD_DECISIONS=directory)
         run = subprocess.run(
             command + arguments,
-            cwd=os.path.dirname(os.path.abspath(__file__)),
+            cwd=HERE,
             env=environment,
             stdout=subprocess.PIPE,
             text=True,
         )
-        failed += re.findall(r"^test (\S+) \.\.\. FAILED$", run.stdout, re.M)
-        if run.returncode != 0 and not failed:
-            sys.exit(f"{run.stdout}\ncargo test failed")
-    files = [name for name in os.listdir(directory) if name.endswith(".log")]
-    print(f"{len(files)} controllers recorded in {directory}")
-    for test in failed:
-        print(f"failed: {test} (its recording ends there)")
+        names = re.findall(r"^test (\S+) .*\bFAILED$", run.stdout, re.M)
+        # One that crashed, or was not even built, has no result.
+        results = len(re.findall(r"^test result: ", run.stdout, re.M))
+        if results != len(tests) or (run.returncode != 0 and not names):
+            print(run.stdout)
+            fail(f"{results} of {len(tests)} test files of {package} have a result, "
+                 f"so the recording in {directory} is not complete")
+        failed += names
+    count = len(recordings(directory))
+    with open(os.path.join(directory, COMPLETE), "w", encoding="utf-8") as file:
+        file.writelines(f"{test}\n" for test in failed)
+    print(f"{count} controllers recorded in {directory}")
+    print_failed(directory)
+
+
+def recordings(directory):
+    return {name for name in os.listdir(directory) if name.endswith(".log")}
+
+
+def print_failed(directory):
+    with open(os.path.join(directory, COMPLETE), encoding="utf-8") as file:
+        for test in file.read().splitlines():
+            print(f"failed in {directory}: {test} (what it recorded may end early)")
 
 
 class Recording:
     def __init__(self, path):
-        with open(path) as file:
+        with open(path, encoding="utf-8") as file:
             self.lines = file.read().splitlines()
         # Of a command, only the rate that it led to. Its answer is not a decision.
         updates = [line.split() for line in self.lines if line.startswith("u ")]
@@ -67,12 +106,13 @@ class Recording:
 
 
 def compare(before, after):
-    names = [
-        {name for name in os.listdir(directory) if name.endswith(".log")}
-        for directory in (before, after)
-    ]
-    if not all(names):
-        sys.exit("one of the directories has no recordings")
+    for directory in (before, after):
+        if not os.path.isdir(directory):
+            fail(f"there is no directory {directory}")
+        if not os.path.isfile(os.path.join(directory, COMPLETE)):
+            fail(f"{directory} has no complete recording")
+        print_failed(directory)
+    names = [recordings(directory) for directory in (before, after)]
     controllers = collections.Counter()
     # Test: what happened to its controllers.
     moved = collections.defaultdict(list)

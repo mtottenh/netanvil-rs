@@ -1137,21 +1137,31 @@ mod tests {
 
     #[test]
     fn only_what_gets_extremely_bad_for_long_enough_does_not_wait_and_only_once() {
+        let (below, extreme) = (0.95 * EXTREME_SEVERITY, 1.5 * EXTREME_SEVERITY);
         let mut bench = Bench::after_cut([1.5, 0.0], [1.5, 0.0]);
         bench.worse_for(ESCALATING_WINDOWS - 1);
-        assert!(!bench.may_cut(0, 3, 4.0, 4.0), "maybe just one bad window");
+        assert!(
+            !bench.may_cut(0, 3, extreme, extreme),
+            "maybe just one bad window"
+        );
         bench.worse_for(ESCALATING_WINDOWS);
-        assert!(!bench.may_cut(0, 6, 2.9, 4.0), "not extreme");
-        assert!(!bench.may_cut(1, 6, 4.0, 4.0), "another constraint");
-        assert!(bench.may_cut(0, 6, 4.0, 4.0));
+        assert!(!bench.may_cut(0, 6, below, extreme), "not extreme");
+        assert!(!bench.may_cut(1, 6, extreme, extreme), "another constraint");
+        assert!(bench.may_cut(0, 6, extreme, extreme));
 
         let now = bench.cut_at + Duration::from_secs(6);
-        let severities = [4.0, 0.0, 0.0];
+        let severities = [extreme, 0.0, 0.0];
         let arbiter = &mut bench.arbiter;
         arbiter.start_backoff(0, false, &severities, &severities, now);
         bench.worse_for(ESCALATING_WINDOWS);
-        assert!(!bench.may_cut(0, 12, 9.0, 9.0), "the second time");
-        assert!(bench.may_cut(0, 36, 9.0, 9.0), "after waiting");
+        assert!(
+            !bench.may_cut(0, 12, 2.0 * extreme, 2.0 * extreme),
+            "the second time"
+        );
+        assert!(
+            bench.may_cut(0, 36, 2.0 * extreme, 2.0 * extreme),
+            "after waiting"
+        );
     }
 
     #[test]

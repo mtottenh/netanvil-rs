@@ -45,13 +45,24 @@ pub fn build_rate_controller(
 ) -> netanvil_types::Result<Box<dyn RateController>> {
     let controller =
         netanvil_core::build_rate_controller(config, timing, start, clock, trace_file)?;
-    let Some(dir) = std::env::var_os("NETANVIL_RECORD_DECISIONS") else {
-        return Ok(controller);
-    };
-    let mut recorder = Recorder::new(controller, new_file(Path::new(&dir)));
+    let dir = std::env::var_os("NETANVIL_RECORD_DECISIONS");
+    Ok(match dir {
+        Some(dir) => record_to(Path::new(&dir), controller, config, timing),
+        None => controller,
+    })
+}
+
+/// `controller`, which was built from `config` and `timing`, with a file in `dir`.
+pub fn record_to(
+    dir: &Path,
+    controller: Box<dyn RateController>,
+    config: &RateConfig,
+    timing: &ControlTiming,
+) -> Box<dyn RateController> {
+    let mut out = BufWriter::new(new_file(dir));
     let config = serde_json::to_string(config).unwrap();
-    writeln!(recorder.out, "c {config} {timing:?}").unwrap();
-    Ok(Box::new(recorder))
+    writeln!(out, "c {config} {timing:?}").unwrap();
+    Box::new(Recorder { controller, out })
 }
 
 /// The file of the next controller of the test on this thread.
@@ -71,17 +82,12 @@ fn new_file(dir: &Path) -> File {
     File::create_new(&path).unwrap_or_else(|e| panic!("cannot record to {}: {e}", path.display()))
 }
 
-pub struct Recorder {
+struct Recorder {
     controller: Box<dyn RateController>,
     out: BufWriter<File>,
 }
 
 impl Recorder {
-    pub fn new(controller: Box<dyn RateController>, file: File) -> Self {
-        let out = BufWriter::new(file);
-        Self { controller, out }
-    }
-
     fn state(&self) -> String {
         let mut hasher = DefaultHasher::new();
         for metric in self.controller.controller_state() {

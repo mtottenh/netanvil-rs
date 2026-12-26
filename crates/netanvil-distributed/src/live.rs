@@ -251,7 +251,6 @@ pub(crate) struct Seen<'a> {
     pub error: Option<&'a str>,
     /// What it said about its machine.
     pub notes: &'a [String],
-    pub workers: usize,
     /// When it answered the last time.
     pub answered: Instant,
     pub report: Option<&'a Arc<WindowReport>>,
@@ -790,6 +789,13 @@ impl Agent {
     }
 }
 
+fn in_flight(report: &WindowReport) -> InFlight {
+    InFlight {
+        requests: report.in_flight,
+        connections: report.saturation.connections,
+    }
+}
+
 fn between(last: &WindowReport, now: &WindowReport, needs: Needs) -> Option<Window> {
     let counts = now.totals.since(last.totals)?;
     let histograms = now.histograms.since(&last.histograms)?;
@@ -833,8 +839,8 @@ fn between(last: &WindowReport, now: &WindowReport, needs: Needs) -> Option<Wind
         counts,
         totals: now.measured,
         dropped_total: load.map_or(0, |load| load.dropped_measured),
-        in_flight_before: Some(InFlight::of(&last.saturation)),
-        in_flight: Some(InFlight::of(&now.saturation)),
+        in_flight_before: Some(in_flight(last)),
+        in_flight: Some(in_flight(now)),
         window: &window,
         saturation: &saturation,
     });
@@ -940,7 +946,6 @@ mod tests {
                     state: *state,
                     error: error.as_deref(),
                     notes: &[],
-                    workers: 2,
                     answered: self.1.get(&id.0).copied().unwrap_or_else(Instant::now),
                     report: report.as_ref(),
                 });
@@ -1071,7 +1076,6 @@ mod tests {
             for (agent, waiting) in waits.into_iter().enumerate() {
                 agents.report(agent, 100, 10);
                 let report = Arc::make_mut(agents.0[agent].3.as_mut().unwrap());
-                report.saturation.in_flight_count = report.in_flight;
                 report.saturation.connections = Some(ConnectionUse {
                     open: 5 - waiting,
                     waiting,

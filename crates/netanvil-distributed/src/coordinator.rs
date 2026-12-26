@@ -1653,7 +1653,6 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             },
             error: node.error.as_deref(),
             notes: &node.warnings,
-            workers: node.workers,
             answered: node.reported,
             report: node.report.as_ref(),
         });

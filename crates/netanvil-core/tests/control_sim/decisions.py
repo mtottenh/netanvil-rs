@@ -59,7 +59,8 @@ class Recording:
         updates = [line.split() for line in self.lines if line.startswith("u ")]
         self.rates = [float(update[1]) for update in updates]
         self.cuts = int(updates[-1][-2]) if updates else 0
-        self.mean = sum(self.rates) / len(self.rates) if updates else 0.0
+        # Some random configurations allow rates whose sum is too large for a float.
+        self.mean = sum(rate / len(self.rates) for rate in self.rates)
 
     def moved_rates(self):
         return [line.split()[1] for line in self.lines if line[0] in "urt"]

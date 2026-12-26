@@ -631,7 +631,8 @@ fn a_wait_for_a_command_that_is_over_does_not_begin_again() {
         _ => (130.0, 20_000.0),
     };
     let first = (130.0, 10.0);
-    // The first bad window ends after 15 s, the command was 20 s and more ago.
+    // The first bad window ends 15 s after the command. With a latency of 20 s, the
+    // wait would not be over if it still followed the latency.
     assert_eq!(cut_after_command(None, first, then), Some(15.0));
 }
 

@@ -131,9 +131,11 @@ leader, which writes down what they change.
 
 Only leaders and whoever reads the metrics have to reach this port. A firewall that lets
 nobody else through protects running tests: strangers cannot do anything here, but each of
-their connections takes time of the thread that also answers the leader. A test goes on
-while they open up to about 10,000 per second. With more of them, a leader that has lost its
-connection may not get through in time, and then the agent stops the test.
+their connections takes time of the thread that also answers the leader. If a leader has
+lost its connection and does not get through in time, the agent stops the test. A leader
+that comes back from the same address does, while strangers open up to about 10,000
+connections per second. If it has a new address, or shares one with them, a few thousand per
+second can be too many.
 
 The agent reads its files again every 10 seconds, also during a test, so a new
 certificate, CA or list of revoked certificates (_crl.pem_) needs no restart. Each

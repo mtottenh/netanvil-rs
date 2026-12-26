@@ -74,6 +74,8 @@ impl UserCa {
     pub fn reset(dir: &Path, now: SystemTime) -> Result<Self, Error> {
         let above = files::above(dir);
         files::check_dir(above)?;
+        // Nobody else takes away the one that is there now.
+        let _until_the_end = files::lock(dir)?;
         if files::exists(dir)? {
             // It is deleted there.
             let old = files::unfinished_dir(above)?;

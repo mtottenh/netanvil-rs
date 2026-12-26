@@ -140,8 +140,8 @@ _user-ca/_
 	_ca.key_, which only the owner can read, and its certificate _ca.crt_. Only this daemon
 	trusts it.
 
-_users.lock_
-	Is empty. While one command changes the list, others wait.
+_users.lock_, _user-ca.lock_
+	Are empty. While one command changes the list or the CA, others wait.
 
 _.netanvil-new-\*_
 	What is not finished yet. If a command or the daemon was killed, it can be left over, also

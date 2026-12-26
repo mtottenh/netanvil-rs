@@ -2,13 +2,15 @@
 
 use std::io;
 
-use netanvil_types::{ClientError, ExecutionError};
+use netanvil_types::{ClientError, ExecutionError, MORE_FILES};
 
 /// Limits of this machine, as opposed to anything the target did.
 fn client_limit(e: &io::Error) -> Option<ClientError> {
     match e.raw_os_error()? {
         libc::EADDRNOTAVAIL | libc::EADDRINUSE => Some(ClientError::PortsExhausted(e.to_string())),
-        libc::EMFILE | libc::ENFILE => Some(ClientError::FdsExhausted(e.to_string())),
+        libc::EMFILE => Some(ClientError::FdsExhausted(format!("{e}. {MORE_FILES}"))),
+        // That of the whole machine.
+        libc::ENFILE => Some(ClientError::FdsExhausted(e.to_string())),
         libc::EMSGSIZE => Some(ClientError::InvalidRequest(e.to_string())),
         _ => None,
     }
@@ -63,6 +65,19 @@ mod tests {
             connect(libc::ECONNREFUSED),
             ExecutionError::Connect(_)
         ));
+    }
+
+    /// People see the first error of a kind, at most 200 characters.
+    #[test]
+    fn a_lack_of_files_comes_with_advice() {
+        let says = |errno| classify_connect(io::Error::from_raw_os_error(errno)).to_string();
+        let error = says(libc::EMFILE);
+        assert!(error.contains("Too many open files"), "{error}");
+        assert!(
+            error.ends_with(MORE_FILES)
+                && error.len() <= netanvil_types::failure::MAX_MESSAGE_CHARS
+        );
+        assert!(!says(libc::ENFILE).contains(MORE_FILES), "of the machine");
     }
 
     #[test]

@@ -277,5 +277,5 @@ fn health_sampling_reports_the_state_of_connections() {
     let result = run(config, Hooks::default()).unwrap();
     assert!(result.total_requests > 0);
     assert_eq!(result.total_errors, 0, "{:?}", result.counts);
-    assert!(result.saturation.tcp_rtt_mean_ms > 0.0);
+    assert!(result.saturation.tcp_rtt_mean_ms > Some(0.0));
 }

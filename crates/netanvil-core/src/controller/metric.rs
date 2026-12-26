@@ -469,6 +469,8 @@ mod tests {
                 counts,
                 abandoned_requests: 0,
                 backpressure_drops: 0,
+                is_complete: true,
+                rate_warnings: &[],
                 response_time: &quantile,
                 service_time: &quantile,
             };

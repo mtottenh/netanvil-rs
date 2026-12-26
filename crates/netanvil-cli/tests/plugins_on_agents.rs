@@ -157,8 +157,11 @@ impl Cluster {
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
         let counts = ["total_errors", "generator_errors"].map(|name| result[name].as_u64());
         assert_eq!(counts, [Some(0); 2], "{what}: {result}");
-        for node in result["nodes"].as_array().unwrap() {
-            assert!(node["total_requests"].as_u64() > Some(0), "{what}: {node}");
+        for agent in result["agents"].as_array().unwrap() {
+            assert!(
+                agent["total_requests"].as_u64() > Some(0),
+                "{what}: {agent}"
+            );
         }
         let requests: Vec<String> = server
             .requests()

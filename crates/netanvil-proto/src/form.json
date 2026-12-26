@@ -1,0 +1,364 @@
+{
+  "live view": {
+    "abandoned_requests": 1,
+    "agents": [
+      {
+        "active": false,
+        "id": "a",
+        "target_rps": 0.0,
+        "total_errors": 0,
+        "total_requests": 0,
+        "window": {
+          "latency_p99_ms": null,
+          "request_rate_rps": 0.0
+        }
+      }
+    ],
+    "backpressure_drops": 0,
+    "broken": 0,
+    "bytes_received": 2000,
+    "bytes_sent": 1000,
+    "client_errors": 0,
+    "elapsed_secs": 0.0,
+    "error_ratio": 0.1,
+    "event_log_drops": 0,
+    "first_errors": [
+      {
+        "message": "status 503",
+        "outcome": "rejected"
+      }
+    ],
+    "generator_errors": 0,
+    "in_flight_drops": 0,
+    "md5_mismatches": 0,
+    "not_connected": 0,
+    "packets": {
+      "given_up": 0,
+      "loss_ratio": {
+        "max": 0.1,
+        "min": 0.1
+      },
+      "lost": 1,
+      "received": 9,
+      "sent": 10,
+      "surplus": 0
+    },
+    "rejected": 1,
+    "remaining_secs": 0.0,
+    "target_rps": 0.0,
+    "tcp_fast_open": {
+      "accepted": 1,
+      "ignored": 0,
+      "lost": 0,
+      "no_cookie": 0
+    },
+    "timeouts": 0,
+    "total_errors": 1,
+    "total_requests": 10,
+    "unanswered": 1,
+    "window": {
+      "error_ratio": null,
+      "in_flight": 3,
+      "in_flight_limit": 100,
+      "latency_p50_ms": null,
+      "latency_p90_ms": null,
+      "latency_p99_ms": null,
+      "request_rate_rps": 0.0,
+      "saturation": {
+        "assessment": "Healthy",
+        "backpressure_ratio": 0.0,
+        "client_signals": [
+          "Backpressure"
+        ],
+        "connection_wait_max_ms": 0.0,
+        "connection_wait_mean_ms": 0.0,
+        "connection_wait_ratio": 0.0,
+        "cpu_affinity_ratio": null,
+        "delayed_request_ratio": 0.0,
+        "handout_lead_mean_ms": null,
+        "only_some_workers_behind": false,
+        "rate_achievement_ratio": 0.0,
+        "scheduling_delay_max_ms": 0.0,
+        "scheduling_delay_mean_ms": 0.0,
+        "server_signals": [
+          "Errors"
+        ],
+        "service_time_mean_ms": 2.0,
+        "service_time_usual_ms": 1.0,
+        "spin_ratio": 0.0,
+        "task_delay_max_ms": 0.0,
+        "task_delay_mean_ms": 0.0,
+        "tcp_retransmit_ratio": null,
+        "tcp_rtt_max_ms": null,
+        "tcp_rtt_mean_ms": null,
+        "timer_delay_max_ms": 0.0,
+        "timer_delay_mean_ms": 0.0,
+        "worker_delay_max_ms": 0.0,
+        "worker_delay_mean_ms": 0.0,
+        "workers_behind": 1,
+        "worst_workers": [
+          {
+            "backpressure_drops": 2,
+            "cpu": 1,
+            "requests_due": 6,
+            "worker": 0
+          }
+        ]
+      },
+      "service_time_p50_ms": null,
+      "service_time_p90_ms": null,
+      "service_time_p99_ms": null,
+      "throughput_recv_mbps": null,
+      "throughput_send_mbps": null
+    }
+  },
+  "no result": {
+    "error": "the target is missing",
+    "format_version": 2
+  },
+  "result": {
+    "abandoned_requests": 1,
+    "agents": [
+      {
+        "abandoned_requests": 1,
+        "addr": "localhost:9090",
+        "backpressure_drops": 0,
+        "broken": 0,
+        "bytes_received": 2000,
+        "bytes_sent": 1000,
+        "certificate": "agent-1",
+        "client_errors": 0,
+        "duration_secs": 2.0,
+        "error": "no answer",
+        "error_ratio": 0.1,
+        "event_log_drops": 0,
+        "first_errors": [
+          {
+            "message": "status 503",
+            "outcome": "rejected"
+          }
+        ],
+        "generator_errors": 0,
+        "id": "a",
+        "in_flight_drops": 0,
+        "latency_max_ms": 3.000319,
+        "latency_overflow_count": 0,
+        "latency_p50_ms": 3.000319,
+        "latency_p90_ms": 3.000319,
+        "latency_p99_ms": 3.000319,
+        "md5_mismatches": 0,
+        "not_connected": 0,
+        "packets": {
+          "given_up": 0,
+          "loss_ratio": {
+            "max": 0.1,
+            "min": 0.1
+          },
+          "lost": 1,
+          "received": 9,
+          "sent": 10,
+          "surplus": 0
+        },
+        "rejected": 1,
+        "request_rate_rps": 5.0,
+        "response_header_values": {
+          "x-status": {
+            "other": 0,
+            "values": {
+              "200": 9
+            }
+          }
+        },
+        "saturation": {
+          "assessment": "Healthy",
+          "backpressure_ratio": 0.0,
+          "client_signals": [
+            "Backpressure"
+          ],
+          "connection_wait_max_ms": 0.0,
+          "connection_wait_mean_ms": 0.0,
+          "connection_wait_ratio": 0.0,
+          "cpu_affinity_ratio": null,
+          "delayed_request_ratio": 0.0,
+          "handout_lead_mean_ms": null,
+          "only_some_workers_behind": false,
+          "rate_achievement_ratio": 0.0,
+          "scheduling_delay_max_ms": 0.0,
+          "scheduling_delay_mean_ms": 0.0,
+          "server_signals": [
+            "Errors"
+          ],
+          "service_time_mean_ms": 2.0,
+          "service_time_usual_ms": 1.0,
+          "spin_ratio": 0.0,
+          "task_delay_max_ms": 0.0,
+          "task_delay_mean_ms": 0.0,
+          "tcp_retransmit_ratio": null,
+          "tcp_rtt_max_ms": null,
+          "tcp_rtt_mean_ms": null,
+          "timer_delay_max_ms": 0.0,
+          "timer_delay_mean_ms": 0.0,
+          "worker_delay_max_ms": 0.0,
+          "worker_delay_mean_ms": 0.0,
+          "workers_behind": 1,
+          "worst_workers": [
+            {
+              "backpressure_drops": 2,
+              "cpu": 1,
+              "requests_due": 6,
+              "worker": 0
+            }
+          ]
+        },
+        "service_time_max_ms": 2.000895,
+        "service_time_p50_ms": 2.000895,
+        "service_time_p90_ms": 2.000895,
+        "service_time_p99_ms": 2.000895,
+        "status": "failed",
+        "stuck_threads": 0,
+        "target_rps": 5.0,
+        "tcp_fast_open": {
+          "accepted": 1,
+          "ignored": 0,
+          "lost": 0,
+          "no_cookie": 0
+        },
+        "throughput_recv_mbps": 0.008,
+        "throughput_send_mbps": 0.004,
+        "timeouts": 0,
+        "total_errors": 1,
+        "total_requests": 10,
+        "unanswered": 1,
+        "warnings": [
+          "few ports"
+        ]
+      }
+    ],
+    "backpressure_drops": 0,
+    "broken": 0,
+    "bytes_received": 2000,
+    "bytes_sent": 1000,
+    "client_errors": 0,
+    "duration_secs": 2.0,
+    "error": "1 of 1 agents failed",
+    "error_ratio": 0.1,
+    "event_log_drops": 0,
+    "first_errors": [
+      {
+        "message": "status 503",
+        "outcome": "rejected"
+      }
+    ],
+    "format_version": 2,
+    "generator_errors": 0,
+    "in_flight_drops": 0,
+    "latency_max_ms": 3.000319,
+    "latency_overflow_count": 0,
+    "latency_p50_ms": 3.000319,
+    "latency_p90_ms": 3.000319,
+    "latency_p99_ms": 3.000319,
+    "md5_mismatches": 0,
+    "not_connected": 0,
+    "packets": {
+      "given_up": 0,
+      "loss_ratio": {
+        "max": 0.1,
+        "min": 0.1
+      },
+      "lost": 1,
+      "received": 9,
+      "sent": 10,
+      "surplus": 0
+    },
+    "rejected": 1,
+    "request_rate_rps": 5.0,
+    "response_header_values": {
+      "x-status": {
+        "other": 0,
+        "values": {
+          "200": 9
+        }
+      }
+    },
+    "saturation": {
+      "assessment": "Healthy",
+      "backpressure_ratio": 0.0,
+      "client_signals": [
+        "Backpressure"
+      ],
+      "connection_wait_max_ms": 0.0,
+      "connection_wait_mean_ms": 0.0,
+      "connection_wait_ratio": 0.0,
+      "cpu_affinity_ratio": null,
+      "delayed_request_ratio": 0.0,
+      "handout_lead_mean_ms": null,
+      "only_some_workers_behind": false,
+      "rate_achievement_ratio": 0.0,
+      "scheduling_delay_max_ms": 0.0,
+      "scheduling_delay_mean_ms": 0.0,
+      "server_signals": [
+        "Errors"
+      ],
+      "service_time_mean_ms": 2.0,
+      "service_time_usual_ms": 1.0,
+      "spin_ratio": 0.0,
+      "task_delay_max_ms": 0.0,
+      "task_delay_mean_ms": 0.0,
+      "tcp_retransmit_ratio": null,
+      "tcp_rtt_max_ms": null,
+      "tcp_rtt_mean_ms": null,
+      "timer_delay_max_ms": 0.0,
+      "timer_delay_mean_ms": 0.0,
+      "worker_delay_max_ms": 0.0,
+      "worker_delay_mean_ms": 0.0,
+      "workers_behind": 1,
+      "worst_workers": [
+        {
+          "backpressure_drops": 2,
+          "cpu": 1,
+          "requests_due": 6,
+          "worker": 0
+        }
+      ]
+    },
+    "service_time_max_ms": 2.000895,
+    "service_time_p50_ms": 2.000895,
+    "service_time_p90_ms": 2.000895,
+    "service_time_p99_ms": 2.000895,
+    "stuck_threads": 0,
+    "tcp_fast_open": {
+      "accepted": 1,
+      "ignored": 0,
+      "lost": 0,
+      "no_cookie": 0
+    },
+    "throughput_recv_mbps": 0.008,
+    "throughput_send_mbps": 0.004,
+    "timeouts": 0,
+    "total_errors": 1,
+    "total_requests": 10,
+    "unanswered": 1,
+    "verdict": {
+      "criteria": [
+        {
+          "actual": null,
+          "criterion": "latency-p99 < 200",
+          "met": false,
+          "reason": "no value",
+          "unanswered": 1
+        }
+      ],
+      "failures": {
+        "abandoned": 0,
+        "backpressure_drops": 0,
+        "errors": 0,
+        "generator_errors": 0,
+        "in_flight_drops": 0
+      },
+      "notes": [
+        "1 request got no answer"
+      ],
+      "passed": false
+    }
+  }
+}

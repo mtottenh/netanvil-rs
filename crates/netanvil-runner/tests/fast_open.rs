@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use netanvil_core::{Report, TestResult};
+use netanvil_core::TestResult;
 use netanvil_runner::{run, Hooks};
 use netanvil_test_servers::{network, recording};
 use netanvil_types::{
@@ -83,12 +83,9 @@ fn every_protocol_with_connections_uses_it() {
         assert_eq!(http.distinct(), ["GET / HTTP/1.1"]);
         assert_eq!(http.connections(), 20);
 
-        let json = serde_json::to_value(&result).unwrap();
-        let accepted = result.tcp_fast_open.unwrap().accepted;
-        assert_eq!(json["tcp_fast_open"]["accepted"], accepted);
-        let text = Report::new(&result).to_string();
-        let expected = format!("TCP Fast Open:   {accepted:>10} of 20 connections");
-        assert!(text.contains(&expected), "{text}");
+        let used = result.tcp_fast_open.unwrap();
+        let expected = "of 20 connections";
+        assert!(used.describe().starts_with(expected), "{used:?}");
     });
 }
 
@@ -143,9 +140,7 @@ fn nothing_is_said_about_it_without_the_option() {
         let result = run(config, Hooks::default()).unwrap();
         assert_eq!(result.total_errors, 0);
         assert_eq!(result.counts.fast_open, FastOpenCounts::default());
-        let json = serde_json::to_value(&result).unwrap();
-        assert!(json.get("tcp_fast_open").is_none());
-        assert!(!Report::new(&result).to_string().contains("Fast Open"));
+        assert_eq!(result.tcp_fast_open, None);
     });
 }
 

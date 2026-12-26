@@ -31,7 +31,7 @@ in the [archive](archive/README.md).
   - [x] One form of a test for the command line, the leader and agents
   - [ ] HTTP options in a section of their own, like those of the other protocols
   - [x] API documentation from the routes
-- [ ] One format of results for `test` and `leader`, in JSON and Prometheus
+- [x] One format of results for `test` and `leader`, in JSON and Prometheus
 - [x] Bodies of requests that are shared, not copied
 
 ## Open

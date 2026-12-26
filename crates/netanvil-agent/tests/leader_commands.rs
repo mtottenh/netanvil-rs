@@ -10,7 +10,7 @@ use netanvil_certs::testing;
 use netanvil_proto::cluster::*;
 use netanvil_serve::{ClientTls, Kind};
 use netanvil_test_servers::recording::{self, Recording};
-use netanvil_types::{EventLogOutput, Placement, RateConfig, TestConfig};
+use netanvil_types::{EventLogOutput, FirstErrors, Placement, RateConfig, TestConfig, HIDDEN};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -24,6 +24,8 @@ struct Agent {
     url: String,
     leader: reqwest::blocking::Client,
     monitoring: reqwest::blocking::Client,
+    /// Where there is nothing but metrics.
+    metrics_url: String,
     /// `at_ms` of the latest report, which every request confirms.
     heard: Cell<u64>,
 }
@@ -39,6 +41,8 @@ fn start_agent_in(artifacts: Option<&std::path::Path>) -> Agent {
         server.set_artifact_dir(dir.into());
     }
     let url = format!("https://{}", server.local_addr().unwrap());
+    let metrics = server.serve_metrics("127.0.0.1:0", testing::access(Kind::Agent));
+    let metrics_url = format!("https://{}", metrics.unwrap());
     std::thread::spawn(move || server.run());
     let client = |kind| {
         let certificate = testing::client(kind, Kind::Agent);
@@ -52,6 +56,7 @@ fn start_agent_in(artifacts: Option<&std::path::Path>) -> Agent {
         url,
         leader: client(Kind::Leader),
         monitoring: client(Kind::Metrics),
+        metrics_url,
         heard: Cell::new(0),
     }
 }
@@ -179,7 +184,7 @@ impl Agent {
         let samples = text.lines().filter(|line| !line.starts_with('#'));
         samples
             .map(|line| line.rsplit_once(' ').unwrap())
-            .filter(|(name, _)| name.contains("_total") || name.contains("_latency_nanoseconds"))
+            .filter(|(name, _)| name.contains("_total") || name.contains("latency_seconds_"))
             .map(|(name, value)| (name.to_owned(), value.parse().unwrap()))
             .collect()
     }
@@ -220,12 +225,12 @@ fn an_agent_sends_when_it_is_its_turn() {
     assert_eq!(start("t", 1, 5), Some(RefusalCode::Invalid));
     // The fourth of five workers, and one request per second altogether.
     assert_eq!(start("t", 2, 3), None);
-    assert_eq!(agent.result("t").result.unwrap().counts.requests, 0);
+    assert_eq!(agent.result("t").result.unwrap().tally.counts.requests, 0);
 
     assert_eq!(agent.prepare("u", LONG, &config(&server, 5)), None);
     agent.await_phase("u", TestPhase::Ready);
     assert_eq!(start("u", 1, 3), None);
-    let sent = agent.result("u").result.unwrap().counts.requests;
+    let sent = agent.result("u").result.unwrap().tally.counts.requests;
     assert_eq!((sent, server.requests().len()), (1, 1));
 }
 
@@ -241,7 +246,7 @@ fn no_more_requests_are_sent_than_the_leader_allows() {
     assert_eq!(server.requests().len(), 20);
     assert_eq!(command("rate", 2, 35), None);
     let result = agent.result("t").result.unwrap();
-    assert_eq!(result.counts.requests, 35);
+    assert_eq!(result.tally.counts.requests, 35);
     assert_eq!(server.requests().len(), 35);
 }
 
@@ -283,19 +288,22 @@ fn counters_only_go_up_and_agree_with_the_result() {
         assert!(found.next().is_none(), "several {name}");
         *value as u64
     };
-    let counts = &result.counts;
+    let counts = &result.tally.counts;
     assert!(result.saturation.backpressure_drops > 1000);
     assert!(counts.timeouts > 0);
     for (name, expected) in [
         (
-            "backpressure_drops_total",
+            "netanvil_backpressure_drops_total",
             result.saturation.backpressure_drops,
         ),
-        ("requests_total", counts.requests),
+        ("netanvil_requests_total", counts.requests),
         ("\"timed_out\"", counts.timeouts),
-        ("bytes_sent_total", counts.bytes_sent),
-        ("bytes_received_total", counts.bytes_received),
-        ("nanoseconds_count", result.histograms.response_time.len()),
+        ("sent_bytes_total", counts.bytes_sent),
+        ("received_bytes_total", counts.bytes_received),
+        (
+            "latency_seconds_count",
+            result.tally.histograms.response_time.len(),
+        ),
     ] {
         assert_eq!(total(name), expected, "{name}");
     }
@@ -338,10 +346,10 @@ fn a_test_goes_through_its_phases() {
     assert_eq!(outcome.error, None);
     let result = outcome.result.unwrap();
     // Exact, although the last window was reported before the end.
-    assert_eq!(result.counts.requests, server.requests().len() as u64);
+    assert_eq!(result.tally.counts.requests, server.requests().len() as u64);
     assert_eq!(
-        result.histograms.response_time.len(),
-        result.counts.requests
+        result.tally.histograms.response_time.len(),
+        result.tally.counts.requests
     );
     assert!(agent.is_idle());
 }
@@ -435,7 +443,7 @@ fn late_rate_commands_are_refused() {
     assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
     let outcome = agent.result("t");
     assert!(outcome.error.unwrap().contains("own API"));
-    assert!(outcome.result.unwrap().counts.requests > 0);
+    assert!(outcome.result.unwrap().tally.counts.requests > 0);
 }
 
 /// The agent is ready, but the leader never says to start.
@@ -511,7 +519,7 @@ fn a_test_ends_when_its_leader_is_gone() {
     let outcome = agent.result("running");
     let error = outcome.error.unwrap();
     assert!(error.contains("no contact with the leader"), "{error}");
-    assert!(outcome.result.unwrap().counts.requests >= 40);
+    assert!(outcome.result.unwrap().tally.counts.requests >= 40);
 
     let sent = server.requests().len();
     assert_eq!(agent.prepare("ready", lease, &test), None);
@@ -566,7 +574,7 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
     still_waits();
     stop();
     await_idle();
-    assert!(agent.result("t").result.unwrap().abandoned_requests > 0);
+    assert!(agent.result("t").result.unwrap().tally.abandoned_requests > Some(0));
 
     // The leader can ask for it, and whether that arrives twice does not matter.
     assert_eq!(agent.prepare("now", LONG, &test), None);
@@ -583,7 +591,7 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
     }
     let outcome = agent.result("now");
     assert_eq!(outcome.error, None);
-    assert!(outcome.result.unwrap().abandoned_requests > 0);
+    assert!(outcome.result.unwrap().tally.abandoned_requests > Some(0));
 
     // One that was started by hand.
     let (status, body) = agent.send("POST", "/test/start", &test);
@@ -678,8 +686,8 @@ fn a_stop_just_after_the_end_does_not_change_the_result() {
     let outcome = agent.result("t");
     assert_eq!(outcome.error, None);
     let result = outcome.result.unwrap();
-    assert_eq!(result.abandoned_requests, 0);
-    assert_eq!(result.counts.requests, server.requests().len() as u64);
+    assert_eq!(result.tally.abandoned_requests, Some(0));
+    assert_eq!(result.tally.counts.requests, server.requests().len() as u64);
 }
 
 fn refuses_changes(agent: &Agent, why: &str) {
@@ -750,6 +758,52 @@ fn a_test_that_cannot_run_says_why() {
     assert!(agent.is_idle());
 }
 
+/// They can quote the plugin, and only the leader may see that.
+#[test]
+fn messages_of_errors_are_only_for_the_leader() {
+    let _alone = alone();
+    let (agent, server) = (start_agent(), recording::http());
+    // Without any request there would be no result.
+    let source = format!(
+        "n = 0 function generate(ctx) n = n + 1 if n % 2 == 0 then error('word-in-plugin') end \
+         return {{ method = 'GET', url = 'http://{}/' }} end",
+        server.addr
+    );
+    let test = TestConfig {
+        plugin: Some(netanvil_types::PluginConfig {
+            plugin_type: netanvil_types::PluginType::Lua,
+            source: source.into(),
+            limits: Default::default(),
+        }),
+        ..config(&server, 4)
+    };
+    let is_hidden = || {
+        for url in [&agent.url, &agent.metrics_url] {
+            let answer = agent.monitoring.get(format!("{url}/metrics")).send();
+            let said: Value = answer.unwrap().json().unwrap();
+            let error = json!({ "outcome": "generator_error", "message": HIDDEN });
+            assert_eq!(said["first_errors"], json!([error]), "{said}");
+        }
+    };
+    let told = |errors: &FirstErrors<f64>| errors.list()[0].message.contains("word-in-plugin");
+    assert_eq!(agent.prepare("t", LONG, &test), None);
+    agent.await_phase("t", TestPhase::Ready);
+    assert_eq!(agent.rate("start", "t", 1, 50.0), None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let window = loop {
+        assert!(Instant::now() < deadline);
+        match agent.report("t").window {
+            Some(window) if !window.first_errors.is_empty() => break window,
+            _ => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    assert!(told(&window.first_errors));
+    is_hidden();
+    let result = agent.result("t").result.unwrap();
+    assert!(told(&result.tally.first_errors));
+    is_hidden();
+}
+
 /// The default limit for request bodies is 2 MB.
 #[test]
 fn a_large_plugin_can_be_sent() {
@@ -812,7 +866,7 @@ fn requests_of_a_leader_that_receives_nothing_do_not_renew_the_lease() {
     assert_eq!(server.requests().len(), sent, "load after the lease");
     let outcome = agent.result("t");
     assert!(outcome.error.unwrap().contains("no contact"));
-    assert_eq!(outcome.result.unwrap().counts.requests, sent as u64);
+    assert_eq!(outcome.result.unwrap().tally.counts.requests, sent as u64);
 }
 
 /// A target that never answers.
@@ -852,7 +906,7 @@ fn a_test_that_only_waits_for_answers_needs_no_leader() {
     assert_eq!(agent.report("t").phase, TestPhase::Draining);
     let outcome = agent.result("t");
     assert_eq!(outcome.error, None);
-    assert_eq!(outcome.result.unwrap().abandoned_requests, 5);
+    assert_eq!(outcome.result.unwrap().tally.abandoned_requests, Some(5));
 }
 
 #[test]

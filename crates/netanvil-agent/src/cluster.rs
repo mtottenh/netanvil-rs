@@ -8,9 +8,11 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use netanvil_core::{TestResult, WorkerCommand};
+use netanvil_api::node_result;
+use netanvil_core::WorkerCommand;
 use netanvil_proto::cluster::*;
 use netanvil_serve::{route, without_values, Caller, ClientAddress, Permission, Routes};
+use netanvil_types::text::printable;
 use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -37,7 +39,7 @@ struct Refused(RefusalCode, String);
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
         let Self(code, error) = self;
-        tracing::warn!(?code, "refusing a command: {error}");
+        tracing::warn!(?code, "refusing a command: {}", printable(&error));
         let status = match code {
             RefusalCode::Invalid | RefusalCode::Other => StatusCode::BAD_REQUEST,
             RefusalCode::WrongTest => StatusCode::NOT_FOUND,
@@ -374,18 +376,4 @@ async fn result(State(agent): State<Agent>, body: Bytes) -> Answer<TestOutcome> 
         error: outcome.error.clone(),
         result: outcome.result.as_ref().map(node_result),
     }))
-}
-
-fn node_result(r: &TestResult) -> NodeResult {
-    NodeResult {
-        duration_secs: r.duration.as_secs_f64(),
-        workers: r.workers,
-        last_sent_secs: r.last_sent.as_secs_f64(),
-        counts: r.counts,
-        abandoned_requests: r.abandoned_requests,
-        packets: r.packets(),
-        histograms: r.histograms.clone(),
-        header_counts: r.response_header_values.clone(),
-        saturation: r.saturation.clone(),
-    }
 }

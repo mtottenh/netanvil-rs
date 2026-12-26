@@ -13,12 +13,12 @@ use netanvil_serve::{
 };
 use rustls::pki_types::CertificateDer;
 use rustls::ServerConfig;
-use tokio::sync::Semaphore;
 use tracing::Level;
 
 use crate::desk::{self, Desk};
 use crate::issuer::unavailable;
 use crate::messages::{Again, Message, Reply};
+use crate::threads::Threads;
 use crate::users::LOG_IN_AGAIN;
 use crate::{Failure, Granted, Issuer, Method, Outcome, Proven, Unfinished, Users};
 
@@ -40,14 +40,14 @@ struct Inner {
     looks: Looks,
     audit: Audit,
     desk: Desk<Unfinished>,
-    /// Whoever has it can use the disk.
-    turns: Arc<Semaphore>,
+    /// For whoever has to wait for the disk.
+    disk: Threads,
 }
 
 impl Entrance {
-    /// How many logins can use the disk at the same time. All others wait, and nobody waits
+    /// How many clients can use the disk at the same time. All others wait, and nobody waits
     /// for them who does something else.
-    const TURNS: usize = 4;
+    const AT_THE_DISK: usize = 4;
 
     /// How many logins can wait until their client says something more.
     pub const MAX_UNFINISHED: usize = desk::MAX;
@@ -75,7 +75,7 @@ impl Entrance {
             looks: Looks::default(),
             audit,
             desk: Desk::new(),
-            turns: Arc::new(Semaphore::new(Self::TURNS)),
+            disk: Threads::new(Self::AT_THE_DISK),
         }))))
     }
 
@@ -99,7 +99,7 @@ impl Entrance {
             tls,
             issuer,
             desk,
-            turns,
+            disk,
             ..
         } = &*self.0;
         let Visit {
@@ -134,15 +134,10 @@ impl Entrance {
                 }))
             }
             Outcome::Proven(proven) => {
-                let turn = turns.clone().acquire_owned().await.map_err(unavailable)?;
                 let inner = self.0.clone();
-                // Not on a thread that serves everybody, as it waits for the disk. If the
-                // client hangs up, it is recorded all the same that he has logged in.
-                let given = tokio::task::spawn_blocking(move || {
-                    let _turn = turn;
-                    inner.finish(proven, client)
-                });
-                given.await.map_err(unavailable)?.map(Reply::Certificate)
+                // If the client hangs up, it is recorded all the same that he has logged in.
+                let given = disk.run(move || inner.finish(proven, client)).await;
+                given.map_err(unavailable)?.map(Reply::Certificate)
             }
         }
     }
@@ -378,12 +373,20 @@ mod tests {
         }
     }
 
-    /// With no user in the list.
     fn entrance(machine: &Machine, dir: &Path) -> Arc<Entrance> {
+        entrance_with(machine, dir, Asks)
+    }
+
+    /// With no user in the list.
+    fn entrance_with(
+        machine: &Machine,
+        dir: &Path,
+        method: impl Method + 'static,
+    ) -> Arc<Entrance> {
         let list = dir.join("users.json");
         Users::change(&list, machine.now(), |_| Ok(())).unwrap();
         let files = machine.dir().files(Kind::Server);
-        let methods: Vec<Box<dyn Method>> = vec![Box::new(Asks)];
+        let methods: Vec<Box<dyn Method>> = vec![Box::new(method)];
         let (audit, clock) = (Audit::default(), machine.clock());
         Entrance::new(&files, &list, &dir.join("ca"), methods, audit, clock).unwrap()
     }
@@ -437,6 +440,62 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(logins(), 0);
+    }
+
+    /// Its end takes a while, and then there is an error in the program.
+    struct EndsBadly(&'static RwLock<()>);
+
+    impl Method for EndsBadly {
+        fn id(&self) -> &'static str {
+            "asks"
+        }
+
+        fn start(&self, _: Value, _: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
+            struct End(&'static RwLock<()>);
+            impl Exchange for End {
+                fn next(
+                    self: Box<Self>,
+                    _: Value,
+                    _: Binding,
+                ) -> BoxFuture<'static, Result<Step, Unproven>> {
+                    Box::pin(async { Err(Unproven::Refused("nobody".into())) })
+                }
+            }
+            impl Drop for End {
+                fn drop(&mut self) {
+                    let _until = self.0.read();
+                    panic!("expected");
+                }
+            }
+            Box::pin(async {
+                Ok(Step::Ask {
+                    reply: Value::Null,
+                    not_before: Duration::ZERO,
+                    then: Box::new(End(self.0)),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_login_is_no_matter_of_others() {
+        static UNTIL: RwLock<()> = RwLock::new(());
+        let ends = UNTIL.write().unwrap();
+        let (machine, tmp) = (Machine::new(), tempfile::tempdir().unwrap());
+        let entrance = entrance_with(&machine, tmp.path(), EndsBadly(&UNTIL));
+        // The first ones lose their places.
+        let mut last = Value::Null;
+        for _ in 0..3 * Entrance::MAX_UNFINISHED_PER_CLIENT {
+            last = say(&entrance, start()).await.unwrap();
+        }
+        assert_eq!(entrance.0.desk.count(), Entrance::MAX_UNFINISHED_PER_CLIENT);
+        drop(ends);
+        // This one ends while the method thinks about its answer, so there is none.
+        let refused = say(&entrance, next(&last)).await.unwrap_err();
+        assert_eq!(refused.status, 503, "{refused:?}");
+        for _ in 0..Entrance::MAX_UNFINISHED_PER_CLIENT {
+            say(&entrance, start()).await.unwrap();
+        }
     }
 
     /// The disk may take its time.

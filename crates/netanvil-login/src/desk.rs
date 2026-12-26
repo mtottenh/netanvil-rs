@@ -20,6 +20,9 @@ pub(crate) const MAX_PER_CLIENT: usize = 4;
 /// No connection stays open between the messages of a login, so what has been said so far
 /// is kept here, as a `T`. Whoever has begun a login need not come back, so there is an end
 /// to their number and to their time.
+///
+/// A login that is over is dropped when the table is free for others again: this can do
+/// anything.
 pub(crate) struct Desk<T>(Arc<Mutex<Table<T>>>);
 
 struct Table<T> {
@@ -78,15 +81,14 @@ impl<T: Send + 'static> Desk<T> {
         } else {
             None
         };
-        if let Some(id) = too_many {
-            table.logins.remove(&id);
-        }
+        let over = too_many.and_then(|id| table.logins.remove(&id));
         let here = Arc::downgrade(&self.0);
         // It cannot be faster than this function, which has the lock.
         let end = tokio::spawn(async move {
             tokio::time::sleep(rest).await;
             if let Some(table) = here.upgrade() {
-                table.lock().unwrap().logins.remove(&id);
+                let over = table.lock().unwrap().logins.remove(&id);
+                drop(over);
             }
         });
         table.count += 1;
@@ -97,6 +99,8 @@ impl<T: Send + 'static> Desk<T> {
             end: end.abort_handle(),
         };
         table.logins.insert(id, entry);
+        drop(table);
+        drop(over);
         Ok(id)
     }
 
@@ -123,9 +127,12 @@ impl<T> Taken<T> {
     /// The login needs one more message. It has the same ID and ends at the same time.
     pub fn put_back(self, login: T) -> Id {
         let mut table = self.table.lock().unwrap();
-        if let Some(entry) = table.logins.get_mut(&self.id) {
-            entry.login = Some(login);
-        }
+        let over = match table.logins.get_mut(&self.id) {
+            Some(entry) => entry.login.replace(login),
+            None => Some(login),
+        };
+        drop(table);
+        drop(over);
         self.id
     }
 }
@@ -142,6 +149,8 @@ impl<T> Drop for Taken<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     const LONG: Duration = Duration::from_secs(900);
@@ -221,6 +230,42 @@ mod tests {
         }
         // On the average, it is 39.5 of the last 50 if everybody has the same chance.
         assert!((35 * 20..44 * 20).contains(&there), "{there} of 1000");
+    }
+
+    /// Notes when it is dropped whether others can use the desk then.
+    struct Login(Arc<Desk<Login>>, Arc<AtomicUsize>);
+
+    impl Drop for Login {
+        fn drop(&mut self) {
+            let is_free = self.0 .0.try_lock().is_ok();
+            self.1.fetch_add(is_free.into(), Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_happens_at_the_end_of_a_login_keeps_nobody_waiting() {
+        let (desk, dropped) = (Arc::new(Desk::new()), Arc::new(AtomicUsize::new(0)));
+        let keep = |from| {
+            let login = Login(desk.clone(), dropped.clone());
+            desk.keep(network(from), login, LONG).unwrap()
+        };
+        let (taken, login) = desk.take(keep(0)).unwrap();
+        for _ in 0..MAX_PER_CLIENT {
+            keep(0);
+        }
+        // The first one is not at the desk, and has lost its place now.
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        taken.put_back(login);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        // Another one is too many for its address, and these for all.
+        keep(0);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        (1..=MAX as u32).map(keep).for_each(drop);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2 + MAX_PER_CLIENT);
+        // The time of all others ends.
+        tokio::time::sleep(LONG + Duration::from_secs(1)).await;
+        assert_eq!(desk.count(), 0);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2 + MAX_PER_CLIENT + MAX);
     }
 
     #[tokio::test]

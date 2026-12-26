@@ -1342,9 +1342,12 @@ the first time. The leader shows its CA together with its certificate, so a fing
 enough.
 
 A method can need several messages, for example to wait until somebody has confirmed something
-elsewhere. Each has a connection of its own, and `Desk` keeps what has been said so far. Once
-it is clear who somebody is, a thread of its own reads the list and the CA and writes the line
-of the audit log, so nobody else waits until that is on the disk.
+elsewhere. Each has a connection of its own, and `Desk` keeps what has been said so far. The
+thread that serves everybody runs no code of a method: a method has 100 threads of its own for
+that (`Threads`). If it waits for something without an end, or there is an error in it, only
+this login fails, with the status 503 and a line in the audit log. Once it is clear who
+somebody is, another such thread reads the list and the CA and writes the line of the audit log,
+so nobody else waits until that is on the disk.
 
 **Metrics.** Prometheus gets certificates that are good for nothing else: one from the CA of
 the cluster for agents, and one from each leader daemon, where it logs in.

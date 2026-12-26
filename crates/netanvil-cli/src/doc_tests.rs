@@ -2069,6 +2069,11 @@ fn limits_of_logins() -> Vec<Place> {
         ),
         (
             architecture,
+            paragraph(architecture, "A method can need several messages"),
+            vec![format!("has {} threads of its own", Issuer::THREADS)],
+        ),
+        (
+            architecture,
             row(architecture, "| Logins that need another message |"),
             vec![
                 format!("| {all}, and {of_one} from one address."),

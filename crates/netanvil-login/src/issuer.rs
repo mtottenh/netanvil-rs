@@ -1,16 +1,19 @@
 //! Who gets a certificate.
 
 use std::fmt;
+use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use netanvil_certs::{Details, PublicKey, Request, UserCa};
 use netanvil_serve::{Mark, Name};
 use serde_json::Value;
+use tokio::runtime::Handle;
+use tokio::time::timeout;
 
-use crate::{
-    Binding, BoxFuture, Exchange, Method, Proof, Start, Step, Subject, Unproven, User, Users,
-};
+use crate::threads::Threads;
+use crate::{Binding, Exchange, Method, Proof, Start, Step, Subject, Unproven, User, Users};
 
 /// Gives certificates to those who can prove that they are in the list of users.
 ///
@@ -27,10 +30,17 @@ use crate::{
 /// [`start`](Self::start) and [`next`](Self::next) are for the first of these steps, and
 /// [`finish`](Self::finish) for all others. It reads and writes files.
 pub struct Issuer {
-    methods: Vec<Box<dyn Method>>,
+    methods: Vec<Known>,
     /// The directory of the CA for users.
     ca: PathBuf,
     users: PathBuf,
+}
+
+/// A method, and where its code runs.
+struct Known {
+    id: &'static str,
+    method: Arc<dyn Method>,
+    threads: Threads,
 }
 
 /// How it goes on after a message of a client.
@@ -59,6 +69,7 @@ pub struct Unfinished {
 struct Asked {
     name: Name,
     method: &'static str,
+    threads: Threads,
     key: PublicKey,
     /// See [`Binding::request`].
     request: [u8; 32],
@@ -143,10 +154,23 @@ impl Issuer {
     /// same as if nobody could log in with it.
     pub const PATIENCE: Duration = Duration::from_secs(10);
 
+    /// How many messages each method can think about at the same time. All others wait, and
+    /// this is a part of the time that they have.
+    pub const THREADS: usize = 100;
+
     /// `ca` is the directory of the [`UserCa`], and `users` the file with the list. Both are
     /// read for each login.
     pub fn new(ca: PathBuf, users: PathBuf, methods: Vec<Box<dyn Method>>) -> Self {
-        Self { methods, ca, users }
+        let methods = methods.into_iter().map(|method| Known {
+            id: method.id(),
+            method: method.into(),
+            threads: Threads::new(Self::THREADS),
+        });
+        Self {
+            methods: methods.collect(),
+            ca,
+            users,
+        }
     }
 
     /// Deal with the first message of a client. `connection` is
@@ -168,9 +192,9 @@ impl Issuer {
             message,
         } = start;
         Start::check_version(version)?;
-        let method = self.methods.iter().find(|known| known.id() == method);
-        let method = method.ok_or_else(|| {
-            let known: Vec<_> = self.methods.iter().map(|method| method.id()).collect();
+        let known = self.methods.iter().find(|known| known.id == method);
+        let known = known.ok_or_else(|| {
+            let known: Vec<_> = self.methods.iter().map(|known| known.id).collect();
             Failure::Unusable(format!(
                 "one can log in at this leader with: {}",
                 known.join(", ")
@@ -180,12 +204,15 @@ impl Issuer {
             .map_err(|e| Failure::Unusable(format!("the certificate request: {e}")))?;
         let asked = Asked {
             name: name.parse().map_err(Failure::Unusable)?,
-            method: method.id(),
+            method: known.id,
+            threads: known.threads.clone(),
             key: request.key,
             request: to.request,
             until: now() + Duration::from_secs(60 * Self::MINUTES),
         };
-        let step = answer(&asked, method.start(message, to)).await?;
+        let method = known.method.clone();
+        let step = answer(&asked, async move { method.start(message, to).await });
+        let step = step.await?;
         go_on(asked, step, now())
     }
 
@@ -208,7 +235,8 @@ impl Issuer {
             connection,
             request: asked.request,
         };
-        let step = answer(&asked, then.next(message, to)).await?;
+        let step = answer(&asked, async move { then.next(message, to).await });
+        let step = step.await?;
         go_on(asked, step, now())
     }
 
@@ -259,20 +287,26 @@ impl Issuer {
     }
 }
 
-/// What a method says to a message. One that waits for something else for too long is not
-/// asked any more.
+/// What a method says to a message. Nobody else waits for that, and nobody waits for too long.
 async fn answer(
     asked: &Asked,
-    step: BoxFuture<'_, Result<Step, Unproven>>,
+    step: impl Future<Output = Result<Step, Unproven>> + Send + 'static,
 ) -> Result<Step, Failure> {
-    match tokio::time::timeout(Issuer::PATIENCE, step).await {
-        Ok(step) => Ok(step?),
-        Err(_) => Err(unavailable(format!(
-            "{} has not come to an end within {} s",
-            asked.method,
+    let (runtime, threads) = (Handle::current(), asked.threads.clone());
+    let answer = asked.threads.run(move || {
+        // A method that waits as it should ends then, and the thread is free again.
+        let step = runtime.block_on(async { timeout(Issuer::PATIENCE, step).await });
+        step.map(|step| step.map(|step| threads.keep(step)))
+    });
+    let method = asked.method;
+    Err(unavailable(match timeout(Issuer::PATIENCE, answer).await {
+        Ok(Ok(Ok(step))) => return Ok(step?),
+        Ok(Err(why)) => format!("{method}: {why}"),
+        Ok(Ok(Err(_))) | Err(_) => format!(
+            "{method} has not come to an end within {} s",
             Issuer::PATIENCE.as_secs()
-        ))),
-    }
+        ),
+    }))
 }
 
 fn go_on(asked: Asked, step: Step, now: SystemTime) -> Result<Outcome, Failure> {

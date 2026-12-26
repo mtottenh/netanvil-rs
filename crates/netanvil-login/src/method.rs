@@ -18,8 +18,13 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The side of the leader.
 ///
-/// It must not keep a thread busy while it waits for something, and nobody waits for it
-/// longer than [`Issuer::PATIENCE`](crate::Issuer::PATIENCE).
+/// Its code, and that of an [`Exchange`], runs on threads that do nothing else. If it panics
+/// or waits for something, only this login fails or takes longer. Nobody waits for it longer
+/// than [`Issuer::PATIENCE`]. It should wait with `await`, as that ends then. Otherwise it keeps
+/// its thread, and there are only [`Issuer::THREADS`] for each method.
+///
+/// [`Issuer::PATIENCE`]: crate::Issuer::PATIENCE
+/// [`Issuer::THREADS`]: crate::Issuer::THREADS
 pub trait Method: Send + Sync {
     /// What it is called in the list of users and in the first message.
     fn id(&self) -> &'static str;

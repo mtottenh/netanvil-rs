@@ -15,6 +15,7 @@ use netanvil_login::{
 use netanvil_serve::Kind;
 use rcgen::CertificateParams;
 use serde_json::{json, Value};
+use tokio::sync::Notify;
 
 /// Everything in which somebody could look for a role.
 fn greedy() -> Value {
@@ -376,8 +377,26 @@ async fn a_login_ends_after_a_while() {
 }
 
 /// It waits for something that never comes, for the first message or for a later one.
+#[derive(Clone)]
 struct Deaf {
     from_the_start: bool,
+    /// When it begins to wait, and when somebody has ended that.
+    begins: Arc<Notify>,
+    ends: Arc<Notify>,
+}
+
+impl Deaf {
+    async fn wait(self) -> Result<Step, Unproven> {
+        struct Ends(Arc<Notify>);
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let _ends = Ends(self.ends);
+        self.begins.notify_one();
+        std::future::pending().await
+    }
 }
 
 impl Method for Deaf {
@@ -388,14 +407,12 @@ impl Method for Deaf {
     fn start(&self, _: Value, _: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
         Box::pin(async {
             if self.from_the_start {
-                std::future::pending::<()>().await;
+                return self.clone().wait().await;
             }
             Ok(Step::Ask {
                 reply: Value::Null,
                 not_before: Duration::ZERO,
-                then: Box::new(Deaf {
-                    from_the_start: false,
-                }),
+                then: Box::new(self.clone()),
             })
         })
     }
@@ -403,27 +420,44 @@ impl Method for Deaf {
 
 impl Exchange for Deaf {
     fn next(self: Box<Self>, _: Value, _: Binding) -> BoxFuture<'static, Result<Step, Unproven>> {
-        Box::pin(std::future::pending())
+        Box::pin(self.wait())
     }
 }
 
-/// The clock of the runtime goes on by itself when there is nothing else to do.
+/// The clock of the runtime only goes on when somebody wants it to.
 #[tokio::test(start_paused = true)]
 async fn nobody_waits_for_a_method_that_never_answers() {
     for from_the_start in [true, false] {
-        let leader = Leader::with(vec![Box::new(Deaf { from_the_start })]);
+        let deaf = Deaf {
+            from_the_start,
+            begins: Arc::default(),
+            ends: Arc::default(),
+        };
+        let leader = Leader::with(vec![Box::new(deaf.clone())]);
         let mut start = ann();
         start.method = "deaf".into();
         let begin = tokio::time::Instant::now();
-        let failure = match leader.start(start).await {
-            Err(failure) => failure,
-            Ok(outcome) => {
-                assert!(!from_the_start);
-                let next = leader.next(unfinished(outcome), Value::Null, CONNECTION);
-                next.await.err().unwrap()
-            }
+        let answer = async {
+            let failure = match leader.start(start).await {
+                Err(failure) => failure,
+                Ok(outcome) => {
+                    assert!(!from_the_start);
+                    let next = leader.next(unfinished(outcome), Value::Null, CONNECTION);
+                    next.await.err().unwrap()
+                }
+            };
+            assert_eq!(begin.elapsed(), Issuer::PATIENCE);
+            failure
         };
-        assert_eq!(begin.elapsed().as_secs(), Issuer::PATIENCE.as_secs());
+        let time = async {
+            deaf.begins.notified().await;
+            let last = Duration::from_secs(1);
+            tokio::time::advance(Issuer::PATIENCE - last).await;
+            tokio::time::advance(last).await;
+            // It does not wait any longer either.
+            deaf.ends.notified().await;
+        };
+        let (failure, ()) = tokio::join!(answer, time);
         assert!(matches!(failure, Failure::Unavailable(_)), "{failure:?}");
         let reason = failure.reason();
         assert!(
@@ -431,6 +465,83 @@ async fn nobody_waits_for_a_method_that_never_answers() {
             "{reason}"
         );
         assert!(!failure.answer().contains("deaf"));
+    }
+}
+
+/// There is a mistake in its code, wherever `message` says.
+struct Faulty;
+
+impl Faulty {
+    fn fail(here: &str, message: &Value) {
+        assert_ne!(message, here, "expected");
+    }
+}
+
+impl Method for Faulty {
+    fn id(&self) -> &'static str {
+        "faulty"
+    }
+
+    fn start(&self, message: Value, _: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
+        Self::fail("at once", &message);
+        Box::pin(async move {
+            Self::fail("a little later", &message);
+            Ok(Step::Ask {
+                reply: Value::Null,
+                not_before: Duration::ZERO,
+                then: Box::new(Faulty),
+            })
+        })
+    }
+}
+
+impl Exchange for Faulty {
+    fn next(
+        self: Box<Self>,
+        message: Value,
+        _: Binding,
+    ) -> BoxFuture<'static, Result<Step, Unproven>> {
+        Self::fail("at once", &message);
+        Box::pin(async move {
+            Self::fail("a little later", &message);
+            Ok(Step::Proven(Subject("somebody".into())))
+        })
+    }
+}
+
+/// It is as if nobody could log in with it. All others can.
+#[tokio::test]
+async fn an_error_in_a_method_ends_one_login() {
+    let key = SshKeyPair::ed25519();
+    let leader = Leader::with(vec![Box::new(Faulty), Box::new(SshKey)]);
+    leader.add("ann", Kind::Operator, key.proof());
+    for (first, second) in [
+        ("at once", ""),
+        ("a little later", ""),
+        ("", "at once"),
+        ("", "a little later"),
+    ] {
+        let message = Start {
+            method: "faulty".into(),
+            message: first.into(),
+            ..ann()
+        };
+        let failure = match leader.start(message).await {
+            Err(failure) => failure,
+            Ok(outcome) => {
+                assert_eq!(first, "");
+                let next = leader.next(unfinished(outcome), second.into(), CONNECTION);
+                next.await.err().unwrap()
+            }
+        };
+        assert!(matches!(failure, Failure::Unavailable(_)), "{failure:?}");
+        let reason = failure.reason();
+        assert!(
+            reason.starts_with("faulty: there was an error in the program"),
+            "{reason}"
+        );
+        assert!(!failure.answer().contains("faulty"));
+        leader.log_in(start("ann", &key)).await;
     }
 }
 

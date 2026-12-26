@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use common::{Parts, Signs, SshKeyPair};
@@ -448,7 +448,8 @@ async fn a_new_ca_ends_all_logins() {
 
 /// It needs a second message, and maybe it never answers.
 struct Slow {
-    hangs: bool,
+    /// Nobody can read this until it does.
+    until: Option<&'static RwLock<()>>,
 }
 
 const SLOW: &str = "slow";
@@ -460,8 +461,11 @@ impl Method for Slow {
 
     fn start(&self, message: Value, _: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
         Box::pin(async move {
-            if self.hangs {
-                std::future::pending::<()>().await;
+            match (self.until, message.as_str()) {
+                (Some(_), Some("wait")) => std::future::pending().await,
+                // Not as it should be: the thread cannot do anything else.
+                (Some(until), _) => drop(until.read()),
+                (None, _) => {}
             }
             Ok(Step::Ask {
                 reply: json!({ "do": message }),
@@ -486,9 +490,16 @@ impl Exchange for Then {
 }
 
 /// The client for that. It has seen this.
-#[derive(Default)]
 struct SlowProver {
+    first: &'static str,
     seen: Vec<Value>,
+}
+
+impl SlowProver {
+    fn new(first: &'static str) -> Self {
+        let seen = Vec::new();
+        Self { first, seen }
+    }
 }
 
 impl Prover for SlowProver {
@@ -497,7 +508,7 @@ impl Prover for SlowProver {
     }
 
     fn first(&mut self, _: &Binding) -> Result<Value, String> {
-        Ok("something".into())
+        Ok(self.first.into())
     }
 
     fn answer(&mut self, reply: Value) -> Result<Answer, String> {
@@ -508,13 +519,13 @@ impl Prover for SlowProver {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_login_can_need_several_connections() {
-    let daemon = Daemon::with(vec![Box::new(SshKey), Box::new(Slow { hangs: false })]);
+    let daemon = Daemon::with(vec![Box::new(SshKey), Box::new(Slow { until: None })]);
     let proof = Proof {
         method: SLOW.into(),
         subject: "ann of the company".into(),
     };
     daemon.add("ann", Kind::Viewer, proof);
-    let mut prover = SlowProver::default();
+    let mut prover = SlowProver::new("something");
     let files = daemon.log_in("ann", &mut prover).await.unwrap();
     assert_eq!(prover.seen, [json!({ "do": "something" })]);
     assert_eq!(get(&mut daemon.connect(&files, Kind::Viewer)).0, 200);
@@ -539,11 +550,41 @@ impl Method for Talkative {
     }
 }
 
+/// There is a mistake in its code.
+struct Faulty;
+
+impl Method for Faulty {
+    fn id(&self) -> &'static str {
+        SLOW
+    }
+
+    fn start(&self, _: Value, _: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
+        panic!("expected")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_in_a_method_is_an_answer_and_a_line_in_the_log() {
+    let daemon = Daemon::with(vec![Box::new(Faulty), Box::new(SshKey)]);
+    let key = SshKeyPair::ed25519();
+    daemon.add("ann", Kind::Viewer, key.proof());
+    let mut prover = SlowProver::new("something");
+    let error = daemon.log_in("eve", &mut prover).await.unwrap_err();
+    assert!(error.contains("nobody can log in like this"), "{error}");
+    let line = daemon.audit().pop().unwrap();
+    assert_eq!(line["status"], 503, "{line}");
+    let why = "slow: there was an error in the program, which the log describes";
+    assert_eq!(line["error"], why);
+    // All others still can.
+    let files = daemon.log_in_with_key("ann", &key).await.unwrap();
+    assert_eq!(get(&mut daemon.connect(&files, Kind::Viewer)).0, 200);
+}
+
 /// Whoever controls a leader could fill the memory of those who log in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_only_takes_so_much_from_a_leader() {
     let daemon = Daemon::with(vec![Box::new(Talkative)]);
-    let mut prover = SlowProver::default();
+    let mut prover = SlowProver::new("something");
     let error = daemon.log_in("ann", &mut prover).await.unwrap_err();
     assert!(error.ends_with(" is too long"), "{error}");
     assert!(prover.seen.is_empty());
@@ -551,18 +592,27 @@ async fn a_client_only_takes_so_much_from_a_leader() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_method_that_hangs_keeps_nobody_else_waiting() {
-    let daemon = Daemon::with(vec![Box::new(SshKey), Box::new(Slow { hangs: true })]);
-    let daemon = Arc::new(daemon);
+    static UNTIL: RwLock<()> = RwLock::new(());
+    // To the end of this test, when all threads have to end as well.
+    let _hanging = UNTIL.write().unwrap();
+    let slow = Slow {
+        until: Some(&UNTIL),
+    };
+    let daemon = Daemon::with(vec![Box::new(SshKey), Box::new(slow)]);
     let key = SshKeyPair::ed25519();
     daemon.add("ann", Kind::Viewer, key.proof());
-    let hanging: Vec<_> = (0..8)
-        .map(|_| {
+    // Each time more than there are threads for everybody.
+    let hanging: Vec<_> = ["wait", "block"]
+        .into_iter()
+        .cycle()
+        .take(8)
+        .map(|first| {
             let (leader, visitor) = (daemon.leader(), daemon.visitor());
             let request = NewKey::new().unwrap().request().unwrap();
             // A prover stays on its thread.
             let runtime = Handle::current();
             std::thread::spawn(move || {
-                let mut prover = SlowProver::default();
+                let mut prover = SlowProver::new(first);
                 runtime.block_on(leader.log_in(&visitor, "eve", request, &mut prover))
             })
         })

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 
@@ -180,8 +181,14 @@ pub fn run(
             _ = interrupted => Err(anyhow!("interrupted; the agents may still be busy for a while")),
         }
     });
+    // Somebody may be logging in, which is written down. But a disk that does not answer
+    // holds up nothing.
+    rt.shutdown_timeout(LAST_WORK);
     Ok(ended?)
 }
+
+/// How long the daemon waits for what still has to be written at its end.
+const LAST_WORK: Duration = Duration::from_secs(5);
 
 /// Whether nothing else helps. If the daemon hangs, it cannot say so. A restart is of no use
 /// against anything else, such as agents that cannot be reached, or a disk that does not
@@ -192,8 +199,6 @@ fn needs_restart(api: &dyn ServerTls, leader: &dyn ClientTls) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use netanvil_certs::testing::Machine;
     use netanvil_serve::Kind;
 

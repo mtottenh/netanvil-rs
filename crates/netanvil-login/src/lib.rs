@@ -20,6 +20,7 @@ mod messages;
 mod method;
 mod ssh;
 mod start;
+mod threads;
 mod users;
 
 pub use client::{about_clocks, Leader};

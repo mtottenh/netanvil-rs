@@ -723,17 +723,22 @@ fn server_signals(load: &Load, metrics: &AggregateMetrics) -> Vec<ServerSignal> 
     // Those that failed inside the client may never have got to the server, and a queue
     // can have any number of them.
     let client_errors = metrics.counts().client_errors;
-    let errors = ratio(
+    let (errors, judged) = (
         metrics.total_errors() - client_errors,
         requests - client_errors,
     );
+    // One of the few that are left says little about the server.
+    let are_errors_enough = errors >= 3 || client_errors <= judged;
     // Most requests that have no answer are then in the queue for connections, and
     // the server has never seen them. It may still be too slow, but this does not
     // show it.
     let only_queued = waits_dominate(metrics) && !load.ended_in_silence;
 
     present([
-        (ServerSignal::Errors, errors > 0.05),
+        (
+            ServerSignal::Errors,
+            ratio(errors, judged) > 0.05 && are_errors_enough,
+        ),
         (ServerSignal::SlowResponses, service_p99_ns > 5_000_000_000),
         (ServerSignal::InFlightLimit, limit_reached && !only_queued),
         (ServerSignal::NoResponses, load.stalled),
@@ -1290,8 +1295,13 @@ mod tests {
         // Of those that the server got, half failed, or few.
         let waits = vec![ClientSignal::TooFewConnections];
         let blamed = vec![ServerSignal::Errors];
-        assert_eq!(signals(98, 96, 0, 0), (waits.clone(), blamed));
-        assert_eq!(signals(52, 50, 0, 0), (waits, vec![]));
+        assert_eq!(signals(97, 94, 0, 0), (waits.clone(), blamed.clone()));
+        assert_eq!(signals(52, 50, 0, 0), (waits.clone(), vec![]));
+        // One or two of so few can be an accident, unless it is just a short test.
+        assert_eq!(signals(99, 98, 0, 0), (waits.clone(), vec![]));
+        assert_eq!(signals(98, 96, 0, 0), (waits.clone(), vec![]));
+        assert_eq!(signals(62, 60, 0, 0), (waits, vec![]));
+        assert_eq!(signals(6, 0, 0, 0), (vec![], blamed));
     }
 
     /// Ticks of a second with one worker that is silent after 3 seconds, and

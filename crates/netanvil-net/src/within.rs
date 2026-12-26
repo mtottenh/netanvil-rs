@@ -13,7 +13,7 @@ use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// So many turns in a row have to bring nothing for a request before it ends. One is
 /// not enough if the reply goes through another task, which may first need more of it.
@@ -53,10 +53,10 @@ pub(crate) async fn until<F: Future>(
     limit: Duration,
     mut future: Pin<&mut F>,
 ) -> Result<F::Output, Elapsed> {
-    let Some(end) = Instant::now().checked_add(limit) else {
+    let Some(end) = netanvil_clock::now().checked_add(limit) else {
         return Ok(future.await);
     };
-    let mut timer = pin!(compio::time::sleep_until(end));
+    let mut timer = pin!(netanvil_clock::sleep_until(end));
     poll_fn(|cx| match future.as_mut().poll(cx) {
         Poll::Ready(output) => Poll::Ready(Ok(output)),
         Poll::Pending => timer.as_mut().poll(cx).map(|()| Err(Elapsed)),
@@ -142,11 +142,12 @@ pub async fn take_turn() {
         }
         // Without io_uring, it is refused before the event loop runs.
     }
-    compio::time::sleep(Duration::from_micros(10)).await;
+    netanvil_clock::sleep(Duration::from_micros(10)).await;
 }
 
 #[cfg(test)]
 mod tests {
+    use netanvil_clock::{blocking, sim};
     use std::io::Write;
 
     use compio::io::AsyncRead;
@@ -181,76 +182,88 @@ mod tests {
         if let Poll::Ready(output) = futures::poll!(request.as_mut()) {
             return output;
         }
-        std::thread::sleep(10 * MS);
+        blocking::sleep(10 * MS);
         request.await
     }
 
-    #[compio::test]
-    async fn a_reply_in_time_counts_even_if_it_is_noticed_late() {
-        // Each time, the choice could be right by accident.
-        for _ in 0..30 {
-            let socket = socket_with(1);
-            held_up(pin!(receive(&socket, 1)))
-                .await
-                .expect("it is there");
-        }
+    #[test]
+    fn a_reply_in_time_counts_even_if_it_is_noticed_late() {
+        sim::run(async {
+            // Each time, the choice could be right by accident.
+            for _ in 0..30 {
+                let socket = socket_with(1);
+                held_up(pin!(receive(&socket, 1)))
+                    .await
+                    .expect("it is there");
+            }
+        });
     }
 
     /// In a task, which could run again without a turn of the event loop.
-    #[compio::test]
-    async fn completed_operations_are_handed_out_in_one_turn() {
-        let requests = compio::runtime::spawn(async {
-            for _ in 0..100 {
-                let socket = socket_with(1);
-                let mut request = pin!(receive(&socket, 1));
-                assert!(futures::poll!(request.as_mut()).is_pending());
-                take_turn().await;
-                assert!(futures::poll!(request.as_mut()).is_ready());
-            }
+    #[test]
+    fn completed_operations_are_handed_out_in_one_turn() {
+        sim::run(async {
+            let requests = compio::runtime::spawn(async {
+                for _ in 0..100 {
+                    let socket = socket_with(1);
+                    let mut request = pin!(receive(&socket, 1));
+                    assert!(futures::poll!(request.as_mut()).is_pending());
+                    take_turn().await;
+                    assert!(futures::poll!(request.as_mut()).is_ready());
+                }
+            });
+            requests.await.unwrap();
         });
-        requests.await.unwrap();
     }
 
-    #[compio::test]
-    async fn a_reply_in_many_parts_counts() {
-        const PARTS: usize = 4 * QUIET_TURNS as usize;
-        let socket = socket_with(PARTS);
-        held_up(pin!(receive(&socket, PARTS)))
-            .await
-            .expect("it is there");
-    }
-
-    #[compio::test]
-    async fn a_reply_that_another_task_receives_counts() {
-        let (tx, mut rx) = oneshot();
-        compio::runtime::spawn(async move {
-            receive(&socket_with(2), 2).await;
-            let _ = tx.send(());
-        })
-        .detach();
-        held_up(pin!(&mut rx)).await.expect("it is there");
-    }
-
-    #[compio::test]
-    async fn the_limit_applies() {
-        let start = Instant::now();
-        assert_eq!(
-            within(5 * MS, pin!(std::future::pending::<()>())).await,
-            None
-        );
-        assert!(start.elapsed() >= 5 * MS);
-        assert_eq!(within(Duration::MAX, pin!(async { 1 })).await, Some(1));
-    }
-
-    #[compio::test]
-    async fn a_reply_without_an_end_does_not_go_on_for_ever() {
-        let mut polls = 0;
-        let endless = poll_fn(|cx| {
-            polls += 1;
-            cx.waker().wake_by_ref();
-            Poll::<()>::Pending
+    #[test]
+    fn a_reply_in_many_parts_counts() {
+        sim::run(async {
+            const PARTS: usize = 4 * QUIET_TURNS as usize;
+            let socket = socket_with(PARTS);
+            held_up(pin!(receive(&socket, PARTS)))
+                .await
+                .expect("it is there");
         });
-        assert!(finish(pin!(endless), || {}).await.is_none());
-        assert_eq!(polls, MAX_TURNS + 1);
+    }
+
+    #[test]
+    fn a_reply_that_another_task_receives_counts() {
+        sim::run(async {
+            let (tx, mut rx) = oneshot();
+            compio::runtime::spawn(async move {
+                receive(&socket_with(2), 2).await;
+                let _ = tx.send(());
+            })
+            .detach();
+            held_up(pin!(&mut rx)).await.expect("it is there");
+        });
+    }
+
+    #[test]
+    fn the_limit_applies() {
+        sim::run(async {
+            let start = netanvil_clock::now();
+            assert_eq!(
+                within(5 * MS, pin!(std::future::pending::<()>())).await,
+                None
+            );
+            assert_eq!(netanvil_clock::since(start), 5 * MS);
+            assert_eq!(within(Duration::MAX, pin!(async { 1 })).await, Some(1));
+        });
+    }
+
+    #[test]
+    fn a_reply_without_an_end_does_not_go_on_for_ever() {
+        sim::run(async {
+            let mut polls = 0;
+            let endless = poll_fn(|cx| {
+                polls += 1;
+                cx.waker().wake_by_ref();
+                Poll::<()>::Pending
+            });
+            assert!(finish(pin!(endless), || {}).await.is_none());
+            assert_eq!(polls, MAX_TURNS + 1);
+        });
     }
 }

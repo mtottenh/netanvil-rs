@@ -1,8 +1,9 @@
-//! End-to-end test for external signal PID control.
+//! What the engine does with a source of signals and at a high rate, where
+//! it takes real sockets, other threads or CPU time to show it.
 //!
-//! Proves the full pipeline: config → HTTP poll → MetricsSummary → PID → rate adjustment.
-//! A test server reports a "load" metric that scales with received requests.
-//! The PID controller targets load=70 and must adapt the rate accordingly.
+//! How a signal moves the rate is in `engine_with_target.rs`, on a simulated
+//! clock and with a target that reports its load. Here, one test shows that a
+//! signal which is asked for over HTTP gets as far as that.
 
 mod common;
 
@@ -14,17 +15,13 @@ use std::time::Duration;
 use common::{http_test, run_test};
 use netanvil_http::HttpExecutor;
 use netanvil_types::{
-    BoundsConfig, ConstraintConfig, ExternalMetricRef, GainsConfig, InternalMetric, MetricRef,
-    MetricsSource, RateConfig, SetpointConstraintConfig, TestConfig,
+    BoundsConfig, ConstraintConfig, ExternalMetricRef, GainsConfig, MetricRef, MetricsSource,
+    MissingSignalBehavior, RateConfig, SetpointConstraintConfig, SignalDirection, TestConfig,
 };
 
-/// Test server that:
-/// - Serves GET / (target endpoint for load generation)
-/// - Serves GET /stats returning `{"load": N}` where N scales with request count
-///
-/// The simulated load formula: load = min(100, requests_per_window * 0.1)
-/// So at 700 RPS, load ≈ 70. The PID targeting load=70 should stabilize near 700 RPS.
-fn start_signal_server() -> (SocketAddr, Arc<AtomicU64>) {
+/// A server that answers `GET /` and counts the requests. `GET /stats` says
+/// that its load is 100.
+fn start_server() -> (SocketAddr, Arc<AtomicU64>) {
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
     let request_count = Arc::new(AtomicU64::new(0));
     let count = request_count.clone();
@@ -32,53 +29,17 @@ fn start_signal_server() -> (SocketAddr, Arc<AtomicU64>) {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            use axum::extract::State;
             use axum::routing::get;
-
-            #[derive(Clone)]
-            struct ServerState {
-                request_count: Arc<AtomicU64>,
-                window_count: Arc<AtomicU64>,
-            }
-
-            let state = ServerState {
-                request_count: count.clone(),
-                window_count: Arc::new(AtomicU64::new(0)),
-            };
-
-            // Reset window count periodically (every 500ms)
-            let window = state.window_count.clone();
-            let total = count.clone();
-            tokio::spawn(async move {
-                let mut last_total = 0u64;
-                loop {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    let current = total.load(Ordering::Relaxed);
-                    let delta = current.saturating_sub(last_total);
-                    // Extrapolate to per-second rate
-                    window.store(delta * 2, Ordering::Relaxed);
-                    last_total = current;
-                }
-            });
 
             let app = axum::Router::new()
                 .route(
                     "/",
-                    get(|State(s): State<ServerState>| async move {
-                        s.request_count.fetch_add(1, Ordering::Relaxed);
-                        "OK"
+                    get(move || {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        async { "OK" }
                     }),
                 )
-                .route(
-                    "/stats",
-                    get(|State(s): State<ServerState>| async move {
-                        // Simulated load: proportional to recent request rate
-                        let recent_rps = s.window_count.load(Ordering::Relaxed) as f64;
-                        let load = (recent_rps * 0.1).min(100.0);
-                        axum::Json(serde_json::json!({ "load": load }))
-                    }),
-                )
-                .with_state(state);
+                .route("/stats", get(|| async { r#"{"load": 100.0}"# }));
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -92,33 +53,31 @@ fn start_signal_server() -> (SocketAddr, Arc<AtomicU64>) {
     (addr, request_count)
 }
 
+/// The poller is a thread of its own, which a simulated clock does not reach.
+/// What it reads has to arrive in the windows of the coordinator, and at the
+/// controller: a load of 100 where 70 is wanted takes the rate down.
 #[test]
-fn pid_controller_adapts_rate_based_on_external_server_load() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("netanvil_core=debug")
-        .with_test_writer()
-        .try_init();
-
-    let (server_addr, request_count) = start_signal_server();
-
+fn a_signal_that_is_asked_for_over_http_reaches_the_controller() {
+    let (server_addr, _) = start_server();
+    let load = MetricRef::External(ExternalMetricRef {
+        name: "load".into(),
+        direction: SignalDirection::default(),
+        stale_after_ticks: 3,
+        on_missing: MissingSignalBehavior::default(),
+    });
     let config = TestConfig {
-        targets: vec![format!("http://{}/", server_addr)],
-        duration: Duration::from_secs(6),
+        targets: vec![format!("http://{server_addr}/")],
+        duration: Duration::from_secs(4),
         rate: RateConfig::Adaptive {
             bounds: BoundsConfig {
                 min_rps: 50.0,
                 max_rps: 5000.0,
             },
             warmup: None,
-            initial_rps: Some(2000.0), // start well above equilibrium
+            initial_rps: Some(500.0),
             constraints: vec![ConstraintConfig::Setpoint(SetpointConstraintConfig {
                 id: "load".into(),
-                metric: MetricRef::External(ExternalMetricRef {
-                    name: "load".into(),
-                    direction: netanvil_types::SignalDirection::default(),
-                    stale_after_ticks: 3,
-                    on_missing: netanvil_types::MissingSignalBehavior::default(),
-                }),
+                metric: load,
                 smoother: None,
                 target: 70.0,
                 gains: GainsConfig::Manual {
@@ -133,50 +92,41 @@ fn pid_controller_adapts_rate_based_on_external_server_load() {
             rate_change_limits: None,
         },
         cores: 1,
-        timeout: Some(Duration::from_secs(5)),
         control_interval: Duration::from_secs(1),
         external_metrics: Some(MetricsSource {
-            url: format!("http://{}/stats", server_addr),
+            url: format!("http://{server_addr}/stats"),
             field: "load".into(),
         }),
         ..Default::default()
     };
-
-    let result = run_test(config, |_| {
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let ticks = seen.clone();
+    http_test(config, |_| {
         HttpExecutor::with_timeout(Duration::from_secs(5))
     })
+    .on_progress(move |update| {
+        let signals = update.window.external_signals.clone();
+        ticks.borrow_mut().push((signals, update.target_rps));
+    })
+    .run()
     .unwrap();
 
-    eprintln!(
-        "External signal test result: {} requests, {:.1} req/s, p99={:?}, errors={}",
-        result.total_requests, result.request_rate, result.latency_p99, result.total_errors
-    );
-
-    // The test should have generated requests
-    assert!(
-        result.total_requests > 500,
-        "should have generated significant load, got {}",
-        result.total_requests
-    );
-
-    // The PID should be adapting the rate based on the external load signal.
-    // The exact rate depends on PID dynamics and timing, but we verify:
-    // 1. The system generated real load (requests > 0)
-    // 2. The server saw the requests (server-side verification)
-    // 3. The rate was being adjusted (not stuck at initial)
-
-    // Verify the server's load endpoint was actually polled
-    // (if the signal pipeline wasn't wired, PID would have no feedback and
-    // rate would stay at 1000 or drift based only on client metrics)
-    let total = request_count.load(Ordering::Relaxed);
-    assert!(total > 500, "server should have received requests: {total}");
+    let seen = seen.borrow();
+    let with_signal = seen.iter().filter(|(signals, _)| !signals.is_empty());
+    let signals: Vec<_> = with_signal.map(|(signals, _)| signals.clone()).collect();
+    assert!(!signals.is_empty(), "no window has the signal: {seen:?}");
+    for signal in &signals {
+        assert_eq!(*signal, [("load".to_string(), 100.0)]);
+    }
+    let (_, last_rate) = seen.last().unwrap();
+    assert!(*last_rate < 500.0, "the rate did not go down: {seen:?}");
 }
 
 /// The loop that asks for signals is also the one that stops the test.
 #[test]
 fn an_endless_answer_does_not_hold_up_the_control_loop() {
     use std::io::{Read, Write};
-    let (server_addr, _) = start_signal_server();
+    let (server_addr, _) = start_server();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let metrics_addr = listener.local_addr().unwrap();
     let (asked_tx, asked) = std::sync::mpsc::channel();
@@ -223,57 +173,10 @@ fn an_endless_answer_does_not_hold_up_the_control_loop() {
 }
 
 #[test]
-fn pid_without_external_signal_generates_requests() {
-    let (server_addr, _) = start_signal_server();
-
-    let config = TestConfig {
-        targets: vec![format!("http://{}/", server_addr)],
-        duration: Duration::from_secs(3),
-        rate: RateConfig::Adaptive {
-            bounds: BoundsConfig {
-                min_rps: 10.0,
-                max_rps: 5000.0,
-            },
-            warmup: None,
-            initial_rps: Some(200.0),
-            constraints: vec![ConstraintConfig::Setpoint(SetpointConstraintConfig {
-                id: "LatencyP99".into(),
-                metric: MetricRef::Internal(InternalMetric::LatencyP99),
-                smoother: None,
-                target: 100.0,
-                gains: GainsConfig::Manual {
-                    kp: 0.1,
-                    ki_per_s: 0.05,
-                    kd_s: 0.05,
-                },
-            })],
-            increase: None,
-            cooldown: None,
-            floor: None,
-            rate_change_limits: None,
-        },
-        cores: 1,
-        timeout: Some(Duration::from_secs(5)),
-        control_interval: Duration::from_secs(1),
-        ..Default::default()
-    };
-
-    let result = run_test(config, |_| {
-        HttpExecutor::with_timeout(Duration::from_secs(5))
-    })
-    .unwrap();
-    assert!(
-        result.total_requests > 100,
-        "PID mode should generate requests, got {}",
-        result.total_requests
-    );
-}
-
-#[test]
 fn high_rps_does_not_stall_worker() {
     // Regression test: previously, >500 RPS per core caused the scheduling
     // loop to busy-spin in precision_sleep_until, starving I/O tasks.
-    let (server_addr, request_count) = start_signal_server();
+    let (server_addr, request_count) = start_server();
 
     let config = TestConfig {
         targets: vec![format!("http://{}/", server_addr)],
@@ -303,36 +206,5 @@ fn high_rps_does_not_stall_worker() {
     assert!(
         server_count > 2000,
         "server should have received >2000 requests, got {server_count}"
-    );
-}
-
-#[test]
-fn external_signal_not_configured_does_not_affect_static_rate() {
-    let (server_addr, _) = start_signal_server();
-
-    // No external_metrics — static rate should remain constant
-    let config = TestConfig {
-        targets: vec![format!("http://{}/", server_addr)],
-        duration: Duration::from_secs(2),
-        rate: RateConfig::Static { rps: 100.0 },
-        cores: 1,
-        timeout: Some(Duration::from_secs(5)),
-        control_interval: Duration::from_secs(1),
-        // No external signal configured
-        ..Default::default()
-    };
-
-    let result = run_test(config, |_| {
-        HttpExecutor::with_timeout(Duration::from_secs(5))
-    })
-    .unwrap();
-
-    let expected = 200u64;
-    let lower = (expected as f64 * 0.70) as u64;
-    let upper = (expected as f64 * 1.30) as u64;
-    assert!(
-        result.total_requests >= lower && result.total_requests <= upper,
-        "static rate should be unaffected by absent signal config, got {}",
-        result.total_requests
     );
 }

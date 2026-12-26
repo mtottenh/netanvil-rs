@@ -286,7 +286,7 @@ impl Coordinator {
         let mut next_tick = self.start_time;
         let ended_by_limit = loop {
             // Keep the cadence, but do not try to catch up on missed ticks.
-            let now = Instant::now();
+            let now = netanvil_clock::now();
             next_tick += self.control_interval;
             if next_tick <= now {
                 next_tick = now + self.control_interval;
@@ -296,7 +296,7 @@ impl Coordinator {
             self.tick();
 
             let limit_reached = limit_reached || self.limits_reached();
-            if limit_reached || self.start_time.elapsed() >= self.test_duration {
+            if limit_reached || netanvil_clock::since(self.start_time) >= self.test_duration {
                 // Too late to have cut anything off.
                 self.stopped = None;
                 self.cut_off = false;
@@ -309,7 +309,7 @@ impl Coordinator {
 
         // Rates refer to the time during which measured requests were sent.
         // After a stop command, the timer has not sent any since it was handled.
-        let stopped_at = self.stopped.unwrap_or_else(Instant::now);
+        let stopped_at = self.stopped.unwrap_or_else(netanvil_clock::now);
         tracing::info!(
             elapsed_secs = format!("{:.1}", self.sending_time(stopped_at).as_secs_f64()),
             total_requests = self.total_aggregate.total_requests(),
@@ -330,7 +330,7 @@ impl Coordinator {
             // The last tick only knew the snapshots so far. The workers send
             // another one when they hear of the end.
             self.saturation.stop(stopped_at);
-            self.await_end(Some(Instant::now() + LIMIT_CHECK_INTERVAL))?;
+            self.await_end(Some(netanvil_clock::now() + LIMIT_CHECK_INTERVAL))?;
             self.show_end_of_sending();
         }
         self.await_end(None)?;
@@ -437,14 +437,18 @@ impl Coordinator {
             let mut wake_at = deadline;
             if !self.limits.is_empty() {
                 let first = self.start_time + LIMIT_CHECK_INTERVAL;
-                wake_at = wake_at.min(next_in_cadence(first, LIMIT_CHECK_INTERVAL, Instant::now()));
+                wake_at = wake_at.min(next_in_cadence(
+                    first,
+                    LIMIT_CHECK_INTERVAL,
+                    netanvil_clock::now(),
+                ));
             }
             if !self.warmup_ended {
                 wake_at = wake_at.min(self.measure_from);
             }
             if let Some(time) = self.control.until_next_change() {
                 // None if it is too far away to be represented.
-                let change = Instant::now().checked_add(time);
+                let change = netanvil_clock::now().checked_add(time);
                 wake_at = change.map_or(wake_at, |change| wake_at.min(change));
             }
             let commands = self.external_command_rx.as_ref();
@@ -459,7 +463,7 @@ impl Coordinator {
                 None => {}
             }
             self.change_rate();
-            let now = Instant::now();
+            let now = netanvil_clock::now();
             if !self.warmup_ended && self.measure_from <= now {
                 self.warmup_ended = true;
                 self.saturation.end_warmup();
@@ -524,7 +528,7 @@ impl Coordinator {
         // What was due follows from the target of the past interval, not from
         // the new decision.
         let target_rps = self.control.update(Some(&summary));
-        let now = Instant::now();
+        let now = netanvil_clock::now();
         let saturation = self.saturation.tick(
             now,
             &self.tick_aggregate,
@@ -541,7 +545,7 @@ impl Coordinator {
     /// Like a tick, but the rate does not matter any more.
     fn show_end_of_sending(&mut self) {
         let summary = self.end_window();
-        let now = Instant::now();
+        let now = netanvil_clock::now();
         let saturation = self.saturation.tick(
             now,
             &self.tick_aggregate,
@@ -607,7 +611,7 @@ impl Coordinator {
         }
 
         if let Some(callback) = &mut self.on_progress {
-            let elapsed = self.start_time.elapsed();
+            let elapsed = netanvil_clock::since(self.start_time);
             callback(&ProgressUpdate {
                 elapsed,
                 measured: elapsed.saturating_sub(self.measure_from - self.start_time),
@@ -637,7 +641,7 @@ impl Coordinator {
             WorkerCommand::Hold(command) => {
                 self.control.hold(command);
                 // Zero before the start.
-                let at = self.start_time.elapsed();
+                let at = netanvil_clock::since(self.start_time);
                 self.holds.follow(&self.control, at);
                 return;
             }
@@ -669,7 +673,7 @@ impl Coordinator {
             }
             WorkerCommand::UpdateMetadata(headers) => TimerCommand::UpdateMetadata(headers),
             WorkerCommand::Stop => {
-                let at = *self.stopped.get_or_insert_with(Instant::now);
+                let at = *self.stopped.get_or_insert_with(netanvil_clock::now);
                 self.cut_off = true;
                 for worker in &self.io_workers {
                     let _ = worker.control_tx.send(WorkerControl::AbandonLate);
@@ -677,11 +681,11 @@ impl Coordinator {
                 TimerCommand::Stop { at }
             }
             WorkerCommand::EndLoad => {
-                let at = *self.stopped.get_or_insert_with(Instant::now);
+                let at = *self.stopped.get_or_insert_with(netanvil_clock::now);
                 TimerCommand::Stop { at }
             }
             WorkerCommand::StopNow => {
-                self.stopped.get_or_insert_with(Instant::now);
+                self.stopped.get_or_insert_with(netanvil_clock::now);
                 self.cut_off = true;
                 self.drain_timeout = Duration::ZERO;
                 abort(&self.timer_handle, &self.io_workers);
@@ -699,7 +703,7 @@ impl Coordinator {
             tracing::info!(previous_rps = previous, new_rps = rps, "rate changed");
             // The workers have reported about the time with the old one.
             self.collect();
-            let now = Instant::now();
+            let now = netanvil_clock::now();
             self.saturation.change_target(now, rps);
             self.set_rate(rps, now);
         }

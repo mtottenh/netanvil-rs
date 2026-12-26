@@ -74,7 +74,7 @@ impl ConnectionWait {
     /// For a request that starts now and may take as long as `timeout`.
     pub fn new(timeout: Duration) -> Self {
         Self {
-            start: Instant::now(),
+            start: netanvil_clock::now(),
             timeout: Cell::new(timeout),
             queue: Cell::new(None),
             replies: RefCell::default(),
@@ -117,7 +117,7 @@ impl ConnectionWait {
     /// [`Next::Newest`] applies to the queue with this request.
     pub fn begins(&self, limit: usize, replies: &Rc<ReplyTimes>) -> Next {
         self.is_for(replies);
-        let now = Instant::now();
+        let now = netanvil_clock::now();
         self.queue.set(Some(Queue {
             limit,
             since: now,
@@ -137,7 +137,7 @@ impl ConnectionWait {
     /// that waited longest would have had the highest latency. So a target must
     /// not look fast because they are missing, after it was slow for a moment.
     pub fn ends(&self, replies: &Rc<ReplyTimes>) -> Result<Next, ExecutionError> {
-        let now = Instant::now();
+        let now = netanvil_clock::now();
         self.left_at(now);
         let timeout = self.timeout.get();
         let waited = now - self.start;
@@ -156,7 +156,7 @@ impl ConnectionWait {
 
     /// The wait is over.
     pub(crate) fn left(&self) {
-        self.left_at(Instant::now());
+        self.left_at(netanvil_clock::now());
     }
 
     fn left_at(&self, now: Instant) {
@@ -187,7 +187,7 @@ impl ConnectionWait {
         let timeout = self.timeout.get();
         let needed = replies.time_to_reply(timeout);
         self.had_enough_time.set(!needed.is_zero());
-        self.start.elapsed() + needed <= timeout
+        netanvil_clock::since(self.start) + needed <= timeout
     }
 
     /// The request uses a connection from now on, or opens one. Others can
@@ -231,7 +231,7 @@ impl ConnectionWait {
     /// How long the request has waited for a connection, in total.
     pub fn waited(&self) -> Duration {
         self.queue.get().map_or(Duration::ZERO, |queue| {
-            queue.before + (queue.left.unwrap_or_else(Instant::now) - queue.since)
+            queue.before + (queue.left.unwrap_or_else(netanvil_clock::now) - queue.since)
         })
     }
 
@@ -248,7 +248,7 @@ impl ConnectionWait {
         let Some(queue) = self.queue.get() else {
             return false;
         };
-        let (timeout, now) = (self.timeout.get(), Instant::now());
+        let (timeout, now) = (self.timeout.get(), netanvil_clock::now());
         let replies = self.replies.borrow();
         // It has kept all connections busy, so the wait is its fault too.
         if replies.as_ref().is_some_and(|r| r.is_dead(timeout, now)) {
@@ -284,13 +284,14 @@ impl ConnectionWait {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_clock::{blocking, sim::Sim};
 
     const MS: Duration = Duration::from_millis(1);
 
     /// A request with a timeout of a second that waited this long for its
     /// connection, and then this long for the reply.
     fn wait(queued: Duration, sent: Duration) -> ConnectionWait {
-        let left = Instant::now() - sent;
+        let left = netanvil_clock::now() - sent;
         ConnectionWait {
             start: left - queued,
             queue: Cell::new(Some(Queue {
@@ -305,6 +306,7 @@ mod tests {
 
     #[test]
     fn a_request_is_only_sent_with_time_to_spare_for_the_reply() {
+        let _sim = Sim::start();
         // The longest wait for a reply, and what has to be left of the timeout.
         for (longest, needed) in [
             (None, 0),
@@ -315,13 +317,16 @@ mod tests {
         ] {
             let target = Rc::<ReplyTimes>::default();
             if let Some(longest) = longest {
-                let now = Instant::now();
+                let now = netanvil_clock::now();
                 target.reply_took(longest * MS, now - longest * MS);
                 target.reply_took(longest * MS, now);
             }
             let after = |queued| {
                 let wait = wait(queued * MS, Duration::ZERO);
-                (wait.can_be_answered(&target), wait.start.elapsed())
+                (
+                    wait.can_be_answered(&target),
+                    netanvil_clock::since(wait.start),
+                )
             };
             let (is_sent, waited) = after(1000 - needed - 10);
             // Unless this thread was just held up.
@@ -332,6 +337,7 @@ mod tests {
 
     #[test]
     fn without_a_reply_the_target_decides_whether_it_is_lost() {
+        let _sim = Sim::start();
         let target = Rc::<ReplyTimes>::default();
         let was_cut_short = |sent| {
             let wait = wait(100 * MS, sent * MS);
@@ -342,12 +348,12 @@ mod tests {
         assert!(was_cut_short(400));
         assert!(!was_cut_short(600));
         for ago in [100, 0] {
-            target.reply_took(100 * MS, Instant::now() - ago * MS);
+            target.reply_took(100 * MS, netanvil_clock::now() - ago * MS);
         }
         // It has not replied to anything that was sent later.
         assert!(was_cut_short(200));
         for _ in 0..2 {
-            let now = Instant::now();
+            let now = netanvil_clock::now();
             target.answered_one_sent_at(now, now);
         }
         assert!(!was_cut_short(200));
@@ -357,9 +363,10 @@ mod tests {
     /// If this thread was busy when the time was over, it notices that late.
     #[test]
     fn a_late_look_at_the_clock_gives_no_request_more_time() {
+        let _sim = Sim::start();
         for (queued, is_blamed) in [(300, true), (450, false)] {
             let target = Rc::<ReplyTimes>::default();
-            target.reply_took(600 * MS, Instant::now());
+            target.reply_took(600 * MS, netanvil_clock::now());
             // Of the timeout of 1000 ms, 700 or 550 were left.
             let wait = wait(queued * MS, 800 * MS);
             wait.had_enough_time.set(true);
@@ -371,6 +378,7 @@ mod tests {
     /// [`ReplyTimes::has_lost`] is stricter if nothing was known.
     #[test]
     fn it_is_noted_whether_the_time_was_known_to_be_enough() {
+        let _sim = Sim::start();
         type Rule = fn(&ConnectionWait, &Rc<ReplyTimes>) -> bool;
         let ends: Rule = |wait, replies| wait.ends(replies).is_ok();
         for passes in [ends, ConnectionWait::can_be_answered] {
@@ -380,7 +388,7 @@ mod tests {
             assert!(passes(&wait, &replies));
             assert!(!wait.had_enough_time.get());
             for _ in 0..3 {
-                std::thread::sleep(10 * MS);
+                blocking::sleep(10 * MS);
                 over(&replies, 10 * MS, None);
             }
             assert!(passes(&wait, &replies));
@@ -395,6 +403,7 @@ mod tests {
     /// never got a connection, as the target kept all of them busy.
     #[test]
     fn a_target_that_answers_nothing_is_to_blame() {
+        let _sim = Sim::start();
         for (slowest, silent, is_blamed) in [
             (0, 1100, false),
             (0, 1600, true),
@@ -404,10 +413,10 @@ mod tests {
         ] {
             let target = Rc::<ReplyTimes>::default();
             if slowest > 0 {
-                target.reply_took(slowest * MS, Instant::now() - silent * MS);
+                target.reply_took(slowest * MS, netanvil_clock::now() - silent * MS);
             }
-            target.sent(Instant::now() - silent * MS);
-            for left in [Some(Instant::now()), None] {
+            target.sent(netanvil_clock::now() - silent * MS);
+            for left in [Some(netanvil_clock::now()), None] {
                 let wait = wait(950 * MS, 10 * MS);
                 let queue = wait.queue.get().unwrap();
                 wait.queue.set(Some(Queue { left, ..queue }));
@@ -425,26 +434,27 @@ mod tests {
     fn over(replies: &Rc<ReplyTimes>, took: Duration, error: Option<ExecutionError>) {
         let wait = wait(100 * MS, took);
         wait.has_connection(replies);
-        wait.is_over(error.as_ref(), Instant::now());
+        wait.is_over(error.as_ref(), netanvil_clock::now());
     }
 
     #[test]
     fn a_reply_is_timed_without_the_wait() {
+        let _sim = Sim::start();
         let replies = Rc::<ReplyTimes>::default();
         for _ in 0..2 {
-            std::thread::sleep(20 * MS);
+            blocking::sleep(20 * MS);
             over(&replies, 20 * MS, None);
         }
         let longest = replies.longest_wait().unwrap();
-        assert!((20 * MS..90 * MS).contains(&longest), "{longest:?}");
+        assert_eq!(longest, 20 * MS);
         // An error that came as a reply counts, one of the connection does not.
         over(&replies, 200 * MS, Some(ExecutionError::Connect("".into())));
         assert_eq!(replies.longest_wait(), Some(longest));
         for _ in 0..2 {
-            std::thread::sleep(300 * MS);
+            blocking::sleep(300 * MS);
             over(&replies, 300 * MS, Some(ExecutionError::Other("".into())));
         }
-        assert!(replies.longest_wait().unwrap() >= 300 * MS);
+        assert_eq!(replies.longest_wait(), Some(300 * MS));
     }
 
     #[test]
@@ -465,6 +475,7 @@ mod tests {
 
     #[test]
     fn a_request_is_given_up_if_it_is_too_late_for_most_replies() {
+        let _sim = Sim::start();
         let replies = Rc::<ReplyTimes>::default();
         let with_left = |left: u32| wait((1000 - left) * MS, Duration::ZERO).ends(&replies);
         // Nothing is known, or not enough.
@@ -480,7 +491,7 @@ mod tests {
             ConnectionWait::exhausted(&wait(MS, MS)).to_string()
         );
         // The target is to blame if it does not answer at all.
-        replies.sent(Instant::now() - 2000 * MS);
+        replies.sent(netanvil_clock::now() - 2000 * MS);
         assert!(with_left(200).unwrap_err().is_timeout());
     }
 
@@ -503,12 +514,13 @@ mod tests {
 
     #[test]
     fn waits_add_up() {
+        let _sim = Sim::start();
         let replies = Rc::<ReplyTimes>::default();
         let wait = wait(200 * MS, Duration::ZERO);
         assert_eq!(wait.waited(), 200 * MS);
         let _ = wait.begins(1, &replies);
-        std::thread::sleep(10 * MS);
+        blocking::sleep(10 * MS);
         wait.left();
-        assert!(wait.waited() >= 210 * MS);
+        assert_eq!(wait.waited(), 210 * MS);
     }
 }

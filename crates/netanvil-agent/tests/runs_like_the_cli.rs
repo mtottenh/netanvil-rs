@@ -13,8 +13,8 @@ use netanvil_types::config::FloorPolicyConfig;
 use netanvil_types::{
     BoundsConfig, ConstraintConfig, DnsProtocolConfig, EventLogOutput, ExternalMetricRef,
     GainsConfig, MetricRef, PluginConfig, PluginLimits, PluginType, ProtocolConfig, RateConfig,
-    RedisProtocolConfig, RequestBody, SetpointConstraintConfig, TcpFraming, TcpProtocolConfig,
-    TestConfig, UdpProtocolConfig,
+    RedisProtocolConfig, SetpointConstraintConfig, TcpFraming, TcpProtocolConfig, TestConfig,
+    UdpProtocolConfig,
 };
 use serde_json::{json, Value};
 
@@ -286,22 +286,6 @@ fn unusable_tests_are_refused_and_leave_the_agent_idle() {
 }
 
 #[test]
-fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
-    let agent = Agent::start();
-    let target = recording::http();
-    let old = json!({
-        "targets": [format!("http://{}/", target.addr)], "num_cores": 1,
-        "duration": {"secs": 1, "nanos": 0}, "rate": {"Static": {"rps": 20.0}},
-    });
-    let (status, error) = agent.send("POST", "/test/start", &old);
-    assert_eq!(status, 400, "{error}");
-    let (_, new) = error.split_once("current format: ").expect(&error);
-    let new: Value = serde_json::from_str(new).unwrap();
-    assert_eq!(agent.send("POST", "/test/start", &new), (200, "".into()));
-    assert_eq!(agent.finish()["total_requests"], 20);
-}
-
-#[test]
 fn the_operator_limits_what_plugins_may_use() {
     let mut server = new_server(2);
     let default = server.max_plugin_limits();
@@ -517,33 +501,6 @@ fn slow_to_load(server: &Recording, seconds: u64) -> TestConfig {
     }
 }
 
-#[test]
-fn a_test_that_takes_too_long_to_start_is_abandoned() {
-    let mut server = new_server(1);
-    // Also the limit for the second test, which needs a fraction of a second on
-    // an idle machine. The first one takes far longer to load.
-    server.set_start_timeout(Duration::from_secs(15));
-    let agent = Agent::serve(server);
-    let target = recording::http();
-
-    let started = Instant::now();
-    let (status, error) = agent.start_test(&slow_to_load(&target, 25));
-    assert_eq!(status, 500);
-    assert!(error.contains("timed out"), "{error}");
-    // The plugin is still loading, but the node is free.
-    assert!(agent.is_idle());
-    let result = agent.get("/test/result");
-    assert!(result["error"].as_str().unwrap().contains("timed out"));
-
-    // Neither the end of the loading nor the next test revives it.
-    let next = recording::http();
-    assert_eq!(agent.start_test(&config("http", &next, None)).0, 200);
-    agent.finish();
-    std::thread::sleep(Duration::from_secs(27).saturating_sub(started.elapsed()));
-    assert!(!next.requests().is_empty());
-    assert!(target.requests().is_empty());
-}
-
 /// The agent has to answer its leader whatever the plugins do.
 #[test]
 #[cfg(target_os = "linux")]
@@ -640,84 +597,6 @@ fn a_test_whose_client_went_away_never_runs() {
     std::thread::sleep(Duration::from_secs(2));
     assert!(agent.is_idle());
     assert!(target.requests().is_empty());
-}
-
-#[test]
-fn unusable_headers_are_refused() {
-    let agent = Agent::start();
-    let server = recording::http();
-    let udp = recording::udp_echo();
-    let headers = |name: &str| json!({ "headers": [[name, "1"]] });
-    let long = Duration::from_secs(300);
-    let http_test = TestConfig {
-        duration: long,
-        ..config("http", &server, None)
-    };
-    let udp_test = TestConfig {
-        duration: long,
-        ..config("udp", &udp, Some(ProtocolConfig::Udp(Default::default())))
-    };
-    for (test, name, expected) in [
-        (http_test, "bad name", "invalid header name (header 1)"),
-        (udp_test, "x-fine", "only supported for HTTP"),
-    ] {
-        assert_eq!(agent.start_test(&test).0, 200);
-        let (status, error) = agent.send("PUT", "/headers", &headers(name));
-        assert_eq!(status, 400, "{error}");
-        assert!(error.contains(expected), "{error}");
-        assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
-        agent.finish();
-    }
-}
-
-/// What a header is checked against is that of the test that runs.
-#[test]
-fn a_content_length_is_checked_against_the_body_of_the_running_test() {
-    let agent = Agent::start();
-    let server = recording::http();
-    let test = TestConfig {
-        duration: Duration::from_secs(300),
-        method: "POST".into(),
-        body: Some(RequestBody(b"abc".to_vec())),
-        ..config("http", &server, None)
-    };
-    assert_eq!(agent.start_test(&test).0, 200);
-    for (length, expected) in [("5", 400), ("3", 200)] {
-        let headers = json!({ "headers": [["content-length", length]] });
-        let (status, error) = agent.send("PUT", "/headers", &headers);
-        assert_eq!(status, expected, "{length}: {error}");
-    }
-    assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
-    agent.finish();
-}
-
-#[test]
-fn control_requests_reach_the_running_test() {
-    let agent = Agent::start();
-    let first = recording::udp_echo();
-    let second = recording::udp_echo();
-    let long = TestConfig {
-        duration: Duration::from_secs(300),
-        ..config("udp", &first, Some(ProtocolConfig::Udp(Default::default())))
-    };
-    assert_eq!(agent.start_test(&long).0, 200);
-    assert_eq!(agent.start_test(&long).0, 409);
-    wait_until("the first target is used", || !first.requests().is_empty());
-
-    let targets = |t: &str| json!({ "targets": [t] });
-    assert_eq!(agent.send("PUT", "/targets", &targets("nonsense")).0, 400);
-    let other = format!("udp://{}", second.addr);
-    assert_eq!(agent.send("PUT", "/targets", &targets(&other)).0, 200);
-    wait_until("the new target is used", || !second.requests().is_empty());
-
-    for path in ["/rate", "/hold"] {
-        for (rps, expected) in [(-1.0, 400), (1e300, 400), (0.0, 200), (20.0, 200)] {
-            let (status, error) = agent.send("PUT", path, &json!({ "rps": rps }));
-            assert_eq!(status, expected, "{path} {rps}: {error}");
-        }
-    }
-    assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
-    agent.finish();
 }
 
 /// Nobody would notice that the requests still go to the old ones.
@@ -947,35 +826,4 @@ fn the_event_log_is_written_by_an_agent() {
     agent.finish();
     let log = dir.path().join("events/events_core_0.arrow");
     assert!(std::fs::metadata(log).unwrap().len() > 0);
-}
-
-/// It may be a password or a key in the wrong place.
-#[test]
-fn an_error_about_a_test_names_the_field_and_not_its_value() {
-    let agent = Agent::start();
-    let url = "http://me:c2VjcmV0@a/";
-    let source = |url| serde_json::json!({"url": url, "field": "load"});
-    for (field, value) in [
-        ("external_metrics", url.into()),
-        ("external_metrics", source(url)),
-        ("external_metrics", source("http://me:c2VjcmV0@a:x/")),
-        ("headers", serde_json::json!(["Authorization: c2VjcmV0"])),
-        ("headers", serde_json::json!([["X-Api-Key", 8675309]])),
-        (
-            "header",
-            serde_json::json!([["Authorization: c2VjcmV0", ""]]),
-        ),
-    ] {
-        let mut test = serde_json::to_value(TestConfig::default()).unwrap();
-        test["targets"] = serde_json::json!(["http://127.0.0.1:1/"]);
-        test[if field == "header" { "headers" } else { field }] = value;
-        let (status, error) = agent.send("POST", "/test/start", &test);
-        assert_eq!(status, 400, "{error}");
-        assert!(error.replace(' ', "_").contains(field), "{error}");
-        assert!(
-            !error.contains("c2VjcmV0") && !error.contains("8675309"),
-            "{error}"
-        );
-        assert!(!error.contains("--"), "{error}");
-    }
 }

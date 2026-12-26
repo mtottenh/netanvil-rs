@@ -1,5 +1,9 @@
 //! HTTP load generation: executor (hyper on compio), generator and transformers.
 
+// What time it is and every wait come from netanvil-clock, so that tests can put
+// the threads of this crate on a simulated clock. clippy.toml lists the calls.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod config;
 mod connect;
 mod deadline;

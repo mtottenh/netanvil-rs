@@ -19,6 +19,7 @@ use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
+use crate::clock::now;
 use crate::lifecycle::{Agent, By, Node, StartError, Test};
 
 /// Longest lease that is granted. Far beyond three control intervals.
@@ -398,7 +399,7 @@ fn write_report(
     let accepted = test.owner.as_ref().map(|o| o.accepted);
     Ok(TestReport {
         test: test_ref,
-        at_ms: accepted.map_or(0, |t| t.elapsed().as_millis() as u64),
+        at_ms: accepted.map_or(0, |t| now().saturating_duration_since(t).as_millis() as u64),
         phase: match test.lease_has_ended() {
             // The engine has yet to notice.
             true => test.phase.max(TestPhase::Draining),

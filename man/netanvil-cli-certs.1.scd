@@ -328,7 +328,8 @@ _ca.crt_
 _agent.key_, _agent.crt_
 	Key and certificate of the agent on this machine. If there are other CAs
 	between one in _ca.crt_ and this certificate, those of the CAs come after it in
-	the same file. There can be at most 3 other certificates in it.
+	the same file. There can be at most 3 other certificates in it. The one in
+	_ca.crt_ is not needed there, nor is an older one of a CA that has been renewed.
 
 _server.key_, _server.crt_
 	The same for the APIs of a leader and of tests, and for the metrics of a

@@ -511,12 +511,12 @@ impl Fixtures {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("text"), "text").unwrap();
         std::fs::write(dir.path().join("rate.json"), rate_config_example()).unwrap();
-        let now = std::time::SystemTime::now();
+        let now = std::time::SystemTime::now;
         let proof = Proof {
             method: "ssh-key".into(),
             subject: "ann's".into(),
         };
-        let ann = User::new("ann".parse().unwrap(), Kind::Operator, proof, now).unwrap();
+        let ann = User::new("ann".parse().unwrap(), Kind::Operator, proof, now()).unwrap();
         Users::change(&dir.path().join("users.json"), now, |users| {
             users.push(ann);
             Ok(())

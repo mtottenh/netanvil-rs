@@ -176,7 +176,7 @@ impl Args {
                     user.until = until.time(now)?;
                 }
                 let mut said = create(files::above(&list))?;
-                change(&list, now, |users| {
+                change(&list, |users| {
                     if users.iter().any(|user| user.name == name) {
                         return Err(Error::Refused(format!(
                             "{name} is in the list of users already. To change something: \
@@ -213,7 +213,7 @@ impl Args {
                     "nothing to change: use --as, --add-ssh-key, --remove-ssh-key, --until or \
                      --end-logins"
                 );
-                let user = change(&list, now, |users| {
+                let user = change(&list, |users| {
                     let user = user_of(users, &name)?;
                     for key in &remove_ssh_key {
                         let count = user.proofs.len();
@@ -238,7 +238,7 @@ impl Args {
                 Ok(format!("{}\n{IN_USE}", table([&user])))
             }
             Action::Remove { names } => {
-                let removed = change(&list, now, |users| {
+                let removed = change(&list, |users| {
                     let mut removed = Vec::new();
                     for name in &names {
                         let id = user_of(users, name)?.id();
@@ -334,13 +334,9 @@ fn create(dir: &Path) -> Result<String> {
 }
 
 /// Change the list of users, as the user who runs the daemon.
-fn change<T>(
-    list: &Path,
-    now: SystemTime,
-    change: impl FnOnce(&mut Vec<User>) -> Result<T, Error>,
-) -> Result<T> {
+fn change<T>(list: &Path, change: impl FnOnce(&mut Vec<User>) -> Result<T, Error>) -> Result<T> {
     check_owner(files::above(list))?;
-    Ok(Users::change(list, now, change)?)
+    Ok(Users::change(list, SystemTime::now, change)?)
 }
 
 /// The daemon could not read what somebody else puts there, not even root.

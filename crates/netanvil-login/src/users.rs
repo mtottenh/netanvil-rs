@@ -107,14 +107,16 @@ impl Users {
     /// the whole change is there afterwards, or none of it.
     ///
     /// Logins that are over stay so. No later change brings them back, not even one that
-    /// undoes the first.
+    /// undoes the first. `now` tells the time as soon as it is the turn of this change.
     pub fn change<T>(
         path: &Path,
-        now: SystemTime,
+        now: impl FnOnce() -> SystemTime,
         change: impl FnOnce(&mut Vec<User>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         files::check_dir(files::above(path))?;
         let _until_the_end = files::lock(path)?;
+        // It may have taken a while until all others had finished.
+        let now = now();
         let old = match files::exists(path)? {
             true => Self::read(path)?.users,
             false => Vec::new(),

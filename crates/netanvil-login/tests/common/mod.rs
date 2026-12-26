@@ -103,7 +103,7 @@ impl Leader {
     }
 
     pub fn change(&self, change: impl FnOnce(&mut Vec<User>)) {
-        let changed = Users::change(&self.list(), now(), |users| {
+        let changed = Users::change(&self.list(), now, |users| {
             change(users);
             Ok(())
         });

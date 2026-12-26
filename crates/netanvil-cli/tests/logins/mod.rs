@@ -28,7 +28,7 @@ impl Logins {
             User::new(name, role, proof, now).unwrap()
         });
         let users: Vec<_> = users.collect();
-        Users::change(&list, now, |all| {
+        Users::change(&list, SystemTime::now, |all| {
             all.extend(users);
             Ok(())
         })

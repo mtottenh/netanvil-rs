@@ -412,7 +412,7 @@ mod tests {
         method: impl Method + 'static,
     ) -> Arc<Entrance> {
         let list = dir.join("users.json");
-        Users::change(&list, machine.now(), |_| Ok(())).unwrap();
+        Users::change(&list, || machine.now(), |_| Ok(())).unwrap();
         let files = machine.dir().files(Kind::Server);
         let methods: Vec<Box<dyn Method>> = vec![Box::new(method)];
         let (audit, clock) = (Audit::default(), machine.clock());

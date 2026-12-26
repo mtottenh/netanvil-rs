@@ -68,7 +68,7 @@ impl Daemon {
         let tmp = tempfile::tempdir().unwrap();
         let [list, ca, audit] =
             ["users.json", "user-ca", "audit.jsonl"].map(|name| tmp.path().join(name));
-        Users::change(&list, machine.now(), |_| Ok(())).unwrap();
+        Users::change(&list, || machine.now(), |_| Ok(())).unwrap();
         let audit = Audit::to(audit).unwrap();
         let files = machine.dir().files(Kind::Server);
         let entrance = Entrance::new(&files, &list, &ca, methods, audit.clone(), machine.clock());
@@ -99,7 +99,8 @@ impl Daemon {
     }
 
     fn change(&self, change: impl FnOnce(&mut Vec<User>)) {
-        let changed = Users::change(&self.path("users.json"), self.machine.now(), |users| {
+        let now = || self.machine.now();
+        let changed = Users::change(&self.path("users.json"), now, |users| {
             change(users);
             Ok(())
         });
@@ -448,7 +449,7 @@ async fn a_leader_does_not_start_without_a_list() {
     fs::write(&list, "[]").unwrap();
     assert!(new().is_err());
     fs::remove_file(&list).unwrap();
-    Users::change(&list, SystemTime::now(), |_| Ok(())).unwrap();
+    Users::change(&list, SystemTime::now, |_| Ok(())).unwrap();
     new().unwrap();
     assert!(ca.join("ca.key").exists());
 }

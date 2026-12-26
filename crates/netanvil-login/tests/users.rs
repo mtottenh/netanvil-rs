@@ -172,7 +172,7 @@ fn a_damaged_list_is_an_error() {
         assert!(error.contains(reason), "{error}");
         assert!(error.contains("users.json"), "{error}");
         // Nor can it be changed.
-        let changed = Users::change(&leader.list(), now(), |users| {
+        let changed = Users::change(&leader.list(), now, |users| {
             users.clear();
             Ok(())
         });
@@ -205,7 +205,7 @@ fn a_mistake_changes_nothing() {
             "metrics, viewer, signal, submitter, operator",
         ),
     ] {
-        let changed = Users::change(&leader.list(), now(), |users| {
+        let changed = Users::change(&leader.list(), now, |users| {
             users.push(user);
             Ok(())
         });
@@ -213,14 +213,14 @@ fn a_mistake_changes_nothing() {
         assert!(error.contains(reason), "{error}");
         assert_eq!(std::fs::read(leader.list()).unwrap(), before);
     }
-    let refused = Users::change(&leader.list(), now(), |users| {
+    let refused = Users::change(&leader.list(), now, |users| {
         users.clear();
         Err::<(), _>(Error::Refused("changed my mind".into()))
     });
     assert!(refused.is_err());
     assert_eq!(std::fs::read(leader.list()).unwrap(), before);
     // So large that nobody could read it again.
-    let too_many = Users::change(&leader.list(), now(), |users| {
+    let too_many = Users::change(&leader.list(), now, |users| {
         (0..10_000).try_for_each(|i| users[0].add(proof(&i.to_string())))
     });
     let error = too_many.unwrap_err().to_string();
@@ -231,13 +231,13 @@ fn a_mistake_changes_nothing() {
 #[test]
 fn it_shows_what_has_changed_when() {
     let leader = leader();
-    let later = now() + DAY;
+    let later = || now() + DAY;
     let changed = |leader: &Leader| {
         let users = leader.users();
         let each: Vec<_> = users.iter().map(User::changed).collect();
         (users.changed(), each)
     };
-    let (first, second) = (Time::from(now()), Time::from(later));
+    let (first, second) = (Time::from(now()), Time::from(later()));
     assert_eq!(Time::from(now() + Duration::from_millis(500)), first);
     assert_eq!(changed(&leader), (first, vec![first, first]));
     let ids: Vec<_> = leader.users().iter().map(User::id).collect();
@@ -271,7 +271,7 @@ fn changes_at_the_same_time_wait_for_each_other() {
             let list = &list;
             scope.spawn(move || {
                 let user = user(&format!("user{i}"), Kind::Viewer, &i.to_string());
-                Users::change(list, now(), |users| {
+                Users::change(list, now, |users| {
                     users.push(user);
                     Ok(())
                 })
@@ -280,6 +280,25 @@ fn changes_at_the_same_time_wait_for_each_other() {
         }
     });
     assert_eq!(leader.users().iter().count(), 8);
+}
+
+/// What is over does not depend on how long a change has waited for another one.
+#[test]
+fn a_change_happens_at_the_time_when_nobody_else_changes_the_list() {
+    let leader = leader();
+    let lock = leader.list().with_extension("lock");
+    let is_locked = || {
+        let lock = std::fs::File::options().write(true).open(&lock);
+        lock.unwrap().try_lock().is_err()
+    };
+    assert!(!is_locked());
+    let later = || {
+        assert!(is_locked());
+        now() + DAY
+    };
+    Users::change(&leader.list(), later, |_| Ok(())).unwrap();
+    assert_eq!(leader.users().changed(), Time::from(now() + DAY));
+    assert!(!is_locked());
 }
 
 /// Whoever can write into it can log in with every role.
@@ -299,13 +318,13 @@ fn a_list_that_others_can_change_is_not_used() {
         };
         set(bad);
         assert!(Users::read(&list).is_err(), "{path:?} {bad:o}");
-        let changed = Users::change(&list, now(), |_| Ok(()));
+        let changed = Users::change(&list, now, |_| Ok(()));
         assert!(changed.is_err(), "{path:?} {bad:o}");
         if path == dir {
             // Nor is there a new one.
             let files = || std::fs::read_dir(dir).unwrap().count();
             let before = files();
-            let created = Users::change(&dir.join("new.json"), now(), |_| Ok(()));
+            let created = Users::change(&dir.join("new.json"), now, |_| Ok(()));
             assert!(created.is_err());
             assert_eq!(files(), before);
         }
@@ -441,10 +460,10 @@ async fn a_login_that_is_over_does_not_come_back() {
         let leader = Leader::new();
         leader.add("ann", Kind::Operator, key.proof());
         let old = leader.log_in(start("ann", &key)).await;
-        let later = now() + 2 * HOUR;
+        let later = || now() + 2 * HOUR;
         let owner = |details: &Details| {
             let users = leader.users();
-            users.owner(details, later).map(|user| user.name.clone())
+            users.owner(details, later()).map(|user| user.name.clone())
         };
         assert!(owner(&old).is_ok());
         leader.change(|users| change(&mut users[0]));

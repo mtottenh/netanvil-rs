@@ -8,7 +8,7 @@ use made_up::MadeUp;
 use netanvil_dashboard::model::{Model, Place};
 use netanvil_dashboard::App;
 use netanvil_proto::live::{
-    About, Cause, Figures, Needs, Node, Phase, Role, Signals, Snapshot, State, Thread,
+    About, Cause, Failed, Figures, Kind, Needs, Node, Phase, Role, Signals, Snapshot, State, Thread,
 };
 use netanvil_proto::log::{Level, Line};
 use netanvil_types::{ClientSignal, ServerSignal};
@@ -214,15 +214,21 @@ fn told_of_a_wait(signals_at: impl Fn(u64) -> Signals) -> Vec<String> {
     };
     let mut app = App::new(about, start);
     for number in 1..=30 {
+        let signals = signals_at(number);
+        let gives_up = signals.client.contains(&ClientSignal::TooFewConnections);
+        let failed = Failed {
+            per_sec: if gives_up { 10.0 } else { 0.0 },
+            total: 0,
+        };
         let figures = Figures {
             sent: Some(100.0),
             done: Some(100.0),
             asked: Some(100.0),
             in_flight: Some(100),
             waiting: Some(if number <= 20 { 90 } else { 0 }),
+            failed: Some([(Kind::FailedHere, failed)].into_iter().collect()),
             ..Default::default()
         };
-        let signals = signals_at(number);
         app.model.push(
             Snapshot {
                 figures: figures.clone(),
@@ -253,7 +259,7 @@ fn a_wait_does_not_end_because_some_give_up() {
         }
     });
     let expected = [
-        "1 a  Warn at least 90 of 100 requests wait for a connection",
+        "1 a  Warn 90 of 100 requests wait for a connection",
         "11 a  Error too few connections for the requests that wait",
         "21 a  Info no longer FAILS, after 0",
     ];
@@ -264,7 +270,7 @@ fn a_wait_does_not_end_because_some_give_up() {
 #[test]
 fn a_wait_does_not_end_because_nothing_is_answered() {
     let begin = [
-        "1 a  Warn at least 90 of 100 requests wait for a connection",
+        "1 a  Warn 90 of 100 requests wait for a connection",
         "8 a  Error nothing is answered any more, 100 requests wait",
     ];
     // The target can answer again before that is over, or later.

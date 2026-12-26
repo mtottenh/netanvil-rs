@@ -1,16 +1,16 @@
  checkout-soak  POST https://shop.example/che…  RUNNING  3:21 of 10:00  0 s old
  ━━━━━━━━━━━━━━━━━━━━━━━━━━▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
   1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 1!
- Load     LOW    48,000 of 100,000 requests/s, 48%
- Target   ?      gets 48,000/s and needs 200 ms for each on average, 0.06% fail
- Client   WAITS  134,400 of 144,000 requests wait for a connection
+ Load     WAITS  48,000 of 100,000 requests/s, 134,400 wait for a connection
+ Target   ?      gets 48,000/s, p99 is 226 ms at the target, 0.06% fail
+ Client   ok     0.02% of the requests start more than 1 ms late
  Agents   0/12   !!!!!!!!!!!!  12 wait
-─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ from start ░ late here ───
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ▒ waited ░ late ───
  120k ┤▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁      4k ┤
-      ┤███████████████████████████████░        ┤                               ▇
-  60k ┤███████████████████████████████░     2k ┤                               █
-      ┤████████████████████████████████        ┤                               █
-      ┤████████████████████████████████        ┤▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁█
+      ┤███████████████████████████████░        ┤                               ▒
+  60k ┤███████████████████████████████░     2k ┤                               ▒
+      ┤████████████████████████████████        ┤                               ▒
+      ┤████████████████████████████████        ┤▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▒
 ─ Problems 1 ─────────────────────────────────────────────────────────── since ─
 ▶  WAITS  all  134,400 of 144,000 requests wait for a connection           3:21
 ─ Agents 12 ────────── rate/s── done── late─ p99, ms─ failed─ threads───────────

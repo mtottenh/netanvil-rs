@@ -15,7 +15,7 @@ use netanvil_proto::cluster::{
 };
 use netanvil_proto::history::History;
 use netanvil_proto::live::{
-    latencies, rounded, About, AboutNode, Connections, Control, Figures, Measured, Node, Phase,
+    latencies, rounded, About, AboutNode, Control, Figures, InFlight, Measured, Needs, Node, Phase,
     Quantiles, Role, Signals, Snapshot, State, Thread,
 };
 use netanvil_proto::log::{Level, Line, Log};
@@ -170,8 +170,7 @@ struct Test {
     about: (u64, About),
     rate: RateConfig,
     warmup: Duration,
-    /// Of each worker.
-    connections: Connections,
+    needs: Needs,
     /// `Warmup` is part of `Running`.
     phase: Phase,
     /// When it began to send.
@@ -316,7 +315,7 @@ impl Live {
             about: (1, about),
             rate: config.rate.clone(),
             warmup: config.warmup.unwrap_or_default(),
-            connections: Connections::new(config),
+            needs: Needs::of(config),
             phase: Phase::Preparing,
             began: None,
             history: History::new(MOMENTS),
@@ -613,9 +612,7 @@ impl Test {
             // Nobody knows more than what has happened.
             told.end = told.end.max(report.elapsed_secs.min(now));
             let agent = self.agents.entry(seen.id.0.clone()).or_default();
-            let allowed = report.load.as_ref().and_then(|load| load.connections);
-            let connections = self.connections.up_to(allowed).of(seen.workers);
-            let Some(window) = agent.advance(report, connections) else {
+            let Some(window) = agent.advance(report, self.needs) else {
                 continue;
             };
             told.length = told.length.max(window.length);
@@ -770,14 +767,14 @@ fn trouble(snapshot: &Snapshot) -> usize {
 
 impl Agent {
     /// Take in its latest report. Returns what is new in it, if something is.
-    fn advance(&mut self, report: &Arc<WindowReport>, connections: Connections) -> Option<Window> {
+    fn advance(&mut self, report: &Arc<WindowReport>, needs: Needs) -> Option<Window> {
         let nothing = Arc::default();
         let last = self.report.as_ref().unwrap_or(&nothing);
         if self.report.is_some() && report.seq <= last.seq {
             return None;
         }
         // Its totals never decrease, unless it is broken.
-        let window = between(last, report, connections);
+        let window = between(last, report, needs);
         let figures = window.as_ref().map(|window| window.figures.clone());
         self.figures = figures.unwrap_or_default();
         if self.figures.asked.is_none() && self.figures.done.is_some() {
@@ -793,7 +790,7 @@ impl Agent {
     }
 }
 
-fn between(last: &WindowReport, now: &WindowReport, connections: Connections) -> Option<Window> {
+fn between(last: &WindowReport, now: &WindowReport, needs: Needs) -> Option<Window> {
     let counts = now.totals.since(last.totals)?;
     let histograms = now.histograms.since(&last.histograms)?;
     let nothing = Load::default();
@@ -832,11 +829,12 @@ fn between(last: &WindowReport, now: &WindowReport, connections: Connections) ->
     let figures = Figures::new(&Measured {
         length,
         due: load.map(|load| load.due - before.due),
-        connections,
+        needs,
         counts,
         totals: now.measured,
         dropped_total: load.map_or(0, |load| load.dropped_measured),
-        in_flight_before: Some(last.in_flight),
+        in_flight_before: Some(InFlight::of(&last.saturation)),
+        in_flight: Some(InFlight::of(&now.saturation)),
         window: &window,
         saturation: &saturation,
     });
@@ -854,7 +852,7 @@ mod tests {
     use netanvil_proto::cluster::NodeResult;
     use netanvil_proto::live::{Cause, Kind, Time};
     use netanvil_proto::log::Level;
-    use netanvil_types::{ClientSignal, SaturationInfo};
+    use netanvil_types::{ClientSignal, ConnectionUse, SaturationInfo};
 
     fn id() -> TestId {
         TestId("t-1".into())
@@ -1062,38 +1060,42 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn requests_without_a_connection_are_not_the_targets() {
         let live = Live::new(Arc::new(Log::new(100)));
-        let mut config = TestConfig {
+        let config = TestConfig {
             targets: vec!["http://target/".into()],
             ..Default::default()
         };
-        // Of each worker, and an agent has two of them.
-        config.connections.max_connections = Some(2);
         live.begin(&id(), true, &config);
         let mut agents = Agents::new(State::Running);
         live.load_begins(Instant::now());
-        for _ in 0..2 {
-            tokio::time::advance(Duration::from_secs(1)).await;
-            agents.report(0, 100, 10);
-            agents.report(1, 100, 10);
+        let mut is_over = |waits: [u64; 2]| {
+            for (agent, waiting) in waits.into_iter().enumerate() {
+                agents.report(agent, 100, 10);
+                let report = Arc::make_mut(agents.0[agent].3.as_mut().unwrap());
+                report.saturation.in_flight_count = report.in_flight;
+                report.saturation.connections = Some(ConnectionUse {
+                    open: 5 - waiting,
+                    waiting,
+                    at_file_limit: waiting == 3,
+                });
+            }
             agents.heartbeat(&live);
-        }
-        let now = new(&live, 0).pop().unwrap();
-        // Five are in flight at each of them.
-        let waiting = |figures: &Figures| (figures.in_flight, figures.waiting);
-        assert_eq!(waiting(&now.nodes[0].figures), (Some(5), Some(1)));
-        assert_eq!(waiting(&now.figures), (Some(10), Some(2)));
-
-        // The machine of the second one allows its workers only one connection each.
+            new(&live, 0).pop().unwrap()
+        };
         tokio::time::advance(Duration::from_secs(1)).await;
-        agents.report(0, 100, 10);
-        agents.report(1, 100, 10);
-        let report = Arc::make_mut(agents.0[1].3.as_mut().unwrap());
-        report.load.as_mut().unwrap().connections = Some(1);
-        agents.heartbeat(&live);
-        let now = new(&live, now.number).pop().unwrap();
-        let of_each = now.nodes.iter().map(|node| node.figures.waiting);
-        assert_eq!(of_each.collect::<Vec<_>>(), [Some(1), Some(3)]);
-        assert_eq!(waiting(&now.figures), (Some(10), Some(4)));
+        is_over([1, 0]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let now = is_over([1, 3]);
+        // Five are in flight at each of them.
+        let known = |f: &Figures| (f.in_flight, f.waiting, f.busy_connections);
+        assert_eq!(known(&now.nodes[0].figures), (Some(5), Some(1), Some(4)));
+        // None waited before.
+        assert_eq!(known(&now.nodes[1].figures), (Some(5), Some(3), None));
+        assert_eq!(known(&now.figures), (Some(10), Some(4), None));
+        let lack_files = |f: &Figures| f.too_few_files;
+        assert!(lack_files(&now.nodes[1].figures) && !lack_files(&now.figures));
+        // Three of the requests that began in this second are not sent.
+        let sent = now.nodes.iter().map(|node| node.figures.sent);
+        assert_eq!(sent.collect::<Vec<_>>(), [Some(100.0), Some(97.0)]);
     }
 
     /// Another test can begin in the same moment, before anybody has asked again.

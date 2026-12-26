@@ -2,10 +2,10 @@
  ━━━━━━━━━━━━━━━━━━━━━━▼▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
   1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 8!
  Load     ok     99,726 of 100,000 requests/s
- Target   ok     p99 is 39 ms from the start of a request, 0.02% fail
+ Target   ok     p99 is 39 ms at the target, 0.02% fail
  Client   LATE   lg-07 › worker 3: waits 48% of the time for CPU 5: postgres (…
  Agents   11/12  ■■■■■■!■■■■■  1 late
-─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
  120k ┤▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁     80 ┤                   ░
       ┤████████████████████████████████        ┤                 ░░░░   ░░░░░ ░
   60k ┤████████████████████████████████     40 ┤▄▄▄▄▄▃▄▃▄▄▄▄▃▄▄▄░░░░░░░░░░░░░░░╌

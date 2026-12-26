@@ -82,12 +82,11 @@ impl Recorder {
         };
     }
 
-    /// Called after `on_window`. Each worker may have so many connections on this machine.
-    pub fn on_workers(&self, update: &WorkersUpdate, connections: Option<u64>) {
+    /// Called after `on_window`.
+    pub fn on_workers(&self, update: &WorkersUpdate) {
         let window = &mut *self.window.borrow_mut();
         window.reported = update.reported;
         window.load.dropped = update.dropped;
-        window.load.connections = connections;
     }
 
     pub fn on_progress(&self, update: &ProgressUpdate) {
@@ -136,7 +135,6 @@ impl Recorder {
 
 /// Add what happened in another window.
 fn add_load(sum: &mut Load, window: Load) {
-    sum.connections = window.connections;
     sum.dropped += window.dropped;
     sum.delayed += window.delayed;
     for (sum, new) in [
@@ -259,7 +257,7 @@ pub(crate) mod tests {
                 workers: &[] as &[WorkerWindow],
                 silent: &[],
             };
-            recorder.on_workers(&workers, Some(80));
+            recorder.on_workers(&workers);
             recorder.on_progress(&update(secs));
             progress.latest().unwrap().load.unwrap()
         };
@@ -273,7 +271,6 @@ pub(crate) mod tests {
         assert_eq!((load.secs, load.due), (3.0, 300.0));
         assert_eq!(load.worker_delay_ns, 8_000_000);
         assert_eq!(load.longest_delays_ns, [1_000_000, 0, 3_000_000, 0]);
-        assert_eq!(load.connections, Some(80));
         (5..20).for_each(|secs| drop(window(secs, 1_000, secs)));
         let longest = window(20, 1_000, 20).longest_delays_ns;
         assert_eq!((longest.len(), longest[0]), (LATEST, 20_000_000));

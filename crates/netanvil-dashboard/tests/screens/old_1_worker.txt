@@ -2,10 +2,10 @@
  ━━━━━━━━━━━━━━━━━━━━━━▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
   1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 8!
  Load     ?      14 s ago: 99,702 of 100,000 requests/s
- Target   ?      14 s ago: p99 is 40 ms from the start of a request, 0.01% fail
+ Target   ?      14 s ago: p99 is 40 ms at the target, 0.01% fail
  Client   ?      14 s ago: LATE, lg-07 › worker 3: waits 50% of the time for C…
  Agents   ?
-─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
  120k ┤▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁     80 ┤                              ░
       ┤████████████████████████████████        ┤ ░░░░ ░░░ ░░  ░░ ░ ░  ░   ░░  ░
   60k ┤████████████████████████████████     40 ┤░░░░░░░░░░░░░░░░░░░░░░░░░╌░░░░░░

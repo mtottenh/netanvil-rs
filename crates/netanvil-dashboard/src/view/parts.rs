@@ -181,7 +181,7 @@ pub fn mark(area: Rect, buf: &mut Buffer) {
         let cell = &mut buf[(x, area.y)];
         let is_bar = matches!(
             cell.symbol(),
-            "▁" | "▂" | "▃" | "▄" | "▅" | "▆" | "▇" | "█" | "░"
+            "▁" | "▂" | "▃" | "▄" | "▅" | "▆" | "▇" | "█" | "░" | "▒"
         );
         let is_badge = cell.bg != Color::Reset || cell.modifier.contains(Modifier::REVERSED);
         if !is_bar && !is_badge {
@@ -408,17 +408,41 @@ pub fn number(
     Line::from(Span::styled(fmt::known(value, how), style))
 }
 
-/// The two parts of a chart, if there is room for them in its heading.
-pub fn legend(look: Look, width: u16, solid: Style, a: &str, b: &str) -> Vec<Span<'static>> {
+/// The parts of a chart, if there is room for them in its heading.
+pub fn legend(look: Look, width: u16, solid: Style, parts: Legend) -> Vec<Span<'static>> {
     if width < 36 {
         return Vec::new();
     }
-    vec![
-        Span::styled("  █", solid),
-        Span::styled(format!(" {a} "), look.dim()),
-        Span::styled("░", look.gap()),
-        Span::styled(format!(" {b}"), look.dim()),
-    ]
+    let part = |sign, style, name: &str| {
+        let name = Span::styled(format!(" {name}"), look.dim());
+        [Span::styled(sign, style), name]
+    };
+    let waits = parts.waits.map(|name| part(" ▒", look.waits(), name));
+    let mut line = Vec::from(part("  █", solid, parts.solid));
+    line.extend(waits.into_iter().flatten());
+    line.extend(part(" ░", look.gap(), parts.gap));
+    line
+}
+
+/// What the signs of a chart mean.
+#[derive(Clone, Copy)]
+pub struct Legend {
+    /// `█`
+    pub solid: &'static str,
+    /// `▒`, if there is any.
+    pub waits: Option<&'static str>,
+    /// `░`
+    pub gap: &'static str,
+}
+
+impl Legend {
+    pub fn new(solid: &'static str, gap: &'static str) -> Self {
+        Self {
+            solid,
+            waits: None,
+            gap,
+        }
+    }
 }
 
 #[cfg(test)]

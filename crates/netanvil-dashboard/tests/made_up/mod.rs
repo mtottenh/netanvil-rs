@@ -648,6 +648,7 @@ impl MadeUp {
                     timer: 0.0,
                     worker: rounded(worker_ms),
                     tasks: rounded(tasks_ms),
+                    connection: Some(0.0),
                     longest: rounded(delay * 2.4),
                 }),
                 unanswered: Some(rounded(

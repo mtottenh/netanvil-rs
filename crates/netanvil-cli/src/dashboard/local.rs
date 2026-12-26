@@ -12,8 +12,8 @@ use netanvil_core::{ProgressUpdate, WorkerCommand, WorkersObserver, WorkersUpdat
 use netanvil_dashboard::model::THIS_MACHINE;
 use netanvil_dashboard::{App, Command, CtrlC, Source};
 use netanvil_proto::live::{
-    About, Connections, Control, Figures, Measured, Node, Phase, Role, Signals, Snapshot, State,
-    Thread,
+    About, Control, Figures, InFlight, Measured, Needs, Node, Phase, Role, Signals, Snapshot,
+    State, Thread,
 };
 use netanvil_proto::log::Log;
 use netanvil_runner::{Hooks, Machine};
@@ -97,9 +97,7 @@ pub fn show(
     };
     let (is_ready, ready) = flume::bounded(1);
     let machine = Machine::this();
-    // The thread of the view may not know how many workers there are.
-    let allowed_connections = netanvil_runner::allowed_connections(&machine, config);
-    let connections = Connections::new(config).up_to(allowed_connections);
+    let needs = Needs::of(config);
     let source = Local {
         news,
         lost: sender.lost.clone(),
@@ -107,10 +105,9 @@ pub fn show(
         commands,
         controller: None,
         config: config.clone(),
-        allowed_connections,
         output,
-        threads: Threads::new(connections, move || machine.quota_used_up()),
-        snapshots: Snapshots::new(config.warmup, connections),
+        threads: Threads::new(needs, move || machine.quota_used_up()),
+        snapshots: Snapshots::new(config.warmup, needs),
     };
     let view = match View::show(about(config), CtrlC::Interrupt, &ENDS, is_open, source) {
         Ok(view) => view,
@@ -192,8 +189,6 @@ struct Local {
     /// Where the controller is going to say how it is.
     controller: Option<flume::Receiver<ControllerView>>,
     config: TestConfig,
-    /// How many each worker can have on this machine, whatever the targets are.
-    allowed_connections: Option<u64>,
     output: Output,
     threads: Threads,
     snapshots: Snapshots,
@@ -233,10 +228,6 @@ impl Local {
                 }
                 News::Targets(targets) => {
                     self.config.targets = targets;
-                    let connections = Connections::new(&self.config);
-                    let connections = connections.up_to(self.allowed_connections);
-                    self.snapshots.set_connections(connections);
-                    self.threads.set_connections(connections);
                     app.model.describe(about(&self.config));
                 }
                 News::Draining(at) => {
@@ -312,15 +303,12 @@ impl Source for Local {
 /// Makes snapshots of what the test says.
 struct Snapshots {
     warmup: Duration,
-    /// Of each worker.
-    connections: Connections,
+    needs: Needs,
     count: u64,
     /// When the test began to send, and the latest state of it.
     began: Option<Instant>,
     is_draining: bool,
-    in_flight: Option<u64>,
-    /// How many requests still have to end before all are for the present targets.
-    for_others: u64,
+    in_flight: Option<InFlight>,
     /// What the controller has said last. It answers a little later than there are new
     /// figures, and until then, this is the best that is known.
     control: Option<Control>,
@@ -328,25 +316,18 @@ struct Snapshots {
 }
 
 impl Snapshots {
-    fn new(warmup: Option<Duration>, connections: Connections) -> Self {
+    fn new(warmup: Option<Duration>, needs: Needs) -> Self {
         Self {
             warmup: warmup.unwrap_or_default(),
-            connections,
+            needs,
             count: 0,
             began: None,
             is_draining: false,
             // Nothing was sent before the beginning.
-            in_flight: Some(0),
-            for_others: 0,
+            in_flight: Some(InFlight::default()),
             control: None,
             held: None,
         }
-    }
-
-    /// The test has other targets now.
-    fn set_connections(&mut self, of_each_worker: Connections) {
-        self.connections = of_each_worker;
-        self.for_others = self.in_flight.unwrap_or_default();
     }
 
     fn phase(&self, elapsed: Duration) -> Phase {
@@ -384,22 +365,21 @@ impl Snapshots {
         let mut counts = Counts::default();
         interval.workers.iter().for_each(|w| counts += w.counts);
         let covered = interval.covered();
-        let mut figures = Figures::new(&Measured {
+        // Not before all workers have reported.
+        let has_reported = tick.window.in_flight.is_some();
+        let in_flight = has_reported.then(|| InFlight::of(&tick.saturation));
+        let figures = Figures::new(&Measured {
             length: covered,
             due: Some(interval.reported.rate() * covered.as_secs_f64()),
-            connections: self.connections.of(interval.workers.len()),
+            needs: self.needs,
             counts,
             totals: tick.totals,
             dropped_total: tick.dropped,
             in_flight_before: self.in_flight,
+            in_flight,
             window: &tick.window,
             saturation: &tick.saturation,
         });
-        if self.for_others > 0 {
-            // Some of these requests had connections to other targets.
-            figures.busy_connections = None;
-            self.for_others = self.for_others.saturating_sub(counts.requests);
-        }
         if self.is_draining {
             // What the workers did until a limit was reached, and had not told before.
             // Nothing is sent any more, so only the totals are news.
@@ -408,7 +388,7 @@ impl Snapshots {
             snapshot.nodes[0].figures = figures.only_totals();
             return snapshot;
         }
-        self.in_flight = tick.window.in_flight;
+        self.in_flight = in_flight;
         let mut snapshot = self.make(tick.elapsed, self.phase(tick.elapsed), State::Running);
         let workers = threads.iter().filter(|thread| thread.role != Role::Timer);
         let busy = workers.map(|worker| Some((worker.time?.works * 100.0) as u8));
@@ -438,15 +418,14 @@ mod tests {
     use netanvil_proto::live::Kind;
     use netanvil_proto::log::Level;
     use netanvil_test_servers::recording;
-    use netanvil_types::RateConfig;
+    use netanvil_types::{ConnectionUse, RateConfig};
     use std::sync::atomic::AtomicBool;
 
     /// Runs a real test, and returns what a view of it would be told, and the result.
     fn run(config: TestConfig) -> (Vec<Snapshot>, netanvil_core::TestResult) {
         let interval: Rc<RefCell<_>> = Rc::default();
         let told = Rc::new(RefCell::new(Vec::new()));
-        let connections = Connections::new(&config);
-        let snapshots = Snapshots::new(config.warmup, connections);
+        let snapshots = Snapshots::new(config.warmup, Needs::of(&config));
         let snapshots = Rc::new(RefCell::new(snapshots));
         told.borrow_mut().push(snapshots.borrow_mut().first());
         let (also_told, also_snapshots) = (told.clone(), snapshots.clone());
@@ -499,10 +478,9 @@ mod tests {
             commands,
             controller: None,
             output: Output::new(Arc::new(log)),
-            threads: Threads::new(Connections::new(&config), || None),
-            snapshots: Snapshots::new(None, Connections::new(&config)),
+            threads: Threads::new(Needs::of(&config), || None),
+            snapshots: Snapshots::new(None, Needs::of(&config)),
             config,
-            allowed_connections: Some(45),
         };
         is_ready.send(()).unwrap();
         view.update(&mut app);
@@ -522,6 +500,10 @@ mod tests {
 
     /// A second in which a worker did this much, and what is in flight after it.
     fn tick(requests: u64, in_flight: u64) -> News {
+        tick_with(requests, in_flight, None)
+    }
+
+    fn tick_with(requests: u64, in_flight: u64, connections: Option<ConnectionUse>) -> News {
         let worker = netanvil_core::WorkerWindow {
             counts: Counts {
                 requests,
@@ -552,7 +534,11 @@ mod tests {
                 in_flight: Some(in_flight),
                 ..Default::default()
             },
-            saturation: SaturationInfo::default(),
+            saturation: SaturationInfo {
+                in_flight_count: in_flight,
+                connections,
+                ..Default::default()
+            },
         }))
     }
 
@@ -598,42 +584,46 @@ mod tests {
         assert_eq!(app.latest().unwrap().held, None);
     }
 
-    /// Each target has its own connections.
     #[test]
     fn whoever_gives_the_test_other_targets_sees_them() {
         let (mut view, mut app, news, _commands) = began(TestConfig {
             targets: vec!["http://one/".into()],
-            connections: netanvil_types::ConnectionConfig {
-                max_connections: Some(30),
-                ..Default::default()
-            },
             ..Default::default()
         });
-        news.send(tick(200, 50));
-        view.update(&mut app);
         assert_eq!(app.model.about.name, "http://one");
-        assert_eq!(app.latest().unwrap().figures.waiting, Some(20));
-
         let mut onlooker = Onlooker {
-            news: news.clone(),
+            news,
             interval: Rc::default(),
         };
         let targets = ["http://two/", "http://three/"].map(String::from);
         onlooker.new_targets(&Targets::from(targets.to_vec()));
-        news.send(tick(200, 50));
         view.update(&mut app);
         assert_eq!(app.model.about.name, "http://two and 1 more");
-        // There could be 60, if this machine allowed them.
-        assert_eq!(app.latest().unwrap().figures.waiting, Some(5));
+    }
 
-        // The requests in flight are still for both.
-        onlooker.new_targets(&Targets::from(vec!["http://two/".to_string()]));
-        let busy = [0; 4].map(|_| {
-            news.send(tick(20, 50));
+    /// Those that wait at the end of an interval are sent in one of the next.
+    #[test]
+    fn requests_that_wait_for_a_connection_are_not_sent_yet() {
+        let (mut view, mut app, news, _commands) = began(TestConfig::default());
+        let waits = |waiting| {
+            Some(ConnectionUse {
+                open: 30,
+                waiting,
+                at_file_limit: false,
+            })
+        };
+        let known = [20, 50, 0].map(|waiting| {
+            news.send(tick_with(200, 30 + waiting, waits(waiting)));
             view.update(&mut app);
-            app.latest().unwrap().figures.busy_connections
+            let figures = &app.latest().unwrap().figures;
+            (figures.sent, figures.waiting, figures.busy_connections)
         });
-        assert_eq!(busy, [None, None, None, Some(30)]);
+        let expected = [
+            (Some(230.0), Some(20), None),
+            (Some(200.0), Some(50), Some(30)),
+            (Some(200.0), Some(0), None),
+        ];
+        assert_eq!(known, expected);
     }
 
     #[test]

@@ -5,7 +5,7 @@
  Target   FAILS  78% of the requests, mostly broken, seen by 12 of 12 agents
  Client   LATE   lg-07 › worker 3: waits 50% of the time for CPU 5: postgres (…
  Agents   0/12   !!!!!!!!!!!!  12 fail
-─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
  1.2P ┤                               ╌   160T ┤
       ┤                               █        ┤                               ░
  600T ┤                               █    80T ┤                               ░

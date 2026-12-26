@@ -2,10 +2,10 @@
  ━┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
   1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log
  Load     ok     39,984 of 40,000 requests/s
- Target   ok     p99 is 39 ms from the start of a request, 0.01% fail
+ Target   ok     p99 is 39 ms at the target, 0.01% fail
  Client   ok     0.02% of the requests start more than 1 ms late
  Agents   5/5    ■■■■■
-─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
   50k ┤                                     40 ┤                               ▇
       ┤                               █        ┤                               █
   25k ┤                               █     20 ┤                               █

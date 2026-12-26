@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
-use super::chart::Chart;
+use super::chart::{Bar, Chart};
 use super::parts::*;
 use super::Page;
 use crate::app::Item;
@@ -63,7 +63,7 @@ impl Page<'_> {
         };
         let series = self.series(a.width, |moment| {
             let failed = moment.figures(&app.place)?.failed(kind)?;
-            Some((failed.per_sec, failed.per_sec))
+            Some(Bar::new(failed.per_sec, failed.per_sec))
         });
         let title = format!("{}, per second", name_of(kind));
         self.chart(a, buf, &title, None, Chart::new(series, style));

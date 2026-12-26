@@ -183,13 +183,26 @@ pub fn help(app: &App, look: Look, area: Rect, buf: &mut Buffer) {
         let space = " ".repeat(WIDTH.saturating_sub(word.width()));
         Line::from(vec![word, Span::raw(space), Span::raw(what.to_string())])
     };
+    let mut waits = word(Word::Waits, "requests wait for a connection or socket");
+    // The same in the charts.
+    let sign = Span::styled("▒", look.waits());
+    let name = format!(" {} ", Word::Waits.text());
+    let room = " ".repeat(WIDTH - width_of(&name) - 1);
+    waits.spans.splice(
+        ..2,
+        [
+            Span::styled(name, look.trouble(Word::Waits)),
+            sign,
+            room.into(),
+        ],
+    );
     lines.extend([
         word(Word::Lost, "an agent does not answer (at first: LOST?)"),
         word(Word::Stuck, "a thread does not report"),
         word(Word::Fails, "more than 5% of the requests fail"),
         word(Word::Slow, "answers take over 5 s, or do not come"),
         word(Word::Late, "requests start more than 1 ms late"),
-        word(Word::Waits, "requests wait for a connection or socket"),
+        waits,
         word(Word::Low, "less is sent than was asked for"),
         Line::from(vec![
             Span::styled(pad("░", WIDTH), look.gap()),

@@ -8,7 +8,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
-use super::chart::Chart;
+use super::chart::{Bar, Chart};
 use super::parts::*;
 use super::Page;
 use crate::findings::{capital, cpus_of, word_of_thread, Word};
@@ -19,11 +19,11 @@ use crate::model::{is_reduced, median, workers};
 type Compared = (&'static str, fn(&Figures) -> Option<f64>, Style2, bool);
 type Style2 = fn(f64) -> String;
 
-const COMPARED: [Compared; 9] = [
+const COMPARED: [Compared; 10] = [
     ("requests/s", |f| f.sent, |n| fmt::rate(n, 16), false),
     ("started more than 1 ms late", |f| f.late, fmt::part, true),
     ("p99 from when it was due, ms", |f| f.response.p99, ms, true),
-    ("p99 from its start, ms", |f| f.service.p99, ms, true),
+    ("p99 at the target, ms", |f| f.service.p99, ms, true),
     (
         "waited for the timer, ms",
         |f| Some(f.delays?.timer),
@@ -42,10 +42,13 @@ const COMPARED: [Compared; 9] = [
         ms,
         true,
     ),
+    (CONNECTION, |f| f.delays?.connection, ms, true),
     ("in flight", |f| Some(f.in_flight? as f64), fmt::count, true),
     (WAITING, |f| Some(f.waiting? as f64), fmt::count, true),
 ];
 
+/// Only there if some did.
+const CONNECTION: &str = "waited for a connection, ms";
 /// Only there if some do.
 const WAITING: &str = "of these, wait for a connection";
 
@@ -53,8 +56,8 @@ const WAITING: &str = "of these, wait for a connection";
 fn compared(thread: &Thread) -> Vec<Compared> {
     let rows = COMPARED.into_iter().filter(|(what, pick, ..)| {
         let own = pick(&thread.figures);
-        match *what == WAITING {
-            true => own.is_some_and(|n| n > 0.0),
+        match [CONNECTION, WAITING].contains(what) {
+            true => own.is_some_and(|n| n >= LEAST),
             false => thread.role != Role::Timer || own.is_some(),
         }
     });
@@ -276,14 +279,20 @@ impl Page<'_> {
         let place = &self.app.place;
         let series = self.series(area.width, |moment| {
             let time = moment.thread(place)?.time?;
-            Some((time.works, time.works + time.waits))
+            Some(Bar::new(time.works, time.works + time.waits))
         });
         let chart = Chart {
             top: Some(1.0),
             number: fmt::part,
             ..Chart::new(series, self.look.solid())
         };
-        self.chart(area, buf, "Its time", Some(("works", "waits")), chart);
+        self.chart(
+            area,
+            buf,
+            "Its time",
+            Some(Legend::new("works", "waits")),
+            chart,
+        );
     }
 
     fn compared(&self, area: Rect, buf: &mut Buffer, node: &Node, thread: &Thread) {
@@ -321,6 +330,10 @@ impl Page<'_> {
             let usual = median(usual).filter(|_| compares);
             let what = match (what, self.app.model.about.needs) {
                 (WAITING, Needs::UdpSocket | Needs::DnsSocket) => "of these, wait for a socket",
+                (CONNECTION, Needs::UdpSocket | Needs::DnsSocket) => "waited for a socket, ms",
+                ("p99 at the target, ms", _) if self.app.model.about.no_answers => {
+                    "p99 from its start, ms"
+                }
                 (what, _) => what,
             };
             Span::styled(format!(" {what}"), look.dim()).render(here, buf);

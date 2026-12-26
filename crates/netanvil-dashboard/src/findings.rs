@@ -8,8 +8,8 @@
 //! saturation, but they apply to each interval, agent and thread. So there can be
 //! trouble here that is too short or too small for the result. Three rules are only here:
 //! a rate is low below 99% and not only below 90%, a target that answers less than it gets is
-//! slow, also if nothing has failed yet, and requests can wait for a connection, of which the
-//! engine does not know.
+//! slow, also if nothing has failed yet, and requests that wait for a connection count while
+//! they wait, but for the engine only once they are done.
 
 use netanvil_proto::history::History;
 use netanvil_proto::live::{
@@ -62,7 +62,8 @@ impl Word {
     }
 }
 
-/// What is not as it should be.
+/// What is not as it should be. Requests that wait for a connection are about the load: nobody
+/// can tell whether there are too few connections or the target is too slow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Side {
     Load,
@@ -525,7 +526,7 @@ pub fn have_waited<'a>(latest: impl Iterator<Item = &'a Snapshot>, place: &Place
     let Some(now) = latest.peek() else {
         return false;
     };
-    let p99 = figures_of(now, place).and_then(|figures| figures.service.p99);
+    let p99 = figures_of(now, place).and_then(|figures| figures.response.p99);
     let began = now.at - now.interval - p99.unwrap_or_default() / 1e3;
     let mut latest = latest.take_while(|now| now.at >= began);
     latest.any(|now| figures_of(now, place).is_some_and(waits_for_connections))
@@ -613,11 +614,12 @@ pub fn usage<'a>(latest: impl Iterator<Item = &'a Snapshot>, place: &Place) -> O
     None
 }
 
-/// Before the number of those that wait, if more of them may do so.
-pub fn at_least(figures: &Figures) -> &'static str {
-    match figures.busy_connections {
-        Some(_) => "",
-        None => "at least ",
+/// What the time from the start of a request is about, without the wait for a connection. If
+/// nobody knows how many wait, it can be a part of that.
+pub fn of_target(figures: &Figures) -> &'static str {
+    match figures.waiting {
+        Some(_) => "at the target",
+        None => "from the start",
     }
 }
 
@@ -642,9 +644,7 @@ struct Seen<'a> {
     /// for long enough.
     answers_only: Option<f64>,
     is_low: bool,
-    /// So many waited for a connection that the time from their start is not the target's.
-    have_waited: bool,
-    /// It can also have been a few.
+    /// Requests waited for a connection lately, maybe only a few.
     some_waited: bool,
     usage: Option<Usage>,
     /// On so many of these agents, the limit on open files allows no more connections.
@@ -683,8 +683,22 @@ impl Seen<'_> {
             let advice = format!("{} The log may say why.", meaning_of(kind));
             return Some(self.problem(Side::Client, Word::Fails, text, &advice));
         }
-        let too_few = self.client.contains(&ClientSignal::TooFewConnections);
-        too_few.then(|| {
+        None
+    }
+
+    /// Whether more than a few requests ended for lack of a connection. The engine has the
+    /// same signal for those that got one after a long wait.
+    fn many_gave_up(&self) -> bool {
+        let given_up = self.figures.failed(Kind::FailedHere).unwrap_or_default();
+        let done = self.figures.done.unwrap_or_default();
+        // With these, most of them failed for another reason.
+        let is_other = self.client.contains(&ClientSignal::Errors);
+        let few = self.client.contains(&ClientSignal::TooFewConnections);
+        few && !is_other && given_up.per_sec > FAILING * done
+    }
+
+    fn gives_up(&self) -> Option<Problem> {
+        self.many_gave_up().then(|| {
             // Datagrams are also given up if they come near the limit of requests in flight.
             let has_enough = match self.about.needs {
                 Needs::Nothing => true,
@@ -697,10 +711,10 @@ impl Seen<'_> {
                 let text = "requests are given up, as too many wait for an answer";
                 let advice = "The target is slow or does not answer, or answers get lost. With a \
                               higher --max-in-flight, requests can wait longer for theirs.";
-                return self.problem(Side::Client, Word::Fails, text.into(), advice);
+                return self.problem(Side::Load, Word::Fails, text.into(), advice);
             }
             let text = format!("too few {} for the requests that wait", self.several());
-            self.problem(Side::Client, Word::Fails, text, &self.for_connections())
+            self.problem(Side::Load, Word::Fails, text, &self.for_connections())
         })
     }
 
@@ -782,28 +796,27 @@ impl Seen<'_> {
         format!("{in_use} in use, and a request needs one for {time} ms on average. {advice}")
     }
 
-    /// The time that requests wait for a connection is a part of that from their start, and
-    /// the target has nothing to do with it.
+    /// Some wait now, or those that were answered have waited for longer than the target took.
     fn waits(&self) -> Option<Problem> {
         let f = self.figures;
         // If nothing is answered, that is why. And some may have given up already.
-        let has_other = self.target.contains(&ServerSignal::NoResponses)
-            || self.client.contains(&ClientSignal::TooFewConnections);
-        let waiting = f
-            .waiting
-            .filter(|_| waits_for_connections(f) && !has_other)?;
-        let mut text = format!(
-            "{}{} of {} requests wait for a {}",
-            at_least(f),
-            fmt::count(waiting as f64),
-            fmt::count(f.in_flight? as f64),
-            awaited(self.about.needs)
-        );
+        if self.target.contains(&ServerSignal::NoResponses) || self.many_gave_up() {
+            return None;
+        }
+        let one = awaited(self.about.needs);
+        let mut text = if waits_for_connections(f) {
+            let [waiting, all] = [f.waiting?, f.in_flight?].map(|n| fmt::count(n as f64));
+            format!("{waiting} of {all} requests wait for a {one}")
+        } else if self.client.contains(&ClientSignal::TooFewConnections) {
+            let wait = fmt::ms(f.delays.and_then(|delays| delays.connection));
+            format!("requests waited {wait} ms for a {one}, longer than for the target")
+        } else {
+            return None;
+        };
         if self.target.contains(&ServerSignal::InFlightLimit) {
             text += ", more are not sent";
         }
-        let advice = self.for_connections();
-        Some(self.problem(Side::Client, Word::Waits, text, &advice))
+        Some(self.problem(Side::Load, Word::Waits, text, &self.for_connections()))
     }
 
     fn slow(&self) -> Option<Problem> {
@@ -825,10 +838,7 @@ impl Seen<'_> {
                      more and more requests wait for it."
                 ),
             )
-        } else if waits_for_connections(f) {
-            // How long the target needs is not known then.
-            return None;
-        } else if self.target.contains(&ServerSignal::InFlightLimit) {
+        } else if self.target.contains(&ServerSignal::InFlightLimit) && !waits_for_connections(f) {
             let text = match self.about.no_answers {
                 true => format!("{waiting} requests wait to be read, more are not sent"),
                 false => format!("{waiting} requests wait for answers, more are not sent"),
@@ -853,14 +863,13 @@ impl Seen<'_> {
                 ),
             };
             (text, advice)
-        } else if self.target.contains(&ServerSignal::SlowResponses) && !self.have_waited {
+        } else if self.target.contains(&ServerSignal::SlowResponses) {
             let long = format!("The target takes long to {answer}");
             (
-                format!("p99 is {} ms from the start", fmt::ms(f.service.p99)),
+                format!("p99 is {} ms {}", fmt::ms(f.service.p99), of_target(f)),
                 match f.waiting {
-                    Some(0) => format!(
-                        "{long}. This is without the time that requests waited in the client \
-                         before they started."
+                    Some(_) => format!(
+                        "{long}. This is without the time that requests waited in the client."
                     ),
                     _ => format!(
                         "{long}, or requests wait for a {one}, because there are too few. That \
@@ -986,7 +995,6 @@ fn of_node(node: &Node, now: &Snapshot, history: &History<Moment>, about: &About
         client: &node.signals.client,
         answers_only: answers_only(about, now, history, &here),
         is_low: is_low(about, back_from(now, history), &here),
-        have_waited: have_waited(back_from(now, history), &here),
         some_waited: some_waited(back_from(now, history), &here),
         usage: usage(back_from(now, history), &here),
         too_few_files_on: (0, 1),
@@ -1004,7 +1012,13 @@ fn of_node(node: &Node, now: &Snapshot, history: &History<Moment>, about: &About
     if !has(&problems, Word::Late) && !has(&problems, Word::Stuck) {
         problems.extend(seen.late());
     }
-    let others = [seen.fails(), seen.fails_here(), seen.slow(), seen.waits()];
+    let others = [
+        seen.fails(),
+        seen.fails_here(),
+        seen.gives_up(),
+        seen.slow(),
+        seen.waits(),
+    ];
     problems.extend(others.into_iter().flatten());
     if problems.is_empty() {
         problems.extend(seen.low());
@@ -1064,9 +1078,12 @@ impl Stretch {
             let sent = from.iter().take(time + 1).map(|now| now.sent);
             from[0].done < ANSWERED * sent.fold(f64::INFINITY, f64::min)
         };
-        // If nobody knows it, that is no number, and `min` and `max` give the other one.
+        // Those that wait for a connection are not sent. If nobody knows it, that is no number, and
+        // `min` and `max` give the other one.
         let in_flight = |i: usize| {
-            let now = latest.get(i).and_then(|now| now.figures.in_flight);
+            let figures = latest.get(i).map(|now| now.figures);
+            let now =
+                figures.and_then(|f| Some(f.in_flight?.saturating_sub(f.waiting.unwrap_or(0))));
             now.map_or(f64::NAN, |now| now as f64)
         };
         // What was behind before the target had caught up has nothing to do with now.
@@ -1240,7 +1257,6 @@ fn join(about: &About, now: &Snapshot, history: &History<Moment>, problems: &mut
         client: &now.signals.client,
         answers_only: answers_only(about, now, history, &Place::Test),
         is_low: is_low(about, back_from(now, history), &Place::Test),
-        have_waited: have_waited(back_from(now, history), &Place::Test),
         some_waited: some_waited(back_from(now, history), &Place::Test),
         usage: usage(back_from(now, history), &Place::Test),
         too_few_files_on: (too_few_files, running),
@@ -1250,7 +1266,8 @@ fn join(about: &About, now: &Snapshot, history: &History<Moment>, problems: &mut
         (Side::Client, Word::Fails, test.fails_here()),
         (Side::Target, Word::Slow, test.slow()),
         (Side::Client, Word::Late, None),
-        (Side::Client, Word::Waits, test.waits()),
+        (Side::Load, Word::Fails, test.gives_up()),
+        (Side::Load, Word::Waits, test.waits()),
     ];
     for (side, word, whole) in of_test {
         let same = |p: &Problem| p.topic.side == side && p.topic.word == word;
@@ -1299,7 +1316,9 @@ fn join(about: &About, now: &Snapshot, history: &History<Moment>, problems: &mut
 
 #[cfg(test)]
 mod tests {
-    use netanvil_proto::live::{Failed, Failures, Others, Phase, Quantiles, Signals, Time, User};
+    use netanvil_proto::live::{
+        Delays, Failed, Failures, Others, Phase, Quantiles, Signals, Time, User,
+    };
 
     use super::*;
 
@@ -1594,7 +1613,7 @@ mod tests {
     }
 
     /// What waits in the client for a connection is not the fault of the target, or not
-    /// certainly, although it is a part of the time from the start.
+    /// certainly.
     #[test]
     fn a_wait_for_a_connection_is_told_from_a_slow_target() {
         // An answer takes 500 ms.
@@ -1618,26 +1637,48 @@ mod tests {
             told_of(&connections, figures(waiting), target, client)
         };
         let slow = ServerSignal::SlowResponses;
-        let (text, advice) = told(Some(1_900), &[slow], &[]);
+        let (text, advice) = told(Some(1_900), &[], &[]);
         assert_eq!(text, "WAITS 1,900 of 2,000 requests wait for a connection");
         assert_eq!(
             advice,
             "All 100 connections are in use, and a request needs one for 500 ms on average. The \
              rate needs at least about 2 times as many (--max-connections), or a faster target."
         );
-        let (text, _) = told(Some(1_900), &[slow, ServerSignal::InFlightLimit], &[]);
+        let (text, _) = told(Some(1_900), &[ServerSignal::InFlightLimit], &[]);
         assert!(text.ends_with("connection, more are not sent"), "{text}");
         // The same, and some have waited for too long.
         let few = ClientSignal::TooFewConnections;
-        let (text, same) = told(Some(1_900), &[slow], &[few]);
+        let gives_up = |per_sec| {
+            let failed = Failed { per_sec, total: 0 };
+            Figures {
+                failed: Some([(Kind::FailedHere, failed)].into_iter().collect()),
+                ..figures(Some(1_900))
+            }
+        };
+        let (text, same) = told_of(&connections, gives_up(20.0), &[], &[few]);
         assert_eq!(text, "FAILS too few connections for the requests that wait");
+        // For the engine, there are also too few if requests wait for longer than the target
+        // takes.
+        assert_eq!(same, advice);
+        let (text, _) = told_of(&connections, gives_up(5.0), &[], &[few]);
+        assert_eq!(text, "WAITS 1,900 of 2,000 requests wait for a connection");
+        let have_waited = Figures {
+            delays: Some(Delays {
+                connection: Some(730.0),
+                ..Default::default()
+            }),
+            ..figures(Some(0))
+        };
+        let (text, _) = told_of(&connections, have_waited, &[], &[few]);
+        let expected = "WAITS requests waited 730 ms for a connection, longer than for the target";
+        assert_eq!(text, expected);
         assert_eq!(same, advice);
         // The rate was higher before.
         let lower = Figures {
             asked: Some(50.0),
             ..figures(Some(1_900))
         };
-        let (text, advice) = told_of(&connections, lower, &[slow], &[]);
+        let (text, advice) = told_of(&connections, lower, &[], &[]);
         assert_eq!(text, "WAITS 1,900 of 2,000 requests wait for a connection");
         assert_eq!(
             advice,
@@ -1650,17 +1691,14 @@ mod tests {
         let (text, _) = told(Some(1_900), &[ServerSignal::NoResponses], &[]);
         assert!(text.starts_with("SLOW nothing is answered"), "{text}");
         let (text, advice) = told(Some(0), &[slow], &[]);
-        assert_eq!(text, "SLOW p99 is 10,033 ms from the start");
+        assert_eq!(text, "SLOW p99 is 10,033 ms at the target");
         assert!(advice.contains("without the time"), "{advice}");
+        assert_eq!(told(Some(5), &[slow], &[]), (text, advice));
         // Here, nobody knows.
-        for waiting in [None, Some(30)] {
-            let (same, advice) = told(waiting, &[slow], &[]);
-            assert_eq!(same, text);
-            assert!(
-                advice.contains("requests wait for a connection, because"),
-                "{advice}"
-            );
-        }
+        let (text, advice) = told(None, &[slow], &[]);
+        assert_eq!(text, "SLOW p99 is 10,033 ms from the start");
+        let expected = "requests wait for a connection, because";
+        assert!(advice.contains(expected), "{advice}");
         let falls_behind = |waiting| {
             let (about, figures) = (About::default(), figures(waiting));
             let seen = Seen {
@@ -1707,7 +1745,6 @@ mod tests {
             client: &[],
             answers_only: None,
             is_low: false,
-            have_waited: false,
             some_waited: false,
             usage: None,
             too_few_files_on: (0, 1),
@@ -1758,7 +1795,7 @@ mod tests {
         // Nobody knows for which of several targets they wait.
         let unknown = |_: &mut About, figures: &mut Figures| figures.busy_connections = None;
         let (text, advice) = waits(Needs::Connection, unknown);
-        let expected = "WAITS at least 1,900 of 2,000 requests wait for a connection";
+        let expected = "WAITS 1,900 of 2,000 requests wait for a connection";
         assert_eq!(text, expected);
         assert_eq!(
             advice,
@@ -1827,6 +1864,10 @@ mod tests {
     #[test]
     fn who_gives_up_does_not_always_lack_connections() {
         let gives_up = |needs, waiting| {
+            let failed = Failed {
+                per_sec: 40.0,
+                total: 0,
+            };
             let about = About {
                 needs,
                 ..Default::default()
@@ -1834,6 +1875,7 @@ mod tests {
             let figures = Figures {
                 in_flight: Some(2_000),
                 waiting,
+                failed: Some([(Kind::FailedHere, failed)].into_iter().collect()),
                 ..figures(400.0, 0.0)
             };
             told_of(&about, figures, &[], &[ClientSignal::TooFewConnections])
@@ -2024,14 +2066,14 @@ mod tests {
 
     /// The last requests that waited are answered when none waits any more.
     #[test]
-    fn a_wait_of_before_is_not_the_targets_either() {
+    fn whoever_is_answered_may_have_waited_before() {
         // How many wait after each second, and how long the latest answers took.
         let have_waited = |waiting: &[u64], p99: f64| {
             let seconds = waiting.iter().zip(1..).map(|(waiting, at)| {
                 let mut now = second(10.0, 10.0);
                 now.at = f64::from(at);
                 (now.figures.waiting, now.figures.in_flight) = (Some(*waiting), Some(waiting + 5));
-                now.figures.service.p99 = Some(p99);
+                now.figures.response.p99 = Some(p99);
                 now
             });
             let seconds: Vec<_> = seconds.collect();
@@ -2043,18 +2085,6 @@ mod tests {
         // They began to wait so long ago.
         assert!(have_waited(&[50, 0, 0, 0], 3_000.0));
         assert!(!have_waited(&[50, 0, 0, 0, 0, 0], 3_000.0));
-
-        let slow = |have_waited| {
-            let (about, mut figures) = (About::default(), figures(100.0, 0.0));
-            figures.service.p99 = Some(23_000.0);
-            let seen = Seen {
-                target: &[ServerSignal::SlowResponses],
-                have_waited,
-                ..seen(&about, &figures)
-            };
-            seen.slow().is_some()
-        };
-        assert!(slow(false) && !slow(true));
     }
 
     /// Whether they had a connection is not known, unless nobody waits for one.

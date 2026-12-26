@@ -18,7 +18,7 @@ use netanvil_api::observe::{keep_off, Interval, Threads};
 use netanvil_core::placement::CoreLayout;
 use netanvil_core::{ProgressUpdate, WorkersObserver, WorkersUpdate};
 use netanvil_proto::cluster::{Details, DetailsRequest};
-use netanvil_proto::live::{Connections, Thread};
+use netanvil_proto::live::{Needs, Thread};
 use netanvil_proto::log::Log;
 use netanvil_runner::Machine;
 use netanvil_types::TestConfig;
@@ -39,9 +39,7 @@ pub(crate) struct Insight(Arc<Inner>);
 
 struct Inner {
     machine: Machine,
-    /// Of each worker, and how many of them this machine allows.
-    connections: Connections,
-    allowed_connections: Option<u64>,
+    needs: Needs,
     log: Option<Arc<Log>>,
     /// The last line before this test.
     last_line: u64,
@@ -77,11 +75,9 @@ struct Answer {
 impl Insight {
     /// For a test that is going to run on this machine.
     pub fn new(machine: Machine, config: &TestConfig, log: Option<Arc<Log>>) -> Self {
-        let allowed_connections = netanvil_runner::allowed_connections(&machine, config);
         Self(Arc::new(Inner {
             machine,
-            connections: Connections::new(config).up_to(allowed_connections),
-            allowed_connections,
+            needs: Needs::of(config),
             last_line: log.as_ref().map_or(0, |log| log.last()),
             log,
             created: Instant::now(),
@@ -178,7 +174,7 @@ impl Inner {
     fn look(&self, questions: &Receiver<Question>, answers: &flume::Sender<Answer>) {
         step_back();
         let machine = self.machine.clone();
-        let mut threads = Threads::new(self.connections, move || machine.quota_used_up());
+        let mut threads = Threads::new(self.needs, move || machine.quota_used_up());
         threads.begin();
         let (mut has_place, mut has_looked) = (false, false);
         while let Ok(Question { number, closely }) = questions.recv_timeout(INTEREST) {
@@ -249,8 +245,7 @@ impl WorkersObserver for Onlooker {
     }
 
     fn update(&mut self, update: &WorkersUpdate) {
-        let allowed = self.insight.0.allowed_connections;
-        self.recorder.on_workers(update, allowed);
+        self.recorder.on_workers(update);
         let mut kept = self.kept.borrow_mut();
         match &mut *kept {
             _ if update.workers.is_empty() => *kept = None,
@@ -355,24 +350,6 @@ mod tests {
             let failed = threads[2].figures.failed.clone().unwrap();
             failed.of(netanvil_proto::live::Kind::Dropped).per_sec
         }
-    }
-
-    /// The leader does not know the limits of this machine.
-    #[test]
-    fn a_report_says_how_many_connections_there_can_be() {
-        let config = TestConfig {
-            cores: 2,
-            protocol: Some(ProtocolConfig::Tcp(Default::default())),
-            ..Default::default()
-        };
-        let mut test = Test::of(&config, None);
-        test.tick(0);
-        let load = test.progress.latest().unwrap().load.unwrap();
-        assert!(load.connections.is_some());
-        assert_eq!(
-            load.connections,
-            netanvil_runner::allowed_connections(&Machine::this(), &config)
-        );
     }
 
     #[test]

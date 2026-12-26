@@ -5,7 +5,7 @@
  Target   FAILS  only lg-18: 31% of the requests: no connection
  Client   LOST?  lg-11: no news for 2 s  (+2 more)
  Agents   20/24  ■■■■!■■■■■!■■■■■■!■■!■■■  1 lost?, 1 stuck, 1 fails, 1 late
-─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
  200k ┤╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌    240 ┤
       ┤████████████████████████████████        ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
  100k ┤████████████████████████████████    120 ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░

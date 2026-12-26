@@ -1,16 +1,40 @@
-//! Charts of what was done or needed (`█`), and what is missing or too much (`░`).
+//! Charts of what was done or needed (`█`), and what is missing or too much (`░`). Between them
+//! can be the wait for a connection (`▒`).
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
-use super::parts::{eighth, heading, row, split};
+use super::parts::{eighth, heading, legend, row, split, Legend};
 use super::{Look, Page};
 use crate::fmt;
 use crate::model::Moment;
 
-/// The solid part, and the whole with the gap above it.
-pub type Point = Option<(f64, f64)>;
+/// How high a column is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bar {
+    pub solid: f64,
+    /// With the wait for a connection on top of it.
+    pub waits: f64,
+    /// With the gap on top of both.
+    pub whole: f64,
+}
+
+pub type Point = Option<Bar>;
+
+impl Bar {
+    pub fn new(solid: f64, whole: f64) -> Self {
+        Self {
+            solid,
+            waits: solid,
+            whole,
+        }
+    }
+
+    fn above(self) -> f64 {
+        self.whole - self.solid
+    }
+}
 
 pub struct Series {
     pub points: Vec<Point>,
@@ -52,10 +76,7 @@ impl Page<'_> {
             for moment in history.iter() {
                 let Some(new) = pick(moment) else { continue };
                 let point = &mut points[column(moment)];
-                let is_worse = |old: (f64, f64)| {
-                    let (old, new) = ((old.1 - old.0, old.1), (new.1 - new.0, new.1));
-                    new > old
-                };
+                let is_worse = |old: Bar| (new.above(), new.whole) > (old.above(), old.whole);
                 if point.is_none_or(is_worse) {
                     *point = Some(new);
                 }
@@ -98,11 +119,11 @@ impl Page<'_> {
         area: Rect,
         buf: &mut Buffer,
         title: &str,
-        parts: Option<(&str, &str)>,
+        parts: Option<Legend>,
         chart: Chart,
     ) {
-        let more = parts.map_or(Vec::new(), |(solid, gap)| {
-            super::parts::legend(self.look, area.width, chart.solid, solid, gap)
+        let more = parts.map_or(Vec::new(), |parts| {
+            legend(self.look, area.width, chart.solid, parts)
         });
         let period = chart.series.period.clone();
         heading(self.look, row(area, 0), buf, title, more, &period);
@@ -145,7 +166,7 @@ impl Chart {
         }
         let height = usize::from(area.height);
         let points = &self.series.points;
-        let highest = points.iter().flatten().map(|p| p.1.max(p.0));
+        let highest = points.iter().flatten().map(|p| p.whole.max(p.solid));
         let highest = highest.fold(0.0, f64::max);
         let top = self.top.unwrap_or_else(|| round_up(highest * 1.02));
         let is_empty = points.iter().all(Option::is_none);
@@ -169,8 +190,13 @@ impl Chart {
             return;
         }
         for (x, point) in (area.x + AXIS..area.right()).zip(points) {
-            if let Some((solid, whole)) = *point {
-                self.column(look, area, x, (solid / top, whole / top), buf);
+            if let Some(bar) = *point {
+                let bar = Bar {
+                    solid: bar.solid / top,
+                    waits: bar.waits / top,
+                    whole: bar.whole / top,
+                };
+                self.column(look, area, x, bar, buf);
             }
         }
         let cursor = self
@@ -186,7 +212,12 @@ impl Chart {
     }
 
     /// With parts of the height.
-    fn column(&self, look: Look, area: Rect, x: u16, (solid, whole): (f64, f64), buf: &mut Buffer) {
+    fn column(&self, look: Look, area: Rect, x: u16, bar: Bar, buf: &mut Buffer) {
+        let Bar {
+            solid,
+            waits,
+            whole,
+        } = bar;
         let height = usize::from(area.height);
         let cells = |part: f64| part * height as f64;
         // What does not matter would only be noise.
@@ -208,6 +239,11 @@ impl Chart {
             let is_seen = solid > 0.0 && full < height && (rest > 0.06 || full == 0);
             tip = is_seen.then(|| eighth(rest));
         }
+        // Where the wait for a connection ends. The larger of two parts is always seen.
+        let split_at = match empty {
+            0 | 1 => full + usize::from(waits - solid > gap / 2.0),
+            _ => full + ((waits - solid) / gap * empty as f64).round() as usize,
+        };
         let mut put = |from_below: usize, sign: char, style: Style| {
             if from_below < height {
                 let y = area.y + (height - 1 - from_below) as u16;
@@ -222,9 +258,16 @@ impl Chart {
         };
         let body = self.solid.add_modifier(Modifier::DIM);
         (0..full.min(height)).for_each(|i| put(i, '█', if i < edge { body } else { self.solid }));
-        (full..(full + empty).min(height)).for_each(|i| put(i, '░', look.gap()));
+        let above = |i: usize| match i < split_at {
+            true => ('▒', look.waits()),
+            false => ('░', look.gap()),
+        };
+        for i in full..(full + empty).min(height) {
+            let (sign, style) = above(i);
+            put(i, sign, style);
+        }
         if let Some(line) = line {
-            put(line, '╌', look.gap());
+            put(line, '╌', above(line).1);
         }
         if let Some(tip) = tip {
             put(full, tip, self.solid);
@@ -255,15 +298,15 @@ mod tests {
     #[test]
     fn a_gap_that_matters_is_always_there() {
         let points = vec![
-            Some((100.0, 100.0)),
-            Some((50.0, 100.0)),
+            Some(Bar::new(100.0, 100.0)),
+            Some(Bar::new(50.0, 100.0)),
             // 2% are missing, which is much less than a cell.
-            Some((98.0, 100.0)),
+            Some(Bar::new(98.0, 100.0)),
             // Less than 1% is noise.
-            Some((99.5, 100.0)),
+            Some(Bar::new(99.5, 100.0)),
             None,
-            Some((0.0, 0.0)),
-            Some((1.0, 1.0)),
+            Some(Bar::new(0.0, 0.0)),
+            Some(Bar::new(1.0, 1.0)),
         ];
         assert_eq!(
             drawn(points, 4),
@@ -277,6 +320,34 @@ mod tests {
         assert_eq!(drawn(vec![None; 14], 1), ["      ┤  no figures  "]);
         // No room at all.
         assert_eq!(drawn(Vec::new(), 1), ["       "]);
+    }
+
+    /// The larger part is seen, whatever there is room for.
+    #[test]
+    fn the_wait_for_a_connection_is_between_the_target_and_the_gap() {
+        let bar = |solid, waits, whole| {
+            Some(Bar {
+                solid,
+                waits,
+                whole,
+            })
+        };
+        let points = vec![
+            bar(25.0, 75.0, 100.0),
+            bar(25.0, 25.0, 100.0),
+            bar(25.0, 100.0, 100.0),
+            bar(75.0, 95.0, 100.0),
+            bar(75.0, 80.0, 100.0),
+        ];
+        assert_eq!(
+            drawn(points, 5)[1..],
+            [
+                "      ┤░░▒▒░",
+                "   60 ┤▒░▒██",
+                "      ┤▒░▒██",
+                "      ┤█████",
+            ]
+        );
     }
 
     #[test]

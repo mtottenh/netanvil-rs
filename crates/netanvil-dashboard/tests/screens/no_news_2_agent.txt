@@ -5,7 +5,7 @@
  Target   ?      not known while the agent does not answer
  Client   LOST?  no news for 2 s
  Threads  0/9    ·········
-─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
    8k ┤▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅       50 ┤ ▁ ▁  ▁ ▁▁▁▁▁  ▁▁    ▁     ▁▁
       ┤██████████████████████████████          ┤███████▇█████████▇▇▇████▆▇████
    4k ┤██████████████████████████████       25 ┤██████████████████████████████

@@ -1766,9 +1766,9 @@ connects it with the three uses (`trait Source`).
 What counts as trouble is decided as in [saturation detection](#saturation-detection),
 but for each node and thread. Three rules are only here: a rate is low below 99%, a
 target that answers less than 90% of what it gets is slow, also if nothing has failed
-yet, and requests can wait for a [connection](#too-few-connections). Trouble that most
-workers of a node have in common is one problem of that node, and trouble of most nodes
-is one of the test: if all of them get rejected requests, that is the target, and if one
+yet, and requests that wait for a [connection](#too-few-connections) count while they
+still wait. Trouble that most workers of a node have in common is one problem of that
+node, and trouble of most nodes is one of the test: if all of them get rejected requests, that is the target, and if one
 of them gets no connections, that is this node. The first lines of the view show the
 worst that there is to say about the load, the target and the client.
 
@@ -1805,30 +1805,33 @@ than 2% of the CPU of a thread that is late, or while somebody looks at a thread
 
 ### Too few connections
 
-A request that waits for a free connection is in flight, and its wait is a part of the
-service time. So it looks as if the target were slow, although it may not even know of
-the request. The engine has no figure for this, and `live.rs` derives one: whatever is
-in flight beyond the connections that there can be waits for one (`Connections`). With
-UDP and DNS, each request needs a socket, which is the same. With all protocols but
-HTTP, the limit on open files can allow fewer than the test does, so an agent reports
-how many that are (`Load::connections`).
+A request that waits for a free connection is in flight, although the target does not know
+of it yet. The result tells how long requests have waited, but only of those that are done.
+If the target hangs, that is too late: nothing is done until the first requests time out. So each executor also says how many connections it has
+and how many requests wait for one at this moment (`RequestExecutor::connection_use`). A
+worker asks once for each of its reports. The numbers are kept up to date by whoever joins
+or leaves the queue, so a request that finds a free connection costs nothing more.
+`SaturationInfo::connections` has their sum, also in the reports of agents.
 
-That is the least that can be true, and some of it stays unknown:
+The view divides the time of a request into three parts: at the target (`█`), waiting for
+a connection (`▒`), and started late (`░`). The first is measured for each percentile, and
+so is the whole. How the rest is made up is only known on average, so it is divided in
+that proportion. Waits belong to the line about the load and not to the target or the
+client, for the same reason as in the result: nobody can tell whether there are too few
+connections or the target is too slow for them.
 
-- With several targets, nobody knows for which of them the requests wait. So the view
-  does not say how long these need, or how many connections would be enough.
+Some of it stays unknown:
+
+- With several targets, nobody knows for which of them the requests wait. So if some
+  connections are free, the view does not say how many would be enough.
 - With one target, that follows from how many requests all connections take while none
   is free. A target can answer many at once and then none for a while, so the view waits
   until each connection was used five times on average.
 - A request that timed out may have had a connection or not. If some do while others
   wait, the view says how many were sent at most. The same is true for one that was
   given up while it waited for a socket.
-- With HTTP/2, the server says how many requests share a connection, so nothing is
-  known. A plugin may send its requests to anywhere: with one, it is only known that
-  none waits as long as fewer are in flight than one target may get, and that some do if
-  there are more than the machine allows.
-
-When the engine counts these requests, `Connections` can go.
+- With HTTP/2, the server says how many requests share a connection, and hyper does not
+  tell how many wait for that. This time is a part of that of the target.
 
 What helps depends on what a request occupies (`Needs`). That, whether the test waits
 for answers and whether requests are due at random times are in the description of the

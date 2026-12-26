@@ -180,19 +180,18 @@ fn a_test_without_agents_begins_at_its_machine() {
     compare("machine_2_threads", &mut app, 80, 24);
 }
 
-/// Requests that wait in the client for a connection have started, so the time from their
-/// start says little about the target.
+/// Requests that wait in the client for a connection are about neither side.
 #[test]
 fn too_few_connections_are_not_a_slow_target() {
-    let from_start = Quantiles {
-        p50: Some(2_810.0),
-        p90: Some(3_004.0),
-        p99: Some(3_071.0),
-    };
+    let [response, service] = [[2_810.0, 3_004.0, 3_071.0], [197.0, 208.0, 226.0]].map(|q| {
+        let [p50, p90, p99] = q.map(Some);
+        Quantiles { p50, p90, p99 }
+    });
     let few = |figures: &mut Figures, agents: u64| {
         let per_sec = 4_000.0 * agents as f64;
         (figures.sent, figures.done) = (Some(per_sec), Some(per_sec));
-        (figures.response, figures.service) = (from_start, from_start);
+        (figures.response, figures.service) = (response, service);
+        figures.delays.as_mut().unwrap().connection = Some(2_600.0);
         // Each agent has 800 connections, and the target needs one for 200 ms.
         figures.in_flight = Some(12_000 * agents);
         figures.waiting = Some(11_200 * agents);
@@ -230,19 +229,20 @@ fn the_load_is_not_ok_if_nobody_knows_what_was_sent() {
                 figures.failed = Some([(Kind::TimedOut, failed)].into_iter().collect());
             }
         });
-        let screen = text(&draw(&mut app, 80, 24));
+        let screen = text(&draw(&mut app, 100, 24));
         let line = screen.lines().find(|line| line.starts_with(" Load"));
         line.expect("the load").to_string()
     };
-    let expected = " Load     ?      at most 20,000 of 20,000 requests/s, as some end unsent";
+    let expected =
+        " Load     WAITS  at most 20,000 of 20,000 requests/s, 3,800 wait for a connection";
     assert_eq!(load(20_000.0, 20_000.0), expected);
     assert_eq!(
         load(10_000.0, 5_000.0),
-        " Load     LOW    at most 10,000 of 20,000 requests/s, 50%"
+        " Load     WAITS  at most 10,000 of 20,000 requests/s, 3,800 wait for a connection"
     );
     assert_eq!(
         load(20_000.0, 100.0),
-        " Load     ok     20,000 of 20,000 requests/s"
+        " Load     WAITS  20,000 of 20,000 requests/s, 3,800 wait for a connection"
     );
 }
 
@@ -270,13 +270,13 @@ fn a_target_does_not_get_what_waits_for_a_socket() {
     };
     assert_eq!(
         first_lines(150.0),
-        " Load     ?      at most 200 of 200 requests/s, as some end unsent\n \
-         Target   ?      gets at most 200/s, none fail. How long it needs is not known"
+        " Load     WAITS  at most 200 of 200 requests/s, 290 wait for a socket\n \
+         Target   ok     gets at most 200/s, p99 is 40 ms at the target, none fail"
     );
     assert_eq!(
         first_lines(0.0),
-        " Load     ok     200 of 200 requests/s\n \
-         Target   ?      gets 200/s, none fail. How long it needs is not known"
+        " Load     WAITS  200 of 200 requests/s, 290 wait for a socket\n \
+         Target   ok     gets 200/s, p99 is 40 ms at the target, none fail"
     );
 }
 
@@ -364,12 +364,12 @@ fn a_pause_is_not_called_silent_while_something_is_sent() {
     assert_eq!(
         first_lines(10.0, 200),
         " Load     LATE   paused by hand, but 10/s that had to wait are still sent\n \
-         Target   ok     gets 10/s and needs 500 ms for each on average, none fail"
+         Target   ok     gets 10/s, p99 is 4,000 ms at the target, none fail"
     );
     assert_eq!(
         first_lines(10.0, 0),
         " Load     LATE   paused by hand, but 10/s that had to wait are still sent\n \
-         Target   ?      gets 10/s, none fail. How long it needs is not known"
+         Target   ok     p99 is 4,000 ms at the target, none fail"
     );
     assert_eq!(
         load(first_lines(0.0, 0)).as_deref(),
@@ -386,7 +386,7 @@ fn a_single_agent_is_not_called_the_only_one() {
         now.nodes[0].signals.target = vec![ServerSignal::SlowResponses];
     });
     let screen = text(&draw(&mut app, 100, 30));
-    let expected = " Target   SLOW   lg-01: p99 is 6,000 ms from the start";
+    let expected = " Target   SLOW   lg-01: p99 is 6,000 ms at the target";
     assert!(screen.contains(expected), "{screen}");
     keys(&mut app, "p");
     let question = text(&draw(&mut app, 100, 30));
@@ -640,7 +640,7 @@ fn the_manual_page_knows_what_the_help_knows() {
         // The first and the last of the screens are enough.
         for name in names.split([' ', ',']).filter(|name| !name.is_empty()) {
             let name = match name {
-                "to" | "░" => continue,
+                "to" | "░" | "▒" => continue,
                 "↑" => "Up",
                 "↓" => "Down",
                 "←" => "Left",
@@ -1417,6 +1417,7 @@ fn everything_can_be_read_on_a_light_and_on_a_dark_background() {
         Color::Green,
         Color::Yellow,
         Color::Cyan,
+        Color::Magenta,
     ];
     for (which, ..) in TESTS {
         let mut app = app(which);

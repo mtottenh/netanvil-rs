@@ -39,12 +39,13 @@ says where you are.
 	All of them. *o* sorts them in another order, */* finds some by their names.
 
 *3* Latency
-	p50, p90 and p99, from the time that requests were due and from their start. The
-	difference is time that they have waited in the client before they started. If they
-	wait for a free connection or socket, too, that is a part of the time from the
-	start, and a line says so. Another one says how many requests got no answer, because
-	the percentiles do not include those. If a test does not wait for answers, such as
-	one with *--no-response*, this is the time until a request was sent.
+	p50, p90 and p99, from the time that requests were due, and what the target took of
+	that. The rest is time that they have waited in the client: because they started
+	late, or for a free connection or socket. How long they waited for what is only
+	known on average, so the charts divide the rest in that proportion. Two lines say
+	how many requests wait for a connection right now, and how many got no answer,
+	because the percentiles include neither. If a test does not wait for answers, such
+	as one with *--no-response*, this is the time until a request was sent.
 
 *4* Failures
 	How many requests failed, for each reason, and which agents see that. Like the
@@ -95,14 +96,15 @@ says where you are.
 
 *WAITS*
 	More than 10% of the requests in flight wait for a free connection, or for a free
-	socket with UDP and DNS, and more than chance explains. If there is only one target,
+	socket with UDP and DNS, and more than chance explains. Or those that are done have
+	waited for longer than the target then took. If there is only one target,
 	the view says how long a request needs it and how many more of them the rate needs.
 	Whether the target or *--max-connections* should change is for you to say. For UDP,
 	that option is *--udp-max-sockets*. The limit on open files can allow fewer than
 	such an option does, and then the view says that.
 	With HTTP/2, nobody knows how many requests wait, because the server says how many a
-	connection takes at a time. The same is true for many tests with a plugin, which may
-	send its requests to anywhere.
+	connection takes at a time. The time that they wait is then a part of that of the
+	target.
 
 *LOW*
 	Less than 99% of the rate that was asked for is sent, and none of the above says why.
@@ -116,16 +118,15 @@ for its answers.
 
 What is lightly shaded should not be there: in a chart of the rate, requests that were
 asked for and not done, and in one of the latency, time that requests have waited in the
-client before they started. A dashed line instead of it means less than half a line of
+client before they started. What is shaded more strongly there is their wait for a free
+connection, which may be the fault of either side. A dashed line instead of it means less than half a line of
 the chart.
 
 The view applies these limits to each interval, agent and thread. If most threads have
 the same trouble, it is one of their agent, and if most agents have it, one of the test.
 The result says whether the client or the server was saturated during the whole test. It
 has nearly the same limits, but for the rate it is 90%. So trouble that was
-short, or that only some of the threads had, can be missing there. And a wait for a
-connection looks like a slow target there, unless more than 5% of the requests give up
-while they wait.
+short, or that only some of the threads had, can be missing there.
 
 # KEYS
 

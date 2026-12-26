@@ -8,13 +8,13 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
-use super::chart::Chart;
+use super::chart::{Bar, Chart};
 use super::parts::*;
 use super::Page;
 use crate::app::{App, Item};
 use crate::findings::{
-    catches_up, have_waited, is_low, may_be_unsent, seconds, usage, word_of_thread, Problem, Side,
-    Word,
+    awaited, catches_up, is_low, may_be_unsent, of_target, seconds, waits_for_connections,
+    word_of_thread, Problem, Side, Word,
 };
 use crate::fmt;
 use crate::model::{median, Place};
@@ -322,6 +322,7 @@ impl Page<'_> {
         if is_part {
             text += ", its share";
         }
+        let what_is_sent = text.clone();
         let is_silent = |node: &&Node| node.state == State::Silent && !is_part;
         let silent: Vec<_> = now.nodes.iter().filter(is_silent).collect();
         let mut word = if is_low(about, app.back_from_here(), &app.place) {
@@ -345,6 +346,21 @@ impl Page<'_> {
             if word == Word::Ok {
                 word = Word::Unknown;
             }
+        }
+        // Nobody else is to blame for these.
+        let waits = self.first_of(Side::Load).map(|(problem, _)| problem);
+        if let Some(problem) = waits.filter(|p| p.word() != Word::Low) {
+            word = problem.word();
+            let waiting = f.waiting.filter(|_| waits_for_connections(f));
+            // That says why it is less, and there is no room for both.
+            text = match waiting.filter(|_| word == Word::Waits) {
+                Some(waiting) => {
+                    let what = awaited(about.needs);
+                    let waiting = fmt::count(waiting as f64);
+                    format!("{what_is_sent}, {waiting} wait for a {what}")
+                }
+                None => format!("{what_is_sent}, {}", self.told(problem)),
+            };
         }
         let control = now.control.as_ref().filter(|_| app.is_top());
         if now.held.is_some() {
@@ -405,39 +421,33 @@ impl Page<'_> {
                 },
             );
         }
-        if have_waited(app.back_from_here(), &app.place) {
-            let got = fmt::known(f.sent, |sent| fmt::rate(sent, 11));
-            let usage = usage(app.back_from_here(), &app.place);
-            let Some(time) = usage.map(|usage| fmt::ms(Some(usage.time()))) else {
-                let at_most = self.may_be_unsent().map_or("", |_| "at most ");
-                let text =
-                    format!("gets {at_most}{got}/s, {fails}. How long it needs is not known");
-                return (Word::Unknown, text);
-            };
-            // Not from the start, because that is where they wait.
-            let text = format!("gets {got}/s and needs {time} ms for each on average, {fails}");
-            // Whether it copes with the others, too, is not known.
-            return match is_low(&app.model.about, app.back_from_here(), &app.place) {
-                true => (Word::Unknown, text),
-                false => (Word::Ok, text),
+        let gets = f.sent.filter(|_| f.waiting > Some(0)).map(|sent| {
+            // The others still wait, so it gets less than it should.
+            let at_most = self.may_be_unsent().map_or("", |_| "at most ");
+            format!("gets {at_most}{}/s, ", fmt::rate(sent, 11))
+        });
+        let mut text = gets.unwrap_or_default();
+        let part = of_target(f);
+        // Whether that is the target or the way there.
+        if let Some(p99) = f.service.p99.map(|p99| fmt::ms(Some(p99))) {
+            text += &match self.p99_of_the_others(now) {
+                Some(others) => format!("p99 is {p99} ms {part} (the others: {others}), "),
+                None => format!("p99 is {p99} ms {part}, "),
             };
         }
-        let mut text = match f.service.p99.map(|p99| fmt::ms(Some(p99))) {
-            // Whether that is the target or the way there.
-            Some(p99) => match self.p99_of_the_others(now) {
-                Some(others) => format!("p99 is {p99} ms from the start (the others: {others}), "),
-                None => format!("p99 is {p99} ms from the start of a request, "),
-            },
-            None => String::new(),
-        };
         text += &fails;
         if f.sent.is_some_and(|sent| done < 0.95 * sent) {
             text += &format!(", it answers {}/s", fmt::rate(done, 11));
         }
-        (Word::Ok, text)
+        // Whether it copes with those that wait, too, is not known.
+        let is_low = || is_low(&app.model.about, app.back_from_here(), &app.place);
+        match waits_for_connections(f) && is_low() {
+            true => (Word::Unknown, text),
+            false => (Word::Ok, text),
+        }
     }
 
-    /// From the start of a request, for one agent of several.
+    /// At the target, for one agent of several.
     fn p99_of_the_others(&self, now: &Snapshot) -> Option<String> {
         let Place::Node(name) = &self.app.place else {
             return None;
@@ -476,15 +486,21 @@ impl Page<'_> {
         let series = self.series(area.width, |moment| {
             let f = moment.figures(place)?;
             let done = f.done?;
-            Some((done, f.asked.unwrap_or(done)))
+            Some(Bar::new(done, f.asked.unwrap_or(done)))
         });
         let chart = Chart::new(series, self.look.good());
-        self.chart(area, buf, "Rate/s", Some(("done", "not done")), chart);
+        self.chart(
+            area,
+            buf,
+            "Rate/s",
+            Some(Legend::new("done", "not done")),
+            chart,
+        );
     }
 
     fn latency_chart(&self, area: Rect, buf: &mut Buffer) {
-        let (chart, solid) = self.latencies(area.width, |quantiles| quantiles.p99);
-        self.chart(area, buf, "p99, ms", Some((solid, "late here")), chart);
+        let (chart, parts) = self.latencies(area.width, |quantiles| quantiles.p99);
+        self.chart(area, buf, "p99, ms", Some(parts), chart);
     }
 
     fn failure_chart(&self, area: Rect, buf: &mut Buffer) {
@@ -493,7 +509,7 @@ impl Page<'_> {
             let f = moment.figures(place)?;
             let failed = Kind::ALL.map(|kind| f.failed(kind).map(|failed| failed.per_sec));
             let sum = failed.into_iter().sum::<Option<f64>>()?;
-            Some((sum, sum))
+            Some(Bar::new(sum, sum))
         });
         let chart = Chart::new(series, self.look.bad());
         self.chart(area, buf, "Failed or not sent, per second", None, chart);

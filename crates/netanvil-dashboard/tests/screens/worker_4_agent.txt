@@ -2,10 +2,10 @@
  ━━━━━━━━━━━━━━━━━━━━━━▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
   1 Overview   2 Threads   3 Latency   4 Failures   6 Log 8!
  Load     ok     8,106 of 8,333 requests/s, its share
- Target   ok     p99 is 40 ms from the start (the others: 39), 0.01% fail
+ Target   ok     p99 is 40 ms at the target (the others: 39), 0.01% fail
  Client   LATE   worker 3: waits 50% of the time for CPU 5: postgres (pid 812)
  Threads  8/9    ■■■■!■■■■  1 late
-─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
   10k ┤╌╌╌╌╌╌╌╌╌╌▂▂╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▂╌    400 ┤
       ┤████████████████████████████████        ┤ ░░░░ ░░░░░░░░░░░░░░░ ░░░░░░░ ░░
    5k ┤████████████████████████████████    200 ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░

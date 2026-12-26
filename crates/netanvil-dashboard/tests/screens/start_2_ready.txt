@@ -5,7 +5,7 @@
  Target   ?      no figures yet
  Client   ?      no figures yet
  Agents   0/5    ·····
-─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
       ┤                                        ┤
       ┤                                        ┤
       ┤           no figures                   ┤           no figures

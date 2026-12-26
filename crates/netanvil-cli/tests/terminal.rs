@@ -222,8 +222,7 @@ fn keys_change_the_test() {
     assert_eq!(result.json()["error"], missing);
 }
 
-/// Four connections, and each request needs one for half a second. The others wait for
-/// them after they have started, so without a word it would look like a slow target.
+/// Four connections, and each request needs one for half a second.
 #[test]
 fn requests_that_wait_for_a_connection_are_not_the_fault_of_the_target() {
     let _alone = alone();
@@ -232,11 +231,13 @@ fn requests_that_wait_for_a_connection_are_not_the_fault_of_the_target() {
     let mut terminal = Terminal::run(&mut command, SIZE, None, None);
     terminal.wait_for_text(" requests wait for a connection");
     let seen = terminal.screen.text();
-    let client = seen.lines().find(|line| line.starts_with(" Client"));
-    assert!(client.unwrap().contains(" WAITS "), "{seen}");
+    // Nor that of the client, which has as many as it was told to have.
+    let load = seen.lines().find(|line| line.starts_with(" Load"));
+    assert!(load.unwrap().contains(" WAITS "), "{seen}");
     assert!(!seen.contains(" SLOW "), "{seen}");
     terminal.send("3");
     terminal.wait_for_text("in flight wait for a connection");
+    terminal.wait_for_text("█ target ▒ waited ░ late");
     // The page of the worker says so, too.
     terminal.send("2");
     terminal.wait_for_text("worker 0");
@@ -244,6 +245,24 @@ fn requests_that_wait_for_a_connection_are_not_the_fault_of_the_target() {
     terminal.wait_for_text("of these, wait for a connection");
     terminal.signal(libc::SIGTERM);
     terminal.end();
+}
+
+/// While nothing is answered, no request can tell how long it has waited.
+#[test]
+fn a_target_that_hangs_shows_how_many_requests_wait() {
+    let _alone = alone();
+    let server = recording::http_after(Duration::from_secs(3600));
+    let options = "--rps 50 --max-connections 4 --duration 10m --timeout 5m";
+    let (_agents, places) = agents(&["lg-one"]);
+    for mut command in [
+        view(&server, options),
+        view_of_leader(&server, &places, options),
+    ] {
+        let mut terminal = Terminal::run(&mut command, SIZE, None, None);
+        terminal.wait_for_text(" requests wait for a connection");
+        terminal.signal(libc::SIGKILL);
+        terminal.end();
+    }
 }
 
 /// The view asks for the plan with each new figure, so it only gets the steps of now.

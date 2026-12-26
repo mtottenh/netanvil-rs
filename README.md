@@ -69,10 +69,10 @@ agents, and on one of them, another program uses the CPU of a worker:
  ━━━━━━━━━━━━━━━━━━━━━━▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
   1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 8!
  Load     ok     99,702 of 100,000 requests/s
- Target   ok     p99 is 40 ms from the start of a request, 0.01% fail
+ Target   ok     p99 is 40 ms at the target, 0.01% fail
  Client   LATE   lg-07 › worker 3: waits 50% of the time for CPU 5: postgres (…
  Agents   11/12  ■■■■■■!■■■■■  1 late
-─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
  120k ┤▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁     80 ┤                              ░
       ┤████████████████████████████████        ┤ ░░░░ ░░░ ░░  ░░ ░ ░  ░   ░░  ░
   60k ┤████████████████████████████████     40 ┤░░░░░░░░░░░░░░░░░░░░░░░░░╌░░░░░░

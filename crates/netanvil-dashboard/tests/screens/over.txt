@@ -5,7 +5,7 @@
  Target   ?      nothing is sent any more
  Client   LOST   lg-11: no answer for 24 s
  Agents   23/24  ■■■■■■■■■■!■■■■■■■■■■■■■  done, 1 lost
-─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
  200k ┤╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌     240 ┤                   ░
       ┤███████████████████████████████         ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
  100k ┤███████████████████████████████     120 ┤░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░

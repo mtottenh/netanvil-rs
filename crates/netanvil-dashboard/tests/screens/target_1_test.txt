@@ -5,7 +5,7 @@
  Target   FAILS  13% of the requests, mostly rejected, seen by 12 of 12 agents
  Client   ok     0.02% of the requests start more than 1 ms late
  Agents   0/12   !!!!!!!!!!!!  12 fail
-─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late here ───────
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
  160k ┤                                    500 ┤              ▆
       ┤███████████████▄▄▄▄▄                    ┤              █
   80k ┤█████████████████████████▄▄▄▄▄▂▂    250 ┤              █▄▄▅▄▄

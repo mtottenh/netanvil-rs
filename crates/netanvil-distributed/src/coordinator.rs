@@ -1164,7 +1164,9 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         }
         if let Some(live) = &self.live {
             let mut shares = vec![0.0; self.nodes.len()];
-            among.iter().for_each(|&i| shares[i] = self.nodes[i].pace.rps());
+            among
+                .iter()
+                .for_each(|&i| shares[i] = self.nodes[i].pace.rps());
             live.share_out(self.nodes.iter().map(|node| &node.id).zip(shares));
         }
     }

@@ -31,7 +31,7 @@
  requests/s                                  818       1,042  79% of that
  started more than 1 ms late                 97%       0.02%  far more
  p99 from when it was due, ms                370          41  9 times as much
- p99 from its start, ms                       38          41
+ p99 at the target, ms                        38          41
  waited for the timer, ms                      0           0
  waited for this worker, ms                  164        0.01  far more
  waited for others in it, ms                 1.9        0.02  116 times as much

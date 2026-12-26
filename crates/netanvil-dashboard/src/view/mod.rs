@@ -127,6 +127,11 @@ impl Look {
         self.fg(Color::Yellow)
     }
 
+    /// The wait for a connection, for which nobody knows who is to blame.
+    fn waits(self) -> Style {
+        self.fg(Color::Magenta)
+    }
+
     fn trouble(self, word: Word) -> Style {
         match word {
             Word::Ok => self.good(),
@@ -189,6 +194,7 @@ fn without_unicode(buf: &mut Buffer) {
             "█" | "▇" | "▆" | "▅" | "▄" | "■" | "┃" => '#',
             "▃" | "▂" | "▁" | "·" | "┄" | "…" => '.',
             "░" => ':',
+            "▒" => '%',
             "─" | "╌" | "–" => '-',
             "━" => '=',
             "┤" | "│" | "▏" => '|',

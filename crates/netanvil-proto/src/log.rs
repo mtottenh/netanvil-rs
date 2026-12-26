@@ -77,6 +77,7 @@ pub struct Log {
     meanwhile: SyncSender<Entry>,
     /// How many found no room there either.
     lost: AtomicU64,
+    now: fn() -> Instant,
 }
 
 struct Kept {
@@ -93,6 +94,11 @@ const MAX_BYTES: usize = 1_000;
 impl Log {
     /// Keeps `most` lines. Each takes up to about 1 kB.
     pub fn new(most: usize) -> Self {
+        Self::with_clock(most, Instant::now)
+    }
+
+    /// The same with another clock, for tests that do not depend on the real one.
+    pub fn with_clock(most: usize, now: fn() -> Instant) -> Self {
         let (sender, meanwhile) = sync_channel(256);
         Self {
             kept: Mutex::new(Kept {
@@ -103,6 +109,7 @@ impl Log {
             }),
             meanwhile: sender,
             lost: AtomicU64::new(0),
+            now,
         }
     }
 
@@ -110,7 +117,7 @@ impl Log {
     pub fn write(&self, level: Level, thread: Option<Role>, text: String) {
         self.push(Entry {
             number: 0,
-            written: Instant::now(),
+            written: (self.now)(),
             level,
             node: None,
             thread,
@@ -121,7 +128,7 @@ impl Log {
     /// Add lines that an agent has sent, when it was asked for those after `after`.
     /// Returns after which one to ask next time.
     pub fn write_from(&self, node: &str, after: u64, lines: Vec<Line>) -> u64 {
-        let now = Instant::now();
+        let now = (self.now)();
         let written = |line: &Line| {
             let age = Duration::from_millis(line.age_ms);
             now.checked_sub(age).unwrap_or(now)
@@ -198,7 +205,7 @@ impl Log {
     /// The same for somebody who may only have the lines after number `begin`, whatever
     /// they ask for.
     pub fn after_begin(&self, begin: u64, after: u64, bytes: usize) -> Vec<Line> {
-        let now = Instant::now();
+        let now = (self.now)();
         let kept = self.read();
         let new = kept.after(begin, after, bytes);
         let lines = new.map(|entry| Line {

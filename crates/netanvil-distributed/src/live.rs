@@ -911,8 +911,13 @@ mod tests {
         TestId("t-1".into())
     }
 
+    /// With the clock of these tests.
+    fn new_log() -> Arc<Log> {
+        Log::with_clock(100, || Instant::now().into_std()).into()
+    }
+
     fn live() -> Live {
-        let live = Live::new(Arc::new(Log::new(100)));
+        let live = Live::new(new_log());
         begin(&live, "t-1");
         live
     }
@@ -1111,7 +1116,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn requests_without_a_connection_are_not_the_targets() {
-        let live = Live::new(Arc::new(Log::new(100)));
+        let live = Live::new(new_log());
         let config = TestConfig {
             targets: vec!["http://target/".into()],
             ..Default::default()
@@ -1153,7 +1158,7 @@ mod tests {
     /// Another test can begin in the same moment, before anybody has asked again.
     #[tokio::test(start_paused = true)]
     async fn whoever_watches_a_test_sees_its_end() {
-        let live = Live::new(Arc::new(Log::new(100)));
+        let live = Live::new(new_log());
         let say = |text: &str| live.lock().log.write(Level::Info, None, text.into());
         let look = |id: &str, after| {
             let question = Question {
@@ -1706,7 +1711,7 @@ mod tests {
     /// The ID of a test that nobody has submitted says nothing to anybody.
     #[test]
     fn a_test_without_a_name_is_called_like_its_target() {
-        let live = Live::new(Arc::new(Log::new(100)));
+        let live = Live::new(new_log());
         let config = TestConfig {
             targets: vec!["http://shop.test/".into()],
             ..Default::default()

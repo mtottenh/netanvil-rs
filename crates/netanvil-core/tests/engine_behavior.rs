@@ -488,6 +488,7 @@ fn drops_at_the_in_flight_limit_are_part_of_the_result() {
 /// change how it runs.
 #[test]
 fn commands_only_raise_the_in_flight_limit_if_they_may_raise_the_rate() {
+    let _sim = Sim::start();
     let limit = |keep: bool| {
         let (_tx, rx) = flume::unbounded();
         let test = http_test(one_second_at(100.0), |_| MockExecutor::instant());
@@ -520,9 +521,10 @@ impl WorkersObserver for Watching {
 
 #[test]
 fn an_observer_sees_what_each_worker_does() {
+    let _sim = Sim::start();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let config = TestConfig {
-        duration: Duration::from_secs(2),
+        duration: secs(2),
         ..one_second_at(100.0)
     };
     let test = http_test(config, |_| MockExecutor::instant());
@@ -533,6 +535,7 @@ fn an_observer_sees_what_each_worker_does() {
     let sums = seen.iter().fold([0, 0], |[a, b], w| [a + w[0], b + w[1]]);
     // Both have an equal part. What they report after the last tick is missing.
     let total = result.total_requests;
+    assert_eq!(total, 200);
     assert!(sums.iter().all(|sum| *sum <= total / 2), "{seen:?} {total}");
     assert!(sums.iter().all(|sum| *sum > 0), "{seen:?}");
 }

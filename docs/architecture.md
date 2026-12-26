@@ -1470,7 +1470,7 @@ What is kept longer than a request has a limit of its own, whoever has sent it:
 
 | What | Limit |
 |------|-------|
-| Error of a test | 64 KiB. Of what an agent says about one, 4 KiB |
+| Error of a test | 64 KiB. Of what an agent says about one, 4 KiB. Longer ones that older releases have stored are shortened when they are read |
 | Messages of failed requests | The first one of each kind, 200 characters each |
 | Tracked headers and headers with signals | 1,000 each per test, with names of up to 256 bytes |
 | Values of the tracked headers | 100 per header, 256 bytes each, and 256 KiB for all headers together. Others are counted without their text |

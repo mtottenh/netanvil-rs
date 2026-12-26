@@ -366,6 +366,7 @@ fn shown_test(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Sh
     responses(
         (status = 200, body = Finished),
         (status = 404, body = ApiResponse, description = "There is no such test, or it has not ended"),
+        (status = 503, body = ApiResponse, description = "The result is large, and the client has not received another one yet"),
     ),
     tag = "tests")]
 async fn get_result(

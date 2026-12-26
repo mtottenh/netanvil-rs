@@ -59,7 +59,7 @@ fn serve_as(
     agent: Option<String>,
     leader: Arc<dyn ClientTls>,
 ) -> (String, Arc<LeaderApiState>) {
-    let store = ResultStore::open(dir, 100).unwrap();
+    let store = ResultStore::open(dir, 1000).unwrap();
     let queue = TestQueue::new(store);
 
     let state = Arc::new(LeaderApiState {
@@ -498,7 +498,7 @@ fn get_result_before_completion_returns_404() {
     assert_eq!(resp["ok"], false);
 }
 
-/// A test can have as many criteria as it has room for.
+/// Many agents make a result long, and many tests make a list long.
 #[test]
 fn a_client_gets_one_large_result_and_one_long_list_at_a_time() {
     let dir = tempfile::tempdir().unwrap();
@@ -516,11 +516,18 @@ fn a_client_gets_one_large_result_and_one_long_list_at_a_time() {
             }],
         },
     });
-    // More than the socket has room for.
-    let long = serde_json::Value::from("x".repeat(20_000_000));
-    test["result"]["nodes"][0]["error"] = long.clone();
-    test["info"]["error"] = long;
-    std::fs::write(dir.path().join("t-1.json"), test.to_string()).unwrap();
+    // Together more than the socket has room for.
+    let error = "x".repeat(64 * 1024);
+    let mut agent = test["result"]["nodes"][0].clone();
+    agent["error"] = error[..4096].into();
+    test["info"]["error"] = error.into();
+    for i in 0..200 {
+        let id = format!("t-{i}");
+        test["info"]["id"] = id.as_str().into();
+        let agents = if i == 1 { 3000 } else { 1 };
+        test["result"]["nodes"] = vec![agent.clone(); agents].into();
+        std::fs::write(dir.path().join(format!("{id}.json")), test.to_string()).unwrap();
+    }
     let (addr, _state) = serve_in(dir.path(), None);
 
     for path in ["/tests/t-1/result", "/tests"] {
@@ -538,7 +545,8 @@ fn a_client_gets_one_large_result_and_one_long_list_at_a_time() {
         let mut first = ask();
         let usual = begun.elapsed();
         let next = std::thread::spawn(ask);
-        std::thread::sleep(Duration::from_millis(200) + 5 * usual);
+        // Within the patience of the client, however busy the machine is.
+        std::thread::sleep((Duration::from_millis(200) + 5 * usual).min(Duration::from_secs(10)));
         assert!(!next.is_finished(), "{path}");
         first.read_to_end(&mut Vec::new()).unwrap();
         next.join().unwrap();

@@ -19,10 +19,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use netanvil_proto::cluster::random_id;
+use netanvil_proto::cluster::{random_id, MAX_AGENT_ERROR_BYTES};
 use netanvil_proto::result::FORMAT_VERSION;
 use netanvil_proto::ResultDocument;
-use netanvil_serve::{timestamp, Who};
+use netanvil_serve::{shortened, shortened_to, timestamp, Who};
 use netanvil_types::{old_format, TestConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -573,6 +573,7 @@ fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
         number: read.number,
         ended: read.ended,
     };
+    entry.info.error = entry.info.error.map(shortened);
     // They did not store this one.
     if entry.info.plugin_sha256.is_none() {
         entry.info.plugin_sha256 = plugin_sha256(&entry.config);
@@ -580,8 +581,19 @@ fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
     Ok(entry)
 }
 
-/// Only the first format had no number.
 fn read_result(result: Value, test: &TestInfo) -> std::io::Result<ResultDocument> {
+    let mut result = read_format(result, test)?;
+    // Older releases have stored them however long they were.
+    result.error = result.error.map(shortened);
+    for agent in result.agents.iter_mut().flatten() {
+        let error = agent.error.take();
+        agent.error = error.map(|error| shortened_to(MAX_AGENT_ERROR_BYTES, error));
+    }
+    Ok(result)
+}
+
+/// Only the first format had no number.
+fn read_format(result: Value, test: &TestInfo) -> std::io::Result<ResultDocument> {
     const KNOWN: u64 = FORMAT_VERSION as u64;
     let version = match result.get("format_version") {
         None => {
@@ -1240,6 +1252,42 @@ pub(crate) mod tests {
 
     fn stored(dir: &Path, id: &str, content: &Value) {
         fs::write(dir.join(format!("{id}.json")), content.to_string()).unwrap();
+    }
+
+    /// Each list of tests has all of them, and a result repeats that of its test.
+    #[test]
+    fn long_errors_of_older_releases_are_shortened() {
+        let mut first: Value = serde_json::from_str(FORMAT_1).unwrap();
+        let mut second = {
+            let dir = tempfile::tempdir().unwrap();
+            stored(dir.path(), "t-7", &first);
+            let store = ResultStore::open(dir.path(), 9).unwrap();
+            serde_json::to_value(store.load_entry(&TestId("t-7".into())).unwrap()).unwrap()
+        };
+        let long = Value::from("x".repeat(1 << 20));
+        first["info"]["error"] = long.clone();
+        first["result"]["nodes"][0]["error"] = long.clone();
+        for part in ["info", "result"] {
+            second[part]["error"] = long.clone();
+        }
+        second["result"]["agents"][0]["error"] = long;
+        for test in [first, second] {
+            let dir = tempfile::tempdir().unwrap();
+            stored(dir.path(), "t-7", &test);
+            let store = ResultStore::open(dir.path(), 9).unwrap();
+            let id = TestId("t-7".into());
+            let length = |error: Option<String>| error.unwrap().len();
+            let known = store.info(&id).unwrap().error.clone();
+            assert_eq!(length(known), 64 * 1024);
+            let entry = store.load_entry(&id).unwrap();
+            assert_eq!(length(entry.info.error), 64 * 1024);
+            for result in [entry.result, store.files().read_result(&id)] {
+                let result = result.unwrap();
+                assert_eq!(length(result.error), 64 * 1024);
+                let agent = result.agents.unwrap().remove(0);
+                assert_eq!(length(agent.error), 4096);
+            }
+        }
     }
 
     /// What has another name or unit now has the same value.

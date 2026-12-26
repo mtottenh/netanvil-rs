@@ -175,14 +175,47 @@ link of the table above, about so for BBR, and not for very short queues.
 186 ns for each packet out and 274 ns for each packet in, counted by the kernel. The hook costs
 about 0.5 µs on every `setsockopt` and `getsockopt` of the tool. The cost of `fq`, of the `ifb`
 device and of `TCP_TX_DELAY` is *not measured*: this kernel has no `fq`, and user-mode Linux has
-one CPU and only interprets eBPF. An `ifb` device has one queue unless it is made with more, so
-all cores would share its lock (*from the source*): that goes against NetAnvil's rule that
-workers share nothing, and has to be measured before step 2 is built.
+one CPU and only interprets eBPF.
+
+**More than one core.** As measured above, every incoming packet of every core passes the one
+queue of the `ifb` device: one lock, and one task that hands the packets on (*from the source*).
+That goes against NetAnvil's rule that workers share nothing. There are two ways around it, both
+*measured* on one CPU only, so they show that the times stay right, not that it scales:
+
+| 150 ms, 1.6 Mbit/s, queue 200 ms | Real link | `ifb`, one queue | `ifb`, four queues | No queue for incoming packets |
+|---|---|---|---|---|
+| 3 MB down, Cubic: time; repeated | 16.03 to 16.04 s; 66 to 74 | 15.97 to 16.12 s; 75 | 16.06 to 16.08 s; 72 | 16.05 to 16.08 s; 62 to 75 |
+| Largest window; round trip the server measures | 88 to 92; 341 ms | 90 to 92; 348 ms | 88; 349 ms | 93; 340 to 348 ms |
+| BBR: time; repeated | 16.33 to 16.41 s; 46 | 16.42 to 16.48 s; 36 | | 16.39 to 16.42 s; 44 |
+| Reno: time; repeated | 16.06 to 16.15 s; 53 | 15.97 to 16.12 s; 52 | | 16.22 to 16.24 s; 39 |
+| 300 KB, eight at once, each with its own link | 1.81 to 1.83 s alone | 1.82 to 1.92 s | | 1.88 to 1.96 s |
+| Times right, of 90 (section 2): first, second, third request | | 29, 29, 28 | | 30, 24, 24 |
+
+1. **An `ifb` device with a queue for each core**, each with an `fq` of its own (`ip link add ifb0
+   numtxqueues N type ifb`, then `mq`). The programs do not change. The kernel picks the queue
+   from the queue of the card that the packet came in on, or from a hash of the connection, so
+   one connection stays on one queue: four connections used three of the four queues.
+2. **No queue for incoming packets at all.** The program never holds a packet. It only works out
+   when the link would have delivered it, drops it if the link's queue were full, and lets it
+   pass. The ACK that answers it then leaves that much later, through the `fq` of the real
+   device, which has a queue for each core anyway. So the server sees the slow link, though the
+   data is at the client early. The tool asks with `getsockopt` when the link would have
+   delivered the last packet, and counts the response as complete then. There is no `ifb`
+   device, and nothing waits that is charged to nobody. The time to the first byte is not
+   corrected this way.
+
+The second way is a first attempt and less exact on later requests of a connection over a slow
+link: up to twice too slow (100 KB as second request: 1.35 s against 0.67 to 0.70 s). Two
+changes, alone and together, gave 76 to 82 of 90: an ACK that waits for exactly the packet it
+answers, and the client's merging of selective ACKs turned off. One cause is that a burst which arrives at once
+makes the client's TCP acknowledge differently than when the packets arrive one by one; I have
+not found all of it.
 
 **Who may set a link, and what it can cost others** (*from the source* and the programs, not
 tested). Any process in the cgroup can give its own sockets any link; delay and loss hurt only
 that socket. But packets that wait on the `ifb` device are charged to nobody, and its limit is
-shared: one user can fill it for the others and hold kernel memory up to that limit. The program
+shared: one user can fill it for the others and hold kernel memory up to that limit (not so
+without a queue for incoming packets, see above). The program
 on the device looks up a socket for every incoming TCP packet of the device, not only the tool's.
 So the cgroup should hold NetAnvil alone, its values need bounds in the program, and a machine
 shared with strangers is the wrong place for it.
@@ -244,6 +277,9 @@ shared with strangers is the wrong place for it.
 3. **Build the eBPF link as an option of stage 4**, next to source addresses, which need
    privileges too. A helper with the two capabilities sets it up (programs, `ifb` device, `fq`)
    and stays (section 6); tests then run without privileges. The tool never needs it to run.
+   Start with an `ifb` queue for each core, which keeps the times of the table in section 2, and
+   measure it on a machine with several cores. If that does not scale, the way without a queue
+   is there, and needs more work on later requests.
 4. The link stays one state machine with one set of tests, in one crate for the model and the
    programs (section 6).
 

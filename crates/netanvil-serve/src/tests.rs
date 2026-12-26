@@ -1396,6 +1396,38 @@ fn a_client_gets_one_large_answer_at_a_time() {
     assert_eq!(made(), 3);
 }
 
+/// As long as the number in its path, which nobody knows before.
+#[utoipa::path(get, path = "/any/{length}", responses((status = 200)))]
+async fn get_any(
+    caller: Caller,
+    answers: LargeAnswers,
+    Path(length): Path<usize>,
+) -> Result<axum::response::Response, Refused> {
+    let text = async { Ok(" ".repeat(length)) };
+    answers.send(&caller, text).await
+}
+
+#[test]
+fn only_a_large_answer_keeps_its_place() {
+    let service = bind(Port::LeaderServer);
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_any));
+    let addr = serve(service, routes);
+    let ask = move |length: usize| {
+        let mut stream = connect(addr, Some("viewer:ann"));
+        let request = format!("GET /any/{length} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.read_exact(&mut [0; 100]).unwrap();
+        stream
+    };
+    let _small = [(); 3].map(|()| ask(1000));
+    let mut large = ask(LONG);
+    let next = std::thread::spawn(move || ask(1000));
+    std::thread::sleep(A_WHILE);
+    assert!(!next.is_finished());
+    large.read_to_end(&mut Vec::new()).unwrap();
+    next.join().unwrap();
+}
+
 #[test]
 fn whoever_asks_before_sending_too_much_need_not_send_it() {
     let addr = service();

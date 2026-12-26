@@ -39,6 +39,7 @@ struct Refused(RefusalCode, String);
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
         let Self(code, error) = self;
+        let error = serve::shortened(error);
         tracing::warn!(?code, "refusing a command: {error}");
         let status = match code {
             RefusalCode::Invalid | RefusalCode::Other => StatusCode::BAD_REQUEST,
@@ -447,9 +448,71 @@ fn node_result(r: &TestResult) -> NodeResult {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::lifecycle::tests::with_a_revoked_client;
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+
+    use netanvil_certs::testing::{self, Machine};
+    use netanvil_serve::{Access, Kind, Port, Service};
     use netanvil_types::TestConfig;
+
+    use super::*;
+    use crate::lifecycle::tests::{agent_with, with_a_revoked_client};
+
+    /// It may wait for its turn behind the lists of others.
+    #[test]
+    fn a_leader_is_checked_again_when_its_lists_are_read() {
+        let machine = Machine::new();
+        let tls = machine.server(Kind::Agent);
+        let agent = agent_with(tls.clone());
+        let access = Access {
+            tls: tls.clone(),
+            allowed_hosts: Vec::new(),
+        };
+        let service = Service::bind(Port::Agent, "127.0.0.1:0", access).unwrap();
+        let addr = service.local_addr().unwrap().to_string();
+        let (go_on, waits) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            // Large bodies are read on this thread, which is busy.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                tokio::task::spawn_blocking(move || waits.recv());
+                let routes = add_to(Routes::default()).with_state(agent);
+                service.serve(routes).await.unwrap();
+            });
+        });
+
+        let (files, leader) = machine.somebody(Port::Agent, Kind::Leader, "leader1");
+        let mut stream = testing::connect(&addr, &*files, Duration::from_secs(60));
+        let lists = std::fs::read_to_string(machine.dir().revoked()).unwrap();
+        let request = RevokedRequest { test: None, lists };
+        let body = format!(
+            "{}{}",
+            serde_json::to_string(&request).unwrap(),
+            " ".repeat(100_000)
+        );
+        let request = format!(
+            "POST /cluster/revoked HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        // The service has received it all, and has checked the certificate for the last time
+        // before that.
+        std::thread::sleep(Duration::from_millis(500));
+        let ca = machine.dir().ca().unwrap();
+        let revoked = [leader.who().serial.clone()];
+        machine.dir().revoke(&ca, &revoked, machine.now()).unwrap();
+        tls.refresh();
+        go_on.send(()).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert!(answer.contains("has been revoked"), "{answer}");
+    }
 
     /// It takes a while until a large test was read, and until there is room for it.
     #[tokio::test]

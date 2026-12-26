@@ -915,8 +915,11 @@ pub(crate) mod tests {
     }
 
     fn agent() -> Agent {
+        agent_with(testing::access(Kind::Agent).tls)
+    }
+
+    pub(crate) fn agent_with(tls: Arc<dyn ServerTls>) -> Agent {
         let start_timeout = Duration::from_secs(1);
-        let tls = testing::access(Kind::Agent).tls;
         Agent::new(
             NodeId("a".into()),
             "127.0.0.1:1".into(),

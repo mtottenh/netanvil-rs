@@ -773,3 +773,33 @@ fn an_explanation_shows_the_same_test() {
         assert_eq!(to_json(&shown), original, "{name}");
     }
 }
+
+/// The answer to a client has it, who may never read that.
+#[test]
+fn an_explanation_does_not_repeat_what_is_long() {
+    let of = |targets: usize, header: usize, steps: usize| {
+        let old = json!({
+            "targets": vec!["http://a"; targets],
+            "duration": "10s",
+            "num_cores": 1,
+            "tracked_response_headers": ["x".repeat(header)],
+            "rate": {"type": "Step", "steps": vec![json!(["1s", 1.0]); steps]},
+        });
+        let explanation = explain_test(&old).unwrap();
+        let (reason, new) = explanation.split_once(": {").unwrap();
+        let new: Value = serde_json::from_str(&format!("{{{new}")).unwrap();
+        (reason.to_string(), new)
+    };
+    let (reason, new) = of(100, 2048, 100);
+    assert!(!reason.contains("Replace"), "{reason}");
+    assert!(serde_json::from_value::<TestConfig>(new).is_ok());
+    let (reason, new) = of(100_000, 100_000, 100_000);
+    let names = "in rate.steps, targets, tracked_response_headers by the original values";
+    assert!(reason.contains(names), "{reason}");
+    let targets = new["targets"].as_array().unwrap();
+    assert_eq!((targets.len(), &targets[99]), (101, &json!("http://a")));
+    assert_eq!(targets[100], json!("[fill in]"));
+    assert!(new.to_string().len() < 10_000);
+    // It cannot be submitted like this by mistake.
+    assert!(serde_json::from_value::<TestConfig>(new).is_err());
+}

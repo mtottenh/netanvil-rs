@@ -201,7 +201,13 @@ pub fn explain_test(old: &Value) -> Option<String> {
         return gains.without_a_test();
     };
     let mut new = to_json(&test);
-    let withheld = withhold(&mut new);
+    let mut withheld = Vec::new();
+    shorten(&mut new, &mut String::new(), &mut withheld);
+    for name in withhold(&mut new) {
+        if !withheld.contains(&name) {
+            withheld.push(name);
+        }
+    }
     let fill_in = match withheld.is_empty() {
         true => String::new(),
         false => format!(
@@ -431,6 +437,51 @@ fn translate_duration(value: Option<&mut Value>) -> Result<()> {
         *value = format_duration(duration).into();
     }
     Ok(())
+}
+
+/// More values of a list are not repeated in an explanation. Nobody has written longer
+/// ones by hand.
+const MOST_SHOWN: usize = 100;
+
+/// The same for the bytes of a text.
+const LONGEST_SHOWN: usize = 2048;
+
+/// Replace the end of long lists, and long texts, and say where that was. `name` is that of
+/// the value.
+fn shorten(value: &mut Value, name: &mut String, shortened: &mut Vec<String>) {
+    let is_long = match value {
+        Value::Object(fields) => {
+            for (field, value) in fields {
+                let length = name.len();
+                if !name.is_empty() {
+                    name.push('.');
+                }
+                name.push_str(field);
+                shorten(value, name, shortened);
+                name.truncate(length);
+            }
+            false
+        }
+        Value::Array(items) => {
+            let is_long = items.len() > MOST_SHOWN;
+            if is_long {
+                items.truncate(MOST_SHOWN);
+                items.push(PLACEHOLDER.into());
+            }
+            for item in items {
+                shorten(item, name, shortened);
+            }
+            is_long
+        }
+        Value::String(text) if text.len() > LONGEST_SHOWN => {
+            *text = PLACEHOLDER.into();
+            true
+        }
+        _ => false,
+    };
+    if is_long && !shortened.contains(name) {
+        shortened.push(name.clone());
+    }
 }
 
 /// Replace what an error must not repeat, as it can end up in a log: secrets, what

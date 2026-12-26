@@ -14,6 +14,7 @@
 //! Commands are small and need no place, so they never wait for any of this.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::panic::resume_unwind;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -249,9 +250,25 @@ impl LargeAnswers {
         self.1.check()?;
         Ok(Some(place))
     }
+
+    /// Answer with this as JSON, for something whose size nobody knows before. While that
+    /// is made, there is a place for it in any case.
+    pub async fn send<T: Serialize + Send + 'static>(
+        &self,
+        client: &Caller,
+        make: impl Future<Output = Result<T, Refused>>,
+    ) -> Result<Response, Refused> {
+        let place = self.wait(client, u64::MAX).await?;
+        let made = make.await?;
+        let written = elsewhere(move || (serde_json::to_vec(&made), place)).await;
+        let (json, place) = written;
+        let failed =
+            |e: serde_json::Error| Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        Ok(self::json(json.map_err(failed)?, place))
+    }
 }
 
-/// An answer that holds a place until it has been sent.
+/// An answer that holds a place until it has been sent. For a small one, that is at once.
 pub fn json(json: Vec<u8>, place: Option<Place>) -> Response {
     struct Held(Vec<u8>, #[allow(dead_code)] Option<Place>);
     impl AsRef<[u8]> for Held {

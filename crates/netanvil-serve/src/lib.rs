@@ -44,7 +44,9 @@ pub use access::{
     is_loopback, Access, Caller, Certificates, ClientAddress, ClientTls, Port, RevocationList,
     ServerTls, Who,
 };
-pub use answer::{without_values, ApiResponse, JsonBody, Path, Query, Refused};
+pub use answer::{
+    shortened, without_values, ApiResponse, JsonBody, Path, Query, Refused, MAX_ERROR_BYTES,
+};
 pub use audit::{timestamp, About, Audit};
 pub use bodies::{
     elsewhere, json, work_on, JsonSize, LargeAnswers, Place, StillGood, MAX_BODY_BYTES,

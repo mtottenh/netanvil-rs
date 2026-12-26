@@ -38,6 +38,23 @@ impl ApiResponse {
     }
 }
 
+/// The longest error that a client gets. Whoever asks for something wrong can have as many
+/// errors as they want at the same time, without reading any.
+pub const MAX_ERROR_BYTES: usize = 64 * 1024;
+
+/// An error, without its end if it is too long, as it can repeat a part of the request.
+pub fn shortened(mut error: String) -> String {
+    const END: &str = "... (shortened)";
+    if error.len() > MAX_ERROR_BYTES {
+        let mut ends = (0..=MAX_ERROR_BYTES - END.len()).rev();
+        let end = ends.find(|end| error.is_char_boundary(*end));
+        error.truncate(end.expect("0 is one"));
+        error += END;
+        error.shrink_to_fit();
+    }
+    error
+}
+
 /// Why a request is not carried out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
@@ -47,7 +64,7 @@ pub struct Refused {
 
 impl Refused {
     pub fn new(status: StatusCode, error: impl Into<String>) -> Self {
-        let error = error.into();
+        let error = shortened(error.into());
         Self { status, error }
     }
 
@@ -225,6 +242,17 @@ mod tests {
             assert_eq!(status, 400);
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn an_error_is_never_as_long_as_the_body() {
+        for letter in ["x", "\u{fc}", "\u{1f600}"] {
+            let error = Refused::invalid(letter.repeat(MAX_ERROR_BYTES + 1)).error;
+            assert!((MAX_ERROR_BYTES - 3..=MAX_ERROR_BYTES).contains(&error.len()));
+            assert!(error.starts_with(letter) && error.ends_with("(shortened)"));
+        }
+        let exact = "x".repeat(MAX_ERROR_BYTES);
+        assert_eq!(Refused::invalid(&exact).error, exact);
     }
 
     #[test]

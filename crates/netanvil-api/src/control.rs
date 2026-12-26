@@ -9,7 +9,8 @@ use axum::{Extension, Json};
 use netanvil_core::WorkerCommand;
 use netanvil_proto::*;
 use netanvil_serve::{
-    route, About, ApiResponse, JsonBody, OwnCertificate, Permission, Refused, Routes,
+    route, About, ApiResponse, Caller, JsonBody, LargeAnswers, OwnCertificate, Permission, Refused,
+    Routes,
 };
 use netanvil_types::target::Targets;
 use netanvil_types::{check_headers, ControllerView, HoldCommand, Protocol};
@@ -98,7 +99,7 @@ pub fn routes<C: Controls>(needed: Needed) -> Routes<C> {
         .add(metrics, route!(get_metrics::<C>))
         .add(metrics, route!(get_metrics_prometheus::<C>))
         .add(look, route!(get_status::<C>))
-        .add(look, route!(get_controller::<C>))
+        .add_large(look, route!(get_controller::<C>))
         .add(signal, route!(put_signal::<C>))
         .add(change, route!(put_rate::<C>))
         .add(change, route!(put_hold::<C>))
@@ -208,9 +209,15 @@ async fn delete_hold<C: Controls>(State(controls): State<C>) -> Answer<ReleaseRe
         (status = 500, body = ApiResponse),
     ),
     tag = "control")]
-async fn get_controller<C: Controls>(State(controls): State<C>) -> Answer<ControllerView> {
+async fn get_controller<C: Controls>(
+    State(controls): State<C>,
+    caller: Caller,
+    answers: LargeAnswers,
+) -> Result<Response, Refused> {
     let command = |response_tx| WorkerCommand::ControllerInfo { response_tx };
-    ask(&controls, Purpose::Look, command).await.map(Json)
+    // It can have any number of steps.
+    let view = ask(&controls, Purpose::Look, command);
+    answers.send::<ControllerView>(&caller, view).await
 }
 
 /// Change the rate controller. `GET /controller` has the actions and their fields.

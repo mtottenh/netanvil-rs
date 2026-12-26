@@ -252,8 +252,9 @@ fn access_with(tls: Arc<Tls>) -> Access {
     }
 }
 
-/// More than the buffers of a connection can hold.
-const LONG: usize = 64 << 20;
+/// More than the buffers of a connection can hold: up to 4 MB where it is sent, and what
+/// [`connect_with`] leaves to the other side.
+const LONG: usize = 8 << 20;
 
 /// Handlers that say `ok`.
 macro_rules! ok {
@@ -360,6 +361,9 @@ fn connect_with(addr: SocketAddr, config: impl Into<Arc<ClientConfig>>) -> Conne
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
+    // It could grow to many megabytes.
+    let socket = socket2::SockRef::from(&stream);
+    socket.set_recv_buffer_size(128 << 10).unwrap();
     let connection = ClientConnection::new(config.into(), "localhost".try_into().unwrap());
     StreamOwned::new(connection.unwrap(), stream)
 }
@@ -1639,21 +1643,24 @@ fn a_client_gets_one_large_answer_at_a_time() {
     let service = bind(Port::LeaderServer);
     let routes = Routes::default().add_large(Permission::ReadTests, route!(get_large));
     let addr = serve(service, routes.with_state(made.clone()));
-    let ask = |kind| {
+    let begin = move |kind| {
         let mut stream = connect(addr, Some(kind));
+        // How long each one waits depends on the others and on this machine.
+        stream.sock.set_read_timeout(None).unwrap();
         let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
         stream.write_all(request.as_bytes()).unwrap();
+        stream
+    };
+    let ask = |kind| {
+        let mut stream = begin(kind);
         stream.read_exact(&mut [0; 100]).unwrap();
         stream
     };
     let made = || made.load(std::sync::atomic::Ordering::SeqCst);
     let mut first = ask("viewer:ann");
     let next = std::thread::spawn(move || {
-        let mut stream = connect(addr, Some("viewer:ann"));
-        let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
-        stream.write_all(request.as_bytes()).unwrap();
         let mut answer = Vec::new();
-        stream.read_to_end(&mut answer).unwrap();
+        begin("viewer:ann").read_to_end(&mut answer).unwrap();
         answer.len()
     });
     // Others are not concerned.

@@ -93,11 +93,12 @@
 //! ([`catch_up`](crate::catch_up) waits for that). That is how a test says that
 //! a thread is stuck, or what a piece of work costs.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::marker::PhantomData;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::pin::{pin, Pin};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -178,6 +179,10 @@ struct State {
     busy_until: Cell<Instant>,
     /// How often an event loop was asked whether it has something to run.
     asked: Cell<u64>,
+    /// Until when the thread of the simulation waits, if its wait has an end.
+    root_deadline: Cell<Option<Instant>>,
+    /// What an event has panicked with in the turn of an actor.
+    failed: RefCell<Option<Box<dyn Any + Send>>>,
     /// Turns since the clock has moved, their limit, and who had the last one.
     turns: Cell<u32>,
     most_turns: Cell<u32>,
@@ -202,12 +207,19 @@ struct Actor {
     /// It is in the middle of a turn. Set while it computes with others going
     /// on, and it cannot have a second turn within the first.
     running: Cell<bool>,
+    /// Its future has ended while it was ahead of the clock. This tells so when
+    /// the clock is there.
+    end: RefCell<Option<Told>>,
     ended: Cell<bool>,
     life: Arc<Life>,
 }
 
 /// An event loop that was never seen with nothing to run.
 const NEVER: u64 = u64::MAX;
+
+/// What the turn of an actor is left with when an event has panicked in it.
+const EVENT_FAILED: &str =
+    "an event of the simulation has panicked while this thread was computing";
 
 enum Kind {
     /// A loop that owns its thread: one future, and no event loop. Gone while
@@ -295,6 +307,19 @@ impl Drop for Turn<'_> {
     }
 }
 
+/// A wait of the thread of the simulation, until this is dropped.
+struct RootWait<'a> {
+    state: &'a State,
+    /// The end of the wait within which this one is, if an event waits.
+    outer: Option<Instant>,
+}
+
+impl Drop for RootWait<'_> {
+    fn drop(&mut self) {
+        self.state.root_deadline.set(self.outer);
+    }
+}
+
 /// Nobody's turn, in the middle of the turn of an actor, until this is
 /// dropped.
 struct AtRoot<'a> {
@@ -374,16 +399,12 @@ impl State {
     fn read(&self) -> Instant {
         let now = self.local_now();
         let cost = self.read_cost.get();
-        if !cost.is_zero() && (self.is_alone() || !self.keep_busy(cost)) {
+        // What is due meanwhile happens at the next wait, as for a thread that
+        // is busy.
+        if !cost.is_zero() && !self.keep_busy(cost, false) {
             self.set(now + cost);
         }
         now
-    }
-
-    /// Whether the code that runs is a task of the only actor. Nobody else
-    /// could do anything while it computes.
-    fn is_alone(&self) -> bool {
-        self.in_turn() && self.actors.borrow().len() == 1
     }
 
     /// In a turn: the actor computes for this long from now on. Not in a turn:
@@ -393,9 +414,8 @@ impl State {
     /// and it gets no turn until they are there. What they do meanwhile, and
     /// what is scheduled, it only sees in its next turn, where a thread would
     /// see it as soon as it looks: an approximation. An actor that is alone
-    /// needs none. The clock moves at once, and what is scheduled until then
-    /// happens on the way, each at its instant.
-    fn keep_busy(&self, duration: Duration) -> bool {
+    /// needs none: see [`State::pass_time_alone`].
+    fn keep_busy(&self, duration: Duration, with_events: bool) -> bool {
         let Some(actor) = self.current.borrow().clone() else {
             return false;
         };
@@ -405,14 +425,55 @@ impl State {
         let until = from.checked_add(duration).unwrap_or(forever).max(from);
         actor.busy_until.set(until);
         self.busy_until.set(self.busy_until.get().max(until));
-        if self.actors.borrow().len() == 1 {
-            // What happens is nobody's turn, and if it waits, this actor gets
-            // none: it computes.
-            let _root = AtRoot::new(self);
-            while self.step(Some(until)) {}
-            self.set(until);
-        }
+        self.pass_time_alone(until, with_events);
         true
+    }
+
+    /// The actor whose turn it is computes until `until`. If it is the only
+    /// actor, nobody could act meanwhile, so the clock moves at once, and with
+    /// `with_events`, what is scheduled until then happens on the way, each
+    /// thing at its instant: the actor sees it right after, as a thread does.
+    ///
+    /// The clock does not pass the end of the wait of the thread of the
+    /// simulation, which goes on then. From there on, and from the instant at
+    /// which an event starts another actor, this one is only ahead.
+    fn pass_time_alone(&self, until: Instant, with_events: bool) {
+        let alone = || self.actors.borrow().len() == 1;
+        // After an event has failed, the turn is only left.
+        if !alone() || self.failed.borrow().is_some() {
+            return;
+        }
+        let end = match self.root_deadline.get() {
+            Some(deadline) => until.min(deadline),
+            None => until,
+        };
+        if !with_events {
+            return self.set(end);
+        }
+        // What happens is nobody's turn. If it waits, this actor gets no other
+        // turn meanwhile: it computes.
+        let _root = AtRoot::new(self);
+        let events = catch_unwind(AssertUnwindSafe(|| {
+            while alone() && self.step(Some(end)) {}
+            if alone() {
+                self.set(end);
+            }
+        }));
+        if let Err(panic) = events {
+            // The failure is that of the test, not of the actor. The turn is
+            // left by unwinding, and the thread of the simulation goes on with
+            // the panic of the event.
+            *self.failed.borrow_mut() = Some(panic);
+            resume_unwind(Box::new(EVENT_FAILED));
+        }
+    }
+
+    /// Go on with the panic of an event that has failed during a turn.
+    fn raise_failure(&self) {
+        let failed = self.failed.borrow_mut().take();
+        if let Some(panic) = failed {
+            resume_unwind(panic);
+        }
     }
 
     /// When the next thing is due.
@@ -508,6 +569,7 @@ impl State {
             woken: Arc::default(),
             idle_at: Cell::new(NEVER),
             running: Cell::new(false),
+            end: RefCell::new(None),
             ended: Cell::new(false),
             life: Arc::new(Life {
                 sim: self.id,
@@ -528,6 +590,7 @@ impl State {
         self.actors
             .borrow_mut()
             .retain(|other| !Rc::ptr_eq(other, actor));
+        drop(actor.end.borrow_mut().take());
         // What the tasks own is dropped here, and may look at the clock.
         match &actor.kind {
             Kind::Owned(root) => drop(root.borrow_mut().take()),
@@ -553,6 +616,12 @@ impl State {
     /// that out. Whether it had one, or has more.
     fn turn(&self, actor: &Rc<Actor>, ask: bool) -> bool {
         self.set_ready(actor, false);
+        let end = actor.end.borrow_mut().take();
+        if let Some(tell) = end {
+            self.end_actor(actor, ENDED);
+            tell();
+            return true;
+        }
         let (ran, more, ended) = match &actor.kind {
             Kind::Owned(root) => {
                 let Some(mut owned) = root.borrow_mut().take() else {
@@ -591,11 +660,19 @@ impl State {
                 (ran, more, ended)
             }
         };
+        self.raise_failure();
         if ran {
             *self.last_name.borrow_mut() = Some(actor.name.clone());
             self.something_ran();
         }
         if let Some(tell) = ended {
+            if actor.busy_until.get() > self.now.get() {
+                // A thread that computes ends when it has computed. Its next
+                // turn, when the clock is there, is its end.
+                *actor.end.borrow_mut() = Some(tell);
+                self.set_ready(actor, true);
+                return true;
+            }
             self.end_actor(actor, ENDED);
             tell();
             return true;
@@ -765,6 +842,10 @@ impl State {
         );
         // The code of the test has run since the last wait.
         self.something_ran();
+        let _waits = RootWait {
+            state: self,
+            outer: self.root_deadline.replace(deadline),
+        };
         let mut looked = false;
         let mut turns_since_look = 0;
         loop {
@@ -855,6 +936,8 @@ impl Sim {
             seen_wakes: Cell::new(0),
             busy_until: Cell::new(started),
             asked: Cell::new(0),
+            root_deadline: Cell::new(None),
+            failed: RefCell::new(None),
             turns: Cell::new(0),
             most_turns: Cell::new(DEFAULT_TURNS),
             last_name: RefCell::new(None),
@@ -982,8 +1065,12 @@ impl Sim {
             *state.last_name.borrow_mut() = Some(actor.name.clone());
             let polled = {
                 let _turn = Turn::of(state, &actor);
-                runtime.enter(|| future.as_mut().poll(&mut cx))
+                catch_unwind(AssertUnwindSafe(|| {
+                    runtime.enter(|| future.as_mut().poll(&mut cx))
+                }))
             };
+            state.raise_failure();
+            let polled = polled.unwrap_or_else(|panic| resume_unwind(panic));
             // What it has spawned or woken in its event loop is there to run.
             state.set_ready(&actor, true);
             match polled {
@@ -993,7 +1080,13 @@ impl Sim {
                 Poll::Pending => Check::Again,
             }
         });
-        output.expect("a wait without a deadline has found what it waited for")
+        let output = output.expect("a wait without a deadline has found what it waited for");
+        // A future that has computed is done when the clock is where it is.
+        let ahead = actor.busy_until.get();
+        if ahead > state.now.get() {
+            state.run_world(Some(ahead), || Check::<()>::Idle);
+        }
+        output
     }
 }
 
@@ -1158,7 +1251,7 @@ pub(crate) fn sleep(duration: Duration) -> bool {
         wait_by_the_real_clock();
         return false;
     };
-    if state.keep_busy(duration) {
+    if state.keep_busy(duration, true) {
         return true;
     }
     let end = state.now.get().checked_add(duration);
@@ -2658,5 +2751,305 @@ mod tests {
         assert!(dropped.load(Ordering::Acquire));
         assert!(forever.is_finished());
         assert!(forever.join().is_err(), "it did not end by itself");
+    }
+
+    // --- Who gets a turn ---
+
+    use std::sync::atomic::AtomicU32;
+
+    /// How often an event loop was asked whether it has something to run.
+    fn asked(sim: &Sim) -> u64 {
+        sim.state.asked.get()
+    }
+
+    #[test]
+    fn event_loops_take_turns_like_loops_that_own_their_thread() {
+        let sim = Sim::start();
+        let log = Shared::default();
+        for name in ["a", "b", "c"] {
+            let log = log.clone();
+            event_loop(name, move || async move {
+                let task = log.clone();
+                compio::runtime::spawn(async move { task.add(name) }).detach();
+                for _ in 0..2 {
+                    log.add(name);
+                    yield_now().await;
+                }
+            });
+        }
+        sim.advance(SECOND);
+        let order: Vec<_> = log.take().into_iter().map(|(_, who)| who).collect();
+        // One task a turn: the root, the task that it has spawned, the root.
+        assert_eq!(order.concat(), "abcabcabc");
+        assert_eq!(sim.elapsed(), SECOND);
+    }
+
+    #[test]
+    fn an_actor_with_tasks_to_run_gets_its_turns_without_the_others_being_asked() {
+        let sim = Sim::start();
+        for name in ["first", "second", "third"] {
+            event_loop(name, || sleep(10 * SECOND));
+        }
+        let done = Arc::new(AtomicU32::new(0));
+        let count = done.clone();
+        event_loop("busy", move || async move {
+            let tasks: Vec<_> = (0..1000)
+                .map(|_| {
+                    let count = count.clone();
+                    compio::runtime::spawn(async move { count.fetch_add(1, Ordering::Relaxed) })
+                })
+                .collect();
+            for task in tasks {
+                task.await.unwrap();
+            }
+        });
+        sim.advance(SECOND);
+        assert_eq!(done.load(Ordering::Relaxed), 1000);
+        // The busy one had 1002 turns at the first instant: its root at the
+        // start, its tasks, and the root again when the first of them was done
+        // and when the last was. After every 64 turns, the three others were
+        // asked whether something has woken them meanwhile, and once more when
+        // the busy one had ended. At the end of the second, the clock woke
+        // nobody.
+        assert_eq!(asked(&sim), (1002 / 64 + 1) * 3);
+    }
+
+    #[test]
+    fn a_loop_that_owns_its_thread_is_never_asked() {
+        let sim = Sim::start();
+        let (ping, pings) = flume::unbounded();
+        let (pong, pongs) = flume::unbounded();
+        actor("pings", move || async move {
+            for n in 0..100 {
+                owned::sleep_until(crate::now() + MILLI).await;
+                ping.send(n).unwrap();
+                assert_eq!(owned::recv(&pongs).await, Ok(n));
+            }
+        });
+        let echo = actor("pongs", move || async move {
+            while let Ok(n) = owned::recv(&pings).await {
+                pong.send(n).unwrap();
+            }
+        });
+        echo.join().unwrap();
+        assert_eq!(sim.elapsed(), 100 * MILLI);
+        assert_eq!(asked(&sim), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "not in a compio runtime")]
+    fn a_loop_that_owns_its_thread_has_no_event_loop() {
+        let sim = Sim::start();
+        actor("owner", || async {
+            compio::runtime::spawn(async {}).detach();
+        });
+        sim.advance(SECOND);
+    }
+
+    /// The simulation does not see every wake. What it has not seen, it finds
+    /// before the clock moves.
+    #[test]
+    fn a_task_that_was_woken_unseen_runs_at_that_instant() {
+        let sim = Sim::start();
+        let log = Shared::default();
+        let (from_test, to_first) = flume::unbounded();
+        let (from_actor, to_second) = flume::unbounded();
+        for (name, rx) in [("by an event", to_first), ("by an actor", to_second)] {
+            let log = log.clone();
+            event_loop("waits", move || async move {
+                // Not the root, whose waker tells the simulation.
+                let task = compio::runtime::spawn(async move {
+                    rx.recv_async().await.unwrap();
+                    log.add(name);
+                });
+                sleep(10 * SECOND).await;
+                task.await.unwrap();
+            });
+        }
+        sim.at(SECOND, move || from_test.send(()).unwrap());
+        actor("sends", move || async move {
+            owned::sleep_until(crate::now() + 2 * SECOND).await;
+            from_actor.send(()).unwrap();
+        });
+        sim.advance(5 * SECOND);
+        let woken = [(SECOND, "by an event"), (2 * SECOND, "by an actor")];
+        assert_eq!(log.take(), woken);
+    }
+
+    #[test]
+    fn an_actor_that_is_always_busy_does_not_keep_out_one_that_was_woken_unseen() {
+        let sim = Sim::start().turns(1000);
+        let (tx, rx) = flume::unbounded();
+        let seen = Arc::new(AtomicBool::new(false));
+        let flag = seen.clone();
+        event_loop("waits", move || async move {
+            let task = compio::runtime::spawn(async move {
+                rx.recv_async().await.unwrap();
+                flag.store(true, Ordering::Release);
+            });
+            task.await.unwrap();
+        });
+        let spins = Arc::new(AtomicU32::new(0));
+        let count = spins.clone();
+        let spinner = event_loop("spins", move || async move {
+            // The other one is waiting by now.
+            yield_now().await;
+            tx.send(()).unwrap();
+            while !seen.load(Ordering::Acquire) {
+                count.fetch_add(1, Ordering::Relaxed);
+                yield_now().await;
+            }
+        });
+        spinner.join().unwrap();
+        assert_eq!(sim.elapsed(), Duration::ZERO);
+        // The other one was asked after 64 turns. Two of them were its own, and
+        // one was that of this actor before it sent.
+        assert_eq!(spins.load(Ordering::Relaxed), 61);
+    }
+
+    // --- An actor that computes alone ---
+
+    #[test]
+    fn the_clock_stays_within_the_wait_of_the_thread_while_the_only_actor_computes() {
+        let sim = Sim::start();
+        let log = Shared::default();
+        let (tx, rx) = flume::unbounded();
+        let event = log.clone();
+        sim.at(2 * SECOND, move || {
+            event.add("sent");
+            tx.send(()).unwrap();
+        });
+        let worker = log.clone();
+        // The actor has looked and is gone when the message is sent.
+        let _open = rx.clone();
+        let computes = actor("computes", move || async move {
+            blocking::sleep(3 * SECOND);
+            // The thread of the test went on after one second, so from there on
+            // this one was only ahead.
+            worker.add(match rx.try_recv() {
+                Ok(()) => "seen",
+                Err(_) => "not seen",
+            });
+        });
+        sim.advance(SECOND);
+        assert_eq!(sim.elapsed(), SECOND);
+        assert_eq!(log.take(), [(3 * SECOND, "not seen")]);
+        assert!(!computes.is_finished(), "it ends when it has computed");
+        sim.advance(SECOND);
+        assert_eq!(log.take(), [(2 * SECOND, "sent")]);
+        computes.join().unwrap();
+        assert_eq!(sim.elapsed(), 3 * SECOND);
+    }
+
+    #[test]
+    fn an_actor_that_an_event_starts_runs_from_then_on() {
+        let sim = Sim::start();
+        let log = Shared::default();
+        let late = log.clone();
+        sim.at(SECOND, move || {
+            let log = late.clone();
+            actor("late", move || async move {
+                log.add("late starts");
+                owned::sleep_until(crate::now() + SECOND).await;
+                log.add("late has slept");
+            });
+        });
+        let first = log.clone();
+        let computes = actor("first", move || async move {
+            blocking::sleep(5 * SECOND);
+            first.add("first has computed");
+        });
+        computes.join().unwrap();
+        // The first one was no longer alone after a second. It went on in its
+        // turn, ahead of the clock, and ended when the clock was there.
+        let expected = [
+            (5 * SECOND, "first has computed"),
+            (SECOND, "late starts"),
+            (2 * SECOND, "late has slept"),
+        ];
+        assert_eq!(log.take(), expected);
+        assert_eq!(sim.elapsed(), 5 * SECOND);
+    }
+
+    #[test]
+    fn an_event_may_wait_while_the_only_actor_computes() {
+        let sim = Sim::start();
+        let log = Shared::default();
+        let event = log.clone();
+        sim.at(SECOND, move || {
+            event.add("event");
+            blocking::sleep(5 * SECOND);
+            event.add("event has waited");
+        });
+        let worker = log.clone();
+        let computes = event_loop("computes", move || async move {
+            let other = worker.clone();
+            let task = compio::runtime::spawn(async move { other.add("task") });
+            blocking::sleep(3 * SECOND);
+            worker.add("computed");
+            task.await.unwrap();
+        });
+        computes.join().unwrap();
+        // The event kept the thread for longer than the actor computed. No
+        // other task of the actor ran within its turn.
+        let expected = [
+            (SECOND, "event"),
+            (6 * SECOND, "event has waited"),
+            (6 * SECOND, "computed"),
+            (6 * SECOND, "task"),
+        ];
+        assert_eq!(log.take(), expected);
+    }
+
+    #[test]
+    #[should_panic(expected = "the event has failed")]
+    fn a_panic_of_an_event_is_that_of_the_test_while_the_only_actor_computes() {
+        let sim = Sim::start();
+        sim.at(SECOND, || panic!("the event has failed"));
+        // Nobody looks at how the actor ends.
+        let ignored = |_: thread::Outcome<()>| ();
+        let main = || async { blocking::sleep(3 * SECOND) };
+        let computes = thread::spawn_owned("computes".into(), main, ignored).unwrap();
+        let _ = computes.join();
+        drop(sim);
+    }
+
+    #[test]
+    #[should_panic(expected = "the event has failed")]
+    fn a_panic_of_an_event_is_that_of_the_test_even_if_the_actor_catches_it() {
+        let sim = Sim::start();
+        sim.at(SECOND, || panic!("the event has failed"));
+        let caught = Arc::new(AtomicBool::new(false));
+        let flag = caught.clone();
+        event_loop("computes", move || async move {
+            // Like a worker around its generator.
+            let computed = std::panic::catch_unwind(|| blocking::sleep(3 * SECOND));
+            flag.store(computed.is_err(), Ordering::Release);
+            sleep(SECOND).await;
+        });
+        sim.advance(5 * SECOND);
+        unreachable!("the wait has ended, caught: {caught:?}");
+    }
+
+    #[test]
+    #[should_panic(expected = "the event has failed")]
+    fn a_panic_of_an_event_ends_the_event_loop_that_computes() {
+        let sim = Sim::start();
+        sim.at(SECOND, || panic!("the event has failed"));
+        sim.block_on(async { blocking::sleep(3 * SECOND) });
+    }
+
+    #[test]
+    fn a_future_that_has_computed_is_done_when_the_clock_is_there() {
+        let sim = Sim::start();
+        let log = Shared::default();
+        let other = log.clone();
+        actor("other", move || async move {
+            owned::sleep_until(crate::now() + SECOND).await;
+            other.add("other");
+        });
+        sim.block_on(async { blocking::sleep(3 * SECOND) });
+        assert_eq!(sim.elapsed(), 3 * SECOND);
+        assert_eq!(log.take(), [(SECOND, "other")]);
     }
 }

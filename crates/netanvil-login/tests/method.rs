@@ -3,7 +3,7 @@
 mod common;
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
@@ -15,7 +15,7 @@ use netanvil_login::{
 use netanvil_serve::Kind;
 use rcgen::CertificateParams;
 use serde_json::{json, Value};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 /// Everything in which somebody could look for a role.
 fn greedy() -> Value {
@@ -510,6 +510,53 @@ impl Exchange for Faulty {
 }
 
 /// It is as if nobody could log in with it. All others can.
+/// It waits as a method should not, so that its thread can do nothing else.
+struct Blocks {
+    /// How often it has begun to wait.
+    begun: Arc<Semaphore>,
+    /// It ends when the other side of this is gone.
+    until: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Method for Blocks {
+    fn id(&self) -> &'static str {
+        "blocks"
+    }
+
+    fn start(&self, _: Value, _: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
+        Box::pin(async {
+            self.begun.add_permits(1);
+            let _ = self.until.lock().unwrap().recv();
+            Err(Unproven::Refused("too late".into()))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_method_that_has_used_up_its_threads_takes_none_from_others() {
+    let (_until, wait) = mpsc::channel();
+    let begun = Arc::new(Semaphore::new(0));
+    let blocks = Blocks {
+        begun: begun.clone(),
+        until: Mutex::new(wait),
+    };
+    let key = SshKeyPair::ed25519();
+    let leader = Leader::with(vec![Box::new(blocks), Box::new(SshKey)]);
+    leader.add("ann", Kind::Operator, key.proof());
+    let leader = Arc::new(leader);
+    for _ in 0..Issuer::THREADS {
+        let leader = leader.clone();
+        let start = Start {
+            method: "blocks".into(),
+            ..ann()
+        };
+        tokio::spawn(async move { leader.start(start).await.err() });
+    }
+    let all = begun.acquire_many(Issuer::THREADS as u32).await;
+    all.unwrap().forget();
+    leader.log_in(start("ann", &key)).await;
+}
+
 #[tokio::test]
 async fn an_error_in_a_method_ends_one_login() {
     let key = SshKeyPair::ed25519();

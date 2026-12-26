@@ -904,6 +904,22 @@ mod tests {
     }
 
     /// Each of them looks for what the others could have left.
+    /// Somebody else can clean up between the moment when a file is made and the one when it
+    /// belongs to its maker.
+    #[test]
+    fn nobody_goes_on_with_a_file_that_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("x");
+        let new = File::create(&path).unwrap();
+        assert!(claim(&new, &path).unwrap());
+        assert!(!claim(&File::open(&path).unwrap(), &path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!claim(&new, &path).unwrap());
+        let another = File::create(&path).unwrap();
+        assert!(!claim(&new, &path).unwrap());
+        assert!(claim(&another, &path).unwrap());
+    }
+
     #[test]
     fn many_can_write_into_a_directory_at_once() {
         let tmp = tempfile::tempdir().unwrap();

@@ -196,6 +196,10 @@ impl Service {
         self._process.0.id()
     }
 
+    pub fn has_ended(&mut self) -> bool {
+        self._process.0.try_wait().unwrap().is_some()
+    }
+
     /// Whether this is in its log by now.
     pub fn has_said(&self, expected: &str) -> bool {
         self.log.lock().unwrap().contains(expected)

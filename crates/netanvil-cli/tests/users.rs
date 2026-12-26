@@ -3,11 +3,12 @@
 mod clients;
 mod home;
 
+use std::ffi::CString;
 use std::fs;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -944,6 +945,42 @@ fn an_ssh_agent_can_have_the_key() {
     let error = ann.refused("netanvil-cli login");
     assert!(error.contains("ssh-keygen could not sign"), "{error}");
     assert!(error.contains("Add it there with ssh-add"), "{error}");
+}
+
+/// Such as one behind a network that is down. Without an end of its own, whoever manages the
+/// daemon would have to kill it.
+#[test]
+fn a_disk_that_does_not_answer_does_not_keep_a_daemon_from_ending() {
+    if !has_openssh() {
+        return;
+    }
+    let ann = person();
+    let mut daemon = Daemon::start("ann", &ann);
+    let first = daemon.options();
+    let first = format!("netanvil-cli login {} --name ann {first}", daemon.address());
+    // This pipe stands for the disk. It is full, and nobody takes anything out.
+    let log = daemon.machine.path("results/audit.jsonl");
+    fs::remove_file(&log).unwrap();
+    let name = CString::new(log.to_str().unwrap()).unwrap();
+    // SAFETY: `name` ends with a zero byte.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let mut pipe = fs::File::options();
+    let pipe = pipe.read(true).write(true).custom_flags(libc::O_NONBLOCK);
+    let mut pipe = pipe.open(&log).unwrap();
+    while pipe.write(&[0; 4096]).is_ok() {}
+
+    let _login = Running(ann.shell(&first).spawn().unwrap());
+    let id = daemon.service.id();
+    soon("the login is not written down", || {
+        let mut files = fs::read_dir(format!("/proc/{id}/fd")).unwrap();
+        files.any(|file| {
+            let file = fs::read_link(file.unwrap().path());
+            file.is_ok_and(|file| file.ends_with("results/audit.jsonl"))
+        })
+    });
+    // SAFETY: this is the ID of a process that nobody has waited for yet.
+    assert_eq!(unsafe { libc::kill(id as i32, libc::SIGTERM) }, 0);
+    soon("the daemon does not end", || daemon.service.has_ended());
 }
 
 /// What was there before the daemon had users, with a release that knew its clients by

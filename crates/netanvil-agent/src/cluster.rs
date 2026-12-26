@@ -451,12 +451,21 @@ mod tests {
     use std::io::{Read, Write};
     use std::sync::mpsc;
 
+    use axum::body::HttpBody;
     use netanvil_certs::testing::{self, Machine};
     use netanvil_serve::{Access, Kind, Port, Service};
     use netanvil_types::TestConfig;
 
     use super::*;
     use crate::lifecycle::tests::{agent_with, with_a_revoked_client};
+
+    /// A leader reads 64 KiB of an answer. Characters like these take six bytes in JSON.
+    #[test]
+    fn a_refusal_that_repeats_the_test_is_not_too_long_for_a_leader() {
+        let refused = Refused(RefusalCode::Invalid, "\u{1}".repeat(1 << 20));
+        let length = refused.into_response().body().size_hint().exact();
+        assert!(length.unwrap() < 64 * 1024, "{length:?}");
+    }
 
     /// It may wait for its turn behind the lists of others.
     #[test]

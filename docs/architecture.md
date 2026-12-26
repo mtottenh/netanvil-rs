@@ -1437,8 +1437,8 @@ large tests must not get in its way:
   It may have been revoked while the body waited for a place or for its turn, or was
   read.
 - A body can have at most 2,000,000 values, with all lists and objects: a number of two
-  bytes in a list takes more than ten times as much memory, and an empty list in a list a
-  hundred times. So a body takes up to 300 MB while it is read, and the service gives this
+  bytes in a list takes more than ten times as much memory, and lists in lists up to
+  sixty times. So a body takes up to 300 MB while it is read, and the service gives this
   back to the system afterwards. A plugin in base64 is one value, but as an array of
   numbers it has one for each byte. `POST /tests` also refuses a test if it would be too
   large for the agents with all its defaults.

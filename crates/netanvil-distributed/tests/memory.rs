@@ -95,7 +95,7 @@ fn submit(addr: &str, client: &dyn ClientTls, body: &str) -> String {
 /// Beside the body itself. A value takes up to 150 bytes until it is a part of a test.
 const LIMIT: usize = 300 << 20;
 
-/// A small value can take a hundred times the memory of its text.
+/// Small values can take sixty times the memory of their text.
 #[test]
 fn no_test_takes_more_memory_than_the_limit_of_values_allows() {
     let (dir, machine) = (tempfile::tempdir().unwrap(), testing::machine());

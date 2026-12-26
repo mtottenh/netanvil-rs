@@ -469,9 +469,12 @@ async fn waiting_for_a_socket_is_bounded_by_the_timeout() {
             limit: 1
         }))
     ));
-    // The second one may get the socket of the first in its last moments.
-    let (sent, received, lost) = counts(&executor);
-    assert_eq!((received, lost), (0, sent));
+    // The second one may get the socket of the first in its last moments. Then it has no time
+    // for a reply, so its datagram does not count as lost.
+    let packets = executor.packet_counter_source().unwrap();
+    let packets = packets.take_packet_deltas();
+    let counted = (packets.received, packets.lost, packets.given_up);
+    assert_eq!(counted, (0, 1, packets.sent - 1));
 }
 
 /// Answers all but every `n`th datagram.

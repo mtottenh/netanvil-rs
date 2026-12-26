@@ -158,6 +158,39 @@ fn uses(path: &Path) -> BTreeMap<String, String> {
     })
 }
 
+/// The files with tests in a directory, and what is in them. Each is read when it is its
+/// turn: a test can be as large as its plugin, and there can be many.
+fn stored_tests(
+    dir: &Path,
+) -> std::io::Result<impl Iterator<Item = (PathBuf, std::io::Result<StoredTestEntry>)>> {
+    let mut paths = Vec::new();
+    for file in fs::read_dir(dir)? {
+        paths.push(file?.path());
+    }
+    Ok(paths.into_iter().filter_map(|path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let id = name.and_then(|name| name.strip_suffix(".json"));
+        let id = id.filter(|id| id.starts_with("t-"))?.to_string();
+        let entry = read_entry(&path).and_then(|entry| {
+            // The ID is what later becomes a path.
+            if entry.info.id.0 != id {
+                let why = format!("it contains a test with the ID {:?}", entry.info.id.0);
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
+            }
+            Ok(entry)
+        });
+        Some((path, entry))
+    }))
+}
+
+/// The tests in this directory that have not ended, in no order. This is for others than
+/// the leader that uses it, and changes nothing.
+pub fn unfinished(dir: &Path) -> std::io::Result<Vec<TestInfo>> {
+    let tests = stored_tests(dir)?.filter_map(|(_, entry)| entry.ok());
+    let open = tests.filter(|entry| !entry.info.status.is_final());
+    Ok(open.map(|entry| entry.info).collect())
+}
+
 impl ResultStore {
     /// Open or create a result store at the given directory. A file in it that
     /// cannot be read is reported and left alone.
@@ -167,21 +200,8 @@ impl ResultStore {
         new.recursive(true).mode(0o700).create(&dir)?;
         close_to_others(&dir)?;
         let mut all = Vec::new();
-        for file in fs::read_dir(&dir)? {
-            let path = file?.path();
-            let name = path.file_name().and_then(|name| name.to_str());
-            let Some(id) = name.and_then(|name| name.strip_suffix(".json")) else {
-                continue;
-            };
-            if !id.starts_with("t-") {
-                continue;
-            }
-            match read_entry(&path) {
-                // The ID is what later becomes a path.
-                Ok(entry) if entry.info.id.0 != id => tracing::error!(
-                    "ignoring {path:?}: it contains a test with the ID {:?}",
-                    entry.info.id.0
-                ),
+        for (path, entry) in stored_tests(&dir)? {
+            match entry {
                 Ok(mut entry) => {
                     // Releases up to 0.1.36 stored them.
                     if entry.config.withhold_secrets() {
@@ -317,15 +337,30 @@ impl ResultStore {
 
     /// This entry is in its [file](Self::files) now.
     pub fn has_written(&mut self, entry: &StoredTestEntry) {
-        match self.index.get_mut(&entry.info.id) {
+        self.know(Known::new(entry, 0));
+    }
+
+    /// The same for a new test, without its configuration, as that can be large.
+    pub(crate) fn has_written_new(&mut self, info: TestInfo, number: u64) {
+        self.know(Known {
+            place: 0,
+            number,
+            ended: None,
+            info,
+        });
+    }
+
+    fn know(&mut self, mut test: Known) {
+        match self.index.get_mut(&test.info.id) {
             Some(known) => {
                 if let Some(before) = known.end() {
                     self.finished.remove(&before);
                 }
-                *known = Known::new(entry, known.place);
+                test.place = known.place;
+                *known = test;
                 self.finished.extend(known.end());
             }
-            None => self.add(Known::new(entry, 0)),
+            None => self.add(test),
         }
         self.prune();
     }
@@ -352,15 +387,9 @@ impl ResultStore {
         if known.is_none_or(|info| info.status != TestStatus::Queued) {
             return Ok(());
         }
-        match fs::remove_file(self.files.path(id)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => self.remove(id),
-        }
-        // Without this, the file could be back after a crash of the machine.
-        match fs::File::open(&self.files.dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            dir => dir?.sync_all(),
-        }
+        self.files.remove(id)?;
+        self.remove(id);
+        self.files.sync()
     }
 
     /// Load a single test entry by ID.
@@ -421,6 +450,28 @@ impl Files {
             before_write();
         }
         atomic_write(&self.path(id), json)
+    }
+
+    /// Remove the file of a test, if it is still there.
+    fn remove(&self, id: &TestId) -> std::io::Result<()> {
+        match fs::remove_file(self.path(id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Without this, a removed file could be back after a crash of the machine.
+    fn sync(&self) -> std::io::Result<()> {
+        match fs::File::open(&self.dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            dir => dir?.sync_all(),
+        }
+    }
+
+    /// Remove a test that the store does not [know](ResultStore::has_written) yet.
+    pub(crate) fn take_back(&self, id: &TestId) -> std::io::Result<()> {
+        self.remove(id)?;
+        self.sync()
     }
 
     /// Everything about a test that the store [knows](ResultStore::info).
@@ -497,10 +548,11 @@ fn leader_id(dir: &Path) -> std::io::Result<String> {
 }
 
 /// Take permissions away from what older releases have made. The directory only
-/// if nobody else uses it. An empty one, or one that this release has used
-/// before, is as the operator wants it. Older releases left no leader ID.
+/// if there is nothing else in it that others can use. One without tests, or one that
+/// this release has used before, is as the operator wants it. Older releases left no
+/// leader ID.
 fn close_to_others(dir: &Path) -> std::io::Result<()> {
-    let (mut only_ours, mut is_empty) = (true, true);
+    let (mut has_tests, mut is_shared) = (false, false);
     let is_known = dir.join("leader-id").exists();
     for file in fs::read_dir(dir)? {
         let file = file?;
@@ -512,11 +564,12 @@ fn close_to_others(dir: &Path) -> std::io::Result<()> {
         if is_ours && file.file_type()?.is_file() {
             restrict(&file.path(), 0o600);
         }
-        only_ours &= is_ours;
-        is_empty = false;
+        has_tests |= is_ours;
+        // This release may have put the list of users and other files there already.
+        is_shared |= !is_ours && file.metadata()?.permissions().mode() & 0o077 != 0;
     }
     let is_public = fs::metadata(dir)?.permissions().mode() & 0o1000 != 0;
-    if only_ours && !is_empty && !is_known && !is_public {
+    if has_tests && !is_shared && !is_known && !is_public {
         restrict(dir, 0o700);
     }
     Ok(())
@@ -932,11 +985,21 @@ pub(crate) mod tests {
         open(&tmp, 0o644).unwrap();
         store.save(&entry(1, TestStatus::Completed)).unwrap();
         assert_eq!(mode(&files[0]), 0o600);
+        // The first user is added before this release is started for the first time.
+        let add_user = |dir: &Path| {
+            fs::write(dir.join("users.json"), "{}").unwrap();
+            open(&dir.join("users.json"), 0o600).unwrap();
+        };
+        add_user(&dir);
+        open_all();
+        ResultStore::open(&dir, 10).unwrap();
+        assert_eq!(modes(&dir), (0o700, 0o600, 0o600));
 
         // The operator has made it like this.
         let empty = outer.path().join("empty");
         fs::create_dir(&empty).unwrap();
         open(&empty, 0o750).unwrap();
+        add_user(&empty);
         for _ in 0..2 {
             let mut store = ResultStore::open(&empty, 10).unwrap();
             store.save(&entry(1, TestStatus::Queued)).unwrap();
@@ -1009,6 +1072,7 @@ pub(crate) mod tests {
     fn who(name: &str) -> Who {
         Who {
             name: name.parse().unwrap(),
+            user: None,
             serial: "01".parse().unwrap(),
         }
     }
@@ -1057,6 +1121,72 @@ pub(crate) mod tests {
         all[0].submitted_by = Some(who("olga"));
         all[2].submitted_by.as_mut().unwrap().serial = "02".parse().unwrap();
         assert_eq!(in_excess(all.iter(), 2), [all[1].id.clone()].into());
+    }
+
+    /// Unless there is a list with users: somebody else can have the same name later.
+    #[test]
+    fn the_id_of_a_user_says_whose_results_they_are() {
+        let mut all = [0, 1, 2, 3].map(|i| finished(i, "ann", i).info);
+        for (info, user) in all.iter_mut().zip([None, Some("1"), Some("2"), Some("2")]) {
+            info.submitted_by.as_mut().unwrap().user = user.map(String::from);
+        }
+        assert_eq!(in_excess(all.iter(), 3), [all[2].id.clone()].into());
+        assert_eq!(
+            in_excess(all.iter(), 2),
+            [0, 2].map(|i| all[i].id.clone()).into()
+        );
+    }
+
+    /// Otherwise the largest tests of all users would be in the memory together.
+    #[test]
+    fn stored_tests_are_read_one_after_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        for number in 1..=3 {
+            store.save(&entry(number, TestStatus::Completed)).unwrap();
+        }
+        let mut all = stored_tests(dir.path()).unwrap();
+        assert!(all.next().unwrap().1.is_ok());
+        for number in 1..=3 {
+            fs::remove_file(dir.path().join(format!("t-{number}.json"))).unwrap();
+        }
+        let others: Vec<_> = all.map(|(_, entry)| entry.is_ok()).collect();
+        assert_eq!(others, [false, false]);
+    }
+
+    /// Whoever removes a user wants to know which tests of hers are still there.
+    #[test]
+    fn others_can_look_at_tests_that_have_not_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        use TestStatus::*;
+        for (number, status) in [
+            (1, Queued),
+            (2, Running),
+            (3, Completed),
+            (4, Failed),
+            (5, Cancelled),
+        ] {
+            store.save(&entry(number, status)).unwrap();
+        }
+        fs::write(dir.path().join("t-6.json"), "{ \"info\":").unwrap();
+        fs::copy(dir.path().join("t-1.json"), dir.path().join("t-7.json")).unwrap();
+        fs::write(dir.path().join("users.json"), "{}").unwrap();
+        let files = || {
+            let files = fs::read_dir(dir.path()).unwrap().map(|file| file.unwrap());
+            let files = files.map(|file| (file.path(), fs::read(file.path()).unwrap()));
+            files.collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = files();
+        let mut open = unfinished(dir.path()).unwrap();
+        open.sort_by(|a, b| a.id.0.cmp(&b.id.0));
+        let open: Vec<_> = open
+            .into_iter()
+            .map(|info| (info.id.0, info.status))
+            .collect();
+        assert_eq!(open, [("t-1".into(), Queued), ("t-2".into(), Running)]);
+        assert!(files() == before, "a file has changed");
+        assert!(unfinished(&dir.path().join("missing")).is_err());
     }
 
     /// Whoever cancels others while it runs does not lose what it has found.

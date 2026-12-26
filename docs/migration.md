@@ -20,19 +20,35 @@ metrics. Without certificates, none of them starts any more. A `test` without
 - *A cluster with certificates of `scripts/gen-certs.sh`*: `netanvil-cli certs init --ca
   DIR` goes on with its CA. Agents keep their files, and leaders warn about them. Each
   leader needs a new certificate, which says that it is for a leader. The script is
-  gone.
+  gone. It put the key of the CA, `ca.key`, into the same directory as the files for agents
+  and leaders. *Delete it on every machine* to which that directory was copied: whoever has
+  it controls all agents and leaders that trust this CA. If somebody else could have read
+  it, do not go on with this CA, but make a new one as for a cluster without certificates.
+- *Certificates end sooner* than those of the script, which lasted for ten years: that of an
+  agent after 365 days, and both of a leader after 90 days. Agents and leaders say in their
+  logs when it is time for the next one, and take it without a restart. See
+  netanvil-cli-certs(1), RENEWAL.
 - *Tokens* of a program that was built from source in between are gone. Their options
   and variables are errors now, which say what to do.
-- *Programs that use the API of a leader or a test*, such as `curl`, have to use
-  `https` and need a certificate. The one for an `operator` lets them do everything. At
-  `leader-server`, one for a `submitter` is enough for a program that submits tests
-  without a plugin, and one for a `viewer` if it only looks at them. Those that only
-  send signals need one for `signal`.
+- *Whoever uses `leader-server`* logs in there with an SSH key, and gets a certificate for a
+  short time. That needs `ssh-keygen` from OpenSSH 8.2 or newer on the machine of the user.
+  The daemon does not start without a list of its users, so add them first:
+  `netanvil-cli users add NAME --as ROLE --ssh-key FILE.pub`. This shows the command with which
+  they log in. An `operator` can do everything, a `submitter` is enough for a program that
+  submits tests without a plugin, and a `viewer` for one that only looks at them. Programs
+  such as `curl` have to use `https` and the files that `netanvil-cli login` shows.
+- *The directory for the results of `leader-server`* also has the CA for these users, so one
+  that others can change is refused, such as a volume of a container. Name a new directory
+  in the volume, such as `--results-dir /results/netanvil`, and move there what is in it. A
+  pod also needs `fsGroupChangePolicy: OnRootMismatch`, see the example for Kubernetes.
+- *Programs that use the API of a `test`* have to use `https` as well. They need a certificate
+  of the CA for the cluster: that for an `operator` lets them do everything, and that for a
+  `signal` is enough to send signals.
 - *Tests that a daemon has stored before* belong to nobody, so only an `operator` can
   see everything in them and cancel those that are still waiting.
 - *Prometheus* needs `scheme: https`, and a certificate for `metrics` in its
-  `tls_config`. This also goes for `--metrics-port`.
-  [examples/prometheus.yml](../examples/prometheus.yml) is complete.
+  `tls_config`. This also goes for `--metrics-port`. For a `leader-server` it logs in from a
+  timer. [examples/prometheus.yml](../examples/prometheus.yml) is complete.
 - *Direct use of an agent*, without a leader, needs the certificate of a leader.
 - *An agent beside a leader* refuses tests with a plugin if it can read the key of the
   leader, or another private key beside its own. Let both run as users of their own, with
@@ -45,6 +61,28 @@ metrics. Without certificates, none of them starts any more. A `test` without
 
 Files that are in `~/.config/netanvil` or `/etc/netanvil` do not need the options
 `--tls-*` any more. If these are used, it has to be all three.
+
+A cluster with a `leader-server` gets there in these steps:
+
+1. Wait until its tests have ended, stop the daemon and the agents, and make a copy of the
+   directory for the results.
+2. Install the new program on all machines, also on those of the users.
+3. On the machine for the CA: `netanvil-cli certs init --cluster`, or with `--ca DIR` for a
+   CA of `scripts/gen-certs.sh`. This shows the commands for the next step.
+4. Get the certificates. On each machine: `certs request`. Where the CA is: `certs sign`.
+   On the machine again, as the user of the service: `certs install`. The daemon needs one as
+   a `leader` and one as a `server`. Agents need one if they had none.
+5. On the machine of the daemon, as its user: `netanvil-cli users add` for everybody who
+   uses it. This shows the command for each of them.
+6. Remove what does not exist any more from all service files: every option and variable for
+   tokens, `--trusted-san` and `--api-trusted-san`. From that of the daemon, also remove
+   `--tls-ca`, `--tls-cert`, `--tls-key` and all `--api-tls-*`. They name the certificates of
+   before, which do not say that they are for a leader and for its API, so agents and the
+   daemon itself refuse them. Agents that keep their files also keep their `--tls-*`.
+7. Start the agents, and then the daemon. `GET /agents` there shows what each agent still
+   needs, if anything.
+8. Let the users log in, and change what sends requests: `https`, the files of a login, and
+   the port for probes.
 
 **Threads run on other CPUs than before**, except on machines with one L3 cache,
 one NUMA domain and one kind of core with one thread each. CPUs used to be taken in

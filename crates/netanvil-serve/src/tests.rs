@@ -1,9 +1,11 @@
 //! Whole services, reached over the network by clients with certificates.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,7 +18,11 @@ use axum::routing::get;
 use axum::Router;
 use base64::Engine as _;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, StreamOwned};
+use rustls::server::WantsServerCert;
+use rustls::version::TLS12;
+use rustls::{
+    ClientConfig, ClientConnection, ConfigBuilder, RootCertStore, ServerConfig, StreamOwned,
+};
 use serde_json::json;
 use tokio::sync::Notify;
 use tower::ServiceExt;
@@ -26,10 +32,10 @@ use crate::access::Rules;
 use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{
-    elsewhere, json as answer_with, route, work_on, About, Access, ApiResponse, Audit, Caller,
-    ClientAddress, JsonBody, Kind, LargeAnswers, OwnCertificate, Path, Permission, Port, Query,
-    Refused, RevocationList, Route, Routes, ServerTls, Service, MAX_BODY_BYTES, MAX_COMMAND_BYTES,
-    MAX_VALUES,
+    connection, elsewhere, json as answer_with, route, work_on, About, Access, Answer, ApiResponse,
+    Audit, Caller, ClientAddress, Door, JsonBody, Kind, LargeAnswers, LoggedIn, Look,
+    OwnCertificate, Path, Permission, Port, Query, Refused, Route, Routes, ServerTls, Service,
+    Visit, LOGIN_PROTOCOL, MAX_BODY_BYTES, MAX_COMMAND_BYTES, MAX_VALUES,
 };
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -104,14 +110,30 @@ impl Ca {
             self.roots(),
             provider.clone(),
         );
-        let name = rcgen::SanType::DnsName("localhost".try_into().unwrap());
-        let (certificate, key) = self.sign(vec![name], rcgen::ExtendedKeyUsagePurpose::ServerAuth);
-        ServerConfig::builder_with_provider(provider)
+        let config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
-            .with_client_cert_verifier(verifier.build().unwrap())
-            .with_single_cert(vec![certificate], key.into())
+            .with_client_cert_verifier(verifier.build().unwrap());
+        self.server(config)
+    }
+
+    /// For those who log in. It would also accept older versions of TLS.
+    fn door_config(&self) -> ServerConfig {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
             .unwrap()
+            .with_no_client_auth();
+        let mut config = self.server(config);
+        config.alpn_protocols = vec![LOGIN_PROTOCOL.to_vec()];
+        config
+    }
+
+    fn server(&self, config: ConfigBuilder<ServerConfig, WantsServerCert>) -> ServerConfig {
+        let name = rcgen::SanType::DnsName("localhost".try_into().unwrap());
+        let (certificate, key) = self.sign(vec![name], rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+        let config = config.with_single_cert(vec![certificate], key.into());
+        config.unwrap()
     }
 
     /// `kind` is one of the words above, or `None` for a client that shows no
@@ -146,13 +168,32 @@ static CA: LazyLock<Ca> = LazyLock::new(Ca::new);
 struct Tls {
     config: Mutex<Arc<ServerConfig>>,
     wrong: Mutex<Option<&'static str>>,
+    /// What only becomes known when somebody looks at the files.
+    unseen: Mutex<Option<&'static str>>,
+    has_disk: AtomicBool,
+    /// The ID of whoever has logged in with this certificate.
+    user: Box<UserOf>,
 }
+
+type UserOf = dyn Fn(&CertificateDer<'static>) -> Option<String> + Send + Sync;
 
 impl Tls {
     fn new() -> Arc<Self> {
+        Self::for_user(None)
+    }
+
+    /// All certificates are of this one.
+    fn for_user(user: Option<&'static str>) -> Arc<Self> {
+        Self::for_users(Box::new(move |_| user.map(String::from)))
+    }
+
+    fn for_users(user: Box<UserOf>) -> Arc<Self> {
         Arc::new(Self {
             config: Mutex::new(CA.server_config().into()),
             wrong: Mutex::new(None),
+            unseen: Mutex::new(None),
+            has_disk: AtomicBool::new(true),
+            user,
         })
     }
 }
@@ -166,29 +207,36 @@ impl ServerTls for Tls {
         self.config.lock().unwrap().clone()
     }
 
-    fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), String> {
+    fn needs_restart(&self) -> bool {
+        false
+    }
+
+    fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), Refused> {
         assert_eq!(certificates.len(), 1);
         match *self.wrong.lock().unwrap() {
-            Some(why) => Err(why.into()),
+            Some(why) => Err(Refused::forbidden(why)),
             None => Ok(()),
         }
     }
 
+    fn look(&self) -> Pin<Box<dyn Future<Output = Result<(), Refused>> + Send + '_>> {
+        Box::pin(async {
+            if !self.has_disk.load(Ordering::Relaxed) {
+                return Err(Refused::unavailable("the disk does not answer"));
+            }
+            if let Some(why) = *self.unseen.lock().unwrap() {
+                *self.wrong.lock().unwrap() = Some(why);
+            }
+            Ok(())
+        })
+    }
+
+    fn user(&self, certificate: &CertificateDer<'static>) -> Option<String> {
+        (self.user)(certificate)
+    }
+
     fn until(&self) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(2_000_000_000)
-    }
-
-    // Only an agent asks for these.
-    fn revocation_lists(&self, _: &[CertificateDer<'static>]) -> Vec<RevocationList> {
-        unimplemented!()
-    }
-
-    fn take_lists(&self, _: &str, _: &[CertificateDer<'static>]) -> Result<(), String> {
-        unimplemented!()
-    }
-
-    fn may_run_code(&self) -> Result<(), String> {
-        unimplemented!()
     }
 }
 
@@ -245,7 +293,8 @@ struct Length(usize);
 
 #[utoipa::path(put, path = "/own", responses((status = 200)))]
 async fn name(caller: Caller) -> String {
-    caller.who().name.to_string()
+    let who = caller.who();
+    format!("{} {}", who.name, who.user.as_deref().unwrap_or("nobody"))
 }
 
 fn undocumented_routes() -> Routes {
@@ -302,15 +351,15 @@ type Connection = StreamOwned<ClientConnection, TcpStream>;
 
 /// The handshake begins when something is sent.
 fn connect(addr: SocketAddr, kind: Option<&str>) -> Connection {
-    connect_with(addr, CA.client_config(kind).into())
+    connect_with(addr, CA.client_config(kind))
 }
 
-fn connect_with(addr: SocketAddr, config: Arc<ClientConfig>) -> Connection {
+fn connect_with(addr: SocketAddr, config: impl Into<Arc<ClientConfig>>) -> Connection {
     let stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
-    let connection = ClientConnection::new(config, "localhost".try_into().unwrap());
+    let connection = ClientConnection::new(config.into(), "localhost".try_into().unwrap());
     StreamOwned::new(connection.unwrap(), stream)
 }
 
@@ -427,7 +476,7 @@ fn a_route_needs_the_permission_that_it_names_and_no_other() {
 /// Which permissions that are is written down beside `Port`.
 #[test]
 fn every_kind_of_client_can_do_what_the_port_lets_it_do() {
-    for port in [Port::Agent, Port::Test, Port::LeaderServer] {
+    for port in Port::ALL {
         let addr = start(bind(port), |_| ());
         for kind in Kind::ALL {
             for route in routes().list() {
@@ -442,8 +491,13 @@ fn every_kind_of_client_can_do_what_the_port_lets_it_do() {
                     assert!(answer.starts_with("HTTP/1.1 200 "), "{what}");
                 } else {
                     assert!(answer.starts_with("HTTP/1.1 403 "), "{what}");
-                    let needed = format!("to {} you need", route.permission.what_for());
-                    assert!(answer.contains(&needed), "{what}");
+                    let is_for = route.permission.what_for();
+                    let may = |kind: &Kind| port.permissions(*kind).contains(&route.permission);
+                    let reason = match Kind::ALL.iter().any(may) {
+                        true => format!("to {is_for} you need"),
+                        false => format!("nobody can {is_for} here"),
+                    };
+                    assert!(answer.contains(&reason), "{what}");
                 }
             }
         }
@@ -452,11 +506,16 @@ fn every_kind_of_client_can_do_what_the_port_lets_it_do() {
 
 #[test]
 fn a_handler_can_ask_who_that_is() {
-    let answer = exchange(service(), SUBMITTER, "PUT /own HTTP/1.0\r\nHost: x\r\n\r\n");
-    assert!(
-        answer.contains(" 200 ") && answer.ends_with("\r\n\r\nx"),
-        "{answer}"
-    );
+    for (user, expected) in [(None, "x nobody"), (Some("u-1"), "x u-1")] {
+        let access = access_with(Tls::for_user(user));
+        let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+        let addr = start(service, |_| ());
+        let answer = exchange(addr, SUBMITTER, "PUT /own HTTP/1.0\r\nHost: x\r\n\r\n");
+        assert!(
+            answer.contains(" 200 ") && answer.ends_with(&format!("\r\n\r\n{expected}")),
+            "{answer}"
+        );
+    }
 }
 
 #[test]
@@ -1593,6 +1652,57 @@ fn a_client_is_checked_again_when_its_request_is_complete() {
     assert_eq!(what.collect::<Vec<_>>(), expected);
 }
 
+/// Somebody has just been removed, and does not know it yet. What he can still do has an end
+/// in a few seconds, unless it goes on without him.
+#[test]
+fn nobody_begins_something_without_a_look_at_the_files() {
+    let tls = Tls::new();
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access_with(tls.clone()));
+    let addr = start(service.unwrap(), |_| ());
+    for (request, begins) in [
+        ("GET /see", false),
+        ("PUT /signal", false),
+        ("PUT /own", false),
+        ("PUT /metrics", false),
+        ("POST /do", true),
+        ("POST /plugin", true),
+    ] {
+        let status = |request| status(addr, OPERATOR, request, JSON, "{}");
+        *tls.wrong.lock().unwrap() = None;
+        *tls.unseen.lock().unwrap() = Some("this is nobody any more");
+        assert_eq!(status(request), if begins { 403 } else { 200 }, "{request}");
+        // By now, everybody knows.
+        assert_eq!(status("GET /see"), if begins { 403 } else { 200 });
+
+        *tls.wrong.lock().unwrap() = None;
+        *tls.unseen.lock().unwrap() = None;
+        assert_eq!(status(request), 200, "{request}");
+        tls.has_disk.store(false, Ordering::Relaxed);
+        assert_eq!(status(request), if begins { 503 } else { 200 }, "{request}");
+        tls.has_disk.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Somebody is removed while a handler stores what he has begun.
+#[test]
+fn a_handler_can_look_once_more() {
+    #[utoipa::path(post, path = "/begin", responses((status = 200)))]
+    async fn begin(State(tls): State<Arc<Tls>>, look: Look) -> Result<&'static str, Refused> {
+        look.again().await?;
+        *tls.unseen.lock().unwrap() = Some("this is nobody any more");
+        look.again().await?;
+        Ok("begun")
+    }
+    let tls = Tls::new();
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access_with(tls.clone()));
+    let routes = Routes::default().add(Permission::SubmitTest, route!(begin));
+    let addr = serve(service.unwrap(), routes.with_state(tls));
+    let request = format!("POST /begin HTTP/1.1\r\nHost: x\r\n{JSON}Content-Length: 2\r\n\r\n{{}}");
+    let answer = ask(&mut connect(addr, Some(OPERATOR)), &request).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+    assert!(answer.contains("this is nobody any more"), "{answer}");
+}
+
 #[test]
 fn a_new_connection_gets_the_present_certificate() {
     let tls = Tls::new();
@@ -1825,6 +1935,33 @@ fn nobody_keeps_others_out_with_one_certificate() {
     assert!(ask(&mut others[1], see).is_some());
 }
 
+/// Whoever has logged in gets as many certificates as he likes.
+#[test]
+fn nobody_keeps_others_out_with_many_logins() {
+    // One is a viewer, and somebody else reads metrics.
+    let access = access_with(Tls::for_users(Box::new(|certificate| {
+        let mut parts = certificate.windows(VIEWER.len());
+        let is_viewer = parts.any(|part| part == VIEWER.as_bytes());
+        Some(if is_viewer { "u-1" } else { "u-2" }.into())
+    })));
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    let addr = start(service, |s| s.guard.limits.connections = 3);
+    let see = "GET /see HTTP/1.1\r\nHost: x\r\n\r\n";
+    // Each has its own certificate.
+    let mut all = [(); 3].map(|()| connect(addr, Some(VIEWER)));
+    for stream in &mut all {
+        assert!(ask(stream, see).unwrap().contains(" 200 "));
+    }
+    let answer = ask(&mut connect(addr, Some(VIEWER)), see).unwrap();
+    assert!(answer.contains(" 503 "), "{answer}");
+    // All three are of the same user, so one of them makes room.
+    let see_metrics = "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n";
+    let answer = ask(&mut connect(addr, Some(METRICS)), see_metrics).unwrap();
+    assert!(answer.contains(" 200 "), "{answer}");
+    let still_open = all.iter_mut().filter_map(|stream| ask(stream, see));
+    assert_eq!(still_open.count(), 2);
+}
+
 /// The same certificate may be worth a lot elsewhere.
 #[test]
 fn whoever_may_do_nothing_at_a_port_takes_no_place_there() {
@@ -1854,19 +1991,23 @@ fn whoever_may_do_nothing_at_a_port_takes_no_place_there() {
 /// It is told so before its request is complete, so that nothing has to be kept.
 #[test]
 fn a_client_without_tls_is_told_that_it_needs_it() {
-    let addr = service();
     let long = format!("GET / HTTP/1.1\r\nX: {}", "y".repeat(500_000));
-    for request in ["GET", &long, "something else"] {
-        let mut stream = TcpStream::connect(addr).unwrap();
-        stream.write_all(request.as_bytes()).unwrap();
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer).unwrap();
-        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
-        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
-        let body: serde_json::Value = serde_json::from_str(body).unwrap();
-        let error = body["error"].as_str().unwrap();
-        assert!(error.contains("only accepts TLS"), "{error}");
-        assert!(error.contains("netanvil-cli certs"), "{error}");
+    for (addr, command) in [
+        (service(), "netanvil-cli certs"),
+        (service_with_door(|_| ()), "netanvil-cli login"),
+    ] {
+        for request in ["GET", &long, "something else"] {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+            let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let error = body["error"].as_str().unwrap();
+            assert!(error.contains("only accepts TLS"), "{error}");
+            assert!(error.contains(command), "{error}");
+        }
     }
 }
 
@@ -1898,6 +2039,7 @@ fn a_request_that_nobody_has_identified_is_refused() {
         allowed_hosts: Vec::new(),
         limits: Limits::default(),
         audit: Audit::default(),
+        door: None,
     };
     let needed = (Arc::new(guard), Permission::ReadMetrics);
     let router = Router::new()
@@ -1978,4 +2120,254 @@ fn the_documentation_has_every_route_and_who_may_use_it() {
     let request = "GET /docs HTTP/1.0\r\nHost: x\r\n\r\n";
     let page = exchange(service(), VIEWER, request);
     assert!(page.contains("Says how long the body is."), "{page}");
+}
+
+/// Says what it knows about whoever comes, and how long the message was.
+struct Doorkeeper(Arc<ServerConfig>);
+
+impl Door for Doorkeeper {
+    fn config(&self) -> Arc<ServerConfig> {
+        self.0.clone()
+    }
+
+    fn answer(&self, visit: Visit) -> Pin<Box<dyn Future<Output = Answer> + Send + '_>> {
+        Box::pin(async move {
+            assert!(visit.client.ip().is_loopback());
+            match &visit.message[..] {
+                b"no" => Err(Refused::forbidden("not you")),
+                message => Ok(json!([visit.connection, message.len()]).to_string()),
+            }
+        })
+    }
+}
+
+/// A leader at which people can log in.
+fn service_with_door(change: impl FnOnce(&mut Service)) -> SocketAddr {
+    start(bind(Port::LeaderServer), |service| {
+        service.set_door(Arc::new(Doorkeeper(CA.door_config().into())));
+        change(service);
+    })
+}
+
+/// A client with these names for what it wants.
+fn wants(protocols: &[&[u8]], mut config: ClientConfig) -> ClientConfig {
+    config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+    config
+}
+
+/// Somebody who wants to log in, with or without a certificate.
+fn visitor(addr: SocketAddr, kind: Option<&str>) -> Connection {
+    connect_with(addr, wants(&[LOGIN_PROTOCOL], CA.client_config(kind)))
+}
+
+/// Everything that comes back, which is nothing if the connection fails.
+fn converse(mut stream: Connection, sent: &str) -> (String, Connection) {
+    let _ = stream.write_all(sent.as_bytes());
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    (String::from_utf8(answer).unwrap(), stream)
+}
+
+fn login(message: &str) -> String {
+    format!(
+        "POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{message}",
+        message.len()
+    )
+}
+
+#[test]
+fn whoever_logs_in_needs_no_certificate_and_gets_nothing_else() {
+    let addr = service_with_door(|_| ());
+    // Nor does it help to have one: nobody asks for it here.
+    for kind in [None, Some(OPERATOR)] {
+        let (answer, _) = converse(visitor(addr, kind), &login("hello"));
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        assert!(
+            answer.contains("content-type: application/json"),
+            "{answer}"
+        );
+        // The next message needs another connection.
+        assert!(answer.contains("connection: close"), "{answer}");
+        assert!(answer.ends_with(",5]"), "{answer}");
+        let (answer, _) = converse(visitor(addr, kind), &login("no"));
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert!(
+            answer.ends_with(r#"{"ok":false,"error":"not you"}"#),
+            "{answer}"
+        );
+
+        let routes = routes().list();
+        let others = routes.iter().map(|r| format!("{} {}", r.method, r.path));
+        let wrong = ["GET /login", "POST /login/", "POST //login", "POST /"];
+        for request in others.chain(wrong.map(Into::into)) {
+            let head = format!("{request} HTTP/1.1\r\nHost: x\r\n\r\n");
+            let (answer, _) = converse(visitor(addr, kind), &head);
+            assert!(answer.starts_with("HTTP/1.1 404 "), "{request}: {answer}");
+            assert!(
+                answer.contains("nothing here but POST /login"),
+                "{request}: {answer}"
+            );
+        }
+    }
+}
+
+#[test]
+fn nobody_gets_in_through_the_door_without_saying_so() {
+    let (with, without) = (service_with_door(|_| ()), service());
+    let see = "GET /see HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let others: [&[&[u8]]; 4] = [
+        &[],
+        &[b"http/1.1"],
+        &[b"netanvil-login/2", b"netanvil-login"],
+        &[b"NETANVIL-LOGIN/1"],
+    ];
+    for protocols in others {
+        for request in [see, &login("hello")] {
+            let config = wants(protocols, CA.client_config(None));
+            let (answer, _) = converse(connect_with(with, config), request);
+            assert_eq!(answer, "", "{protocols:?}");
+        }
+        // With a certificate, everything is as it always is.
+        let config = || wants(protocols, CA.client_config(Some(OPERATOR)));
+        let (answer, _) = converse(connect_with(with, config()), see);
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        let head = "POST /login HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let (answer, _) = converse(connect_with(with, config()), head);
+        assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+        assert!(!answer.contains("/login"), "{answer}");
+    }
+    // Where nobody can log in, it does not help to want it.
+    for request in [see, &login("hello")] {
+        assert_eq!(converse(visitor(without, None), request).0, "");
+    }
+}
+
+/// So a proof that is tied to this value is good for one connection.
+#[test]
+fn both_ends_of_a_connection_know_the_same_and_nobody_else() {
+    let addr = service_with_door(|_| ());
+    let mut seen = HashSet::new();
+    for _ in 0..3 {
+        let (answer, stream) = converse(visitor(addr, None), &login(""));
+        let known = connection(&stream.conn).unwrap();
+        let (_, answer) = answer.split_once("\r\n\r\n").unwrap();
+        assert_eq!(answer, json!([known, 0]).to_string());
+        assert!(seen.insert(known));
+    }
+
+    // With an older version, two connections could have the same value.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let old = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS12])
+        .unwrap()
+        .with_root_certificates(CA.roots())
+        .with_no_client_auth();
+    let old = connect_with(addr, wants(&[LOGIN_PROTOCOL], old));
+    let (answer, stream) = converse(old, &login("hello"));
+    assert!(!stream.conn.is_handshaking());
+    assert_eq!(answer, "");
+    assert!(connection(&stream.conn).is_err());
+}
+
+#[test]
+fn a_message_for_a_login_is_short() {
+    let addr = service_with_door(|_| ());
+    let ask = |request: &str| converse(visitor(addr, None), request).0;
+    let most = Service::MAX_LOGIN_BYTES;
+    let answer = ask(&login(&"x".repeat(most)));
+    assert!(answer.ends_with(&format!(",{most}]")), "{}", answer.len());
+    let too_large = "a message for a login has 16384 bytes at most";
+    let answer = ask(&login(&"x".repeat(most + 1)));
+    assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+    assert!(answer.contains(too_large), "{answer}");
+    // It need not come to be too large, and it need not say so.
+    let head = "POST /login HTTP/1.1\r\nHost: x\r\n";
+    let answer = ask(&format!("{head}Content-Length: 1000000000\r\n\r\n"));
+    assert!(answer.contains(too_large), "{answer}");
+    let chunk = format!("1000\r\n{}\r\n", "x".repeat(0x1000)).repeat(5);
+    let answer = ask(&format!("{head}Transfer-Encoding: chunked\r\n\r\n{chunk}"));
+    assert!(answer.contains(too_large), "{answer}");
+}
+
+/// Somebody may have to type a passphrase in between, but not for ever.
+#[test]
+fn whoever_logs_in_has_more_time() {
+    let patience = Duration::from_millis(300);
+    let addr = service_with_door(|s| s.guard.limits.unproven = patience);
+    let shake_hands = |mut stream: Connection| {
+        while stream.conn.is_handshaking() {
+            stream.conn.complete_io(&mut stream.sock).unwrap();
+        }
+        stream
+    };
+    let is_over = |mut stream: Connection| {
+        // An error if it was reset.
+        let ended = stream.read_to_end(&mut Vec::new());
+        ended.map_or_else(|e| e.kind() != std::io::ErrorKind::WouldBlock, |_| true)
+    };
+    let visitor_there = shake_hands(visitor(addr, None));
+    assert!(is_over(shake_hands(connect(addr, Some(LEADER)))));
+    std::thread::sleep(patience);
+    let (answer, _) = converse(visitor_there, &login("hello"));
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+
+    let addr = service_with_door(|s| {
+        s.guard.limits.unproven = patience;
+        s.guard.limits.login = 2 * patience;
+    });
+    // Nor does it help to begin a message that never ends.
+    let begun = "POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhell";
+    for said in ["", begun] {
+        let mut stream = shake_hands(visitor(addr, None));
+        stream.write_all(said.as_bytes()).unwrap();
+        assert!(is_over(stream), "{said:?}");
+    }
+}
+
+#[test]
+fn a_login_is_on_the_disk_before_anybody_can_use_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = dir.path().join("logs");
+    std::fs::create_dir(&place).unwrap();
+    let path = place.join("audit");
+    let audit = Audit::to(path.clone()).unwrap();
+    let certificate = CA.client(&["netanvil:operator:ann"]).0;
+    let caller = Caller::at(Port::LeaderServer, [certificate].into()).unwrap();
+    let who = caller.of_user("u-1").who().clone();
+    let login = LoggedIn {
+        who: &who,
+        kind: Kind::Operator,
+        method: "ssh-key",
+        subject: "SHA256:abc\n",
+    };
+    let client = "[::ffff:10.0.0.7]:80".parse().unwrap();
+    // The same person can do that again and again, and each time counts.
+    for _ in 0..3 {
+        audit.record_login(client, &login).unwrap();
+    }
+    for line in lines(&path, 3) {
+        let mut line = line;
+        line["time"].take();
+        let expected = json!({
+            "time": null,
+            "name": "ann",
+            "user": "u-1",
+            "kind": "operator",
+            "serial": who.serial,
+            "proof": {"method": "ssh-key", "subject": "SHA256:abc\n"},
+            "address": "10.0.0.7:80",
+            "permission": null,
+            "method": "POST",
+            "path": "/login",
+            "test": null,
+            "signal": null,
+            "status": 200,
+            "error": null,
+            "left_out": 0,
+        });
+        assert_eq!(line, expected);
+    }
+    std::fs::remove_dir_all(&place).unwrap();
+    let error = audit.record_login(client, &login).unwrap_err().to_string();
+    assert!(error.contains("cannot write to the audit log"), "{error}");
 }

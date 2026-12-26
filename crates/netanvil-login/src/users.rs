@@ -3,7 +3,7 @@
 //! It is a file on the leader's machine that only its user can change. Nothing
 //! that comes over the network changes it, so nobody can give himself more.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
@@ -20,6 +20,9 @@ use crate::start::with_lengths;
 
 /// Of the form of the file.
 const VERSION: u32 = 1;
+
+/// For whoever has a certificate that does not count any more.
+pub(crate) const LOG_IN_AGAIN: &str = "To log in again: netanvil-cli login";
 
 /// The whole list. However it was changed, it follows the same rules: see
 /// [`Users::change`].
@@ -43,12 +46,23 @@ pub struct User {
     #[serde(with = "text")]
     pub role: Kind,
     /// Each of them is enough.
-    pub proofs: Vec<Proof>,
+    pub proofs: Vec<Registered>,
     /// The end of all this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<Time>,
     /// When something in this entry was changed.
     changed: Time,
+}
+
+/// A proof with which a user can log in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registered {
+    /// The same proof gets another one if it is added again, or if the logins with it are over
+    /// for another reason.
+    #[serde(with = "text")]
+    id: Id,
+    pub proof: Proof,
 }
 
 /// Who somebody is for a [`Method`](crate::Method).
@@ -91,13 +105,18 @@ impl Users {
 
     /// Change the list in a file, which is created if it does not exist. Either
     /// the whole change is there afterwards, or none of it.
+    ///
+    /// Logins that are over stay so. No later change brings them back, not even one that
+    /// undoes the first. `now` tells the time as soon as it is the turn of this change.
     pub fn change<T>(
         path: &Path,
-        now: SystemTime,
+        now: impl FnOnce() -> SystemTime,
         change: impl FnOnce(&mut Vec<User>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         files::check_dir(files::above(path))?;
         let _until_the_end = files::lock(path)?;
+        // It may have taken a while until all others had finished.
+        let now = now();
         let old = match files::exists(path)? {
             true => Self::read(path)?.users,
             false => Vec::new(),
@@ -107,6 +126,10 @@ impl Users {
         let changed = Time::from(now);
         for user in users.iter_mut().filter(|user| !old.contains(user)) {
             user.changed = changed;
+            let before = old.iter().find(|before| before.id == user.id);
+            if before.is_some_and(|before| user.has_ended_logins(before, now)) {
+                user.end_logins()?;
+            }
         }
         let new = Self {
             version: VERSION,
@@ -123,7 +146,8 @@ impl Users {
     /// The only place for these rules: for what a file says, and for what is
     /// written into one.
     fn check(&self) -> Result<(), String> {
-        let (mut ids, mut names, mut proofs) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let (mut ids, mut names) = (HashSet::new(), HashSet::new());
+        let mut owners: HashMap<&Proof, &Name> = HashMap::new();
         for user in &self.users {
             let User { name, role, .. } = user;
             if Lifetime::by_login(*role).is_none() {
@@ -139,14 +163,22 @@ impl Users {
             if !names.insert(name) {
                 return Err(format!("there is already a user with the name {name}"));
             }
-            if !ids.insert(user.id) {
-                return Err(format!(
-                    "the number of {name} belongs to somebody else, too"
-                ));
+            for id in user.proofs.iter().map(|known| known.id).chain([user.id]) {
+                if !ids.insert(id) {
+                    return Err(format!("the number {id} of {name} is in the list twice"));
+                }
             }
             // One proof with two entries would be two people.
-            if let Some(proof) = user.proofs.iter().find(|proof| !proofs.insert(*proof)) {
-                return Err(format!("{proof} of {name} is in the list twice"));
+            for Registered { proof, .. } in &user.proofs {
+                match owners.insert(proof, name) {
+                    Some(owner) if owner == name => {
+                        return Err(format!("{proof} of {name} is in the list twice"));
+                    }
+                    Some(owner) => {
+                        return Err(format!("{proof} cannot belong to both {owner} and {name}"));
+                    }
+                    None => {}
+                }
             }
         }
         Ok(())
@@ -161,9 +193,16 @@ impl Users {
         self.users.iter()
     }
 
-    /// Who has proven this.
-    pub(crate) fn with_proof(&self, proof: &Proof) -> Option<&User> {
-        self.iter().find(|user| user.proofs.contains(proof))
+    /// Who has proven this, and what the certificate says about it.
+    pub(crate) fn with_proof(&self, proof: &Proof) -> Option<(&User, Login)> {
+        self.iter().find_map(|user| {
+            let known = user.proofs.iter().find(|known| known.proof == *proof)?;
+            let login = Login {
+                user: user.id,
+                proof: known.fingerprint(),
+            };
+            Some((user, login))
+        })
     }
 
     /// Whose certificate this is. The list may have changed since it was signed,
@@ -176,10 +215,15 @@ impl Users {
         let user = self.iter().find(|entry| entry.id == *user);
         let user = user.ok_or_else(|| format!("{name} was removed from the list of users"))?;
         if (&user.name, user.role) != (name, *kind) {
-            return Err(format!("{kind} {name} is now {} {}", user.role, user.name));
+            return Err(format!(
+                "{kind} {name} is now {} {}. {LOG_IN_AGAIN}",
+                user.role, user.name
+            ));
         }
         if !user.proofs.iter().any(|p| p.fingerprint() == *proof) {
-            return Err(format!("{name} cannot log in with the same proof any more"));
+            return Err(format!(
+                "a change in the list of users has ended this login of {name}. {LOG_IN_AGAIN}"
+            ));
         }
         user.check_time(now)?;
         Ok(user)
@@ -198,10 +242,24 @@ impl User {
             id: Id::new()?,
             name,
             role,
-            proofs: vec![proof],
+            proofs: vec![Registered::new(proof)?],
             until: None,
             changed: now.into(),
         })
+    }
+
+    /// Let this user log in with one more proof.
+    pub fn add(&mut self, proof: Proof) -> Result<(), Error> {
+        self.proofs.push(Registered::new(proof)?);
+        Ok(())
+    }
+
+    /// End what the logins of this user have led to so far. The next one is possible at once.
+    pub fn end_logins(&mut self) -> Result<(), Error> {
+        for known in &mut self.proofs {
+            known.id = Id::new()?;
+        }
+        Ok(())
     }
 
     pub fn id(&self) -> Id {
@@ -211,6 +269,14 @@ impl User {
     /// When something in this entry was changed.
     pub fn changed(&self) -> Time {
         self.changed
+    }
+
+    /// Whether all logins are over that somebody had with the entry as it was `before`. Those
+    /// with only one of the proofs are over if that is gone.
+    fn has_ended_logins(&self, before: &Self, now: SystemTime) -> bool {
+        // The daemon may have a clock that is ahead of this one.
+        let soon = now + Lifetime::HEAD_START.as_duration();
+        (&self.name, self.role) != (&before.name, before.role) || before.check_time(soon).is_err()
     }
 
     pub(crate) fn check_time(&self, now: SystemTime) -> Result<(), String> {
@@ -223,11 +289,18 @@ impl User {
     }
 }
 
-impl Proof {
-    /// It stands for the proof in a certificate.
+impl Registered {
+    fn new(proof: Proof) -> Result<Self, Error> {
+        let id = Id::new()?;
+        Ok(Self { id, proof })
+    }
+
+    /// It stands for this entry in a certificate.
     pub fn fingerprint(&self) -> Fingerprint {
-        let Self { method, subject } = self;
-        Fingerprint::of(&with_lengths(&[method.as_bytes(), subject.as_bytes()]))
+        let Self { id, proof } = self;
+        let (id, Proof { method, subject }) = (id.to_string(), proof);
+        let parts = [&id, method, subject].map(|part| part.as_bytes());
+        Fingerprint::of(&with_lengths(&parts))
     }
 }
 

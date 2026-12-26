@@ -2435,6 +2435,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tracing",
+ "tracing-subscriber",
  "x509-parser",
 ]
 
@@ -2445,12 +2446,14 @@ dependencies = [
  "anyhow",
  "clap",
  "flume 0.11.1",
+ "hostname",
  "libc",
  "netanvil-agent",
  "netanvil-api",
  "netanvil-certs",
  "netanvil-core",
  "netanvil-distributed",
+ "netanvil-login",
  "netanvil-plugin",
  "netanvil-proto",
  "netanvil-runner",
@@ -2601,17 +2604,24 @@ name = "netanvil-login"
 version = "0.1.36"
 dependencies = [
  "base64 0.22.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "netanvil-certs",
  "netanvil-serve",
  "rcgen",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
  "ssh-key",
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls",
+ "tracing",
+ "utoipa",
 ]
 
 [[package]]

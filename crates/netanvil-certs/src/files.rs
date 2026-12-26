@@ -26,7 +26,7 @@ const FOR_ITS_OWNER: u32 = 0o600;
 const PUBLIC: u32 = 0o644;
 const DIR_FOR_ITS_OWNER: u32 = 0o700;
 
-/// Begins the names of what is not complete yet.
+/// Begins the names of what is not complete yet. Whoever is busy with it has locked it.
 const UNFINISHED: &str = ".netanvil-new-";
 
 /// What nobody else may do with a file or directory. Only root and the user of
@@ -333,6 +333,28 @@ pub(crate) fn try_lock(path: &Path) -> Result<Option<File>, Error> {
     }
 }
 
+/// Have this for one process alone, until the result is dropped or the process has ended,
+/// however that happens. `who` tells people which process it is, in one line. If another one
+/// has it, the inner error is what that one has said about itself.
+pub fn occupy(path: &Path, who: &str) -> Result<Result<File, String>, Error> {
+    let (mut lock, path) = lock_file(path)?;
+    match lock.try_lock() {
+        Ok(()) => {
+            // Only the lock counts, so a full disk is no reason to do without it.
+            let _ = lock.set_len(0).and_then(|()| writeln!(lock, "{who}"));
+            Ok(Ok(lock))
+        }
+        Err(TryLockError::WouldBlock) => {
+            let other = std::fs::read_to_string(&path).unwrap_or_default();
+            Ok(Err(match other.trim_end() {
+                "" => "a process that could not write there who it is".into(),
+                other => other.into(),
+            }))
+        }
+        Err(TryLockError::Error(e)) => Err(Error::io(&path)(e)),
+    }
+}
+
 /// Not the file itself, as `replace` puts another one in its place. It stays, because
 /// others may already wait for it.
 fn lock_file(path: &Path) -> Result<(File, PathBuf), Error> {
@@ -363,10 +385,12 @@ fn unfinished_file(
         return Err(Error::file(path)("it would be too large".into()));
     }
     let error = Error::io(path);
-    let mut file = tempfile::Builder::new()
-        .prefix(UNFINISHED)
-        .tempfile_in(above(path))
-        .map_err(&error)?;
+    let mut file = unfinished(above(path), |new, place| {
+        let file = new.tempfile_in(place)?;
+        let is_mine = claim(file.as_file(), file.path())?;
+        Ok(is_mine.then_some(file))
+    })
+    .map_err(&error)?;
     file.as_file()
         .set_permissions(Permissions::from_mode(mode))
         .and_then(|()| file.write_all(content))
@@ -386,7 +410,7 @@ pub(crate) fn create_dir(path: &Path) -> Result<(), Error> {
 }
 
 /// The same with all directories above it that are missing.
-pub(crate) fn create_dir_all(path: &Path) -> Result<(), Error> {
+pub fn create_dir_all(path: &Path) -> Result<(), Error> {
     if path.is_dir() {
         return Ok(());
     }
@@ -399,14 +423,84 @@ pub(crate) fn create_dir_all(path: &Path) -> Result<(), Error> {
 }
 
 /// A directory that is deleted again unless it gets another name.
-pub(crate) fn unfinished_dir(place: &Path) -> Result<tempfile::TempDir, Error> {
+pub(crate) struct UnfinishedDir {
+    dir: tempfile::TempDir,
+    _lock: File,
+}
+
+impl UnfinishedDir {
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+pub(crate) fn unfinished_dir(place: &Path) -> Result<UnfinishedDir, Error> {
     let error = Error::io(place);
-    let dir = tempfile::Builder::new()
-        .prefix(UNFINISHED)
-        .tempdir_in(place)
-        .map_err(&error)?;
-    only_for_its_owner(dir.path()).map_err(&error)?;
-    Ok(dir)
+    let new = unfinished(place, |new, place| {
+        let dir = new.tempdir_in(place)?;
+        let lock = match File::open(dir.path()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            lock => lock?,
+        };
+        let is_mine = claim(&lock, dir.path())?;
+        Ok(is_mine.then_some(UnfinishedDir { dir, _lock: lock }))
+    });
+    let new = new.map_err(&error)?;
+    only_for_its_owner(new.path()).map_err(&error)?;
+    Ok(new)
+}
+
+/// Make something in this directory that is not complete yet. `new` returns `None` if somebody
+/// else has just deleted it.
+fn unfinished<T>(
+    place: &Path,
+    new: impl Fn(&mut tempfile::Builder, &Path) -> io::Result<Option<T>>,
+) -> io::Result<T> {
+    clean_up(place);
+    loop {
+        if let Some(new) = new(tempfile::Builder::new().prefix(UNFINISHED), place)? {
+            return Ok(new);
+        }
+    }
+}
+
+/// Lock something new, so that others know that it is not left over. `false` if one of them was
+/// faster.
+fn claim(new: &File, path: &Path) -> io::Result<bool> {
+    if let Err(TryLockError::WouldBlock) = new.try_lock() {
+        return Ok(false);
+    }
+    let new = new.metadata()?;
+    match path.symlink_metadata() {
+        Ok(there) => Ok((there.dev(), there.ino()) == (new.dev(), new.ino())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Delete what a process has left here that was killed. It can contain a key that nobody
+/// needs. If this does not succeed, the next one tries it again.
+fn clean_up(place: &Path) {
+    let Ok(entries) = std::fs::read_dir(place) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.as_bytes().starts_with(UNFINISHED.as_bytes()) {
+            continue;
+        }
+        let path = entry.path();
+        let file = OpenOptions::new()
+            .read(true)
+            // Nothing elsewhere, and a pipe keeps nobody waiting.
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path);
+        // The lock has to last until it is gone.
+        let Ok(file) = file else { continue };
+        if file.try_lock().is_ok() {
+            remove(&path);
+        }
+    }
 }
 
 fn only_for_its_owner(dir: &Path) -> io::Result<()> {
@@ -477,13 +571,13 @@ pub fn above(path: &Path) -> &Path {
 
 impl Error {
     pub(crate) fn io(path: &Path) -> impl Fn(io::Error) -> Self + use<'_> {
-        move |source| match source.kind() {
+        move |error| match error.kind() {
             io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty => {
                 Self::Exists(path.into())
             }
             _ => Self::Io {
                 path: path.into(),
-                source,
+                error,
             },
         }
     }
@@ -624,13 +718,17 @@ mod tests {
     }
 
     /// Nobody has to write into it for this to end.
+    fn make_pipe(path: &Path) {
+        let name = CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `name` ends with a zero byte.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
     #[test]
     fn a_pipe_is_no_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pipe");
-        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
-        // SAFETY: `name` ends with a zero byte.
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        make_pipe(&path);
         let error = read(&path, Rule::Secret).unwrap_err().to_string();
         assert!(error.contains("not a file"), "{error}");
     }
@@ -699,6 +797,27 @@ mod tests {
     }
 
     #[test]
+    fn whoever_wants_what_another_one_has_hears_who_that_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon");
+        let first = occupy(&path, "the first one").unwrap().unwrap();
+        for _ in 0..2 {
+            let other = occupy(&path, "somebody else").unwrap().unwrap_err();
+            assert_eq!(other, "the first one");
+        }
+        occupy(&dir.path().join("other"), "me").unwrap().unwrap();
+        drop(first);
+        let next = occupy(&path, "next").unwrap().unwrap();
+        assert_eq!(occupy(&path, "").unwrap().unwrap_err(), "next");
+        // Its disk was full, for example.
+        next.set_len(0).unwrap();
+        let other = occupy(&path, "").unwrap().unwrap_err();
+        assert!(other.contains("could not write"), "{other}");
+        let lock = path.with_extension("lock").metadata().unwrap();
+        assert_eq!(lock.permissions().mode() & 0o7777, FOR_ITS_OWNER);
+    }
+
+    #[test]
     fn several_names_are_given_together_or_not_at_all() {
         let dir = tempfile::tempdir().unwrap();
         let names = |prefix: &str| {
@@ -738,6 +857,88 @@ mod tests {
         ] {
             assert_eq!(quoted(Path::new(path)), expected);
         }
+    }
+
+    /// Whatever writes into a directory deletes what others have left there, but not what
+    /// somebody still needs.
+    #[test]
+    fn nothing_is_left_over_from_a_process_that_was_killed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("kept"), "").unwrap();
+        let path = |name: &str| tmp.path().join(name);
+        let link = path(".netanvil-new-link");
+        std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
+        std::fs::write(path(".another"), "").unwrap();
+        let dir = unfinished_dir(tmp.path()).unwrap();
+        let file = unfinished_file(&path("x"), b"half", PUBLIC).unwrap();
+
+        type Change = fn(&Path);
+        let changes: [Change; 4] = [
+            |path| create(path, "").unwrap(),
+            |path| replace(path, "").unwrap(),
+            |path| change(&[Step::Secret(path.into(), Vec::new())]).unwrap(),
+            |path| drop(unfinished_dir(above(path)).unwrap()),
+        ];
+        for (number, change) in changes.iter().enumerate() {
+            std::fs::write(path(".netanvil-new-file"), "a key").unwrap();
+            std::fs::create_dir(path(".netanvil-new-dir")).unwrap();
+            std::fs::write(path(".netanvil-new-dir/ca.key"), "a key").unwrap();
+            // It must not wait for the other end of that.
+            make_pipe(&path(".netanvil-new-pipe"));
+            change(&path(&number.to_string()));
+            let left = std::fs::read_dir(tmp.path()).unwrap();
+            let left: Vec<_> = left.map(|entry| entry.unwrap().path()).collect();
+            let expected = [dir.path(), file.path(), &link, &path(".another")];
+            let new = left
+                .iter()
+                .filter(|path| !expected.contains(&path.as_path()));
+            // Everything else has got its name.
+            let new: Vec<_> = new.map(|path| path.file_name().unwrap()).collect();
+            assert!(new.iter().all(|name| name.len() == 1), "{number}: {new:?}");
+            assert_eq!(left.len(), expected.len() + new.len(), "{number}: {left:?}");
+        }
+        assert!(elsewhere.path().join("kept").exists());
+        publish(dir.path(), &path("dir")).unwrap();
+        file.persist(path("x")).unwrap();
+    }
+
+    /// Each of them looks for what the others could have left.
+    /// Somebody else can clean up between the moment when a file is made and the one when it
+    /// belongs to its maker.
+    #[test]
+    fn nobody_goes_on_with_a_file_that_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("x");
+        let new = File::create(&path).unwrap();
+        assert!(claim(&new, &path).unwrap());
+        assert!(!claim(&File::open(&path).unwrap(), &path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!claim(&new, &path).unwrap());
+        let another = File::create(&path).unwrap();
+        assert!(!claim(&new, &path).unwrap());
+        assert!(claim(&another, &path).unwrap());
+    }
+
+    #[test]
+    fn many_can_write_into_a_directory_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let place = tmp.path();
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                scope.spawn(move || {
+                    for number in 0..50 {
+                        let path = place.join(format!("{thread}-{number}"));
+                        replace(&path, "complete").unwrap();
+                        assert_eq!(std::fs::read(&path).unwrap(), b"complete");
+                        let dir = unfinished_dir(place).unwrap();
+                        std::fs::write(dir.path().join("key"), "").unwrap();
+                        publish(dir.path(), &path.with_extension("dir")).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(place).unwrap().count(), 2 * 8 * 50);
     }
 
     #[test]

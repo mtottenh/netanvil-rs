@@ -22,10 +22,10 @@ in the [archive](archive/README.md).
 
 ## Being worked on
 
-- [ ] Certificates
+- [x] Certificates
   - [x] A record of who did what, and clients that may only change their own tests
   - [x] Warnings before a certificate ends, and taking one back
-  - [ ] Login at a leader with an SSH key, for a certificate that lasts hours
+  - [x] Login at a leader with an SSH key, for a certificate that lasts hours
 - [ ] One place for every rule and list
   - [x] Crates and their dependencies, protocols, plugin languages, control handlers, limits and defaults
   - [x] One form of a test for the command line, the leader and agents
@@ -45,6 +45,8 @@ Nobody works on these. Those with a question need a decision first.
   address has ports, and for targets that treat clients by their address
 - [ ] Load tests of Rust functions. The design and prototypes are on the branch
   `claude/balter-api-design`. Open: tokio as an optional dependency, and whether it is published.
-- [ ] Login with the accounts of a company (single sign-on). The login is built for further methods.
+- [ ] Login with the accounts of a company (single sign-on). The login is built for further
+  methods. One that asks another service also needs a limit for each client: see `Method` in
+  `netanvil-login`.
 - [ ] From the older designs: simulated clients with sessions, profiling in the kernel,
   recurring and dependent tests, client libraries, a dashboard in the terminal

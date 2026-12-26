@@ -196,9 +196,12 @@ _Content-Length_ counts as a large one, however small it is.
 	whether a restart would help, and nothing else. Omit to disable.
 
 	The status is 200 if the agent works, also while it is busy with a test.
-	It is 503 if threads of an earlier test do not end, so that the agent
-	refuses all others. The address has to be complete: _0.0.0.0:8081_ stands
-	for all interfaces.
+	It is 503 if the agent refuses all others until it is started again,
+	because threads of an earlier test do not end, or because an error in the
+	program keeps it from looking at its certificates. If Kubernetes starts it
+	again then, that ends a running test, but such an agent refuses its leader
+	anyway. The address has to be complete: _0.0.0.0:8081_ stands for all
+	interfaces.
 
 	The same probe is good for liveness and for readiness, because the leader
 	has to reach a busy agent. Under full load, an answer can take a while.

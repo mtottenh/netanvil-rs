@@ -46,19 +46,39 @@ pub fn write(view: Option<&LiveView>, node_id: Option<&str>) -> String {
     out.text
 }
 
-/// How often somebody else has used each agent in the name of its leader, by the ID of the
-/// agent. That is known without a test, too.
-pub fn write_uses<'a>(agents: impl Iterator<Item = (&'a str, u64)>) -> String {
+/// What a leader knows about an agent without a test, too.
+pub struct KnownAgent<'a> {
+    /// What the agent calls itself.
+    pub id: &'a str,
+    /// When its certificate ends, in seconds since 1970.
+    pub certificate_until: Option<u64>,
+    /// How often somebody else has used it in the name of the leader.
+    pub unknown_uses: u64,
+}
+
+/// To be added to what a leader [writes](write) about a test.
+pub fn write_agents(agents: &[KnownAgent]) -> String {
     let mut out = Writer {
         text: String::new(),
         labels: Vec::new(),
     };
-    let agents = agents.map(|(id, uses)| ([("node_id", id)], Some(uses)));
+    let each = |value: fn(&KnownAgent) -> Option<u64>| -> Vec<_> {
+        let samples = agents
+            .iter()
+            .map(|agent| ([("node_id", agent.id)], value(agent)));
+        samples.collect()
+    };
+    out.family(
+        "netanvil_node_certificate_end_timestamp_seconds",
+        "gauge",
+        "When the certificate of the agent ends.",
+        flat(&each(|agent| agent.certificate_until)),
+    );
     out.family(
         "netanvil_node_unknown_uses_total",
         "counter",
         "How often somebody else has used the agent in the name of this leader.",
-        flat(&agents.collect::<Vec<_>>()),
+        flat(&each(|agent| Some(agent.unknown_uses))),
     );
     out.text
 }
@@ -437,12 +457,6 @@ impl Writer<'_> {
             "Latency of the successful requests of the latest window, by agent.",
             p99.iter().map(|(labels, value)| (&labels[..], *value)),
         );
-        self.family(
-            "netanvil_node_certificate_end_timestamp_seconds",
-            "gauge",
-            "When the certificate of the agent ends.",
-            flat(&each(agents, |agent| agent.certificate_until)),
-        );
         self.labels = labels;
     }
 
@@ -600,7 +614,6 @@ mod tests {
             id: id.into(),
             active: window.is_some(),
             total_requests: 50,
-            certificate_until: window.is_some().then_some(2_000_000_000),
             window,
             ..Default::default()
         };
@@ -739,7 +752,6 @@ mod tests {
                 "netanvil_node_active{node_id=\"a\"} 0",
                 "netanvil_node_requests_total{node_id=\"a\"} 50",
                 "netanvil_node_requests_per_second{node_id=\"a\"} 0",
-                "netanvil_node_certificate_end_timestamp_seconds{node_id=\"a\"} 2000000000",
                 "netanvil_latency_seconds_count 90",
                 "netanvil_arbiter_backoffs_total 3",
             ],
@@ -747,6 +759,23 @@ mod tests {
         for name in ["window", "spin", "saturated", "arbiter_floor"] {
             assert!(!text.contains(&format!("_{name}")), "{name} is in {text}");
         }
+    }
+
+    #[test]
+    fn a_leader_knows_its_agents_without_a_test() {
+        let agent = |id, certificate_until| KnownAgent {
+            id,
+            certificate_until,
+            unknown_uses: 2,
+        };
+        let text = write_agents(&[agent("a", Some(2_000_000_000)), agent("b", None)]);
+        let samples: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
+        let expected = [
+            "netanvil_node_certificate_end_timestamp_seconds{node_id=\"a\"} 2000000000",
+            "netanvil_node_unknown_uses_total{node_id=\"a\"} 2",
+            "netanvil_node_unknown_uses_total{node_id=\"b\"} 2",
+        ];
+        assert_eq!(samples, expected);
     }
 
     #[test]

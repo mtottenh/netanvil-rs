@@ -42,8 +42,16 @@ Four operational modes are exposed as subcommands:
 	See *netanvil-cli-leader-server*(1).
 
 *certs*
-	Make the certificates that agents, leaders, APIs and all their clients need.
+	Make the certificates that agents, leaders, APIs and their clients need.
 	See *netanvil-cli-certs*(1).
+
+*users*
+	Say who can log in at a leader daemon, and what for.
+	See *netanvil-cli-users*(1).
+
+*login*, *logout*
+	Get a certificate for the API of a leader daemon, or delete it.
+	See *netanvil-cli-login*(1).
 
 # GLOBAL OPTIONS
 
@@ -266,7 +274,8 @@ Distributed test across three agents:
 # SEE ALSO
 
 *netanvil-cli-test*(1), *netanvil-cli-agent*(1), *netanvil-cli-leader*(1),
-*netanvil-cli-leader-server*(1), *netanvil-cli-certs*(1),
+*netanvil-cli-leader-server*(1), *netanvil-cli-certs*(1), *netanvil-cli-users*(1),
+*netanvil-cli-login*(1),
 *netanvil-rate-control*(7), *netanvil-protocols*(7), *netanvil-test-server*(1)
 
 Project: https://github.com/mtottenh/netanvil-rs

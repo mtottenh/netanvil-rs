@@ -73,9 +73,6 @@ pub struct LiveAgent {
     pub target_rps: f64,
     /// `null` if it is not active, or has not reported yet.
     pub window: Option<AgentWindow>,
-    /// When its certificate ends, in seconds since 1970, for Prometheus.
-    #[serde(skip)]
-    pub certificate_until: Option<u64>,
 }
 
 /// What an agent did in its latest window.

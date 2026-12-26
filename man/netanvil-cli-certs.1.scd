@@ -43,23 +43,22 @@ These are for clients. They have a name, but no address:
 - *leader*: can control every agent. For a machine that runs
   *netanvil-cli-leader*(1) or *netanvil-cli-leader-server*(1).
 - *operator*: can read metrics, see all tests and their results, send signals that
-  change the rate of a test, submit tests, submit plugins that all agents then run,
-  change and stop own tests, change and stop all tests and see everything in them. For
-  people who look after a leader.
-- *submitter*: can read metrics, see all tests and their results, submit tests,
-  change and stop own tests. For people who only need this, and for CI jobs. Their own
-  tests are those that somebody with the same name has submitted, so give each one a
-  name of its own.
+  change the rate of a test, change and stop all tests and see everything in them. For
+  whoever uses *netanvil-cli test --api-port*.
 - *viewer*: can read metrics, see all tests and their results. For people who only
-  want to look, and for dashboards. What a test sends is hidden from them, and from
-  submitters if it is not their own test.
+  want to look at such a test, and for dashboards. What it sends is hidden from them.
 - *signal*: can send signals that change the rate of a test. For a program that
   measures something that netanvil cannot.
-- *metrics*: can read metrics. For Prometheus and other programs that collect them.
+- *metrics*: can read metrics. For Prometheus and other programs that collect them from
+  agents, from such a test, and from *netanvil-cli leader --metrics-port*.
 
-Nobody can do anything else. An operator uses agents only through the API of a
-leader, and a leader can do nothing at that API. Whoever has the key of an agent or
-another service can pose as this service at its address, but cannot use any other.
+Nobody can do anything else. Whoever has the key of an agent or another service can pose as
+this service at its address, but cannot use any other.
+
+*None of these is good for the API of a leader daemon.* Whoever uses that logs in there with
+*netanvil-cli-login*(1), and the daemon itself makes a certificate for a short time, see
+*netanvil-cli-users*(1). So the CA is only needed for machines, and not whenever somebody
+comes or leaves.
 
 # COMMANDS
 
@@ -88,7 +87,7 @@ another service can pose as this service at its address, but cannot use any othe
 	addresses come from the request. What else it asks for is left out. The
 	certificate is written beside the request, with _.crt_ at the end of its
 	name. The requests of all agents are called the same, so give each copy the
-	name of its agent.
+	name that *request* shows.
 	Compare the key with the one that *request* has shown on the other machine.
 	If they are the same, nobody has exchanged the request on its way. If
 	somebody with this kind and name already has a certificate, it is shown as
@@ -153,8 +152,8 @@ other command changes a file that exists.
 
 *--as* _KIND_
 	Whom the certificate is for: _agent_, _server_, _leader_, _operator_,
-	_submitter_, _viewer_, _signal_ or _metrics_. Default: _agent_. With *sign* it
-	has to be given, because the request does not decide it.
+	_viewer_, _signal_ or _metrics_. Default: _agent_. With *sign* it has to be given,
+	because the request does not decide it.
 
 *--name* _NAME_
 	With *sign*: what this machine, person or program is called, in up to 64
@@ -175,10 +174,9 @@ other command changes a file that exists.
 *--for* can shorten the life of a certificate, but not extend it:
 
 - *agent*: at most 365 days, which is also the default
-- *server*: at most 365 days, which is also the default
+- *server*: at most 90 days, which is also the default
 - *leader*: at most 90 days, which is also the default
 - *operator*: at most 30 days, which is also the default
-- *submitter*: at most 30 days, which is also the default
 - *viewer*: at most 30 days, which is also the default
 - *signal*: at most 30 days, which is also the default
 - *metrics*: at most 30 days, which is also the default
@@ -193,19 +191,21 @@ A certificate that has ended is refused, so get the next one before that. In the
 third of the life of a certificate, but at most 30 days before it ends, a service or a
 leader that uses it says so in its log once a day. A leader also says it about the
 certificates of its agents. *list* shows when each of them ends, and the metric
-_netanvil_certificate_end_timestamp_seconds_ has the time for programs that watch it.
+_netanvil_certificate_end_timestamp_seconds_ has the time for programs that watch it. At a
+leader, _netanvil_node_certificate_end_timestamp_seconds_ has the same for its agents.
 
 On the machine that needs the next certificate:
 
 	netanvil-cli certs renew leader
 
+A leader daemon has two that end at the same time, so there it is *renew leader server*.
 There is then a new key and a request for it beside the present ones, which stay in
 use. As for the first certificate, copy the request to the machine with the CA, and
 the result back. The command shows how, for example:
 
-	netanvil-cli certs sign leader1-2027-03-01.csr --as leader --name leader1
+	netanvil-cli certs sign leader1-leader-2027-03-01.csr --as leader --name leader1
 
-	netanvil-cli certs install leader1-2027-03-01.crt ca.crt crl.pem
+	netanvil-cli certs install leader1-leader-2027-03-01.crt ca.crt crl.pem
 
 After a try-out with *init* alone, the CA is on the same machine. Then this is all:
 
@@ -248,9 +248,7 @@ seconds whether each agent has it, whether there is a test or not, and *netanvil
 leader* does so before its test and while that runs. Agents believe the CA and not the
 leader, so it does not matter which leader comes first, nor who else has a test there. If
 the certificate is on the list with which somebody controls that test, the agent ends it at
-once. To end one without a list, see the examples in *netanvil-cli-agent*(1). What somebody
-has submitted to a leader daemon goes on: *GET /tests* says in _submitted_by_ whose test it
-is, and an operator can cancel it.
+once. To end one without a list, see the examples in *netanvil-cli-agent*(1).
 
 A machine without the new list still accepts the certificate. *GET /agents* of a leader
 daemon shows in _revocation_lists_ what each agent goes by, and _warnings_ if one could not
@@ -279,11 +277,61 @@ For a serial number instead of a name, only this certificate is revoked. That al
 for one of which the CA has no copy, because it was signed before *init* *--ca* took over
 the CA.
 
-Programs like *curl*(1) do not know the list unless somebody gives it to them. So if the
-key of a server got into wrong hands, give the service another address as well.
+The clients of a server do not get the list: neither *netanvil-cli login* nor *curl*(1)
+notices that a certificate was revoked. So if the key of a server got into wrong hands, give
+the service another address as well. *revoke* shows until when somebody could pose as the old
+one.
 
-If the key of the CA itself got into wrong hands, no list helps. Make a new CA and new
-certificates for all machines.
+# AFTER A BREAK-IN
+
+Whoever has controlled a machine may have copied its keys. Switch it off, and do the
+following before it is set up again with new keys. What there is to do depends on what the
+machine was.
+
+*An agent.* Its key does not control anything, but somebody could pose as this agent.
+Revoke it, and replace the credentials for targets in the tests that this agent has got.
+
+*A leader.* Its key controls all agents, and with that for its API (_server.key_), somebody
+can pose as this leader daemon.
+
+. Revoke all certificates of the leader. A daemon has two, and the one for its API can have
+  another name: *netanvil-cli certs list* shows both where the CA is. Install the list on the
+  machine of the next leader, which needs another address if it is a daemon. Start that one,
+  and it gives the list to the agents. They end whatever somebody still runs with a revoked
+  certificate.
+. Tell all users of the daemon the new address, and that they must neither log in nor send a
+  test at the old one any more, even if it answers as before. They do not get the list, so
+  whoever has the old key could answer there until its certificate ends, which can take 90
+  days, and would get their tests with the credentials in them. *revoke* shows that day. Do
+  not give a leader the old address before that. *netanvil-cli logout* _LEADER_ deletes what
+  the machine of a user remembers of the old one.
+. Look at each agent with *GET /agents*, or at what *netanvil-cli leader* says before a
+  test. Install the list by hand on every agent that does not have the new one.
+. If somebody has used an agent in the name of the leader since then, and nobody knows that
+  test, set up this agent again as well, because the test can have had a plugin. The log of
+  the agent has a line for each test.
+. Before the next leader daemon gets the list of users of the old one, look with
+  *netanvil-cli users list* who is in it and what was changed when. Do not take over the
+  CA for users, or replace it with *netanvil-cli users reset-ca*.
+. Replace the credentials for targets in the tests that are stored there.
+
+*The machine with the CA.* Its key can make certificates for everybody, so no list helps.
+Stop all agents, make a new CA and new certificates for all machines, and replace _ca.crt_
+everywhere before they start again.
+
+*The computer of a user.* Remove the SSH key with *netanvil-cli users set*, see
+*netanvil-cli-users*(1). That also ends every login with this key.
+
+If a CA is only lost, everything goes on, but nothing can be renewed or revoked any more, so
+do not wait until a certificate ends. Make a new CA, put its certificate and that of the old
+one into one file, and *install* this file with the list of the new CA on every machine. Then
+*renew* all certificates, let the new CA sign them, and at last *install* the _ca.crt_ of the
+new CA alone.
+
+The users of a leader daemon recognize it by its CA. If that is another one than before, each
+of them needs the new fingerprint, which *list* shows, for the next login:
+
+	netanvil-cli login leader1.example.com --ca-fingerprint sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 
 # AN AGENT BESIDE A LEADER
 
@@ -294,12 +342,14 @@ key that is not its own, and names the file. Its own keys are the one that it us
 with the names _agent.key_, _agent.new.key_ and _agent.key.old_.
 
 It looks for others in the directory of its own files, in that of _NETANVIL_CERTS_, in
-_~/.config/netanvil_, in _/etc/netanvil_ and in all directories below these, each time that
-it gets a plugin. It knows keys in PEM format by their content, and files of PKCS #12 by
-their names, which end with _.p12_ or _.pfx_. If there are more than 1000 files in all these
-directories, it runs no plugins either, so do not put the files of the agent straight into a
-home directory. *It does not find keys in other places or formats.* Those are up to you.
-Tests without a plugin run all the same.
+_~/.config/netanvil_, in _/etc/netanvil_, in _~/.config/netanvil-logins_, where a login puts
+its key, and in all directories below these, each time that it gets a plugin. It also looks
+for the CA for the users of a leader daemon in _/opt/netanvil-rs/results_. It knows keys in
+PEM format by their content, and files of PKCS #12 by their names, which end with _.p12_ or
+_.pfx_. If there are more than 1000 files in all these directories, it runs no plugins
+either, so do not put the files of the agent straight into a home directory. *It does not
+find keys in other places or formats.* Those are up to you. Tests without a plugin run all
+the same.
 
 If both have to be on one machine, let the agent run as another user than the leader, with a
 directory of its own, and keep that of the leader closed for it:
@@ -328,7 +378,8 @@ _ca.crt_
 _agent.key_, _agent.crt_
 	Key and certificate of the agent on this machine. If there are other CAs
 	between one in _ca.crt_ and this certificate, those of the CAs come after it in
-	the same file. There can be at most 3 other certificates in it.
+	the same file. There can be at most 3 other certificates in it. The one in
+	_ca.crt_ is not needed there, nor is an older one of a CA that has been renewed.
 
 _server.key_, _server.crt_
 	The same for the APIs of a leader and of tests, and for the metrics of a
@@ -337,11 +388,11 @@ _server.key_, _server.crt_
 _leader.key_, _leader.crt_
 	The same for the leader, which shows it to agents.
 
-_operator.key_, _operator.crt_, _submitter.key_, _submitter.crt_, _viewer.key_, _viewer.crt_, _signal.key_, _signal.crt_, _metrics.key_, _metrics.crt_
+_operator.key_, _operator.crt_, _viewer.key_, _viewer.crt_, _signal.key_, _signal.crt_, _metrics.key_, _metrics.crt_
 	The same for people and programs that use these services, for example with
 	*curl*(1).
 
-_agent.csr_, _server.csr_, _leader.csr_, _operator.csr_, _submitter.csr_, _viewer.csr_, _signal.csr_, _metrics.csr_
+_agent.csr_, _server.csr_, _leader.csr_, _operator.csr_, _viewer.csr_, _signal.csr_, _metrics.csr_
 	Requests made with *request*. They are not secret, and not needed any more
 	when the certificate is there.
 
@@ -362,6 +413,10 @@ _crl.pem_
 	_ca.crt_ has signed itself. Lists of CAs further below, and lists that are only
 	for some of the certificates of a CA, have to be on each machine.
 
+	A list of such a CA that comes from a leader may have 128 KiB, and it is only
+	taken if the lists of all these CAs fit into 512 KiB, with those that you have
+	added. If they need more, add all of them on each machine yourself.
+
 _ca/_
 	The CA itself, on one machine only: its key _ca.key_, its certificate, its
 	list, and in _issued_ a copy of each certificate that it has signed. Keep a
@@ -379,8 +434,8 @@ _certs.lock_
 
 _.netanvil-new-\*_
 	What is not finished yet. It can be left over if a command was killed: here,
-	beside this directory, or beside a request. Delete it, as it can contain the
-	key of a CA.
+	beside this directory, or beside a request. It can contain the key of a CA. The
+	next command that writes something there deletes it.
 
 New files belong to the user who runs the command, so do this as the user of the
 service or the client. A service does not start if others can read its key, or change
@@ -426,7 +481,8 @@ _certificate required_
 _unknown ca_
 	Another CA has signed the certificate of the client than the one in _ca.crt_ of
 	the service. On both machines, *list* shows the fingerprint of that, and which
-	certificates it has not signed.
+	certificates it has not signed. A leader daemon only accepts what it has signed
+	itself, so log in there with *netanvil-cli-login*(1).
 
 _certificate expired_
 	By the clock of the service, the certificate of the client has ended, or its
@@ -510,30 +566,30 @@ On a machine with *netanvil-cli-leader-server*(1), for its agents and for its AP
 
 	netanvil-cli certs request --as server leader1.example.com 10.0.0.1
 
-For somebody who uses this API, on the machine of that person:
+For Prometheus, which reads the metrics of the agents, on its machine:
 
-	netanvil-cli certs request --as submitter
+	netanvil-cli certs request --as metrics
 
 Copy the requests to the machine with the CA, and sign them there:
 
-	netanvil-cli certs sign agent1.csr --as agent --name agent1
+	netanvil-cli certs sign agent1-agent.csr --as agent --name agent1
 
-	netanvil-cli certs sign leader1.csr --as leader --name leader1
+	netanvil-cli certs sign leader1-leader.csr --as leader --name leader1
 
-	netanvil-cli certs sign leader1-api.csr --as server --name leader1
+	netanvil-cli certs sign leader1-server.csr --as server --name leader1
 
-	netanvil-cli certs sign ann.csr --as submitter --name ann
+	netanvil-cli certs sign prometheus-metrics.csr --as metrics --name prometheus
 
 Copy each certificate back to the machine with its key, together with _ca.crt_ and
 _crl.pem_, and put them in their places. That of the agent:
 
-	netanvil-cli certs install agent1.crt ca.crt crl.pem
+	netanvil-cli certs install agent1-agent.crt ca.crt crl.pem
 
 Both that of the leader and that of its API:
 
-	netanvil-cli certs install leader1.crt ca.crt crl.pem
+	netanvil-cli certs install leader1-leader.crt ca.crt crl.pem
 
-	netanvil-cli certs install leader1-api.crt
+	netanvil-cli certs install leader1-server.crt
 
 Then the services find what they need:
 
@@ -543,7 +599,7 @@ Then the services find what they need:
 
 A certificate for a leader that is only needed today:
 
-	netanvil-cli certs sign bob.csr --as leader --name bob --for 12h
+	netanvil-cli certs sign bob-leader.csr --as leader --name bob --for 12h
 
 Three weeks before the certificate of an agent ends, on this agent:
 
@@ -560,4 +616,5 @@ Go on with a CA that has signed certificates for agents before:
 # SEE ALSO
 
 *netanvil-cli*(1), *netanvil-cli-agent*(1), *netanvil-cli-leader*(1),
-*netanvil-cli-leader-server*(1), *netanvil-cli-test*(1)
+*netanvil-cli-leader-server*(1), *netanvil-cli-login*(1), *netanvil-cli-test*(1),
+*netanvil-cli-users*(1)

@@ -34,13 +34,25 @@ workload) where an external scheduler or UI drives test execution.
 *--results-dir* _DIR_
 	Directory where tests and their results are stored, each as one JSON
 	file, which only the user who runs the daemon can read, as tests can
-	contain credentials. After a restart, the daemon runs the tests that were still queued
-	and marks one that was running as failed. The files _leader-id_, _unwanted_,
-	_last-uses_ and _complete-since_ let it recognize and end its earlier tests on the
-	agents, so two daemons must not share a directory. If a test cannot be stored, for
-	example because the disk is full, it is not accepted or not started. The result of
-	one that was already running is only kept until the daemon ends, and _not_stored_
-	in the answers of the API says why. Default: _/opt/netanvil-rs/results_.
+	contain credentials. The list of users and the CA for their certificates are there
+	as well, see *netanvil-cli-users*(1), so a directory that others can change is refused.
+	In a volume of a container, name one that does not exist yet, such as _/results/netanvil_.
+	Kubernetes lets the group change it at the next start of a pod, unless that has
+	_fsGroupChangePolicy: OnRootMismatch_.
+	After a restart, the daemon runs the tests that
+	were still queued and marks one that was running as failed. The files _leader-id_,
+	_unwanted_, _last-uses_ and _complete-since_ let it recognize and end its earlier tests
+	on the agents. If a test cannot be stored,
+	for example because the disk is full, it is not accepted or not started. The result of
+	one that was already running is only kept until the daemon ends, and _not_stored_ in
+	the answers of the API says why. Default: _/opt/netanvil-rs/results_.
+
+	Each daemon needs a directory of its own, as two of them would both run the tests that
+	wait there. So a second one does not start, and names the process that has the directory
+	already. This is what _daemon.lock_ is for. The file stays when the daemon has ended, but
+	then it does not count any more, even if the process was killed. On a network file
+	system, that can take a minute or two after a machine has crashed. If its server never
+	notices that the machine is gone for good, delete the file.
 
 *--max-results* _N_
 	How many tests are kept after their end, with their results. That includes
@@ -50,9 +62,14 @@ workload) where an external scheduler or UI drives test execution.
 	belong to nobody, because older releases have stored them, count as those of
 	one more person. Default: _100_.
 
+*--users* _FILE_
+	The list of those who can log in, if it is somewhere else, for example in a volume of
+	Kubernetes. The daemon does not start without a list. Default: _users.json_ in
+	*--results-dir*.
+
 *--audit-log* _FILE_
-	File to which the daemon adds a line for each change that a client makes, and
-	for clients that it refuses, see *AUDIT LOG*. Default: _audit.jsonl_ in
+	File to which the daemon adds a line for each login, for each change that a client
+	makes, and for clients that it refuses, see *AUDIT LOG*. Default: _audit.jsonl_ in
 	*--results-dir*.
 
 *--artifact-dir* _DIR_
@@ -80,28 +97,21 @@ by default. The running test then counts as failed, and its result is lost. Make
 at least 16 seconds longer than the longest drain timeout of your tests, and with
 plugins by their time to load and three calls as well.
 
-# CERTIFICATES
+# USERS
 
-All connections use certificates (mTLS), those to the agents as well as those to the
-API. *netanvil-cli-certs*(1) makes them. The daemon needs two and does not start
-without them:
-
-- _leader.crt_ with the key _leader.key_, to use the agents. Each of them needs one
-  that is signed by the CA in _ca.crt_ and valid for its address in *--workers*.
-- _server.crt_ with the key _server.key_ for the API and the metrics.
-
-A client of the API needs a certificate of the CA in _ca.crt_ as well. What it can do
-depends on what this says:
+Whoever uses the API has to be in the list of users, which *netanvil-cli-users*(1) changes on
+this machine, and to log in with *netanvil-cli-login*(1). Then there is a certificate from the
+daemon for a short time. No other certificate is accepted, also not one from the CA of the
+agents. What users can do depends on their role in the list:
 
 - An _operator_ can do everything. That includes plugins, any load on all agents, and
   the tests of others.
-- A _submitter_ can submit tests without a plugin, and change and stop those that
-  were submitted with the same name. That also means any load on all agents.
+- A _submitter_ can submit tests without a plugin, and change and stop the own ones.
+  That also means any load on all agents.
 - A _viewer_ can see all tests and results, but change nothing.
-- With one for a _signal_, a program can use *PUT /tests/{id}/signal*, and nothing
+- As a _signal_, a program can use *PUT /tests/{id}/signal*, and nothing else.
+- With _metrics_, a program can read _/metrics/prometheus_ and _/health_, and nothing
   else.
-- With one for _metrics_, a program can read _/metrics/prometheus_ and _/health_, and
-  nothing else.
 
 What a test sends is only shown to operators and to the one who has submitted it. In
 place of values of headers, bodies, payloads, the code of a plugin and what a URL asks
@@ -109,16 +119,35 @@ for after a _?_, all others see _[hidden]_. The same goes for the _first_errors_
 and every error of a test with a plugin, which can quote what is sent or its code.
 Everybody who can see tests sees the path of a URL, so no secret belongs there.
 
-Everybody else is refused, also with a certificate of the same CA.
+The daemon reads the list again every 10 seconds, and twice for each new test, before and
+after it is stored. Whoever is not in it any more, has another role, or has logged in with an
+SSH key that was removed, is refused from then on, also on a connection that is already open.
+Tests that were accepted before go on, whoever has submitted them. If the list is damaged,
+everybody is refused with the status 503, and the log says why.
+
+To log in, somebody needs no certificate and can say one thing: who he or she is, and how that
+can be verified. At most 100 logins can wait for something else, 4 of them from one address,
+and none for longer than 15 minutes.
+
+# CERTIFICATES
+
+All connections use certificates (mTLS), those to the agents as well as those to the
+API. *netanvil-cli-certs*(1) makes them for services. The daemon needs two and does not start
+without them:
+
+- _leader.crt_ with the key _leader.key_, to use the agents. Each of them needs one
+  that is signed by the CA in _ca.crt_ and valid for its address in *--workers*.
+- _server.crt_ with the key _server.key_ for the API and the metrics. Whoever logs in
+  recognizes the leader by the CA that has signed it.
 
 The daemon reads its files again every 10 seconds, also during a test, so a new
 certificate, CA or list of revoked certificates (_crl.pem_) needs no restart. Each
-request is checked against the present ones, and so is each agent. The daemon warns when
-it is time for the next certificate, also about those of the agents of a test, see
-*RENEWAL* in *netanvil-cli-certs*(1). A test that would take longer than one of these
-certificates is valid fails when its turn comes, and names the command that helps, unless
-no certificate could last that long. The answer to *POST /tests* already has this in
-_warnings_.
+request is checked against the present ones, and so is each agent. Both certificates end
+after 90 days. The daemon warns when it is time for the next one, also about those of the
+agents of a test, see *RENEWAL* in *netanvil-cli-certs*(1). A test that would take longer
+than one of these certificates is valid fails when its turn comes, and names the command
+that helps, unless no certificate could last that long. The answer to *POST /tests* already
+has this in _warnings_.
 
 Every 60 seconds, also between tests, the daemon looks at all of its agents. One with an
 older list of revoked certificates gets that of the daemon. Each agent also tells about the
@@ -139,7 +168,8 @@ same certificate look like that, too.
 	list of revoked certificates is then _crl.pem_ beside the file of the CA.
 
 *--api-tls-ca* _PATH_, *--api-tls-cert* _PATH_, *--api-tls-key* _PATH_
-	The same for the API and the metrics.
+	The same for the API and the metrics. The CA is that of the certificate, for those who
+	log in. It does not let anybody in.
 
 *--allowed-host* _NAMES_
 	Comma-separated list of host names. Web pages from these hosts may use the
@@ -148,7 +178,12 @@ same certificate look like that, too.
 
 A proxy in front of the API has to pass on the connections as they are. If it ends
 TLS itself, the API only sees the certificate of the proxy, so all its users can do
-the same.
+the same. Nobody can log in through such a proxy, as what the SSH key signs belongs to
+one connection.
+
+If a proxy or a tunnel runs on this machine, everybody who comes through it has a loopback
+address, for which the daemon has no limit. So let the proxy limit how many connections one
+address can have and open. Otherwise a single stranger can keep all others from logging in.
 
 # AUDIT LOG
 
@@ -159,10 +194,14 @@ without the file the daemon does not start. If it cannot be written to later, th
 says so.
 
 A line has the _time_ in UTC, _name_, _kind_ and _serial_ number of the certificate
-that the client has shown, its _address_, the _permission_ that it needed, _method_
-and _path_ of the request, the ID of the _test_, the name of the _signal_ if it is one,
-and the _status_ of the answer with its _error_. *netanvil-cli certs list* shows the
-same serial numbers.
+that the client has shown, the ID of the _user_, its _address_, the _permission_ that it
+needed, _method_ and _path_ of the request, the ID of the _test_, the name of the _signal_
+if it is one, and the _status_ of the answer with its _error_. *netanvil-cli users list*
+shows the same IDs.
+
+Each login has a line as well. Its _proof_ says with which SSH key that was. If the line
+cannot be written, nobody gets a certificate. If a login is refused, the reason is only
+there, and not in the answer.
 
 There are also lines for clients that are refused, with the status 403. Somebody who
 does not even get a connection, because a certificate has ended or comes from another
@@ -175,12 +214,14 @@ is at most one line per minute: for the first one at once, and for the last one 
 end of the minute, so it can come after others with a later _time_. _left\_out_ says how
 many there were in between. A signal with another name or for another test is not the
 same. If one certificate has more than 100 different ones within a minute, each further
-signal has a line, and all further refusals share one. The lines that still wait for the
-end of a minute are written when the daemon is stopped, and are lost if it is killed.
+signal has a line, and all further refusals share one. Refused logins from one network
+always count as the same, as everybody can send one. The lines that still wait for the end
+of a minute are written when the daemon is stopped, and are lost if it is killed.
 
-The file grows with each change. It can be moved away at any time: the daemon then
-begins a new one. In addition, *GET /tests/{id}* says who has submitted and stopped a
-test, and shows the first 100 changes, at most 20 of them signals.
+The file grows with each change and with each login. A user can log in as often as he or
+she wants, because many jobs can share one entry in the list. The file can be moved away at
+any time: the daemon then begins a new one. In addition, *GET /tests/{id}* says who has
+submitted and stopped a test, and shows the first 100 changes, at most 20 of them signals.
 
 # METRICS OPTIONS
 
@@ -188,7 +229,8 @@ test, and shows the first 100 changes, at most 20 of them signals.
 	Another port for Prometheus, on all interfaces. Exposes the same aggregated
 	metrics as one-shot mode, so Prometheus scrape configuration is
 	identical regardless of which leader variant is running. Clients need a
-	certificate here as well, for example one for _metrics_. Omit to disable.
+	certificate here as well, for example one for _metrics_, and get it by logging in
+	at *--listen*. Omit to disable.
 
 # HEALTH OPTIONS
 
@@ -197,10 +239,14 @@ test, and shows the first 100 changes, at most 20 of them signals.
 	Everybody who can reach it can ask with *GET /health*, over plain HTTP,
 	whether a restart would help, and nothing else. Omit to disable.
 
-	The status is always 200: if the daemon hangs, there is no answer, and a
-	restart would not help against anything else, such as agents that cannot be
-	reached. The address has to be complete: _0.0.0.0:8081_ stands for all
-	interfaces. For the settings of a probe, see *netanvil-cli-agent*(1).
+	The status is 200 if the daemon works. It is 503 if an error in the program
+	keeps it from looking at its certificates or its list of users: until it is
+	started again, it refuses everybody then, or starts no test. If Kubernetes
+	does that, a running test ends, as whenever the daemon is stopped. If the
+	daemon hangs, there is no answer. A restart would not help against anything
+	else, such as agents that cannot be reached, or a disk that does not answer.
+	The address has to be complete: _0.0.0.0:8081_ stands for all interfaces.
+	For the settings of a probe, see *netanvil-cli-agent*(1).
 
 # EXTERNAL METRICS
 
@@ -220,15 +266,16 @@ The daemon has a REST-style API on *--listen*:
   _targets_, _duration_ and _rate_. Everything that *netanvil-cli-leader*(1) can
   do has a field. Unknown fields are errors, as are options that have no effect on
   the test. See *FIELDS OF A TEST*. The answer has the test, and _warnings_ if it would
-  fail with the certificates of now.
+  fail now, because of an agent that the daemon could not use when it looked last, or of a
+  certificate that ends too early.
 - *GET /tests* -- list all tests. The _status_ is _queued_, _running_,
   _completed_, _failed_ or _cancelled_. _completed_ means that every agent ran
   the test to its end.
 - *GET /tests/{id}* -- fetch the status and metrics of a specific test. For a
   test that failed, _error_ says why, for example which agent rejected it.
   _submitted_by_ says whose test it is, _stopped_by_ who has cancelled it, and
-  _changes_ what was done to it while it ran, each with the name and the serial number
-  of a certificate. _plugin_sha256_ says which plugin it has.
+  _changes_ what was done to it while it ran, each with the name and the ID of a user and
+  the serial number of the certificate. _plugin_sha256_ says which plugin it has.
 - *DELETE /tests/{id}* -- cancel a queued test or abort a running one, which then
   waits for its requests in flight. A second one ends that wait. Agents that do
   not confirm it within 4 seconds count as lost. The _action_ in the answer is
@@ -313,6 +360,10 @@ the defaults of the options.
 |  _event_log_, _control_trace_, _health_sample_rate_
 :  *--event-log-dir*, *--control-trace*, *--health-sample-rate*
 
+_plugin_ is an object with the file of the plugin in Base64 as _source_ and its
+_plugin_type_, for example _"Lua"_. _docs/plugins.md_ in the source of the program has a
+complete test with one.
+
 _max_requests_ is the exact number of requests of all agents together. Only if an
 agent is lost there can be more, because the others replace what it did not
 report. The other limits for the whole test are checked whenever the agents have
@@ -344,11 +395,16 @@ With a port of its own for Prometheus:
 
 	netanvil-cli leader-server --workers agent1:9090,agent2:9090 --certs /etc/netanvil --results-dir /var/lib/netanvil/results --max-results 500 --metrics-port 9500
 
-Submit a test via curl, with the certificate of a submitter:
+Before the first start, somebody has to be able to log in:
 
-	curl --cacert ca.crt --cert submitter.crt --key submitter.key -X POST https://leader:8080/tests -H 'Content-Type: application/json' -d '{"targets": ["http://target:8080/"], "duration": "5m", "rate": {"type": "Static", "rps": 1000}, "criteria": ["latency-p99 < 200"]}'
+	netanvil-cli users add ann --as operator --ssh-key ann.pub --results-dir /var/lib/netanvil/results
+
+Submit a test via curl, in the directory with the certificate of a login:
+
+	curl --cacert ca.crt --cert client.crt --key client.key -X POST https://leader:8080/tests -H 'Content-Type: application/json' -d '{"targets": ["http://target:8080/"], "duration": "5m", "rate": {"type": "Static", "rps": 1000}, "criteria": ["latency-p99 < 200"]}'
 
 # SEE ALSO
 
-*netanvil-cli*(1), *netanvil-cli-leader*(1), *netanvil-cli-agent*(1),
-*netanvil-cli-certs*(1), *netanvil-rate-control*(7), *netanvil-protocols*(7)
+*netanvil-cli*(1), *netanvil-cli-users*(1), *netanvil-cli-login*(1),
+*netanvil-cli-leader*(1), *netanvil-cli-agent*(1), *netanvil-cli-certs*(1),
+*netanvil-rate-control*(7), *netanvil-protocols*(7)

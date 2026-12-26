@@ -42,8 +42,9 @@ use crate::tests_by_id::TestsById;
 /// Nobody has to wait long for the state of the tests: files are read and written without
 /// holding it, as those of large tests take a while. So whoever calls a method that does
 /// that waits itself. In a service, that must not be the thread that answers others:
-/// [`enqueue`](Self::enqueue), [`cancel`](Self::cancel), [`get_entry`](Self::get_entry),
-/// [`get_result`](Self::get_result) and [`get_finished`](Self::get_finished).
+/// [`enqueue`](Self::enqueue), [`store_new`](Self::store_new), [`cancel`](Self::cancel),
+/// [`get_entry`](Self::get_entry), [`get_result`](Self::get_result) and
+/// [`get_finished`](Self::get_finished).
 #[derive(Clone)]
 pub struct TestQueue {
     inner: Arc<Mutex<QueueInner>>,
@@ -79,12 +80,12 @@ struct Arriving {
 }
 
 /// An ID that no other test gets while this is there.
-struct Reserved<'a> {
-    queue: &'a TestQueue,
+struct Reserved {
+    queue: TestQueue,
     id: TestId,
 }
 
-impl Drop for Reserved<'_> {
+impl Drop for Reserved {
     fn drop(&mut self) {
         self.queue.lock().arriving.remove(&self.id);
     }
@@ -112,6 +113,45 @@ impl QueueEntry {
             result,
             number: self.number,
             ended: None,
+        }
+    }
+}
+
+/// A test that is stored, but not in the queue yet. It does not run, and nobody else sees it.
+/// If this is dropped, it is forgotten, which takes a while if it is large.
+pub struct StoredTest {
+    /// Until it is in the queue.
+    entry: Option<QueueEntry>,
+    files: Files,
+    /// Goes after the file.
+    reserved: Reserved,
+}
+
+impl StoredTest {
+    /// Let it run after those that were stored before it.
+    pub fn enqueue(mut self) -> TestId {
+        let entry = self.entry.take().expect("only this takes it");
+        let queue = &self.reserved.queue;
+        let mut inner = queue.lock();
+        inner
+            .store
+            .has_written_new(entry.info.clone(), entry.number);
+        queue.push(&mut inner, entry)
+    }
+}
+
+impl Drop for StoredTest {
+    fn drop(&mut self) {
+        if self.entry.is_none() {
+            return;
+        }
+        let id = &self.reserved.id;
+        if let Err(e) = self.files.take_back(id) {
+            tracing::error!(
+                test_id = %id,
+                "a test was not accepted, but its file cannot be removed. As long as that is \
+                 there, the test runs when the leader is started again: {e}"
+            );
         }
     }
 }
@@ -325,6 +365,11 @@ impl TestQueue {
     /// without queueing anything when they may not do that, or when the test is not
     /// valid or cannot be stored.
     pub fn enqueue(&self, config: TestConfig, by: &Caller) -> Result<TestId, EnqueueError> {
+        Ok(self.store_new(config, by)?.enqueue())
+    }
+
+    /// The first half of that, for whoever has something else to do before the test may run.
+    pub fn store_new(&self, config: TestConfig, by: &Caller) -> Result<StoredTest, EnqueueError> {
         by.require(Permission::SubmitTest)?;
         if config.plugin.is_some() {
             by.require(Permission::SubmitPlugin)?;
@@ -342,7 +387,7 @@ impl TestQueue {
         let files = {
             let mut inner = self.lock();
             inner.check_room(by.who(), bytes)?;
-            // While it is written, others must not take the same room.
+            // Until it is in the queue, others must not take the same room.
             let of = by.who().clone();
             let id = reserved.id.clone();
             inner.arriving.insert(id, Some(Arriving { of, bytes }));
@@ -350,9 +395,11 @@ impl TestQueue {
         };
         // First, so that a test which the client knows of is never forgotten.
         files.write_json(&stored.info.id, &json)?;
-        let mut inner = self.lock();
-        inner.store.has_written(&stored);
-        Ok(self.push(&mut inner, entry))
+        Ok(StoredTest {
+            entry: Some(entry),
+            files,
+            reserved,
+        })
     }
 
     /// Enqueue a test of the user of this process, which is not stored and belongs to
@@ -369,7 +416,7 @@ impl TestQueue {
     }
 
     /// A test with an ID and a number that no other one has.
-    fn new_entry(&self, config: TestConfig) -> (QueueEntry, Reserved<'_>) {
+    fn new_entry(&self, config: TestConfig) -> (QueueEntry, Reserved) {
         self.new_entry_with(config, TestId::generate)
     }
 
@@ -377,7 +424,7 @@ impl TestQueue {
         &self,
         config: TestConfig,
         generate: impl FnMut() -> TestId,
-    ) -> (QueueEntry, Reserved<'_>) {
+    ) -> (QueueEntry, Reserved) {
         let summary = config.summary();
         let mut inner = self.lock();
         let id = std::iter::repeat_with(generate)
@@ -393,7 +440,8 @@ impl TestQueue {
             bytes: None,
             number,
         };
-        (entry, Reserved { queue: self, id })
+        let queue = self.clone();
+        (entry, Reserved { queue, id })
     }
 
     fn push(&self, inner: &mut QueueInner, entry: QueueEntry) -> TestId {
@@ -977,7 +1025,15 @@ impl QueueInner {
             return Ok(());
         };
         by.require(info.needs(by.who())).map_err(|refused| {
+            let by = by.who();
             let whose = match &info.submitted_by {
+                // Maybe before there was a list of users.
+                Some(who) if who.name == by.name && !who.is(by) => {
+                    format!(
+                        "an earlier user called {} has submitted this test",
+                        who.name
+                    )
+                }
                 Some(who) => format!("{} has submitted this test", who.name),
                 None => "this test belongs to nobody".into(),
             };
@@ -1547,6 +1603,10 @@ mod tests {
             assert!(!has_room);
         };
         assert!(files.before_write.set(Box::new(has_room)).is_ok());
+        // So does one that is stored, but not in the queue yet.
+        let stored = queue.store_new(config(), &ann).unwrap();
+        assert!(queue.store_new(config(), &ann).is_err());
+        drop(stored);
         queue.enqueue(config(), &ann).unwrap();
         assert!(queue.enqueue(config(), &ann).is_err());
     }

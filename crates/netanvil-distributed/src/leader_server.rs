@@ -9,8 +9,11 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::http::header;
 use axum::response::IntoResponse;
-use netanvil_proto::{prometheus, LiveView};
-use netanvil_serve::{route, ClientTls, Kind, OwnCertificate, Permission, Routes, Service};
+use netanvil_proto::prometheus::{self, KnownAgent};
+use netanvil_proto::LiveView;
+use netanvil_serve::{
+    route, unix_seconds, ClientTls, Kind, OwnCertificate, Permission, Routes, Service,
+};
 
 use crate::agents::AgentStatus;
 
@@ -38,16 +41,19 @@ impl LeaderMetricsState {
         &self.agents
     }
 
-    /// What would keep a test that takes so long from being started now: its certificate
-    /// has to last for each agent, and that of this leader too. Nothing is known about an
-    /// agent that has not answered yet.
-    pub(crate) fn too_short(&self, time: Duration) -> Vec<String> {
+    /// What would keep a test that takes so long from being started now: this leader has to be
+    /// able to use each agent, and the certificate of each has to last, as does its own.
+    /// Nothing is known about an agent before the first look at it.
+    pub(crate) fn obstacles(&self, time: Duration) -> Vec<String> {
         let own = self.tls.lasts(time).err();
         let own = own.map(|why| format!("this leader: {why}"));
         let agents = self.agents.lock().unwrap();
         let of_agents = agents.iter().filter_map(|agent| {
-            let certificate = agent.certificate.as_ref()?;
-            let why = self.tls.server_lasts(&certificate.der, time).err()?;
+            let is_too_short = || {
+                let certificate = agent.certificate.as_ref()?;
+                self.tls.server_lasts(&certificate.der, time).err()
+            };
+            let why = agent.error.clone().or_else(is_too_short)?;
             Some(format!("{}: {why}", agent.addr))
         });
         own.into_iter().chain(of_agents).collect()
@@ -76,7 +82,13 @@ impl LeaderMetricsState {
         let agents = self.agents.lock().unwrap();
         // It has only a name of its own if it has answered.
         let known = agents.iter().filter(|agent| agent.last_seen.is_some());
-        test + &prometheus::write_uses(known.map(|agent| (&*agent.id.0, agent.unknown_uses)))
+        let until = |agent: &AgentStatus| Some(unix_seconds(agent.certificate.as_ref()?.until));
+        let known = known.map(|agent| KnownAgent {
+            id: &agent.id.0,
+            certificate_until: until(agent),
+            unknown_uses: agent.unknown_uses,
+        });
+        test + &prometheus::write_agents(&known.collect::<Vec<_>>())
     }
 }
 
@@ -131,6 +143,8 @@ mod tests {
     use netanvil_proto::live::Window;
     use netanvil_types::NodeId;
 
+    use crate::AgentCertificate;
+
     fn state() -> LeaderMetricsState {
         LeaderMetricsState::new(testing::client(Kind::Leader, Kind::Agent))
     }
@@ -153,18 +167,40 @@ mod tests {
     }
 
     #[test]
-    fn prometheus_learns_who_else_uses_an_agent() {
+    fn a_test_would_fail_with_an_agent_that_cannot_be_used() {
+        let state = state();
+        let refuses = AgentStatus {
+            error: Some("your certificate has been revoked".into()),
+            ..AgentStatus::unknown("a:1")
+        };
+        *state.agents().lock().unwrap() = vec![refuses, AgentStatus::unknown("b:1")];
+        let obstacles = state.obstacles(Duration::from_secs(60));
+        assert_eq!(obstacles, ["a:1: your certificate has been revoked"]);
+    }
+
+    /// There has not been a test yet, but the leader looks at its agents all the time.
+    #[test]
+    fn prometheus_has_what_is_known_about_the_agents() {
         let state = state();
         let known = AgentStatus {
             id: NodeId("agent-1".into()),
+            certificate: Some(AgentCertificate {
+                name: None,
+                until: UNIX_EPOCH + Duration::from_secs(2_000_000_000),
+                der: Vec::new(),
+            }),
             last_seen: Some(UNIX_EPOCH),
             unknown_uses: 2,
             ..AgentStatus::unknown("a:1")
         };
         *state.agents().lock().unwrap() = vec![known, AgentStatus::unknown("b:1")];
         let body = state.exposition();
-        let line = "netanvil_node_unknown_uses_total{node_id=\"agent-1\"} 2";
-        assert!(body.lines().any(|l| l == line), "{body}");
+        for line in [
+            "netanvil_node_certificate_end_timestamp_seconds{node_id=\"agent-1\"} 2000000000",
+            "netanvil_node_unknown_uses_total{node_id=\"agent-1\"} 2",
+        ] {
+            assert!(body.lines().any(|l| l == line), "{line} not in {body}");
+        }
         // It has not said its name yet.
         assert!(!body.contains("b:1"), "{body}");
     }

@@ -261,21 +261,37 @@ impl HeaderValues {
 /// Distributions of the tracked response headers, by header.
 pub type HeaderCounts = BTreeMap<String, HeaderValues>;
 
-/// Add the counts of `source` to `target`.
+/// How much memory the listed values of all headers of a node can take. The target chooses
+/// them, and they are in each report and result.
+pub const MAX_HEADER_VALUE_BYTES: usize = 256 * 1024;
+
+/// About how much of [`MAX_HEADER_VALUE_BYTES`] this value of a header takes.
+pub fn header_value_bytes(value: &str) -> usize {
+    // With its count.
+    value.len() + 32
+}
+
+/// Add the counts of `source` to `target`. Values for which there is no room in `target`
+/// are counted, but not listed.
 pub fn merge_header_counts(target: &mut HeaderCounts, source: &HeaderCounts) {
+    let known = target.values().flat_map(|known| known.values.keys());
+    let taken: usize = known.map(|value| header_value_bytes(value)).sum();
+    let mut room = MAX_HEADER_VALUE_BYTES.saturating_sub(taken);
     for (header, more) in source {
         if !target.contains_key(header) {
-            target.insert(header.clone(), more.clone());
-            continue;
+            target.insert(header.clone(), HeaderValues::default());
         }
-        let known = target.get_mut(header).expect("just checked");
+        let known = target.get_mut(header).expect("just inserted");
         known.other += more.other;
         for (value, count) in &more.values {
+            let needed = header_value_bytes(value);
             match known.values.get_mut(value) {
                 Some(sum) => *sum += count,
-                None => {
+                None if needed <= room => {
+                    room -= needed;
                     known.values.insert(value.clone(), *count);
                 }
+                None => known.other += count,
             }
         }
     }

@@ -46,7 +46,10 @@ pub use config::{
 pub use controller::{
     ControllerInfo, ControllerMetric, ControllerType, ControllerView, HoldCommand, HoldState,
 };
-pub use counts::{Counts, FastOpenCounts, HeaderCounts, HeaderValues, SignalValues};
+pub use counts::{
+    header_value_bytes, merge_header_counts, Counts, FastOpenCounts, HeaderCounts, HeaderValues,
+    SignalValues, MAX_HEADER_VALUE_BYTES,
+};
 pub use criteria::{Criterion, Judgement, Measured, Verdict};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};

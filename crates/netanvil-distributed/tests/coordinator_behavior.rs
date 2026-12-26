@@ -1251,6 +1251,48 @@ async fn live_latencies_do_not_have_those_of_the_warmup() {
     }
 }
 
+/// The waits are those of all requests, the service times those of the successful ones.
+#[tokio::test(start_paused = true)]
+async fn the_live_view_has_the_waits_for_connections_of_all_agents() {
+    fn times(window: &mut WindowReport, successful: u64, wait_ns: u64, service_ns: u64) {
+        let service = &mut window.histograms.service_time;
+        service.record_n(service_ns, successful).unwrap();
+        let s = &mut window.saturation;
+        s.connection_wait_mean_ns = wait_ns;
+        s.connection_wait_max_ns = 2 * wait_ns;
+        s.service_time_usual_ns = Some(service_ns);
+        s.service_time_mean_ns = Some(2 * service_ns);
+    }
+    let near = Fake {
+        lies: Some(|w| times(w, w.totals.requests, 0, 10_000_000)),
+        ..agent("a")
+    };
+    // Only one of five requests succeeds.
+    let far = Fake {
+        lies: Some(|w| {
+            times(w, w.totals.requests / 5, 30_000_000, 70_000_000);
+            w.saturation.assessment = SaturationAssessment::WaitedForConnections;
+            w.saturation.client_signals = vec![ClientSignal::TooFewConnections];
+        }),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[near, far]);
+    let seen = run(&cluster, coordinator(&cluster, config(9))).await;
+    let window = seen.progress.iter().filter_map(|view| view.window.as_ref());
+    let s = &window.last().unwrap().saturation;
+    let near = |ms: Option<f64>, expected: f64| {
+        let ms = ms.unwrap();
+        assert!((ms - expected).abs() < 0.1, "{ms}, not {expected}");
+    };
+    near(s.connection_wait_mean_ms, 15.0);
+    near(s.connection_wait_max_ms, 60.0);
+    near(s.service_time_usual_ms, 20.0);
+    near(s.service_time_mean_ms, 40.0);
+    assert!(s.has_too_few_connections());
+    let assessment = s.assessment.unwrap();
+    assert_eq!(assessment, SaturationAssessment::WaitedForConnections);
+}
+
 #[tokio::test(start_paused = true)]
 async fn agents_know_their_place_among_all_workers() {
     let mut agents = [agent("a"), agent("b"), agent("c")];

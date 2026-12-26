@@ -130,6 +130,8 @@ pub struct NodePart {
     pub saturation: SaturationSection,
     /// Those that it completed in this window.
     pub requests: u64,
+    /// Those of them that succeeded.
+    pub successful: u64,
     pub dropped: u64,
     pub workers: u64,
 }
@@ -140,6 +142,7 @@ impl SaturationSection {
         let parts = nodes.iter().map(|node| Part {
             section: &node.saturation,
             requests: node.requests,
+            successful: node.successful,
             dropped: node.dropped,
             workers: Some(node.workers),
         });

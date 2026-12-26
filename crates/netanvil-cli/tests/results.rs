@@ -225,6 +225,66 @@ fn test_and_leader_have_results_of_the_same_form() {
     assert_eq!(test[".first_errors[].message"], "text");
 }
 
+/// Answers each request after 100 ms, any number of them at once.
+fn slow_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                while let Ok(1..) = stream.read(&mut [0; 4096]) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                    if stream.write_all(reply).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Every worker has one connection, and twice as many requests as that can carry.
+#[test]
+fn waits_for_connections_are_shown_with_and_without_a_leader() {
+    let _alone = alone();
+    let test = format!(
+        "--url http://{}/ --duration 2s --cores 1 --max-connections 1",
+        slow_server()
+    );
+    let agents = [start_agent(None), start_agent(None)].join(",");
+    let leader = format!("leader --workers {agents} --rps 40 {test}");
+    for args in [format!("test --rps 20 {test}"), leader.clone()] {
+        let result = run(&format!("{args} --output json")).json();
+        let s = &result["saturation"];
+        let signals = s["client_signals"].as_array().unwrap();
+        assert!(signals.contains(&"TooFewConnections".into()), "{s}");
+        // Requests may also start late if the machine is busy.
+        if signals.len() == 1 {
+            assert_eq!(s["assessment"], "WaitedForConnections", "{s}");
+        }
+        let number = |name: &str| s[name].as_f64().unwrap_or_else(|| panic!("{name}: {s}"));
+        for name in ["service_time_usual_ms", "service_time_mean_ms"] {
+            assert!((95.0..250.0).contains(&number(name)), "{name}: {s}");
+        }
+        let (mean, max) = (
+            number("connection_wait_mean_ms"),
+            number("connection_wait_max_ms"),
+        );
+        assert!(100.0 < mean && mean < max, "{s}");
+        assert!(number("connection_wait_ratio") > 0.5, "{s}");
+    }
+    let report = run(&leader).stdout;
+    for line in [
+        "  Wait for a connection (part of the latency):\n",
+        " usual, ",
+        "WAITS FOR CONNECTIONS — ",
+    ] {
+        assert!(report.contains(line), "{line} is not in {report}");
+    }
+}
+
 /// Without a debugger or the log of the target.
 #[test]
 fn the_first_error_of_a_kind_is_in_the_result_and_once_in_the_log() {

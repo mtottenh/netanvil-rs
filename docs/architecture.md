@@ -448,7 +448,9 @@ as most of them were in the queue, unless the server was silent until the end. T
 report shows how long requests waited, and the usual and the mean service time: the
 usual one is the lowest median of any 100 successive requests or more, so it does not
 change when a server stays slow. A mean that is much higher is a reason to look at
-the server.
+the server. With a leader, both are the means of what its agents say, weighted by their
+successful requests: with the lowest of all, an agent that is far from the server would
+make the server look as if it had been slower at times.
 
 If a few workers drop much more of their requests than the others (more than 1%,
 at least 30 requests, and more than twice as large a part as the median worker), `workers_behind` says how many, and `worst_workers` names up to three

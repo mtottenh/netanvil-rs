@@ -103,10 +103,10 @@ to get the old number, which was the number of CPUs minus 2.
   documented. If requests have to wait because all connections or sockets are in use,
   it is lower than before, and so `--require service-time-pN` can be met by a test that
   used to fail. Do not compare it with that of results from earlier releases then. The
-  latency is the same as before. The wait is in the report and in the `saturation` part
-  of JSON results as `connection_wait_mean_ns`, `connection_wait_max_ns` and
-  `connection_wait_ratio`, in results of a leader as `connection_wait_mean_ms`, and
-  in the metrics for Prometheus. The event log has a new column `connection_wait_us`
+  latency is the same as before. The wait is in the report, in the `saturation` part of
+  JSON results as `connection_wait_mean_ms`, `connection_wait_max_ms` and
+  `connection_wait_ratio`, and in the metrics for Prometheus, with a leader as well as
+  without one. The event log has a new column `connection_wait_us`
   before `total_us`, which still contains it, so read its columns by name. A criterion
   about the service time can still fail because of the queue alone: requests without an
   answer count as slower than all others, also if they were still waiting for a
@@ -120,14 +120,14 @@ to get the old number, which was the number of CPUs minus 2.
   free, which used to be `ClientSaturated`. If there is also something wrong with the
   client or the server, `assessment` names that, and `client_signals` still has the
   waits. For Prometheus, `netanvil_client_saturated` is 0 if there were only waits, and
-  the new gauge `netanvil_too_few_connections` is 1. New in the `saturation` part are
-  `service_time_usual_ns` and `service_time_mean_ns`. If the mean is much higher, look
-  for pauses and slow requests of the server. Errors of the server count as a part of
+  the new gauge `netanvil_too_few_connections` is 1. New in the `saturation` part and the
+  report are `service_time_usual_ms` and `service_time_mean_ms`. If the mean is much
+  higher, look for pauses and slow requests of the server. Errors of the server count as a part of
   the requests that did not fail inside the client, so the server is also blamed if it
   failed many of the few that it got.
 - **Received bytes of HTTP include the status line, headers and framing**, as those sent
   always did. They used to be the bodies alone, and 0 for answers without one. So
-  `total_bytes_received` and `throughput_recv_mbps` are higher than before, by far if
+  `bytes_received` and `throughput_recv_mbps` are higher than before, by far if
   the bodies are small. The same goes for `throughput-recv` in `--require` and in
   limits and setpoints of an adaptive rate. `--max-bytes` ends a test earlier.
   `response_size` in the event log and in plugins is still the size of the body.

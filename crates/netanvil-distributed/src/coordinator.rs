@@ -1620,9 +1620,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             capacity = capacity
                 .filter(|_| info.in_flight_capacity > 0)
                 .map(|sum| sum + info.in_flight_capacity);
+            let window = self.windows.of(&node.id);
             parts.push(NodePart {
                 saturation: SaturationSection::of(info),
-                requests: self.windows.of(&node.id).map_or(0, |w| w.requests),
+                requests: window.map_or(0, |w| w.requests),
+                successful: window.map_or(0, |w| w.histograms.service_time.len()),
                 dropped: info.backpressure_drops,
                 workers: node.workers as u64,
             });

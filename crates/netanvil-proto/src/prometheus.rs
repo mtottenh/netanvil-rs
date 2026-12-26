@@ -260,20 +260,21 @@ impl Writer<'_> {
         );
 
         let s = &window.saturation;
-        let is = |one| {
-            let assessment = s.assessment?;
-            let both = SaturationAssessment::BothSaturated;
-            Some(u8::from(assessment == one || assessment == both))
-        };
+        let is = |what: fn(SaturationAssessment) -> bool| s.assessment.map(what).map(u8::from);
         self.gauge(
             "client_saturated",
             "Whether the client is the bottleneck (0 or 1).",
-            is(SaturationAssessment::ClientSaturated),
+            is(SaturationAssessment::is_client_saturated),
         );
         self.gauge(
             "server_saturated",
             "Whether the target is the bottleneck (0 or 1).",
-            is(SaturationAssessment::ServerSaturated),
+            is(SaturationAssessment::is_server_saturated),
+        );
+        self.gauge(
+            "too_few_connections",
+            "Whether requests waited for connections, or gave up, because of too few connections or a slow target (0 or 1).",
+            s.assessment.map(|_| u8::from(s.has_too_few_connections())),
         );
         self.gauge(
             "workers_behind",
@@ -320,6 +321,31 @@ impl Writer<'_> {
                 "scheduling_delay_max_seconds",
                 "Longest time that a request started after it was due.",
                 secs(s.scheduling_delay_max_ms),
+            ),
+            (
+                "connection_wait_mean_seconds",
+                "Mean time that requests waited for a connection.",
+                secs(s.connection_wait_mean_ms),
+            ),
+            (
+                "connection_wait_max_seconds",
+                "Longest time that a request waited for a connection.",
+                secs(s.connection_wait_max_ms),
+            ),
+            (
+                "connection_wait_ratio",
+                "Part of the requests that waited longer for a connection than the target then took (0-1).",
+                s.connection_wait_ratio,
+            ),
+            (
+                "service_time_usual_seconds",
+                "Lowest median service time of any 100 successive requests since the start.",
+                secs(s.service_time_usual_ms),
+            ),
+            (
+                "service_time_mean_seconds",
+                "Mean service time. If it is much higher than the usual one, look for pauses of the target.",
+                secs(s.service_time_mean_ms),
             ),
             (
                 "handout_lead_mean_seconds",
@@ -498,7 +524,7 @@ mod tests {
     use netanvil_metrics::histogram::new_latency_histogram;
     use netanvil_metrics::LatencyBuckets;
     use netanvil_types::{
-        ControllerMetric, Counts, FastOpenCounts, FirstErrors, PacketCounterDeltas,
+        ClientSignal, ControllerMetric, Counts, FastOpenCounts, FirstErrors, PacketCounterDeltas,
     };
 
     fn view() -> LiveView {
@@ -546,6 +572,11 @@ mod tests {
                     assessment: Some(SaturationAssessment::BothSaturated),
                     workers_behind: Some(2),
                     timer_delay_mean_ms: Some(0.5),
+                    connection_wait_mean_ms: Some(1.5),
+                    connection_wait_max_ms: Some(20.0),
+                    connection_wait_ratio: Some(0.125),
+                    service_time_usual_ms: Some(4.0),
+                    service_time_mean_ms: Some(8.0),
                     spin_ratio: Some(0.25),
                     ..Default::default()
                 },
@@ -615,6 +646,12 @@ mod tests {
                 "netanvil_workers_behind{node_id=\"n1\"} 2",
                 "netanvil_timer_delay_mean_seconds{node_id=\"n1\"} 0.0005",
                 "netanvil_spin_ratio{node_id=\"n1\"} 0.25",
+                "netanvil_too_few_connections{node_id=\"n1\"} 0",
+                "netanvil_connection_wait_mean_seconds{node_id=\"n1\"} 0.0015",
+                "netanvil_connection_wait_max_seconds{node_id=\"n1\"} 0.02",
+                "netanvil_connection_wait_ratio{node_id=\"n1\"} 0.125",
+                "netanvil_service_time_usual_seconds{node_id=\"n1\"} 0.004",
+                "netanvil_service_time_mean_seconds{node_id=\"n1\"} 0.008",
                 "# HELP netanvil_arbiter_floor_requests_per_second What it is.",
                 "# TYPE netanvil_arbiter_floor_requests_per_second gauge",
                 "netanvil_arbiter_floor_requests_per_second{node_id=\"n1\"} 7",
@@ -633,6 +670,38 @@ mod tests {
                 "netanvil_failures_total{outcome=\"timed_out\"} 3",
             ],
         );
+    }
+
+    #[test]
+    fn waits_for_connections_are_no_saturation_of_the_client() {
+        for (assessment, signal, saturated, too_few) in [
+            (
+                SaturationAssessment::WaitedForConnections,
+                ClientSignal::TooFewConnections,
+                0,
+                1,
+            ),
+            (
+                SaturationAssessment::ServerSaturated,
+                ClientSignal::TooFewConnections,
+                0,
+                1,
+            ),
+            (
+                SaturationAssessment::BothSaturated,
+                ClientSignal::LateStarts,
+                1,
+                0,
+            ),
+        ] {
+            let mut view = view();
+            let saturation = &mut view.window.as_mut().unwrap().saturation;
+            saturation.assessment = Some(assessment);
+            saturation.client_signals = vec![signal];
+            let saturated = format!("netanvil_client_saturated {saturated}");
+            let too_few = format!("netanvil_too_few_connections {too_few}");
+            has(&write(Some(&view), None), &[&saturated, &too_few]);
+        }
     }
 
     #[test]

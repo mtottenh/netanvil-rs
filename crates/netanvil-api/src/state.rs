@@ -275,6 +275,7 @@ mod tests {
                 "netanvil_workers_behind 2",
                 "netanvil_arbiter_in_cooldown 1",
                 "netanvil_requests_per_second 940",
+                "netanvil_connection_wait_mean_seconds 0.0015",
             ],
         );
         // In the unit of its name.

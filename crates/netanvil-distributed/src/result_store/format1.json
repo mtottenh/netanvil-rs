@@ -92,6 +92,7 @@
     "latency_p50_ms": 20.004863,
     "latency_p90_ms": 20.004863,
     "latency_p99_ms": 20.004863,
+    "connection_wait_mean_ms": 1.5,
     "service_time_p50_ms": 10.002431,
     "service_time_p90_ms": 10.002431,
     "service_time_p99_ms": 10.002431,

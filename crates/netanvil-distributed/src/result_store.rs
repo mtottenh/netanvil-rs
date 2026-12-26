@@ -628,7 +628,6 @@ pub(crate) mod tests {
                 unanswered: 5,
                 in_flight_drops: 11,
                 generator_errors: 2,
-                connection_wait_ns: 97 * 1_500_000,
                 fast_open: FastOpenCounts {
                     accepted: 3,
                     lost: 1,
@@ -1132,6 +1131,10 @@ pub(crate) mod tests {
             ("request_rate", "request_rate_rps"),
             ("error_rate", "error_ratio"),
             ("packet_loss", "packets.loss_ratio"),
+            (
+                "connection_wait_mean_ms",
+                "saturation.connection_wait_mean_ms",
+            ),
             ("saturation", "saturation.assessment"),
             ("client_signals", "saturation.client_signals"),
             // Compared by themselves.

@@ -6,10 +6,10 @@
 //! test it runs, next to routes of its own.
 
 pub mod control;
-mod prometheus;
+mod result;
 pub mod server;
 pub mod state;
 
-pub use netanvil_proto::MetricsView;
+pub use result::{document, node_result};
 pub use server::{route_list, ControlServer, TestSide};
 pub use state::SharedState;

@@ -137,14 +137,14 @@ fn a_silent_udp_server_shows_in_the_summary_and_in_json() {
         assert!(summary.contains(expected), "no {expected:?} in {summary}");
     }
     let json: serde_json::Value = serde_json::from_slice(&run("json").stdout).unwrap();
-    assert_eq!(json["packets_lost"], 50);
-    assert_eq!(json["packets_received"], 0);
+    assert_eq!(json["packets"]["lost"], 50);
+    assert_eq!(json["packets"]["received"], 0);
     assert_eq!(json["abandoned_requests"], 50);
 
     let agent = start_agent();
     let leader = run_as(&["leader", "--workers", &agent], "text");
     let summary = String::from_utf8(leader.stdout).unwrap();
-    let expected = "Packet loss:    100.00% (50 of 50 datagrams got no reply)";
+    let expected = "Packet loss:         100.00% (50 of 50 datagrams got no reply)";
     assert!(summary.contains(expected), "no {expected:?} in {summary}");
 }
 
@@ -199,24 +199,24 @@ fn moderate_loss_does_not_stop_a_udp_test() {
         let output = cli(&all);
         assert!(output.status.success(), "{output:?}");
         let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let saturation = &json["saturation"];
-        assert_eq!(saturation["in_flight_drops"], 0, "{args:?}: {json}");
+        assert_eq!(json["in_flight_drops"], 0, "{args:?}: {json}");
         // On a busy machine, the client may be too slow to send everything. That
         // has nothing to do with lost replies, and is counted separately.
-        let too_slow = saturation["backpressure_drops"].as_u64().unwrap();
-        let sent = json["packets_sent"].as_u64().unwrap();
+        let too_slow = json["backpressure_drops"].as_u64().unwrap();
+        let sent = json["packets"]["sent"].as_u64().unwrap();
         assert_eq!(sent + too_slow, 15_000, "{args:?}: {json}");
         // Some may have been lost on the way to the server, and it knows. On the
         // way back, it does not.
         let lost = 1.0 - answered.load(SeqCst) as f64 / sent as f64;
-        let (min, max) = (&json["packet_loss"]["min"], &json["packet_loss"]["max"]);
+        let loss = &json["packets"]["loss_ratio"];
+        let (min, max) = (&loss["min"], &loss["max"]);
         let (min, max) = (min.as_f64().unwrap(), max.as_f64().unwrap());
         assert!(
             min <= lost + 0.01 && lost <= max + 1e-9,
             "{args:?}: {lost}, {json}"
         );
         assert_eq!(min == max, exact, "{args:?}: {json}");
-        assert_eq!(json["packets_given_up"] == 0, exact, "{args:?}: {json}");
+        assert_eq!(json["packets"]["given_up"] == 0, exact, "{args:?}: {json}");
     }
 }
 
@@ -653,7 +653,7 @@ fn a_distributed_test_that_fails_on_the_agents_prints_its_result_and_fails() {
         result["generator_errors"].as_u64().unwrap() > 50,
         "{result}"
     );
-    assert_eq!(result["nodes"][0]["status"], "failed");
+    assert_eq!(result["agents"][0]["status"], "failed");
 }
 
 /// A target that never answers shows both limits.

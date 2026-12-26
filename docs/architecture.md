@@ -782,10 +782,10 @@ a rule does, record the decisions of all controllers in these tests before and a
 it, and compare:
 
 ```bash
-decisions=crates/netanvil-core/tests/control_sim/decisions.py
-$decisions record /tmp/before   # without the change
-$decisions record /tmp/after    # with it
-$decisions compare /tmp/before /tmp/after
+# Without the change, and then with it:
+crates/netanvil-core/tests/control_sim/decisions.py record /tmp/before
+crates/netanvil-core/tests/control_sim/decisions.py record /tmp/after
+crates/netanvil-core/tests/control_sim/decisions.py compare /tmp/before /tmp/after
 ```
 
 This names the tests in which a decision changed, and how much the mean rate moved.

@@ -1,7 +1,9 @@
 //! Who may use a service, and where it listens.
 
+use std::future::{ready, Future};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -115,6 +117,15 @@ pub trait ServerTls: Send + Sync {
     /// connection are still good, or the answer that says why not. This is asked for each
     /// request.
     fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), Refused>;
+
+    /// Read everything that [`check`](Self::check) goes by, which else happens from time to
+    /// time. This comes before somebody begins what goes on without him, and nobody else waits
+    /// for it. An error is the answer to the client.
+    ///
+    /// Whoever has another way to end that needs nothing here.
+    fn look(&self) -> Pin<Box<dyn Future<Output = Result<(), Refused>> + Send + '_>> {
+        Box::pin(ready(Ok(())))
+    }
 
     /// The ID of the user who has got this certificate by logging in here. `None` is one
     /// that somebody has signed in another way. It never changes for a certificate.

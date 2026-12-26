@@ -244,7 +244,8 @@ impl Args {
                 for user in &removed {
                     said += &format!("{} was removed.\n", user.name);
                 }
-                said += IN_USE;
+                said += "From now on, the leader daemon accepts no test from a user who was \
+                         removed. Everything else ends in a few seconds.\n";
                 said += &tests_of(&removed, files.results())?;
                 Ok(said)
             }

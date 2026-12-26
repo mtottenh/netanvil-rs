@@ -988,7 +988,7 @@ build without it.
 | Somebody on the network without a certificate | Connect to every open port | There is no answer without one, except from a health port, which only says whether a restart would help. Limits apply before that |
 | Somebody with a certificate for something else from the same CA | Get through the TLS handshake | Services look for a mark in the certificate that says what kind of client it is, and refuse all others |
 | Somebody whose certificate has ended or was revoked | Keep a connection open from before | Each request is checked again. A machine only knows what was revoked if it has the new list, which leaders give to their agents |
-| Somebody who is not a user of a leader daemon any more | Use the certificate of the last login | Each request is compared with the list of users, which is read every 10 seconds |
+| Somebody who is not a user of a leader daemon any more | Use the certificate of the last login | Each request is compared with the list of users, which is read every 10 seconds and before each new test |
 | Somebody who wants to be a user | Try to log in, any number of times | A login needs a proof that only this connection can use, and a place among few |
 | Somebody with a copy of a leader's key | Everything on every agent, until that certificate is revoked | Agents tell each leader who has used them last with its name. A leader daemon knows what it has done itself, and warns about the rest |
 | Somebody with a copy of the CA for users | Pose as each user of this one leader whose entry in the list they know | `users reset-ca` ends all certificates from it. Agents and other leaders do not trust it |
@@ -1321,11 +1321,13 @@ cluster. No agent, no other leader and no test trusts it, so its key can be on a
 many people reach. The other way round, the API of a leader daemon trusts nobody else: with
 two ways in, taking somebody out of the list would only close one of them. A certificate says
 whose entry in the list it is for, and with which proof it was given. For each request, all of
-that is compared with the list. So somebody who was removed and added again needs a new login,
-and a lost SSH key ends the certificates that it has led to and no others. What has ended stays
-so: each proof in the list has a random number, which is another one after a change that ends
-its certificates, and the certificates contain a hash of that. So nobody comes back with an old
-certificate because a role, a key or a last day is again as it was before.
+that is compared with the list. The leader reads that every 10 seconds, and once more before it
+accepts a test, because a test goes on without its owner. So somebody who was removed and added
+again needs a new login, and a lost SSH key ends the certificates that it has led to and no
+others. What has ended stays so: each proof in the list has a random number, which is another
+one after a change that ends its certificates, and the certificates contain a hash of that. So
+nobody comes back with an old certificate because a role, a key or a last day is again as it was
+before.
 
 Whoever logs in has no certificate, so this is the one thing that a service does for somebody
 who has none. It is kept apart from the rest. The client says in the first message of the TLS

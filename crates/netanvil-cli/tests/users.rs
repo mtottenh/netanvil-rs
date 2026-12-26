@@ -326,15 +326,18 @@ fn a_change_of_the_list_counts_within_seconds() {
     test["info"]["status"] = "queued".into();
     fs::write(machine.path("results/t-waiting.json"), test.to_string()).unwrap();
 
-    // The leader keeps the tests of somebody who is gone.
+    // The leader keeps the tests of somebody who is gone, and there is no other one than
+    // those that the command names.
     let said = users("remove robot");
+    let gone = (403, "robot was removed from the list of users".into());
+    assert_eq!(daemon.submit(&of_robot), gone);
     assert!(said.starts_with("robot was removed.\n"), "{said}");
     let test = "The test t-waiting of robot is waiting.\n";
     for expected in [test, "An operator can stop them.\n"] {
         assert!(said.contains(expected), "{said}");
     }
     soon("the robot can go on", || {
-        daemon.get(&of_robot, "/tests") == (403, "robot was removed from the list of users".into())
+        daemon.get(&of_robot, "/tests") == gone
     });
     // This is somebody else, even with the same key.
     add(machine, "robot", "submitter", &robot);

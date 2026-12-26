@@ -26,7 +26,8 @@ never leaves the machine of the user.
 
 The daemon does not start without a list, so *add* somebody first. It reads the list again
 every 10 seconds, and checks each request against it, also on connections that are
-already open. So whatever is taken away here ends within that time.
+already open. So whatever is taken away here ends within that time. The daemon also reads the
+list each time before it accepts a test, so whoever was removed cannot submit another one.
 
 # ROLES
 
@@ -67,8 +68,9 @@ A role also decides how long a login lasts:
 
 *remove* _NAME_...
 	Take users out of the list. This ends their certificates as well. Their tests go on, and
-	the command names those that are waiting or running. If somebody of the same name is added
-	later, that is another user, who has nothing to do with the tests of the first one.
+	the command names those that are waiting or running, so that an operator can stop them. If
+	somebody of the same name is added later, that is another user, who has nothing to do with
+	the tests of the first one.
 
 *list*
 	Show all users with their role, last day, the time of the last change, their ID, and the

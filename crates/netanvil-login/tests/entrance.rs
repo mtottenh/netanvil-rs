@@ -35,6 +35,12 @@ async fn tests() -> &'static str {
 }
 
 /// Says that it is there.
+#[utoipa::path(post, path = "/tests", responses((status = 200)))]
+async fn submit() -> &'static str {
+    "ok"
+}
+
+/// Says that it is there.
 #[utoipa::path(post, path = "/stop", responses((status = 200)))]
 async fn stop() -> &'static str {
     "ok"
@@ -77,6 +83,7 @@ impl Daemon {
         let addr = service.local_addr().unwrap();
         let routes = Routes::default()
             .add(Permission::ReadTests, route!(tests))
+            .add(Permission::SubmitTest, route!(submit))
             .add(Permission::ControlAnyTest, route!(stop));
         tokio::spawn(service.serve(routes));
         Self {
@@ -353,6 +360,36 @@ async fn whoever_is_not_in_the_list_any_more_can_do_nothing() {
     assert_eq!(status, 403);
     assert!(answer.contains("was valid until"), "{answer}");
     assert!(answer.contains("netanvil-cli login"), "{answer}");
+}
+
+/// The daemon looks at the list every few seconds. A test that comes before that would run
+/// without its owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_submits_a_test_after_he_was_removed() {
+    let daemon = Daemon::new();
+    let key = SshKeyPair::ed25519();
+    type Change = fn(&mut Vec<User>);
+    let changes: [(Change, &str); 2] = [
+        (|users| users.clear(), "ann was removed"),
+        (|users| users[0].role = Kind::Viewer, "is now viewer ann"),
+    ];
+    for (change, reason) in changes {
+        daemon.change(|users| users.clear());
+        daemon.add("ann", Kind::Operator, key.proof());
+        let files = daemon.log_in_with_key("ann", &key).await.unwrap();
+        let mut stream = daemon.connect(&files, Kind::Operator);
+        assert_eq!(ask(&mut stream, "POST", "/tests").0, 200);
+        daemon.change(change);
+        // Nobody has noticed it yet.
+        assert_eq!(get(&mut stream).0, 200);
+        assert_eq!(ask(&mut stream, "POST", "/stop").0, 200);
+        let (status, answer) = ask(&mut stream, "POST", "/tests");
+        assert_eq!(status, 403, "{answer}");
+        assert!(answer.contains(reason), "{answer}");
+        // Now somebody has.
+        let mut stream = daemon.connect(&files, Kind::Operator);
+        assert_eq!(get(&mut stream).0, 403);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

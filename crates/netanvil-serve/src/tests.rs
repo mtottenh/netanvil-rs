@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -163,6 +163,9 @@ static CA: LazyLock<Ca> = LazyLock::new(Ca::new);
 struct Tls {
     config: Mutex<Arc<ServerConfig>>,
     wrong: Mutex<Option<&'static str>>,
+    /// What only becomes known when somebody looks at the files.
+    unseen: Mutex<Option<&'static str>>,
+    has_disk: AtomicBool,
     /// The ID of whoever has logged in with this certificate.
     user: Box<UserOf>,
 }
@@ -183,6 +186,8 @@ impl Tls {
         Arc::new(Self {
             config: Mutex::new(CA.server_config().into()),
             wrong: Mutex::new(None),
+            unseen: Mutex::new(None),
+            has_disk: AtomicBool::new(true),
             user,
         })
     }
@@ -207,6 +212,18 @@ impl ServerTls for Tls {
             Some(why) => Err(Refused::forbidden(why)),
             None => Ok(()),
         }
+    }
+
+    fn look(&self) -> Pin<Box<dyn Future<Output = Result<(), Refused>> + Send + '_>> {
+        Box::pin(async {
+            if !self.has_disk.load(Ordering::Relaxed) {
+                return Err(Refused::unavailable("the disk does not answer"));
+            }
+            if let Some(why) = *self.unseen.lock().unwrap() {
+                *self.wrong.lock().unwrap() = Some(why);
+            }
+            Ok(())
+        })
     }
 
     fn user(&self, certificate: &CertificateDer<'static>) -> Option<String> {
@@ -1222,6 +1239,37 @@ fn a_client_is_checked_again_when_its_request_is_complete() {
     });
     let expected = ["submit_test", "push_signal"].map(|p| (403, "it has been revoked", p));
     assert_eq!(what.collect::<Vec<_>>(), expected);
+}
+
+/// Somebody has just been removed, and does not know it yet. What he can still do has an end
+/// in a few seconds, unless it goes on without him.
+#[test]
+fn nobody_begins_something_without_a_look_at_the_files() {
+    let tls = Tls::new();
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access_with(tls.clone()));
+    let addr = start(service.unwrap(), |_| ());
+    for (request, begins) in [
+        ("GET /see", false),
+        ("PUT /signal", false),
+        ("PUT /own", false),
+        ("PUT /metrics", false),
+        ("POST /do", true),
+        ("POST /plugin", true),
+    ] {
+        let status = |request| status(addr, OPERATOR, request, JSON, "{}");
+        *tls.wrong.lock().unwrap() = None;
+        *tls.unseen.lock().unwrap() = Some("this is nobody any more");
+        assert_eq!(status(request), if begins { 403 } else { 200 }, "{request}");
+        // By now, everybody knows.
+        assert_eq!(status("GET /see"), if begins { 403 } else { 200 });
+
+        *tls.wrong.lock().unwrap() = None;
+        *tls.unseen.lock().unwrap() = None;
+        assert_eq!(status(request), 200, "{request}");
+        tls.has_disk.store(false, Ordering::Relaxed);
+        assert_eq!(status(request), if begins { 503 } else { 200 }, "{request}");
+        tls.has_disk.store(true, Ordering::Relaxed);
+    }
 }
 
 #[test]

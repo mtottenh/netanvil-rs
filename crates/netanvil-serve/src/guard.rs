@@ -208,7 +208,11 @@ pub(crate) async fn require(
             Err(e) => return refuse(e),
         };
         // The client can take its time for that.
-        if let Err(e) = guard.check(&asked.client) {
+        let looked = match needed.begins_something() {
+            true => guard.tls.look().await,
+            false => Ok(()),
+        };
+        if let Err(e) = looked.and_then(|()| guard.check(&asked.client)) {
             return guard.refuse(&asked, e);
         }
     }

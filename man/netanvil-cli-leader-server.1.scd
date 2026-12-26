@@ -119,10 +119,11 @@ for after a _?_, all others see _[hidden]_. The same goes for the errors of a te
 plugin, which can quote its code. Everybody who can see tests sees the path of a URL, so
 no secret belongs there.
 
-The daemon reads the list again every 10 seconds. Whoever is not in it any more, has
-another role, or has logged in with an SSH key that was removed, is refused from then on, also
-on a connection that is already open. Tests go on, whoever has submitted them. If the list
-is damaged, everybody is refused with the status 503, and the log says why.
+The daemon reads the list again every 10 seconds, and before it accepts a test. Whoever is
+not in it any more, has another role, or has logged in with an SSH key that was removed, is
+refused from then on, also on a connection that is already open. Tests go on, whoever has
+submitted them. If the list is damaged, everybody is refused with the status 503, and the log
+says why.
 
 To log in, somebody needs no certificate and can say one thing: who he or she is, and how that
 can be verified. At most 100 logins can wait for something else, 4 of them from one address,

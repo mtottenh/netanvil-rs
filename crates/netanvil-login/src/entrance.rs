@@ -13,6 +13,7 @@ use netanvil_serve::{
 };
 use rustls::pki_types::CertificateDer;
 use rustls::ServerConfig;
+use tokio::time::timeout;
 use tracing::Level;
 
 use crate::desk::{self, Desk};
@@ -48,6 +49,9 @@ impl Entrance {
     /// How many clients can use the disk at the same time. All others wait, and nobody waits
     /// for them who does something else.
     const AT_THE_DISK: usize = 4;
+
+    /// How long somebody waits for the files who wants to submit a test.
+    const PATIENCE: Duration = Duration::from_secs(10);
 
     /// How many logins can wait until their client says something more.
     pub const MAX_UNFINISHED: usize = desk::MAX;
@@ -254,6 +258,30 @@ impl ServerTls for Entrance {
         })?;
         let owner = users.owner(&certificate, tls.now());
         owner.map(drop).map_err(Refused::forbidden)
+    }
+
+    /// So nobody can submit a test after a command has removed him.
+    fn look(&self) -> Pin<Box<dyn Future<Output = Result<(), Refused>> + Send + '_>> {
+        Box::pin(async {
+            let inner = self.0.clone();
+            let look = self
+                .0
+                .disk
+                .run(move || netanvil_certs::log(inner.refresh()));
+            let why = match timeout(Self::PATIENCE, look).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(why)) => why,
+                Err(_) => format!("this has taken more than {} s", Self::PATIENCE.as_secs()),
+            };
+            tracing::warn!(
+                "a test was refused because the list of users and the certificates cannot be \
+                 read: {why}"
+            );
+            Err(Refused::unavailable(
+                "nobody can submit a test at the moment, because the list of users cannot be \
+                 read. The log of the leader says why",
+            ))
+        })
     }
 
     fn user(&self, certificate: &CertificateDer<'static>) -> Option<String> {
@@ -593,6 +621,35 @@ mod tests {
         entrance.0.looks.fail();
         assert_eq!(entrance.check(&[]).unwrap_err().status, 503);
         assert!(entrance.needs_restart());
+    }
+
+    /// Whoever wants to submit a test hears about that, and nobody else has to wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_test_is_refused_if_the_disk_does_not_answer() {
+        let (machine, tmp) = (Machine::new(), tempfile::tempdir().unwrap());
+        let entrance = entrance(&machine, tmp.path());
+        entrance.look().await.unwrap();
+        let reading = entrance.0.list.said.lock().unwrap();
+        // One more than can use the disk.
+        let look = || entrance.look();
+        let mut looks = std::pin::pin!(async {
+            let refused = tokio::join!(look(), look(), look(), look(), look());
+            <[_; Entrance::AT_THE_DISK + 1]>::from(refused)
+        });
+        let last = Duration::from_secs(1);
+        tokio::select! {
+            biased;
+            _ = &mut looks => panic!("nobody has read the list"),
+            () = tokio::time::advance(Entrance::PATIENCE - last) => {}
+        }
+        assert_eq!(entrance.check(&[]).unwrap_err().status, 403);
+        tokio::time::advance(last).await;
+        for refused in looks.await {
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.status, 503, "{refused:?}");
+        }
+        drop(reading);
+        entrance.look().await.unwrap();
     }
 
     #[tokio::test]

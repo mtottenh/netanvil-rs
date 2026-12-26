@@ -482,6 +482,22 @@ mod tests {
         }
     }
 
+    /// The rate has just risen. That everything was started says nothing about the new one.
+    #[test]
+    fn a_new_rate_is_not_one_that_it_has_kept_up_with() {
+        let mut pace = Pace::default();
+        pace.tell(1000.0);
+        pace.judge(1, 400, 1.0, true);
+        pace.tell(400.0);
+        pace.judge(2, 400, 1.0, true);
+        pace.tell(400.0);
+        // During this window.
+        pace.tell(800.0);
+        pace.limit = Some(300.0);
+        pace.judge(3, 800, 1.0, true);
+        assert_eq!(pace.limit(), Some(400.0));
+    }
+
     /// The limit was about another rate.
     #[test]
     fn a_limit_that_is_not_reached_is_forgotten() {

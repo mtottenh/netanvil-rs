@@ -23,6 +23,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// than [`Issuer::PATIENCE`]. It should wait with `await`, as that ends then. Otherwise it keeps
 /// its thread, and there are only [`Issuer::THREADS`] for each method.
 ///
+/// Nothing keeps one client from having all of these threads at the same time. That does not
+/// matter for a method that only computes something, such as [`SshKey`](crate::SshKey). One that
+/// has to ask another service, which can take seconds, needs a limit for each client before
+/// it is used: otherwise nobody else could log in with it meanwhile.
+///
 /// [`Issuer::PATIENCE`]: crate::Issuer::PATIENCE
 /// [`Issuer::THREADS`]: crate::Issuer::THREADS
 pub trait Method: Send + Sync {

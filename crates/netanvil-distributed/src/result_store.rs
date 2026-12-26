@@ -223,6 +223,7 @@ const NOT_YET: &str = ".tmp";
 
 /// Remove what is left if a leader was killed. In a file that was not complete, there is
 /// nothing that anybody has been told about, and neither in a test that was not accepted.
+/// Files of others stay, so the whole name has to be one that a leader gives.
 fn remove_leftovers(dir: &Path) -> std::io::Result<()> {
     for file in fs::read_dir(dir)? {
         let path = file?.path();
@@ -231,7 +232,7 @@ fn remove_leftovers(dir: &Path) -> std::io::Result<()> {
             continue;
         };
         let others = [LEADER_ID, UNWANTED, COMPLETE_SINCE, USES];
-        if name.starts_with("t-") || others.contains(&name) {
+        if TestId::has_the_form(name) || others.contains(&name) {
             if let Err(e) = fs::remove_file(&path) {
                 tracing::warn!("cannot remove {path:?}, which is of no use any more: {e}");
             }
@@ -1400,30 +1401,46 @@ pub(crate) mod tests {
     fn a_test_that_was_not_accepted_is_gone_after_a_crash() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = ResultStore::open(dir.path(), 10).unwrap();
-        store.save(&entry(1, TestStatus::Running)).unwrap();
+        let running = "t-20261226-104146-d4173887";
+        let test = |id: &str, status| StoredTestEntry {
+            info: make_info(id, status),
+            ..entry(1, status)
+        };
+        store.save(&test(running, TestStatus::Running)).unwrap();
         for new in [
-            entry(1, TestStatus::Completed),
-            entry(2, TestStatus::Queued),
+            test(running, TestStatus::Completed),
+            test("t-20261226-104147-00c0ffee", TestStatus::Queued),
+            // Of a release up to 0.1.36.
+            test("t-20261130-093000-9f3c", TestStatus::Queued),
         ] {
             let json = entry_json(&new).unwrap();
             store.files().write_new(&new.info.id, &json).unwrap();
         }
-        for name in [UNWANTED, USES, LEADER_ID, COMPLETE_SINCE, "notes"] {
+        for name in [UNWANTED, USES, LEADER_ID, COMPLETE_SINCE] {
             fs::write(dir.path().join(format!("{name}.tmp")), "").unwrap();
         }
-        fs::write(dir.path().join("t-3.txt"), "").unwrap();
+        // These belong to somebody else.
+        let of_others = [
+            "notes.tmp",
+            "t-20261226-104146-d4173887 (copy).tmp",
+            "t-20261226-104146-d4173887.txt",
+            "t-shirts.tmp",
+        ];
+        for name in of_others {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
         let store = ResultStore::open(dir.path(), 10).unwrap();
         let known = store
             .list()
             .into_iter()
             .map(|test| (test.id.0, test.status));
-        assert!(known.eq([("t-1".into(), TestStatus::Running)]));
-        // Other files belong to somebody else.
+        assert!(known.eq([(running.into(), TestStatus::Running)]));
         let files = fs::read_dir(dir.path()).unwrap();
         let files = files.map(|file| file.unwrap().file_name().into_string().unwrap());
-        let mut files: Vec<_> = files.collect();
-        files.sort();
-        assert_eq!(files, ["leader-id", "notes.tmp", "t-1.json", "t-3.txt"]);
+        let files: BTreeSet<_> = files.collect();
+        let own = [LEADER_ID.into(), format!("{running}.json")];
+        let expected = of_others.map(String::from).into_iter().chain(own);
+        assert_eq!(files, expected.collect());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! What a running test answers to, wherever it runs.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -269,8 +269,9 @@ async fn ask<T>(
     let (response_tx, response_rx) = flume::bounded(1);
     // Not kept: the question would stay in the queue of a test that is gone.
     controls.test(purpose)?.send(command(response_tx))?;
-    let deadline = Instant::now() + COORDINATOR_TIMEOUT;
-    while Instant::now() < deadline {
+    // By the clock that the waits below are on.
+    let deadline = tokio::time::Instant::now() + COORDINATOR_TIMEOUT;
+    while tokio::time::Instant::now() < deadline {
         let answer = tokio::time::timeout(COORDINATOR_CHECK, response_rx.recv_async()).await;
         if let Ok(Ok(answer)) = answer {
             return Ok(answer);

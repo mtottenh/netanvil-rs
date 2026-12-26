@@ -24,7 +24,7 @@ use netanvil_types::{
 use tokio::sync::oneshot::Receiver;
 
 use crate::agents::{look_after, Memory, LOOK_AGAIN};
-use crate::client::HttpNodeClient;
+use crate::client::{HttpNodeClient, NodeClient};
 use crate::coordinator::{
     longest, DistributedCoordinator, DistributedTestResult, LeaderCommand, NodeStatus,
 };
@@ -755,6 +755,18 @@ impl TestQueue {
     /// Agents end a test if they do not hear from this for too long. So a service that
     /// others can submit tests to has [`run_on_own_thread`](Self::run_on_own_thread).
     pub async fn run_scheduler(&self, config: QueueConfig) {
+        self.run_scheduler_with(config, |tls| HttpNodeClient::new(tls.clone()))
+            .await
+    }
+
+    /// The same, but the agents are reached through what `connect` makes of the
+    /// certificate of the leader: once for each test, and for each look at the
+    /// agents between two tests. For tests whose agents are not on the network.
+    pub async fn run_scheduler_with<C: NodeClient + 'static>(
+        &self,
+        config: QueueConfig,
+        connect: impl Fn(&Arc<dyn ClientTls>) -> Result<C, String>,
+    ) {
         // The same after a restart, so that agents which are still busy with a
         // test of this leader can be freed.
         let leader_id = self.lock().store.leader_id().to_string();
@@ -777,7 +789,8 @@ impl TestQueue {
                     };
                     match artifacts {
                         Ok(_artifacts) => {
-                            let run = self.run_test(id, submitted, test, &config, &leader_id);
+                            let run =
+                                self.run_test(id, submitted, test, &connect, &config, &leader_id);
                             run.await
                         }
                         Err(e) => self.fail_first(&id, e.to_string()),
@@ -787,7 +800,7 @@ impl TestQueue {
                 None => tokio::select! {
                     // If a look is not finished then, the test looks at them as well.
                     () = self.changed.notified() => {}
-                    () = self.look_after_agents(&config, &mut next_look) => {}
+                    () = self.look_after_agents(&config, &connect, &mut next_look) => {}
                 },
             }
         }
@@ -795,13 +808,18 @@ impl TestQueue {
 
     /// Keep the agents up to date as long as there is no test for them, and find out who
     /// else uses them. Never returns.
-    async fn look_after_agents(&self, config: &QueueConfig, next: &mut tokio::time::Instant) {
+    async fn look_after_agents<C: NodeClient>(
+        &self,
+        config: &QueueConfig,
+        connect: &impl Fn(&Arc<dyn ClientTls>) -> Result<C, String>,
+        next: &mut tokio::time::Instant,
+    ) {
         let agents = config.leader_metrics.agents();
         loop {
             tokio::time::sleep_until(*next).await;
             *next = tokio::time::Instant::now() + LOOK_AGAIN;
             // Another one each time, as an agent can have been replaced meanwhile.
-            match HttpNodeClient::new(config.tls.clone()) {
+            match connect(&config.tls) {
                 Ok(client) => look_after(agents, &client, &config.workers, self).await,
                 Err(e) => tracing::warn!("cannot look at the agents: {e}"),
             }
@@ -819,17 +837,18 @@ impl TestQueue {
     }
 
     /// Run the first test in the queue.
-    async fn run_test(
+    async fn run_test<C: NodeClient + 'static>(
         &self,
         id: TestId,
         submitted: bool,
         own: TestConfig,
+        connect: &impl Fn(&Arc<dyn ClientTls>) -> Result<C, String>,
         config: &QueueConfig,
         leader_id: &str,
     ) {
         tracing::info!(test_id = %id, "starting queued test");
         let metrics = own.external_metrics.clone();
-        let mut coordinator = match HttpNodeClient::new(config.tls.clone()) {
+        let mut coordinator = match connect(&config.tls) {
             Ok(client) => {
                 let test = TestRef {
                     test_id: id.0.clone(),

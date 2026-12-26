@@ -518,6 +518,126 @@ fn a_handler_can_ask_who_that_is() {
     }
 }
 
+/// Start a service on the runtime of the test, for clients in its process.
+fn serve_locally(mut service: Service) -> crate::Local {
+    let local = service.local();
+    tokio::spawn(service.serve(routes()));
+    local
+}
+
+/// The answer to a request without a body from a client of this kind in the
+/// process of the service: its status and its body, or why there is none.
+async fn ask_locally(local: &crate::Local, kind: Option<&str>, request: &str) -> (u16, String) {
+    let (method, path) = request.split_once(' ').unwrap();
+    let uri = format!("https://localhost{path}");
+    let request = Request::builder().method(method).uri(uri);
+    let tls = CA.client_config(kind).into();
+    match local
+        .request(tls, request.body(Body::empty()).unwrap())
+        .await
+    {
+        Ok(answer) => {
+            let body = String::from_utf8(answer.body().to_vec()).unwrap();
+            (answer.status().as_u16(), body)
+        }
+        Err(e) => (0, e.to_string()),
+    }
+}
+
+/// The tests of other crates use services like this, on a clock that they have
+/// paused: it only stands still if nothing waits for anything outside the
+/// process.
+#[tokio::test(start_paused = true)]
+async fn a_client_in_the_process_of_a_service_is_checked_like_any_other() {
+    let started = tokio::time::Instant::now();
+    let local = serve_locally(bind(Port::LeaderServer));
+    for (request, expected) in [
+        ("GET /see", [403, 200, 403, 200]),
+        ("PUT /signal", [403, 403, 200, 200]),
+        ("PUT /own", [403, 403, 403, 200]),
+        ("POST /drive", [403; 4]),
+        ("GET /unknown", [403, 404, 404, 404]),
+        ("DELETE /see", [403, 405, 405, 405]),
+    ] {
+        for (kind, expected) in [LEADER, VIEWER, SIGNAL, OPERATOR].into_iter().zip(expected) {
+            let (status, body) = ask_locally(&local, Some(kind), request).await;
+            assert_eq!(status, expected, "{kind}: {request}: {body}");
+        }
+    }
+    // Its name, and that its certificate is not that of a user.
+    let name = ask_locally(&local, Some(SUBMITTER), "PUT /own").await;
+    assert_eq!(name, (200, "x nobody".to_owned()));
+    let (status, why) = ask_locally(&local, None, "GET /health").await;
+    assert_eq!(status, 0, "{why}");
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+/// As over the network. A leader tells its agents apart by it.
+#[tokio::test(start_paused = true)]
+async fn a_client_in_the_process_of_a_service_sees_its_certificate() {
+    let shown = async |local: &crate::Local| {
+        let request = Request::get("https://localhost/see").body(Body::empty());
+        let tls = CA.client_config(Some(VIEWER)).into();
+        let answer = local.request(tls, request.unwrap()).await.unwrap();
+        assert_eq!(answer.status(), 200);
+        let shown = answer.extensions().get::<crate::ShownCertificate>();
+        shown.cloned().expect("the answer does not have it")
+    };
+    // Each has a certificate of its own.
+    let one = serve_locally(bind(Port::LeaderServer));
+    let other = serve_locally(bind(Port::LeaderServer));
+    let first = shown(&one).await;
+    assert_eq!(shown(&one).await, first);
+    assert_ne!(shown(&other).await, first);
+
+    // It is what the client has checked: of this CA, and for the name in the request.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier =
+        rustls::client::WebPkiServerVerifier::builder_with_provider(CA.roots(), provider);
+    let verifier = verifier.build().unwrap();
+    let check = |name: &'static str| {
+        rustls::client::danger::ServerCertVerifier::verify_server_cert(
+            &*verifier,
+            &CertificateDer::from(first.0.clone()),
+            &[],
+            &name.try_into().unwrap(),
+            &[],
+            rustls::pki_types::UnixTime::now(),
+        )
+    };
+    assert!(check("localhost").is_ok());
+    assert!(check("elsewhere").is_err());
+}
+
+/// Their connections take places like those from the network.
+#[tokio::test(start_paused = true)]
+async fn a_client_in_the_process_of_a_service_needs_a_place() {
+    #[utoipa::path(get, path = "/see", responses((status = 200)))]
+    async fn wait(State((begin, go_on)): State<(Arc<Notify>, Arc<Notify>)>) {
+        begin.notify_one();
+        go_on.notified().await;
+    }
+    let (begin, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let routes = Routes::default()
+        .add(Permission::ReadTests, route!(wait))
+        .with_state((begin.clone(), go_on.clone()));
+    let mut service = bind(Port::LeaderServer);
+    service.guard.limits.connections = 1;
+    let local = service.local();
+    tokio::spawn(service.serve(routes));
+
+    let first = local.clone();
+    let first = tokio::spawn(async move { ask_locally(&first, Some(VIEWER), "GET /see").await.0 });
+    begin.notified().await;
+    assert_eq!(ask_locally(&local, Some(VIEWER), "GET /see").await.0, 503);
+    go_on.notify_one();
+    assert_eq!(first.await.unwrap(), 200);
+    // The clock goes on when the service has seen that the connection is closed.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    go_on.notify_one();
+    assert_eq!(ask_locally(&local, Some(VIEWER), "GET /see").await.0, 200);
+}
+
 #[test]
 fn a_handler_can_ask_from_where_a_request_comes() {
     #[utoipa::path(get, path = "/metrics", responses((status = 200)))]

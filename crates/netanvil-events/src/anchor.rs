@@ -45,25 +45,18 @@ mod tests {
     fn anchor_converts_monotonically() {
         let anchor = TimeAnchor::now();
         let t1 = Instant::now();
-        std::thread::sleep(Duration::from_millis(1));
-        let t2 = Instant::now();
+        let t2 = t1 + Duration::from_millis(1);
 
         let e1 = anchor.to_epoch_us(t1);
         let e2 = anchor.to_epoch_us(t2);
-        assert!(e2 > e1, "epoch must increase: {e2} > {e1}");
-        assert!(e2 - e1 >= 1000, "at least 1ms gap: {} us", e2 - e1);
+        assert_eq!(e2 - e1, 1000);
     }
 
     #[test]
     fn anchor_handles_past_instant() {
-        let before = Instant::now();
-        std::thread::sleep(Duration::from_millis(1));
         let anchor = TimeAnchor::now();
+        let before = anchor.instant - Duration::from_millis(1);
 
-        let epoch = anchor.to_epoch_us(before);
-        assert!(
-            epoch < anchor.epoch_us,
-            "past instant should be before anchor epoch"
-        );
+        assert_eq!(anchor.to_epoch_us(before), anchor.epoch_us - 1000);
     }
 }

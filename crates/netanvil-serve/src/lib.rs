@@ -16,7 +16,9 @@
 //! - [`Caller`] is a client as a handler sees it: a name, and what it may do.
 //!   [`ClientAddress`] is where it comes from.
 //! - [`Audit`] is the record of who has changed something.
-//! - [`Service`] accepts connections and applies the limits.
+//! - [`Service`] accepts connections and applies the limits. With the feature
+//!   `testing`, it also has a way in for the tests of other crates that needs no
+//!   socket: `Local`, whose answers have the `ShownCertificate` of the service.
 //! - [`Door`] is the way in for those who have no certificate yet. Nothing else can be
 //!   reached through it.
 //! - [`Routes::add_large`] and [`work_on`] keep something large from holding up others.
@@ -36,6 +38,8 @@ mod ends;
 mod guard;
 mod health;
 mod limits;
+#[cfg(any(test, feature = "testing"))]
+mod local;
 mod mark;
 mod permission;
 mod route;
@@ -60,6 +64,8 @@ pub use door::{connection, Answer, Door, Visit, LOGIN_PATH, LOGIN_PROTOCOL};
 pub use ends::{unix_seconds, OwnCertificate};
 pub use health::HealthPort;
 pub use limits::network;
+#[cfg(any(test, feature = "testing"))]
+pub use local::{Local, ShownCertificate};
 pub use mark::{Kind, Mark, Name, Serial, Usage};
 pub use permission::Permission;
 pub use route::{Documented, Route, Routes};

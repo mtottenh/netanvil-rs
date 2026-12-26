@@ -23,6 +23,7 @@ use netanvil_proto::watch::{Needs, Thread};
 use netanvil_runner::Machine;
 use netanvil_types::TestConfig;
 
+use crate::clock::now;
 use crate::progress::Recorder;
 
 /// How long after a question somebody is still interested. The leader asks more often.
@@ -80,7 +81,7 @@ impl Insight {
             needs: Needs::of(config),
             last_line: log.as_ref().map_or(0, |log| log.last()),
             log,
-            created: Instant::now(),
+            created: now(),
             asked: AtomicU64::new(0),
             layout: OnceLock::new(),
             interval: Mutex::new(None),
@@ -104,8 +105,8 @@ impl Insight {
     /// The window that a report is about has to be looked up after this: then it is never
     /// from before what the threads did.
     pub async fn answer(&self, request: &DetailsRequest) -> Details {
-        let now = self.0.created.elapsed().as_millis() as u64;
-        self.0.asked.store(now.max(1), Relaxed);
+        let at = self.0.since_created().as_millis() as u64;
+        self.0.asked.store(at.max(1), Relaxed);
         let begin = self.0.last_line;
         let after = request.lines_after.unwrap_or(begin);
         let lines = self
@@ -170,11 +171,16 @@ impl Insight {
 
     fn is_wanted(&self) -> bool {
         let asked = Duration::from_millis(self.0.asked.load(Relaxed));
-        !asked.is_zero() && self.0.created.elapsed().saturating_sub(asked) < INTEREST
+        !asked.is_zero() && self.0.since_created().saturating_sub(asked) < INTEREST
     }
 }
 
 impl Inner {
+    /// By the clock of the agent, like everything else that it measures.
+    fn since_created(&self) -> Duration {
+        now().saturating_duration_since(self.created)
+    }
+
     /// Answer until there are no more questions for a while.
     fn look(&self, questions: &Receiver<Question>, answers: &flume::Sender<Answer>) {
         step_back();

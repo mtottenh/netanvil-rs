@@ -46,36 +46,24 @@ fn timer_backpressure_increments_dropped_counter() {
     use netanvil_core::timer_thread::{self, TimerStats, WorkerLink};
     use netanvil_core::ConstantRateScheduler;
 
-    // Create a tiny bounded channel that will fill up
+    let sim = netanvil_clock::sim::Sim::start();
+    // A tiny channel that nobody takes from.
     let (fire_tx, _fire_rx) = flume::bounded(2);
-    let (cmd_tx, cmd_rx) = flume::unbounded();
-
-    let scheduler =
-        ConstantRateScheduler::new(10000.0, Instant::now(), Some(Duration::from_millis(200)));
+    let (_cmd_tx, cmd_rx) = flume::unbounded();
+    let length = Duration::from_millis(200);
+    let scheduler = ConstantRateScheduler::new(10000.0, sim.now(), Some(length));
     let stats = TimerStats::new(1);
     let stats_read = stats.clone();
+    let link = WorkerLink {
+        fire_tx,
+        control_tx: flume::unbounded().0,
+    };
+    // On the simulated clock of this thread, until the schedule ends.
+    timer_thread::timer_loop(vec![Box::new(scheduler)], vec![link], cmd_rx, stats);
 
-    let thread = std::thread::spawn(move || {
-        let link = WorkerLink {
-            fire_tx,
-            control_tx: flume::unbounded().0,
-        };
-        timer_thread::timer_loop(vec![Box::new(scheduler)], vec![link], cmd_rx, stats);
-    });
-
-    // Don't drain the channel — let it fill up
-    std::thread::sleep(Duration::from_millis(300));
-    let _ = cmd_tx.send(netanvil_core::TimerCommand::Stop { at: Instant::now() });
-    let _ = thread.join();
-
-    let dispatched = stats_read.total().dispatched;
-    let dropped = stats_read.total().dropped;
-
-    assert!(dispatched > 0, "some requests should have been dispatched");
-    assert!(
-        dropped > 0,
-        "with channel capacity 2 at 10K RPS, should have drops: dispatched={dispatched}, dropped={dropped}"
-    );
+    let total = stats_read.total();
+    assert_eq!((total.dispatched, total.dropped), (2, 1998));
+    assert_eq!(sim.elapsed(), length);
 }
 
 // ===========================================================================

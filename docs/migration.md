@@ -218,6 +218,13 @@ stores and answers, and what an agent answers. A name says the unit: `_ms`, `_se
 `_rps`, `_mbps`, and `_ratio` from 0 to 1. What is not known is `null` instead of 0.
 The new field `format_version` is 2. It goes up when a field is renamed or removed.
 
+- **HTTPS targets are offered X25519 first**, then P-256, then P-384, for the key
+  exchange. Builds with newer versions of the TLS library offered P-384 first. Figures
+  of tests with many new HTTPS connections can change, both of the target and of
+  NetAnvil. A target that prefers P-384 itself, as servers built with rustls do, now
+  asks for another round trip to get its key: for every new connection with
+  `--target-no-resumption`, and else only for the first ones.
+
 - **`error_rate` is `error_ratio`**, still from 0 to 1. `error-rate` in `--require` is
   in percent and counts more, such as requests that were not sent.
 - **Latencies of `test` are in milliseconds.** They were in seconds. `latency_p99` is

@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 
 use crate::controller::{ControllerInfo, ControllerType};
 use crate::counts::Counts;
-use crate::metrics::{MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision};
+use crate::metrics::{
+    ConnectionUse, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,
+};
 use crate::request::{ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext};
 use crate::target::{TargetChanges, Targets};
 
@@ -196,6 +198,13 @@ pub trait RequestExecutor {
     /// end requests early to make room should do so now. Called for every
     /// dropped request.
     fn in_flight_limit_reached(&self) {}
+
+    /// How the connections are used right now. `None` if that is not known, such
+    /// as when a library lets requests wait and does not say so. Called for each
+    /// report of the worker, not for each request.
+    fn connection_use(&self) -> Option<ConnectionUse> {
+        None
+    }
 
     /// Return the packet counter source shared with this executor.
     /// Called once per I/O worker at setup time, not on the hot path.

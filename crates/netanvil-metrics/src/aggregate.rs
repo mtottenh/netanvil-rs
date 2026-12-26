@@ -468,6 +468,7 @@ mod tests {
             packets_given_up: 0,
             packets_surplus: 0,
             in_flight_count: 0,
+            connections: None,
             in_flight_capacity: 0,
             abandoned_requests: 0,
             warmup: false,

@@ -744,6 +744,7 @@ where
             snapshot.counts.in_flight_drops = std::mem::take(&mut phase.drops);
             snapshot.last_start = phase.last_start.take();
             snapshot.in_flight_count = self.limit.in_flight() as u64;
+            snapshot.connections = self.executor.connection_use();
             snapshot.in_flight_capacity = self.limit.capacity().unwrap_or(0) as u64;
             snapshot.abandoned_requests = abandoned[usize::from(!warmup)];
             snapshot.warmup = warmup;

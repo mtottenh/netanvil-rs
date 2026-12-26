@@ -11,9 +11,15 @@ use std::time::Duration;
 
 use common::*;
 use futures_util::future::join_all;
+use futures_util::stream::FuturesUnordered;
+use futures_util::StreamExt;
 use http::Response;
 use netanvil_http::{HttpConfig, HttpExecutor};
-use netanvil_types::{ConnectionPolicy, CountDistribution, HttpRequestSpec, HttpVersion};
+use netanvil_types::target::Targets;
+use netanvil_types::{
+    ConnectionPolicy, ConnectionUse, CountDistribution, HttpRequestSpec, HttpVersion,
+    RequestExecutor,
+};
 
 fn mixed(persistent_ratio: f64, lifetime: Option<CountDistribution>) -> ConnectionPolicy {
     ConnectionPolicy::Mixed {
@@ -455,4 +461,49 @@ fn http2_lifetime_survives_a_cancelled_request() {
             server.accepted()
         );
     });
+}
+
+/// Those that still wait for a connection to a target that is not used any more count as well.
+#[test]
+fn requests_that_wait_are_counted_over_all_targets() {
+    // They never answer.
+    let servers =
+        [(), ()].map(|_| raw_server(|_, stream| while read_request(&stream).is_some() {}));
+    block_on(async {
+        let executor = executor(ConnectionPolicy::KeepAlive, 2);
+        let urls = servers.each_ref().map(RawServer::url);
+        let specs: Vec<_> = [3, 5]
+            .iter()
+            .zip(&urls)
+            .flat_map(|(n, url)| vec![get(url); *n])
+            .collect();
+        let context = context();
+        let mut requests: FuturesUnordered<_> = specs
+            .iter()
+            .map(|spec| executor.execute(spec, &context))
+            .collect();
+        let is_early = compio::time::timeout(Duration::from_millis(100), requests.next()).await;
+        assert!(is_early.is_err());
+        let expected = Some(ConnectionUse {
+            open: 4,
+            waiting: 1 + 3,
+            at_file_limit: false,
+        });
+        assert_eq!(executor.connection_use(), expected);
+        executor.update_targets(&Targets::from(urls[..1].to_vec()));
+        assert_eq!(executor.connection_use(), expected);
+        drop(requests);
+        sleep_ms(50).await;
+        assert_eq!(executor.connection_use(), Some(ConnectionUse::default()));
+    });
+}
+
+/// hyper lets requests wait for a stream, and does not say how many.
+#[test]
+fn nobody_knows_how_many_wait_for_a_stream() {
+    let executor = http2(ConnectionPolicy::KeepAlive);
+    assert_eq!(executor.connection_use(), Some(ConnectionUse::default()));
+    let server = hello_server(None);
+    block_on(async { assert_ok(&send(&executor, get(server.url("http"))).await) });
+    assert_eq!(executor.connection_use(), None);
 }

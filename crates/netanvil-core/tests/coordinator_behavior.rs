@@ -13,9 +13,9 @@ use netanvil_core::{
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    Counts, Criterion, ExecutionResult, HoldCommand, MetricsCollector, MetricsSnapshot,
-    MetricsSummary, RateController, RateDecision, SaturationAssessment, ServerSignal,
-    TimingBreakdown,
+    ConnectionUse, Counts, Criterion, ExecutionResult, HoldCommand, MetricsCollector,
+    MetricsSnapshot, MetricsSummary, RateController, RateDecision, SaturationAssessment,
+    ServerSignal, TimingBreakdown,
 };
 
 /// 100 rps until the first tick, then 1000.
@@ -578,6 +578,11 @@ fn the_latest_in_flight_count_is_kept_between_reports() {
         let mut report = snapshot(1);
         report.in_flight_count = count;
         report.in_flight_capacity = 50;
+        report.connections = Some(ConnectionUse {
+            open: count - 2,
+            waiting: 2,
+            at_file_limit: true,
+        });
         fake.metrics_tx.send(report).unwrap();
     }
     fake.coordinator.tick();
@@ -585,7 +590,21 @@ fn the_latest_in_flight_count_is_kept_between_reports() {
     for update in fake.progress.borrow().iter() {
         assert_eq!(update.saturation.in_flight_count, 7);
         assert_eq!(update.saturation.in_flight_capacity, 50);
+        let connections = update.saturation.connections.unwrap();
+        assert_eq!((connections.open, connections.waiting), (5, 2));
+        assert!(connections.at_file_limit);
     }
+}
+
+/// They are about a moment, and the result is about the whole test.
+#[test]
+fn a_result_does_not_tell_who_waited_at_the_end() {
+    let mut report = snapshot(5);
+    report.connections = Some(ConnectionUse {
+        waiting: 3,
+        ..Default::default()
+    });
+    assert_eq!(result_of(report).saturation.connections, None);
 }
 
 /// What the observer of the workers was told, and when progress came.

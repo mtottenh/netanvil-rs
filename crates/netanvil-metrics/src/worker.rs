@@ -4,7 +4,7 @@
 //! aggregate for each would take half a megabyte of histograms per worker, so there
 //! are only sums, and the p99 of the latest report.
 
-use netanvil_types::{Counts, MetricsSnapshot};
+use netanvil_types::{ConnectionUse, Counts, MetricsSnapshot};
 
 use crate::histogram::quantile_ns;
 
@@ -36,6 +36,8 @@ pub struct WorkerWindow {
     pub in_flight: Option<u64>,
     /// 0 = unlimited.
     pub in_flight_capacity: u64,
+    /// How its connections were used when it reported, if that is known.
+    pub connections: Option<ConnectionUse>,
 }
 
 impl WorkerWindow {
@@ -50,6 +52,7 @@ impl WorkerWindow {
         self.spin_ns += report.spin_ns;
         self.worker_ns += report.worker_ns;
         self.in_flight = Some(report.in_flight_count);
+        self.connections = report.connections;
         self.in_flight_capacity = report.in_flight_capacity;
         let samples = report.latency_histogram.len();
         if self.is_enough(samples) {
@@ -72,6 +75,7 @@ impl WorkerWindow {
         self.worker_ns += later.worker_ns;
         if later.in_flight.is_some() {
             self.in_flight = later.in_flight;
+            self.connections = later.connections;
             self.in_flight_capacity = later.in_flight_capacity;
         }
         if self.is_enough(later.samples) {
@@ -119,6 +123,10 @@ mod tests {
         }
         let mut report = collector.snapshot();
         report.in_flight_count = requests / 10;
+        report.connections = Some(ConnectionUse {
+            open: requests / 10,
+            ..Default::default()
+        });
         report
     }
 
@@ -135,6 +143,7 @@ mod tests {
         assert_eq!(window.worker_delay_sum_ns, 100 * 5_000_000);
         assert_eq!(window.longest_delay_ns, 5_000_000);
         assert_eq!(window.in_flight, Some(8));
+        assert_eq!(window.connections.unwrap().open, 8);
         assert!(is_about(window.response_p99_ns, 30.0), "{window:?}");
 
         // The rest of a test can be a handful of requests, or none.

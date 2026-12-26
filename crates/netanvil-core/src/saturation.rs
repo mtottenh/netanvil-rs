@@ -7,7 +7,8 @@ use hdrhistogram::Histogram;
 use netanvil_metrics::histogram::new_latency_histogram;
 use netanvil_metrics::AggregateMetrics;
 use netanvil_types::{
-    ClientSignal, MetricsSnapshot, SaturationAssessment, SaturationInfo, ServerSignal, WorkerDrops,
+    ClientSignal, ConnectionUse, MetricsSnapshot, SaturationAssessment, SaturationInfo,
+    ServerSignal, WorkerDrops,
 };
 
 use crate::timer_thread::{HandoutCounts, TimerStats};
@@ -80,6 +81,7 @@ const TICKS_TO_RECOVER: u32 = 2;
 #[derive(Clone, Copy)]
 struct WorkerLoad {
     in_flight: u64,
+    connections: Option<ConnectionUse>,
     capacity: u64,
     reported_at: Instant,
 }
@@ -141,6 +143,7 @@ impl SaturationDetector {
             workers: vec![
                 WorkerLoad {
                     in_flight: 0,
+                    connections: None,
                     capacity: 0,
                     reported_at: start,
                 };
@@ -205,6 +208,7 @@ impl SaturationDetector {
     ) {
         self.workers[worker] = WorkerLoad {
             in_flight: report.in_flight_count,
+            connections: report.connections,
             capacity: report.in_flight_capacity,
             reported_at,
         };
@@ -212,6 +216,11 @@ impl SaturationDetector {
 
     pub fn in_flight(&self) -> u64 {
         self.workers.iter().map(|w| w.in_flight).sum()
+    }
+
+    /// `None` if one of the workers does not know.
+    fn connections(&self) -> Option<ConnectionUse> {
+        self.workers.iter().map(|worker| worker.connections).sum()
     }
 
     /// For how long a worker has not reported, if that is too long.
@@ -368,6 +377,8 @@ impl SaturationDetector {
         };
         let mut info = SaturationInfo {
             rate_achievement: achievement(counts.requests, self.expected),
+            // Those of the last moment say nothing about the test.
+            connections: None,
             ..assess(&load, total)
         };
         let per_worker: Vec<_> = timer.per_worker_measured().collect();
@@ -390,6 +401,7 @@ impl SaturationDetector {
     fn state(&self, total: &AggregateMetrics) -> Load {
         Load {
             in_flight: self.in_flight(),
+            connections: self.connections(),
             in_flight_capacity: self.workers.iter().map(|w| w.capacity).sum(),
             usual_service_ns: self.usual_speed.of(total),
             ..Default::default()
@@ -451,6 +463,8 @@ pub(crate) struct Load {
     /// Requests in flight now, and the limit (0 = unlimited).
     pub in_flight: u64,
     pub in_flight_capacity: u64,
+    /// How the connections are used now, if that is known.
+    pub connections: Option<ConnectionUse>,
     /// The server stopped answering, see [`StallDetector`].
     pub stalled: bool,
     /// That was so until the end of the test.
@@ -590,6 +604,7 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
         assessment: SaturationAssessment::Healthy,
         in_flight_drops: metrics.counts().in_flight_drops,
         in_flight_count: load.in_flight,
+        connections: load.connections,
         in_flight_capacity: load.in_flight_capacity,
         server_signals: server_signals(load, metrics),
         client_signals: Vec::new(),

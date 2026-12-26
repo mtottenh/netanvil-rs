@@ -18,9 +18,9 @@ use netanvil_http::{HeaderTransformer, NoopTransformer, SimpleGenerator};
 use netanvil_metrics::HdrMetricsCollector;
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    Counts, EventRecorder, ExecutionResult, GenerateError, HttpRequestSpec, MetricsCollector,
-    MetricsSnapshot, NoopEventRecorder, RequestContext, RequestExecutor, RequestGenerator,
-    RequestTransformer, TimingBreakdown,
+    ConnectionUse, Counts, EventRecorder, ExecutionResult, GenerateError, HttpRequestSpec,
+    MetricsCollector, MetricsSnapshot, NoopEventRecorder, RequestContext, RequestExecutor,
+    RequestGenerator, RequestTransformer, TimingBreakdown,
 };
 
 // ---------------------------------------------------------------------------
@@ -72,6 +72,12 @@ impl RequestExecutor for MockExecutor {
 
 struct FnExecutor<F>(F);
 
+const IN_USE: ConnectionUse = ConnectionUse {
+    open: 2,
+    waiting: 3,
+    at_file_limit: false,
+};
+
 impl<F, Fut> RequestExecutor for FnExecutor<F>
 where
     F: Fn(HttpRequestSpec, u64) -> Fut,
@@ -79,6 +85,10 @@ where
 {
     type Spec = HttpRequestSpec;
     type PacketSource = netanvil_types::NoopPacketSource;
+
+    fn connection_use(&self) -> Option<ConnectionUse> {
+        Some(IN_USE)
+    }
 
     async fn execute(&self, spec: &HttpRequestSpec, context: &RequestContext) -> ExecutionResult {
         let start = Instant::now();
@@ -685,6 +695,7 @@ fn a_worker_reports_when_the_sending_ends() {
     let (report, end) = driver.join().unwrap();
     let report = report.expect("a report before the end");
     assert_eq!((report.counts.requests, report.in_flight_count), (1, 1));
+    assert_eq!(report.connections, Some(IN_USE));
     assert_eq!(end.unwrap().abandoned_requests, 1);
 }
 

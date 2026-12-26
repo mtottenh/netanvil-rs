@@ -17,7 +17,7 @@ use netanvil_net::{
 use netanvil_types::redis_spec::RedisRequestSpec;
 use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext};
 use netanvil_types::target::Targets;
-use netanvil_types::{ConnectionPolicy, Protocol, RequestExecutor};
+use netanvil_types::{ConnectionPolicy, ConnectionUse, Protocol, RequestExecutor};
 
 use crate::resp::{self, RespValue};
 
@@ -173,6 +173,10 @@ impl RequestExecutor for RedisExecutor {
                 self.request(spec, &attempt),
             )
             .await
+    }
+
+    fn connection_use(&self) -> Option<ConnectionUse> {
+        Some(self.pool.connection_use())
     }
 
     fn update_targets(&self, targets: &Targets) {

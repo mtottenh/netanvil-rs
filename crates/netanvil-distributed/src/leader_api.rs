@@ -340,10 +340,13 @@ fn test_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Vec
         WithoutContent(Value),
     }
     let mut info = state.queue.get_info(id).ok_or_else(no_such_test)?;
-    let progress = state.queue.get_progress(id);
+    let mut progress = state.queue.get_progress(id);
     let sees_all = sees_all(caller, &info);
     if !sees_all {
         hide_errors(&mut info, None);
+        if let Some(progress) = &mut progress {
+            progress.totals.hide_messages();
+        }
     }
 
     let config = state.queue.get_entry(id).map(|entry| match sees_all {

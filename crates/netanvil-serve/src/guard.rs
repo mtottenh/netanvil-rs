@@ -14,11 +14,11 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use tokio::time::Instant;
 
-use crate::access::{Client, Rules};
+use crate::access::{Client, Person, Rules};
 use crate::answer::Refused;
 use crate::audit::{has_changed, is_change, is_recorded, Asked};
 use crate::bodies::{is_large, Places, MAX_BODY_BYTES, MAX_COMMAND_BYTES};
-use crate::changes::{Changes, Maker, TooMany};
+use crate::changes::{Changes, TooMany};
 use crate::limits::{Limits, Place};
 use crate::{Audit, Door, Permission, ServerTls, Service};
 
@@ -125,23 +125,16 @@ impl Guard {
         self.refuse(asked, Refused::new(StatusCode::FORBIDDEN, why))
     }
 
-    /// Count a change, or say why it cannot be made now. Whoever ends something is never refused.
-    fn begin_change(&self, asked: &mut Asked, change: &Change) -> Result<(), Response> {
+    /// Count a change, or say why it cannot be made now.
+    fn begin_change(&self, asked: &Asked, change: &Change) -> Result<(), Response> {
         let most = self.limits.changes;
-        let Err(TooMany { wait, is_news }) = self.changes.begin(&change.maker, most, change.at)
+        let Err(TooMany { wait, is_news }) = self.changes.begin(&change.person, most, change.at)
         else {
             return Ok(());
         };
         let period = Service::CHANGES_PERIOD.as_secs();
         let who = asked.client.caller.as_ref().map(|caller| caller.who());
         let who = who.map_or("?".into(), |who| who.name.to_string());
-        if change.maker.ends {
-            if is_news {
-                tracing::warn!("{who} has ended tests or held rates more than {most} times in {period} seconds");
-            }
-            asked.is_one_of_too_many = true;
-            return Ok(());
-        }
         if is_news {
             tracing::warn!(
                 "{who} has made more than {most} changes in {period} seconds: others are refused"
@@ -166,20 +159,20 @@ impl Guard {
     }
 }
 
-/// A change that somebody wants to make.
+/// A change that somebody wants to make, and that counts.
 struct Change {
-    maker: Maker,
+    person: Person,
     at: Instant,
 }
 
 impl Change {
-    /// Anything else is none.
+    /// Whoever ends something is never refused. Each of those has a line as well, but there
+    /// cannot be more of them than there were tests and holds.
     fn new(client: &Client, purpose: Purpose) -> Option<Self> {
-        let Purpose { needed, ends } = purpose;
-        let caller = client.caller.as_ref().ok().filter(|_| is_change(needed))?;
-        let person = caller.who().person();
+        let counts = is_change(purpose.needed) && !purpose.ends;
+        let caller = client.caller.as_ref().ok().filter(|_| counts)?;
         Some(Self {
-            maker: Maker { person, ends },
+            person: caller.who().person(),
             at: Instant::now(),
         })
     }
@@ -271,7 +264,7 @@ pub(crate) async fn require(
         Err(e) => return refuse(e),
     };
     let needed = purpose.needed;
-    let mut asked = Asked::new(client, Some(needed), &mut request).await;
+    let asked = Asked::new(client, Some(needed), &mut request).await;
     if !asked.client.may(needed) {
         return guard.deny(&asked);
     }
@@ -303,7 +296,7 @@ pub(crate) async fn require(
     }
     let change = Change::new(&asked.client, purpose);
     if let Some(change) = &change {
-        if let Err(response) = guard.begin_change(&mut asked, change) {
+        if let Err(response) = guard.begin_change(&asked, change) {
             return response;
         }
     }
@@ -316,9 +309,9 @@ pub(crate) async fn require(
             Refused::new(StatusCode::INTERNAL_SERVER_ERROR, error).into_response()
         });
         guard.audit.record(&asked, &response);
-        if let Some(Change { maker, at }) = change {
-            if !has_changed(needed, response.status()) {
-                guard.changes.undo(&maker, at);
+        if let Some(Change { person, at }) = change {
+            if !has_changed(needed, &response) {
+                guard.changes.undo(&person, at);
             }
         }
         response

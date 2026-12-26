@@ -568,11 +568,12 @@ async fn delete_hold(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
     Path(id): Path<String>,
-) -> Answer<ReleaseResponse> {
+) -> Result<impl IntoResponse, Refused> {
     let id = TestId(id);
     let sent = state.queue.send_release(&id, &caller);
-    sent.map_err(|e| not_sent(&state, &id, e))?;
-    Ok(Json(ReleaseResponse::resumed()))
+    let was_held = sent.map_err(|e| not_sent(&state, &id, e))?;
+    let body = Json(ReleaseResponse::resumed());
+    Ok((About::nothing_unless(was_held), body))
 }
 
 /// The rate controller of a running test, and what can be changed about it.
@@ -672,11 +673,9 @@ async fn cancel_test(
     let action = |action| Json(json!({ "ok": true, "action": action })).into_response();
     let id = TestId(id);
     let queue = state.queue.clone();
-    let cancel = move || match now {
-        Some(now) => queue.stop(&id, now, &caller),
-        None => queue.cancel(&id, &caller),
-    };
-    Ok(match elsewhere(cancel).await? {
+    let end = move || queue.end(&id, now, &caller);
+    let (result, has_changed) = elsewhere(end).await?;
+    let answer = match result {
         CancelResult::Cancelled => action("cancelled"),
         CancelResult::NotForGood(why) => {
             let error = format!("cancelled, but that could not be stored: {why}");
@@ -698,7 +697,8 @@ async fn cancel_test(
             return Err(Refused::conflict(format!("test already {status}")))
         }
         CancelResult::NotFound => return Err(no_such_test()),
-    })
+    };
+    Ok((About::nothing_unless(has_changed), answer).into_response())
 }
 
 /// The agents as last seen.

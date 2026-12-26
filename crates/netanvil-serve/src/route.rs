@@ -167,7 +167,9 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     }
 
     /// The same as [`Self::add`] for a route that ends a test, or the hold of its rate, and does
-    /// nothing else. It works for somebody who has made too many other changes.
+    /// nothing else. It works for somebody who has made too many other changes, any number of
+    /// times. So the handler has to say with [`About::Nothing`](crate::About::Nothing) if that
+    /// had ended already.
     pub fn add_end<H: Handler<T, S>, T: 'static>(
         self,
         permission: Permission,

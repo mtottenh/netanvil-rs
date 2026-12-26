@@ -1255,7 +1255,7 @@ and does not start without it.
 | `user` | At a leader daemon, the ID in the list of users, as in `users list` |
 | `permission` | What was needed, such as `submit_plugin`. For a path that does not exist, `null` |
 | `method`, `path` | The request. What a client has written is cut after 200 characters |
-| `test`, `signal` | The ID of the test and the name of the signal that it is about, or `null` |
+| `test`, `signal` | The ID of the test, however the path is written, and the name of the signal that it is about, or `null` |
 | `status`, `error` | The answer, and what was wrong if it is not a success |
 | `proof` | For a login: with what somebody has proven who they are, for example `ssh-key` and the fingerprint of the key |
 | `left_out` | How many of the same there were between the last line about them and this one |
@@ -1272,15 +1272,18 @@ minute, 100 different ones of one person are told apart, however many certificat
 has. Beyond that, all signals share one line per minute, and so do all refusals, with their
 number in `left_out`. Reads, and requests that are not possible, are only in the log, at the
 level `debug`. So are those of a leader to an agent, which writes down instead whose test it
-prepares.
+prepares, and requests that change nothing because it was so already: to release a rate that
+nobody holds, or to end a test once more that has been told to end at once.
 
 Nothing else is left out or put together, so there is a limit instead: one person can make
 600 changes within a minute. The next one is answered with 429, and `Retry-After` says when
 there is room again. A person is whoever has the same entry in the list of users, or, where
 there is no such list, the same name in the certificate, however many certificates they have.
-Whoever ends a test, or the hold of its rate, is never refused because of this. If somebody
-does so more than 600 times within a minute, the same request on the same test shares its
-lines as signals do.
+Whoever ends a test, or the hold of its rate, is never refused because of this. That needs no
+limit, as each hold ends once, and a test hears at most three times that it should end sooner.
+So whatever somebody has sent before, each change has a line with the person, the test and
+the time. The handler of such a route has to say if nothing has changed (`About::Nothing`), or
+it gets a line each time.
 
 Logins have the same limit: one person can log in 600 times within a minute, and then gets 503
 until there is room again. So there is an upper limit for what one person can add to the file,

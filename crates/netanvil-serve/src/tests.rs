@@ -788,6 +788,10 @@ fn a_person_can_only_make_so_many_changes_within_a_minute() {
     async fn conflict() -> Refused {
         Refused::conflict("not now")
     }
+    #[utoipa::path(delete, path = "/hold", responses((status = 200)))]
+    async fn already_done() -> impl axum::response::IntoResponse {
+        (About::nothing_unless(false), "ok")
+    }
     let routes = || {
         use Permission::*;
         Routes::default()
@@ -797,6 +801,7 @@ fn a_person_can_only_make_so_many_changes_within_a_minute() {
             .add(ControlOwnTests, route!(name))
             .add(ControlOwnTests, route!(conflict))
             .add_end(ControlOwnTests, route!(stop))
+            .add_end(ControlOwnTests, route!(already_done))
     };
     let dir = tempfile::tempdir().unwrap();
     // Without a login, the name says who somebody is, and with one it is the ID.
@@ -849,18 +854,18 @@ fn a_person_can_only_make_so_many_changes_within_a_minute() {
             assert!(answer.starts_with("HTTP/1.1 200 "), "{request}: {answer}");
         };
         for _ in 0..5 {
-            ["PUT /signal", "POST /stop", "GET /see"]
+            ["PUT /signal", "DELETE /hold", "POST /stop", "GET /see"]
                 .iter()
                 .for_each(&send);
         }
         if n == 0 {
             assert_eq!(status("operator:bob", "PUT /own"), 200);
         }
-        // Beyond the limit, stops share a line like signals: the fifth is in one that comes
-        // later, with its number.
-        let lines = lines(&path, 3 + 4 + 1 + usize::from(n == 0));
+        // Also beyond the limit, each stop has a line of its own. That of the signals comes
+        // later.
+        let lines = lines(&path, 3 + 5 + 1 + usize::from(n == 0));
         let of = |path: &str| lines.iter().filter(|line| line["path"] == path).count();
-        assert_eq!((of("/stop"), of("/signal")), (4, 1));
+        assert_eq!((of("/stop"), of("/hold"), of("/signal")), (5, 0, 1));
     }
 }
 

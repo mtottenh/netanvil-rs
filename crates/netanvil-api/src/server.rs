@@ -6,7 +6,7 @@ use netanvil_core::WorkerCommand;
 use netanvil_proto::TestStatus;
 use netanvil_serve::{Access, Permission, Port, Refused, Route, Routes, Service};
 
-use crate::control::{self, Controls, Needed, Purpose, RunningTest};
+use crate::control::{self, Commands, Controls, Needed, Purpose, RunningTest};
 use crate::state::SharedState;
 
 /// Handle to a running control server. Drop to shut down.
@@ -47,12 +47,14 @@ impl Controls for ControlState {
         status
     }
 
-    fn stop(&self) -> Result<(), Refused> {
+    fn stop(&self) -> Result<bool, Refused> {
+        let before = self.0.shown.ask_to_stop();
         // The first one has no effect if the test has just come to its end.
-        self.0.send(match self.0.shown.ask_to_stop() {
-            true => WorkerCommand::Stop,
-            false => WorkerCommand::StopNow,
-        })
+        self.0.send(match before {
+            0 => WorkerCommand::Stop,
+            _ => WorkerCommand::StopNow,
+        })?;
+        Ok(before < 2)
     }
 }
 
@@ -102,7 +104,7 @@ impl ControlServer {
         };
         let state = ControlState(RunningTest {
             shown: shared_state,
-            commands,
+            commands: Commands::new(commands),
         });
         Ok((Self { service, state }, test))
     }
@@ -115,13 +117,19 @@ impl ControlServer {
         self.service.local()
     }
 
+    /// See [`Service::set_audit`].
+    #[cfg(feature = "testing")]
+    pub fn set_audit(&mut self, audit: netanvil_serve::Audit) {
+        self.service.set_audit(audit);
+    }
+
     /// The address that the server listens on.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.service.local_addr()
     }
 
     /// Where the test gets its commands from, for others that control it as well.
-    pub fn commands(&self) -> flume::Sender<WorkerCommand> {
+    pub fn commands(&self) -> Commands {
         self.state.0.commands.clone()
     }
 

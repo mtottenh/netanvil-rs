@@ -260,11 +260,10 @@ impl Controls for Agent {
         status
     }
 
-    fn stop(&self) -> Result<(), Refused> {
+    fn stop(&self) -> Result<bool, Refused> {
         let mut node = self.lock();
         let test = node.test.as_mut().filter(|test| !test.is_finished());
-        test.ok_or_else(no_test)?.stop_locally();
-        Ok(())
+        Ok(test.ok_or_else(no_test)?.stop_locally())
     }
 }
 

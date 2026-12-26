@@ -187,6 +187,8 @@ struct RunningTest {
     is_ending: Arc<AtomicBool>,
     /// A client has cancelled it, before the end of its load or after.
     was_cancelled: bool,
+    /// Its rate is held, or will be when it gets the commands.
+    is_held: bool,
 }
 
 /// Why a command was not passed on.
@@ -586,30 +588,26 @@ impl TestQueue {
         live.map_or(0, |live| live.bytes_of_news(id, question) as u64)
     }
 
-    /// Pass a change to the running test, for somebody who may control it.
-    fn change(
-        &self,
-        id: &TestId,
-        by: &Caller,
-        command: LeaderCommand,
-        what: &str,
-    ) -> Result<(), NotSent> {
+    /// Hold the rate of the running test, for somebody who may control it.
+    pub fn send_hold(&self, id: &TestId, rps: f64, by: &Caller) -> Result<(), NotSent> {
         let mut inner = self.lock();
         inner.check_control(id, by)?;
-        inner.send(id, command)?.changed(by.who(), what);
+        let test = inner.send(id, LeaderCommand::Hold(HoldCommand::Hold(rps)))?;
+        let what = format!("hold at {rps} requests/s");
+        test.changed(by.who(), &what);
         Ok(())
     }
 
-    /// Send a hold command to the currently running test.
-    pub fn send_hold(&self, id: &TestId, rps: f64, by: &Caller) -> Result<(), NotSent> {
-        let command = LeaderCommand::Hold(HoldCommand::Hold(rps));
-        self.change(id, by, command, &format!("hold at {rps} requests/s"))
-    }
-
-    /// Send a release command to the currently running test.
-    pub fn send_release(&self, id: &TestId, by: &Caller) -> Result<(), NotSent> {
-        let command = LeaderCommand::Hold(HoldCommand::Release);
-        self.change(id, by, command, "release")
+    /// The same to end that. Returns whether the rate was held.
+    pub fn send_release(&self, id: &TestId, by: &Caller) -> Result<bool, NotSent> {
+        let mut inner = self.lock();
+        inner.check_control(id, by)?;
+        let was_held = inner.running(id).is_some_and(|test| test.is_held);
+        let test = inner.send(id, LeaderCommand::Hold(HoldCommand::Release))?;
+        if was_held {
+            test.changed(by.who(), "release");
+        }
+        Ok(was_held)
     }
 
     /// Push an external signal to the currently running test, whosever that is.
@@ -685,24 +683,31 @@ impl TestQueue {
     /// has ended by itself is not cancelled by the first call, as the client could not
     /// know that. The second call ends the wait for requests in flight.
     pub fn cancel(&self, id: &TestId, by: &Caller) -> Result<CancelResult, Refused> {
-        self.end(id, None, by)
+        self.end(id, None, by).map(|(result, _)| result)
     }
 
     /// The same for somebody who knows whether the test still sends requests: `now`
     /// says whether to wait for those in flight. Calling it again changes nothing.
     pub fn stop(&self, id: &TestId, now: bool, by: &Caller) -> Result<CancelResult, Refused> {
-        self.end(id, Some(now), by)
+        self.end(id, Some(now), by).map(|(result, _)| result)
     }
 
-    fn end(&self, id: &TestId, now: Option<bool>, by: &Caller) -> Result<CancelResult, Refused> {
-        let (result, to_store) = {
+    /// [`stop`](Self::stop), or [`cancel`](Self::cancel) if there is no `now`. Also returns
+    /// whether that has changed anything.
+    pub fn end(
+        &self,
+        id: &TestId,
+        now: Option<bool>,
+        by: &Caller,
+    ) -> Result<(CancelResult, bool), Refused> {
+        let (ended, to_store) = {
             let mut inner = self.lock();
             inner.check_control(id, by)?;
             inner.cancel(id, now, Some(by.who()))
         };
         Ok(match self.store(to_store) {
-            Err(e) if e.can_run_again => CancelResult::NotForGood(e.why),
-            _ => result,
+            Err(e) if e.can_run_again => (CancelResult::NotForGood(e.why), true),
+            _ => ended,
         })
     }
 
@@ -742,7 +747,7 @@ impl TestQueue {
         let mut inner = self.lock();
         match inner.is_own(id) {
             // Such a test is not stored.
-            true => inner.cancel(id, now, None).0,
+            true => inner.cancel(id, now, None).0 .0,
             false => CancelResult::NotFound,
         }
     }
@@ -935,6 +940,7 @@ impl TestQueue {
                 signals: SignalStore::default(),
                 is_ending,
                 was_cancelled: false,
+                is_held: false,
             });
             let shown = entry.config.clone();
             (entry.bytes.map(|_| (entry, files)), shown)
@@ -1194,33 +1200,43 @@ impl QueueInner {
             let why = "too many changes wait for the test to take them: try again later";
             return Err(Refused::new(StatusCode::TOO_MANY_REQUESTS, why).into());
         }
+        let holds = match &command {
+            LeaderCommand::Hold(command) => matches!(command, HoldCommand::Hold(_)),
+            _ => test.is_held,
+        };
         let sent = test.commands.send(command);
         sent.map_err(|_| NotSent::Ending)?;
+        test.is_held = holds;
         Ok(&mut test.entry.info)
     }
 
-    /// See [`TestQueue::cancel`] and, if `now` is given, [`TestQueue::stop`]. If the test
-    /// has ended with this, that has to be stored.
+    /// See [`TestQueue::end`]. If the test has ended with this, that has to be stored.
     fn cancel(
         &mut self,
         id: &TestId,
         now: Option<bool>,
         by: Option<&Who>,
-    ) -> (CancelResult, Option<ToStore>) {
+    ) -> ((CancelResult, bool), Option<ToStore>) {
         if let Some(mut entry) = self.pending.remove(id) {
             entry.info.stopped_by = by.cloned();
             let to_store = self.end(entry, TestStatus::Cancelled, None, None);
-            return (CancelResult::Cancelled, to_store);
+            return ((CancelResult::Cancelled, true), to_store);
         }
         (self.cancel_running(id, now, by), None)
     }
 
-    fn cancel_running(&mut self, id: &TestId, now: Option<bool>, by: Option<&Who>) -> CancelResult {
+    fn cancel_running(
+        &mut self,
+        id: &TestId,
+        now: Option<bool>,
+        by: Option<&Who>,
+    ) -> (CancelResult, bool) {
         let running = self.running.as_mut();
         if let Some(running) = running.filter(|test| test.entry.info.id == *id) {
             let is_second = std::mem::replace(&mut running.was_cancelled, true);
             let now = now.unwrap_or(is_second);
-            if now && !self.store.unwanted().contains(&id.0) {
+            let ends_wait = now && !self.store.unwanted().contains(&id.0);
+            if ends_wait {
                 let mut ids = self.store.unwanted().to_vec();
                 ids.push(id.0.clone());
                 self.store.set_unwanted(ids);
@@ -1231,17 +1247,20 @@ impl QueueInner {
                 true => LeaderCommand::CancelNow,
                 false => LeaderCommand::Cancel,
             });
+            // The first one decides what the next one does.
+            let has_changed = !was_ending || !is_second || ends_wait;
             if was_ending && !now {
-                return CancelResult::OnlyWaiting;
+                return (CancelResult::OnlyWaiting, has_changed);
             }
             let stopped_by = &mut running.entry.info.stopped_by;
             *stopped_by = stopped_by.take().or(by.cloned());
-            return CancelResult::Stopping;
+            return (CancelResult::Stopping, has_changed);
         }
-        match self.info(id) {
+        let result = match self.info(id) {
             Some(info) => CancelResult::AlreadyDone(info.status),
             None => CancelResult::NotFound,
-        }
+        };
+        (result, false)
     }
 
     fn unstored(&self, id: &TestId) -> Option<&Finished> {
@@ -1627,6 +1646,7 @@ mod tests {
             signals: SignalStore::default(),
             is_ending: Arc::new(is_ending.into()),
             was_cancelled: false,
+            is_held: false,
         });
         drop(inner);
         (queue, id)
@@ -1753,7 +1773,7 @@ mod tests {
         let olga = operator("olga");
         let id = submit(&queue, &olga);
         let (result, to_store) = queue.lock().cancel(&id, None, Some(olga.who()));
-        assert_eq!(result, CancelResult::Cancelled);
+        assert_eq!(result, (CancelResult::Cancelled, true));
         let shown = || {
             let of_list = queue.list().into_iter().map(|test| test.status);
             let of_list: Vec<_> = of_list.collect();
@@ -1939,6 +1959,61 @@ mod tests {
             let info = queue.get_info(&id).unwrap();
             assert_eq!(info.stopped_by.as_ref(), stopped_by.map(Caller::who));
         }
+    }
+
+    /// Only what is different afterwards counts as a change, which has a line in the audit log.
+    #[test]
+    fn whoever_repeats_an_end_changes_nothing() {
+        let [ann, bob] = ["ann", "bob"].map(operator);
+        let (cancel, wait, now) = (None, Some(false), Some(true));
+        for (is_ending, ends) in [
+            (
+                false,
+                &[(cancel, true), (cancel, true), (cancel, false)][..],
+            ),
+            (
+                false,
+                &[(wait, true), (wait, false), (now, true), (now, false)],
+            ),
+            (false, &[(now, true), (wait, false), (cancel, false)]),
+            (false, &[(wait, true), (cancel, true), (wait, false)]),
+            // After the first one, the next one is the second.
+            (true, &[(cancel, true), (cancel, true), (cancel, false)]),
+            (true, &[(wait, true), (wait, false)]),
+        ] {
+            let (queue, id) = with_running(is_ending);
+            for (i, &(now, expected)) in ends.iter().enumerate() {
+                let by = [&ann, &bob][i % 2];
+                let has_changed = queue.end(&id, now, by).unwrap().1;
+                assert_eq!(has_changed, expected, "{is_ending} {ends:?}: {i}");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let id = submit(&queue, &ann);
+        let done = CancelResult::AlreadyDone(TestStatus::Cancelled);
+        for expected in [(CancelResult::Cancelled, true), (done, false)] {
+            assert_eq!(queue.end(&id, None, &bob), Ok(expected));
+        }
+
+        let (queue, id) = with_running(false);
+        let (commands, _received) = flume::unbounded();
+        queue.lock().running.as_mut().unwrap().commands = commands;
+        let changes = || queue.get_info(&id).unwrap().changes.len();
+        assert_eq!(queue.send_release(&id, &ann), Ok(false));
+        assert_eq!(changes(), 0);
+        for _ in 0..2 {
+            queue.send_hold(&id, 5.0, &ann).unwrap();
+        }
+        assert_eq!(queue.send_release(&id, &bob), Ok(true));
+        assert_eq!(queue.send_release(&id, &bob), Ok(false));
+        assert_eq!(changes(), 3);
+        // Something else in between makes no difference.
+        queue.send_hold(&id, 5.0, &ann).unwrap();
+        queue
+            .send_signal(&id, "load".to_string().try_into().unwrap(), 1.0, &ann)
+            .unwrap();
+        assert_eq!(queue.send_release(&id, &bob), Ok(true));
     }
 
     /// A coordinator that does not listen for a while.
@@ -2319,6 +2394,7 @@ mod tests {
             signals: SignalStore::default(),
             is_ending: Arc::default(),
             was_cancelled: false,
+            is_held: false,
         });
         let to_store = inner.record_outcome(Ok(distributed()));
         // To copy a large one would hold up everybody who needs the queue.

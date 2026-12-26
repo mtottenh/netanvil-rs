@@ -226,8 +226,8 @@ killed.
 Every other change has a line of its own, so one person can make 600 changes within a
 minute. The next one is answered with 429, and _Retry-After_ says in how many seconds there
 is room again. Signals have no such limit. A test, or the hold of its rate, can always be
-ended: only if somebody does so more than 600 times within a minute, repetitions share
-their lines, as with signals.
+ended, and that has a line as well. There is none if nothing changes with it, for example
+because nobody holds the rate.
 
 The file grows with each change and with each login. Many jobs can share one entry in the
 list, but it is only good for 600 logins within a minute. The file can be moved away at

@@ -33,8 +33,8 @@ struct SharedStateInner {
     pub target_changes: Option<TargetChanges>,
     /// It sends no more requests, or has been told to stop.
     pub is_ending: bool,
-    /// Somebody has asked it to stop, before its end or after.
-    pub was_asked_to_stop: bool,
+    /// How often somebody has asked it to stop, before its end or after.
+    pub asked_to_stop: u64,
 }
 
 impl Default for SharedState {
@@ -89,11 +89,13 @@ impl SharedState {
         self.inner.lock().unwrap().is_ending = true;
     }
 
-    /// Somebody asks the test to stop. Returns whether that is the first time.
-    pub(crate) fn ask_to_stop(&self) -> bool {
+    /// Somebody asks the test to stop. Returns how often that was before.
+    pub(crate) fn ask_to_stop(&self) -> u64 {
         let mut inner = self.inner.lock().unwrap();
         inner.is_ending = true;
-        !std::mem::replace(&mut inner.was_asked_to_stop, true)
+        let before = inner.asked_to_stop;
+        inner.asked_to_stop += 1;
+        before
     }
 
     pub fn is_ending(&self) -> bool {

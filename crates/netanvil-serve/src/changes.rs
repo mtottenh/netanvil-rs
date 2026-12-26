@@ -13,15 +13,7 @@ use crate::access::Person;
 use crate::Service;
 
 #[derive(Default)]
-pub(crate) struct Changes(Mutex<HashMap<Maker, Made>>);
-
-/// Whose changes are counted together. Those that end something, a test or the hold of its
-/// rate, are counted for themselves, as they go on when the others are refused.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Maker {
-    pub person: Person,
-    pub ends: bool,
-}
+pub(crate) struct Changes(Mutex<HashMap<Person, Made>>);
 
 #[derive(Default)]
 struct Made {
@@ -42,12 +34,12 @@ pub(crate) struct TooMany {
 
 impl Changes {
     /// Somebody wants to change something, after `most` changes at most.
-    pub fn begin(&self, maker: &Maker, most: usize, now: Instant) -> Result<(), TooMany> {
+    pub fn begin(&self, person: &Person, most: usize, now: Instant) -> Result<(), TooMany> {
         let mut all = self.0.lock().unwrap();
         let is_recent = |time: &Instant| now.duration_since(*time) < Service::CHANGES_PERIOD;
         // Nobody is remembered for good.
         all.retain(|_, made| made.times.back().is_some_and(is_recent));
-        let made = all.entry(maker.clone()).or_default();
+        let made = all.entry(person.clone()).or_default();
         let old = made.times.partition_point(|time| !is_recent(time));
         made.times.drain(..old);
         if made.times.len() < most {
@@ -65,9 +57,9 @@ impl Changes {
     }
 
     /// What has [begun](Self::begin) then has changed nothing.
-    pub fn undo(&self, maker: &Maker, began: Instant) {
+    pub fn undo(&self, person: &Person, began: Instant) {
         let mut all = self.0.lock().unwrap();
-        let Some(made) = all.get_mut(maker) else {
+        let Some(made) = all.get_mut(person) else {
             return;
         };
         if let Some(at) = made.times.iter().rposition(|time| *time == began) {
@@ -80,16 +72,13 @@ impl Changes {
 mod tests {
     use super::*;
 
-    fn maker(name: &str) -> Maker {
-        Maker {
-            person: Person::Named(name.parse().unwrap()),
-            ends: false,
-        }
+    fn named(name: &str) -> Person {
+        Person::Named(name.parse().unwrap())
     }
 
     #[test]
     fn a_person_has_a_number_of_changes_in_any_minute() {
-        let (changes, ann) = (Changes::default(), maker("ann"));
+        let (changes, ann) = (Changes::default(), named("ann"));
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
         assert_eq!(changes.begin(&ann, 2, at(0)), Ok(()));
@@ -109,12 +98,7 @@ mod tests {
         assert_eq!(changes.begin(&ann, 2, at(115)), too_many(5, true));
 
         // Others have their own.
-        assert_eq!(changes.begin(&maker("bob"), 2, at(115)), Ok(()));
-        let ends = Maker {
-            ends: true,
-            ..ann.clone()
-        };
-        assert_eq!(changes.begin(&ends, 2, at(115)), Ok(()));
+        assert_eq!(changes.begin(&named("bob"), 2, at(115)), Ok(()));
         // And are forgotten.
         assert_eq!(changes.begin(&ann, 2, at(300)), Ok(()));
         assert_eq!(changes.0.lock().unwrap().len(), 1);
@@ -122,7 +106,7 @@ mod tests {
 
     #[test]
     fn what_has_changed_nothing_does_not_count() {
-        let (changes, ann) = (Changes::default(), maker("ann"));
+        let (changes, ann) = (Changes::default(), named("ann"));
         let start = Instant::now();
         for i in 0..100 {
             let now = start + Duration::from_millis(i);
@@ -131,7 +115,7 @@ mod tests {
         }
         assert_eq!(changes.begin(&ann, 1, start), Ok(()));
         // Somebody else, or one that is not known.
-        changes.undo(&maker("bob"), start);
+        changes.undo(&named("bob"), start);
         changes.undo(&ann, start + Duration::from_secs(1));
         assert!(changes.begin(&ann, 1, start).is_err());
     }

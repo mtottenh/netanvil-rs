@@ -13,14 +13,14 @@ use std::time::{Duration, SystemTime};
 use axum::extract::{RawPathParams, Request};
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
-use axum::RequestExt;
+use axum::{Extension, RequestExt};
 use rustls::CertificateError;
 use serde::Serialize;
 use time::OffsetDateTime;
 use tokio::time::Instant;
 
 use crate::access::{Client, Needed, Person};
-use crate::changes::{Changes, Maker};
+use crate::changes::Changes;
 use crate::door::LOGIN_PATH;
 use crate::limits::network;
 use crate::{Kind, Name, Permission, Refused, Serial, Service, Who};
@@ -70,6 +70,16 @@ pub enum About {
     Test(String),
     /// The name of a signal.
     Signal(String),
+    /// Nothing is different now, although the request was all right. So it has no line, and
+    /// does not count as a change.
+    Nothing,
+}
+
+impl About {
+    /// For a route that can be asked to do what is already done.
+    pub fn nothing_unless(has_changed: bool) -> Option<Extension<Self>> {
+        (!has_changed).then_some(Extension(Self::Nothing))
+    }
 }
 
 /// Somebody who has just proven who he is, and gets a certificate.
@@ -117,10 +127,7 @@ impl Audit {
     pub(crate) fn record(&self, asked: &Asked, answer: &Response) {
         let status = answer.status();
         let now = || Occurrence::now(asked.client.address);
-        match weight(asked.needed.get(), status) {
-            Weight::Always if asked.is_one_of_too_many => {
-                self.write_some(asked.event(answer), now());
-            }
+        match weight(asked.needed.get(), answer) {
             Weight::Always => self.0.write(&asked.event(answer), &now()),
             Weight::Sometimes => self.write_some(asked.event(answer), now()),
             Weight::Never => tracing::debug!("{} {}: {status}", asked.method, asked.path),
@@ -253,12 +260,8 @@ impl Inner {
         let Some(person) = login.person() else {
             return Ok(());
         };
-        let maker = Maker {
-            person,
-            ends: false,
-        };
         let most = Service::MAX_LOGINS;
-        let counted = self.logins.begin(&maker, most, Instant::now());
+        let counted = self.logins.begin(&person, most, Instant::now());
         counted.map_err(|_| {
             let period = Service::CHANGES_PERIOD.as_secs();
             let error = format!("there were {most} within {period} seconds, and cannot be more");
@@ -338,8 +341,8 @@ enum Weight {
     Never,
 }
 
-fn weight(needed: Option<Permission>, status: StatusCode) -> Weight {
-    use Permission::*;
+fn weight(needed: Option<Permission>, answer: &Response) -> Weight {
+    let status = answer.status();
     if status == StatusCode::FORBIDDEN {
         return Weight::Sometimes;
     }
@@ -347,6 +350,14 @@ fn weight(needed: Option<Permission>, status: StatusCode) -> Weight {
     if !status.is_success() && !status.is_server_error() {
         return Weight::Never;
     }
+    match answer.extensions().get() {
+        Some(About::Nothing) => Weight::Never,
+        _ => weight_of_success(needed),
+    }
+}
+
+fn weight_of_success(needed: Option<Permission>) -> Weight {
+    use Permission::*;
     match needed {
         Some(SubmitTest | SubmitPlugin | ControlOwnTests | ControlAnyTest) => Weight::Always,
         // A program sends one every few seconds.
@@ -358,17 +369,17 @@ fn weight(needed: Option<Permission>, status: StatusCode) -> Weight {
 
 /// Whether a change with this permission is written down, at least the first one of many.
 pub(crate) fn is_recorded(needed: Permission) -> bool {
-    !matches!(weight(Some(needed), StatusCode::OK), Weight::Never)
+    !matches!(weight_of_success(Some(needed)), Weight::Never)
 }
 
 /// Whether every change with this permission has a line.
 pub(crate) fn is_change(needed: Permission) -> bool {
-    has_changed(needed, StatusCode::OK)
+    matches!(weight_of_success(Some(needed)), Weight::Always)
 }
 
 /// Whether that has changed something, as far as the answer says.
-pub(crate) fn has_changed(needed: Permission, status: StatusCode) -> bool {
-    matches!(weight(Some(needed), status), Weight::Always)
+pub(crate) fn has_changed(needed: Permission, answer: &Response) -> bool {
+    matches!(weight(Some(needed), answer), Weight::Always)
 }
 
 /// What was wrong with a client, if it was the certificate. The words are always the
@@ -398,9 +409,6 @@ fn about_certificate(error: &rustls::Error) -> Option<&'static str> {
 pub(crate) struct Asked {
     pub client: Arc<Client>,
     pub needed: Needed,
-    /// Somebody ends tests again and again. It is still done, but if it is the same as before,
-    /// it has no line of its own.
-    pub is_one_of_too_many: bool,
     method: Method,
     path: String,
     test: Option<String>,
@@ -422,7 +430,6 @@ impl Asked {
             test: id.map(|(_, id)| id.into()),
             client,
             needed,
-            is_one_of_too_many: false,
             method: request.method().clone(),
             path: request.uri().path().into(),
         }
@@ -434,7 +441,7 @@ impl Asked {
         let (test, signal) = match of_answer.get() {
             Some(About::Test(id)) => (Some(id), None),
             Some(About::Signal(name)) => (None, Some(name)),
-            None => (None, None),
+            Some(About::Nothing) | None => (None, None),
         };
         let text = |text: &str| shortened(text, Audit::LONGEST_TEXT);
         Event {
@@ -545,10 +552,9 @@ impl Event {
     /// What it has in common with others that are too many to tell them apart.
     fn one_of_many(self) -> Self {
         let (number, pause) = (Audit::DIFFERENT, Audit::PAUSE.as_secs());
-        let what = match (self.status, self.permission) {
-            (Some(403), _) => "refusals",
-            (_, Some(Permission::PushSignal)) => "signals",
-            _ => "requests",
+        let what = match self.status {
+            Some(403) => "refusals",
+            _ => "signals",
         };
         Self {
             permission: self.permission,
@@ -635,7 +641,6 @@ mod tests {
         Asked {
             client: rules.client(address, [ca.client(&[mark]).0].into()).into(),
             needed: Needed::new(Some(needed)),
-            is_one_of_too_many: false,
             method: Method::PUT,
             path: "/tests/t-1/hold".into(),
             test: Some("t-1".into()),
@@ -698,6 +703,13 @@ mod tests {
         let every_time = [vec![0; 3], vec![]];
         let first_and_last = [vec![0], vec![1]];
         let never = [vec![], vec![]];
+        let same = asked(&ca, "netanvil:operator:ann", ControlOwnTests);
+        let mut written = Written::new();
+        for _ in 0..3 {
+            let answer = (About::nothing_unless(false), "ok").into_response();
+            written.audit.record(&same, &answer);
+        }
+        assert!(written.lines().is_empty());
         for (needed, status, expected) in [
             (SubmitTest, ok, &every_time),
             (ControlOwnTests, ok, &every_time),

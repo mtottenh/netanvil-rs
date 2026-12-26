@@ -1,5 +1,6 @@
 //! What a running test answers to, wherever it runs.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
@@ -32,11 +33,51 @@ pub enum Purpose {
     Change,
 }
 
+/// The way to the coordinator of a test, for all who want something from it.
+#[derive(Debug, Clone)]
+pub struct Commands {
+    sender: flume::Sender<WorkerCommand>,
+    /// Whether the rate is held, or will be when the coordinator gets there.
+    is_held: Arc<Mutex<bool>>,
+}
+
+impl Commands {
+    pub fn new(sender: flume::Sender<WorkerCommand>) -> Self {
+        Self {
+            sender,
+            is_held: Arc::default(),
+        }
+    }
+
+    /// Returns whether that can change anything, which the release of a rate that nobody
+    /// holds cannot. Fails if nobody listens any more.
+    pub fn send(&self, command: WorkerCommand) -> Result<bool, flume::SendError<WorkerCommand>> {
+        let WorkerCommand::Hold(hold) = &command else {
+            return self.sender.send(command).map(|()| true);
+        };
+        let holds = matches!(hold, HoldCommand::Hold(_));
+        // Until it is sent, so that others are in the same order here and there.
+        let mut is_held = self.is_held.lock().unwrap();
+        self.sender.send(command)?;
+        Ok(std::mem::replace(&mut *is_held, holds) || holds)
+    }
+
+    /// How many the coordinator has not taken yet.
+    fn waiting(&self) -> usize {
+        self.sender.len()
+    }
+
+    /// Nobody listens any more.
+    pub fn is_disconnected(&self) -> bool {
+        self.sender.is_disconnected()
+    }
+}
+
 /// The test that is sending requests.
 #[derive(Clone)]
 pub struct RunningTest {
     pub shown: SharedState,
-    pub commands: flume::Sender<WorkerCommand>,
+    pub commands: Commands,
 }
 
 impl RunningTest {
@@ -51,13 +92,14 @@ impl RunningTest {
     const MOST_WAITING_STOPS: usize = 1000;
 
     /// Refused if nobody listens any more, or if too many others have not been heard yet.
-    pub(crate) fn send(&self, command: WorkerCommand) -> Result<(), Refused> {
+    /// Returns the same as [`Commands::send`].
+    pub(crate) fn send(&self, command: WorkerCommand) -> Result<bool, Refused> {
         let most = match command {
             WorkerCommand::UpdateTargets(_) => Self::MOST_WAITING_TARGETS,
             WorkerCommand::Stop | WorkerCommand::StopNow => Self::MOST_WAITING_STOPS,
             _ => Self::MOST_WAITING,
         };
-        if self.commands.len() >= most {
+        if self.commands.waiting() >= most {
             let why = "too many changes wait for the test to take them: try again later";
             return Err(Refused::new(StatusCode::TOO_MANY_REQUESTS, why));
         }
@@ -87,7 +129,9 @@ pub trait Controls: Clone + Send + Sync + 'static {
     /// That the test is waiting for them is not enough: a client cannot know
     /// whether its first request arrives just before the end or just after, and
     /// must not spoil the result in one of the cases.
-    fn stop(&self) -> Result<(), Refused>;
+    ///
+    /// Returns whether that has changed anything, which only the first two can.
+    fn stop(&self) -> Result<bool, Refused>;
 }
 
 /// Why a test in this state can neither be changed nor asked.
@@ -234,10 +278,11 @@ async fn put_hold<C: Controls>(
         (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
     ),
     tag = "control")]
-async fn delete_hold<C: Controls>(State(controls): State<C>) -> Answer<ReleaseResponse> {
+async fn delete_hold<C: Controls>(State(controls): State<C>) -> Result<impl IntoResponse, Refused> {
     let test = controls.test(Purpose::Change)?;
-    test.send(WorkerCommand::Hold(HoldCommand::Release))?;
-    Ok(Json(ReleaseResponse::resumed()))
+    let was_held = test.send(WorkerCommand::Hold(HoldCommand::Release))?;
+    let body = Json(ReleaseResponse::resumed());
+    Ok((About::nothing_unless(was_held), body))
 }
 
 /// The rate controller, and what can be changed about it.
@@ -412,15 +457,15 @@ async fn put_signal<C: Controls>(
 #[utoipa::path(post, path = "/stop",
     responses((status = 200, body = ApiResponse), (status = 409, body = ApiResponse)),
     tag = "control")]
-async fn post_stop<C: Controls>(State(controls): State<C>) -> Answer<ApiResponse> {
-    controls.stop()?;
-    success()
+async fn post_stop<C: Controls>(State(controls): State<C>) -> Result<impl IntoResponse, Refused> {
+    let has_changed = controls.stop()?;
+    let body = Json(ApiResponse::success());
+    Ok((About::nothing_unless(has_changed), body))
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
 
     use netanvil_types::target::TargetChanges;
 
@@ -468,7 +513,7 @@ mod tests {
             self.test.shown.clone()
         }
 
-        fn stop(&self) -> Result<(), Refused> {
+        fn stop(&self) -> Result<bool, Refused> {
             unreachable!()
         }
     }
@@ -497,6 +542,7 @@ mod tests {
     #[test]
     fn only_so_many_commands_wait() {
         let (commands, received) = flume::unbounded();
+        let commands = Commands::new(commands);
         let shown = SharedState::new();
         let test = RunningTest { shown, commands };
         let targets = || test.send(WorkerCommand::UpdateTargets(Targets::default()));
@@ -529,11 +575,12 @@ mod tests {
             fn shown(&self) -> SharedState {
                 self.0.shown.clone()
             }
-            fn stop(&self) -> Result<(), Refused> {
+            fn stop(&self) -> Result<bool, Refused> {
                 unreachable!()
             }
         }
         let (commands, received) = flume::unbounded();
+        let commands = Commands::new(commands);
         let shown = SharedState::new();
         shown.set_test(&Default::default());
         let put = || {
@@ -561,6 +608,7 @@ mod tests {
     #[tokio::test]
     async fn new_targets_are_not_for_a_test_that_ends_during_the_lookup() {
         let (commands, received) = flume::unbounded();
+        let commands = Commands::new(commands);
         let shown = SharedState::new();
         shown.set_test(&Default::default());
         shown.set_target_changes(TargetChanges::Taken);

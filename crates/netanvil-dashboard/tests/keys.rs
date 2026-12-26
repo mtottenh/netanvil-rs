@@ -73,13 +73,17 @@ fn the_log_is_that_of_what_is_chosen_or_in_trouble() {
     assert_eq!((fine.screen, &fine.place), (Screen::Log, &Place::Test));
     press(&mut fine, "esc down l");
     assert_eq!((fine.screen, &fine.place), (Screen::Log, &node("lg-02")));
-    // The first agent in the list is the one in trouble.
-    let mut worker = app("worker");
-    press(&mut worker, "2 l");
+    // The overview begins with what is wrong, several levels down.
+    let mut overview = app("worker");
+    press(&mut overview, "l");
     assert_eq!(
-        (worker.screen, &worker.place),
-        (Screen::Log, &node("lg-07"))
+        (overview.screen, &overview.place),
+        (Screen::Log, &worker("lg-07", 3))
     );
+    // The first agent in the list is the one in trouble.
+    let mut list = app("worker");
+    press(&mut list, "2 l");
+    assert_eq!((list.screen, &list.place), (Screen::Log, &node("lg-07")));
 }
 
 #[test]

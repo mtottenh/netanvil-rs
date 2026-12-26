@@ -4,14 +4,16 @@
 #![allow(dead_code)] // each test binary uses a part
 
 pub mod queue;
+pub mod recorder;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use netanvil_core::{build_rate_controller, Clock, ControlTiming, TestClock};
+use netanvil_core::{Clock, ControlTiming, TestClock};
 use netanvil_types::parse::format_duration;
 use netanvil_types::{LatencyPercentiles, MetricsSummary, RateConfig, RateController};
+use recorder::build_rate_controller;
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------

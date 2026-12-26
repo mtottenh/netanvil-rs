@@ -647,6 +647,12 @@ fn check_command(words: &[String], fixtures: &Fixtures) -> Result<(), String> {
         "openssl" => fixtures.check_openssl(&args),
         "cargo" => check_cargo(&args),
         "man/build.sh" if args.is_empty() => Ok(()),
+        "crates/netanvil-core/tests/control_sim/decisions.py"
+            if matches!(args[..], ["record", _] | ["compare", _, _])
+                && root().join(name).is_file() =>
+        {
+            Ok(())
+        }
         "make" if args.starts_with(&["-C", "man"]) => check_make(&args[2..]),
         // Installing what builds the manual pages.
         "apt" | "brew" if args == ["install", "scdoc"] => Ok(()),

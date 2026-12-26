@@ -1,12 +1,15 @@
 //! How the leader conducts a test, with simulated agents and simulated time.
 
+#[path = "../../netanvil-core/tests/control_sim/recorder.rs"]
+mod recorder;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use netanvil_core::{build_rate_controller, Clock, ControlTiming, StaticRateController, TestClock};
+use netanvil_core::{Clock, ControlTiming, StaticRateController, TestClock};
 use netanvil_distributed::node_window::NodeWindows;
 use netanvil_distributed::{
     AgentCertificate, AgentStatus, DistributedCoordinator, DistributedTestResult, LeaderCommand,
@@ -22,6 +25,7 @@ use netanvil_types::{
     PluginLimits, PluginType, ProtocolConfig, RateConfig, RateController, RateDecision,
     ResponseSignalConfig, SaturationAssessment, TestConfig,
 };
+use recorder::build_rate_controller;
 use serde_json::json;
 use tokio::time::Instant;
 

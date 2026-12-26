@@ -1,11 +1,14 @@
+#[path = "control_sim/recorder.rs"]
+mod recorder;
+
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use netanvil_core::clock::{Clock, TestClock};
-use netanvil_core::{
-    build_rate_controller, ControlTiming, StaticRateController, StepRateController,
-};
+use netanvil_core::{ControlTiming, StaticRateController, StepRateController};
 use netanvil_types::{LatencyPercentiles, MetricsSummary, RateConfig, RateController};
+use recorder::build_rate_controller;
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
@@ -573,4 +576,113 @@ fn invalid_configuration_is_an_error() {
         );
         assert!(built.is_err(), "{config}");
     }
+}
+
+/// What the recorder is for only works if it does not change anything itself.
+#[test]
+fn a_recorded_controller_behaves_like_the_one_inside() {
+    let run = |config: &Value, dir: Option<&Path>| {
+        let clock = Arc::new(TestClock::new());
+        let timing = ControlTiming {
+            control_interval: INTERVAL,
+            metrics_delay: Duration::ZERO,
+            request_timeout: Duration::from_secs(30),
+            test_duration: Duration::from_secs(60),
+        };
+        let config: RateConfig = serde_json::from_value(config.clone()).unwrap();
+        let start = clock.now();
+        let mut c = build_rate_controller(&config, &timing, start, clock.clone(), None).unwrap();
+        if let Some(dir) = dir {
+            c = recorder::record_to(dir, c, &config, &timing);
+        }
+        let mut seen = vec![];
+        for tick in 0..12 {
+            clock.advance(INTERVAL);
+            match tick {
+                4 => c.pause(300.0),
+                5 => c.resume_from(400.0),
+                8 => {
+                    let answer = c.apply_update("set_max_rps", &json!({ "max_rps": 350.0 }));
+                    seen.push(format!("{answer:?}"));
+                }
+                _ => {
+                    let p99 = if tick < 9 { 20.0 } else { 900.0 };
+                    seen.push(format!("{:?}", c.update(&measured(p99, 0.0))));
+                }
+            }
+            let now = (c.current_rate(), c.until_next_change(), c.take_change());
+            let info = (c.controller_info(), c.controller_info_in_brief());
+            seen.push(format!("{now:?} {info:?} {:?}", c.controller_state()));
+            seen.push(format!("{:?} {:?}", c.last_binding(), c.warnings()));
+        }
+        seen.push(format!("{:?}", c.finish()));
+        seen
+    };
+    let limited = json!({
+        "type": "Adaptive",
+        "bounds": { "min_rps": 10.0, "max_rps": 5000.0 },
+        "initial_rps": 1000.0,
+        "constraints": [
+            { "type": "Threshold", "id": "p99", "metric": "LatencyP99", "threshold": 100.0 },
+        ],
+    });
+    let steps = json!({ "type": "Step", "steps": [["0s", 100.0], ["10s", 700.0]] });
+    for (config, kinds) in [(limited, "cuuuupruuauuuw"), (steps, "cuuuuprtuuauuuw")] {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            run(&config, Some(dir.path())),
+            run(&config, None),
+            "{config}"
+        );
+        let files: Vec<_> = dir.path().read_dir().unwrap().collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let lines = std::fs::read_to_string(files[0].as_ref().unwrap().path()).unwrap();
+        let written: String = lines.lines().filter_map(|l| l.chars().next()).collect();
+        assert_eq!(written, kinds, "{lines}");
+    }
+}
+
+/// A test that builds a controller without the recorder is missing in every
+/// recording, and nobody would notice.
+#[test]
+fn tests_build_their_controllers_through_the_recorder() {
+    fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in dir.read_dir().unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                found.push(path);
+            }
+        }
+    }
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = vec![];
+    for package in crates.read_dir().unwrap() {
+        let tests = package.unwrap().path().join("tests");
+        if tests.is_dir() {
+            sources(&tests, &mut files);
+        }
+    }
+    let mut builders = 0;
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut code = text.lines().map(str::trim_start);
+        let is_recorder = path.ends_with("control_sim/recorder.rs");
+        if is_recorder || !code.any(|l| !l.starts_with("//") && l.contains("build_rate_controller"))
+        {
+            continue;
+        }
+        builders += 1;
+        // The compiler does not accept a second import of this name.
+        assert!(
+            text.contains("use recorder::build_rate_controller;")
+                || text.contains("use control_sim::recorder::build_rate_controller;"),
+            "{} has to use the function of control_sim/recorder.rs",
+            path.display()
+        );
+        let around = format!("netanvil_core::{}", "build_rate_controller");
+        assert!(!text.contains(&around), "{} calls {around}", path.display());
+    }
+    assert!(builders > 0);
 }

@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use netanvil_certs::{Details, Login, PublicKey, Request, UserCa};
+use netanvil_certs::{Details, PublicKey, Request, UserCa};
 use netanvil_serve::{Mark, Name};
 use serde_json::Value;
 
@@ -225,9 +225,9 @@ impl Issuer {
         // Somebody may have had to wait for the files.
         let now = now();
         asked.check_time(now)?;
-        let user = users.with_proof(&proof);
-        let user =
-            user.ok_or_else(|| Failure::Refused(format!("nobody is registered with {proof}")))?;
+        let known = users.with_proof(&proof);
+        let (user, login) =
+            known.ok_or_else(|| Failure::Refused(format!("nobody is registered with {proof}")))?;
         if user.name != asked.name {
             return Err(Failure::Refused(format!(
                 "{proof} belongs to {}, but somebody wanted to log in with it as {}",
@@ -239,10 +239,6 @@ impl Issuer {
         let mark = Mark {
             kind: user.role,
             name: user.name.clone(),
-        };
-        let login = Login {
-            user: user.id(),
-            proof: proof.fingerprint(),
         };
         let until = user.until.map(SystemTime::from);
         let ca = UserCa::open(&self.ca, now).map_err(unavailable)?;

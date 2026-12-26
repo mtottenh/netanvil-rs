@@ -111,7 +111,7 @@ async fn a_method_cannot_give_anybody_a_role() {
     let failure = log_in().await.err().unwrap();
     assert!(failure.reason().contains("nobody is registered"));
 
-    leader.change(|users| users[0].proofs = vec![proof(SOMEBODY)]);
+    leader.change(|users| users[0].proofs[0].proof = proof(SOMEBODY));
     let certificate = details(log_in().await.unwrap());
     assert_eq!(certificate.mark.to_string(), "netanvil:viewer:ann");
     assert_eq!(certificate.until, now() + DAY);
@@ -121,7 +121,7 @@ async fn a_method_cannot_give_anybody_a_role() {
         method: "ssh-key".into(),
         subject: SOMEBODY.into(),
     };
-    leader.change(|users| users[0].proofs = vec![other]);
+    leader.change(|users| users[0].proofs[0].proof = other);
     assert!(log_in().await.is_err());
 }
 
@@ -490,7 +490,7 @@ async fn a_subject_stays_in_its_line() {
         format!("nobody is registered with {shown}")
     );
 
-    leader.change(|users| users[0].proofs[0].subject = subject.into());
+    leader.change(|users| users[0].proofs[0].proof.subject = subject.into());
     let certificate = leader.log_in(ann()).await;
     let line = format!("operator ann {shown} {}", certificate.serial);
     assert_eq!(leader.record(), [line]);

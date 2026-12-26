@@ -267,61 +267,87 @@ async fn whoever_cannot_prove_it_does_not_get_in() {
     assert!(error.contains(&eve.proof().subject), "{line}");
 }
 
-/// On a connection that stays open, and by somebody whose certificate is still valid.
+/// On a connection that stays open, and by somebody whose certificate is still valid. Nor does
+/// it help when the change is undone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn whoever_is_not_in_the_list_any_more_can_do_nothing() {
+    type Change<'a> = &'a dyn Fn(&mut Vec<User>);
     let daemon = Daemon::new();
-    let key = SshKeyPair::ed25519();
-    let second = SshKeyPair::ed25519();
-    daemon.add("ann", Kind::Operator, key.proof());
-    let files = daemon.log_in_with_key("ann", &key).await.unwrap();
-    // A refusal ends a connection.
-    let connect = || {
-        let mut stream = daemon.connect(&files, Kind::Operator);
-        assert_eq!(get(&mut stream).0, 200);
-        stream
-    };
-    let mut stream = connect();
+    let (key, second) = (SshKeyPair::ed25519(), SshKeyPair::ed25519());
     let now = daemon.machine.now();
-    let as_before = |users: &mut Vec<User>, ann: &User| *users = vec![ann.clone()];
-    let ann = {
-        let users = Users::read(&daemon.path("users.json")).unwrap();
-        let ann = users.iter().next().unwrap().clone();
-        ann
-    };
-    let mut check = |change: &dyn Fn(&mut Vec<User>), reason: Option<&str>| {
-        daemon.change(|users| change(users));
-        assert_eq!(daemon.entrance.refresh().len(), 1);
-        let (status, answer) = get(&mut stream);
-        let expected = reason.map_or(200, |_| 403);
-        assert_eq!(status, expected, "{answer}");
-        assert!(answer.contains(reason.unwrap_or("ok")), "{answer}");
-        // Back again.
-        daemon.change(|users| as_before(users, &ann));
-        daemon.entrance.refresh();
-        stream = connect();
-    };
-    check(&|users| users.clear(), Some("ann was removed"));
-    let other = |users: &mut Vec<User>| {
-        // With the same key, but he is somebody else.
+    let ann = |users: &mut Vec<User>| {
         let name = "ann".parse().unwrap();
         *users = vec![User::new(name, Kind::Operator, key.proof(), now).unwrap()];
     };
-    check(&other, Some("ann was removed"));
-    let role = |users: &mut Vec<User>| users[0].role = Kind::Viewer;
-    check(&role, Some("is now viewer ann"));
-    let name = |users: &mut Vec<User>| users[0].name = "eve".parse().unwrap();
-    check(&name, Some("is now operator eve"));
-    let proof = |users: &mut Vec<User>| users[0].proofs = vec![second.proof()];
-    check(&proof, Some("with the same proof"));
-    let one_more = |users: &mut Vec<User>| users[0].proofs.push(second.proof());
-    check(&one_more, None);
-    let until = |users: &mut Vec<User>| users[0].until = Some(now.into());
-    check(&until, Some("only log in until"));
-    let later = |users: &mut Vec<User>| users[0].until = Some((now + DAY).into());
-    check(&later, None);
+    daemon.change(ann);
+    let only = |users: &mut Vec<User>, key: &SshKeyPair| {
+        users[0].proofs.clear();
+        users[0].add(key.proof()).unwrap();
+    };
+    let over = Some("has ended this login of ann. To log in again: netanvil-cli login");
+    let gone = Some("ann was removed");
+    let changes: [[(Change, Option<&str>); 2]; 8] = [
+        [(&|users| users.clear(), gone), (&ann, gone)],
+        // With the same key, but this is somebody else.
+        [(&ann, gone), (&ann, gone)],
+        [
+            (
+                &|users| users[0].role = Kind::Viewer,
+                Some("is now viewer ann. To log in again: "),
+            ),
+            (&|users| users[0].role = Kind::Operator, over),
+        ],
+        [
+            (
+                &|users| users[0].name = "eve".parse().unwrap(),
+                Some("is now operator eve"),
+            ),
+            (&|users| users[0].name = "ann".parse().unwrap(), over),
+        ],
+        [
+            (&|users| only(users, &second), over),
+            (&|users| only(users, &key), over),
+        ],
+        [
+            (
+                &|users| users[0].until = Some(now.into()),
+                Some("only log in until"),
+            ),
+            (&|users| users[0].until = None, over),
+        ],
+        // None of these ends anything.
+        [
+            (&|users| users[0].add(second.proof()).unwrap(), None),
+            (&|users| drop(users[0].proofs.pop()), None),
+        ],
+        [
+            (&|users| users[0].until = Some((now + 2 * DAY).into()), None),
+            (&|users| users[0].until = Some((now + DAY).into()), None),
+        ],
+    ];
+    for steps in changes {
+        let files = daemon.log_in_with_key("ann", &key).await.unwrap();
+        let connect = || daemon.connect(&files, Kind::Operator);
+        let mut stream = connect();
+        assert_eq!(get(&mut stream).0, 200);
+        for (change, reason) in steps {
+            daemon.change(change);
+            assert_eq!(daemon.entrance.refresh().len(), 1);
+            let (status, answer) = get(&mut stream);
+            let expected = reason.map_or(200, |_| 403);
+            assert_eq!(status, expected, "{answer}");
+            assert!(answer.contains(reason.unwrap_or("ok")), "{answer}");
+            if reason.is_some() {
+                // A refusal ends a connection.
+                stream = connect();
+            }
+        }
+    }
 
     // And at last, the certificate ends.
+    let files = daemon.log_in_with_key("ann", &key).await.unwrap();
+    let mut stream = daemon.connect(&files, Kind::Operator);
+    assert_eq!(get(&mut stream).0, 200);
     daemon.machine.wait(DAY + Duration::from_secs(1));
     let (status, answer) = get(&mut stream);
     assert_eq!(status, 403);

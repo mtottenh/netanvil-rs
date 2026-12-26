@@ -28,4 +28,4 @@ pub use issuer::{Failure, Granted, Issuer, Outcome, Proven, Unfinished};
 pub use method::{Answer, BoxFuture, Exchange, Method, Prover, Step, Subject, Unproven};
 pub use ssh::{SshKey, SshKeygen};
 pub use start::{Binding, Start};
-pub use users::{roles, Proof, Time, User, Users};
+pub use users::{roles, Proof, Registered, Time, User, Users};

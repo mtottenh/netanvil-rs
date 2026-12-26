@@ -164,7 +164,9 @@ impl Args {
                     bail!("this needs a --ssh-key");
                 };
                 let mut user = User::new(name.clone(), role, first.clone(), now)?;
-                user.proofs.extend(others.iter().cloned());
+                for other in others {
+                    user.add(other.clone())?;
+                }
                 if let Some(until) = until {
                     user.until = until.time(now)?;
                 }
@@ -208,7 +210,7 @@ impl Args {
                     let user = user_of(users, &name)?;
                     for key in &remove_ssh_key {
                         let count = user.proofs.len();
-                        user.proofs.retain(|proof| proof.subject != *key);
+                        user.proofs.retain(|known| known.proof.subject != *key);
                         if user.proofs.len() == count {
                             return Err(Error::Refused(format!(
                                 "{name} has no SSH key {key:?}. 'netanvil-cli users list' shows \
@@ -216,7 +218,9 @@ impl Args {
                             )));
                         }
                     }
-                    user.proofs.extend(new.iter().cloned());
+                    for proof in new {
+                        user.add(proof)?;
+                    }
                     user.role = role.unwrap_or(user.role);
                     user.until = until.unwrap_or(user.until);
                     Ok(user.clone())
@@ -417,7 +421,11 @@ fn table<'a>(users: impl IntoIterator<Item = &'a User>) -> String {
             Some(until) => format!("until {}", utc(until.into())),
             None => String::new(),
         };
-        let proofs: Vec<_> = user.proofs.iter().map(shown).collect();
+        let proofs: Vec<_> = user
+            .proofs
+            .iter()
+            .map(|known| shown(&known.proof))
+            .collect();
         vec![
             user.name.to_string(),
             user.role.to_string(),

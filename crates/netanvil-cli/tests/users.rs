@@ -347,9 +347,19 @@ fn a_change_of_the_list_counts_within_seconds() {
 
     let said = users("set ann --as viewer");
     assert!(said.contains("ann  viewer"), "{said}");
+    let is_refused = |because: &str| {
+        let (status, why) = daemon.get(&of_ann, "/tests");
+        status == 403 && why.starts_with(because)
+    };
     soon("Ann can go on as before", || {
-        daemon.get(&of_ann, "/tests") == (403, "operator ann is now viewer ann".into())
+        is_refused("operator ann is now viewer ann. To log in again: netanvil-cli login")
     });
+    // That does not bring back what has ended.
+    users("set ann --as operator");
+    soon("nobody has read the list again", || {
+        is_refused("a change in the list of users has ended this login of ann")
+    });
+    users("set ann --as viewer");
     ann.run("netanvil-cli login");
     let of_ann = https(&daemon.files_of(&ann));
     assert_eq!(daemon.get(&of_ann, "/tests").0, 200);

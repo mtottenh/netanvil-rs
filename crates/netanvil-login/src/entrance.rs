@@ -19,6 +19,7 @@ use tracing::Level;
 use crate::desk::{self, Desk};
 use crate::issuer::unavailable;
 use crate::messages::{Again, Message, Reply};
+use crate::users::LOG_IN_AGAIN;
 use crate::{Failure, Granted, Issuer, Method, Outcome, Proven, Unfinished, Users};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -246,9 +247,9 @@ impl ServerTls for Entrance {
     fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), Refused> {
         let Inner { tls, list, .. } = &*self.0;
         self.0.is_kept_fresh().map_err(Refused::unavailable)?;
-        let certificate = tls.check(certificates).map_err(|why| {
-            Refused::forbidden(format!("{why}. To log in again: netanvil-cli login"))
-        })?;
+        let certificate = tls
+            .check(certificates)
+            .map_err(|why| Refused::forbidden(format!("{why}. {LOG_IN_AGAIN}")))?;
         let users = list.present();
         let users = users.as_ref().as_ref().map_err(|_| {
             Refused::unavailable(

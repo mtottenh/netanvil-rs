@@ -61,7 +61,9 @@ A role also decides how long a login lasts:
 *set* _NAME_
 	Change the role, the SSH keys or the last day of a user. Certificates that no longer fit
 	end: all of them if the role is another one, and those that somebody has got with a key
-	that was removed. The tests of the user stay the same ones.
+	that was removed. They stay without effect if the change is undone, or if the last day is
+	moved after it was over: the user has to log in again. The tests of the user stay the same
+	ones.
 
 *remove* _NAME_...
 	Take users out of the list. This ends their certificates as well. Their tests go on, and
@@ -123,7 +125,8 @@ These are in the directory of *--results-dir*:
 _users.json_
 	The list. *netanvil-cli users* is the only program that writes to it, and the daemon only
 	reads it. If it is damaged or gone, the daemon refuses everybody until there is a proper one
-	again, and does not start. Tests that are waiting or running go on.
+	again, and does not start. Tests that are waiting or running go on. If somebody puts back
+	an older one, certificates that have ended since could count again: use *reset-ca* then.
 
 _user-ca/_
 	The CA for the certificates of users, which the daemon makes at its first start: its key

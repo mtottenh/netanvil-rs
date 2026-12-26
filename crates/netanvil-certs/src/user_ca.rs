@@ -120,9 +120,9 @@ impl UserCa {
 
 pub(crate) const NOT_FOR_USERS: &str = "this is not a CA for the users of a leader";
 
-/// How somebody has got a certificate: with this entry in the leader's list of
-/// users, and this proof. It is a URI in the certificate, beside the mark. So the
-/// leader notices if one of them is not in the list any more.
+/// How somebody has got a certificate: by this entry in the leader's list of users,
+/// and by this one of the proofs in it. It is a URI in the certificate, beside the
+/// mark. So the leader notices if one of them is not in the list any more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Login {
     pub user: Id,

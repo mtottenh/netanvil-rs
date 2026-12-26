@@ -1322,7 +1322,10 @@ many people reach. The other way round, the API of a leader daemon trusts nobody
 two ways in, taking somebody out of the list would only close one of them. A certificate says
 whose entry in the list it is for, and with which proof it was given. For each request, all of
 that is compared with the list. So somebody who was removed and added again needs a new login,
-and a lost SSH key ends the certificates that it has led to and no others.
+and a lost SSH key ends the certificates that it has led to and no others. What has ended stays
+so: each proof in the list has a random number, which is another one after a change that ends
+its certificates, and the certificates contain a hash of that. So nobody comes back with an old
+certificate because a role, a key or a last day is again as it was before.
 
 Whoever logs in has no certificate, so this is the one thing that a service does for somebody
 who has none. It is kept apart from the rest. The client says in the first message of the TLS

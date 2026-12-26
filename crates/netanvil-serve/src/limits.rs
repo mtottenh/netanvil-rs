@@ -167,7 +167,9 @@ impl Connections {
             random,
             ..
         } = &mut *places;
-        let own = unproven.iter().find(|open| open.client == client);
+        // The client may have given up on those that have had no turn.
+        let mut own = unproven.iter().filter(|open| open.client == client);
+        let own = own.find(|open| open.standing.stage != Stage::New);
         let standing = Standing {
             is_known: known.iter().any(|known| known.client == client),
             stage: Stage::New,
@@ -669,6 +671,26 @@ mod tests {
             let may_go = may_go.map(|may_go| if may_go { '^' } else { ' ' });
             assert_eq!(String::from_iter(may_go).trim_end(), expected, "{open}");
         }
+    }
+
+    /// Somebody who logs in opens several connections until one of them has a turn, and leaves
+    /// the others.
+    #[test]
+    fn nobody_pays_for_the_turns_of_a_connection_that_is_over() {
+        let (connections, limits) = (Connections::default(), Limits::default());
+        let admit = |client: u8| connections.admit([192, 0, 2, client].into(), &limits);
+        let turns = |slot: &Slot| {
+            let places = connections.0.lock().unwrap();
+            let mut open = places.unproven.iter();
+            let own = open.find(|open| open.number == slot.place.number);
+            own.unwrap().standing.turns
+        };
+        let [first, left] = [1, 1].map(admit);
+        first.place.wait_for_turn();
+        let [second, other] = [1, 2].map(admit);
+        assert_eq!([&first, &left, &second, &other].map(turns), [1, 1, 1, 0]);
+        drop(first);
+        assert_eq!([&left, &admit(1)].map(turns), [1, 0]);
     }
 
     /// One is in the middle of a handshake, and one has to type a passphrase to log in.

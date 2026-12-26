@@ -394,16 +394,19 @@ fn uses(path: &Path) -> BTreeMap<String, String> {
     })
 }
 
-/// The files with tests in a directory, and what is in them.
-fn stored(dir: &Path) -> std::io::Result<Vec<(PathBuf, std::io::Result<StoredTestEntry>)>> {
-    let mut all = Vec::new();
+/// The files with tests in a directory, and what is in them. Each is read when it is its
+/// turn: a test can be as large as its plugin, and there can be many.
+fn stored(
+    dir: &Path,
+) -> std::io::Result<impl Iterator<Item = (PathBuf, std::io::Result<StoredTestEntry>)>> {
+    let mut paths = Vec::new();
     for file in fs::read_dir(dir)? {
-        let path = file?.path();
+        paths.push(file?.path());
+    }
+    Ok(paths.into_iter().filter_map(|path| {
         let name = path.file_name().and_then(|name| name.to_str());
         let id = name.and_then(|name| name.strip_suffix(".json"));
-        let Some(id) = id.filter(|id| id.starts_with("t-")).map(String::from) else {
-            continue;
-        };
+        let id = id.filter(|id| id.starts_with("t-"))?.to_string();
         let entry = read_entry(&path).and_then(|entry| {
             // The ID is what later becomes a path.
             if entry.info.id.0 != id {
@@ -412,15 +415,14 @@ fn stored(dir: &Path) -> std::io::Result<Vec<(PathBuf, std::io::Result<StoredTes
             }
             Ok(entry)
         });
-        all.push((path, entry));
-    }
-    Ok(all)
+        Some((path, entry))
+    }))
 }
 
 /// The tests in this directory that have not ended, in no order. This is for others than
 /// the leader that uses it, and changes nothing.
 pub fn unfinished(dir: &Path) -> std::io::Result<Vec<TestInfo>> {
-    let tests = stored(dir)?.into_iter().filter_map(|(_, entry)| entry.ok());
+    let tests = stored(dir)?.filter_map(|(_, entry)| entry.ok());
     let open = tests.filter(|entry| !entry.info.status.is_final());
     Ok(open.map(|entry| entry.info).collect())
 }
@@ -1192,6 +1194,23 @@ pub(crate) mod tests {
             in_excess(all.iter(), 2),
             [0, 2].map(|i| all[i].id.clone()).into()
         );
+    }
+
+    /// Otherwise the largest tests of all users would be in the memory together.
+    #[test]
+    fn stored_tests_are_read_one_after_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        for number in 1..=3 {
+            store.save(&entry(number, TestStatus::Completed)).unwrap();
+        }
+        let mut all = stored(dir.path()).unwrap();
+        assert!(all.next().unwrap().1.is_ok());
+        for number in 1..=3 {
+            fs::remove_file(dir.path().join(format!("t-{number}.json"))).unwrap();
+        }
+        let others: Vec<_> = all.map(|(_, entry)| entry.is_ok()).collect();
+        assert_eq!(others, [false, false]);
     }
 
     /// Whoever removes a user wants to know which tests of hers are still there.

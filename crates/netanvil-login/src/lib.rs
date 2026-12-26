@@ -23,7 +23,7 @@ mod start;
 mod threads;
 mod users;
 
-pub use client::{about_clocks, Leader};
+pub use client::{about_clocks, Leader, LoginError};
 pub use entrance::Entrance;
 pub use issuer::{Failure, Granted, Issuer, Outcome, Proven, Unfinished};
 pub use method::{Answer, BoxFuture, Exchange, Method, Prover, Step, Subject, Unproven};

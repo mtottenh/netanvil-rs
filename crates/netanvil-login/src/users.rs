@@ -126,9 +126,7 @@ impl Users {
             user.changed = changed;
             let before = old.iter().find(|before| before.id == user.id);
             if before.is_some_and(|before| user.has_ended_logins(before, now)) {
-                for known in &mut user.proofs {
-                    known.id = Id::new()?;
-                }
+                user.end_logins()?;
             }
         }
         let new = Self {
@@ -251,6 +249,14 @@ impl User {
     /// Let this user log in with one more proof.
     pub fn add(&mut self, proof: Proof) -> Result<(), Error> {
         self.proofs.push(Registered::new(proof)?);
+        Ok(())
+    }
+
+    /// End what the logins of this user have led to so far. The next one is possible at once.
+    pub fn end_logins(&mut self) -> Result<(), Error> {
+        for known in &mut self.proofs {
+            known.id = Id::new()?;
+        }
         Ok(())
     }
 

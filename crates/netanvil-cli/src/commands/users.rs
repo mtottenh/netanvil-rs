@@ -71,6 +71,11 @@ enum Action {
         /// The last day on which this user can do anything, or never if there is none
         #[arg(long, value_name = "DATE", value_parser = LastDay::parse)]
         until: Option<LastDay>,
+
+        /// End the certificates of all logins so far. The user can log in again. For the case
+        /// that somebody could have a copy of one of them and its key
+        #[arg(long)]
+        end_logins: bool,
     },
 
     /// Take away all that these users can do
@@ -198,13 +203,15 @@ impl Args {
                 add_ssh_key,
                 remove_ssh_key,
                 until,
+                end_logins,
             } => {
                 let new = proofs(&add_ssh_key)?;
                 let until = until.map(|until| until.time(now)).transpose()?;
-                let is_nothing = role.is_none() && until.is_none();
+                let is_nothing = role.is_none() && until.is_none() && !end_logins;
                 ensure!(
                     !(is_nothing && new.is_empty() && remove_ssh_key.is_empty()),
-                    "nothing to change: use --as, --add-ssh-key, --remove-ssh-key or --until"
+                    "nothing to change: use --as, --add-ssh-key, --remove-ssh-key, --until or \
+                     --end-logins"
                 );
                 let user = change(&list, now, |users| {
                     let user = user_of(users, &name)?;
@@ -223,6 +230,9 @@ impl Args {
                     }
                     user.role = role.unwrap_or(user.role);
                     user.until = until.unwrap_or(user.until);
+                    if end_logins {
+                        user.end_logins()?;
+                    }
                     Ok(user.clone())
                 })?;
                 Ok(format!("{}\n{IN_USE}", table([&user])))

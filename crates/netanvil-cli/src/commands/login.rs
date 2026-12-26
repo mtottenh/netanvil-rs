@@ -6,8 +6,8 @@ use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use netanvil_certs::files::{self, quoted};
-use netanvil_certs::{utc, Clock, Fingerprint, LeaderCa, LoginDir, NewKey, Visitor};
-use netanvil_login::{about_clocks, Leader, SshKeygen};
+use netanvil_certs::{utc, Clock, Details, Fingerprint, LeaderCa, LoginDir, NewKey, Visitor};
+use netanvil_login::{about_clocks, Leader, LoginError, SshKeygen};
 use netanvil_serve::{Kind, Mark, Name, Port};
 use netanvil_types::text::printable;
 use serde::{Deserialize, Serialize};
@@ -165,6 +165,7 @@ impl LoginArgs {
         let name = name.context(
             "this needs a --name for the first time: that in the list of users of the leader",
         )?;
+        let is_key_of_last_time = self.ssh_key.is_none();
         let ssh_key = match (self.ssh_key, last) {
             // It has to be found from another directory as well.
             (Some(key), _) => std::path::absolute(&key).context("cannot use --ssh-key")?,
@@ -197,7 +198,17 @@ impl LoginArgs {
         let mut prover = SshKeygen::new(ssh_key.clone());
         let certificate = leader.log_in(&visitor, &name, key.request()?, &mut prover);
         let certificate = runtime.block_on(certificate);
-        let certificate = certificate.map_err(|why| anyhow!(printable(&why).into_owned()))?;
+        let certificate = certificate.map_err(|LoginError { is_refused, why }| {
+            let why = printable(&why);
+            match is_refused && is_key_of_last_time {
+                true => anyhow!(
+                    "{why}. This was with {} again. If you have another SSH key now, name it with \
+                     --ssh-key",
+                    ssh_key.display()
+                ),
+                false => anyhow!("{why}"),
+            }
+        })?;
         let memory = Memory {
             leader: leader.to_string(),
             name,
@@ -237,25 +248,24 @@ impl LogoutArgs {
             "nobody is logged in with {}",
             path.display()
         );
-        let until = dir.details().ok().map(|details| utc(details.until));
+        let details = dir.details().ok();
         dir.delete()?;
         Ok(format!(
             "The certificate in {} and its key are deleted.{}\n",
             path.display(),
-            about_copies(until.as_deref())
+            details.as_ref().map(about_copies).unwrap_or_default()
         ))
     }
 }
 
 /// The leader does not hear about it.
-fn about_copies(until: Option<&str>) -> String {
-    match until {
-        Some(until) => format!(
-            " A copy of both would be good until {until}. If somebody could have one, have \
-             'netanvil-cli users set' or 'users remove' end it on the machine of the leader."
-        ),
-        None => String::new(),
-    }
+fn about_copies(details: &Details) -> String {
+    format!(
+        " A copy of both would be good until {}. If somebody could have one, this ends it on the \
+         machine of the leader:\n  netanvil-cli users set {} --end-logins",
+        utc(details.until),
+        details.mark.name
+    )
 }
 
 #[cfg(test)]

@@ -129,7 +129,8 @@ impl Daemon {
         let certificate = self
             .leader()
             .log_in(&visitor, name, request, prover)
-            .await?;
+            .await
+            .map_err(|error| error.why)?;
         let dir = LoginDir::at(self.path(&format!("login-{name}")));
         dir.store(key, &certificate, &visitor.ca(), String::new())
             .unwrap();
@@ -662,7 +663,10 @@ async fn a_method_that_hangs_keeps_nobody_else_waiting() {
     assert_eq!(get(&mut daemon.connect(&files, Kind::Viewer)).0, 200);
     for hanging in hanging {
         let error = hanging.join().unwrap().unwrap_err();
-        assert!(error.contains("nobody can log in like this"), "{error}");
+        let expected = "nobody can log in like this";
+        assert!(error.why.contains(expected), "{error:?}");
+        // Another proof would not help.
+        assert!(!error.is_refused, "{error:?}");
     }
 }
 
@@ -752,7 +756,7 @@ async fn a_client_hears_why_it_cannot_log_in() {
     let log_in = async |leader: &Leader, visitor: &Visitor| {
         let mut prover = Signs(&key, Parts::default());
         let result = leader.log_in(visitor, "ann", request(), &mut prover).await;
-        result.unwrap_err()
+        result.unwrap_err().why
     };
 
     // An agent of the same cluster, and a test that somebody runs.

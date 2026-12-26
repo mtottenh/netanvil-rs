@@ -840,11 +840,23 @@ fn a_login_is_kept_until_somebody_ends_it() {
     let reason = format!("whether {} is the right one", second.address());
     assert!(error.contains(&reason), "{error}");
 
+    let copy = https(&files[0]);
     let said = ann.run(&format!("netanvil-cli logout {}", first.address()));
-    let copy = "A copy of both would be good until ";
-    assert!(said.contains(copy), "{said}");
+    let warning = "A copy of both would be good until ";
+    assert!(said.contains(warning), "{said}");
     assert!(!files[0].key.exists() && !files[0].certificate.exists());
     assert!(files[1].key.exists());
+    // The leader does not know about that, but the administrator can tell it.
+    assert_eq!(first.get(&copy, "/tests").0, 200);
+    let command = command_in(&said, "netanvil-cli users set ann ");
+    let machine = &first.machine;
+    machine.run(&format!("{command} --results-dir results"));
+    let (status, why) = first.submit(&copy);
+    assert_eq!(status, 403, "{why}");
+    assert!(why.contains("has ended this login of ann"), "{why}");
+    let again = https(&first.log_in("ann", &ann));
+    assert_eq!(first.get(&again, "/tests").0, 200);
+    ann.run(&format!("netanvil-cli logout {}", first.address()));
     let error = ann.refused(&format!("netanvil-cli logout {}", first.address()));
     assert!(error.contains("nobody is logged in with"), "{error}");
     // There is only one now.
@@ -863,6 +875,41 @@ fn a_login_is_kept_until_somebody_ends_it() {
     ann.run("netanvil-cli logout --out robot");
     assert!(!ann.path("robot").exists());
     assert!(until > std::time::SystemTime::now());
+}
+
+/// The leader does not say what is wrong. But whoever has not named a key may not think of it.
+#[test]
+fn a_login_as_last_time_says_which_key_was_refused() {
+    if !has_openssh() {
+        return;
+    }
+    let ann = person();
+    let daemon = Daemon::start("ann", &ann);
+    daemon.log_in("ann", &ann);
+    let users = |args: &str| {
+        let line = format!("netanvil-cli users --results-dir results {args}");
+        daemon.machine.run(&line)
+    };
+    let list = users("list");
+    let mut words = list.split_whitespace();
+    let old = words.find(|word| word.starts_with("SHA256:")).unwrap();
+    ann.new_ssh_key("new", "ed25519", "");
+    fs::copy(ann.path("new.pub"), daemon.machine.path("new.pub")).unwrap();
+    users(&format!(
+        "set ann --add-ssh-key new.pub --remove-ssh-key {old}"
+    ));
+
+    let hint = "If you have another SSH key now, name it with --ssh-key";
+    let error = ann.refused("netanvil-cli login");
+    let key = ann.path("key").display().to_string();
+    for expected in ["the login was refused", &key, hint] {
+        assert!(error.contains(expected), "{error}");
+    }
+    let error = ann.refused("netanvil-cli login --ssh-key key");
+    assert!(error.contains("the login was refused"), "{error}");
+    assert!(!error.contains(hint), "{error}");
+    ann.run("netanvil-cli login --ssh-key new");
+    ann.run("netanvil-cli login");
 }
 
 /// Nothing but `ssh-keygen` sees it.

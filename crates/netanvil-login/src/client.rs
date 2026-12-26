@@ -35,6 +35,23 @@ const MAX_ANSWER_BYTES: usize = 64 * 1024;
 const NO_LOGIN: &str = "nobody can log in there: it is something else than a leader daemon, or \
                         one of an older release";
 
+/// Why there is no certificate.
+#[derive(Debug)]
+pub struct LoginError {
+    /// Whether the leader does not accept this name with this proof. Nobody hears more about
+    /// that, as anybody can ask.
+    pub is_refused: bool,
+    /// This can have the words of the leader in it, and nobody has looked at them.
+    pub why: String,
+}
+
+impl From<String> for LoginError {
+    fn from(why: String) -> Self {
+        let is_refused = false;
+        Self { is_refused, why }
+    }
+}
+
 /// Where a leader listens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Leader {
@@ -77,15 +94,13 @@ impl Leader {
 
     /// Get a certificate there for the key of this request, in PEM form. `prover` shows who
     /// that is.
-    ///
-    /// An error can have the words of the leader in it, and nobody has looked at them.
     pub async fn log_in(
         &self,
         visitor: &Visitor,
         name: &str,
         request: String,
         prover: &mut dyn Prover,
-    ) -> Result<String, String> {
+    ) -> Result<String, LoginError> {
         let first = Connection::open(self, visitor).await?;
         let start = Start::new(name, request, first.id, prover)?;
         let mut reply = first.say(self, &start).await?;
@@ -152,7 +167,7 @@ impl Connection {
     }
 
     /// Send the only message, and get the answer.
-    async fn say(self, leader: &Leader, message: &impl Serialize) -> Result<Reply, String> {
+    async fn say(self, leader: &Leader, message: &impl Serialize) -> Result<Reply, LoginError> {
         let message = serde_json::to_vec(message).map_err(|e| e.to_string())?;
         let answer = timeout(PATIENCE_FOR_ANSWER, self.exchange(leader, message)).await;
         let answer = answer.map_err(|_| format!("{leader} does not answer"))?;
@@ -166,13 +181,15 @@ impl Connection {
         })?;
         if status.is_success() {
             let reply = serde_json::from_slice(&answer);
-            return reply.map_err(|e| format!("nobody understands the answer of {leader}: {e}"));
+            return reply
+                .map_err(|e| format!("nobody understands the answer of {leader}: {e}").into());
         }
         let refusal = serde_json::from_slice::<ApiResponse>(&answer).ok();
         let why = refusal.and_then(|refusal| refusal.error);
-        Err(match why {
-            Some(why) => format!("{leader}: {why}"),
-            None => format!("{leader}: HTTP status {status}"),
+        let why = why.unwrap_or_else(|| format!("HTTP status {status}"));
+        Err(LoginError {
+            is_refused: status == StatusCode::FORBIDDEN,
+            why: format!("{leader}: {why}"),
         })
     }
 

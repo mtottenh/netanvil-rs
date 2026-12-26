@@ -113,8 +113,8 @@ _login.json_
 	What the next login needs again: the leader, the name, and where the SSH key is.
 
 *logout* deletes these files. The leader does not hear about it: a copy of the certificate and
-its key would be good until it ends. If somebody could have one, have *netanvil-cli users* end
-it.
+its key would be good until it ends. If somebody could have one, the administrator can end that
+with *netanvil-cli users set* _NAME_ *--end-logins*.
 
 # PROGRAMS
 

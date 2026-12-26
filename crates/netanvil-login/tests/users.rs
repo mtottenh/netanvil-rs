@@ -330,7 +330,7 @@ async fn only_what_is_still_in_the_list_counts() {
     let before = std::fs::read(leader.list()).unwrap();
 
     type Change = Box<dyn Fn(&mut Vec<User>)>;
-    let changes: [(Change, &str); 7] = [
+    let changes: [(Change, &str); 8] = [
         (Box::new(|users| users.clear()), "removed"),
         // Even if she comes back, with the same key.
         (
@@ -355,6 +355,10 @@ async fn only_what_is_still_in_the_list_counts() {
         // For another method, the same text can stand for somebody else.
         (
             Box::new(|users| users[0].proofs[0].proof.method = "other".into()),
+            "ended this login of ann",
+        ),
+        (
+            Box::new(|users| users[0].end_logins().unwrap()),
             "ended this login of ann",
         ),
         (
@@ -403,6 +407,10 @@ async fn each_proof_has_its_own_certificates() {
     assert!(!count(&from_laptop) && count(&from_desk));
     let again = leader.log_in(start("ann", &laptop)).await;
     assert!(count(&again) && count(&from_desk));
+    // Nobody knows which of them somebody has a copy of.
+    leader.change(|users| users[0].end_logins().unwrap());
+    assert!(!count(&again) && !count(&from_desk));
+    assert!(count(&leader.log_in(start("ann", &laptop)).await));
 }
 
 /// Whoever undoes a change does not mean the certificates from before.

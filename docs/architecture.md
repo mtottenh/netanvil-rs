@@ -1368,7 +1368,8 @@ again needs a new login, and a lost SSH key ends the certificates that it has le
 others. What has ended stays so: each proof in the list has a random number, which is another
 one after a change that ends its certificates, and the certificates contain a hash of that. So
 nobody comes back with an old certificate because a role, a key or a last day is again as it was
-before.
+before. If somebody could have a copy of a certificate and its key, but nothing else has to
+change, `users set --end-logins` draws new numbers as well.
 
 Whoever logs in has no certificate, so this is the one thing that a service does for somebody
 who has none. It is kept apart from the rest. The client says in the first message of the TLS

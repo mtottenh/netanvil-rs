@@ -1289,6 +1289,7 @@ const OF_ANOTHER_COMMAND: &[(&str, &str, &str)] = &[
     ("man/netanvil-cli-leader-server.1.scd", "--ssh-key", "users"),
     ("man/netanvil-cli-login.1.scd", "--until", "users"),
     ("man/netanvil-cli-login.1.scd", "--add-ssh-key", "users"),
+    ("man/netanvil-cli-login.1.scd", "--end-logins", "users"),
 ];
 
 /// The manual page of a command, which some share.

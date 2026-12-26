@@ -7,7 +7,7 @@ netanvil-cli-users - say who can log in at a netanvil leader daemon
 # SYNOPSIS
 
 *netanvil-cli* *users* *add* _NAME_ *--as* _ROLE_ *--ssh-key* _FILE_ [*--until* _DATE_]++
-*netanvil-cli* *users* *set* _NAME_ [*--as* _ROLE_] [*--add-ssh-key* _FILE_] [*--remove-ssh-key* _FINGERPRINT_] [*--until* _DATE_]++
+*netanvil-cli* *users* *set* _NAME_ [*--as* _ROLE_] [*--add-ssh-key* _FILE_] [*--remove-ssh-key* _FINGERPRINT_] [*--until* _DATE_] [*--end-logins*]++
 *netanvil-cli* *users* *remove* _NAME_...++
 *netanvil-cli* *users* *list*++
 *netanvil-cli* *users* *reset-ca*
@@ -107,6 +107,11 @@ A role also decides how long a login lasts:
 	UTC, and cannot be in the past: to end everything at once, use *remove*. With *set*,
 	_never_ takes the date away.
 
+*--end-logins*
+	With *set*: end the certificates of all logins so far, for the case that somebody could have
+	a copy of one of them and its key. The user can log in again. If somebody could have the SSH
+	key as well, remove that one instead, which also ends the logins with it.
+
 *--results-dir* _DIR_
 	That of the daemon. The list of users and the CA for their certificates are in it.
 	Default: _/opt/netanvil-rs/results_.
@@ -189,6 +194,10 @@ On the new one, she logs in as for the first time. Where she has logged in befor
 is enough:
 
 	netanvil-cli login leader.example --ssh-key ~/.ssh/new_ed25519
+
+She has logged in on a machine of others, and does not know who could have copied the files:
+
+	sudo -u netanvil netanvil-cli users set ann --end-logins
 
 Bob has left:
 

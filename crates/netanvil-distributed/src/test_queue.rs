@@ -1708,10 +1708,13 @@ mod tests {
         TestQueue::new(ResultStore::open(dir, 10).unwrap())
     }
 
+    /// Whatever certificates they have. Whoever had the same name before is somebody else.
     #[test]
     fn only_so_many_tests_of_one_person_can_wait() {
         let dir = tempfile::tempdir().unwrap();
-        let [ann, bob] = ["ann", "bob"].map(operator);
+        let users = [("ann", "1"), ("ann", "1"), ("ann", "2")];
+        let [ann, ann_again, other] = users.map(|(name, id)| operator(name).of_user(id));
+        assert_ne!(ann.who().serial, ann_again.who().serial);
         let most = TestQueue::MAX_WAITING_TESTS;
         let queue = waiting(dir.path(), &ann, most + 1);
         // They were accepted when there was no such limit.
@@ -1720,9 +1723,9 @@ mod tests {
             queue.list().iter().filter(|t| is_waiting(t)).count(),
             most + 1
         );
-        queue.enqueue(config(), &bob).unwrap();
-        for number in 1..=2 {
-            let refused = Refused::from(queue.enqueue(config(), &ann).unwrap_err());
+        queue.enqueue(config(), &other).unwrap();
+        for (number, who) in [(1, &ann), (2, &ann_again)] {
+            let refused = Refused::from(queue.enqueue(config(), who).unwrap_err());
             assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
             assert!(
                 refused.error.contains("no more than 1000"),
@@ -1733,7 +1736,7 @@ mod tests {
         }
         // One that is being stored counts as well.
         let files = queue.lock().store.files().clone();
-        let (state, who) = (Arc::downgrade(&queue.inner), ann.who().clone());
+        let (state, who) = (Arc::downgrade(&queue.inner), ann_again.who().clone());
         let has_room = move |_| {
             let state = state.upgrade().unwrap();
             let has_room = state.lock().unwrap().check_room(&who, 1).is_ok();
@@ -1743,10 +1746,10 @@ mod tests {
         assert!(files.before.set(Box::new(has_room)).is_ok());
         // So does one that is stored, but not in the queue yet.
         let stored = queue.store_new(config(), &ann).unwrap();
-        assert!(queue.store_new(config(), &ann).is_err());
+        assert!(queue.store_new(config(), &ann_again).is_err());
         drop(stored);
         queue.enqueue(config(), &ann).unwrap();
-        assert!(queue.enqueue(config(), &ann).is_err());
+        assert!(queue.enqueue(config(), &ann_again).is_err());
     }
 
     /// Nobody gets an answer while somebody looks at all of them.

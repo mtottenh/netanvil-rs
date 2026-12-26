@@ -696,6 +696,53 @@ async fn whoever_watches_a_test_sees_only_what_they_may() {
     LocalSet::new().run_until(test).await;
 }
 
+/// `watch` offers to change a test to those who can do that, and to nobody else.
+#[tokio::test]
+async fn whoever_watches_a_test_knows_whether_they_may_change_it() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(dir.path()).for_watchers(Arc::new(Log::new(100)));
+        run(&queue, &agent());
+        let addr = serve(&queue, Audit::default());
+        let ann = caller(Kind::Submitter, "ann");
+        let earlier = caller(Kind::Submitter, "ann").of_user("somebody else");
+        for (owner, is_of_ann) in [(&ann, true), (&earlier, false)] {
+            for (kind, name, may_change) in [
+                (Kind::Viewer, "ann", false),
+                (Kind::Submitter, "bob", false),
+                (Kind::Submitter, "ann", is_of_ann),
+                (Kind::Operator, "olga", true),
+            ] {
+                let id = queue.enqueue(endless(), owner).unwrap();
+                until(&queue, &id, |s| s == TestStatus::Running).await;
+                let client = Client::new(kind, name);
+                let ask = async |method: &str, path: &str, body: Value| {
+                    let path = format!("/tests/{id}{path}");
+                    client.ask(&addr, method, &path, body).await
+                };
+                let (status, answer) = ask("GET", "/live", json!(null)).await;
+                assert_eq!(status, 200, "{answer}");
+                let answer: Answer = serde_json::from_str(&answer).unwrap();
+                assert_eq!(answer.may_change, may_change, "{kind} {name}");
+                let expected = if may_change { 200 } else { 403 };
+                for (method, path, body) in [
+                    ("PUT", "/hold", json!({ "rps": 5 })),
+                    ("DELETE", "/hold", json!(null)),
+                    ("DELETE", "", json!(null)),
+                ] {
+                    let (status, answer) = ask(method, path, body).await;
+                    assert_eq!(status, expected, "{kind} {name} {method} {path}: {answer}");
+                }
+                if !may_change {
+                    queue.cancel(&id, owner).unwrap();
+                }
+                until(&queue, &id, TestStatus::is_final).await;
+            }
+        }
+    };
+    LocalSet::new().run_until(test).await;
+}
+
 /// An agent can quote the plugin in what it says about its part of the test.
 #[tokio::test]
 async fn an_error_in_a_result_is_only_for_whoever_sees_the_plugin() {

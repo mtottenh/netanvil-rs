@@ -70,6 +70,15 @@ impl Logins {
         changed.unwrap();
     }
 
+    /// Remove this user from the list, as `netanvil-cli users remove` does.
+    pub fn remove(&self, name: Kind) {
+        let removed = Users::change(&self.list(), SystemTime::now, |all| {
+            all.retain(|user| user.name.to_string() != name.as_str());
+            Ok(())
+        });
+        removed.unwrap();
+    }
+
     /// The next login of this user.
     pub fn log_in_again(&self, name: Kind) {
         let ca = machine().dir().trusted();

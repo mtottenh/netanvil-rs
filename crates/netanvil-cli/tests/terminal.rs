@@ -1329,6 +1329,9 @@ fn a_login_can_end_while_somebody_watches() {
     terminal.wait_for_text("No answer from the leader: viewer viewer is now operator viewer");
     leader.logins.log_in_again(Kind::Viewer);
     terminal.wait_for_text("p pause");
+    leader.logins.remove(Kind::Viewer);
+    let gone = "No answer from the leader: viewer was removed from the list of users";
+    terminal.wait_for_text(gone);
     terminal.send("q");
     assert!(terminal.end().success());
 }

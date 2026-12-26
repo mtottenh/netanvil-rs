@@ -2,6 +2,7 @@
 
 mod clients;
 mod home;
+mod logins;
 
 use std::ffi::CString;
 use std::fs;
@@ -152,7 +153,7 @@ fn somebody_uses_a_daemon_as_the_readme_says() {
         return;
     }
     let steps = in_the_readme("Running as a daemon (server mode)");
-    let [add, start, log_in, submit] = &steps[..] else {
+    let [add, start, log_in, submit, watch] = &steps[..] else {
         panic!("{steps:?}");
     };
     let [machine, ann] = [User::new(), User::new()];
@@ -199,6 +200,9 @@ fn somebody_uses_a_daemon_as_the_readme_says() {
     assert_eq!(code, 0, "{stderr}");
     let answer: Value = serde_json::from_str(&answer).unwrap();
     assert_eq!(answer["test"]["submitted_by"]["name"], "ann", "{answer}");
+    // This is only for a terminal, but it knows by then that she has logged in.
+    let error = ann.refused(&with(watch, &[("leader.example.com", &address)]));
+    assert!(error.contains("cannot show a test here"), "{error}");
 
     // Nothing has to be said again.
     let files = files_in(place.clone());
@@ -423,6 +427,40 @@ fn a_change_of_the_list_counts_within_seconds() {
             subject.starts_with("SHA256:") && key.contains(subject),
             "{line}"
         );
+    }
+}
+
+/// Whoever has copied the files of a login can do nothing with them any more.
+#[test]
+fn the_logins_of_a_user_can_be_ended() {
+    let keys = [PUBLIC_KEY.into(), PUBLIC_KEY.replace("Hh8g", "Hh8h")];
+    let [ann, bob] = keys.map(|key: String| {
+        let user = User::new();
+        fs::write(user.path("key.pub"), key).unwrap();
+        user
+    });
+    let daemon = Daemon::start("ann", &ann);
+    let machine = &daemon.machine;
+    add(machine, "bob", "submitter", &bob);
+    let files = ["results", "results/users.json", ".config/netanvil/ca.crt"];
+    let [results, list, ca] = files.map(|path| machine.path(path));
+    let log_in = |name, to| {
+        let files = logins::log_in(name, &results, &list, &ca, machine.path(to));
+        https(&files)
+    };
+    let of_ann = ["one", "two"].map(|to| log_in("ann", to));
+    let of_bob = log_in("bob", "three");
+    for client in of_ann.iter().chain([&of_bob]) {
+        assert_eq!(daemon.submit(client).0, 200);
+    }
+    machine.run("netanvil-cli users set ann --end-logins --results-dir results");
+    for client in &of_ann {
+        let (status, why) = daemon.submit(client);
+        assert_eq!(status, 403, "{why}");
+        assert!(why.contains("has ended this login of ann"), "{why}");
+    }
+    for client in [&of_bob, &log_in("ann", "one")] {
+        assert_eq!(daemon.submit(client).0, 200);
     }
 }
 

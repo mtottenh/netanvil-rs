@@ -1678,8 +1678,11 @@ judged together. Around a change of the rate, only what was due in any case coun
 an agent that is too weak only for bursts of up to two control intervals, 6 s by
 default, is not noticed: each window then also counts as one of the lower rate.
 
-If all agents are limited, they get more than that in proportion to their limits, so
-that none is much further behind than the others.
+If all agents are limited, each gets its limit, and what is left is divided in proportion
+to the limits, so that none is much further behind than the others. For that, no agent
+counts as weaker than a quarter of what it would get by its workers. So one that has
+stalled gets something to do, and shows when it is well again: the rate that it has just
+kept up with is the least that it can do.
 
 A limit goes away once the share is below it. Until then it rises with every report,
 by 10% if the agent is not saturated any more, and by 2% if it still says so but

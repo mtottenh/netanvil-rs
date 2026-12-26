@@ -111,7 +111,10 @@ impl Pace {
             (true, None) => return,
             (false, _) => GROWTH,
         };
-        self.limit = self.limit.map(|limit| limit * growth);
+        // It may have been told more than its limit, if the others have one as well. Then
+        // it has just shown what it can do.
+        let shown = if keeps_up { lowest } else { 0.0 };
+        self.limit = self.limit.map(|limit| (limit * growth).max(shown));
     }
 
     /// The rate at which the agent has started requests in the shortest time until now
@@ -422,6 +425,61 @@ mod tests {
         });
         assert!(lowest(&result) < 0.2);
         assert_eq!(lowest(&result[result.len() - 100..]), 1.0);
+    }
+
+    /// Together they can do everything, but none can do it for the other. With and without
+    /// starting late ever after.
+    #[test]
+    fn a_stalled_agent_gets_its_share_back_if_the_others_are_limited_too() {
+        const STALL: std::ops::Range<u64> = 10..30;
+        for is_late in [false, true] {
+            let mut paces = [Pace::default(), Pace::default()];
+            let mut enough_since = None;
+            for seq in 1..=60 {
+                let limits = paces.each_ref().map(|pace| Capacity {
+                    workers: 1,
+                    limit: pace.limit(),
+                });
+                for (pace, rps) in paces.iter_mut().zip(allocate(1000.0, &limits)) {
+                    pace.tell(rps);
+                }
+                let mut all = 0.0;
+                for (i, pace) in paces.iter_mut().enumerate() {
+                    let capacity = if i == 0 && STALL.contains(&seq) {
+                        0.0
+                    } else {
+                        600.0
+                    };
+                    let is_saturated = is_late || pace.rps() > capacity;
+                    let started = pace.rps().min(capacity);
+                    pace.judge(seq, (3.0 * started) as u64, 3.0, is_saturated);
+                    all += started;
+                }
+                if all < 950.0 {
+                    enough_since = None;
+                } else {
+                    enough_since.get_or_insert(seq);
+                }
+            }
+            let windows = enough_since.expect("all is well again") - STALL.end;
+            assert!(windows <= 15, "{windows} windows, late: {is_late}");
+        }
+    }
+
+    #[test]
+    fn only_a_rate_that_was_kept_up_with_is_the_least_that_it_can_do() {
+        for (started, expected) in [(800, 800.0), (600, 440.0)] {
+            let mut pace = Pace::default();
+            pace.tell(1000.0);
+            pace.judge(1, 400, 1.0, true);
+            pace.tell(800.0);
+            // This one may have begun before the new rate.
+            pace.judge(2, 0, 0.0, true);
+            pace.limit = Some(400.0);
+            pace.judge(3, started, 1.0, false);
+            let limit = pace.limit().unwrap();
+            assert!((limit - expected).abs() < 1e-6, "{started}: {limit}");
+        }
     }
 
     /// The limit was about another rate.

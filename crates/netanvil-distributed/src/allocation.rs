@@ -11,6 +11,11 @@ pub struct Capacity {
     pub limit: Option<f64>,
 }
 
+/// If all agents are limited, the rest is divided by their limits, but none counts as
+/// weaker than this part of its fair share. An agent that got nothing done for a while is
+/// only found to be well again if it gets something to do.
+const WEAKEST: f64 = 0.25;
+
 /// Split `total` into one share per agent.
 ///
 /// What an agent cannot take because of its limit goes to those without one. If
@@ -40,8 +45,13 @@ pub fn allocate(total: f64, agents: &[Capacity]) -> Vec<f64> {
         }
         open = still_open.into_iter().map(|(i, _)| i).collect();
         if open.is_empty() {
-            // Now these are the limits.
-            shares = split(total, shares.iter().map(|limit| limit.max(MIN_RPS)));
+            // Now these are the limits. What they can do is not taken from any of them.
+            let fair = split(total, agents.iter().map(|a| a.workers as f64));
+            let strength = shares.iter().zip(&fair).map(|(l, f)| l.max(WEAKEST * f));
+            let more = split(rest, strength);
+            for (share, more) in shares.iter_mut().zip(more) {
+                *share += more;
+            }
             break;
         }
     }
@@ -112,7 +122,18 @@ mod tests {
 
     #[test]
     fn the_total_does_not_shrink_when_all_are_saturated() {
-        let shares = allocate(100.0, &agents(&[(1, Some(10.0)), (1, Some(30.0))]));
+        let shares = allocate(100.0, &agents(&[(1, Some(20.0)), (1, Some(30.0))]));
+        assert_eq!(shares, [40.0, 60.0]);
+    }
+
+    /// So that it shows when it is well again. But not at the expense of the others.
+    #[test]
+    fn an_agent_that_does_nothing_gets_some_of_what_nobody_can_do() {
+        let shares = allocate(100.0, &agents(&[(1, Some(0.0)), (1, Some(50.0))]));
+        assert_eq!(shares, [10.0, 90.0]);
+        let shares = allocate(100.0, &agents(&[(1, Some(0.0)), (1, Some(94.0))]));
+        assert!(shares[1] > 94.0, "{shares:?}");
+        let shares = allocate(100.0, &agents(&[(1, Some(0.0)), (3, Some(0.0))]));
         assert_eq!(shares, [25.0, 75.0]);
     }
 

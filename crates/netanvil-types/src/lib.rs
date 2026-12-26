@@ -47,19 +47,22 @@ pub use controller::{
     BeforePause, ControllerInfo, ControllerMetric, ControllerType, ControllerView, HoldCommand,
     HoldState,
 };
-pub use counts::{Counts, FastOpenCounts, HeaderCounts, HeaderValues, SignalValues};
+pub use counts::{
+    header_value_bytes, merge_header_counts, Counts, FastOpenCounts, HeaderCounts, HeaderValues,
+    SignalValues, MAX_HEADER_VALUE_BYTES, MAX_SIGNAL_VALUE,
+};
 pub use criteria::{Criterion, Judgement, Measured, Verdict};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result, MORE_FILES};
 pub use failure::{FailureKind, FirstError, FirstErrors, REQUEST_FAILED};
-pub use hidden::HIDDEN;
+pub use hidden::{WithoutContent, HIDDEN};
 pub use kinds::{PluginType, Protocol};
 pub use load::PlannedLoad;
 pub use metrics::{
     ClientSignal, ConnectionUse, ConnectionWaits, LatencyPercentiles, LossRange, MetricsSnapshot,
     MetricsSummary, PacketCounterDeltas, RateDecision, SaturationAssessment, SaturationInfo,
-    ServerSignal, TcpHealthSnapshot, WorkerDrops,
+    ServerSignal, TcpHealthSnapshot, WorkerDrops, MAX_WORST_WORKERS,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;
@@ -70,7 +73,10 @@ pub use request::{
     ClientError, Delays, ExecutionError, ExecutionResult, FastOpen, HttpRequestSpec,
     LatencyEvidence, Outcome, ProtocolSpec, RequestContext, TimingBreakdown,
 };
-pub use signal::{read_answer, MetricsSource, SignalStore, MAX_SIGNAL_BYTES, SIGNAL_LIFETIME};
+pub use signal::{
+    read_answer, MetricsSource, SignalName, SignalStore, TooManySignals, MAX_SIGNALS,
+    MAX_SIGNAL_BYTES, SIGNAL_LIFETIME,
+};
 pub use submission::{Artifacts, SubmissionPolicy};
 pub use tcp_spec::{TcpFraming, TcpRequestSpec, TcpTestMode};
 pub use traits::{
@@ -80,8 +86,8 @@ pub use traits::{
 };
 pub use udp_spec::UdpRequestSpec;
 pub use validation::{
-    check_headers, check_not_too_long, check_rps, CONTROL_INTERVALS, MAX_DURATION, MAX_HEADERS,
-    MAX_RPS, MIN_RPS,
+    check_headers, check_not_too_long, check_rps, CONTROL_INTERVALS, MAX_CONSTRAINTS, MAX_CRITERIA,
+    MAX_DURATION, MAX_HEADERS, MAX_RPS, MIN_RPS,
 };
 
 #[cfg(test)]

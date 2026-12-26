@@ -13,6 +13,7 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
+use crate::log_limits::{shortened, Limited};
 use crate::stderr::{self, Stderr};
 
 /// What is kept of the log, because somebody cannot see it on this terminal.
@@ -42,22 +43,60 @@ pub fn start(debug: bool, keep: Option<Keep>) -> Option<Arc<Log>> {
     };
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     stderr::get().start_helper();
-    let lines = tracing_subscriber::fmt::layer()
-        .with_writer(ToStderr(stderr::get()))
-        // It would panic if stderr cannot be written.
-        .log_internal_errors(false)
-        .with_ansi(io::stderr().is_terminal() && !no_color);
     let capture = keep.map(|keep| Capture {
         log: Arc::new(Log::new(keep.lines)),
         by: keep.by,
     });
     let log = capture.as_ref().map(|capture| capture.log.clone());
+    let ansi = io::stderr().is_terminal() && !no_color;
+    writes_to(ToStderr(stderr::get()), ansi, env_filter, capture).init();
+    log
+}
+
+/// Everything that takes part in it, with the limits for all of them.
+fn writes_to(
+    lines: impl for<'a> MakeWriter<'a> + Send + Sync + 'static,
+    ansi: bool,
+    filter: EnvFilter,
+    capture: Option<Capture>,
+) -> impl Subscriber + Send + Sync {
+    let lines = tracing_subscriber::fmt::layer()
+        .with_writer(Short(lines))
+        // It would panic if stderr cannot be written.
+        .log_internal_errors(false)
+        .with_ansi(ansi);
     tracing_subscriber::registry()
-        .with(env_filter)
+        .with(filter)
         .with(lines)
         .with(capture)
-        .init();
-    log
+        .with(Limited::default())
+}
+
+/// Writes no line that is too long.
+struct Short<W>(W);
+
+impl<'a, W: MakeWriter<'a>> MakeWriter<'a> for Short<W> {
+    type Writer = Short<W::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        Short(self.0.make_writer())
+    }
+
+    fn make_writer_for(&'a self, about: &Metadata<'_>) -> Self::Writer {
+        Short(self.0.make_writer_for(about))
+    }
+}
+
+impl<W: io::Write> io::Write for Short<W> {
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        let short = shortened(line);
+        self.0.write_all(short.as_deref().unwrap_or(line))?;
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
 }
 
 struct ToStderr(&'static Stderr);
@@ -214,6 +253,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::log_limits::LONGEST_LINE;
 
     /// What a program with this log keeps of what it says.
     fn kept(by: Program, says: impl FnOnce()) -> Vec<(Level, Option<Role>, String)> {
@@ -258,6 +298,42 @@ mod tests {
         );
     }
 
+    /// Whoever makes a program say the same again and again fills neither the disk nor what
+    /// others can see of it.
+    #[test]
+    fn both_logs_have_the_same_limit() {
+        let (sender, written) = std::sync::mpsc::channel();
+        struct Sent(std::sync::mpsc::Sender<usize>);
+        impl io::Write for Sent {
+            fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+                self.0.send(line.len()).unwrap();
+                Ok(line.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Arc::new(Log::new(5_000));
+        let capture = Capture {
+            log: log.clone(),
+            by: Program::WithView,
+        };
+        let lines = move || Sent(sender.clone());
+        let all = writes_to(lines, false, EnvFilter::new("info"), Some(capture));
+        tracing::subscriber::with_default(all, || {
+            for _ in 0..3_000 {
+                tracing::warn!("the same again");
+                tracing::debug!("nobody wants to know this");
+            }
+            tracing::warn!("{}", "x".repeat(1 << 20));
+        });
+        let written: Vec<_> = written.into_iter().collect();
+        assert_eq!(written.len(), 1_001);
+        let longest = LONGEST_LINE..LONGEST_LINE + 40;
+        assert!(longest.contains(&written[1_000]), "{}", written[1_000]);
+        assert_eq!(log.after(0, usize::MAX).len(), 1_001);
+    }
+
     /// Where a leader says how its test is going.
     const LEADER: &str = "netanvil_distributed::coordinator";
 
@@ -285,7 +361,7 @@ mod tests {
     #[test]
     fn nobody_elsewhere_sees_who_uses_a_service() {
         let says = || {
-            tracing::info!(target: "netanvil_serve::audit", "audit: {{}}");
+            tracing::info!(target: netanvil_serve::AUDIT_TARGET, "audit: {{}}");
             tracing::warn!(target: "netanvil_serve::server", "cannot accept a connection");
             tracing::info!(target: "netanvil_agent::cluster", leader = "x", "preparing a test");
             tracing::info!(target: "netanvil_distributed::test_queue", test_id = "x", "ended");
@@ -302,7 +378,12 @@ mod tests {
             assert_eq!(kept(by, says), expected);
         }
         let audit = include_str!("../../netanvil-serve/src/audit.rs");
-        assert_eq!(audit.matches("!(\"audit: {line}\")").count(), 2);
+        assert_eq!(
+            audit
+                .matches("!(target: AUDIT_TARGET, \"audit: {line}\")")
+                .count(),
+            2
+        );
     }
 
     /// The lines of all crates, by the modules that they come from.
@@ -374,6 +455,7 @@ mod ",
             "netanvil_login::entrance",
             // Clients, and the audit log.
             "netanvil_serve::audit",
+            "netanvil_serve::guard",
             "netanvil_serve::local",
             "netanvil_serve::server",
         ];
@@ -416,9 +498,9 @@ mod ",
         for (code, line) in [
             (core, "tick_requests = "),
             (core, "new_rps = rps, \"rate changed\""),
-            (control, "signals = ?"),
+            (control, "tracing::info!(%signals, "),
             (control, "rps, \"rate hold engaged\""),
-            (leader, "signals = ?"),
+            (leader, "log_signals(&"),
             (leader, "latency_p99_ms = "),
         ] {
             assert!(code.contains(line), "{line}");

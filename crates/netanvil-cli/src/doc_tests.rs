@@ -45,11 +45,12 @@ use netanvil_proto::cluster::{
 use netanvil_proto::AGENT_START_TIMEOUT;
 use netanvil_serve::{
     Audit, HealthPort, Kind, Name, Permission, Port, Route, Service, LOGIN_PATH, MAX_BODY_BYTES,
-    MAX_COMMAND_BYTES, MAX_VALUES,
+    MAX_COMMAND_BYTES, MAX_ERROR_BYTES, MAX_VALUES,
 };
 use netanvil_types::{
     InFlightCap, PluginLimits, PluginType, Protocol, RateChangeLimitsConfig, RateConfig,
-    SubmissionPolicy, TestConfig, CONTROL_INTERVALS, MAX_DURATION, POLICY_TICK, SIGNAL_LIFETIME,
+    SignalName, SubmissionPolicy, TestConfig, CONTROL_INTERVALS, MAX_CONSTRAINTS, MAX_CRITERIA,
+    MAX_DURATION, MAX_HEADERS, MAX_HEADER_VALUE_BYTES, MAX_SIGNALS, POLICY_TICK, SIGNAL_LIFETIME,
 };
 
 use super::{Cli, Commands};
@@ -1801,7 +1802,7 @@ fn limits_of_services() -> Vec<Place> {
     let unproven = Service::MAX_UNPROVEN_CONNECTIONS;
     let (head, body) = (Service::MAX_HEAD_BYTES / 1024, MAX_BODY_BYTES / 1024 / 1024);
     let command = MAX_COMMAND_BYTES / 1024;
-    let waiting = TestQueue::MAX_WAITING_BYTES / 1024 / 1024;
+    let waiting = TestQueue::MAX_WAITING_MEMORY / 1024 / 1024;
     let tests = format!("{},000 tests", TestQueue::MAX_WAITING_TESTS / 1000);
     let targets = format!("{},000 targets", TestQueue::MAX_TARGETS / 1000);
     let values = format!("{},000,000 values", MAX_VALUES / 1_000_000);
@@ -1838,8 +1839,17 @@ fn limits_of_services() -> Vec<Place> {
         HealthPort::MAX_HEAD_BYTES / 1024
     );
     let kept = Service::KEPT_CONNECTIONS_PER_CERTIFICATE;
+    let stuck = Service::STUCK.as_secs();
     places.extend(
         [
+            (
+                "- Bodies of `POST /tests`",
+                format!("has not moved for {stuck} seconds"),
+            ),
+            (
+                "- Bodies of `POST /tests`",
+                format!("for up to {for_body} seconds"),
+            ),
             ("**Health.**", probes),
             (
                 "With one certificate, somebody keeps",
@@ -1877,7 +1887,7 @@ fn limits_of_services() -> Vec<Place> {
                 format!("Each endpoint has {} places", Service::LARGE_BODIES),
                 format!("within {for_body} seconds is refused"),
                 values.clone(),
-                format!("They can have up to {waiting} MiB together"),
+                format!("They can take up to {waiting} MiB of memory together"),
                 format!("at most {targets}"),
                 format!("- {tests} of one person can wait"),
             ],
@@ -1887,7 +1897,7 @@ fn limits_of_services() -> Vec<Place> {
     let limits = [
         format!("{command} KiB"),
         format!("{body} MiB and {values}"),
-        format!("{waiting} MiB together"),
+        format!("{waiting} MiB of memory together"),
         tests,
         targets,
     ];
@@ -1915,6 +1925,80 @@ fn limits_of_services() -> Vec<Place> {
     places
 }
 
+/// The table of what is kept longer than a request.
+fn limits_of_what_is_kept() -> Vec<Place> {
+    let architecture = "docs/architecture.md";
+    let thousand = |n: usize| format!("{},{:03}", n / 1000, n % 1000);
+    let name = SignalName::MAX_BYTES;
+    let (signals, seconds) = (MAX_SIGNALS, SIGNAL_LIFETIME.as_secs());
+    let headers = MAX_HEADER_VALUE_BYTES / 1024;
+    let mut places: Vec<Place> = [
+        (
+            "| Error of a test |",
+            vec![format!("| {} KiB.", MAX_ERROR_BYTES / 1024)],
+        ),
+        (
+            "| Tracked headers and headers with signals |",
+            vec![
+                format!("| {} each", thousand(MAX_HEADERS)),
+                format!("up to {name} bytes"),
+            ],
+        ),
+        (
+            "| Values of the tracked headers |",
+            vec![format!("{headers} KiB for all headers together")],
+        ),
+        (
+            "| Criteria |",
+            vec![format!("| {} per test", thousand(MAX_CRITERIA))],
+        ),
+        (
+            "| Constraints |",
+            vec![format!(
+                "| {MAX_CONSTRAINTS} per test, with IDs of up to {name} bytes"
+            )],
+        ),
+        (
+            "| Signals from outside |",
+            vec![
+                format!("up to {name} bytes"),
+                format!("{signals} different ones per test within {seconds} seconds"),
+            ],
+        ),
+        (
+            "| Line of the log |",
+            vec![
+                format!("| {} KiB.", crate::log_limits::LONGEST_LINE / 1024),
+                format!(
+                    "{} lines per minute",
+                    thousand(crate::log_limits::MOST_LINES as usize)
+                ),
+            ],
+        ),
+    ]
+    .map(|(start, limits)| (architecture, row(architecture, start), limits))
+    .into();
+    let rate = "man/netanvil-rate-control.7.scd";
+    places.push((
+        rate,
+        paragraph(rate, "Signals can also be pushed"),
+        vec![
+            format!("for at most {seconds} seconds"),
+            format!("{signals} different ones"),
+        ],
+    ));
+    let overview = "man/netanvil-cli.1.scd";
+    places.push((
+        overview,
+        paragraph(overview, "*RUST_LOG*"),
+        vec![
+            format!("{} KiB", crate::log_limits::LONGEST_LINE / 1024),
+            format!("{} lines", thousand(crate::log_limits::MOST_LINES as usize)),
+        ],
+    ));
+    places
+}
+
 fn limits_of_records() -> Vec<Place> {
     let (architecture, daemon) = (
         "docs/architecture.md",
@@ -1925,6 +2009,14 @@ fn limits_of_records() -> Vec<Place> {
         60 => "minute".into(),
         seconds => format!("{seconds} seconds"),
     };
+    assert_eq!(Service::CHANGES_PERIOD, Audit::PAUSE);
+    let (most, logins) = (Service::MAX_CHANGES, Service::MAX_LOGINS);
+    // For each of those that are told apart, and for the others of both kinds.
+    let a_day = |lines: usize| {
+        let bytes = lines * 24 * 60 * Audit::LONGEST_LINE;
+        format!("{} MB", bytes.div_ceil(10_000_000) * 10)
+    };
+    let of_signals = a_day(Audit::DIFFERENT + 2);
     let at_most_one = format!("at most one line per {pause}");
     let different = format!("{} different ones", Audit::DIFFERENT);
     let (changes, signals) = (TestInfo::KEPT_CHANGES, TestInfo::KEPT_SIGNALS);
@@ -1940,13 +2032,56 @@ fn limits_of_records() -> Vec<Place> {
         ),
         (
             architecture,
+            paragraph(architecture, "Nothing else is left out or put together"),
+            vec![format!("{most} changes within a {pause}")],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "Logins have the same limit"),
+            vec![format!("a line has {} bytes", Audit::LONGEST_LINE)],
+        ),
+        (
+            architecture,
+            row(architecture, "| Signals and refusals |"),
+            vec![format!("| {of_signals} |")],
+        ),
+        (
+            architecture,
+            row(architecture, "| Changes other than signals |"),
+            vec![format!("| {} |", a_day(most))],
+        ),
+        (
+            architecture,
+            row(architecture, "| Logins |"),
+            vec![format!("| {} |", a_day(logins))],
+        ),
+        (
+            daemon,
+            paragraph(daemon, "Refusals and signals can come in any number."),
+            vec![format!("at most {of_signals} a day")],
+        ),
+        (
+            architecture,
+            row(architecture, "| Changes of one person |"),
+            vec![
+                format!("| {most} within a {pause}"),
+                format!("{logins} logins"),
+            ],
+        ),
+        (
+            "man/netanvil-cli-test.1.scd",
+            paragraph("man/netanvil-cli-test.1.scd", "A request that is refused"),
+            vec![format!("more than {most} of one client within a {pause}")],
+        ),
+        (
+            architecture,
             row(architecture, "`method`, `path`"),
-            vec![format!("cut after {} characters", Audit::LONGEST_TEXT)],
+            vec![format!("cut after {} bytes", Audit::LONGEST_TEXT)],
         ),
         (
             architecture,
             paragraph(architecture, "A refused login has the reason"),
-            vec![format!("cut after {} characters", Audit::LONGEST_REASON)],
+            vec![format!("cut after {} bytes", Audit::LONGEST_REASON)],
         ),
         (
             architecture,
@@ -1961,7 +2096,13 @@ fn limits_of_records() -> Vec<Place> {
         (
             daemon,
             section(daemon, "# AUDIT LOG"),
-            vec![at_most_one, different, changes],
+            vec![
+                at_most_one,
+                different,
+                changes,
+                format!("{most} changes within a {pause}"),
+                format!("{logins} logins within a {pause}"),
+            ],
         ),
         (
             certs,
@@ -2536,6 +2677,7 @@ fn limits_in_the_documentation_are_those_of_the_program() {
     ];
     places.extend(limits_of_services());
     places.extend(limits_of_records());
+    places.extend(limits_of_what_is_kept());
     places.extend(limits_of_certificates());
     places.extend(limits_of_logins());
     for page in [

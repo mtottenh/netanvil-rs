@@ -14,6 +14,7 @@ mod result;
 pub mod server;
 pub mod state;
 
+pub use control::Commands;
 pub use result::{document, node_result};
 pub use server::{route_list, ControlServer, TestSide};
 pub use state::SharedState;

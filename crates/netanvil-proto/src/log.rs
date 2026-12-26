@@ -40,6 +40,16 @@ pub struct Line {
     pub text: String,
 }
 
+impl Line {
+    /// About how many it takes in a message.
+    pub fn bytes(&self) -> usize {
+        self.text.len() + self.node.as_ref().map_or(0, String::len) + LINE_BYTES
+    }
+}
+
+/// Names of fields and quotes are longer than many a text.
+const LINE_BYTES: usize = 80;
+
 /// How many lines are lost, if these came after number `after`.
 pub fn missing(after: u64, lines: &[Line]) -> u64 {
     let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
@@ -67,6 +77,7 @@ pub struct Log {
     meanwhile: SyncSender<Entry>,
     /// How many found no room there either.
     lost: AtomicU64,
+    now: fn() -> Instant,
 }
 
 struct Kept {
@@ -83,6 +94,11 @@ const MAX_BYTES: usize = 1_000;
 impl Log {
     /// Keeps `most` lines. Each takes up to about 1 kB.
     pub fn new(most: usize) -> Self {
+        Self::with_clock(most, Instant::now)
+    }
+
+    /// The same with another clock, for tests that do not depend on the real one.
+    pub fn with_clock(most: usize, now: fn() -> Instant) -> Self {
         let (sender, meanwhile) = sync_channel(256);
         Self {
             kept: Mutex::new(Kept {
@@ -93,6 +109,7 @@ impl Log {
             }),
             meanwhile: sender,
             lost: AtomicU64::new(0),
+            now,
         }
     }
 
@@ -100,7 +117,7 @@ impl Log {
     pub fn write(&self, level: Level, thread: Option<Role>, text: String) {
         self.push(Entry {
             number: 0,
-            written: Instant::now(),
+            written: (self.now)(),
             level,
             node: None,
             thread,
@@ -111,7 +128,7 @@ impl Log {
     /// Add lines that an agent has sent, when it was asked for those after `after`.
     /// Returns after which one to ask next time.
     pub fn write_from(&self, node: &str, after: u64, lines: Vec<Line>) -> u64 {
-        let now = Instant::now();
+        let now = (self.now)();
         let written = |line: &Line| {
             let age = Duration::from_millis(line.age_ms);
             now.checked_sub(age).unwrap_or(now)
@@ -188,18 +205,9 @@ impl Log {
     /// The same for somebody who may only have the lines after number `begin`, whatever
     /// they ask for.
     pub fn after_begin(&self, begin: u64, after: u64, bytes: usize) -> Vec<Line> {
-        let now = Instant::now();
+        let now = (self.now)();
         let kept = self.read();
-        let is_known = (begin..=kept.last).contains(&after);
-        let after = if is_known { after } else { begin };
-        let mut room = bytes;
-        let new = kept.lines.partition_point(|entry| entry.number <= after);
-        let new = kept.lines.range(new..).take_while(|entry| {
-            let fits = room > 0;
-            // Names of fields and quotes are longer than many a text.
-            room = room.saturating_sub(entry.text.len() + 80);
-            fits
-        });
+        let new = kept.after(begin, after, bytes);
         let lines = new.map(|entry| Line {
             number: entry.number,
             age_ms: now.saturating_duration_since(entry.written).as_millis() as u64,
@@ -210,9 +218,34 @@ impl Log {
         });
         lines.collect()
     }
+
+    /// About how many bytes these take in a message.
+    pub fn bytes_after_begin(&self, begin: u64, after: u64, bytes: usize) -> usize {
+        let kept = self.read();
+        kept.after(begin, after, bytes).map(Entry::bytes).sum()
+    }
+}
+
+impl Entry {
+    fn bytes(&self) -> usize {
+        self.text.len() + LINE_BYTES
+    }
 }
 
 impl Kept {
+    /// See [`Log::after_begin`].
+    fn after(&self, begin: u64, after: u64, bytes: usize) -> impl Iterator<Item = &Entry> {
+        let is_known = (begin..=self.last).contains(&after);
+        let after = if is_known { after } else { begin };
+        let mut room = bytes;
+        let new = self.lines.partition_point(|entry| entry.number <= after);
+        self.lines.range(new..).take_while(move |entry| {
+            let fits = room > 0;
+            room = room.saturating_sub(entry.bytes());
+            fits
+        })
+    }
+
     fn push(&mut self, mut entry: Entry) {
         if self.lines.len() == self.most {
             self.lines.pop_front();

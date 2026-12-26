@@ -27,6 +27,7 @@ netanvil-proto = { workspace = true }
 netanvil-serve = { workspace = true }
 
 [dev-dependencies]
+socket2 = { workspace = true }
 # With the runner whose tests send nothing, for the tests on a paused clock.
 netanvil-agent = { workspace = true, features = ["luajit", "testing"] }
 # They let the clock of the agents' permits to send follow that paused clock.

@@ -151,6 +151,20 @@ impl<T: PartialOrd + Copy> FirstErrors<T> {
         all.map(|(kind, (at, message))| (*kind, *at, message.as_str()))
     }
 
+    /// Bring messages of somebody else into the form that [`add`](Self::add) gives them.
+    /// Returns whether one was longer, or had something else in it.
+    pub fn shorten(&mut self) -> bool {
+        let mut has_changed = false;
+        for (_, message) in self.0.values_mut() {
+            let short = bounded(message);
+            if short != *message {
+                *message = short;
+                has_changed = true;
+            }
+        }
+        has_changed
+    }
+
     /// The same on another clock.
     pub fn at<U>(&self, time: impl Fn(T) -> U) -> FirstErrors<U> {
         let all = self.iter();

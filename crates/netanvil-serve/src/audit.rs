@@ -13,15 +13,17 @@ use std::time::{Duration, SystemTime};
 use axum::extract::{RawPathParams, Request};
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
-use axum::RequestExt;
+use axum::{Extension, RequestExt};
 use rustls::CertificateError;
 use serde::Serialize;
 use time::OffsetDateTime;
+use tokio::time::Instant;
 
-use crate::access::{Client, Needed};
+use crate::access::{Client, Needed, Person};
+use crate::changes::Changes;
 use crate::door::LOGIN_PATH;
 use crate::limits::network;
-use crate::{Kind, Name, Permission, Refused, Serial, Who};
+use crate::{Kind, Name, Permission, Refused, Serial, Service, Who};
 
 /// Where a service writes down each change and who has made it, and whom it has
 /// refused. That is always the log of the program, and maybe a file as well.
@@ -40,6 +42,7 @@ struct Inner {
     /// What has had a line within the last [`Audit::PAUSE`], and the last time that the
     /// same has happened since then.
     repeated: Mutex<Repeated>,
+    logins: Changes,
 }
 
 type Repeated = HashMap<Again, Option<(Event, Occurrence)>>;
@@ -48,9 +51,16 @@ type Repeated = HashMap<Again, Option<(Event, Occurrence)>>;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Again {
     Event(Box<Event>),
+    /// What one person does beyond [`Audit::DIFFERENT`]. Without a permission, all that was
+    /// refused.
+    OneOfMany(Option<Person>, Option<Permission>),
     /// From this network, or from anywhere if there are too many of them.
     RefusedLogin(Option<IpAddr>),
 }
+
+/// By this, a log can tell the lines of an [`Audit`] from all others. It has to write all
+/// of them.
+pub const AUDIT_TARGET: &str = "netanvil_serve::audit";
 
 /// What an answer is about, if the path of the request does not say so. A handler adds
 /// it to its answer with [`axum::Extension`].
@@ -60,6 +70,16 @@ pub enum About {
     Test(String),
     /// The name of a signal.
     Signal(String),
+    /// Nothing is different now, although the request was all right. So it has no line, and
+    /// does not count as a change.
+    Nothing,
+}
+
+impl About {
+    /// For a route that can be asked to do what is already done.
+    pub fn nothing_unless(has_changed: bool) -> Option<Extension<Self>> {
+        (!has_changed).then_some(Extension(Self::Nothing))
+    }
 }
 
 /// Somebody who has just proven who he is, and gets a certificate.
@@ -77,17 +97,19 @@ impl Audit {
     /// ones, and is tested with them.
     pub const PAUSE: Duration = Duration::from_secs(60);
 
-    /// So many different events of one certificate are told apart within that time. Those
-    /// beyond them are not the same as anything, so each of them has a line. Only refusals,
-    /// which change nothing, are then all the same.
+    /// So many different events of one person are told apart within that time, however many
+    /// certificates he has. Beyond them, all refusals are the same, and so are all signals.
     pub const DIFFERENT: usize = 100;
 
-    /// So many characters of what a client has written are in a line. A real path is
+    /// So many bytes a text can have in a line that a client has written. A real path is
     /// shorter.
-    pub const LONGEST_TEXT: usize = 200;
+    pub const LONGEST_TEXT: usize = 100;
 
     /// The same for the reason of a refused login, which can repeat what the client has sent.
     pub const LONGEST_REASON: usize = 500;
+
+    /// So long is a line about a signal or a refusal at most, in bytes.
+    pub const LONGEST_LINE: usize = 810;
 
     /// From so many networks, refused logins are told apart within that time. Everybody
     /// can send one, so there have to be fewer lines than somebody could cause.
@@ -100,6 +122,7 @@ impl Audit {
         Ok(Self(Arc::new(Inner {
             file: Some(file.into()),
             repeated: Mutex::default(),
+            logins: Changes::default(),
         })))
     }
 
@@ -107,7 +130,7 @@ impl Audit {
     pub(crate) fn record(&self, asked: &Asked, answer: &Response) {
         let status = answer.status();
         let now = || Occurrence::now(asked.client.address);
-        match weight(asked.needed.get(), status) {
+        match weight(asked.needed.get(), answer) {
             Weight::Always => self.0.write(&asked.event(answer), &now()),
             Weight::Sometimes => self.write_some(asked.event(answer), now()),
             Weight::Never => tracing::debug!("{} {}: {status}", asked.method, asked.path),
@@ -123,12 +146,15 @@ impl Audit {
                 error: Some(why.into()),
                 ..Event::default()
             };
-            self.write_some(event, Occurrence::now(address));
+            // There are only a few reasons, so nobody can fill the disk with these.
+            let again = Again::Event(event.clone().into());
+            let repeated = self.0.repeated.lock().unwrap();
+            self.write_first_and_last(repeated, again, event, Occurrence::now(address));
         }
     }
 
     /// Write down that somebody gets a certificate. If this is an error, it may not be on
-    /// the disk, and nobody may get that certificate.
+    /// the disk, or he has had too many, and nobody may get that certificate.
     pub fn record_login(&self, client: SocketAddr, login: &LoggedIn) -> io::Result<()> {
         let event = Event {
             name: Some(login.who.name.clone()),
@@ -142,6 +168,7 @@ impl Audit {
             status: Some(StatusCode::OK.as_u16()),
             ..Event::login()
         };
+        self.0.count_login(&event)?;
         let line = event.line(&Occurrence::now(client));
         if let Some(file) = self.0.append(&line)? {
             // This can take a while, and others have something to write as well.
@@ -172,24 +199,21 @@ impl Audit {
     }
 
     /// Has to be called in a tokio runtime.
-    fn write_some(&self, mut event: Event, now: Occurrence) {
+    fn write_some(&self, event: Event, now: Occurrence) {
         let repeated = self.0.repeated.lock().unwrap();
         let mut again = Again::Event(event.clone().into());
-        if !repeated.contains_key(&again) {
-            let is_other = |other: &&Again| {
-                let of_same = |other: &Event| other.serial == event.serial;
-                matches!(other, Again::Event(other) if of_same(other))
-            };
-            if repeated.keys().filter(is_other).count() >= Self::DIFFERENT {
-                if event.status != Some(StatusCode::FORBIDDEN.as_u16()) {
-                    drop(repeated);
-                    return self.0.write(&event, &now);
-                }
-                event = event.one_of_many();
-                again = Again::Event(event.clone().into());
-            }
+        if repeated.contains_key(&again) {
+            return self.write_first_and_last(repeated, again, event, now);
         }
-        self.write_first_and_last(repeated, again, event, now);
+        let person = event.person();
+        let is_other = |other: &&Again| matches!(other, Again::Event(e) if e.person() == person);
+        if repeated.keys().filter(is_other).count() < Self::DIFFERENT {
+            return self.write_first_and_last(repeated, again, event, now);
+        }
+        let was_refused = event.status == Some(StatusCode::FORBIDDEN.as_u16());
+        let permission = event.permission.filter(|_| !was_refused);
+        again = Again::OneOfMany(person, permission);
+        self.write_first_and_last(repeated, again, event.one_of_many(), now);
     }
 
     fn write_first_and_last(
@@ -234,6 +258,20 @@ impl Audit {
 }
 
 impl Inner {
+    /// Each login has a line, so there cannot be any number of them.
+    fn count_login(&self, login: &Event) -> io::Result<()> {
+        let Some(person) = login.person() else {
+            return Ok(());
+        };
+        let most = Service::MAX_LOGINS;
+        let counted = self.logins.begin(&person, most, Instant::now());
+        counted.map_err(|_| {
+            let period = Service::CHANGES_PERIOD.as_secs();
+            let error = format!("there were {most} within {period} seconds, and cannot be more");
+            io::Error::new(io::ErrorKind::QuotaExceeded, error)
+        })
+    }
+
     fn write(&self, event: &Event, occurrence: &Occurrence) {
         let line = event.line(occurrence);
         event.show(&line);
@@ -306,8 +344,8 @@ enum Weight {
     Never,
 }
 
-fn weight(needed: Option<Permission>, status: StatusCode) -> Weight {
-    use Permission::*;
+fn weight(needed: Option<Permission>, answer: &Response) -> Weight {
+    let status = answer.status();
     if status == StatusCode::FORBIDDEN {
         return Weight::Sometimes;
     }
@@ -315,6 +353,14 @@ fn weight(needed: Option<Permission>, status: StatusCode) -> Weight {
     if !status.is_success() && !status.is_server_error() {
         return Weight::Never;
     }
+    match answer.extensions().get() {
+        Some(About::Nothing) => Weight::Never,
+        _ => weight_of_success(needed),
+    }
+}
+
+fn weight_of_success(needed: Option<Permission>) -> Weight {
+    use Permission::*;
     match needed {
         Some(SubmitTest | SubmitPlugin | ControlOwnTests | ControlAnyTest) => Weight::Always,
         // A program sends one every few seconds.
@@ -326,7 +372,17 @@ fn weight(needed: Option<Permission>, status: StatusCode) -> Weight {
 
 /// Whether a change with this permission is written down, at least the first one of many.
 pub(crate) fn is_recorded(needed: Permission) -> bool {
-    !matches!(weight(Some(needed), StatusCode::OK), Weight::Never)
+    !matches!(weight_of_success(Some(needed)), Weight::Never)
+}
+
+/// Whether every change with this permission has a line.
+pub(crate) fn is_change(needed: Permission) -> bool {
+    matches!(weight_of_success(Some(needed)), Weight::Always)
+}
+
+/// Whether that has changed something, as far as the answer says.
+pub(crate) fn has_changed(needed: Permission, answer: &Response) -> bool {
+    matches!(weight(Some(needed), answer), Weight::Always)
 }
 
 /// What was wrong with a client, if it was the certificate. The words are always the
@@ -388,7 +444,7 @@ impl Asked {
         let (test, signal) = match of_answer.get() {
             Some(About::Test(id)) => (Some(id), None),
             Some(About::Signal(name)) => (None, Some(name)),
-            None => (None, None),
+            Some(About::Nothing) | None => (None, None),
         };
         let text = |text: &str| shortened(text, Audit::LONGEST_TEXT);
         Event {
@@ -403,13 +459,26 @@ impl Asked {
             test: self.test.as_ref().or(test).map(|id| text(id)),
             signal: signal.map(|name| text(name)),
             status: Some(answer.status().as_u16()),
-            error: of_answer.get::<Refused>().map(|r| r.error.clone()),
+            error: of_answer
+                .get::<Refused>()
+                .map(|refused| shortened(&refused.error, Audit::LONGEST_REASON)),
         }
     }
 }
 
+/// No more of it than fits into so many bytes of a line.
 fn shortened(text: &str, longest: usize) -> String {
-    match text.char_indices().nth(longest) {
+    let mut bytes = 0;
+    let is_too_much = |(_, c): &(usize, char)| {
+        bytes += match c {
+            '"' | '\\' => 2,
+            ' '..='~' => 1,
+            // As `in_ascii` writes it.
+            _ => 6 * c.len_utf16(),
+        };
+        bytes > longest
+    };
+    match text.char_indices().find(is_too_much) {
         Some((end, _)) => format!("{}...", &text[..end]),
         None => text.into(),
     }
@@ -485,22 +554,33 @@ impl Event {
 
     fn show(&self, line: &str) {
         match self.error {
-            Some(_) => tracing::warn!("audit: {line}"),
-            None => tracing::info!("audit: {line}"),
+            Some(_) => tracing::warn!(target: AUDIT_TARGET, "audit: {line}"),
+            None => tracing::info!(target: AUDIT_TARGET, "audit: {line}"),
         }
     }
 
-    /// The same for all refusals of this certificate that are too many to tell them apart.
+    /// Whoever it is about, if that is known.
+    fn person(&self) -> Option<Person> {
+        let name = self.name.as_ref()?;
+        Some(Person::new(self.user.as_ref(), name))
+    }
+
+    /// What it has in common with others that are too many to tell them apart.
     fn one_of_many(self) -> Self {
         let (number, pause) = (Audit::DIFFERENT, Audit::PAUSE.as_secs());
+        let what = match self.status {
+            Some(403) => "refusals",
+            _ => "signals",
+        };
         Self {
+            permission: self.permission,
             name: self.name,
             user: self.user,
             kind: self.kind,
             serial: self.serial,
             status: self.status,
             error: Some(format!(
-                "one of more than {number} different refusals within {pause} seconds"
+                "one of more than {number} different {what} within {pause} seconds"
             )),
             ..Self::default()
         }
@@ -639,6 +719,13 @@ mod tests {
         let every_time = [vec![0; 3], vec![]];
         let first_and_last = [vec![0], vec![1]];
         let never = [vec![], vec![]];
+        let same = asked(&ca, "netanvil:operator:ann", ControlOwnTests);
+        let mut written = Written::new();
+        for _ in 0..3 {
+            let answer = (About::nothing_unless(false), "ok").into_response();
+            written.audit.record(&same, &answer);
+        }
+        assert!(written.lines().is_empty());
         for (needed, status, expected) in [
             (SubmitTest, ok, &every_time),
             (ControlOwnTests, ok, &every_time),
@@ -662,6 +749,40 @@ mod tests {
             let lines = Written::new().three_times(&asked, status).await;
             assert_eq!(&lines, expected, "{needed:?} {status}");
         }
+    }
+
+    /// By moving it away, or by making it empty after it was copied.
+    #[tokio::test]
+    async fn a_file_can_be_rotated_while_it_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let asked = asked(&Ca::new(), "netanvil:operator:ann", Permission::SubmitTest);
+        let written = Written::new();
+        let write = || {
+            written
+                .audit
+                .record(&asked, &StatusCode::OK.into_response())
+        };
+        let [path, moved] = ["audit", "audit.1"].map(|name| written.dir.path().join(name));
+        let count = |path: &Path| {
+            let text = std::fs::read_to_string(path).unwrap();
+            // Nothing is left of the old one, not even its length.
+            assert!(text
+                .lines()
+                .all(|line| line.starts_with('{') && line.ends_with('}')));
+            text.lines().count()
+        };
+        (0..3).for_each(|_| write());
+        std::fs::rename(&path, &moved).unwrap();
+        (0..2).for_each(|_| write());
+        assert_eq!((count(&moved), count(&path)), (3, 2));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        std::fs::copy(&path, &moved).unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(0).unwrap();
+        write();
+        assert_eq!((count(&moved), count(&path)), (2, 1));
     }
 
     /// Of what goes on for a long time, there is a line per minute, and the numbers in
@@ -735,56 +856,164 @@ mod tests {
         }
     }
 
-    /// Whoever does many different things cannot hide a change, nor fill the disk by being
-    /// refused.
+    /// One certificate of a user who has any number of them.
+    fn one_of(ca: &Ca, user: &str, mark: &str, needed: Permission) -> Asked {
+        let mut asked = asked(ca, mark, needed);
+        let client = Arc::into_inner(asked.client).unwrap();
+        asked.client = client.of_user(Some(user.into())).into();
+        asked
+    }
+
+    fn signal(name: String) -> Response {
+        (axum::Extension(About::Signal(name)), "ok").into_response()
+    }
+
+    /// Whoever does many different things cannot fill the disk, and hides nothing but more of
+    /// the same.
     #[tokio::test(start_paused = true)]
-    async fn beyond_a_limit_changes_have_lines_and_refusals_a_number() {
+    async fn beyond_a_limit_signals_and_refusals_have_a_number() {
         let ca = Ca::new();
         let mut written = Written::new();
-        let mut monitoring = asked(&ca, "netanvil:signal:monitoring", Permission::PushSignal);
-        monitoring.path = "/tests/t-1/signal".into();
-        let mut viewer = asked(&ca, "netanvil:viewer:v", Permission::ControlOwnTests);
-        let mut push = |name: String| {
-            let about = axum::Extension(About::Signal(name));
-            written
-                .audit
-                .record(&monitoring, &(about, "ok").into_response());
-            written.lines().len()
+        let mark = "netanvil:signal:monitoring";
+        let of_one = [(); 3].map(|()| one_of(&ca, "1", mark, Permission::PushSignal));
+        for i in 0..Audit::DIFFERENT {
+            let one = &of_one[i % of_one.len()];
+            written.audit.record(one, &signal(format!("s{i}")));
+            assert_eq!(written.lines().len(), 1);
+        }
+        // The first one that is too much has a line, whichever certificate comes next.
+        for i in 0..50 {
+            let one = &of_one[i % of_one.len()];
+            written.audit.record(one, &signal(format!("more{i}")));
+        }
+        let lines = written.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let expected = |line: &Value, what: &str| {
+            let text = format!("one of more than 100 different {what} within 60 seconds");
+            line["error"] == text && line["signal"].is_null() && line["path"].is_null()
         };
-        for i in 0..Audit::DIFFERENT + 50 {
-            assert_eq!(push(format!("s{i}")), 1);
-        }
-        // Those that are known, and those that are not.
-        assert_eq!((push("s0".into()), push("load".into())), (0, 1));
-        assert_eq!(push("load".into()), 1);
+        assert!(expected(&lines[0], "signals"), "{lines:?}");
+        // Those that are known are still counted for themselves.
+        written.audit.record(&of_one[0], &signal("s0".into()));
+        assert!(written.lines().is_empty());
 
-        // The limit is that of one certificate.
-        for i in 0..Audit::DIFFERENT + 50 {
-            viewer.path = format!("/tests/{i}/hold");
-            written.audit.record(&viewer, &FORBIDDEN.into_response());
+        // Neither what others do, nor changes, nor refusals are the same as that.
+        let bob = one_of(&ca, "2", mark, Permission::PushSignal);
+        written.audit.record(&bob, &signal("more".into()));
+        let mut lines = written.lines();
+        let line = lines.pop().unwrap();
+        assert_eq!(
+            (&line["user"], &line["signal"]),
+            (&json!("2"), &json!("more"))
+        );
+        let mut change = one_of(&ca, "1", mark, Permission::ControlOwnTests);
+        for _ in 0..2 {
+            written.audit.record(&change, &"ok".into_response());
+        }
+        assert_eq!(written.left_out(), [0, 0]);
+        for i in 0..5 {
+            change.path = format!("/tests/{i}/hold");
+            written.audit.record(&change, &FORBIDDEN.into_response());
         }
         let lines = written.lines();
-        assert_eq!(lines.len(), Audit::DIFFERENT + 1);
-        let line = &lines[Audit::DIFFERENT];
-        let serial = viewer.client.serial.as_ref().unwrap().to_string();
-        assert_eq!(
-            (&line["name"], &line["serial"]),
-            (&json!("v"), &json!(serial))
-        );
-        assert_eq!(
-            (&line["path"], &line["status"]),
-            (&json!(null), &json!(403))
-        );
-        let error = "one of more than 100 different refusals within 60 seconds";
-        assert_eq!(line["error"], error);
-        tokio::time::sleep(2 * Audit::PAUSE).await;
-        let lines = written.lines();
-        let counted = lines.iter().filter(|line| line["error"] == error);
-        // The first one has had a line, and this is the last one.
         assert!(
-            counted.map(|line| &line["left_out"]).eq([&json!(48)]),
+            lines.len() == 1 && expected(&lines[0], "refusals"),
             "{lines:?}"
         );
+        assert_eq!(
+            (&lines[0]["name"], &lines[0]["status"]),
+            (&json!("monitoring"), &json!(403))
+        );
+
+        tokio::time::sleep(2 * Audit::PAUSE).await;
+        let lines = written.lines();
+        let number = |what| {
+            let line = lines.iter().find(|line| expected(line, what));
+            line.unwrap()["left_out"].as_u64()
+        };
+        // The first one has had a line, and this is the last one.
+        assert_eq!((number("signals"), number("refusals")), (Some(48), Some(3)));
+        assert_eq!(lines.len(), 3);
+    }
+
+    /// Whatever somebody who may only send signals sends, and with however many certificates.
+    /// The documentation says how much that is in a day, and is tested with these numbers.
+    #[tokio::test(start_paused = true)]
+    async fn nobody_can_fill_the_disk_with_what_changes_nothing() {
+        let ca = Ca::new();
+        let written = Written::new();
+        // All that he can choose is as long as possible, also in the form in which it is written.
+        let mark = format!("netanvil:signal:{}", "m".repeat(Name::MAX_LENGTH));
+        let of_one = [(); 4].map(|()| {
+            let mut asked = one_of(&ca, "1234567890abcdef", &mark, Permission::PushSignal);
+            asked.path = format!("/tests/{}/signal", "%C3%A4".repeat(1000));
+            asked.test = Some("\u{e4}".repeat(1000));
+            asked
+        });
+        let named = |n: usize| signal(format!("{n}{}", "\u{1f600}".repeat(1000)));
+        let why = of_one[0].client.refusal(Some(Permission::ControlOwnTests));
+        let (minutes, mut n) = (30, 0);
+        for _ in 0..minutes * 12 {
+            for _ in 0..100 {
+                n += 1;
+                let one = &of_one[n % of_one.len()];
+                written.audit.record(one, &named(n));
+                // What was there before, too.
+                written.audit.record(one, &named(n / 2));
+                let mut refused = one_of(&ca, "1234567890abcdef", &mark, Permission::PushSignal);
+                refused.path = format!("/{n}{}", "x".repeat(1000));
+                refused.test = Some(format!("{n}{}", "\u{7f}".repeat(1000)));
+                let why = Refused::forbidden(why.clone());
+                written.audit.record(&refused, &why.into_response());
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let path = written.dir.path().join("audit");
+        let text = std::fs::read_to_string(path).unwrap();
+        let (lines, longest) = (text.lines().count(), text.lines().map(str::len).max());
+        let per_minute = lines as f64 / minutes as f64;
+        // Each of those that are told apart has one, and so have both kinds of the others. All
+        // of them have one more for the first time.
+        let most = (Audit::DIFFERENT + 2) as f64;
+        let first = most / minutes as f64;
+        assert!(
+            per_minute <= most + first && per_minute > most / 2.0,
+            "{per_minute}"
+        );
+        let line = longest.unwrap() + "\n".len();
+        assert!(line <= Audit::LONGEST_LINE, "{line}");
+        assert!(line > Audit::LONGEST_LINE * 9 / 10, "{line}");
+    }
+
+    /// Each has a line, for which the disk has to be waited for.
+    #[tokio::test(start_paused = true)]
+    async fn a_person_can_only_log_in_so_often() {
+        let audit = Audit::default();
+        let log_in = |user: &str, serial: u8| {
+            let who = Who {
+                name: "ci".parse().unwrap(),
+                user: Some(user.into()),
+                serial: Serial::from_bytes(&[1, serial]),
+            };
+            let login = LoggedIn {
+                who: &who,
+                kind: Kind::Submitter,
+                method: "ssh-key",
+                subject: "SHA256:x",
+            };
+            audit.record_login((Ipv4Addr::LOCALHOST, 1).into(), &login)
+        };
+        for i in 0..Service::MAX_LOGINS {
+            log_in("1", i as u8).unwrap();
+        }
+        let error = log_in("1", 0).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "there were 600 within 60 seconds, and cannot be more"
+        );
+        log_in("2", 0).unwrap();
+        tokio::time::sleep(Service::CHANGES_PERIOD).await;
+        log_in("1", 0).unwrap();
     }
 
     /// Everybody can try to log in, so nobody can fill the disk with that, or hide something
@@ -889,20 +1118,44 @@ mod tests {
     /// The path and the name come from the client.
     #[tokio::test]
     async fn a_line_is_never_long() {
+        let in_a_line = |text: &str| in_ascii(&json!(text).to_string()).len() - "\"\"".len();
+        let limit = Audit::LONGEST_TEXT;
+        for c in [
+            'x',
+            '~',
+            '"',
+            '\\',
+            '\n',
+            '\0',
+            '\u{7f}',
+            '\u{e4}',
+            '\u{1f600}',
+        ] {
+            let cut = shortened(&c.to_string().repeat(5000), limit);
+            let bytes = in_a_line(&cut) - "...".len();
+            assert!(cut.ends_with("...") && bytes <= limit, "{c:?}: {bytes}");
+            // One more would be too much. Some are shorter than they could be.
+            assert!(bytes > limit - 12 || c == '\n', "{c:?}: {bytes}");
+        }
+        let text = "x".repeat(limit);
+        assert_eq!(shortened(&text, limit), text);
+
         let ca = Ca::new();
         let mut asked = asked(&ca, "netanvil:signal:s", Permission::PushSignal);
-        asked.path = format!("/tests/{}/signal", "\u{e4}".repeat(5000));
+        asked.path = format!("/tests/{}/signal", "x".repeat(5000));
         asked.test = Some("t".repeat(5000));
         let about = axum::Extension(About::Signal("x".repeat(100_000)));
         let event = asked.event(&(about, "ok").into_response());
-        for text in [event.path, event.test, event.signal] {
+        let refused = asked.event(&Refused::forbidden("x".repeat(5000)).into_response());
+        for (text, limit) in [
+            (event.path, limit),
+            (event.test, limit),
+            (event.signal, limit),
+            (refused.error, Audit::LONGEST_REASON),
+        ] {
             let text = text.unwrap();
-            assert!(
-                text.ends_with("...") && text.chars().count() == 203,
-                "{text}"
-            );
+            assert!(text.ends_with("...") && text.len() == limit + 3, "{text}");
         }
-        assert_eq!(shortened(&"x".repeat(200), 200), "x".repeat(200));
 
         // Whoever logs in can have sent all of it.
         let mut written = Written::new();
@@ -911,8 +1164,9 @@ mod tests {
         written.audit.record_refused_login(client, &refused, &why);
         let error = written.lines().remove(0)["error"].take();
         let error = error.as_str().unwrap();
+        let limit = Audit::LONGEST_REASON;
         assert!(
-            error.ends_with("...") && error.chars().count() == 503,
+            error.ends_with("...") && in_a_line(error) <= limit + 3,
             "{error}"
         );
     }

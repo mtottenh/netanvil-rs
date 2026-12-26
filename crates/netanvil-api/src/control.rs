@@ -1,9 +1,10 @@
 //! What a running test answers to, wherever it runs.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use netanvil_core::WorkerCommand;
@@ -32,16 +33,76 @@ pub enum Purpose {
     Change,
 }
 
+/// The way to the coordinator of a test, for all who want something from it.
+#[derive(Debug, Clone)]
+pub struct Commands {
+    sender: flume::Sender<WorkerCommand>,
+    /// Whether the rate is held, or will be when the coordinator gets there.
+    is_held: Arc<Mutex<bool>>,
+}
+
+impl Commands {
+    pub fn new(sender: flume::Sender<WorkerCommand>) -> Self {
+        Self {
+            sender,
+            is_held: Arc::default(),
+        }
+    }
+
+    /// Returns whether that can change anything, which the release of a rate that nobody
+    /// holds cannot. Fails if nobody listens any more.
+    pub fn send(&self, command: WorkerCommand) -> Result<bool, flume::SendError<WorkerCommand>> {
+        let WorkerCommand::Hold(hold) = &command else {
+            return self.sender.send(command).map(|()| true);
+        };
+        let holds = matches!(hold, HoldCommand::Hold(_));
+        // Until it is sent, so that others are in the same order here and there.
+        let mut is_held = self.is_held.lock().unwrap();
+        self.sender.send(command)?;
+        Ok(std::mem::replace(&mut *is_held, holds) || holds)
+    }
+
+    /// How many the coordinator has not taken yet.
+    fn waiting(&self) -> usize {
+        self.sender.len()
+    }
+
+    /// Nobody listens any more.
+    pub fn is_disconnected(&self) -> bool {
+        self.sender.is_disconnected()
+    }
+}
+
 /// The test that is sending requests.
 #[derive(Clone)]
 pub struct RunningTest {
     pub shown: SharedState,
-    pub commands: flume::Sender<WorkerCommand>,
+    pub commands: Commands,
 }
 
 impl RunningTest {
-    /// Refused if nobody listens any more.
-    pub(crate) fn send(&self, command: WorkerCommand) -> Result<(), Refused> {
+    /// How many commands can wait for the coordinator. It takes them at once, unless its
+    /// machine is overloaded, and each can have 64 KiB.
+    const MOST_WAITING: usize = 100;
+
+    /// The same for targets, which can have 64 MiB.
+    const MOST_WAITING_TARGETS: usize = 4;
+
+    /// The same for the wish to end the test. It has room when nothing else has any.
+    const MOST_WAITING_STOPS: usize = 1000;
+
+    /// Refused if nobody listens any more, or if too many others have not been heard yet.
+    /// Returns the same as [`Commands::send`].
+    pub(crate) fn send(&self, command: WorkerCommand) -> Result<bool, Refused> {
+        let most = match command {
+            WorkerCommand::UpdateTargets(_) => Self::MOST_WAITING_TARGETS,
+            WorkerCommand::Stop | WorkerCommand::StopNow => Self::MOST_WAITING_STOPS,
+            _ => Self::MOST_WAITING,
+        };
+        if self.commands.waiting() >= most {
+            let why = "too many changes wait for the test to take them: try again later";
+            return Err(Refused::new(StatusCode::TOO_MANY_REQUESTS, why));
+        }
         let sent = self.commands.send(command);
         sent.map_err(|_| Refused::conflict("the test has ended"))
     }
@@ -68,7 +129,9 @@ pub trait Controls: Clone + Send + Sync + 'static {
     /// That the test is waiting for them is not enough: a client cannot know
     /// whether its first request arrives just before the end or just after, and
     /// must not spoil the result in one of the cases.
-    fn stop(&self) -> Result<(), Refused>;
+    ///
+    /// Returns whether that has changed anything, which only the first two can.
+    fn stop(&self) -> Result<bool, Refused>;
 }
 
 /// Why a test in this state can neither be changed nor asked.
@@ -98,18 +161,18 @@ pub fn routes<C: Controls>() -> Routes<C> {
         change,
     } = C::NEEDED;
     Routes::default()
-        .add(metrics, route!(get_metrics::<C>))
-        .add(metrics, route!(get_metrics_prometheus::<C>))
+        .add_large(metrics, route!(get_metrics::<C>))
+        .add_large(metrics, route!(get_metrics_prometheus::<C>))
         .add(look, route!(get_status::<C>))
         .add_large(look, route!(get_controller::<C>))
         .add(signal, route!(put_signal::<C>))
         .add(change, route!(put_rate::<C>))
         .add(change, route!(put_hold::<C>))
-        .add(change, route!(delete_hold::<C>))
+        .add_end(change, route!(delete_hold::<C>))
         .add(change, route!(put_controller::<C>))
         .add_large(change, route!(put_targets::<C>))
         .add(change, route!(put_headers::<C>))
-        .add(change, route!(post_stop::<C>))
+        .add_end(change, route!(post_stop::<C>))
 }
 
 type Answer<T> = Result<Json<T>, Refused>;
@@ -135,16 +198,21 @@ async fn get_status<C: Controls>(State(controls): State<C>) -> Json<TestStatus> 
          description = "Or, before there are any: `{\"ok\": false, \"error\": \"no metrics yet\"}`"),
     ),
     tag = "control")]
-async fn get_metrics<C: Controls>(State(controls): State<C>, caller: Caller) -> Response {
-    match controls.shown().get_metrics() {
-        Some(mut metrics) => {
-            if !caller.may(C::NEEDED.change) {
-                metrics.totals.hide_messages();
-            }
-            Json(metrics).into_response()
+async fn get_metrics<C: Controls>(
+    State(controls): State<C>,
+    caller: Caller,
+    answers: LargeAnswers,
+) -> Result<Response, Refused> {
+    let Some(mut metrics) = controls.shown().get_metrics() else {
+        return Ok(Json(ApiResponse::error("no metrics yet")).into_response());
+    };
+    let view = move || {
+        if !caller.may(C::NEEDED.change) {
+            metrics.totals.hide_messages();
         }
-        None => Json(ApiResponse::error("no metrics yet")).into_response(),
-    }
+        Ok(metrics)
+    };
+    answers.make(None, view).await
 }
 
 /// The same for Prometheus.
@@ -154,9 +222,10 @@ async fn get_metrics<C: Controls>(State(controls): State<C>, caller: Caller) -> 
 async fn get_metrics_prometheus<C: Controls>(
     State(controls): State<C>,
     own: OwnCertificate,
-) -> impl IntoResponse {
-    let body = controls.shown().prometheus() + &own.exposition(&[]);
-    ([(header::CONTENT_TYPE, prometheus::CONTENT_TYPE)], body)
+    answers: LargeAnswers,
+) -> Result<Response, Refused> {
+    let text = move || controls.shown().prometheus() + &own.exposition(&[]);
+    answers.make_text(prometheus::CONTENT_TYPE, text).await
 }
 
 /// The older name of `PUT /hold`.
@@ -166,6 +235,7 @@ async fn get_metrics_prometheus<C: Controls>(
         (status = 200, body = ApiResponse),
         (status = 400, body = ApiResponse),
         (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
     ),
     tag = "control")]
 #[deprecated]
@@ -187,6 +257,7 @@ async fn put_rate<C: Controls>(
         (status = 200, body = HoldResponse),
         (status = 400, body = ApiResponse),
         (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
     ),
     tag = "control")]
 async fn put_hold<C: Controls>(
@@ -201,12 +272,17 @@ async fn put_hold<C: Controls>(
 
 /// Leave the rate to the controller again.
 #[utoipa::path(delete, path = "/hold",
-    responses((status = 200, body = ReleaseResponse), (status = 409, body = ApiResponse)),
+    responses(
+        (status = 200, body = ReleaseResponse),
+        (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
+    ),
     tag = "control")]
-async fn delete_hold<C: Controls>(State(controls): State<C>) -> Answer<ReleaseResponse> {
+async fn delete_hold<C: Controls>(State(controls): State<C>) -> Result<impl IntoResponse, Refused> {
     let test = controls.test(Purpose::Change)?;
-    test.send(WorkerCommand::Hold(HoldCommand::Release))?;
-    Ok(Json(ReleaseResponse::resumed()))
+    let was_held = test.send(WorkerCommand::Hold(HoldCommand::Release))?;
+    let body = Json(ReleaseResponse::resumed());
+    Ok((About::nothing_unless(was_held), body))
 }
 
 /// The rate controller, and what can be changed about it.
@@ -214,18 +290,18 @@ async fn delete_hold<C: Controls>(State(controls): State<C>) -> Answer<ReleaseRe
     responses(
         (status = 200, body = ControllerView),
         (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
         (status = 500, body = ApiResponse),
     ),
     tag = "control")]
 async fn get_controller<C: Controls>(
     State(controls): State<C>,
-    caller: Caller,
     answers: LargeAnswers,
 ) -> Result<Response, Refused> {
     let command = |response_tx| WorkerCommand::ControllerInfo { response_tx };
     // It can have any number of steps.
     let view = ask(&controls, Purpose::Look, command);
-    answers.send::<ControllerView>(&caller, view).await
+    answers.send::<ControllerView>(view).await
 }
 
 /// Change the rate controller. `GET /controller` has the actions and their fields.
@@ -236,6 +312,7 @@ async fn get_controller<C: Controls>(
          example = json!({"ok": true, "previous_rps": 100.0, "new_rps": 200.0})),
         (status = 400, body = ApiResponse),
         (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
         (status = 500, body = ApiResponse),
     ),
     tag = "control")]
@@ -301,6 +378,7 @@ async fn ask<T>(
         (status = 200, body = ApiResponse),
         (status = 400, body = ApiResponse),
         (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
     ),
     tag = "control")]
 async fn put_targets<C: Controls>(
@@ -339,6 +417,7 @@ async fn resolve(protocol: Protocol, targets: Vec<String>) -> Result<Targets, Re
         (status = 200, body = ApiResponse),
         (status = 400, body = ApiResponse),
         (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
     ),
     tag = "control")]
 async fn put_headers<C: Controls>(
@@ -359,16 +438,17 @@ async fn put_headers<C: Controls>(
         (status = 200, body = ApiResponse),
         (status = 400, body = ApiResponse),
         (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "There are too many signals with other names"),
     ),
     tag = "control")]
 async fn put_signal<C: Controls>(
     State(controls): State<C>,
     JsonBody(PushSignalRequest { name, value }): JsonBody<PushSignalRequest>,
 ) -> Result<(Extension<About>, Json<ApiResponse>), Refused> {
-    tracing::debug!(%name, value, "received pushed signal");
     let test = controls.test(Purpose::Change)?;
-    let about = Extension(About::Signal(name.clone()));
-    test.shown.push_signal(name, value);
+    let about = Extension(About::Signal(name.as_str().into()));
+    let pushed = test.shown.push_signal(name, value);
+    pushed.map_err(|e| Refused::new(StatusCode::TOO_MANY_REQUESTS, e.to_string()))?;
     Ok((about, Json(ApiResponse::success())))
 }
 
@@ -377,15 +457,15 @@ async fn put_signal<C: Controls>(
 #[utoipa::path(post, path = "/stop",
     responses((status = 200, body = ApiResponse), (status = 409, body = ApiResponse)),
     tag = "control")]
-async fn post_stop<C: Controls>(State(controls): State<C>) -> Answer<ApiResponse> {
-    controls.stop()?;
-    success()
+async fn post_stop<C: Controls>(State(controls): State<C>) -> Result<impl IntoResponse, Refused> {
+    let has_changed = controls.stop()?;
+    let body = Json(ApiResponse::success());
+    Ok((About::nothing_unless(has_changed), body))
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
 
     use netanvil_types::target::TargetChanges;
 
@@ -433,9 +513,53 @@ mod tests {
             self.test.shown.clone()
         }
 
-        fn stop(&self) -> Result<(), Refused> {
+        fn stop(&self) -> Result<bool, Refused> {
             unreachable!()
         }
+    }
+
+    /// Whoever has made too many other changes can still end a test and let go of its rate.
+    #[test]
+    fn only_an_end_works_after_too_many_changes() {
+        let routes = routes::<EndsSoon>();
+        let documentation = serde_json::to_value(routes.documentation()).unwrap();
+        let (ends, others): (Vec<_>, Vec<_>) = routes.list().into_iter().partition(|r| r.ends);
+        for route in others {
+            let method = route.method.as_str().to_lowercase();
+            let responses = &documentation["paths"][&route.path][&method]["responses"];
+            let is_signal = route.permission == Permission::PushSignal;
+            let is_change = method != "get" && !is_signal;
+            assert!(!is_change || responses["429"].is_object(), "{route:?}");
+        }
+        let ends: Vec<_> = ends
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect();
+        assert_eq!(ends, ["DELETE /hold", "POST /stop"]);
+    }
+
+    /// Nobody takes them here, as on a machine that has too much to do.
+    #[test]
+    fn only_so_many_commands_wait() {
+        let (commands, received) = flume::unbounded();
+        let commands = Commands::new(commands);
+        let shown = SharedState::new();
+        let test = RunningTest { shown, commands };
+        let targets = || test.send(WorkerCommand::UpdateTargets(Targets::default()));
+        for _ in 0..RunningTest::MOST_WAITING_TARGETS {
+            targets().unwrap();
+        }
+        assert!(targets().is_err());
+        received.drain().for_each(drop);
+        let send = || test.send(WorkerCommand::UpdateMetadata(Vec::new()));
+        for _ in 0..RunningTest::MOST_WAITING {
+            send().unwrap();
+        }
+        let refused = send().unwrap_err();
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        test.send(WorkerCommand::Stop).unwrap();
+        assert!(matches!(received.drain().last(), Some(WorkerCommand::Stop)));
+        send().unwrap();
     }
 
     #[tokio::test]
@@ -451,11 +575,12 @@ mod tests {
             fn shown(&self) -> SharedState {
                 self.0.shown.clone()
             }
-            fn stop(&self) -> Result<(), Refused> {
+            fn stop(&self) -> Result<bool, Refused> {
                 unreachable!()
             }
         }
         let (commands, received) = flume::unbounded();
+        let commands = Commands::new(commands);
         let shown = SharedState::new();
         shown.set_test(&Default::default());
         let put = || {
@@ -483,6 +608,7 @@ mod tests {
     #[tokio::test]
     async fn new_targets_are_not_for_a_test_that_ends_during_the_lookup() {
         let (commands, received) = flume::unbounded();
+        let commands = Commands::new(commands);
         let shown = SharedState::new();
         shown.set_test(&Default::default());
         shown.set_target_changes(TargetChanges::Taken);

@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use anyhow::Context;
 
-use netanvil_api::{document, ControlServer, SharedState, TestSide};
+use netanvil_api::{document, Commands, ControlServer, SharedState, TestSide};
 use netanvil_core::WorkerCommand;
 use netanvil_proto::log::Log;
 use netanvil_runner::{Hooks, Machine};
-use netanvil_serve::Access;
+use netanvil_serve::{Access, Measurement};
 use netanvil_types::{
     MetricsSource, NetAnvilError, PluginType, ProtocolConfig, RateConfig, TestConfig,
 };
@@ -69,7 +69,7 @@ pub fn run(
             let (commands, received) = flume::unbounded();
             // These are only for signals and the view.
             let hooks = Hooks::new().commands(received).keep_in_flight_limit();
-            (hooks, commands)
+            (hooks, Commands::new(commands))
         }
     };
     let mut hooks = hooks.on_drain(interrupts.on_drain());
@@ -98,7 +98,10 @@ pub fn run(
         shown.borrow_mut().show(update.elapsed, line);
     });
 
-    let result = test.run(hooks);
+    let result = {
+        let _measurement = Measurement::begin();
+        test.run(hooks)
+    };
     let has_line = !view.as_ref().is_some_and(View::is_open);
     // Before signals end this program again, which would leave the view on the terminal.
     drop(view);
@@ -150,11 +153,7 @@ pub(crate) fn check(
 }
 
 /// Offer the control API while the test runs. Also returns where to send commands.
-fn serve(
-    port: u16,
-    access: Access,
-    state: SharedState,
-) -> Result<(Hooks, flume::Sender<WorkerCommand>), Failure> {
+fn serve(port: u16, access: Access, state: SharedState) -> Result<(Hooks, Commands), Failure> {
     let (server, test) = ControlServer::new(&port.to_string(), access, state)
         .context(format!("failed to start API server on port {port}"))?;
     let addr = server.local_addr().context("no address for the API")?;

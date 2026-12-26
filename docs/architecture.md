@@ -1078,6 +1078,10 @@ adds up the `Tally` of each agent, so that its result comes about in the same wa
 of a single machine. A file with all fields (`form.json`) shows every change of a name in
 the diff. A leader also reads results of older releases (`result_store/format1.rs`).
 
+When a leader daemon is started, it checks each waiting test again, like a new one. If it
+does not accept one any more, that test has failed and says why. Tests that have ended are
+not checked, and are there even if this release cannot read their settings.
+
 The endpoints for a running test are written once, in `netanvil_api::control`. Each
 server of a single test only says which one they are about (`trait Controls`), so they
 behave the same at a local test and at an agent:
@@ -1250,8 +1254,8 @@ and does not start without it.
 | `serial` | The serial number of the certificate, as in `certs list` |
 | `user` | At a leader daemon, the ID in the list of users, as in `users list` |
 | `permission` | What was needed, such as `submit_plugin`. For a path that does not exist, `null` |
-| `method`, `path` | The request. What a client has written is cut after 200 characters |
-| `test`, `signal` | The ID of the test and the name of the signal that it is about, or `null` |
+| `method`, `path` | The request. What a client has written is cut after 100 bytes, as they are in the line |
+| `test`, `signal` | The ID of the test, however the path is written, and the name of the signal that it is about, or `null` |
 | `status`, `error` | The answer, and what was wrong if it is not a success |
 | `proof` | For a login: with what somebody has proven who they are, for example `ssh-key` and the fingerprint of the key |
 | `left_out` | How many of the same there were between the last line about them and this one |
@@ -1264,13 +1268,47 @@ Only refusals and signals can come in any number. If one is the same as an earli
 except for `time` and `address`, there is at most one line per minute: the first one is
 written at once, and of those that follow the last one, at the end of the minute or when a
 leader daemon ends. If the process is killed before that, this last one is lost. Within a
-minute, 100 different ones of one certificate are told apart. Beyond that, each signal has
-a line of its own, and all refusals, which change nothing, share one. Reads, and requests
-that are not possible, are only in the log, at the level `debug`. So are those of a leader
-to an agent, which writes down instead whose test it prepares.
+minute, 100 different ones of one person are told apart, however many certificates he or she
+has. Beyond that, all signals share one line per minute, and so do all refusals, with their
+number in `left_out`. Reads, and requests that are not possible, are only in the log, at the
+level `debug`. So are those of a leader to an agent, which writes down instead whose test it
+prepares, and requests that change nothing because it was so already: to release a rate that
+nobody holds, or to end a test once more that has been told to end at once.
+
+Nothing else is left out or put together, so there is a limit instead: one person can make
+600 changes within a minute. The next one is answered with 429, and `Retry-After` says when
+there is room again. A person is whoever has the same entry in the list of users, or, where
+there is no such list, the same name in the certificate, however many certificates they have.
+Whoever ends a test, or the hold of its rate, is never refused because of this. That needs no
+limit, as each hold ends once, and a test hears at most three times that it should end sooner.
+So whatever somebody has sent before, each change has a line with the person, the test and
+the time. The handler of such a route has to say if nothing has changed (`About::Nothing`), or
+it gets a line each time.
+
+Logins have the same limit: one person can log in 600 times within a minute, and then gets 503
+until there is room again. So there is an upper limit for what one person can add to the file,
+and to the log of the daemon, which has the same lines. It is per day, with paths, IDs and
+names that are as long as possible. Then a line has 810 bytes, and usually less than half of
+that:
+
+| Lines | At most |
+|---|---|
+| Signals and refusals | 120 MB |
+| Changes other than signals | 700 MB |
+| Requests that end a test, or the hold of its rate | 700 MB |
+| Logins | 700 MB |
+
+Somebody whose program may only send signals, and who has no SSH key for a login, cannot add
+more than the first of these.
+
+To rotate the file of `--audit-log`, move it away. It is opened again for each line, so the
+daemon needs no signal: the next line begins a new file, which only its user can read. The
+page netanvil-cli-leader-server(1) has an example. A copy that is followed by `truncate`, as
+with `copytruncate` of logrotate, works as well, but lines that are written between these two
+are lost.
 
 A refused login has the reason, of which the client is only told that it was refused. It can
-repeat what the client has sent, so it is cut after 500 characters. As everybody can send one,
+repeat what the client has sent, so it is cut after 500 bytes. As everybody can send one,
 all of them from one network count as the same, whatever they say.
 
 A client whose certificate has ended, comes from another CA or is not there at all gets
@@ -1649,11 +1687,10 @@ large tests must not get in its way:
 - Everything that takes long with a large body is done on another thread, which has an
   ordinary priority. Each of these endpoints works on one body above 256 KiB at a time.
 - For a body above 256 KiB, or one of unknown size, a client needs a place before the
-  service receives it. Each endpoint has 4 places, and one person or program, by the
-  name in the certificate, has at most one of them. Two certificates with the same name
-  are the same person here, also if they are of different kinds, as they are for who may
-  change a test. So whoever sends slowly keeps out nobody else, and all bodies together
-  have a limited size. Whoever gets no place within 60 seconds is refused with 503. The
+  service receives it. Each endpoint has 4 places, and one person or program has at most
+  one of them, with all certificates together: those of one entry in the list of users, or
+  without such a list, those with the same name, also if they are of different kinds. So
+  whoever sends slowly keeps out nobody else, and all bodies together have a limited size. Whoever gets no place within 60 seconds is refused with 503. The
   place is kept until the body has been worked on, also if the client hangs up. As
   agents have places of their own for the tests of leaders, those do not wait for tests
   that are started by hand, and neither do their lists of revoked certificates.
@@ -1663,25 +1700,58 @@ large tests must not get in its way:
 - A body can have at most 2,000,000 values, with all lists and objects: a number of two
   bytes in a list takes more than ten times as much memory, and lists in lists up to
   sixty times. So a body takes up to 300 MB while it is read, and the service gives this
-  back to the system afterwards. A plugin in base64 is one value, but as an array of
-  numbers it has one for each byte. `POST /tests` also refuses a test if it would be too
-  large for the agents with all its defaults.
+  back to the system afterwards. An agent, and a `test` with `--api-port`, only does so
+  when its test is over: it takes tens of milliseconds, and could delay the requests. A
+  plugin in base64 is one value, but as an array of numbers it has one for each byte.
+  `POST /tests` also refuses a test if it would be too large for the agents with all its
+  defaults.
 - A test for agents can have at most 500,000 targets, whether a daemon or
   `netanvil-cli leader` gives it to them. Each agent looks at all of them before it is
   ready, which has to happen in time.
-- One person gets one large answer at a time of `GET /tests`, one of `GET /tests/{id}`,
-  one of its result, and one of `GET /tests/{id}/controller` and `GET /controller`, which are as long as the
-  test wants. An error never has more than 64 KiB, and a test of an old release comes
-  back in the current format without the rest of long lists, or not at all if it has more
-  than 1 MiB or 5,000 values. Of what an agent says about an error, 4 KiB are kept. So nobody can keep much
-  memory by not reading answers.
+- The same goes for answers above 256 KiB: they are made on another thread, each
+  endpoint makes one at a time, and one person gets one at a time from it. That concerns
+  tests, their lists and results, the state of the controller, the list of agents, and
+  metrics. An answer below that never waits for a client. So nobody can keep much memory
+  by not reading answers, or by asking again and again. There is no such limit for all
+  people together: one for each of them stays in memory if none of them reads it, up to
+  64 MiB for a very large test. A limit would let a few who do not read keep out all
+  others.
+- Whoever has not received the last large answer waits for the next one from the same
+  endpoint for up to 60 seconds, and then gets 503. But if the last one has not moved for
+  3 seconds, it is cut off, and the next one is sent: the network of its client may have
+  failed, which the system only notices after about 15 minutes. As long as nobody wants
+  the next one, a client can pause for longer, and it can take as much time as it needs in
+  any case. With less than about 40 KB/s, an answer can seem not to move, so there one
+  person should ask for one after the other. Once it is somebody's turn, there is no limit
+  for how long it takes until an answer is made.
 - An answer of `GET /tests/{id}/live` has no more than about 512 KiB, the rest follows
-  with the next one. It repeats 2,000 characters of an error of an agent, and 1,000 bytes
-  of a line of a log.
-- 1,000 tests of one person can wait. They can have up to 128 MiB together, and count as
-  4 KiB if they are smaller, but one test can always wait. Beyond that, `POST /tests`
-  answers 429. Tests that have waited since before the daemon was started stay in any
-  case.
+  with the next one. Only what the threads of one agent did in one moment is never divided:
+  that is up to about 2 MB with 2,048 threads that are all in trouble, and about 5 MB if
+  somebody has taken over the agent. What is new since the last second is so small that whoever watches a
+  test never waits for other answers. It repeats 2,000 characters of an error of an agent,
+  and 1,000 bytes of a line of a log.
+- 1,000 tests of one person can wait. They can take up to 128 MiB of memory together,
+  but one test can always wait. A test counts with its size as JSON and 60 bytes for
+  each value in it, but with 8 KiB at least. Beyond that, `POST /tests` answers 429.
+  Tests that have waited since before the daemon was started stay in any case.
+
+What is kept longer than a request has a limit of its own, whoever has sent it:
+
+| What | Limit |
+|------|-------|
+| Error of a test | 64 KiB. Of what an agent says about one, 4 KiB. Longer ones that older releases have stored are shortened when they are read |
+| Messages of failed requests | The first one of each kind, 200 characters each |
+| Tracked headers and headers with signals | 1,000 each per test, with names of up to 256 bytes |
+| Values of the tracked headers | 100 per header, 256 bytes each, and 256 KiB for all headers together. Others are counted without their text |
+| Criteria | 1,000 per test |
+| Constraints | 100 per test, with IDs of up to 256 bytes |
+| Signals from outside | Names of up to 256 bytes, and 100 different ones per test within 9 seconds. Then `PUT /signal` answers 429 |
+| Changes that a running test has not taken yet | 100 at an agent or a `test`, or 4 with new targets among them, and 1,000 at a leader daemon. Then they are refused with 429. A test can be ended in any case |
+| Changes of one person | 600 within a minute at a leader daemon or a `test`, because each has a line in the audit log. Then they are refused with 429. Signals, and requests that end a test or the hold of its rate, are not among them. Another 600 logins, then 503 |
+| Test of an old release | Comes back in the current format without the rest of long lists, or not at all if it has more than 1 MiB or 5,000 values |
+| Report or result of an agent | 8 MiB and 250,000 values are read. Of these, the leader keeps what there can be in the test: tracked headers and signals by the names in the test, 256 KiB of header values, 100 warnings with 16 KiB, and lists without repetitions. For those who watch the test, 2,048 threads and 128 KiB of its log at a time. A warning in the result says what an agent has sent beyond that. A report with an impossible number, such as a negative time, is not used at all |
+| Tests that were cancelled twice while an agent could not be told | The IDs of the latest 100 |
+| Line of the log | 8 KiB. The same place in the program writes up to 1,000 lines per minute, except for those of the audit log and at the level `debug` |
 
 A leader daemon runs its tests on a thread of their own, which does nothing for the
 clients of the API. Whatever takes long with a file of a test is done without holding

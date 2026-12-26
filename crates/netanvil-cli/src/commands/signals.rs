@@ -284,20 +284,29 @@ fn interrupt(test: &Mutex<Interruptible>, nth: Nth, signal: libc::c_int) -> bool
     if test.is_over {
         return true;
     }
-    let stops = stop(nth) && !test.is_draining || nth == Nth::Second;
-    test.was_stopped |= stops;
-    tracing::warn!(
-        "{}",
-        match (nth, stops) {
-            (Nth::Second, _) => "not waiting for the last requests any longer",
-            (Nth::First, true) =>
-                "stopping the test, waiting for its last requests; to end that, interrupt \
-                 this again",
-            (Nth::First, false) =>
-                "the test is over, waiting for its last requests; to end that, interrupt \
-                 this again",
-        }
-    );
+    if nth == Nth::Second {
+        // Said before the others hear of it. What they write then, such as that
+        // requests are left unfinished, must not come before the reason.
+        tracing::warn!("not waiting for the last requests any longer");
+        stop(nth);
+        test.was_stopped = true;
+    } else {
+        let stops = stop(nth) && !test.is_draining;
+        test.was_stopped |= stops;
+        tracing::warn!(
+            "{}",
+            match stops {
+                true => {
+                    "stopping the test, waiting for its last requests; to end that, \
+                     interrupt this again"
+                }
+                false => {
+                    "the test is over, waiting for its last requests; to end that, \
+                     interrupt this again"
+                }
+            }
+        );
+    }
     netanvil_dashboard::received(signal);
     true
 }
@@ -326,4 +335,47 @@ fn leave(test: &Mutex<Interruptible>, error: &'static str, output: OutputFormat)
         }
     }
     die_of(RECEIVED.load(Ordering::SeqCst))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_second_signal_is_said_before_the_test_hears_of_it() {
+        let said = Arc::<Mutex<Vec<u8>>>::default();
+        let into = said.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Said(into.clone()))
+            .finish();
+        let test = Mutex::<Interruptible>::default();
+        // As the workers, who say so when they leave requests unfinished.
+        lock(&test).stop = Some(Box::new(|_| {
+            tracing::warn!("exiting with unfinished requests");
+            true
+        }));
+
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(interrupt(&test, Nth::Second, libc::SIGINT));
+        });
+
+        let said = String::from_utf8(lock(&said).clone()).unwrap();
+        let reason = said.find("not waiting for the last requests");
+        let effect = said.find("exiting with unfinished requests");
+        assert!(reason.is_some() && reason < effect, "{said}");
+        assert!(lock(&test).was_stopped);
+    }
+
+    struct Said(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Said {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 }

@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::header;
-use axum::response::IntoResponse;
+use axum::response::Response;
 use netanvil_proto::prometheus::{self, KnownAgent};
 use netanvil_proto::LiveView;
 use netanvil_serve::{
-    route, unix_seconds, ClientTls, Kind, OwnCertificate, Permission, Routes, Service,
+    route, unix_seconds, ClientTls, Kind, LargeAnswers, OwnCertificate, Permission, Refused,
+    Routes, Service,
 };
 
 use crate::agents::AgentStatus;
@@ -106,8 +106,8 @@ impl LeaderServer {
     pub async fn serve(self, service: Service) -> std::io::Result<()> {
         let metrics = Permission::ReadMetrics;
         let routes = Routes::default()
-            .add(metrics, route!(get_metrics_prometheus))
-            .add(metrics, route!(get_metrics))
+            .add_large(metrics, route!(get_metrics_prometheus))
+            .add_large(metrics, route!(get_metrics))
             .with_state(self.state);
         service.serve(routes).await
     }
@@ -117,8 +117,12 @@ impl LeaderServer {
 #[utoipa::path(get, path = "/metrics",
     responses((status = 200, body = String, content_type = "text/plain")),
     tag = "system")]
-async fn get_metrics(state: State<LeaderMetricsState>, own: OwnCertificate) -> impl IntoResponse {
-    get_metrics_prometheus(state, own).await
+async fn get_metrics(
+    state: State<LeaderMetricsState>,
+    own: OwnCertificate,
+    answers: LargeAnswers,
+) -> Result<Response, Refused> {
+    get_metrics_prometheus(state, own, answers).await
 }
 
 /// The numbers of the latest test and of each agent, and when the certificates in use end,
@@ -129,9 +133,11 @@ async fn get_metrics(state: State<LeaderMetricsState>, own: OwnCertificate) -> i
 pub(crate) async fn get_metrics_prometheus(
     State(state): State<LeaderMetricsState>,
     own: OwnCertificate,
-) -> impl IntoResponse {
-    let body = state.exposition() + &*own.exposition(&[(Kind::Leader, state.tls.until())]);
-    ([(header::CONTENT_TYPE, prometheus::CONTENT_TYPE)], body)
+    answers: LargeAnswers,
+) -> Result<Response, Refused> {
+    // It has a few lines for each agent.
+    let text = move || state.exposition() + &*own.exposition(&[(Kind::Leader, state.tls.until())]);
+    answers.make_text(prometheus::CONTENT_TYPE, text).await
 }
 
 #[cfg(test)]

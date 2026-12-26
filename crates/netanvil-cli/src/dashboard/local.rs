@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use netanvil_api::observe::{keep_off, Interval, Threads};
+use netanvil_api::Commands;
 use netanvil_core::{ProgressUpdate, WorkerCommand, WorkersObserver, WorkersUpdate};
 use netanvil_dashboard::model::THIS_MACHINE;
 use netanvil_dashboard::{App, Command, CtrlC, Source};
@@ -83,7 +84,7 @@ fn about(config: &TestConfig) -> About {
 /// are for. `commands` reach the test.
 pub fn show(
     config: &TestConfig,
-    commands: flume::Sender<WorkerCommand>,
+    commands: Commands,
     log: Arc<Log>,
     hooks: Hooks,
 ) -> (Option<(View, Teller)>, Hooks) {
@@ -185,7 +186,7 @@ struct Local {
     news: Receiver<News>,
     lost: Arc<AtomicU64>,
     ready: flume::Receiver<()>,
-    commands: flume::Sender<WorkerCommand>,
+    commands: Commands,
     /// Where the controller is going to say how it is.
     controller: Option<flume::Receiver<ControllerView>>,
     config: TestConfig,
@@ -493,7 +494,7 @@ mod tests {
             news,
             lost: Arc::default(),
             ready,
-            commands,
+            commands: Commands::new(commands),
             controller: None,
             output: Output::new(Arc::new(log)),
             threads: Threads::new(Needs::of(&config), || None),

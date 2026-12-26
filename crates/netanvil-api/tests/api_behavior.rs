@@ -15,7 +15,7 @@ mod fake_test;
 use axum::body::Body;
 use axum::http::{header, Request};
 use netanvil_certs::testing;
-use netanvil_serve::{ClientTls, Kind, Local};
+use netanvil_serve::{Audit, ClientTls, Kind, Local, Permission, Service};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -27,6 +27,7 @@ use fake_test::{Ended, FakeTest, Received};
 use netanvil_api::{ControlServer, SharedState, TestSide};
 use netanvil_core::{GenericTestBuilder, HealthCounters, WorkerCommand};
 use netanvil_http::HttpExecutor;
+use netanvil_types::target::TargetChanges;
 use netanvil_types::{HoldCommand, RateConfig, RequestExecutor, TestConfig, HIDDEN};
 
 // ---------------------------------------------------------------------------
@@ -210,9 +211,15 @@ impl Api {
     /// Serve the API of the test that shows its numbers in `state`. Has to be
     /// called in a tokio runtime.
     fn of(state: SharedState) -> (Self, TestSide) {
+        Self::recorded(state, Audit::default())
+    }
+
+    /// The same with this audit log.
+    fn recorded(state: SharedState, audit: Audit) -> (Self, TestSide) {
         let access = testing::access(Kind::Server);
         // Nobody connects to this port.
         let (mut server, test) = ControlServer::new("127.0.0.1:0", access, state).unwrap();
+        server.set_audit(audit);
         let url = format!("https://{}", server.local_addr().unwrap());
         let local = server.local();
         tokio::spawn(async move { server.serve().await.unwrap() });
@@ -375,6 +382,91 @@ async fn a_second_stop_is_for_those_who_do_not_want_to_wait() {
     let command = test.commands.try_recv();
     assert!(matches!(command, Ok(WorkerCommand::StopNow)), "{command:?}");
     assert!(test.commands.is_empty());
+}
+
+/// Whatever somebody has sent before, within the same minute or not.
+#[tokio::test(start_paused = true)]
+async fn every_change_has_a_line_of_its_own_in_the_audit_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit");
+    let state = SharedState::new();
+    state.set_test(&TestConfig::default());
+    state.set_target_changes(TargetChanges::Taken);
+    let (api, test) = Api::recorded(state, Audit::to(log.clone()).unwrap());
+    let commands = test.commands;
+    // Nobody waits for more than an answer.
+    tokio::spawn(async move {
+        while let Ok(command) = commands.recv_async().await {
+            if let WorkerCommand::ControllerUpdate { response_tx, .. } = command {
+                let _ = response_tx.send(Ok(json!({ "ok": true })));
+            }
+        }
+    });
+    let lines = || -> Vec<Value> {
+        let text = std::fs::read_to_string(&log).unwrap();
+        let lines = text.lines().map(serde_json::from_str);
+        lines.map(Result::unwrap).collect()
+    };
+    for i in 0..Audit::DIFFERENT + 5 {
+        let signal = json!({ "name": format!("s{i}"), "value": 1 }).to_string();
+        // More than a test takes, which is refused.
+        api.request("PUT", "/signal", &signal).await;
+    }
+    let mut seen = lines().len();
+    let release = || async {
+        // Nobody holds it.
+        for _ in 0..Service::MAX_CHANGES + 100 {
+            assert_eq!(api.request("DELETE", "/hold", "").await.0, 200);
+        }
+    };
+    release().await;
+    assert_eq!(lines().len(), seen);
+
+    let is_signal = |permission| permission == Permission::PushSignal;
+    let mut routes = netanvil_api::route_list();
+    routes.retain(|route| route.method != "GET" && !is_signal(route.permission));
+    // Nothing else is possible afterwards.
+    routes.sort_by_key(|route| route.path == "/stop");
+    assert!(routes.len() > 5, "{routes:?}");
+    for route in routes {
+        let (method, path) = (route.method.as_str(), route.path.as_str());
+        let request = format!("{method} {path}");
+        // What each of them changes can be repeated, unless something has ended with it.
+        let (body, before) = match request.as_str() {
+            "PUT /rate" | "PUT /hold" => (r#"{"rps": 5}"#, None),
+            "DELETE /hold" => ("", Some(r#"{"rps": 5}"#)),
+            "PUT /controller" => (r#"{"action": "set_rate", "rps": 5}"#, None),
+            "PUT /targets" => (r#"{"targets": ["http://localhost/"]}"#, None),
+            "PUT /headers" => (r#"{"headers": []}"#, None),
+            "POST /stop" => ("", None),
+            _ => panic!("what does {request} change?"),
+        };
+        for _ in 0..2 {
+            if let Some(hold) = before {
+                assert_eq!(api.request("PUT", "/hold", hold).await.0, 200);
+                seen += 1;
+            }
+            let answer = api.request(method, path, body).await;
+            assert_eq!(answer.0, 200, "{request}: {answer:?}");
+            let lines = lines();
+            assert_eq!(lines.len(), seen + 1, "{request}: {:?}", lines.last());
+            seen += 1;
+            let last = lines.last().unwrap();
+            let expected = json!([method, path, 200, "operator", 0]);
+            let found = ["method", "path", "status", "kind", "left_out"].map(|name| &last[name]);
+            assert_eq!(json!(found), expected);
+            assert!(
+                last["name"].is_string() && last["time"].is_string(),
+                "{last}"
+            );
+        }
+        if request == "DELETE /hold" {
+            release().await;
+        }
+    }
+    // The third time, nothing is left to be ended.
+    assert_eq!(api.request("POST", "/stop", "").await.0, 200);
+    assert_eq!(lines().len(), seen);
 }
 
 /// Every request that needs a running test.

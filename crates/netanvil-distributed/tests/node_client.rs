@@ -367,7 +367,7 @@ fn an_open_connection_is_worth_no_more_than_the_certificates() {
             |pair| pair.machine.revoke(Kind::Leader),
             agent,
             [
-                "your certificate has been revoked",
+                "it says to this leader: your certificate has been revoked",
                 "the certificate of this leader has been revoked: for the next one, on its \
                  machine: netanvil-cli certs renew leader",
             ],

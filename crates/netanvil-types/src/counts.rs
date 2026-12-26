@@ -107,6 +107,14 @@ impl FastOpenCounts {
     }
 }
 
+/// How many of `requests` say how often the target fails: all but the
+/// `client_errors`, those that failed inside the client. The target may never have
+/// got these, and a queue for connections can have any number of them. Counting
+/// them would make the target look better the more it is overloaded.
+pub(crate) fn without_client_errors(requests: u64, client_errors: u64) -> u64 {
+    requests.saturating_sub(client_errors)
+}
+
 impl Counts {
     pub fn add_outcome(&mut self, outcome: Outcome) {
         self.requests += 1;
@@ -134,6 +142,12 @@ impl Counts {
     /// Fraction of the requests that failed, `None` without requests.
     pub fn error_rate(&self) -> Option<f64> {
         (self.requests > 0).then(|| self.errors as f64 / self.requests as f64)
+    }
+
+    /// Requests that did not fail inside the client. Failures that the target is to
+    /// blame for are a fraction of these.
+    pub fn requests_without_client_errors(&self) -> u64 {
+        without_client_errors(self.requests, self.client_errors)
     }
 
     /// Whether more than 5% of the requests got no connection or socket, or lost

@@ -137,6 +137,31 @@ fn it_is_created_once() {
     assert_eq!(modes, expected.map(|(name, mode)| (name.into(), mode)));
 }
 
+#[test]
+fn it_can_be_replaced_by_several_at_the_same_time() {
+    let leader = Leader::new();
+    let place = leader.place();
+    let new: Vec<_> = std::thread::scope(|scope| {
+        let reset =
+            || [(); 5].map(|()| UserCa::reset(&place, now()).unwrap().certificate().clone());
+        let all: Vec<_> = (0..8).map(|_| scope.spawn(reset)).collect();
+        all.into_iter()
+            .flat_map(|one| one.join().unwrap())
+            .collect()
+    });
+    // Each time by another one.
+    for (i, one) in new.iter().enumerate() {
+        assert!(one != leader.ca.certificate() && !new[..i].contains(one));
+    }
+    let last = UserCa::open(&place, now()).unwrap();
+    assert!(new.contains(last.certificate()));
+    // Nothing is left of the others.
+    let names = fs::read_dir(leader.tmp.path()).unwrap();
+    let mut names: Vec<_> = names.map(|file| file.unwrap().file_name()).collect();
+    names.sort();
+    assert_eq!(names, ["user-ca", "user-ca.lock"]);
+}
+
 /// Whoever has its key can log in as anybody.
 #[test]
 fn one_that_others_can_read_or_replace_is_not_used() {

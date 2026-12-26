@@ -2,8 +2,10 @@ pub mod agent;
 pub mod certs;
 pub mod leader;
 pub mod leader_server;
+pub mod login;
 pub mod signals;
 pub mod test;
+pub mod users;
 pub mod watch;
 
 use anyhow::Context;

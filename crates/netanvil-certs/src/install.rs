@@ -116,10 +116,7 @@ impl Dir {
                 (self.trusted(), cas.collect())
             }
         };
-        let mut trust = cas
-            .into_iter()
-            .map(TrustedCa::read)
-            .collect::<Result<_, _>>()
+        let mut trust = TrustedCa::all_of_a_cluster(cas)
             .and_then(|cas| Trust::new(cas, before.trust.others.clone()))
             .map_err(Error::file(&from))?;
         // Those of CAs that would not be trusted any more are not needed.

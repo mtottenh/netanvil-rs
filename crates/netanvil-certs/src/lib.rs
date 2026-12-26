@@ -18,7 +18,8 @@
 //! - A [`List`] has the certificates that a CA has revoked. Each new one replaces the
 //!   one before.
 //! - A [`UserCa`] signs for those who log in at a leader. It has nothing to do
-//!   with the CA of the cluster.
+//!   with the CA of the cluster. [`LeaderFiles`] are for that leader, a [`Visitor`] is
+//!   somebody who wants to log in, and a [`LoginDir`] has what he gets.
 //!
 //! The time is a parameter everywhere, so that tests can choose it.
 
@@ -27,12 +28,14 @@ mod beside;
 mod ca;
 mod certificate;
 mod dir;
+mod door;
 pub mod files;
 mod install;
 mod keys;
 mod lifetime;
 mod list;
 mod live;
+mod logins;
 mod renewal;
 mod request;
 #[cfg(feature = "testing")]
@@ -46,11 +49,13 @@ pub use address::Address;
 pub use ca::{Ca, Scope};
 pub use certificate::{utc, Details, Draft};
 pub use dir::{Dir, Places};
+pub use door::{LeaderCa, LeaderFiles, Visitor};
 pub use install::{Delivery, RenewedCa};
 pub use keys::{Fingerprint, Id, PublicKey};
 pub use lifetime::Lifetime;
 pub use list::{List, Number, Revoked};
-pub use live::{ClientFiles, Clock, Notice, ServerFiles};
+pub use live::{keep_fresh, log, ClientFiles, Clock, Looks, Notice, ServerFiles};
+pub use logins::{LoginDir, NewKey};
 pub use renewal::Unsigned;
 pub use request::Request;
 pub use tls::{Files, TrustedCa};
@@ -58,10 +63,11 @@ pub use user_ca::{Login, UserCa};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("{}: {source}", .path.display())]
+    #[error("{}: {error}", .path.display())]
     Io {
         path: PathBuf,
-        source: std::io::Error,
+        /// Not called `source`, or it would be shown twice.
+        error: std::io::Error,
     },
     /// Nothing is replaced.
     #[error("{} exists already, so nothing was changed", .0.display())]

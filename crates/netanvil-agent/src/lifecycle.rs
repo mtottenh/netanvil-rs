@@ -10,7 +10,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-use axum::http::StatusCode;
 use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
 use netanvil_proto::cluster::{
@@ -470,11 +469,15 @@ impl Agent {
         self.node.lock().unwrap()
     }
 
+    /// Whether nothing else helps. A node that is busy with a test does not need one.
+    pub fn needs_restart(&self) -> bool {
+        self.lock().is_blocked() || self.tls.needs_restart()
+    }
+
     /// Whether the certificate of this client still counts. To be asked just before a test
     /// starts: a large one takes a while to be read, and another one to make room.
     pub fn check_client(&self, client: &Caller) -> Result<(), Refused> {
-        let is_good = self.tls.check(client.certificates());
-        is_good.map_err(|why| Refused::new(StatusCode::FORBIDDEN, why))
+        self.tls.check(client.certificates())
     }
 
     /// Whether this node can run such a test at all. Takes long for a large one, so it is
@@ -570,7 +573,7 @@ impl Agent {
             let counts = checked.is_ok();
             lost = checked
                 .err()
-                .map(|why| (leader.who().clone(), why))
+                .map(|refused| (leader.who().clone(), refused.error))
                 .or(lost.take());
             counts
         });
@@ -914,6 +917,7 @@ fn run_unless_abandoned(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use axum::http::StatusCode;
     use netanvil_certs::testing;
     use netanvil_serve::{Kind, Port};
     use netanvil_types::RateConfig;
@@ -994,12 +998,42 @@ pub(crate) mod tests {
         assert!(agent.lock().test.is_none());
     }
 
+    /// Begin a test. No agent takes one as long as the threads of an earlier one in the same
+    /// process are about to end, and others are tested beside this one.
+    fn launch(agent: &Agent, config: TestConfig, by: &By) -> Launched {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let load = config.planned_load();
+            match agent.launch(config.clone(), load, None, by) {
+                Ok(test) => return test,
+                Err(StartError::Blocked(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => panic!("not started"),
+            }
+        }
+    }
+
     fn await_end(agent: &Agent) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while agent.lock().active_test().is_some() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// It refuses everybody then.
+    #[test]
+    fn an_agent_needs_a_restart_if_nobody_looks_at_its_certificates_any_more() {
+        let machine = testing::Machine::new();
+        let files = machine.server(Kind::Agent);
+        let agent = agent_with(files.clone());
+        assert!(!agent.needs_restart());
+        // There is no such time, so whoever asks for it panics.
+        machine.wait(Duration::MAX);
+        let look = std::thread::spawn(move || files.refresh());
+        look.join().unwrap_err();
+        assert!(agent.needs_restart());
     }
 
     #[test]
@@ -1021,10 +1055,7 @@ pub(crate) mod tests {
             rate: RateConfig::Static { rps: 0.0 },
             ..Default::default()
         };
-        let load = config.planned_load();
-        let Ok(test) = agent.launch(config, load, None, &by_somebody()) else {
-            panic!("not started")
-        };
+        let test = launch(&agent, config, &by_somebody());
         let warnings = || agent.lock().test.as_ref().unwrap().warnings.clone();
         test.ready.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(warnings(), Vec::<String>::new());
@@ -1047,9 +1078,8 @@ pub(crate) mod tests {
             rate: RateConfig::Static { rps: 0.0 },
             ..Default::default()
         };
-        let load = config.planned_load();
         let by = by_somebody();
-        assert!(agent.launch(config, load, None, &by).is_ok());
+        launch(&agent, config, &by);
         let shown = |leader: &Caller, with: usize| {
             let own = leader.certificates()[0].clone();
             let all = vec![own; 1 + with];
@@ -1078,8 +1108,7 @@ pub(crate) mod tests {
             targets: vec![format!("tcp://{}:1", "a".repeat(1 << 20))],
             ..Default::default()
         };
-        let load = config.planned_load();
-        assert!(agent.launch(config, load, None, &by_somebody()).is_ok());
+        launch(&agent, config, &by_somebody());
         await_end(&agent);
         let node = agent.lock();
         let outcome = node.test.as_ref().unwrap().outcome.as_ref().unwrap();
@@ -1096,11 +1125,7 @@ pub(crate) mod tests {
             targets: vec!["udp://127.0.0.1".into()],
             ..Default::default()
         };
-        let load = config.planned_load();
-        assert!(matches!(
-            agent.launch(config, load, None, &by_somebody()),
-            Ok(Launched { number: 1, .. })
-        ));
+        assert_eq!(launch(&agent, config, &by_somebody()).number, 1);
         assert!(agent.lock().unfinished(2).is_none());
         let (error_tx, _error_rx) = flume::bounded(1);
         let stale = Err(NetAnvilError::Other("stale".into()));

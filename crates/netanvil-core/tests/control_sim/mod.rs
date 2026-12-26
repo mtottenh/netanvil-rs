@@ -159,6 +159,14 @@ impl Loop {
     }
 
     pub fn with_metrics_delay(config: Value, dt: f64, test_secs: f64, delay: f64) -> Self {
+        Self::with_delays(config, dt, test_secs, delay, 30.0)
+    }
+
+    pub fn with_timeout(config: Value, dt: f64, test_secs: f64, timeout: f64) -> Self {
+        Self::with_delays(config, dt, test_secs, 0.0, timeout)
+    }
+
+    fn with_delays(config: Value, dt: f64, test_secs: f64, delay: f64, timeout: f64) -> Self {
         let config: RateConfig = serde_json::from_value(config).expect("config");
         let clock = Arc::new(TestClock::new());
         let controller = build_rate_controller(
@@ -166,7 +174,7 @@ impl Loop {
             &ControlTiming {
                 control_interval: Duration::from_secs_f64(dt),
                 metrics_delay: Duration::from_secs_f64(delay),
-                request_timeout: Duration::from_secs(30),
+                request_timeout: Duration::from_secs_f64(timeout),
                 test_duration: Duration::from_secs_f64(test_secs),
             },
             clock.now(),

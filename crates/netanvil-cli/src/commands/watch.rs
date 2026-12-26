@@ -7,23 +7,26 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use netanvil_distributed::{Answer, LeaderClient, LeaderError, TestId, TestInfo, TestStatus};
+use netanvil_login::Leader;
 use netanvil_proto::log::Log;
 use netanvil_types::text::printable;
 
-use crate::access::{self, Certificates};
+use crate::access;
+use crate::commands::login;
 use crate::dashboard::remote::{self, Elsewhere};
 use crate::output::{self, Failure};
 
 /// How often to ask the leader. It has something new about once a second.
 const EVERY: Duration = Duration::from_secs(1);
 
+/// `login` is the directory of the login at this leader, if it is not the usual one.
 pub fn run(
-    leader: &str,
+    leader: &Leader,
     test: Option<String>,
-    certs: Option<PathBuf>,
+    login: Option<PathBuf>,
     log: Arc<Log>,
 ) -> Result<ExitCode, Failure> {
-    let client = check(leader, certs).map_err(Failure::usage)?;
+    let client = check(leader, login).map_err(Failure::usage)?;
     // Nobody waits for a test that cannot be shown then.
     netanvil_dashboard::can_be_shown().map_err(|why| anyhow!("cannot show a test here: {why}"))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -50,10 +53,9 @@ pub fn run(
 }
 
 /// What can be checked before the leader is contacted. It returns who will do that.
-pub(crate) fn check(leader: &str, certs: Option<PathBuf>) -> Result<LeaderClient> {
+pub(crate) fn check(leader: &Leader, login: Option<PathBuf>) -> Result<LeaderClient> {
     access::refuse_tokens(&[access::API_TOKEN])?;
-    let (kind, tls) = Certificates::new(certs)?.client_of_a_leader()?;
-    LeaderClient::new(leader, kind, tls).map_err(|e| anyhow!(e))
+    login::client(leader, login)
 }
 
 /// Text of the leader can be in it.
@@ -65,7 +67,7 @@ fn say(text: &str) {
 /// Looks for the test that somebody wants to see.
 struct Finder<'a> {
     client: &'a LeaderClient,
-    leader: &'a str,
+    leader: &'a Leader,
     /// Else the one that runs, or the next one.
     test: Option<TestId>,
 }
@@ -141,7 +143,7 @@ impl Finder<'_> {
         if let Some(end) = remote::how_it_ended(&answer.info) {
             bail!(
                 "{id}: {end}. The leader only tells how its latest test was. The result of this \
-                 one, for those with a certificate:\n{}",
+                 one, for whoever has logged in:\n{}",
                 self.client.url(&id, "result")
             );
         }

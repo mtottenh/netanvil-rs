@@ -17,6 +17,8 @@
 //!   [`ClientAddress`] is where it comes from.
 //! - [`Audit`] is the record of who has changed something.
 //! - [`Service`] accepts connections and applies the limits.
+//! - [`Door`] is the way in for those who have no certificate yet. Nothing else can be
+//!   reached through it.
 //! - [`Routes::add_large`] and [`work_on`] keep something large from holding up others.
 //! - [`ClientTls`] is the counterpart of [`ServerTls`] for those who use a service.
 //! - [`OwnCertificate`] tells programs when somebody has to renew one.
@@ -29,6 +31,7 @@ mod access;
 mod answer;
 mod audit;
 mod bodies;
+mod door;
 mod ends;
 mod guard;
 mod health;
@@ -41,20 +44,22 @@ mod server;
 mod tests;
 
 pub use access::{
-    is_loopback, Access, Caller, Certificates, ClientAddress, ClientTls, Port, RevocationList,
-    ServerTls, Who,
+    is_loopback, Access, Caller, Certificates, ClientAddress, ClientTls, Look, Port,
+    RevocationList, ServerTls, Who,
 };
 pub use answer::{
     shortened, shortened_to, without_values, ApiResponse, Explain, JsonBody, Path, Query, Refused,
     MAX_ERROR_BYTES,
 };
-pub use audit::{timestamp, About, Audit};
+pub use audit::{timestamp, About, Audit, LoggedIn};
 pub use bodies::{
     elsewhere, json, work_on, JsonSize, LargeAnswers, Place, StillGood, MAX_BODY_BYTES,
     MAX_COMMAND_BYTES, MAX_VALUES,
 };
+pub use door::{connection, Answer, Door, Visit, LOGIN_PATH, LOGIN_PROTOCOL};
 pub use ends::{unix_seconds, OwnCertificate};
 pub use health::HealthPort;
+pub use limits::network;
 pub use mark::{Kind, Mark, Name, Serial, Usage};
 pub use permission::Permission;
 pub use route::{Documented, Route, Routes};

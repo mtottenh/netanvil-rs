@@ -4,7 +4,7 @@ use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::Prover;
+use crate::{Failure, Prover};
 
 /// What is signed begins with this. If its form changes, so does this text.
 const FORM: &str = "netanvil-login-v1";
@@ -27,6 +27,17 @@ pub struct Start {
 impl Start {
     /// The one that this program knows.
     pub const VERSION: u32 = 1;
+
+    /// All messages of a client begin with the version.
+    pub(crate) fn check_version(version: u32) -> Result<(), Failure> {
+        match version == Self::VERSION {
+            true => Ok(()),
+            false => Err(Failure::Unusable(format!(
+                "this leader knows version {} of the login, not {version}",
+                Self::VERSION
+            ))),
+        }
+    }
 
     /// Ask for a certificate, on this connection (see [`Binding::connection`]).
     pub fn new(

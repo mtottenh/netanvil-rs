@@ -18,7 +18,7 @@ use crate::answer::Refused;
 use crate::audit::{is_recorded, Asked};
 use crate::bodies::{is_large, Places, MAX_BODY_BYTES, MAX_COMMAND_BYTES};
 use crate::limits::{Limits, Place};
-use crate::{Audit, Permission, ServerTls};
+use crate::{Audit, Door, Permission, ServerTls};
 
 /// How much is received of a larger body, only to say that it is too large.
 const MAX_DISCARDED_BYTES: usize = 2 * MAX_BODY_BYTES;
@@ -50,13 +50,18 @@ impl Peer {
     pub fn check(&self) -> Result<(), Refused> {
         check(&*self.service, &self.client)
     }
+
+    /// The same for whoever begins something, see [`ServerTls::look`].
+    pub async fn look_and_check(&self) -> Result<(), Refused> {
+        self.service.look().await?;
+        self.check()
+    }
 }
 
 /// Whether the certificate of the client counts now. Its connection can be older than
 /// the last change of what the service trusts, and so can the beginning of a request.
 fn check(service: &dyn ServerTls, client: &Client) -> Result<(), Refused> {
-    let is_good = service.check(&client.certificates);
-    is_good.map_err(|why| Refused::new(StatusCode::FORBIDDEN, why))
+    service.check(&client.certificates)
 }
 
 pub(crate) struct Guard {
@@ -67,6 +72,8 @@ pub(crate) struct Guard {
     pub allowed_hosts: Vec<String>,
     pub limits: Limits,
     pub audit: Audit,
+    /// For those who have no certificate yet.
+    pub door: Option<Arc<dyn Door>>,
 }
 
 impl Guard {
@@ -210,7 +217,11 @@ pub(crate) async fn require(
             Err(e) => return refuse(e),
         };
         // The client can take its time for that, and may have waited for a place.
-        if let Err(e) = check(&*guard.tls, &asked.client) {
+        let looked = match needed.begins_something() {
+            true => guard.tls.look().await,
+            false => Ok(()),
+        };
+        if let Err(e) = looked.and_then(|()| check(&*guard.tls, &asked.client)) {
             return guard.refuse(&asked, e);
         }
     }

@@ -1453,6 +1453,7 @@ pub enum InternalMetric {
     ErrorRate,
     ThroughputSend,
     ThroughputRecv,
+    /// Of the requests that did not fail inside the client.
     TimeoutFraction,
     InFlightDropFraction,
 }

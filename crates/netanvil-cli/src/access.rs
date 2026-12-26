@@ -1,15 +1,18 @@
 //! Arguments about certificates. Every service needs one, and so does each of its
 //! clients.
 
+use std::fs::File;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use netanvil_certs::files::{self, quoted};
-use netanvil_certs::{Clock, Files, Places};
-use netanvil_serve::{Access, ClientTls, Kind, Usage};
+use netanvil_certs::{utc, Clock, Files, Places, UserCa};
+use netanvil_login::{Entrance, SshKey};
+use netanvil_serve::{Access, Audit, ClientTls, Kind, Usage};
 
 pub fn help_on_places() -> String {
     format!(
@@ -48,7 +51,9 @@ impl ClusterFiles {
 /// The same for the API of a leader, and its metrics.
 #[derive(clap::Args)]
 pub struct ApiFiles {
-    /// The CAs of the clients of the HTTP API (PEM), instead of ca.crt in --certs
+    /// The CA that has signed --api-tls-cert (PEM), instead of ca.crt in --certs.
+    /// Whoever logs in gets it, to recognise the leader. Nobody gets in with a
+    /// certificate of this CA
     #[arg(long, value_name = "PATH", requires_all = ["api_tls_cert", "api_tls_key"])]
     api_tls_ca: Option<PathBuf>,
 
@@ -77,6 +82,93 @@ fn together(ca: Option<PathBuf>, cert: Option<PathBuf>, key: Option<PathBuf>) ->
     })
 }
 
+/// Where a leader daemon keeps what it needs again after a restart.
+#[derive(clap::Args)]
+pub struct DaemonFiles {
+    /// Directory for storing test results. The CA for the certificates of users is there
+    /// as well
+    #[arg(long, global = true, value_name = "DIR", default_value = Places::OF_THE_DAEMON)]
+    results_dir: PathBuf,
+
+    /// File with the list of users, for whom 'netanvil-cli users' is [default: users.json
+    /// in --results-dir]
+    #[arg(long, global = true, value_name = "FILE")]
+    users: Option<PathBuf>,
+}
+
+impl DaemonFiles {
+    pub fn results(&self) -> &Path {
+        &self.results_dir
+    }
+
+    /// Two daemons with one directory would run each other's tests. So this process has it
+    /// alone, until the result is dropped or the process has ended, however that happens.
+    pub fn occupy(&self, listen: &str) -> Result<File> {
+        let host = hostname::get().map(|name| name.to_string_lossy().into_owned());
+        let me = format!(
+            "process {} on {}, --listen {listen}, since {}",
+            std::process::id(),
+            host.unwrap_or_else(|_| "an unknown host".into()),
+            utc(SystemTime::now())
+        );
+        let place = self.results_dir.join("daemon");
+        files::occupy(&place, &me)?.map_err(|other| {
+            anyhow!(
+                "another leader daemon uses --results-dir {}: {other}. Each of them needs a \
+                 directory of its own",
+                self.results_dir.display()
+            )
+        })
+    }
+
+    /// The list of users.
+    pub fn list(&self) -> PathBuf {
+        let given = self.users.clone();
+        given.unwrap_or_else(|| self.results_dir.join("users.json"))
+    }
+
+    /// The directory of the CA for users.
+    pub fn ca(&self) -> PathBuf {
+        self.results_dir.join(UserCa::DIR)
+    }
+
+    /// An error if nobody could log in anyway.
+    pub fn check(&self) -> Result<()> {
+        let list = self.list();
+        if !files::exists(&list)? {
+            bail!(
+                "nobody can use the leader yet, as there is no list of users {}. For the first \
+                 one: netanvil-cli users add{} NAME --as operator --ssh-key FILE.pub",
+                list.display(),
+                self.options()
+            );
+        }
+        Ok(())
+    }
+
+    /// Where people log in, and whom the API lets in for that. `api` are its certificates.
+    pub fn entrance(&self, api: &Files, audit: Audit) -> Result<Arc<Entrance>> {
+        let methods = vec![Box::new(SshKey) as _];
+        let (list, ca) = (self.list(), self.ca());
+        let entrance = Entrance::new(api, &list, &ca, methods, audit, Clock::system());
+        let entrance = entrance.context("cannot let anybody in")?;
+        entrance.keep_fresh().context(UNWATCHED)?;
+        Ok(entrance)
+    }
+
+    /// What another command needs to use the same ones, with a space in front.
+    pub fn options(&self) -> String {
+        let mut options = String::new();
+        if self.results_dir != Path::new(Places::OF_THE_DAEMON) {
+            options += &format!(" --results-dir {}", quoted(&self.results_dir));
+        }
+        if let Some(list) = &self.users {
+            options += &format!(" --users {}", quoted(list));
+        }
+        options
+    }
+}
+
 /// The certificates of this machine.
 pub struct Certificates {
     places: Places,
@@ -99,9 +191,9 @@ impl Certificates {
         self.service("the agent", Kind::Agent, files.files(), exposure)
     }
 
-    pub fn leader_api(&self, files: ApiFiles, exposure: Exposure) -> Result<Access> {
-        let what = "the API of the leader";
-        self.service(what, Kind::Server, files.files(), exposure)
+    /// For the API of a leader daemon, which has users of its own.
+    pub fn api(&self, files: ApiFiles) -> Result<Files> {
+        self.files("the API of the leader", Kind::Server, files.files())
     }
 
     /// For what a single test offers. `what` it is, is for people.
@@ -132,25 +224,6 @@ impl Certificates {
         let tls = tls.context(UNUSABLE)?;
         tls.keep_fresh().context(UNWATCHED)?;
         Ok(tls)
-    }
-
-    /// For somebody who uses the API of a leader. Returns as what they do that, too.
-    pub fn client_of_a_leader(&self) -> Result<(Kind, Arc<dyn ClientTls>)> {
-        // That is enough to look at a test. But if there are others, it is the one that may
-        // do most.
-        let mut kind = Kind::Viewer;
-        if let Some(dir) = self.places.existing()? {
-            for more in [Kind::Submitter, Kind::Operator] {
-                if files::exists(&dir.certificate(more))? {
-                    kind = more;
-                }
-            }
-        }
-        let files = self.files("whoever watches a test", kind, None)?;
-        let tls = files.client(kind, Kind::Server, Clock::system());
-        let tls = tls.context(UNUSABLE)?;
-        tls.keep_fresh().context(UNWATCHED)?;
-        Ok((kind, tls))
     }
 
     fn files(&self, what: &str, kind: Kind, given: Option<Files>) -> Result<Files> {
@@ -207,7 +280,7 @@ impl Certificates {
 }
 
 const UNUSABLE: &str = "cannot use the certificates";
-const UNWATCHED: &str = "cannot look whether the certificates change";
+pub const UNWATCHED: &str = "cannot look whether the certificates change";
 
 /// What the services that others can control have in common.
 #[derive(clap::Args, Default)]
@@ -215,7 +288,7 @@ pub struct Exposure {
     /// Host names of web sites whose pages may use this service from the browser of
     /// somebody with a certificate. Comma-separated.
     #[arg(long, value_name = "NAMES", value_delimiter = ',')]
-    allowed_host: Vec<String>,
+    pub allowed_host: Vec<String>,
 
     /// Directory in which submitted tests may create files (control traces and
     /// event logs). Without it, tests that ask for one are refused.
@@ -252,7 +325,8 @@ impl Exposure {
 
 /// Instead of tokens, which older programs had.
 const INSTEAD_OF_TOKENS: &str = "there are no tokens any more, as each client has a certificate. \
-                                 To make some: netanvil-cli certs --help";
+                                 To make some: netanvil-cli certs --help. Whoever uses a leader \
+                                 daemon logs in there: netanvil-cli users --help";
 
 /// Options of older programs, and what there is instead.
 const GONE: [(&str, &str); 7] = [
@@ -271,8 +345,8 @@ const GONE: [(&str, &str); 7] = [
     ),
     (
         "--api-trusted-san",
-        "the certificate of a client says what it may do. To sign one: netanvil-cli certs sign \
-         FILE --as operator --name NAME",
+        "the list of users says who may do what. To add somebody: netanvil-cli users add NAME \
+         --as operator --ssh-key FILE.pub",
     ),
     (
         "--allow-unencrypted-target-key",
@@ -287,7 +361,7 @@ pub fn about_old_option(error: &clap::Error) -> Option<String> {
     };
     let (_, instead) = GONE.iter().find(|(gone, _)| gone == option)?;
     let is_unknown = error.kind() == ErrorKind::UnknownArgument;
-    is_unknown.then(|| format!("{option} does not exist any more: {instead}"))
+    is_unknown.then(|| format!("{option} does not exist any more, so remove it: {instead}"))
 }
 
 /// The variables of older programs with tokens for agents, APIs and metrics.
@@ -299,7 +373,9 @@ pub const METRICS_TOKEN: &str = "NETANVIL_METRICS_TOKEN";
 pub fn refuse_tokens(variables: &[&str]) -> Result<()> {
     let is_set = |name: &&&str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     match variables.iter().find(is_set) {
-        Some(name) => Err(anyhow!("{name} is set, but {INSTEAD_OF_TOKENS}")),
+        Some(name) => Err(anyhow!(
+            "{name} is set, and does not exist any more, so remove it: {INSTEAD_OF_TOKENS}"
+        )),
         None => Ok(()),
     }
 }
@@ -335,31 +411,6 @@ mod tests {
     fn advice(certificates: &Certificates, kind: Kind) -> String {
         let error = certificates.files("this", kind, None).unwrap_err();
         error.to_string()
-    }
-
-    /// Of several certificates, the one that allows most.
-    #[test]
-    fn somebody_who_watches_can_have_one_of_several_certificates() {
-        let machine = netanvil_certs::testing::Machine::new();
-        let (from, tmp) = (machine.dir().path(), tempfile::tempdir().unwrap());
-        let certificates = Certificates::new(Some(tmp.path().into())).unwrap();
-        let used = || certificates.client_of_a_leader().map(|(kind, _)| kind);
-        let error = used().unwrap_err().to_string();
-        assert!(error.contains("whoever watches a test needs"), "{error}");
-        assert!(error.contains(" --as viewer\n"), "{error}");
-        let copy = |name: &str| {
-            let (from, to) = (from.join(name), tmp.path().join(name));
-            std::fs::copy(&from, &to).unwrap_or_else(|e| panic!("{from:?}: {e}"));
-        };
-        copy("ca.crt");
-        for kind in [Kind::Viewer, Kind::Submitter, Kind::Operator] {
-            copy(&format!("{kind}.crt"));
-            // Half of it does not let anybody in, and nobody else takes its place.
-            let error = format!("{:#}", used().unwrap_err());
-            assert!(error.contains(&format!("{kind}.key")), "{error}");
-            copy(&format!("{kind}.key"));
-            assert_eq!(used().unwrap(), kind);
-        }
     }
 
     #[test]

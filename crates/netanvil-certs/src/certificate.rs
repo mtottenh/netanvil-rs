@@ -34,7 +34,8 @@ impl Details {
         Self::read(&one::<CertificateDer>(pem, "certificate")?)
     }
 
-    pub(crate) fn read(der: &[u8]) -> Result<Self, String> {
+    /// Of a certificate as a connection has it.
+    pub fn read(der: &[u8]) -> Result<Self, String> {
         let mark =
             Mark::read(der)?.ok_or("the certificate has no mark, so it is not of netanvil")?;
         let (_, certificate) = X509Certificate::from_der(der).map_err(|_| DAMAGED)?;

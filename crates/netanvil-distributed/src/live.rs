@@ -157,7 +157,8 @@ const LONGEST_ERROR: usize = 2_000;
 
 /// Everything about the running test, or the last one, for whoever watches.
 ///
-/// Whoever holds one of its clones is on the thread of the leader, so nobody waits.
+/// A leader daemon adds to it on the thread of its tests while its API reads it on another
+/// one. Both only copy what they need, so nobody waits for long.
 #[derive(Clone)]
 pub struct Live(Arc<Mutex<Inner>>);
 

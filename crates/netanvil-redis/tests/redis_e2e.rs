@@ -528,6 +528,14 @@ async fn a_connection_that_is_ready_too_late_is_left_to_the_next_command() {
             true,
             vec![vec![slow, ping]],
         ),
+        // The database was not selected, so it is not ready.
+        (
+            Some("slow"),
+            Some(3),
+            ConnectionPolicy::KeepAlive,
+            true,
+            vec![vec![slow, slow, select, ping]],
+        ),
     ] {
         let server = start();
         let executor = RedisExecutor::with_config(RedisConfig {

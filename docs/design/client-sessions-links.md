@@ -204,12 +204,12 @@ That goes against NetAnvil's rule that workers share nothing. There are two ways
    device, and nothing waits that is charged to nobody. The time to the first byte is not
    corrected this way.
 
-The second way is a first attempt and less exact on later requests of a connection over a slow
-link: up to twice too slow (100 KB as second request: 1.35 s against 0.67 to 0.70 s). Two
-changes, alone and together, gave 76 to 82 of 90: an ACK that waits for exactly the packet it
-answers, and the client's merging of selective ACKs turned off. One cause is that a burst which arrives at once
-makes the client's TCP acknowledge differently than when the packets arrive one by one; I have
-not found all of it.
+The second way is a first attempt and less exact on later requests of a connection over a slow link:
+up to twice too slow (100 KB as second request: 1.35 s against 0.67 to 0.70 s). Two changes, alone
+and together, gave 76 to 82 of 90: an ACK that waits for exactly the packet it answers, and the
+client's merging of selective ACKs turned off. One cause is that a burst which arrives at once makes
+the client's TCP acknowledge differently than when the packets arrive one by one; I have not found
+all of it.
 
 **Who may set a link, and what it can cost others** (*from the source* and the programs, not
 tested). Any process in the cgroup can give its own sockets any link; delay and loss hurt only

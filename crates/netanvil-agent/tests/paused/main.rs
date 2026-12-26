@@ -14,3 +14,4 @@ mod leader_commands;
 mod runs_like_the_cli;
 mod several_leaders;
 mod unruly_tests;
+mod world;

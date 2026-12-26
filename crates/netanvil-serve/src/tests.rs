@@ -507,6 +507,43 @@ async fn a_client_in_the_process_of_a_service_is_checked_like_any_other() {
     assert_eq!(started.elapsed(), Duration::ZERO);
 }
 
+/// As over the network. A leader tells its agents apart by it.
+#[tokio::test(start_paused = true)]
+async fn a_client_in_the_process_of_a_service_sees_its_certificate() {
+    let shown = async |local: &crate::Local| {
+        let request = Request::get("https://localhost/see").body(Body::empty());
+        let tls = CA.client_config(Some(VIEWER)).into();
+        let answer = local.request(tls, request.unwrap()).await.unwrap();
+        assert_eq!(answer.status(), 200);
+        let shown = answer.extensions().get::<crate::ShownCertificate>();
+        shown.cloned().expect("the answer does not have it")
+    };
+    // Each has a certificate of its own.
+    let one = serve_locally(bind(Port::LeaderServer));
+    let other = serve_locally(bind(Port::LeaderServer));
+    let first = shown(&one).await;
+    assert_eq!(shown(&one).await, first);
+    assert_ne!(shown(&other).await, first);
+
+    // It is what the client has checked: of this CA, and for the name in the request.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier =
+        rustls::client::WebPkiServerVerifier::builder_with_provider(CA.roots(), provider);
+    let verifier = verifier.build().unwrap();
+    let check = |name: &'static str| {
+        rustls::client::danger::ServerCertVerifier::verify_server_cert(
+            &*verifier,
+            &CertificateDer::from(first.0.clone()),
+            &[],
+            &name.try_into().unwrap(),
+            &[],
+            rustls::pki_types::UnixTime::now(),
+        )
+    };
+    assert!(check("localhost").is_ok());
+    assert!(check("elsewhere").is_err());
+}
+
 /// Their connections take places like those from the network.
 #[tokio::test(start_paused = true)]
 async fn a_client_in_the_process_of_a_service_needs_a_place() {

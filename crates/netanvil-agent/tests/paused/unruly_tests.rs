@@ -8,7 +8,7 @@ use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
 use netanvil_proto::cluster::*;
 use netanvil_serve::{ClientTls, Kind};
-use netanvil_types::{Placement, RateConfig, TestConfig};
+use netanvil_types::{Counts, FailureKind, Placement, RateConfig, TestConfig};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -56,6 +56,19 @@ impl Agent {
             config,
         };
         self.command("prepare", &request)
+    }
+
+    /// Start a prepared test alone, at the rate of [`config`].
+    fn start(&self, id: &str) -> u16 {
+        let rate = RateRequest {
+            test: test_ref(id),
+            seq: 1,
+            rps: 10.0,
+            max_requests: None,
+            heard_ms: 0,
+        };
+        let placement = Placement::alone(1);
+        self.command("start", &StartRequest { rate, placement })
     }
 
     /// Asked by a leader that has received no report before, so that asking
@@ -141,18 +154,7 @@ fn a_test_that_ignores_a_stop_keeps_its_agent_until_it_ends() {
         ..Default::default()
     });
     assert_eq!(agent.prepare("t", LONG), 200);
-    let rate = RateRequest {
-        test: test_ref("t"),
-        seq: 1,
-        rps: 10.0,
-        max_requests: None,
-        heard_ms: 0,
-    };
-    let placement = Placement::alone(1);
-    assert_eq!(
-        agent.command("start", &StartRequest { rate, placement }),
-        200
-    );
+    assert_eq!(agent.start("t"), 200);
     agent.agent.sleep(Duration::from_secs(1));
     for now in [false, true] {
         let stop = StopRequest {
@@ -175,4 +177,40 @@ fn a_test_that_ignores_a_stop_keeps_its_agent_until_it_ends() {
     let told = [Told::Rate(10.0), Told::Stop, Told::Stop, Told::StopNow];
     assert_eq!(test.told, told);
     assert_eq!(test.sent, 30);
+}
+
+/// The agent reports the requests that could not be generated while the test
+/// runs, and the test fails when it ends without any other.
+#[test]
+fn a_test_that_generates_nothing_says_so_and_fails_at_its_end() {
+    let agent = start_agent(Script {
+        generator_fails_with: Some("no idea".into()),
+        ..Default::default()
+    });
+    assert_eq!(agent.prepare("t", LONG), 200);
+    assert_eq!(agent.start("t"), 200);
+    agent.agent.sleep(Duration::from_secs(1));
+    let report = agent.report("t");
+    assert_eq!((report.phase, report.error), (TestPhase::Running, None));
+    let window = report.window.unwrap();
+    let counts = Counts {
+        generator_errors: 10,
+        ..Default::default()
+    };
+    assert_eq!(window.measured, counts);
+    // The first request is due when the test starts.
+    let first = window.first_errors.iter().collect::<Vec<_>>();
+    assert_eq!(first, [(FailureKind::GeneratorError, 0.0, "no idea")]);
+
+    agent.agent.sleep(Duration::from_millis(1999));
+    assert_eq!(agent.report("t").phase, TestPhase::Running);
+    agent.agent.sleep(Duration::from_millis(1));
+    let report = agent.report("t");
+    let failed = "engine failure: no request was sent: the generator failed all 30 times";
+    assert_eq!(report.phase, TestPhase::Finished);
+    assert_eq!(report.error.as_deref(), Some(failed));
+    assert!(!report.invalid);
+    assert!(agent.is_idle());
+    let test = agent.agent.runner.latest();
+    assert_eq!((test.stage, test.sent), (Stage::Ended, 0));
 }

@@ -2519,6 +2519,7 @@ dependencies = [
  "hyper-util",
  "netanvil-agent",
  "netanvil-certs",
+ "netanvil-clock",
  "netanvil-core",
  "netanvil-dns",
  "netanvil-http",

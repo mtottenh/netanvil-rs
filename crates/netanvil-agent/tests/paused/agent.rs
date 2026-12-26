@@ -24,10 +24,10 @@ use netanvil_serve::{ClientTls, Local};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::runtime::Runtime;
-use tokio::task::LocalSet;
+use tokio::task::{JoinHandle, LocalSet};
 
 /// The runtime of a test, which is on its thread, and its clock.
-struct World {
+pub struct World {
     // The tasks end before the runtime that they need for that.
     tasks: LocalSet,
     runtime: Runtime,
@@ -50,44 +50,27 @@ fn tokio_now() -> Instant {
     tokio::time::Instant::now().into_std()
 }
 
-impl PausedAgent {
-    /// Serve this agent, with tests that do what `script` says. The clock begins
-    /// with it.
-    pub fn start(server: AgentServer, script: Script) -> Self {
+impl World {
+    /// A runtime on this thread whose clock is paused, and begins now. There can
+    /// be one at a time on a thread.
+    pub fn start() -> Rc<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .start_paused(true)
             .build()
             .unwrap();
-        let world = World {
+        Rc::new(Self {
             tasks: LocalSet::new(),
             started: runtime.block_on(async { tokio_now() }),
             runtime,
             _following: netanvil_clock::sim::follow(tokio_now),
-        };
-        Self::serve(Rc::new(world), server, script)
+        })
     }
 
-    /// Serve another agent on the same runtime and clock.
-    pub fn another(&self, server: AgentServer, script: Script) -> Self {
-        Self::serve(self.world.clone(), server, script)
-    }
-
-    fn serve(world: Rc<World>, mut server: AgentServer, script: Script) -> Self {
-        let (runner, playing) = FakeRunner::new(script);
-        server.set_runner(runner.clone());
-        let url = format!("https://{}", server.local_addr().unwrap());
-        let local = server.local();
-        world.tasks.spawn_local(playing);
-        world
-            .tasks
-            .spawn_local(async move { server.serve().await.unwrap() });
-        Self {
-            world,
-            url,
-            local,
-            runner,
-        }
+    /// Let `future` run as a task on the thread of the test, whenever the test
+    /// lets time pass or waits for something.
+    pub fn spawn<T: 'static>(&self, future: impl Future<Output = T> + 'static) -> JoinHandle<T> {
+        self.tasks.spawn_local(future)
     }
 
     /// Let everything run until `future` is done, and then whatever else can
@@ -95,7 +78,7 @@ impl PausedAgent {
     /// caused without a wait has happened. Nothing runs between two calls, and
     /// the clock stands still.
     pub fn run<T>(&self, future: impl Future<Output = T>) -> T {
-        self.world.tasks.block_on(&self.world.runtime, async {
+        self.tasks.block_on(&self.runtime, async {
             let output = future.await;
             // A task that wants to run keeps the clock where it is, and each turn
             // lets every other task run that can. Nothing here takes nearly as
@@ -115,7 +98,89 @@ impl PausedAgent {
 
     /// How much time has passed since the clock began.
     pub fn elapsed(&self) -> Duration {
-        self.run(async { tokio_now() }) - self.world.started
+        self.run(async { tokio_now() }) - self.started
+    }
+
+    /// Let the time pass until `is_so` holds, and return when that was, on the
+    /// clock of [`elapsed`](Self::elapsed): the first time from now on at which
+    /// it held after everything had happened that was due by then. On return the
+    /// clock is one step further, and nothing of that step has happened yet.
+    ///
+    /// The clock moves in steps of a millisecond, and it only moves when no task
+    /// has anything left to do. After a step, the runtime lets this look come
+    /// before the tasks that are due, so it sees all of the time before the
+    /// step and nothing of the time after it.
+    ///
+    /// # Panics
+    ///
+    /// If it does not hold within an hour.
+    pub fn until(&self, is_so: impl Fn() -> bool) -> Duration {
+        self.tasks.block_on(&self.runtime, async {
+            for _ in 0..3_600_000 {
+                let before = tokio_now();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                if is_so() {
+                    return before - self.started;
+                }
+            }
+            panic!("what the test waits for has not happened within an hour");
+        })
+    }
+}
+
+impl PausedAgent {
+    /// Serve this agent, with tests that do what `script` says, in a world of
+    /// its own. The clock begins with it.
+    pub fn start(server: AgentServer, script: Script) -> Self {
+        Self::in_world(&World::start(), server, script)
+    }
+
+    /// Serve another agent on the same runtime and clock.
+    pub fn another(&self, server: AgentServer, script: Script) -> Self {
+        Self::in_world(&self.world, server, script)
+    }
+
+    /// Serve this agent on the runtime and clock of `world`.
+    pub fn in_world(world: &Rc<World>, mut server: AgentServer, script: Script) -> Self {
+        let (runner, playing) = FakeRunner::new(script);
+        server.set_runner(runner.clone());
+        let url = format!("https://{}", server.local_addr().unwrap());
+        let local = server.local();
+        world.tasks.spawn_local(playing);
+        world
+            .tasks
+            .spawn_local(async move { server.serve().await.unwrap() });
+        Self {
+            world: world.clone(),
+            url,
+            local,
+            runner,
+        }
+    }
+
+    /// The address that a leader knows the agent by. Nothing connects to it.
+    pub fn addr(&self) -> &str {
+        self.url.trim_start_matches("https://")
+    }
+
+    /// The way to the agent for clients in this process.
+    pub fn local(&self) -> Local {
+        self.local.clone()
+    }
+
+    /// See [`World::run`].
+    pub fn run<T>(&self, future: impl Future<Output = T>) -> T {
+        self.world.run(future)
+    }
+
+    /// Let this time pass.
+    pub fn sleep(&self, time: Duration) {
+        self.world.sleep(time);
+    }
+
+    /// How much time has passed since the clock began.
+    pub fn elapsed(&self) -> Duration {
+        self.world.elapsed()
     }
 
     /// Send a request as the client with this certificate. `content` is the type

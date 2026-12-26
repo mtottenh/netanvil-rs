@@ -22,9 +22,9 @@ use netanvil_metrics::{HdrMetricsCollector, LatencyBuckets};
 use netanvil_runner::HookParts;
 use netanvil_types::target::TargetChanges;
 use netanvil_types::{
-    ControllerInfo, ControllerType, ControllerView, ExecutionError, ExecutionResult, HoldCommand,
-    MetricsCollector, MetricsSnapshot, NetAnvilError, PlannedLoad, RateConfig, SaturationInfo,
-    TestConfig, TimingBreakdown,
+    ControllerInfo, ControllerType, ControllerView, ExecutionError, ExecutionResult, FailureKind,
+    HoldCommand, MetricsCollector, MetricsSnapshot, NetAnvilError, PlannedLoad, RateConfig,
+    SaturationInfo, TestConfig, TimingBreakdown,
 };
 
 use crate::clock::now;
@@ -43,6 +43,9 @@ pub struct Script {
     pub target_changes: TargetChanges,
     /// Which limits of the machine the prepared test says matter for it.
     pub warnings: Vec<String>,
+    /// No request can be generated: for each one that is due, the generator
+    /// fails with this message, and nothing is sent.
+    pub generator_fails_with: Option<String>,
     /// How long the target takes to answer a request. `None`: it never does,
     /// and every request ends with its timeout.
     pub answers_after: Option<Duration>,
@@ -66,6 +69,7 @@ impl Default for Script {
             panics_with: None,
             target_changes: TargetChanges::Taken,
             warnings: Vec::new(),
+            generator_fails_with: None,
             answers_after: Some(Duration::from_millis(1)),
             unanswered_every: None,
             capacity: None,
@@ -521,7 +525,7 @@ impl Test {
                 () = tokio::time::sleep_until(drained.into()) => break,
             }
         }
-        Ok(model.finish(now(), stopped, &self.config, &self.script))
+        model.finish(now(), stopped, &self.config, &self.script)
     }
 }
 
@@ -541,6 +545,9 @@ struct Window {
     collector: HdrMetricsCollector,
     in_flight_drops: u64,
     backpressure_drops: u64,
+    generator_errors: u64,
+    /// When the first of them was due.
+    first_generator_error: Option<Instant>,
 }
 
 impl Window {
@@ -551,14 +558,28 @@ impl Window {
             collector,
             in_flight_drops: 0,
             backpressure_drops: 0,
+            generator_errors: 0,
+            first_generator_error: None,
         }
     }
 
+    /// The request that was due then could not be generated.
+    fn not_generated(&mut self, due: Instant) {
+        self.generator_errors += 1;
+        self.first_generator_error.get_or_insert(due);
+    }
+
     /// End the window: what was measured in it, and how many requests were
-    /// dropped for want of capacity.
-    fn close(&mut self) -> (MetricsSnapshot, u64) {
+    /// dropped for want of capacity. `generator_said` is the message of the
+    /// requests that could not be generated.
+    fn close(&mut self, generator_said: Option<&str>) -> (MetricsSnapshot, u64) {
         let mut snapshot = self.collector.snapshot();
         snapshot.counts.in_flight_drops = std::mem::take(&mut self.in_flight_drops);
+        snapshot.counts.generator_errors = std::mem::take(&mut self.generator_errors);
+        if let (Some(at), Some(said)) = (self.first_generator_error.take(), generator_said) {
+            let kind = FailureKind::GeneratorError;
+            snapshot.first_errors.add(kind, at, said);
+        }
         (snapshot, std::mem::take(&mut self.backpressure_drops))
     }
 }
@@ -586,6 +607,7 @@ struct Model {
     /// How many of them were sent.
     counted: u64,
     in_flight_limit: Option<usize>,
+    generator_fails_with: Option<String>,
     timeout: Duration,
     answers_after: Option<Duration>,
     unanswered_every: Option<u64>,
@@ -622,6 +644,7 @@ impl Model {
             permit,
             counted: 0,
             in_flight_limit: per_core.map(|limit| limit.saturating_mul(cores)),
+            generator_fails_with: script.generator_fails_with.clone(),
             timeout,
             answers_after: script.answers_after,
             unanswered_every: script.unanswered_every,
@@ -705,6 +728,12 @@ impl Model {
             self.window(due).in_flight_drops += 1;
             return;
         }
+        // As for a worker, whose generator is asked when the request has a place
+        // among those that are outstanding.
+        if self.generator_fails_with.is_some() {
+            self.window(due).not_generated(due);
+            return;
+        }
         self.counted += u64::from(counts);
         self.sent += 1;
         let number = self.sent;
@@ -764,7 +793,8 @@ impl Model {
             in_flight_capacity: self.in_flight_limit.unwrap_or(0) as u64,
             ..Default::default()
         };
-        let (warmup, measured) = (self.warmup.close(), self.measured.close());
+        let said = self.generator_fails_with.as_deref();
+        let (warmup, measured) = (self.warmup.close(said), self.measured.close(said));
         for (snapshot, backpressure_drops) in [&warmup, &measured] {
             saturation.in_flight_drops += snapshot.counts.in_flight_drops;
             saturation.backpressure_drops += backpressure_drops;
@@ -783,10 +813,11 @@ impl Model {
         stopped: Instant,
         config: &TestConfig,
         script: &Script,
-    ) -> TestResult {
+    ) -> netanvil_types::Result<TestResult> {
         self.sending = false;
         self.advance(at);
-        let (snapshot, backpressure_drops) = self.measured.close();
+        let said = self.generator_fails_with.as_deref();
+        let (snapshot, backpressure_drops) = self.measured.close(said);
         self.total.merge(&snapshot);
         self.backpressure_drops += backpressure_drops;
         self.total.add_abandoned(self.in_flight.len() as u64);
@@ -798,7 +829,15 @@ impl Model {
         let workers = config.cores.max(1);
         let mut result = TestResult::new(&self.total, measured, workers, saturation, 0, None);
         result.warnings.clone_from(&script.warnings);
-        result
+        // What the engine makes of a test whose target was never involved.
+        let nothing_else = result.total_requests == 0 && self.backpressure_drops == 0;
+        if result.generator_errors > 0 && nothing_else {
+            return Err(NetAnvilError::Engine(format!(
+                "no request was sent: the generator failed all {} times",
+                result.generator_errors
+            )));
+        }
+        Ok(result)
     }
 }
 

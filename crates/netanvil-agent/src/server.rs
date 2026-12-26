@@ -135,6 +135,8 @@ impl AgentServer {
             // They work on large bodies, which can wait.
             .on_thread_start(netanvil_core::priority::be_ordinary)
             .build()?;
+        // Without a file for a connection, it would listen but answer nobody.
+        std::fs::File::open("/dev/null")?;
         let Self {
             service,
             metrics,

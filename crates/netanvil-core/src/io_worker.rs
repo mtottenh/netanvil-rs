@@ -799,6 +799,7 @@ fn panicked_result(context: &RequestContext, payload: &(dyn Any + Send)) -> Exec
         },
         status: None,
         bytes_sent: 0,
+        bytes_received: 0,
         response_size: 0,
         error: Some(ClientError::Panicked(message.into()).into()),
         response_headers: None,

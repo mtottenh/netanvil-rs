@@ -15,7 +15,7 @@ use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
 use netanvil_proto::cluster::{random_id, LastUse, TestPhase, TestRef, MAX_LEADERS};
 use netanvil_runner::{Hooks, Machine, PreparedTest};
-use netanvil_serve::{Caller, Refused, ServerTls, Who};
+use netanvil_serve::{Caller, Refused, ServerTls, Service, Who};
 use netanvil_types::{
     NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, PluginLimits, SubmissionPolicy,
     TestConfig,
@@ -451,7 +451,8 @@ impl Agent {
             start_timeout,
             policy: SubmissionPolicy::for_agent(None),
             tls,
-            machine: Machine::this(),
+            // Whoever has started a test keeps a connection to this agent.
+            machine: Machine::this().reserve_files(1 + Service::CERTIFICATE_FILES),
         }
     }
 

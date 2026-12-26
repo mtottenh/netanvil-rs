@@ -2721,6 +2721,15 @@ async fn an_agent_cannot_fill_the_leader_with_warnings() {
     assert!(warnings.iter().all(|w| w.ends_with('x')));
     // That there were others.
     assert!(last.contains("was left out: warnings"), "{last}");
+
+    // Each report is small.
+    let mut warns = agent("a");
+    warns.warns = |time| (0..60).map(|i| format!("{time} {i}")).collect();
+    let cluster = Cluster::of(&[warns]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    let (last, warnings) = seen.result().nodes[0].warnings.split_last().unwrap();
+    assert_eq!(warnings.len(), 100);
+    assert!(last.contains("was left out: warnings"), "{last}");
 }
 
 /// Somebody may have taken it over. The leader keeps, stores and shows what it says.

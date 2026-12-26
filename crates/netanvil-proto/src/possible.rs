@@ -723,6 +723,17 @@ mod tests {
         assert_eq!(limited.len(), 7, "{limited:?}");
     }
 
+    #[test]
+    fn a_report_has_a_limited_number_of_warnings() {
+        for (sent, kept) in [(MAX_WARNINGS, MAX_WARNINGS), (10_000, MAX_WARNINGS)] {
+            let mut said = said();
+            said["report"]["warnings"] = json!(vec!["x"; sent]);
+            let (heard, left_out) = heard(&said).unwrap();
+            assert_eq!(heard.report.warnings.len(), kept);
+            assert_eq!(left_out.contains(WARNINGS), sent > kept);
+        }
+    }
+
     /// Only the number of the others is known.
     #[test]
     fn values_of_headers_that_are_left_out_are_counted() {

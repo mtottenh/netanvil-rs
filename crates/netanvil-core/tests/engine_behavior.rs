@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{http_test, run_test};
-use netanvil_core::{Report, TestResult, WorkerCommand, WorkersObserver, WorkersUpdate};
+use netanvil_core::{TestResult, WorkerCommand, WorkersObserver, WorkersUpdate};
 use netanvil_topology::{affinity, set_affinity, CpuSet, Thread};
 use netanvil_types::{
     ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HoldCommand, HttpRequestSpec,
@@ -1235,9 +1235,6 @@ fn the_result_says_what_is_missing_in_the_event_log() {
         .run()
         .unwrap();
     assert_eq!((result.total_requests, result.event_log_drops), (100, 100));
-    assert!(Report::new(&result)
-        .to_string()
-        .contains("100 requests are missing"));
 }
 
 // ---------------------------------------------------------------------------

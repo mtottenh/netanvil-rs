@@ -15,8 +15,8 @@ use netanvil_distributed::{
     Answer, CancelResult, LeaderClient, LeaderError, Question, TestId, TestInfo, TestQueue,
     TestStatus,
 };
-use netanvil_proto::live::{About, Phase};
 use netanvil_proto::log::Log;
+use netanvil_proto::watch::{About, Phase};
 use netanvil_types::HoldCommand;
 use tokio::sync::Notify;
 
@@ -539,8 +539,8 @@ pub mod tests {
     use super::*;
     use netanvil_certs::testing::machine;
     use netanvil_distributed::{News, TestInfo, TestStatus};
-    use netanvil_proto::live::{Node, Snapshot};
     use netanvil_proto::log::Level;
+    use netanvil_proto::watch::{Node, Snapshot};
     use netanvil_serve::{Kind, Port};
 
     /// How a leader describes a test about which there is nothing more to say.

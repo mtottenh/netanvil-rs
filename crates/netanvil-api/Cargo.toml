@@ -9,6 +9,7 @@ description = "HTTP control API for netanvil-rs load testing"
 [dependencies]
 netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
+netanvil-metrics = { workspace = true }
 netanvil-proto = { workspace = true }
 netanvil-serve = { workspace = true }
 netanvil-topology = { workspace = true }
@@ -23,7 +24,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 netanvil-certs = { workspace = true, features = ["testing"] }
 netanvil-http = { workspace = true }
-netanvil-metrics = { workspace = true }
 netanvil-test-servers = { workspace = true }
 netanvil-topology = { workspace = true, features = ["testing"] }
 tempfile = "3"

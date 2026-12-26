@@ -17,13 +17,14 @@ use std::time::Duration;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::Json;
-use netanvil_core::TestResult;
 use netanvil_types::old_format::explain_test;
+use netanvil_types::text::printable;
 use netanvil_types::{NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig};
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use netanvil_api::control::{self, Controls, Needed, Purpose, RunningTest};
-use netanvil_api::SharedState;
+use netanvil_api::{document, SharedState};
 use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::log::Log;
 use netanvil_proto::*;
@@ -182,12 +183,7 @@ pub fn route_list() -> Vec<Route> {
 /// Whoever uses an agent can use all of it, except that others can read metrics.
 fn routes() -> Routes<Agent> {
     let drive = Permission::DriveAgent;
-    let needed = Needed {
-        look: drive,
-        signal: drive,
-        change: drive,
-    };
-    let routes = control::routes(needed)
+    let routes = control::routes()
         .add(drive, route!(post_test_start))
         .add(drive, route!(get_test_result))
         .add(drive, route!(get_info));
@@ -195,6 +191,12 @@ fn routes() -> Routes<Agent> {
 }
 
 impl Controls for Agent {
+    const NEEDED: Needed = Needed {
+        look: Permission::DriveAgent,
+        signal: Permission::DriveAgent,
+        change: Permission::DriveAgent,
+    };
+
     fn test(&self, purpose: Purpose) -> Result<RunningTest, Refused> {
         let node = self.lock();
         let test = node.active_test().ok_or_else(no_test)?;
@@ -317,16 +319,16 @@ async fn post_test_start(
         StartError::Failed(e) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e),
     });
     if let Err(refused) = &refused {
-        tracing::warn!("test rejected: {}", refused.error);
+        tracing::warn!("test rejected: {}", printable(&refused.error));
     }
     refused.map(|()| Json(ApiResponse::success()))
 }
 
 /// A result without a verdict, whose notes would say this.
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
 struct OwnResult {
     #[serde(flatten)]
-    result: TestResult,
+    document: ResultDocument,
     /// What went wrong with the control of the rate, and whether somebody held it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notes: Vec<String>,
@@ -335,7 +337,7 @@ struct OwnResult {
 /// The result of the last test, of a leader as well.
 #[utoipa::path(get, path = "/test/result",
     responses(
-        (status = 200, body = Object),
+        (status = 200, body = OwnResult),
         (status = 404, body = ApiResponse, description = "There is none, or the test has failed"),
     ),
     tag = "agent")]
@@ -344,15 +346,15 @@ async fn get_test_result(State(state): State<Agent>) -> Result<Json<OwnResult>, 
     let outcome = node.test.as_ref().and_then(|t| t.outcome.as_ref());
     let Outcome { result, error, .. } =
         outcome.ok_or_else(|| Refused::not_found("no test result available"))?;
-    let own = |result: &TestResult| {
+    let own = |result| {
         Ok(Json(OwnResult {
+            document: document(result, None, None),
             notes: result.rate_warnings.clone(),
-            result: result.clone(),
         }))
     };
     match (result, error) {
-        // The test failed, but what is known of it may still help.
-        (Some(r), _) if r.stuck_threads > 0 => own(r),
+        // The test failed, but what is known of it may still help. It says what is missing.
+        (Some(r), Some(_)) if r.stuck_threads > 0 => own(r),
         (_, Some(e)) => Err(Refused::not_found(format!("the last test failed: {e}"))),
         (Some(r), None) => own(r),
         (None, None) => Err(Refused::not_found("no test result available")),

@@ -12,7 +12,7 @@
 //! they wait, but for the engine only once they are done.
 
 use netanvil_proto::history::History;
-use netanvil_proto::live::{
+use netanvil_proto::watch::{
     About, By, Cause, Figures, Kind, Needs, Node, Quantiles, Role, Secs, Snapshot, State, Thread,
     Time,
 };
@@ -1345,7 +1345,7 @@ fn join(about: &About, now: &Snapshot, history: &History<Moment>, problems: &mut
 
 #[cfg(test)]
 mod tests {
-    use netanvil_proto::live::{
+    use netanvil_proto::watch::{
         Delays, Failed, Failures, Others, Phase, Quantiles, Signals, Time, User,
     };
 

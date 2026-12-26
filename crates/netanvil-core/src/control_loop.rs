@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use netanvil_types::{
-    BeforePause, ControllerInfo, ControllerView, HoldCommand, HoldState, MetricsSummary,
-    RateController,
+    BeforePause, ControllerInfo, ControllerMetric, ControllerView, HoldCommand, HoldState,
+    MetricsSummary, RateController,
 };
 
 /// The rate controller of a test and the hold that can override it.
@@ -188,7 +188,7 @@ impl ControlLoop {
     }
 
     /// Controller-specific values for Prometheus.
-    pub fn state(&self) -> Vec<(&'static str, f64)> {
+    pub fn state(&self) -> Vec<ControllerMetric> {
         let controller = self.controller.as_ref();
         controller.map_or(Vec::new(), |controller| controller.controller_state())
     }

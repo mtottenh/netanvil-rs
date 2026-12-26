@@ -12,8 +12,8 @@ use netanvil_distributed::{
     LeaderApiState, LeaderClient, LeaderError, LeaderMetricsState, Question, QueueConfig,
     ResultStore, TestId, TestInfo, TestQueue, TestStatus,
 };
-use netanvil_proto::live::Phase;
 use netanvil_proto::log::Log;
+use netanvil_proto::watch::Phase;
 use netanvil_serve::{Access, Kind, Port, Service};
 use netanvil_test_servers::recording;
 use netanvil_types::{RateConfig, TestConfig};

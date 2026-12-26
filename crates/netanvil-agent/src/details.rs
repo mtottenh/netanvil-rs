@@ -18,8 +18,8 @@ use netanvil_api::observe::{keep_off, Interval, Threads};
 use netanvil_core::placement::CoreLayout;
 use netanvil_core::{ProgressUpdate, WorkersObserver, WorkersUpdate};
 use netanvil_proto::cluster::{Details, DetailsRequest};
-use netanvil_proto::live::{Needs, Thread};
 use netanvil_proto::log::Log;
+use netanvil_proto::watch::{Needs, Thread};
 use netanvil_runner::Machine;
 use netanvil_types::TestConfig;
 
@@ -265,8 +265,8 @@ mod tests {
     use netanvil_certs::testing;
     use netanvil_core::{Stretch, WorkerWindow};
     use netanvil_proto::cluster::{ReportRequest, TestRef};
-    use netanvil_proto::live::Role;
     use netanvil_proto::log::Level;
+    use netanvil_proto::watch::Role;
     use netanvil_serve::{Kind, Port};
     use netanvil_types::{NodeId, RateConfig, TestConfig};
 
@@ -346,7 +346,7 @@ mod tests {
             assert_eq!(threads.len(), 3);
             assert_eq!(threads[2].role, Role::Worker(1));
             let failed = threads[2].figures.failed.clone().unwrap();
-            failed.of(netanvil_proto::live::Kind::Dropped).per_sec
+            failed.of(netanvil_proto::watch::Kind::Dropped).per_sec
         }
     }
 

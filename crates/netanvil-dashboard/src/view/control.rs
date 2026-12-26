@@ -1,6 +1,6 @@
 //! Who decides about the rate, and what holds it back.
 
-use netanvil_proto::live::{Control, Limit, Phase, Plan, Snapshot};
+use netanvil_proto::watch::{Control, Limit, Phase, Plan, Snapshot};
 use netanvil_types::ControllerType;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;

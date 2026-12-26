@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 
-use netanvil_proto::live::{Figures, Needs, Quantiles};
+use netanvil_proto::watch::{Figures, Needs, Quantiles};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};

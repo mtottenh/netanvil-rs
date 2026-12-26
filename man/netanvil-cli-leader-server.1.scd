@@ -106,10 +106,11 @@ depends on what this says:
 
 What a test sends is only shown to operators and to the one who has submitted it. In
 place of values of headers, bodies, payloads, the code of a plugin and what a URL asks
-for after a _?_, all others see _[hidden]_. The same goes for the errors of a test with a
-plugin, which can quote its code, and for what the daemon and the agents write to their
-logs during such a test. Everybody who can see tests sees the path of a URL, so no secret
-belongs there.
+for after a _?_, all others see _[hidden]_. The same goes for the _first_errors_ of all tests
+and every error of a test with a plugin, which can quote what is sent or its code, and for
+what the daemon and the agents write to their logs about failed requests, or during a test
+with a plugin. Everybody who can see tests sees the path of a URL, so no secret belongs
+there.
 
 Everybody else is refused, also with a certificate of the same CA.
 
@@ -250,7 +251,8 @@ The daemon has a REST-style API on *--listen*:
   their threads do and what is in their logs, see *netanvil-dashboard*(7). The daemon
   has it from the beginning of its latest test until the next one begins, in memory.
   Other programs should not rely on its form, which can change with every release.
-- *GET /tests/{id}/metrics* -- the latest numbers of a running test.
+- *GET /tests/{id}/metrics* -- the latest numbers of a running test, with the names
+  that they have in the result. _window_ has those of the latest control interval.
 - *PUT /tests/{id}/hold* -- hold the rate of a running test, for example _{"rps": 500}_.
   0 pauses the load. *PUT /tests/{id}/rate* is an older name.
 - *DELETE /tests/{id}/hold* -- leave the rate to the controller again.
@@ -272,8 +274,9 @@ The daemon has a REST-style API on *--listen*:
   and answers.
 
 A request that is refused is answered with _{"ok": false, "error": "..."}_. The status
-is 400 if the path, the query or the body is wrong, 403 if the certificate is not for this, 404 if there is no
-such test, and 409 if it is not running or sends no more requests.
+is 400 if the path, the query or the body is wrong, 403 if the certificate is not for
+this, 404 if there is no such test, and 409 if it is not running or sends no more
+requests.
 
 # FIELDS OF A TEST
 

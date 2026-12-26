@@ -178,7 +178,7 @@ them are but *POST /stop*. In addition, there are:
   _Completed_ or _Failed_.
 - *POST /test/start* -- start a test. The body is described in
   *netanvil-cli-leader-server*(1). The answer comes when the test runs.
-- *GET /test/result* -- the result of the last test.
+- *GET /test/result* -- the result of the last test, as in *RESULTS* of *netanvil-cli*(1).
 - *GET /docs* -- a page for the browser about all endpoints, with the fields of most
   bodies and answers.
 - *POST /cluster/prepare*, *POST /cluster/start*, *POST /cluster/rate*,

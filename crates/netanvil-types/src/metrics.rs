@@ -4,6 +4,7 @@ use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize};
 
 use crate::counts::{Counts, HeaderCounts, SignalValues};
+use crate::failure::FirstErrors;
 
 /// Per-core metrics snapshot. Sent from worker to coordinator.
 /// Contains an HDR histogram and counters for a time window.
@@ -26,6 +27,8 @@ pub struct MetricsSnapshot {
     pub latency_overflow_count: u64,
     /// What became of the requests that completed in this window.
     pub counts: Counts,
+    /// Why requests failed in this window.
+    pub first_errors: FirstErrors<Instant>,
     /// Window start time
     pub window_start: Instant,
     /// Window end time
@@ -250,6 +253,7 @@ impl std::ops::AddAssign for PacketCounterDeltas {
 /// messages that may or may not have been answered later. If it got more
 /// replies than it can attribute, the upper one is only an estimate.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LossRange {
     /// If all messages that were given up would have been answered, and every
     /// reply was to the message it was attributed to.
@@ -459,16 +463,16 @@ pub struct SaturationInfo {
     /// longer than planned, and the request rate is below the target although
     /// this is 1.0.
     pub rate_achievement: f64,
-    /// Fraction of sampled reads where RX CPU matches worker CPU.
-    /// Only meaningful when --health-sample-rate > 0.
-    pub cpu_affinity_ratio: f64,
+    /// Fraction of sampled reads where RX CPU matches worker CPU. This and the
+    /// next three are `None` if nothing was sampled (`--health-sample-rate`).
+    pub cpu_affinity_ratio: Option<f64>,
     /// Mean TCP RTT in milliseconds from sampled TCP_INFO.
-    pub tcp_rtt_mean_ms: f64,
+    pub tcp_rtt_mean_ms: Option<f64>,
     /// Max TCP RTT in milliseconds from sampled TCP_INFO.
-    pub tcp_rtt_max_ms: f64,
+    pub tcp_rtt_max_ms: Option<f64>,
     /// Fraction of the segments sent on the observed connections that were
     /// retransmissions.
-    pub tcp_retransmit_ratio: f64,
+    pub tcp_retransmit_ratio: Option<f64>,
     /// Overall assessment.
     pub assessment: SaturationAssessment,
     /// Requests declined by the per-core in-flight limit this window.

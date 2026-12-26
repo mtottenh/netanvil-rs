@@ -8,8 +8,8 @@ use made_up::MadeUp;
 use netanvil_dashboard::app::{matches, Item, Question, Resume, Screen};
 use netanvil_dashboard::model::Place;
 use netanvil_dashboard::{Action, App, Command, Key};
-use netanvil_proto::live::{About, Kind, Phase, Role};
 use netanvil_proto::log::{Level, Line};
+use netanvil_proto::watch::{About, Kind, Phase, Role};
 
 fn app(which: &str) -> App {
     MadeUp::at_its_point(which).1

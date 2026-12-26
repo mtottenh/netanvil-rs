@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 use made_up::MadeUp;
 use netanvil_dashboard::model::{Model, Place};
 use netanvil_dashboard::App;
-use netanvil_proto::live::{
+use netanvil_proto::log::{Level, Line};
+use netanvil_proto::watch::{
     About, Cause, Failed, Figures, Kind, Needs, Node, Phase, Role, Signals, Snapshot, State, Thread,
 };
-use netanvil_proto::log::{Level, Line};
 use netanvil_types::{ClientSignal, ServerSignal};
 
 fn noticed(app: &App) -> Vec<String> {

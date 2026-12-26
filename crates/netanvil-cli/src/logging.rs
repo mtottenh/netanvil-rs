@@ -3,8 +3,8 @@
 use std::io::{self, IsTerminal};
 use std::sync::Arc;
 
-use netanvil_proto::live::Role;
 use netanvil_proto::log::{Level, Log};
+use netanvil_proto::watch::Role;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Metadata, Subscriber};
 use tracing_subscriber::fmt::format::{DefaultFields, FormatFields, Writer};
@@ -267,8 +267,12 @@ mod tests {
         let mut found = Vec::new();
         for name in ["agent", "api", "distributed", "login"] {
             let sources = format!("{}/../netanvil-{name}/src", env!("CARGO_MANIFEST_DIR"));
-            for file in std::fs::read_dir(sources).unwrap() {
-                let file = file.unwrap().path();
+            let mut left = vec![std::path::PathBuf::from(sources)];
+            while let Some(file) = left.pop() {
+                if file.is_dir() {
+                    left.extend(std::fs::read_dir(file).unwrap().map(|f| f.unwrap().path()));
+                    continue;
+                }
                 let code = std::fs::read_to_string(&file).unwrap();
                 let module = file.file_stem().unwrap().to_string_lossy().into_owned();
                 // A macro ends at the first semicolon.

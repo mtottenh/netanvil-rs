@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 use base64::prelude::{Engine, BASE64_STANDARD as BASE64};
 use hdrhistogram::Histogram;
 use netanvil_types::config::ResponseSignalConfig;
+use netanvil_types::text::printable;
 use netanvil_types::{
-    ConnectionWaits, Counts, ExecutionResult, GenerateError, HeaderCounts, MetricsCollector,
-    MetricsSnapshot, NoopPacketSource, Outcome, PacketCounterSource, SignalValues, TimingBreakdown,
+    ConnectionWaits, Counts, ExecutionResult, FailureKind, FirstErrors, GenerateError,
+    HeaderCounts, MetricsCollector, MetricsSnapshot, NoopPacketSource, Outcome,
+    PacketCounterSource, SignalValues, TimingBreakdown,
 };
 
 use crate::histogram::{new_latency_histogram, new_size_histogram, MAX_LATENCY_NS};
@@ -56,6 +58,7 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
     /// Response times beyond the histogram range in this window.
     latency_overflow_count: Cell<u64>,
     counts: Cell<Counts>,
+    first_errors: RefCell<FirstErrors<Instant>>,
     window_start: Cell<Instant>,
     /// HTTP status codes >= this threshold count as errors.
     /// 0 means only transport errors count (error field set).
@@ -133,6 +136,7 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
             spares: RefCell::new(vec![WindowHistograms::new()]),
             latency_overflow_count: Cell::new(0),
             counts: Cell::default(),
+            first_errors: RefCell::default(),
             window_start: Cell::new(Instant::now()),
             error_threshold,
             handout_lead_sum_ns: Cell::new(0),
@@ -255,6 +259,21 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
         window.service_time.saturating_record(service_ns.max(1));
     }
 
+    /// Keep the message if it is the first of its kind in this window.
+    fn note_error(&self, kind: FailureKind, result: &ExecutionResult) {
+        let mut first = self.first_errors.borrow_mut();
+        if !first.lacks(kind) {
+            return;
+        }
+        let message = match (&result.error, result.status) {
+            (Some(error), _) => error.to_string(),
+            (None, Some(status)) => format!("answered with status {status}"),
+            // Neither: it would have been a success.
+            (None, None) => return,
+        };
+        first.add(kind, result.dispatch_time + result.timing.total, &message);
+    }
+
     fn count_header_values(&self, headers: &[(String, String)]) {
         let mut counts = self.header_counts.borrow_mut();
         let mut known = self.known_header_values.borrow_mut();
@@ -348,6 +367,10 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             }
         });
 
+        if let Some(kind) = FailureKind::of(outcome) {
+            self.note_error(kind, result);
+        }
+
         // How long a failure takes says nothing about how fast the target
         // answers. A refused connection takes microseconds, a timeout as long
         // as the client is willing to wait.
@@ -376,11 +399,16 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
 
     fn record_generator_error(&self, error: &GenerateError) {
         self.update_counts(|counts| counts.generator_errors += 1);
+        let mut first = self.first_errors.borrow_mut();
+        if first.lacks(FailureKind::GeneratorError) {
+            first.add(FailureKind::GeneratorError, Instant::now(), &error.0);
+        }
         let total = self.generator_errors_total.get() + 1;
         self.generator_errors_total.set(total);
         // A broken generator tends to fail on every request, so log at
         // exponentially growing intervals.
         if total.is_power_of_two() {
+            let error = printable(&error.0);
             tracing::error!(%error, total, "generate() failed; no request was sent");
         }
     }
@@ -425,6 +453,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             service_time_histogram: window.service_time,
             latency_overflow_count: self.latency_overflow_count.take(),
             counts: self.counts.take(),
+            first_errors: self.first_errors.take(),
             window_start: self.window_start.get(),
             window_end: now,
             handout_lead_sum_ns: self.handout_lead_sum_ns.get(),
@@ -578,6 +607,42 @@ mod tests {
         let broken = ExecutionError::Protocol("not a response".into());
         collector.record(&make_result(Duration::from_millis(10), Some(broken)));
         assert!(collector.snapshot().latency_histogram.is_empty());
+    }
+
+    #[test]
+    fn the_first_message_of_each_kind_of_error_is_kept() {
+        let collector = HdrMetricsCollector::new(400, vec![], false);
+        let refused = |n| Some(ExecutionError::Connect(format!("refused {n}")));
+        for error in [None, refused(1), refused(2)] {
+            collector.record(&make_result(Duration::from_millis(1), error));
+        }
+        let rejected = ExecutionResult {
+            status: Some(503),
+            ..make_result(Duration::from_millis(1), None)
+        };
+        collector.record(&rejected);
+        collector.record_generator_error(&GenerateError("no data".into()));
+        let shown = |snapshot: &MetricsSnapshot| -> Vec<_> {
+            let all = snapshot.first_errors.list().into_iter();
+            all.map(|e| (e.outcome, e.message)).collect()
+        };
+        let first = collector.snapshot();
+        let connect = ExecutionError::Connect("refused 1".into()).to_string();
+        let expected = [
+            (FailureKind::Rejected, "answered with status 503".into()),
+            (FailureKind::NotConnected, connect),
+            (FailureKind::GeneratorError, "no data".into()),
+        ];
+        assert_eq!(shown(&first), expected);
+        // Of the whole test, only the first window counts.
+        collector.record(&make_result(Duration::from_millis(1), refused(3)));
+        let second = collector.snapshot();
+        assert_eq!(second.first_errors.list().len(), 1);
+        for order in [[&first, &second], [&second, &first]] {
+            let mut all = crate::AggregateMetrics::new();
+            order.into_iter().for_each(|snapshot| all.merge(snapshot));
+            assert_eq!(all.first_errors().list(), first.first_errors.list());
+        }
     }
 
     #[test]

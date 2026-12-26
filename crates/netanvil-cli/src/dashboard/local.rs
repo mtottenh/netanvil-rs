@@ -11,11 +11,11 @@ use netanvil_api::observe::{keep_off, Interval, Threads};
 use netanvil_core::{ProgressUpdate, WorkerCommand, WorkersObserver, WorkersUpdate};
 use netanvil_dashboard::model::THIS_MACHINE;
 use netanvil_dashboard::{App, Command, CtrlC, Source};
-use netanvil_proto::live::{
+use netanvil_proto::log::Log;
+use netanvil_proto::watch::{
     About, Control, Figures, InFlight, Measured, Needs, Node, Phase, Role, Signals, Snapshot,
     State, Thread,
 };
-use netanvil_proto::log::Log;
 use netanvil_runner::{Hooks, Machine};
 use netanvil_types::target::Targets;
 use netanvil_types::{
@@ -433,8 +433,8 @@ impl Snapshots {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netanvil_proto::live::Kind;
     use netanvil_proto::log::Level;
+    use netanvil_proto::watch::Kind;
     use netanvil_test_servers::recording;
     use netanvil_types::{ConnectionUse, RateConfig};
     use std::sync::atomic::AtomicBool;

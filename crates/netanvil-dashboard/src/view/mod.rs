@@ -14,8 +14,8 @@ mod thread;
 
 use std::cell::Cell;
 
-use netanvil_proto::live::{Phase, Secs, Snapshot};
 use netanvil_proto::log::Level;
+use netanvil_proto::watch::{Phase, Secs, Snapshot};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};

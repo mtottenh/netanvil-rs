@@ -1,6 +1,6 @@
 //! What failed, since when, and who sees it: all agents, or only some.
 
-use netanvil_proto::live::{Kind, Node, Phase};
+use netanvil_proto::watch::{Kind, Node, Phase};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;

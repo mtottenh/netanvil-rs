@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use netanvil_api::{ControlServer, SharedState, TestSide};
 use netanvil_core::{GenericTestBuilder, HealthCounters, WorkerCommand};
 use netanvil_http::HttpExecutor;
-use netanvil_types::{HoldCommand, RateConfig, RequestExecutor, TestConfig};
+use netanvil_types::{HoldCommand, RateConfig, RequestExecutor, TestConfig, HIDDEN};
 
 // ---------------------------------------------------------------------------
 // Test HTTP server (target for load test)
@@ -42,15 +42,19 @@ fn start_target_server() -> SocketAddr {
 
 /// A connection of an operator.
 fn connect(addr: &str, patience: Duration) -> impl Read + Write {
-    testing::connect(
-        addr,
-        &*testing::client(Kind::Operator, Kind::Server),
-        patience,
-    )
+    connect_as(Kind::Operator, addr, patience)
+}
+
+fn connect_as(kind: Kind, addr: &str, patience: Duration) -> impl Read + Write {
+    testing::connect(addr, &*testing::client(kind, Kind::Server), patience)
 }
 
 fn http_get(addr: &str, path: &str) -> (u16, String) {
-    let mut stream = connect(addr, Duration::from_secs(5));
+    http_get_as(Kind::Operator, addr, path)
+}
+
+fn http_get_as(kind: Kind, addr: &str, path: &str) -> (u16, String) {
+    let mut stream = connect_as(kind, addr, Duration::from_secs(5));
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
@@ -202,9 +206,9 @@ fn get_metrics_returns_latency_data() {
         assert_eq!(status, 200);
 
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert!(json["current_rps"].as_f64().is_some());
+        assert!(json["window"]["request_rate_rps"].as_f64().is_some());
         assert!(json["total_requests"].as_u64().is_some());
-        assert!(json["latency_p99_ms"].as_f64().is_some());
+        assert!(json["window"]["latency_p99_ms"].as_f64().is_some());
     });
 }
 
@@ -288,6 +292,39 @@ fn request(addr: &str, method: &str, path: &str, body: &str) -> (u16, serde_json
     stream.read_to_string(&mut response).unwrap();
     let (status, body) = parse_http_response(&response);
     (status, serde_json::from_str(&body).unwrap())
+}
+
+/// They can tell what the target answers, and quote a plugin.
+#[test]
+fn messages_of_errors_are_only_for_those_who_may_change_the_test() {
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = nobody.local_addr().unwrap();
+    drop(nobody);
+    with_api_test(target, Duration::from_secs(5), 50.0, move |api| {
+        for (kind, sees_them) in [
+            (Kind::Metrics, false),
+            (Kind::Viewer, false),
+            (Kind::Operator, true),
+        ] {
+            let mut said = String::new();
+            for route in netanvil_api::route_list() {
+                if route.method == "GET" {
+                    said += &http_get_as(kind, api, &route.path).1;
+                }
+            }
+            assert_eq!(
+                said.contains("onnection refused"),
+                sees_them,
+                "{kind}: {said}"
+            );
+            assert_eq!(said.contains(HIDDEN), !sees_them, "{kind}: {said}");
+            // That there are some can be known.
+            assert!(
+                said.contains(r#""outcome":"not_connected""#),
+                "{kind}: {said}"
+            );
+        }
+    });
 }
 
 /// A server whose test is played by whoever holds the other side.

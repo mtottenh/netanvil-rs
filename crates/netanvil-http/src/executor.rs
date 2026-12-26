@@ -145,7 +145,8 @@ impl HttpExecutor {
     }
 
     fn parse(&self, url: &str) -> Result<Target, ExecutionError> {
-        let invalid = |why: String| error::invalid_request(format!("URL '{url}': {why}"));
+        // Not the URL itself, which can contain a token.
+        let invalid = |why: String| error::invalid_request(format!("invalid URL: {why}"));
         let absolute = match url.parse::<Uri>() {
             // `Uri` lets other characters pass, but they must be encoded.
             Ok(uri) if url.is_ascii() => uri,
@@ -517,7 +518,7 @@ fn address(request: &mut HttpRequest, target: &Target, is_h2: bool) -> Result<()
 fn with_authority(uri: &Uri, host: &HeaderValue) -> Result<Uri, ExecutionError> {
     let mut parts = uri.clone().into_parts();
     let authority = Authority::try_from(host.as_bytes())
-        .map_err(|e| error::invalid_request(format!("Host header {host:?}: {e}")))?;
+        .map_err(|e| error::invalid_request(format!("Host header: {e}")))?;
     parts.authority = Some(authority);
     Uri::from_parts(parts).map_err(|e| error::invalid_request(e.to_string()))
 }

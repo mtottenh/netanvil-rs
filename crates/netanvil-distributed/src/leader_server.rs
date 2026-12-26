@@ -9,17 +9,15 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::http::header;
 use axum::response::IntoResponse;
-use netanvil_serve::{
-    route, unix_seconds, ClientTls, Kind, OwnCertificate, Permission, Routes, Service,
-};
+use netanvil_proto::{prometheus, LiveView};
+use netanvil_serve::{route, ClientTls, Kind, OwnCertificate, Permission, Routes, Service};
 
 use crate::agents::AgentStatus;
-use crate::coordinator::{DistributedProgressUpdate, NodeProgress};
 
 /// Shared state updated by the coordinator's progress callback.
 #[derive(Clone)]
 pub struct LeaderMetricsState {
-    inner: Arc<Mutex<Option<DistributedProgressUpdate>>>,
+    inner: Arc<Mutex<Option<LiveView>>>,
     agents: Arc<Mutex<Vec<AgentStatus>>>,
     /// With which the leader is a client of the agents.
     tls: Arc<dyn ClientTls>,
@@ -56,38 +54,29 @@ impl LeaderMetricsState {
     }
 
     /// Called from the coordinator's on_progress callback each tick.
-    pub fn update(&self, progress: &DistributedProgressUpdate) {
+    pub fn update(&self, progress: &LiveView) {
         *self.inner.lock().unwrap() = Some(progress.clone());
     }
 
     /// No test runs any more. The counters stay until the next one starts, but
     /// nothing has a rate or a latency.
     pub fn test_ended(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(last) = &mut *inner else { return };
-        last.window = Default::default();
-        last.target_rps = 0.0;
-        last.active_nodes = 0;
-        last.controller_state.clear();
-        for node in &mut last.per_node {
-            node.active = false;
-            node.current_rps = 0.0;
-            node.target_rps = 0.0;
-            node.latency_p99_ns = None;
+        if let Some(last) = &mut *self.inner.lock().unwrap() {
+            last.end();
         }
     }
 
-    pub fn snapshot(&self) -> Option<DistributedProgressUpdate> {
+    pub fn snapshot(&self) -> Option<LiveView> {
         self.inner.lock().unwrap().clone()
     }
 
     /// In the text format of Prometheus.
     fn exposition(&self) -> String {
-        let test = match self.snapshot() {
-            Some(p) => format_prometheus(&p),
-            None => "# No metrics available yet\n".to_string(),
-        };
-        test + &format_agents(&self.agents.lock().unwrap())
+        let test = prometheus::write(self.inner.lock().unwrap().as_ref(), Some("leader"));
+        let agents = self.agents.lock().unwrap();
+        // It has only a name of its own if it has answered.
+        let known = agents.iter().filter(|agent| agent.last_seen.is_some());
+        test + &*prometheus::write_uses(known.map(|agent| (&*agent.id.0, agent.unknown_uses)))
     }
 }
 
@@ -129,312 +118,43 @@ pub(crate) async fn get_metrics_prometheus(
     State(state): State<LeaderMetricsState>,
     own: OwnCertificate,
 ) -> impl IntoResponse {
-    let body = state.exposition() + &own.exposition(&[(Kind::Leader, state.tls.until())]);
-    (
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
-        body,
-    )
-}
-
-/// Format aggregated distributed metrics as Prometheus text exposition.
-fn format_prometheus(p: &DistributedProgressUpdate) -> String {
-    let mut out = String::with_capacity(4096);
-    let c = &p.counts;
-    let w = &p.window;
-    let secs = |ns: Option<u64>| ns.map(|ns| format!("{:.6}", ns as f64 / 1e9));
-
-    for (name, help, value) in [
-        (
-            "requests",
-            "Total requests sent across all agents.",
-            c.requests,
-        ),
-        ("errors", "Total errors across all agents.", c.errors),
-        (
-            "timeouts",
-            "Requests that timed out. Part of the errors.",
-            c.timeouts,
-        ),
-        (
-            "generator_errors",
-            "Requests never sent because the generator failed.",
-            c.generator_errors,
-        ),
-        (
-            "in_flight_drops",
-            "Requests not sent because too many were outstanding.",
-            c.in_flight_drops,
-        ),
-    ] {
-        let name = format!("netanvil_{name}_total");
-        family(
-            &mut out,
-            &name,
-            "counter",
-            help,
-            [("leader", Some(value.to_string()))],
-        );
-    }
-
-    for (name, help, value) in [
-        (
-            "request_rate",
-            "Current aggregate requests per second.",
-            Some(format!("{:.1}", w.request_rate)),
-        ),
-        (
-            "target_rps",
-            "Target requests per second (total).",
-            Some(format!("{:.1}", p.target_rps)),
-        ),
-        (
-            "error_rate",
-            "Aggregate error rate (0-1).",
-            c.error_rate().map(|rate| format!("{rate:.6}")),
-        ),
-        (
-            "elapsed_seconds",
-            "Test elapsed time.",
-            Some(format!("{:.1}", p.elapsed.as_secs_f64())),
-        ),
-        (
-            "active_nodes",
-            "Number of active agent nodes.",
-            Some(p.active_nodes.to_string()),
-        ),
-        // Missing when nothing completed in the latest window.
-        (
-            "latency_p50_seconds",
-            "50th percentile latency of all agents together.",
-            secs(w.latency_p50_ns),
-        ),
-        (
-            "latency_p90_seconds",
-            "90th percentile latency of all agents together.",
-            secs(w.latency_p90_ns),
-        ),
-        (
-            "latency_p99_seconds",
-            "99th percentile latency of all agents together.",
-            secs(w.latency_p99_ns),
-        ),
-        (
-            "service_time_p50_seconds",
-            "50th percentile latency without the wait inside the client.",
-            secs(w.service_time_p50_ns),
-        ),
-        (
-            "service_time_p90_seconds",
-            "90th percentile latency without the wait inside the client.",
-            secs(w.service_time_p90_ns),
-        ),
-        (
-            "service_time_p99_seconds",
-            "99th percentile latency without the wait inside the client.",
-            secs(w.service_time_p99_ns),
-        ),
-    ] {
-        family(
-            &mut out,
-            &format!("netanvil_{name}"),
-            "gauge",
-            help,
-            [("leader", value)],
-        );
-    }
-
-    let nodes = |value: fn(&NodeProgress) -> Option<String>| {
-        p.per_node.iter().map(move |n| (n.id.0.as_str(), value(n)))
-    };
-    family(
-        &mut out,
-        "netanvil_node_requests_total",
-        "counter",
-        "Total requests per agent node.",
-        nodes(|n| Some(n.counts.requests.to_string())),
-    );
-    family(
-        &mut out,
-        "netanvil_node_request_rate",
-        "gauge",
-        "Current RPS per agent node.",
-        nodes(|n| Some(format!("{:.1}", n.current_rps))),
-    );
-    family(
-        &mut out,
-        "netanvil_node_active",
-        "gauge",
-        "Whether the agent node is generating load (0 or 1).",
-        nodes(|n| Some(u8::from(n.active).to_string())),
-    );
-    family(
-        &mut out,
-        "netanvil_node_latency_p99_seconds",
-        "gauge",
-        "p99 latency per agent node.",
-        nodes(|n| Some(format!("{:.6}", n.latency_p99_ns? as f64 / 1e9))),
-    );
-    family(
-        &mut out,
-        "netanvil_node_certificate_end_timestamp_seconds",
-        "gauge",
-        "When the certificate of each agent node ends.",
-        nodes(|n| Some(unix_seconds(n.certificate_until?).to_string())),
-    );
-
-    // Controller-specific gauges (e.g., ramp ceiling state)
-    for (name, value) in &p.controller_state {
-        out.push_str(&format!("# TYPE {name} gauge\n{name} {value}\n"));
-    }
-    out
-}
-
-/// What is known about the agents whether there is a test or not.
-fn format_agents(agents: &[AgentStatus]) -> String {
-    let mut out = String::new();
-    let uses = agents
-        .iter()
-        // It has only a name of its own if it has answered.
-        .filter(|agent| agent.last_seen.is_some())
-        .map(|agent| (agent.id.0.as_str(), Some(agent.unknown_uses.to_string())));
-    family(
-        &mut out,
-        "netanvil_node_unknown_uses_total",
-        "counter",
-        "How often somebody else has used the agent node in the name of this leader.",
-        uses,
-    );
-    out
-}
-
-/// Append a metric with one sample per node that has a value.
-fn family<'a>(
-    out: &mut String,
-    name: &str,
-    kind: &str,
-    help: &str,
-    samples: impl IntoIterator<Item = (&'a str, Option<String>)>,
-) {
-    out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
-    for (node, value) in samples {
-        if let Some(value) = value {
-            out.push_str(&format!("{name}{{node_id=\"{node}\"}} {value}\n"));
-        }
-    }
+    let body = state.exposition() + &*own.exposition(&[(Kind::Leader, state.tls.until())]);
+    ([(header::CONTENT_TYPE, prometheus::CONTENT_TYPE)], body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netanvil_certs::testing;
-    use netanvil_proto::cluster::Counts;
-    use netanvil_types::{MetricsSummary, NodeId};
     use std::time::UNIX_EPOCH;
 
-    fn node(id: &str, requests: u64, active: bool) -> NodeProgress {
-        NodeProgress {
-            id: NodeId(id.into()),
-            certificate_until: active.then(|| UNIX_EPOCH + Duration::from_secs(2_000_000_000)),
-            active,
-            counts: Counts {
-                requests,
-                ..Default::default()
-            },
-            current_rps: 450.0,
-            target_rps: 500.0,
-            latency_p99_ns: active.then_some(45_000_000),
-        }
-    }
+    use netanvil_certs::testing;
+    use netanvil_proto::live::Window;
+    use netanvil_types::NodeId;
 
-    fn make_progress() -> DistributedProgressUpdate {
-        DistributedProgressUpdate {
-            elapsed: Duration::from_secs(5),
-            remaining: Duration::from_secs(25),
-            target_rps: 1000.0,
-            counts: Counts {
-                requests: 5000,
-                errors: 10,
-                timeouts: 3,
-                ..Default::default()
-            },
-            active_nodes: 1,
-            window: MetricsSummary {
-                request_rate: 930.0,
-                latency_p50_ns: Some(5_000_000),
-                latency_p99_ns: Some(47_000_000),
-                service_time_p99_ns: Some(40_000_000),
-                ..Default::default()
-            },
-            per_node: vec![node("agent-1", 2400, true), node("agent-2", 2600, false)],
-            controller_state: vec![("netanvil_ceiling", 7.0)],
-        }
+    fn state() -> LeaderMetricsState {
+        LeaderMetricsState::new(testing::client(Kind::Leader, Kind::Agent))
     }
 
     #[test]
-    fn prometheus_has_the_values_of_the_cluster() {
-        let body = format_prometheus(&make_progress());
-        for line in [
-            "netanvil_requests_total{node_id=\"leader\"} 5000",
-            "netanvil_errors_total{node_id=\"leader\"} 10",
-            "netanvil_timeouts_total{node_id=\"leader\"} 3",
-            "netanvil_target_rps{node_id=\"leader\"} 1000.0",
-            "netanvil_active_nodes{node_id=\"leader\"} 1",
-            "netanvil_request_rate{node_id=\"leader\"} 930.0",
-            "netanvil_latency_p99_seconds{node_id=\"leader\"} 0.047000",
-            "netanvil_latency_p50_seconds{node_id=\"leader\"} 0.005000",
-            "netanvil_service_time_p99_seconds{node_id=\"leader\"} 0.040000",
-            "netanvil_ceiling 7",
-        ] {
-            assert!(body.lines().any(|l| l == line), "{line} not in {body}");
-        }
-        assert!(!body.contains("netanvil_latency_p90_seconds{"), "unknown");
-    }
-
-    #[test]
-    fn after_a_test_only_the_counters_remain() {
-        let state = LeaderMetricsState::new(testing::client(Kind::Leader, Kind::Agent));
+    fn after_a_test_its_counters_remain() {
+        let state = state();
         state.test_ended();
         assert!(state.snapshot().is_none());
-        state.update(&make_progress());
+        let mut view = LiveView {
+            window: Some(Window::default()),
+            ..Default::default()
+        };
+        view.totals.total_requests = 5000;
+        state.update(&view);
+        assert_eq!(state.snapshot(), Some(view));
         state.test_ended();
-        let body = format_prometheus(&state.snapshot().unwrap());
-        for line in [
-            "netanvil_requests_total{node_id=\"leader\"} 5000",
-            "netanvil_node_requests_total{node_id=\"agent-1\"} 2400",
-            "netanvil_request_rate{node_id=\"leader\"} 0.0",
-            "netanvil_target_rps{node_id=\"leader\"} 0.0",
-            "netanvil_active_nodes{node_id=\"leader\"} 0",
-            "netanvil_node_request_rate{node_id=\"agent-1\"} 0.0",
-            "netanvil_node_active{node_id=\"agent-1\"} 0",
-            "netanvil_node_certificate_end_timestamp_seconds{node_id=\"agent-1\"} 2000000000",
-        ] {
-            assert!(body.lines().any(|l| l == line), "{line} not in {body}");
-        }
-        assert!(!body.contains("latency_p99_seconds{"), "{body}");
-        assert!(!body.contains("netanvil_ceiling"), "{body}");
-    }
-
-    #[test]
-    fn prometheus_has_the_values_of_each_node() {
-        let body = format_prometheus(&make_progress());
-        for line in [
-            "netanvil_node_requests_total{node_id=\"agent-1\"} 2400",
-            "netanvil_node_requests_total{node_id=\"agent-2\"} 2600",
-            "netanvil_node_request_rate{node_id=\"agent-1\"} 450.0",
-            "netanvil_node_active{node_id=\"agent-2\"} 0",
-            "netanvil_node_latency_p99_seconds{node_id=\"agent-1\"} 0.045000",
-        ] {
-            assert!(body.lines().any(|l| l == line), "{line} not in {body}");
-        }
-        assert!(!body.contains("seconds{node_id=\"agent-2\"}"), "lost");
+        let last = state.snapshot().unwrap();
+        assert_eq!((last.totals.total_requests, last.window), (5000, None));
     }
 
     #[test]
     fn prometheus_learns_who_else_uses_an_agent() {
-        let state = LeaderMetricsState::new(testing::client(Kind::Leader, Kind::Agent));
+        let state = state();
         let known = AgentStatus {
             id: NodeId("agent-1".into()),
             last_seen: Some(UNIX_EPOCH),
@@ -447,15 +167,5 @@ mod tests {
         assert!(body.lines().any(|l| l == line), "{body}");
         // It has not said its name yet.
         assert!(!body.contains("b:1"), "{body}");
-    }
-
-    #[test]
-    fn test_leader_metrics_state_update_and_snapshot() {
-        let state = LeaderMetricsState::new(testing::client(Kind::Leader, Kind::Agent));
-        assert!(state.snapshot().is_none());
-        state.update(&make_progress());
-        let snap = state.snapshot().unwrap();
-        assert_eq!(snap.counts.requests, 5000);
-        assert_eq!(snap.active_nodes, 1);
     }
 }

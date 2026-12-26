@@ -6,8 +6,8 @@ use std::cmp::Reverse;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use netanvil_proto::live::{About, Figures, Kind, Phase, Role, Secs, Snapshot};
 use netanvil_proto::log::Level;
+use netanvil_proto::watch::{About, Figures, Kind, Phase, Role, Secs, Snapshot};
 use netanvil_types::text::printable;
 use netanvil_types::{check_rps, BeforePause, ControllerType};
 

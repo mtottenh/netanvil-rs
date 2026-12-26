@@ -1,7 +1,7 @@
 //! What the view knows about a test: its latest snapshot, those before, what is wrong
 //! in each of them, and the log.
 //!
-//! The types of a snapshot are those of [`netanvil_proto::live`], for a test on this
+//! The types of a snapshot are those of [`netanvil_proto::watch`], for a test on this
 //! machine, one on many agents, and one that is watched from elsewhere.
 
 use std::cmp::Ordering;
@@ -9,10 +9,10 @@ use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use netanvil_proto::history::History;
-use netanvil_proto::live::{
+use netanvil_proto::log::{Level, Line};
+use netanvil_proto::watch::{
     About, Control, Figures, Node, Phase, Role, Secs, Snapshot, State, Thread,
 };
-use netanvil_proto::log::{Level, Line};
 use netanvil_types::text::printable;
 
 use crate::findings::{self, waits_for_connections, Problem, Word};

@@ -1,7 +1,7 @@
 //! One thread: what is wrong with it, how it spends its time, who else uses its CPU,
 //! and how it differs from the others that do the same.
 
-use netanvil_proto::live::{Figures, Needs, Node, Others, Role, State, Thread};
+use netanvil_proto::watch::{Figures, Needs, Node, Others, Role, State, Thread};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;

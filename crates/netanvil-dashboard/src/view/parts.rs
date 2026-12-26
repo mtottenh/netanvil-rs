@@ -1,6 +1,6 @@
 //! Pieces that several screens are made of.
 
-use netanvil_proto::live::{Node, Thread, Time};
+use netanvil_proto::watch::{Node, Thread, Time};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -343,7 +343,7 @@ pub fn map(look: Look, node: &Node, width: usize) -> Line<'static> {
         });
         let mut busy: Vec<_> = busy.collect();
         for thread in workers(node) {
-            if let netanvil_proto::live::Role::Worker(number) = thread.role {
+            if let netanvil_proto::watch::Role::Worker(number) = thread.role {
                 if let Some(cell) = busy.get_mut(usize::from(number)) {
                     *cell = of_thread(thread);
                 }

@@ -1,6 +1,6 @@
 //! Questions before something changes, and the help.
 
-use netanvil_proto::live::Phase;
+use netanvil_proto::watch::Phase;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;

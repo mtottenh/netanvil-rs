@@ -13,12 +13,12 @@ path = "src/main.rs"
 [dependencies]
 netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
+netanvil-proto = { workspace = true }
 netanvil-api = { workspace = true }
 netanvil-dashboard = { workspace = true }
 netanvil-serve = { workspace = true }
 netanvil-certs = { workspace = true }
 netanvil-distributed = { workspace = true }
-netanvil-proto = { workspace = true }
 netanvil-runner = { workspace = true }
 netanvil-agent = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use netanvil_proto::live::About;
+use netanvil_proto::watch::About;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 

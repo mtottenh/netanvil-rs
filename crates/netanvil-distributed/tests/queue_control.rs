@@ -78,7 +78,6 @@ impl World {
                 measured: client.counts,
                 histograms: client.histograms.clone(),
                 target_rps: client.rate,
-                current_rps: client.rate,
                 in_flight: client.in_flight as u64,
                 ..Default::default()
             });
@@ -209,8 +208,11 @@ impl NodeClient for Cluster {
             error: None,
             result: Some(NodeResult {
                 duration_secs: world.duration,
-                counts: client.counts,
-                histograms: client.histograms.clone(),
+                tally: Tally {
+                    counts: client.counts,
+                    histograms: client.histograms.clone(),
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
         })

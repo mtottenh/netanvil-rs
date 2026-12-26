@@ -26,6 +26,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use netanvil_types::target::Targets;
+use netanvil_types::text::printable;
 use netanvil_types::{
     ClientError, Counts, EventRecorder, ExecutionResult, MetricsCollector, MetricsSnapshot,
     RequestContext, RequestExecutor, RequestGenerator, RequestTransformer, TimingBreakdown,
@@ -785,8 +786,8 @@ fn panicked_result(context: &RequestContext, payload: &(dyn Any + Send)) -> Exec
     let message = panic_message(payload);
     tracing::error!(
         request_id = context.request_id,
-        message,
-        "request task panicked"
+        "request task panicked: {}",
+        printable(message)
     );
     ExecutionResult {
         request_id: context.request_id,

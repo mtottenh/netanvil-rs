@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use hdrhistogram::Histogram;
 use netanvil_types::counts::merge_header_counts;
 use netanvil_types::{
-    ConnectionWaits, Counts, HeaderCounts, MetricsSnapshot, MetricsSummary, PacketCounterDeltas,
-    SignalValues,
+    ConnectionWaits, Counts, FirstErrors, HeaderCounts, MetricsSnapshot, MetricsSummary,
+    PacketCounterDeltas, SignalValues,
 };
 
 use crate::histogram::{merge_saturating, new_size_histogram, reset, LatencyHistograms};
@@ -20,6 +20,7 @@ pub struct AggregateMetrics {
     histograms: LatencyHistograms,
     size_histogram: Histogram<u64>,
     header_counts: HeaderCounts,
+    first_errors: FirstErrors<Instant>,
     response_signals: HashMap<String, SignalValues<Instant>>,
     sums: Sums,
     // Signal aggregation configs (set once, used in to_summary)
@@ -149,6 +150,7 @@ impl AggregateMetrics {
             histograms: LatencyHistograms::default(),
             size_histogram: new_size_histogram(),
             header_counts: HeaderCounts::new(),
+            first_errors: FirstErrors::default(),
             response_signals: HashMap::new(),
             sums: Sums::default(),
             signal_configs: Vec::new(),
@@ -174,6 +176,7 @@ impl AggregateMetrics {
     /// Merge a per-core snapshot into this aggregate.
     pub fn merge(&mut self, snapshot: &MetricsSnapshot) {
         self.sums.add(&Sums::of(snapshot));
+        self.first_errors.merge(&snapshot.first_errors);
         self.merge_distributions(
             &snapshot.latency_histogram,
             &snapshot.service_time_histogram,
@@ -187,6 +190,7 @@ impl AggregateMetrics {
     /// if all of it had been merged here, but takes only as long as one snapshot.
     pub fn merge_aggregate(&mut self, other: &Self) {
         self.sums.add(&other.sums);
+        self.first_errors.merge(&other.first_errors);
         self.merge_distributions(
             &other.histograms.response_time,
             &other.histograms.service_time,
@@ -224,6 +228,7 @@ impl AggregateMetrics {
         self.histograms.reset();
         reset(&mut self.size_histogram);
         self.header_counts.clear();
+        self.first_errors = FirstErrors::default();
         self.response_signals.clear();
         self.sums = Sums::default();
     }
@@ -366,6 +371,11 @@ impl AggregateMetrics {
         &self.header_counts
     }
 
+    /// Why requests failed.
+    pub fn first_errors(&self) -> &FirstErrors<Instant> {
+        &self.first_errors
+    }
+
     pub fn response_signals(&self) -> &HashMap<String, SignalValues<Instant>> {
         &self.response_signals
     }
@@ -382,41 +392,34 @@ impl AggregateMetrics {
         self.sums.cpu_affinity_unknown
     }
 
-    pub fn cpu_affinity_ratio(&self) -> f64 {
+    /// `None` if nothing was sampled, as with the next three.
+    pub fn cpu_affinity_ratio(&self) -> Option<f64> {
         let total = self.sums.cpu_affinity_hits + self.sums.cpu_affinity_misses;
-        if total > 0 {
-            self.sums.cpu_affinity_hits as f64 / total as f64
-        } else {
-            0.0
-        }
+        ratio(self.sums.cpu_affinity_hits, total)
     }
 
-    pub fn tcp_rtt_mean_us(&self) -> f64 {
-        if self.sums.tcp_rtt_count > 0 {
-            self.sums.tcp_rtt_sum_us as f64 / self.sums.tcp_rtt_count as f64
-        } else {
-            0.0
-        }
+    pub fn tcp_rtt_mean_us(&self) -> Option<f64> {
+        ratio(self.sums.tcp_rtt_sum_us, self.sums.tcp_rtt_count)
     }
 
-    pub fn tcp_rtt_max_us(&self) -> u64 {
-        self.sums.tcp_rtt_max_us
+    pub fn tcp_rtt_max_us(&self) -> Option<u64> {
+        (self.sums.tcp_rtt_count > 0).then_some(self.sums.tcp_rtt_max_us)
     }
 
-    pub fn tcp_retransmit_ratio(&self) -> f64 {
-        if self.sums.tcp_segments_sent > 0 {
-            self.sums.tcp_retransmits as f64 / self.sums.tcp_segments_sent as f64
-        } else {
-            0.0
-        }
+    pub fn tcp_retransmit_ratio(&self) -> Option<f64> {
+        ratio(self.sums.tcp_retransmits, self.sums.tcp_segments_sent)
     }
+}
+
+fn ratio(part: u64, total: u64) -> Option<f64> {
+    (total > 0).then(|| part as f64 / total as f64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::histogram::{new_latency_histogram, MAX_LATENCY_NS};
-    use netanvil_types::HeaderValues;
+    use netanvil_types::{FailureKind, HeaderValues};
 
     fn make_snapshot(latencies_ms: &[u64], errors: u64) -> MetricsSnapshot {
         let mut hist = new_latency_histogram();
@@ -435,6 +438,7 @@ mod tests {
                 bytes_received: latencies_ms.len() as u64 * 1024,
                 ..Default::default()
             },
+            first_errors: FirstErrors::default(),
             window_start: now,
             window_end: now + Duration::from_secs(1),
             handout_lead_sum_ns: 0,
@@ -473,6 +477,21 @@ mod tests {
             abandoned_requests: 0,
             warmup: false,
         }
+    }
+
+    #[test]
+    fn first_errors_of_windows_add_up_and_a_new_window_has_none() {
+        let mut snapshot = make_snapshot(&[1], 1);
+        let start = snapshot.window_start;
+        snapshot
+            .first_errors
+            .add(FailureKind::Broken, start, "reset");
+        let (mut window, mut all) = (AggregateMetrics::new(), AggregateMetrics::new());
+        window.merge(&snapshot);
+        all.merge_aggregate(&window);
+        assert_eq!(all.first_errors(), &snapshot.first_errors);
+        window.reset();
+        assert!(window.first_errors().is_empty());
     }
 
     #[test]

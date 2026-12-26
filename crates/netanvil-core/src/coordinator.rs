@@ -1,16 +1,16 @@
 use std::time::{Duration, Instant};
 
-use netanvil_metrics::AggregateMetrics;
+use netanvil_metrics::{AggregateMetrics, LatencyBuckets};
+use netanvil_types::text::printable;
 use netanvil_types::{
-    Counts, HoldCommand, MetricsSnapshot, MetricsSummary, NetAnvilError, RateController,
-    RateDecision, Result, SaturationInfo,
+    Counts, FailureKind, FirstErrors, HoldCommand, MetricsSnapshot, MetricsSummary, NetAnvilError,
+    RateController, RateDecision, Result, SaturationInfo, REQUEST_FAILED,
 };
 
 use crate::command::{TimerCommand, WorkerCommand, WorkerControl};
 use crate::control_loop::{ControlLoop, Holds, Signals};
 use crate::handle::{IoWorkerHandle, ThreadEvent};
 use crate::limits::{next_in_cadence, Limits};
-use crate::progress;
 pub use crate::progress::ProgressUpdate;
 use crate::result::TestResult;
 use crate::saturation::SaturationDetector;
@@ -56,6 +56,8 @@ pub struct Coordinator {
     tick_warmup: AggregateMetrics,
     /// What each worker has counted since the end of the warmup, for the limits.
     worker_counts: Vec<Counts>,
+    /// The kinds of errors that the log has a message of.
+    logged_errors: Vec<FailureKind>,
     /// Whether a worker has reported since the last tick.
     reported: bool,
     /// Everything since the end of the warmup, for the results.
@@ -85,6 +87,12 @@ pub struct Coordinator {
     stopped: Option<Instant>,
     /// Whether that was before the end of the load, so that some is missing.
     cut_off: bool,
+}
+
+/// Why requests have failed, with the time in seconds since `start`.
+fn first_errors(metrics: &AggregateMetrics, start: Instant) -> FirstErrors<f64> {
+    let since_start = |at: Instant| at.saturating_duration_since(start).as_secs_f64();
+    metrics.first_errors().at(since_start)
 }
 
 /// The number of dispatched requests whose outcome a snapshot reports.
@@ -132,6 +140,7 @@ impl Coordinator {
             tick_aggregate: AggregateMetrics::new(),
             tick_warmup: AggregateMetrics::new(),
             worker_counts: vec![Counts::default(); num_workers],
+            logged_errors: Vec::new(),
             reported: false,
             total_aggregate: AggregateMetrics::new(),
             reported_requests: 0,
@@ -242,7 +251,9 @@ impl Coordinator {
     pub fn run(&mut self) -> Result<TestResult> {
         let result = self.run_to_completion();
         if let Err(error) = &result {
-            tracing::error!(%error, "test failed, stopping all threads");
+            // Which can be in the words of a plugin.
+            let error = error.to_string();
+            tracing::error!(error = %printable(&error), "test failed, stopping all threads");
             abort(&self.timer_handle, &self.io_workers);
             self.threads.await_abort();
         }
@@ -330,6 +341,7 @@ impl Coordinator {
             abort(&self.timer_handle, &self.io_workers);
         }
         self.collect();
+        self.log_first_errors();
         self.total_aggregate.merge_aggregate(&self.tick_aggregate);
         let stats = &self.timer_handle.stats;
         // Threads that are stuck do not report what they abandon. After an immediate
@@ -357,6 +369,7 @@ impl Coordinator {
         result.rate_warnings = self.control.warnings();
         let held = self.holds.note(self.sending_time(stopped_at));
         result.rate_warnings.extend(held);
+        result.first_errors = first_errors(total, self.start_time);
         // A stuck thread has not reported everything.
         if result.generated_nothing() && stuck == 0 {
             return Err(NetAnvilError::Engine(format!(
@@ -545,11 +558,25 @@ impl Coordinator {
         self.total_aggregate.merge_aggregate(&self.tick_aggregate);
         self.tick_aggregate.merge_aggregate(&self.tick_warmup);
         self.tick_warmup.reset();
+        self.log_first_errors();
         let mut summary = self.tick_aggregate.to_summary();
         let reported = std::mem::take(&mut self.reported);
         summary.in_flight = reported.then(|| self.saturation.in_flight());
         self.signals.add_to(&mut summary);
         summary
+    }
+
+    /// Say why requests fail, once for each kind of error.
+    fn log_first_errors(&mut self) {
+        for error in self.tick_aggregate.first_errors().list() {
+            let kind = error.outcome;
+            // The collectors see to that, as nothing is sent.
+            if kind == FailureKind::GeneratorError || self.logged_errors.contains(&kind) {
+                continue;
+            }
+            self.logged_errors.push(kind);
+            tracing::warn!(kind = kind.name(), "{REQUEST_FAILED}{}", error.message);
+        }
     }
 
     /// Tell everybody about the window that ends `now`, and begin the next one.
@@ -589,11 +616,12 @@ impl Coordinator {
                 target_rps,
                 counts: self.total_aggregate.counts(),
                 window: summary,
-                latency_buckets: progress::latency_buckets(self.total_aggregate.histogram()),
-                latency_sum_ns: progress::latency_sum_ns(self.total_aggregate.histogram()),
+                latencies: LatencyBuckets::of(self.total_aggregate.histogram()),
+                first_errors: first_errors(&self.total_aggregate, self.start_time),
                 backpressure_drops: self.saturation.dropped(&self.timer_handle.stats),
                 saturation,
                 packets: self.total_aggregate.packet_counters(),
+                controller_state: self.control.state(),
             });
         }
     }

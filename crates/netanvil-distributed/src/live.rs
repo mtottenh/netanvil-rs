@@ -14,12 +14,14 @@ use netanvil_proto::cluster::{
     heartbeats_per_interval, Details, DetailsRequest, Load, WindowReport,
 };
 use netanvil_proto::history::History;
-use netanvil_proto::live::{
+use netanvil_proto::log::{Level, Line, Log};
+use netanvil_proto::watch::{
     latencies, rounded, About, AboutNode, Control, Figures, InFlight, Measured, Needs, Node, Phase,
     Quantiles, Role, Signals, Snapshot, State, Thread,
 };
-use netanvil_proto::log::{Level, Line, Log};
-use netanvil_types::{ControllerView, Counts, MetricsSummary, NodeId, RateConfig, TestConfig};
+use netanvil_types::{
+    ControllerView, Counts, MetricsSummary, NodeId, RateConfig, TestConfig, REQUEST_FAILED,
+};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use utoipa::IntoParams;
@@ -106,12 +108,15 @@ impl News {
     /// Hide what can say what the test sends, for somebody who may not control it.
     ///
     /// With a plugin, that is every line and every error: it can print anything, and errors
-    /// can quote its code. Without one, it is only what the lower levels of the log have,
-    /// at which libraries tell what they do. Everything else is about machines and figures.
+    /// can quote its code. Without one, it is only the messages of failed requests, and what
+    /// the lower levels of the log have, at which libraries tell what they do. Everything
+    /// else is about machines and figures.
     pub(crate) fn hide_content(&mut self, has_plugin: bool) {
         for line in &mut self.lines {
             if has_plugin || line.level > Level::Info {
                 line.text = HIDDEN.into();
+            } else if let Some(at) = line.text.find(REQUEST_FAILED) {
+                line.text.replace_range(at + REQUEST_FAILED.len().., HIDDEN);
             }
         }
         if has_plugin {
@@ -530,7 +535,7 @@ impl Test {
             let result = results.iter().find(|result| result.id.0 == node.name);
             node.figures = result.map_or(Figures::default(), |node| {
                 let result = &node.result;
-                Figures::of_result(&result.counts, result.saturation.backpressure_drops)
+                Figures::of_result(&result.tally.counts, result.saturation.backpressure_drops)
             });
         }
         let parts: Vec<_> = nodes.iter().map(|node| &node.figures).collect();
@@ -856,8 +861,9 @@ mod tests {
     use super::*;
     use crate::coordinator::NodeStatus;
     use netanvil_proto::cluster::NodeResult;
-    use netanvil_proto::live::{Cause, Kind, Time};
+    use netanvil_proto::cluster::Tally;
     use netanvil_proto::log::Level;
+    use netanvil_proto::watch::{Cause, Kind, Time};
     use netanvil_types::{ClientSignal, ConnectionUse, SaturationInfo};
 
     fn id() -> TestId {
@@ -1390,9 +1396,12 @@ mod tests {
             warnings: Vec::new(),
             target_rps: 0.0,
             result: NodeResult {
-                counts: Counts {
-                    requests: 900,
-                    rejected,
+                tally: Tally {
+                    counts: Counts {
+                        requests: 900,
+                        rejected,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
                 saturation: SaturationInfo {
@@ -1926,6 +1935,33 @@ mod tests {
             left(true),
             (vec![false; 5], vec![Some(HIDDEN.into()), None])
         );
+    }
+
+    /// They can quote what was sent.
+    #[test]
+    fn messages_of_failed_requests_are_hidden_from_others() {
+        let line = |text: String| Line {
+            number: 1,
+            age_ms: 0,
+            level: Level::Warn,
+            node: None,
+            thread: None,
+            text,
+        };
+        // As an agent writes it, and as a leader repeats it.
+        let texts = ["", "agent-1: "].map(|by| {
+            line(format!(
+                "{by}{REQUEST_FAILED}secret kind=\"rejected\"\nsecret"
+            ))
+        });
+        let mut news = News {
+            lines: texts.into(),
+            ..Default::default()
+        };
+        news.hide_content(false);
+        let left: Vec<_> = news.lines.iter().map(|line| line.text.as_str()).collect();
+        let expected = ["", "agent-1: "].map(|by| format!("{by}a request failed: {HIDDEN}"));
+        assert_eq!(left, expected);
     }
 
     #[tokio::test(start_paused = true)]

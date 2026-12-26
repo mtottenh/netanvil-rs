@@ -27,6 +27,8 @@ utoipa = { workspace = true }
 x509-parser = "0.16"
 
 [dev-dependencies]
+base64 = "0.22"
 rcgen = "0.13"
+ring = "0.17"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }

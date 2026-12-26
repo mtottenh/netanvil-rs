@@ -13,8 +13,8 @@ use netanvil_distributed::leader_api::{self, LeaderApiState};
 use netanvil_distributed::{
     Answer, LeaderMetricsState, QueueConfig, ResultStore, TestQueue, TestStatus,
 };
-use netanvil_proto::live::{Phase, State};
 use netanvil_proto::log::Log;
+use netanvil_proto::watch::{Phase, State};
 use netanvil_serve::{Access, ClientTls, Kind, Port, Service};
 use netanvil_test_servers::recording;
 

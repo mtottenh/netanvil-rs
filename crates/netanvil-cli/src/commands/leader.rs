@@ -8,8 +8,8 @@ use anyhow::{anyhow, Context};
 use netanvil_distributed::{
     LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue, TestStatus,
 };
-use netanvil_proto::live::About;
 use netanvil_proto::log::Log;
+use netanvil_proto::watch::About;
 use netanvil_serve::{Access, ClientTls, Port};
 use netanvil_types::TestConfig;
 
@@ -127,15 +127,16 @@ pub fn run(
                 let status = info.as_ref().map(|i| i.status);
 
                 if let Some(progress) = queue.get_progress(&test_id).filter(|_| !is_covered()) {
+                    let agents = progress.agents.iter().flatten();
                     let text = format!(
-                        "  [{:.1}s] {:.0} RPS target | {} requests | {} errors | {} nodes",
-                        progress.elapsed.as_secs_f64(),
+                        "  [{:.1}s] {:.0} RPS target | {} requests | {} errors | {} agents",
+                        progress.elapsed_secs,
                         progress.target_rps,
-                        progress.counts.requests,
-                        progress.counts.errors,
-                        progress.active_nodes,
+                        progress.totals.total_requests,
+                        progress.totals.total_errors,
+                        agents.filter(|agent| agent.active).count(),
                     );
-                    line.show(progress.elapsed, text);
+                    line.show(Duration::from_secs_f64(progress.elapsed_secs), text);
                 }
 
                 if status.is_some_and(|s| s.is_final()) {
@@ -196,11 +197,7 @@ pub fn run(
         let error = error.unwrap_or_else(|| anyhow!("the test ended without a result"));
         return Err(error.into());
     };
-    let verdict = result
-        .verdict
-        .clone()
-        .context("the result was not judged")?;
-    output::finish(&result, &verdict, error, output.format)
+    output::finish(result, error, output.format)
 }
 
 /// A test that can be handed to the agents.

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use netanvil_core::placement::CoreLayout;
 use netanvil_core::{is_late, Stretch, WorkerWindow, WorkersUpdate};
-use netanvil_proto::live::{
+use netanvil_proto::watch::{
     rounded, By, Cause, Delays, Failed, Figures, InFlight, Kind, Needs, Others, Role, Sibling,
     Thread, Time, User,
 };

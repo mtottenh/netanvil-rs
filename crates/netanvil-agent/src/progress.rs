@@ -122,7 +122,8 @@ impl Recorder {
             report.signals.insert(name, signal);
         }
         report.target_rps = update.target_rps;
-        report.current_rps = update.current_rps;
+        report.backpressure_drops = update.backpressure_drops;
+        report.first_errors = update.first_errors.clone();
         report.in_flight = update.saturation.in_flight_count;
         report.saturation = update.saturation.clone();
         let load = report.load.get_or_insert_default();
@@ -208,11 +209,12 @@ pub(crate) mod tests {
             target_rps: 2.0,
             counts: Counts::default(),
             window: MetricsSummary::default(),
-            latency_buckets: Vec::new(),
-            latency_sum_ns: 0.0,
+            latencies: Default::default(),
+            first_errors: Default::default(),
             backpressure_drops: 0,
             saturation: Default::default(),
             packets: Default::default(),
+            controller_state: Vec::new(),
         }
     }
 

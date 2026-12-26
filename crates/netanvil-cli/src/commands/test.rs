@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 
-use netanvil_api::{ControlServer, SharedState, TestSide};
-use netanvil_core::report::ProgressLine;
+use netanvil_api::{document, ControlServer, SharedState, TestSide};
 use netanvil_core::WorkerCommand;
 use netanvil_proto::log::Log;
 use netanvil_runner::{Hooks, Machine};
@@ -22,6 +21,7 @@ use crate::cpu_args::CpuArgs;
 use crate::dashboard::{local, View};
 use crate::output::{self, note, Failure, OutputArgs, Progress};
 use crate::parsing::format_bandwidth;
+use crate::report::ProgressLine;
 
 pub fn run(
     config: TestConfig,
@@ -94,7 +94,7 @@ pub fn run(
         if teller.as_ref().is_some_and(|teller| teller.tell(update)) {
             return;
         }
-        let line = ProgressLine::new(update);
+        let line = ProgressLine(update);
         shown.borrow_mut().show(update.elapsed, line);
     });
 
@@ -122,7 +122,7 @@ pub fn run(
         }),
         false => error,
     };
-    output::finish(&result, &verdict, error, output.format)
+    output::finish(document(&result, None, Some(verdict)), error, output.format)
 }
 
 /// What can be checked before anything is started. Also returns what the control API

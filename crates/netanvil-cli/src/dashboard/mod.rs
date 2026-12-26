@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use clap::error::{ContextKind, ErrorKind};
 use netanvil_dashboard::model::Model;
 use netanvil_dashboard::{is_gone, App, Command, CtrlC, Dashboard, Look, Setup, Source, PATIENCE};
-use netanvil_proto::live::{About, Phase};
 use netanvil_proto::log::{missing, Level, Line, Log};
+use netanvil_proto::watch::{About, Phase};
 
 use crate::commands::signals::is_ignored;
 use crate::stderr;

@@ -1,6 +1,6 @@
 //! The agents of a test, or the threads of an agent.
 
-use netanvil_proto::live::{Node, Phase, Role, Snapshot, State, Thread};
+use netanvil_proto::watch::{Node, Phase, Role, Snapshot, State, Thread};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;

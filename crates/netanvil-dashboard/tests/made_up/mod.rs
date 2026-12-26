@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use netanvil_dashboard::{App, Command};
-use netanvil_proto::live::*;
 use netanvil_proto::log::{Level, Line};
+use netanvil_proto::watch::*;
 use netanvil_types::{BeforePause, ClientSignal, ControllerType, ServerSignal};
 
 /// Names, what they show, and how many seconds have passed when they begin.

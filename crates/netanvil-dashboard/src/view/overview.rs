@@ -1,7 +1,7 @@
 //! Is it going well, and if not, where is the trouble? For a test and for an agent.
 
-use netanvil_proto::live::{Kind, Node, Phase, Role, Snapshot, State};
 use netanvil_proto::log::Level;
+use netanvil_proto::watch::{Kind, Node, Phase, Role, Snapshot, State};
 use netanvil_types::ControllerType;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;

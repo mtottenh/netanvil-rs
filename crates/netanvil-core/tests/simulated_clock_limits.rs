@@ -107,11 +107,25 @@ fn a_simulated_test_does_not_poll_a_server_for_signals() {
 }
 
 /// A timer that has more to hand out than it has time for never waits. On a
-/// thread of its own that only keeps one CPU busy. Here nothing else could run.
+/// thread of its own it keeps one CPU busy while the others work. Here the
+/// others get the time that it has used whenever it finds that it is behind,
+/// so the test ends, and what the timer did not get to is counted.
 #[test]
-#[should_panic(expected = "`netanvil-timer` has spent 5s on looking at the clock, at 1µs a look \
-                           (`Sim::read_cost`), without waiting for anything")]
-fn a_timer_that_cannot_keep_up_does_not_keep_a_simulated_test_forever() {
-    let _sim = Sim::start().read_cost(Duration::from_micros(1));
-    let _ = run_test(one_second_at(5_000_000.0), |_| Instantly);
+fn a_timer_that_cannot_keep_up_hands_out_what_it_has_time_for() {
+    let sim = Sim::start().read_cost(Duration::from_micros(1));
+    let result = run_test(one_second_at(5_000_000.0), |_| Instantly).unwrap();
+
+    // With a microsecond for every look at the clock, the timer gets to about
+    // 650,000 requests in a second: it looks about one and a half times for
+    // each of them.
+    assert_eq!(result.total_requests, 652_148);
+    assert_eq!(result.total_errors, 0, "{:?}", result.counts);
+    // What it did not hand out is not lost in the count.
+    let dropped = result.saturation.backpressure_drops;
+    assert_eq!(result.total_requests + dropped, 5_000_000);
+    assert_eq!(result.saturation.rate_achievement, 0.1304296);
+    let assessment = netanvil_types::SaturationAssessment::ClientSaturated;
+    assert_eq!(result.saturation.assessment, assessment);
+    // When it is told to stop, the timer has a second for what is overdue.
+    assert_eq!(sim.elapsed(), Duration::from_micros(2_005_383));
 }

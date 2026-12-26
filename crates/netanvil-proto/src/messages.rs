@@ -5,6 +5,7 @@ use netanvil_types::{check_rps, Result};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+/// The test that is running, or the last one if that is over.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct TestStatus {
     /// `running`, also before there are any numbers, `draining` while the test

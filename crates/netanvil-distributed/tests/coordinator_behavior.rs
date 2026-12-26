@@ -17,10 +17,10 @@ use netanvil_proto::cluster::*;
 use netanvil_proto::LiveView;
 use netanvil_serve::Name;
 use netanvil_types::{
-    ControllerInfo, ControllerType, HoldCommand, HttpProtocolConfig, MetricsSource, MetricsSummary,
-    NetAnvilError, NodeId, NodeInfo, NodeState, PacketCounterDeltas, Placement, PluginConfig,
-    PluginLimits, PluginType, ProtocolConfig, RateConfig, RateController, RateDecision,
-    ResponseSignalConfig, SaturationAssessment, TestConfig,
+    ClientSignal, ControllerInfo, ControllerType, HoldCommand, HttpProtocolConfig, MetricsSource,
+    MetricsSummary, NetAnvilError, NodeId, NodeInfo, NodeState, PacketCounterDeltas, Placement,
+    PluginConfig, PluginLimits, PluginType, ProtocolConfig, RateConfig, RateController,
+    RateDecision, ResponseSignalConfig, SaturationAssessment, TestConfig,
 };
 use serde_json::json;
 use tokio::time::Instant;
@@ -1251,6 +1251,48 @@ async fn live_latencies_do_not_have_those_of_the_warmup() {
     }
 }
 
+/// The waits are those of all requests, the service times those of the successful ones.
+#[tokio::test(start_paused = true)]
+async fn the_live_view_has_the_waits_for_connections_of_all_agents() {
+    fn times(window: &mut WindowReport, successful: u64, wait_ns: u64, service_ns: u64) {
+        let service = &mut window.histograms.service_time;
+        service.record_n(service_ns, successful).unwrap();
+        let s = &mut window.saturation;
+        s.connection_wait_mean_ns = wait_ns;
+        s.connection_wait_max_ns = 2 * wait_ns;
+        s.service_time_usual_ns = Some(service_ns);
+        s.service_time_mean_ns = Some(2 * service_ns);
+    }
+    let near = Fake {
+        lies: Some(|w| times(w, w.totals.requests, 0, 10_000_000)),
+        ..agent("a")
+    };
+    // Only one of five requests succeeds.
+    let far = Fake {
+        lies: Some(|w| {
+            times(w, w.totals.requests / 5, 30_000_000, 70_000_000);
+            w.saturation.assessment = SaturationAssessment::WaitedForConnections;
+            w.saturation.client_signals = vec![ClientSignal::TooFewConnections];
+        }),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[near, far]);
+    let seen = run(&cluster, coordinator(&cluster, config(9))).await;
+    let window = seen.progress.iter().filter_map(|view| view.window.as_ref());
+    let s = &window.last().unwrap().saturation;
+    let near = |ms: Option<f64>, expected: f64| {
+        let ms = ms.unwrap();
+        assert!((ms - expected).abs() < 0.1, "{ms}, not {expected}");
+    };
+    near(s.connection_wait_mean_ms, 15.0);
+    near(s.connection_wait_max_ms, 60.0);
+    near(s.service_time_usual_ms, 20.0);
+    near(s.service_time_mean_ms, 40.0);
+    assert!(s.has_too_few_connections());
+    let assessment = s.assessment.unwrap();
+    assert_eq!(assessment, SaturationAssessment::WaitedForConnections);
+}
+
 #[tokio::test(start_paused = true)]
 async fn agents_know_their_place_among_all_workers() {
     let mut agents = [agent("a"), agent("b"), agent("c")];
@@ -1577,6 +1619,136 @@ async fn a_saturated_agent_gets_what_it_can_do() {
             .all(|(_, rps)| (19.0..=25.0).contains(rps)),
         "{rates:?}"
     );
+}
+
+/// Its requests take longer on their way, so they wait for connections, and some are
+/// given up. There is nothing that the others could do better.
+#[tokio::test(start_paused = true)]
+async fn an_agent_whose_requests_wait_for_connections_keeps_its_share() {
+    let waits: fn(&mut WindowReport) = |w| {
+        w.saturation.assessment = SaturationAssessment::ServerSaturated;
+        w.saturation.client_signals = vec![ClientSignal::TooFewConnections];
+    };
+    let gives_up: fn(&mut WindowReport) = |w| {
+        w.saturation.assessment = SaturationAssessment::WaitedForConnections;
+        w.saturation.client_signals = vec![ClientSignal::TooFewConnections];
+        w.totals.client_errors = w.totals.requests / 2;
+        w.totals.errors = w.totals.client_errors;
+    };
+    for lies in [waits, gives_up] {
+        let distant = Fake {
+            // Fewer answers than requests at first, as the queue grows.
+            latency: 2.0,
+            lies: Some(lies),
+            ..agent("b")
+        };
+        let cluster = Cluster::of(&[agent("a"), distant]);
+        run(&cluster, coordinator(&cluster, config(20))).await;
+        for id in ["a", "b"] {
+            let rates = cluster.get(id).rates;
+            assert!(rates.iter().all(|(_, rps)| *rps == 50.0), "{id} {rates:?}");
+        }
+    }
+}
+
+/// It has half of the connections that it needs, so more and more requests wait for one,
+/// and some start a bit late. But it starts as many as it should.
+#[tokio::test(start_paused = true)]
+async fn an_agent_with_a_growing_queue_is_not_limited_to_what_completes() {
+    let queues = |w: &mut WindowReport| {
+        w.saturation.assessment = SaturationAssessment::ClientSaturated;
+        w.saturation.client_signals =
+            vec![ClientSignal::LateStarts, ClientSignal::TooFewConnections];
+        let sent = w.totals.requests + w.in_flight;
+        w.totals.requests /= 2;
+        w.in_flight = sent - w.totals.requests;
+    };
+    let short_of_connections = Fake {
+        lies: Some(queues),
+        latency: 0.5,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), short_of_connections]);
+    run(&cluster, coordinator(&cluster, config(30))).await;
+    for id in ["a", "b"] {
+        let rates = cluster.get(id).rates;
+        assert!(rates.iter().all(|(_, rps)| *rps == 50.0), "{id} {rates:?}");
+    }
+    // This one does not start as many either.
+    let weak = Fake {
+        lies: Some(queues),
+        latency: 0.5,
+        capacity: 20.0,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), weak]);
+    run(&cluster, coordinator(&cluster, config(30))).await;
+    let rates = cluster.get("b").rates;
+    let limited = |rps| (15.0..=25.0).contains(rps);
+    assert!(rates[2..].iter().all(|(_, rps)| limited(rps)), "{rates:?}");
+}
+
+/// Some of its requests always start a bit late, also when there are hardly any. But
+/// it starts them all, or would if so many were not outstanding.
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_is_always_a_bit_late_keeps_its_share() {
+    let late: fn(&mut WindowReport) = |w| {
+        w.saturation.assessment = SaturationAssessment::ClientSaturated;
+        w.saturation.client_signals = vec![ClientSignal::LateStarts];
+    };
+    let at_in_flight_limit: fn(&mut WindowReport) = |w| {
+        w.saturation.assessment = SaturationAssessment::BothSaturated;
+        w.saturation.client_signals = vec![ClientSignal::LateStarts];
+        w.totals.in_flight_drops = w.totals.requests / 2;
+        w.totals.requests -= w.totals.in_flight_drops;
+    };
+    let steps = [(0.0, 2000.0), (20.0, 20.0), (40.0, 2000.0)];
+    for lies in [late, at_in_flight_limit] {
+        let late = Fake {
+            lies: Some(lies),
+            ..agent("b")
+        };
+        let config = TestConfig {
+            rate: RateConfig::Step {
+                steps: steps.map(|(at, rps)| (secs(at), rps)).to_vec(),
+            },
+            ..config(60)
+        };
+        let cluster = Cluster::of(&[agent("a"), late]);
+        run(&cluster, scheduled(&cluster, config)).await;
+        let rates = |id| cluster.get(id).rates.into_iter().map(|(_, rps)| rps);
+        assert!(rates("a").eq(rates("b")), "{:?}", cluster.get("b").rates);
+        assert!(
+            rates("b").any(|rps| rps == 10.0),
+            "{:?}",
+            cluster.get("b").rates
+        );
+        assert_eq!(rates("b").next_back(), Some(1000.0));
+    }
+}
+
+/// It has no local ports for half of its requests. They count as completed, but it
+/// did not send them.
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_cannot_send_its_requests_gets_what_it_did_send() {
+    let half = |w: &mut WindowReport| {
+        w.saturation.assessment = SaturationAssessment::ClientSaturated;
+        w.saturation.client_signals = vec![ClientSignal::Errors];
+        w.totals.not_issued = w.totals.requests / 2;
+        w.totals.client_errors = w.totals.not_issued;
+        w.totals.errors = w.totals.not_issued;
+    };
+    let short_of_ports = Fake {
+        lies: Some(half),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), short_of_ports]);
+    run(&cluster, coordinator(&cluster, config(20))).await;
+    let rates = cluster.get("b").rates;
+    assert_eq!(rates[0].1, 50.0);
+    assert!(rates.iter().any(|(_, rps)| *rps < 30.0), "{rates:?}");
+    let others = cluster.get("a").rates;
+    assert!(others.iter().any(|(_, rps)| *rps > 70.0), "{others:?}");
 }
 
 #[tokio::test(start_paused = true)]

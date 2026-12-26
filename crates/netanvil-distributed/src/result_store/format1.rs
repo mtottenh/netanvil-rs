@@ -47,6 +47,8 @@ struct TestResult {
     latency_p90_ms: Option<f64>,
     latency_p99_ms: Option<f64>,
     #[serde(default)]
+    connection_wait_mean_ms: Option<f64>,
+    #[serde(default)]
     service_time_p50_ms: Option<f64>,
     #[serde(default)]
     service_time_p90_ms: Option<f64>,
@@ -128,6 +130,7 @@ impl TestResult {
         let saturation = SaturationSection {
             assessment: self.saturation,
             client_signals: self.client_signals,
+            connection_wait_mean_ms: self.connection_wait_mean_ms,
             ..SaturationSection::of_agents(&agents)
         };
         // Tests of other protocols have zeros here.

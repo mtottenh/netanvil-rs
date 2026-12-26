@@ -1732,6 +1732,16 @@ fn limits_of_services() -> Vec<Place> {
         HealthPort::TIMEOUT.as_secs(),
         HealthPort::MAX_HEAD_BYTES / 1024
     );
+    let (waiting, at_once) = (Service::WAITING_CONNECTIONS, Service::ACCEPTED_AT_ONCE);
+    places.push((
+        architecture,
+        paragraph_with(architecture, "connections wait until they are accepted"),
+        vec![
+            format!("At most {waiting} connections wait"),
+            format!("accepts {at_once} connections"),
+            format!("waits for {} steps", waiting / at_once),
+        ],
+    ));
     let kept = Service::KEPT_CONNECTIONS_PER_CERTIFICATE;
     places.extend(
         [
@@ -1902,6 +1912,21 @@ fn limits_of_certificates() -> Vec<Place> {
             architecture,
             paragraph(architecture, "**Keys beside plugins.**"),
             vec![format!("more than {} files", Files::MAX_SEARCHED)],
+        ),
+        (
+            architecture,
+            row(architecture, "| Other certificates that come with"),
+            vec![format!("| {}: those of the CAs", Files::MOST_OTHERS)],
+        ),
+        (
+            page,
+            section(page, "# FILES"),
+            vec![format!("at most {} other", Files::MOST_OTHERS)],
+        ),
+        (
+            page,
+            section(page, "# WHEN A CONNECTION FAILS"),
+            vec![format!("more than {} others", Files::MOST_OTHERS)],
         ),
         (page, section(page, "# LIFETIMES"), lifetimes),
         (

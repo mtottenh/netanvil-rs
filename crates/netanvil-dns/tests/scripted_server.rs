@@ -1,5 +1,6 @@
 //! Executor behaviour against servers with controlled responses.
 
+use std::cell::RefCell;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::pin::pin;
@@ -756,5 +757,49 @@ async fn a_longer_stall_does_not_look_better() {
         assert!(missing <= 20, "{stall:?}: {missing}");
         let p99 = latencies[latencies.len() * 99 / 100];
         assert!(p99 >= stall * 8 / 10, "{stall:?}: {p99:?}");
+    }
+}
+
+/// The worker is held up until all time is over: while the truncated response arrives,
+/// or while the connection opens.
+#[compio::test]
+async fn a_query_is_not_repeated_over_tcp_after_its_timeout() {
+    let timeout = Duration::from_millis(300);
+    for held_up_while_connecting in [false, true] {
+        let (udp, listener) = same_port(TcpListener::bind);
+        let server = serve_socket(udp, move |query| {
+            std::thread::sleep(Duration::from_millis(50));
+            truncated(query)
+        });
+        listener.set_nonblocking(true).unwrap();
+        let connection = RefCell::new(None);
+        let config = DnsConfig {
+            request_timeout: timeout,
+            ..Default::default()
+        };
+        let hold_up = async {
+            if held_up_while_connecting {
+                while connection.borrow().is_none() {
+                    netanvil_net::take_turn().await;
+                    *connection.borrow_mut() = listener.accept().ok();
+                }
+            } else {
+                netanvil_net::take_turn().await;
+            }
+            std::thread::sleep(timeout + Duration::from_millis(100));
+        };
+        let spec = spec(server);
+        let ((), r) = futures::join!(hold_up, run(config, &spec));
+        assert!(matches!(r.error, Some(ExecutionError::Timeout)), "{r:?}");
+        compio::time::sleep(Duration::from_millis(50)).await;
+        match connection.take() {
+            Some((mut stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                let mut received = vec![];
+                stream.read_to_end(&mut received).unwrap();
+                assert_eq!(received, b"", "sent over TCP");
+            }
+            None => assert!(listener.accept().is_err(), "connected"),
+        }
     }
 }

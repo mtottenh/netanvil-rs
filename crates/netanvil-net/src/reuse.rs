@@ -49,6 +49,14 @@ impl ReusePolicy {
         }
     }
 
+    /// Whether a connection may carry requests other than the one that it was opened for.
+    pub fn allows_reuse(&self) -> bool {
+        !matches!(
+            self.policy,
+            ConnectionPolicy::AlwaysNew | ConnectionPolicy::NoReuse
+        )
+    }
+
     /// Count a request on a connection, before or after it. Returns whether it may carry another.
     pub fn completed(&self, uses: &mut Uses) -> bool {
         uses.completed = uses.completed.saturating_add(1);

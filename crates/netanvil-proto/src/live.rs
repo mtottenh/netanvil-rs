@@ -12,6 +12,7 @@ use utoipa::ToSchema;
 
 use crate::result::{ms, Part, SaturationSection, Totals};
 
+/// How a test is going, or how it went if it is over.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct LiveView {
     pub elapsed_secs: f64,
@@ -33,6 +34,7 @@ pub struct LiveView {
     pub controller_state: Vec<ControllerMetric>,
 }
 
+/// What happened between two looks at the workers, a control interval apart.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct Window {
     /// Completed requests per second.
@@ -111,12 +113,13 @@ impl Window {
 }
 
 impl LiveView {
-    /// The test is over. The totals stay, but nothing has a rate or a latency any more.
+    /// The test is over. Totals and counters stay, but nothing has a rate or a latency any
+    /// more.
     pub fn end(&mut self) {
         self.remaining_secs = 0.0;
         self.target_rps = 0.0;
         self.window = None;
-        self.controller_state.clear();
+        self.controller_state.retain(ControllerMetric::is_counter);
         for agent in self.agents.iter_mut().flatten() {
             agent.active = false;
             agent.target_rps = 0.0;
@@ -130,6 +133,8 @@ pub struct NodePart {
     pub saturation: SaturationSection,
     /// Those that it completed in this window.
     pub requests: u64,
+    /// Those of them that succeeded.
+    pub successful: u64,
     pub dropped: u64,
     pub workers: u64,
 }
@@ -140,6 +145,7 @@ impl SaturationSection {
         let parts = nodes.iter().map(|node| Part {
             section: &node.saturation,
             requests: node.requests,
+            successful: node.successful,
             dropped: node.dropped,
             workers: Some(node.workers),
         });

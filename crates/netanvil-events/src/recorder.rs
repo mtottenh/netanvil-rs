@@ -68,6 +68,7 @@ struct OptionalBuilders {
     tls_us: Option<UInt64Builder>,
     ttfb_us: Option<UInt64Builder>,
     transfer_us: Option<UInt64Builder>,
+    connection_wait_us: Option<UInt64Builder>,
     total_us: Option<UInt64Builder>,
     // Bytes
     bytes_sent: Option<UInt64Builder>,
@@ -155,6 +156,9 @@ impl ArrowEventRecorder {
                 .include_timing
                 .then(|| UInt64Builder::with_capacity(bs)),
             transfer_us: schema
+                .include_timing
+                .then(|| UInt64Builder::with_capacity(bs)),
+            connection_wait_us: schema
                 .include_timing
                 .then(|| UInt64Builder::with_capacity(bs)),
             total_us: schema
@@ -279,6 +283,9 @@ impl ArrowEventRecorder {
         if let Some(ref mut b) = optional.transfer_us {
             columns.push(Arc::new(b.finish()));
         }
+        if let Some(ref mut b) = optional.connection_wait_us {
+            columns.push(Arc::new(b.finish()));
+        }
         if let Some(ref mut b) = optional.total_us {
             columns.push(Arc::new(b.finish()));
         }
@@ -388,6 +395,10 @@ impl EventRecorder for ArrowEventRecorder {
                     .as_mut()
                     .unwrap()
                     .append_value(result.timing.content_transfer.as_micros() as u64);
+                o.connection_wait_us
+                    .as_mut()
+                    .unwrap()
+                    .append_value(result.timing.connection_wait.as_micros() as u64);
                 o.total_us
                     .as_mut()
                     .unwrap()

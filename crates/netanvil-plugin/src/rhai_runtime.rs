@@ -27,6 +27,7 @@ use rhai::{
     NativeCallContext, OptimizationLevel, Scope, AST,
 };
 
+use netanvil_types::text::printable;
 use netanvil_types::{PluginLimits, Protocol};
 
 use crate::allocated::allocated;
@@ -210,7 +211,8 @@ impl Script {
         engine.on_print(move |line| {
             if printed.get() < MAX_PRINTED_LINES {
                 printed.set(printed.get() + 1);
-                tracing::info!(target: "netanvil_plugin", "{}", shorten(line));
+                let line = shorten(line);
+                tracing::info!(target: "netanvil_plugin", "{}", printable(&line));
                 if printed.get() == MAX_PRINTED_LINES {
                     tracing::warn!("further output of the plugin is suppressed");
                 }

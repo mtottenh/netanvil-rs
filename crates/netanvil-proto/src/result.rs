@@ -171,7 +171,8 @@ pub struct Packets {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct SaturationSection {
     pub assessment: Option<SaturationAssessment>,
-    /// Why the load generator counts as saturated.
+    /// What was noticed about the load generator. It counts as saturated if there is more
+    /// than `TooFewConnections`, which can be the fault of either side.
     pub client_signals: Vec<ClientSignal>,
     /// Why the target does.
     pub server_signals: Option<Vec<ServerSignal>>,
@@ -199,6 +200,18 @@ pub struct SaturationSection {
     pub scheduling_delay_max_ms: Option<f64>,
     /// The part of the requests for which that was more than 1 ms.
     pub delayed_request_ratio: Option<f64>,
+    /// How long requests waited because all connections or sockets were in use. Part of the
+    /// latency, but not of the service time. Includes requests that were given up while they
+    /// waited.
+    pub connection_wait_mean_ms: Option<f64>,
+    pub connection_wait_max_ms: Option<f64>,
+    /// The part of the requests that waited for longer than the target then took.
+    pub connection_wait_ratio: Option<f64>,
+    /// How long the target usually takes for a successful request: the lowest median of any
+    /// 100 successive ones, `null` without any. If the mean is much higher, it was slower at
+    /// times, or takes very long for some requests. Of several agents, the mean of theirs.
+    pub service_time_usual_ms: Option<f64>,
+    pub service_time_mean_ms: Option<f64>,
     /// How long before they were due requests were handed out. Not a delay, but the
     /// reserve of the timer thread.
     pub handout_lead_mean_ms: Option<f64>,
@@ -309,6 +322,11 @@ impl Totals {
         }
     }
 
+    /// Requests that have a latency.
+    pub(crate) fn successful(&self) -> u64 {
+        self.total_requests.saturating_sub(self.total_errors)
+    }
+
     /// `None` if it is not known.
     pub fn failed(&self, kind: FailureKind) -> Option<u64> {
         match kind {
@@ -367,6 +385,9 @@ impl Figures {
         if result.is_partial {
             // Those that were abandoned are among them.
             figures.totals.unanswered = None;
+            // That is counted, unlike the rest of the section.
+            let wait = result.tally.counts.connection_wait_mean_ns();
+            figures.saturation.connection_wait_mean_ms = ms(wait);
         }
         figures.warnings = warnings;
         figures
@@ -402,12 +423,21 @@ pub(crate) struct Part<'a> {
     pub section: &'a SaturationSection,
     /// What counts for a mean of the requests.
     pub requests: u64,
+    /// And for one of the successful ones.
+    pub successful: u64,
     pub dropped: u64,
     /// `None` if it is not known.
     pub workers: Option<u64>,
 }
 
 impl SaturationSection {
+    /// Whether requests waited for connections, or gave up, and mattered. That alone does
+    /// not say who is at fault.
+    pub fn has_too_few_connections(&self) -> bool {
+        self.client_signals
+            .contains(&ClientSignal::TooFewConnections)
+    }
+
     pub fn of(info: &SaturationInfo) -> Self {
         let ms = |ns: u64| Some(ns as f64 / 1e6);
         Self {
@@ -427,6 +457,11 @@ impl SaturationSection {
             scheduling_delay_mean_ms: ms(info.scheduling_delay_mean_ns),
             scheduling_delay_max_ms: ms(info.scheduling_delay_max_ns),
             delayed_request_ratio: Some(info.delayed_request_ratio),
+            connection_wait_mean_ms: ms(info.connection_wait_mean_ns),
+            connection_wait_max_ms: ms(info.connection_wait_max_ns),
+            connection_wait_ratio: Some(info.connection_wait_ratio),
+            service_time_usual_ms: info.service_time_usual_ns.and_then(ms),
+            service_time_mean_ms: info.service_time_mean_ns.and_then(ms),
             handout_lead_mean_ms: info.handout_lead_mean_ns.and_then(ms),
             spin_ratio: Some(info.spin_ratio),
             rate_achievement_ratio: Some(info.rate_achievement),
@@ -442,6 +477,7 @@ impl SaturationSection {
         let parts = agents.iter().map(|agent| Part {
             section: &agent.figures.saturation,
             requests: agent.figures.totals.total_requests,
+            successful: agent.figures.totals.successful(),
             dropped: agent.figures.totals.backpressure_drops.unwrap_or(0),
             workers: agent.workers,
         });
@@ -482,6 +518,7 @@ impl SaturationSection {
             }
         };
         let by_requests = |of| mean(of, |part| Some(part.requests as f64));
+        let by_successful = |of| mean(of, |part| Some(part.successful as f64));
 
         let mut client_signals = Vec::new();
         let mut server_signals: Option<Vec<ServerSignal>> = None;
@@ -508,7 +545,9 @@ impl SaturationSection {
         let only_some = client_signals.contains(&ClientSignal::Backpressure)
             && too_busy.all(|s| s.only_some_workers_behind == Some(true));
         Self {
-            assessment: sections().filter_map(|s| s.assessment).reduce(worst),
+            assessment: sections()
+                .filter_map(|s| s.assessment)
+                .reduce(SaturationAssessment::combined_with),
             backpressure_ratio: backpressure_ratio(parts),
             workers_behind: behind().next().map(|_| behind().sum()),
             only_some_workers_behind: behind().next().map(|_| only_some),
@@ -522,6 +561,13 @@ impl SaturationSection {
             scheduling_delay_mean_ms: by_requests(|s| s.scheduling_delay_mean_ms),
             scheduling_delay_max_ms: max(|s| s.scheduling_delay_max_ms),
             delayed_request_ratio: by_requests(|s| s.delayed_request_ratio),
+            connection_wait_mean_ms: by_requests(|s| s.connection_wait_mean_ms),
+            connection_wait_max_ms: max(|s| s.connection_wait_max_ms),
+            connection_wait_ratio: by_requests(|s| s.connection_wait_ratio),
+            // Not the lowest: an agent far from the target would make the mean look as if
+            // the target had been slower than usual.
+            service_time_usual_ms: by_successful(|s| s.service_time_usual_ms),
+            service_time_mean_ms: by_successful(|s| s.service_time_mean_ms),
             handout_lead_mean_ms: by_requests(|s| s.handout_lead_mean_ms),
             spin_ratio: mean(|s| s.spin_ratio, |part| Some(part.workers? as f64)),
             rate_achievement_ratio: rate_achievement(parts),
@@ -577,29 +623,9 @@ fn rate_achievement(parts: &[Part]) -> Option<f64> {
     }
 }
 
-fn worst(a: SaturationAssessment, b: SaturationAssessment) -> SaturationAssessment {
-    use SaturationAssessment::*;
-    let has = |x| a == x || b == x || a == BothSaturated || b == BothSaturated;
-    match (has(ClientSaturated), has(ServerSaturated)) {
-        (true, true) => BothSaturated,
-        (true, false) => ClientSaturated,
-        (false, true) => ServerSaturated,
-        (false, false) => Healthy,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_assessment_is_the_worst_of_all_nodes() {
-        use SaturationAssessment::*;
-        assert_eq!(worst(Healthy, Healthy), Healthy);
-        assert_eq!(worst(Healthy, ClientSaturated), ClientSaturated);
-        assert_eq!(worst(ServerSaturated, ClientSaturated), BothSaturated);
-        assert_eq!(worst(BothSaturated, Healthy), BothSaturated);
-    }
 
     fn near(actual: Option<f64>, expected: f64) {
         assert!(
@@ -626,6 +652,7 @@ mod tests {
         let part = |section, requests, dropped, workers| Part {
             section,
             requests,
+            successful: requests,
             dropped,
             workers,
         };
@@ -662,6 +689,74 @@ mod tests {
     }
 
     #[test]
+    fn waits_and_service_times_of_nodes_are_put_together() {
+        let node = |wait, max, ratio, usual, mean| SaturationSection {
+            connection_wait_mean_ms: Some(wait),
+            connection_wait_max_ms: Some(max),
+            connection_wait_ratio: Some(ratio),
+            service_time_usual_ms: usual,
+            service_time_mean_ms: mean,
+            ..Default::default()
+        };
+        // The way of `b` to the target is longer, but the target is as fast as usual.
+        let a = node(3.0, 9.0, 0.5, Some(10.0), Some(10.0));
+        let b = node(0.0, 1.0, 0.0, Some(50.0), Some(50.0));
+        let nothing_succeeded = node(6.0, 20.0, 1.0, Some(500.0), None);
+        let part = |section, requests, successful| Part {
+            section,
+            requests,
+            successful,
+            dropped: 0,
+            workers: Some(1),
+        };
+        let parts = [
+            part(&a, 100, 30),
+            part(&b, 300, 10),
+            part(&nothing_succeeded, 100, 0),
+        ];
+        let all = SaturationSection::merged(&parts);
+        near(all.connection_wait_mean_ms, 900.0 / 500.0);
+        near(all.connection_wait_max_ms, 20.0);
+        near(all.connection_wait_ratio, 150.0 / 500.0);
+        near(all.service_time_usual_ms, 20.0);
+        near(all.service_time_mean_ms, 20.0);
+    }
+
+    #[test]
+    fn nodes_together_have_what_was_noticed_about_any() {
+        use SaturationAssessment::*;
+        let node = |client: &[ClientSignal], server: &[ServerSignal]| {
+            SaturationSection::of(&SaturationInfo {
+                assessment: SaturationAssessment::from_signals(client, server),
+                client_signals: client.into(),
+                server_signals: server.into(),
+                ..Default::default()
+            })
+        };
+        let waits = || node(&[ClientSignal::TooFewConnections], &[]);
+        let late = || node(&[ClientSignal::LateStarts], &[]);
+        let errors = || node(&[], &[ServerSignal::Errors]);
+        for (nodes, assessment, too_few) in [
+            ([late(), late()], ClientSaturated, false),
+            ([waits(), waits()], WaitedForConnections, true),
+            ([waits(), late()], ClientSaturated, true),
+            ([errors(), waits()], ServerSaturated, true),
+            ([errors(), late()], BothSaturated, false),
+        ] {
+            let parts = nodes.each_ref().map(|section| Part {
+                section,
+                requests: 1,
+                successful: 1,
+                dropped: 0,
+                workers: Some(1),
+            });
+            let all = SaturationSection::merged(&parts);
+            assert_eq!(all.assessment, Some(assessment));
+            assert_eq!(all.has_too_few_connections(), too_few, "{assessment:?}");
+        }
+    }
+
+    #[test]
     fn single_workers_are_only_to_blame_if_all_others_keep_up() {
         use ClientSignal::*;
         let node = |signals: &[ClientSignal], behind| SaturationSection {
@@ -674,6 +769,7 @@ mod tests {
             let parts = sections.iter().map(|section| Part {
                 section,
                 requests: 1,
+                successful: 1,
                 dropped: 0,
                 workers: Some(1),
             });
@@ -726,6 +822,7 @@ mod tests {
                 rejected: 1,
                 bytes_sent: 1000,
                 bytes_received: 2000,
+                connection_wait_ns: 40_000_000,
                 ..Default::default()
             },
             abandoned_requests: Some(1),
@@ -755,6 +852,8 @@ mod tests {
             duration_secs: 2.0,
             tally,
             saturation: SaturationInfo {
+                service_time_usual_ns: Some(1_000_000),
+                service_time_mean_ns: Some(2_000_000),
                 client_signals: vec![ClientSignal::Backpressure],
                 server_signals: vec![ServerSignal::Errors],
                 workers_behind: Some(1),
@@ -815,6 +914,11 @@ mod tests {
         let partial = Figures::of_node(&partial, Vec::new());
         assert_eq!(partial.totals.unanswered, None);
         assert_eq!(partial.totals.total_requests, 10);
+        let wait = partial.saturation.connection_wait_mean_ms;
+        assert_eq!(
+            (wait, partial.saturation.connection_wait_max_ms),
+            (Some(4.0), None)
+        );
         let all = serde_json::json!({
             "result": document,
             "no result": NoResult::new("the target is missing"),

@@ -2,9 +2,11 @@
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::mem::MaybeUninit;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,9 +15,11 @@ use axum::extract::{FromRequestParts, State};
 use axum::http::Request;
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
-use axum::Router;
+use axum::{Json, Router};
 use base64::Engine as _;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, StreamOwned};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -1312,6 +1316,116 @@ fn unfinished_handshakes_do_not_keep_others_out() {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// Wait until everything has arrived at the other end.
+fn has_arrived(stream: &TcpStream) {
+    let mut left: libc::c_int = 1;
+    while left > 0 {
+        std::thread::sleep(Duration::from_millis(1));
+        // SAFETY: the pointer is to a valid, writable number.
+        let done = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut left) };
+        assert_eq!(done, 0);
+    }
+}
+
+/// How many connections wait there until they are accepted.
+fn waiting(listener: &TcpListener) -> usize {
+    let mut info = MaybeUninit::<libc::tcp_info>::zeroed();
+    let mut length = size_of::<libc::tcp_info>() as libc::socklen_t;
+    let (fd, to) = (listener.as_raw_fd(), info.as_mut_ptr().cast());
+    // SAFETY: the pointers are to valid, writable memory, and that of `to` has this length.
+    let done = unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_INFO, to, &mut length) };
+    assert_eq!(done, 0);
+    // SAFETY: these are numbers, and all of them have been set.
+    unsafe { info.assume_init() }.tcpi_unacked as usize
+}
+
+/// Knows how many handshakes a service has answered: each asks for its certificate once.
+#[derive(Debug)]
+struct Counted {
+    certificate: Arc<dyn ResolvesServerCert>,
+    handshakes: Arc<AtomicUsize>,
+}
+
+impl ResolvesServerCert for Counted {
+    fn resolve(&self, hello: ClientHello) -> Option<Arc<CertifiedKey>> {
+        self.handshakes.fetch_add(1, Ordering::Relaxed);
+        self.certificate.resolve(hello)
+    }
+}
+
+/// Of those that begin at the same moment, a request on an open connection waits for one
+/// at most. It also waits for some new connections, but not for all of them.
+#[test]
+fn many_handshakes_do_not_hold_up_whoever_has_a_connection() {
+    let tls = Tls::new();
+    let handshakes = Arc::<AtomicUsize>::default();
+    let mut config = ServerConfig::clone(&tls.config());
+    config.cert_resolver = Arc::new(Counted {
+        certificate: config.cert_resolver,
+        handshakes: handshakes.clone(),
+    });
+    *tls.config.lock().unwrap() = config.into();
+    #[derive(Clone)]
+    struct Shared {
+        listener: Arc<TcpListener>,
+        handshakes: Arc<AtomicUsize>,
+        begin: Sender<()>,
+        wait: Arc<Mutex<Receiver<()>>>,
+    }
+    #[utoipa::path(get, path = "/state", responses((status = 200)))]
+    async fn state(State(shared): State<Shared>) -> Json<[usize; 2]> {
+        let handshakes = shared.handshakes.load(Ordering::Relaxed);
+        Json([handshakes, waiting(&shared.listener)])
+    }
+    // Nothing else goes on meanwhile.
+    #[utoipa::path(get, path = "/busy", responses((status = 200)))]
+    async fn busy(State(shared): State<Shared>) {
+        shared.begin.send(()).unwrap();
+        shared.wait.lock().unwrap().recv().unwrap();
+    }
+    let (begin, begun) = mpsc::channel();
+    let (go_on, wait) = mpsc::channel();
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access_with(tls)).unwrap();
+    let routes = Routes::default()
+        .add(Permission::ReadTests, route!(state))
+        .add(Permission::ReadTests, route!(busy))
+        .with_state(Shared {
+            listener: service.listener.try_clone().unwrap().into(),
+            handshakes,
+            begin,
+            wait: Mutex::new(wait).into(),
+        });
+    let addr = serve(service, routes);
+
+    let mut others: Vec<_> = (0..100).map(|_| connect(addr, None)).collect();
+    let request = |path| format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n");
+    let mut open = [(); 2].map(|()| connect(addr, Some(OPERATOR)));
+    for stream in &mut open {
+        // When it is answered, all before it wait for a handshake.
+        ask(stream, &request("/state")).unwrap();
+    }
+    let [first, second] = &mut open;
+    first.write_all(request("/busy").as_bytes()).unwrap();
+    begun.recv().unwrap();
+    let new: Vec<_> = (0..100)
+        .map(|_| TcpStream::connect(addr).unwrap())
+        .collect();
+    for stream in &mut others {
+        stream.conn.write_tls(&mut stream.sock).unwrap();
+        has_arrived(&stream.sock);
+    }
+    second.write_all(request("/state").as_bytes()).unwrap();
+    has_arrived(&second.sock);
+    go_on.send(()).unwrap();
+    let answer = ask(second, "").unwrap();
+    let state = answer.rsplit('\n').next().unwrap();
+    let [handshakes, waiting]: [usize; 2] = serde_json::from_str(state).unwrap();
+    // Two are those of the open connections.
+    assert!((2..=3).contains(&handshakes), "{state}");
+    let (accepted, at_once) = (new.len() - waiting, Service::ACCEPTED_AT_ONCE);
+    assert!((at_once..=4 * at_once).contains(&accepted), "{state}");
 }
 
 #[test]

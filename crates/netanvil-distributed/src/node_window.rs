@@ -30,6 +30,14 @@ pub struct NodeWindow {
     pub request_rate: f64,
     pub send_bps: f64,
     pub recv_bps: f64,
+    /// The number of the report at its end.
+    pub seq: u64,
+    pub secs: f64,
+    /// Requests that were started, whether they are complete or not. If they pile up
+    /// because of the server or the connections, that is not what the node can do. That
+    /// includes those that were not sent at the in-flight limit. Those that failed inside
+    /// the client, for example without local ports, are left out, as they are not load.
+    pub started: u64,
     pub histograms: LatencyHistograms,
 }
 
@@ -98,11 +106,17 @@ impl NodeWindows {
             }
             counts += added;
             histograms.merge(&new_samples);
+            // Requests that were outstanding before are part of those with an outcome.
+            let started = (added.requests + added.in_flight_drops + report.in_flight)
+                .saturating_sub(last.in_flight);
             let latest = NodeWindow {
                 requests: added.requests,
                 request_rate: added.requests as f64 / secs,
                 send_bps: added.bytes_sent as f64 / secs,
                 recv_bps: added.bytes_received as f64 / secs,
+                seq: report.seq,
+                secs,
+                started: started.saturating_sub(added.not_issued),
                 histograms: new_samples,
             };
             let last = report.clone();
@@ -188,6 +202,30 @@ mod tests {
             let sum = advance(&mut windows, &[("a", &a), ("b", &b)]).unwrap();
             assert_eq!(sum.window_duration, Duration::from_secs(5));
         }
+    }
+
+    #[test]
+    fn requests_count_when_they_start() {
+        let mut windows = windows();
+        let mut started = |seq, requests, in_flight, not_issued, dropped| {
+            let mut report = report(seq, requests, 0, 20);
+            report.in_flight = in_flight;
+            report.totals.not_issued = not_issued;
+            report.totals.in_flight_drops = dropped;
+            advance(&mut windows, &[("a", &report)]).unwrap();
+            let window = windows.of(&id("a")).unwrap();
+            assert_eq!(window.seq, seq);
+            window.started as f64 / window.secs
+        };
+        assert_eq!(started(1, 60, 40, 0, 0), 100.0);
+        // The queue grows, and then it is worked off.
+        assert_eq!(started(2, 120, 80, 0, 0), 100.0);
+        assert_eq!(started(3, 300, 0, 0, 0), 100.0);
+        // Those in the queue may also fail without ever being sent.
+        assert_eq!(started(5, 500, 0, 60, 0), 70.0);
+        // No more can be sent, as nothing completes.
+        assert_eq!(started(6, 500, 40, 60, 0), 40.0);
+        assert_eq!(started(7, 520, 40, 60, 80), 100.0);
     }
 
     #[test]

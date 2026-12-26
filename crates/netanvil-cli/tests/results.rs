@@ -225,6 +225,66 @@ fn test_and_leader_have_results_of_the_same_form() {
     assert_eq!(test[".first_errors[].message"], "text");
 }
 
+/// Answers each request after 100 ms, any number of them at once.
+fn slow_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                while let Ok(1..) = stream.read(&mut [0; 4096]) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                    if stream.write_all(reply).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Every worker has one connection, and twice as many requests as that can carry.
+#[test]
+fn waits_for_connections_are_shown_with_and_without_a_leader() {
+    let _alone = alone();
+    let test = format!(
+        "--url http://{}/ --duration 2s --cores 1 --max-connections 1",
+        slow_server()
+    );
+    let agents = [start_agent(None), start_agent(None)].join(",");
+    let leader = format!("leader --workers {agents} --rps 40 {test}");
+    for args in [format!("test --rps 20 {test}"), leader.clone()] {
+        let result = run(&format!("{args} --output json")).json();
+        let s = &result["saturation"];
+        let signals = s["client_signals"].as_array().unwrap();
+        assert!(signals.contains(&"TooFewConnections".into()), "{s}");
+        // Requests may also start late if the machine is busy.
+        if signals.len() == 1 {
+            assert_eq!(s["assessment"], "WaitedForConnections", "{s}");
+        }
+        let number = |name: &str| s[name].as_f64().unwrap_or_else(|| panic!("{name}: {s}"));
+        for name in ["service_time_usual_ms", "service_time_mean_ms"] {
+            assert!((95.0..250.0).contains(&number(name)), "{name}: {s}");
+        }
+        let (mean, max) = (
+            number("connection_wait_mean_ms"),
+            number("connection_wait_max_ms"),
+        );
+        assert!(100.0 < mean && mean < max, "{s}");
+        assert!(number("connection_wait_ratio") > 0.5, "{s}");
+    }
+    let report = run(&leader).stdout;
+    for line in [
+        "  Wait for a connection (part of the latency):\n",
+        " usual, ",
+        "WAITS FOR CONNECTIONS — ",
+    ] {
+        assert!(report.contains(line), "{line} is not in {report}");
+    }
+}
+
 /// Without a debugger or the log of the target.
 #[test]
 fn the_first_error_of_a_kind_is_in_the_result_and_once_in_the_log() {
@@ -1834,6 +1894,93 @@ fn requests_that_a_plugin_does_not_generate_count_as_failed() {
                 assert!(notes.contains("could not be generated"), "{notes}");
             }
         }
+    }
+}
+
+/// Neither what it prints nor its errors, while it is loaded or later. They can also have
+/// what the target sent.
+#[test]
+fn a_plugin_cannot_forge_lines_of_a_log_or_control_a_terminal() {
+    use std::io::{BufRead, BufReader};
+    let _alone = alone();
+    let mut command = cli("agent --listen 127.0.0.1:0 --cores 1");
+    let command = command.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut agent = KilledOnDrop(command.spawn().unwrap());
+    let mut log = BufReader::new(agent.0.stderr.take().unwrap()).lines();
+    let addr = log.find_map(|line| {
+        let line = line.unwrap();
+        let (_, addr) = line.split_once("agent listening addr=")?;
+        Some(addr.trim().to_owned())
+    });
+    let addr = addr.unwrap();
+    let log = std::thread::spawn(move || log.map_while(Result::ok).collect::<Vec<_>>());
+
+    let server = recording::http();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, script: String| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, script).unwrap();
+        path.display().to_string()
+    };
+    let url = format!("http://{}/", server.addr);
+    let sometimes = format!(
+        "local calls = 0
+        function generate(ctx)
+            calls = calls + 1
+            if calls == 1 then print('said \\27[31mX\\nFORGED') end
+            if calls % 2 == 0 then error('boom \\27[31mX\\nFORGED') end
+            return {{ url = '{url}' }}
+        end"
+    );
+    let rhai = format!(
+        "fn generate(ctx) {{
+            print(\"said \\x1b[31mX\\nFORGED\");
+            #{{ method: \"GET\", url: \"{url}\" }}
+        }}"
+    );
+    let sometimes = write("sometimes.lua", sometimes);
+    let rhai = write("prints.rhai", rhai);
+    let never = write("never.lua", "error('boom \\27[31mX\\nFORGED')".into());
+    let test = format!("--url {url} --rps 20 --duration 1s --cores 1");
+    let mut lines = Vec::new();
+    for (command, plugin, said) in [
+        ("test".to_string(), &sometimes, &["said ", "boom "][..]),
+        ("test".to_string(), &rhai, &["said "]),
+        (format!("leader --workers {addr}"), &sometimes, &["boom "]),
+        (format!("leader --workers {addr}"), &never, &["boom "]),
+    ] {
+        let log = run(&format!("{command} {test} --plugin {plugin}")).stderr;
+        for said in said {
+            let shown = format!(r"{said}\u{{1b}}[31mX\nFORGED");
+            assert!(log.contains(&shown), "{command} {plugin}: {log}");
+        }
+        lines.extend(log.lines().map(str::to_owned));
+    }
+    // Here the error is for people, who also want to see where the plugin was.
+    let ended = run(&format!("test {test} --plugin {never}"));
+    let shown = "boom \\u{1b}[31mX\nFORGED\nstack traceback:";
+    assert!(ended.stderr.contains(shown), "{}", ended.stderr);
+    assert!(!ended.stderr.contains('\x1b'), "{}", ended.stderr);
+    // A leader has words of its own as well.
+    let other = serde_json::json!({
+        "protocol_version": 0,
+        "release": "of \u{1b}[31mX\nFORGED",
+    });
+    let client = https(&machine().dir().files(Kind::Leader));
+    let request = client.post(format!("https://{addr}/cluster/prepare"));
+    let request = request.header("Content-Type", "application/json");
+    let answer = request.body(other.to_string()).send().unwrap();
+    let status = answer.status();
+    assert_eq!(status, 409, "{}", answer.text().unwrap());
+    drop(agent);
+    let of_agent = log.join().unwrap();
+    for said in ["said ", "boom ", "of "] {
+        let has_said = |line: &String| line.contains(&format!(r"{said}\u{{1b}}[31mX\nFORGED"));
+        assert!(of_agent.iter().any(has_said), "{of_agent:#?}");
+    }
+    for line in lines.iter().chain(&of_agent) {
+        assert!(!line.contains('\x1b'), "{line:?}");
+        assert!(!line.starts_with("FORGED"), "{line:?}");
     }
 }
 

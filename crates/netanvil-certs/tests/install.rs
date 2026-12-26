@@ -267,6 +267,12 @@ fn a_certificate_can_come_with_the_ca_between() {
     let error = error.to_string();
     let reason = "another CA has signed it, or the one between them is missing in the file";
     assert!(error.contains(reason), "{error}");
+    // Nobody would accept it, and what is there now stays.
+    let many = file("many.crt", own.pem() + &between.pem().repeat(4));
+    let error = machine.dir.delivery(&many, now()).err().unwrap();
+    let error = error.to_string();
+    let reason = "4 other certificates come with it, and no more than 3 are accepted";
+    assert!(error.contains(reason), "{error}");
     let both = file("both.crt", own.pem() + &between.pem());
     machine
         .dir

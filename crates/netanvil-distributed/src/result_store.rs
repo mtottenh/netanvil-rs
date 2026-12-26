@@ -1140,6 +1140,10 @@ pub(crate) mod tests {
             ("request_rate", "request_rate_rps"),
             ("error_rate", "error_ratio"),
             ("packet_loss", "packets.loss_ratio"),
+            (
+                "connection_wait_mean_ms",
+                "saturation.connection_wait_mean_ms",
+            ),
             ("saturation", "saturation.assessment"),
             ("client_signals", "saturation.client_signals"),
             // Compared by themselves.

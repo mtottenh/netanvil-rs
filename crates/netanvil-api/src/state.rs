@@ -230,6 +230,7 @@ mod tests {
             first_errors: Default::default(),
             backpressure_drops: 70,
             saturation: SaturationInfo {
+                connection_wait_mean_ns: 1_500_000,
                 workers_behind: Some(2),
                 in_flight_count: 6,
                 in_flight_capacity: 8,
@@ -274,6 +275,7 @@ mod tests {
                 "netanvil_workers_behind 2",
                 "netanvil_arbiter_in_cooldown 1",
                 "netanvil_requests_per_second 940",
+                "netanvil_connection_wait_mean_seconds 0.0015",
             ],
         );
         // In the unit of its name.

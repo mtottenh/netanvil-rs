@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use hdrhistogram::Histogram;
 use netanvil_types::counts::merge_header_counts;
 use netanvil_types::{
-    Counts, FirstErrors, HeaderCounts, MetricsSnapshot, MetricsSummary, PacketCounterDeltas,
-    SignalValues,
+    ConnectionWaits, Counts, FirstErrors, HeaderCounts, MetricsSnapshot, MetricsSummary,
+    PacketCounterDeltas, SignalValues,
 };
 
 use crate::histogram::{merge_saturating, new_size_histogram, reset, LatencyHistograms};
@@ -48,6 +48,7 @@ struct Sums {
     total_delay_sum_ns: u64,
     total_delay_max_ns: u64,
     total_delay_count_over_1ms: u64,
+    connection_waits: ConnectionWaits,
     last_start: Option<Instant>,
     // CPU affinity tracking
     cpu_affinity_hits: u64,
@@ -85,6 +86,7 @@ impl Sums {
             total_delay_sum_ns: snapshot.total_delay_sum_ns,
             total_delay_max_ns: snapshot.total_delay_max_ns,
             total_delay_count_over_1ms: snapshot.total_delay_count_over_1ms,
+            connection_waits: snapshot.connection_waits,
             last_start: snapshot.last_start,
             cpu_affinity_hits: snapshot.cpu_affinity_hits,
             cpu_affinity_misses: snapshot.cpu_affinity_misses,
@@ -127,6 +129,7 @@ impl Sums {
         self.total_delay_sum_ns += other.total_delay_sum_ns;
         self.total_delay_max_ns = self.total_delay_max_ns.max(other.total_delay_max_ns);
         self.total_delay_count_over_1ms += other.total_delay_count_over_1ms;
+        self.connection_waits.merge(&other.connection_waits);
         self.last_start = self.last_start.max(other.last_start);
         self.cpu_affinity_hits += other.cpu_affinity_hits;
         self.cpu_affinity_misses += other.cpu_affinity_misses;
@@ -278,7 +281,8 @@ impl AggregateMetrics {
         &self.histograms.response_time
     }
 
-    /// Service times: start of execution to completion.
+    /// Service times: start of execution to completion, without the wait for a
+    /// connection.
     pub fn service_time_histogram(&self) -> &Histogram<u64> {
         &self.histograms.service_time
     }
@@ -353,6 +357,10 @@ impl AggregateMetrics {
 
     pub fn total_delay_count_over_1ms(&self) -> u64 {
         self.sums.total_delay_count_over_1ms
+    }
+
+    pub fn connection_waits(&self) -> ConnectionWaits {
+        self.sums.connection_waits
     }
 
     pub fn size_histogram(&self) -> &Histogram<u64> {
@@ -445,6 +453,7 @@ mod tests {
             total_delay_sum_ns: 0,
             total_delay_max_ns: 0,
             total_delay_count_over_1ms: 0,
+            connection_waits: ConnectionWaits::default(),
             last_start: None,
             header_counts: HeaderCounts::new(),
             response_size_histogram: new_size_histogram(),
@@ -604,6 +613,10 @@ mod tests {
                 &mut new.total_delay_sum_ns,
                 &mut new.total_delay_max_ns,
                 &mut new.total_delay_count_over_1ms,
+                &mut new.counts.connection_wait_ns,
+                &mut new.connection_waits.max_ns,
+                &mut new.connection_waits.longer_than_service,
+                &mut new.connection_waits.service_sum_ns,
                 &mut new.cpu_affinity_hits,
                 &mut new.cpu_affinity_misses,
                 &mut new.cpu_affinity_unknown,

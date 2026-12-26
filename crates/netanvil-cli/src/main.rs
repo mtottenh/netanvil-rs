@@ -22,6 +22,7 @@ mod test_args;
 
 use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
 use netanvil_types::parse::format_duration;
+use netanvil_types::text::printable;
 use netanvil_types::{MetricsSource, PluginLimits};
 use output::{Failure, OutputFormat, USAGE};
 use parsing::parse_duration;
@@ -347,7 +348,9 @@ fn main() -> ExitCode {
             if failure.error.chain().any(netanvil_runner::is_out_of_files) {
                 failure.error = failure.error.context(netanvil_types::MORE_FILES);
             }
-            output::note(format_args!("Error: {:?}\n", failure.error));
+            let error = format!("Error: {:?}", failure.error);
+            let lines: Vec<_> = error.lines().map(printable).collect();
+            output::note(format_args!("{}\n", lines.join("\n")));
             if !failure.reported {
                 output.failure(&format!("{:#}", failure.error));
             }

@@ -1287,16 +1287,16 @@ it gets a line each time.
 
 Logins have the same limit: one person can log in 600 times within a minute, and then gets 503
 until there is room again. So there is an upper limit for what one person can add to the file,
-and to the log of the daemon, which has the same lines. It is per day, with paths, IDs and
-names that are as long as possible. Then a line has 810 bytes, and usually less than half of
-that:
+and somewhat more to the log of the daemon, which has the same lines with more around them.
+It is per day, with paths, IDs and names that are as long as possible. Then a line has 870
+bytes, and usually less than half of that:
 
 | Lines | At most |
 |---|---|
-| Signals and refusals | 120 MB |
-| Changes other than signals | 700 MB |
-| Requests that end a test, or the hold of its rate | 700 MB |
-| Logins | 700 MB |
+| Signals and refusals | 130 MB |
+| Changes other than signals | 760 MB |
+| Requests that end a test, or the hold of its rate | 760 MB |
+| Logins | 760 MB |
 
 Somebody whose program may only send signals, and who has no SSH key for a login, cannot add
 more than the first of these.

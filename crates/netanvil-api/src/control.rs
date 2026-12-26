@@ -47,10 +47,14 @@ impl RunningTest {
     /// The same for targets, which can have 64 MiB.
     const MOST_WAITING_TARGETS: usize = 4;
 
+    /// The same for the wish to end the test. It has room when nothing else has any.
+    const MOST_WAITING_STOPS: usize = 1000;
+
     /// Refused if nobody listens any more, or if too many others have not been heard yet.
     pub(crate) fn send(&self, command: WorkerCommand) -> Result<(), Refused> {
         let most = match command {
             WorkerCommand::UpdateTargets(_) => Self::MOST_WAITING_TARGETS,
+            WorkerCommand::Stop | WorkerCommand::StopNow => Self::MOST_WAITING_STOPS,
             _ => Self::MOST_WAITING,
         };
         if self.commands.len() >= most {
@@ -187,6 +191,7 @@ async fn get_metrics_prometheus<C: Controls>(
         (status = 200, body = ApiResponse),
         (status = 400, body = ApiResponse),
         (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
     ),
     tag = "control")]
 #[deprecated]
@@ -208,6 +213,7 @@ async fn put_rate<C: Controls>(
         (status = 200, body = HoldResponse),
         (status = 400, body = ApiResponse),
         (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
     ),
     tag = "control")]
 async fn put_hold<C: Controls>(
@@ -222,7 +228,11 @@ async fn put_hold<C: Controls>(
 
 /// Leave the rate to the controller again.
 #[utoipa::path(delete, path = "/hold",
-    responses((status = 200, body = ReleaseResponse), (status = 409, body = ApiResponse)),
+    responses(
+        (status = 200, body = ReleaseResponse),
+        (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
+    ),
     tag = "control")]
 async fn delete_hold<C: Controls>(State(controls): State<C>) -> Answer<ReleaseResponse> {
     let test = controls.test(Purpose::Change)?;
@@ -235,6 +245,7 @@ async fn delete_hold<C: Controls>(State(controls): State<C>) -> Answer<ReleaseRe
     responses(
         (status = 200, body = ControllerView),
         (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
         (status = 500, body = ApiResponse),
     ),
     tag = "control")]
@@ -256,6 +267,7 @@ async fn get_controller<C: Controls>(
          example = json!({"ok": true, "previous_rps": 100.0, "new_rps": 200.0})),
         (status = 400, body = ApiResponse),
         (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
         (status = 500, body = ApiResponse),
     ),
     tag = "control")]
@@ -320,6 +332,7 @@ async fn ask<T>(
         (status = 200, body = ApiResponse),
         (status = 400, body = ApiResponse),
         (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
     ),
     tag = "control")]
 async fn put_targets<C: Controls>(
@@ -358,6 +371,7 @@ async fn resolve(protocol: Protocol, targets: Vec<String>) -> Result<Targets, Re
         (status = 200, body = ApiResponse),
         (status = 400, body = ApiResponse),
         (status = 409, body = ApiResponse),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
     ),
     tag = "control")]
 async fn put_headers<C: Controls>(
@@ -476,9 +490,9 @@ mod tests {
         }
         let refused = send().unwrap_err();
         assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
-        received.recv().unwrap();
+        test.send(WorkerCommand::Stop).unwrap();
+        assert!(matches!(received.drain().last(), Some(WorkerCommand::Stop)));
         send().unwrap();
-        assert_eq!(received.len(), RunningTest::MOST_WAITING);
     }
 
     #[tokio::test]

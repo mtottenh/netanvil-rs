@@ -1463,7 +1463,7 @@ large tests must not get in its way:
   by not reading answers, or by asking again and again.
 - 1,000 tests of one person can wait. They can take up to 128 MiB of memory together,
   but one test can always wait. A test counts with its size as JSON and 60 bytes for
-  each value in it, or as 8 KiB if that is less. Beyond that, `POST /tests` answers 429.
+  each value in it, but with 8 KiB at least. Beyond that, `POST /tests` answers 429.
   Tests that have waited since before the daemon was started stay in any case.
 
 What is kept longer than a request has a limit of its own, whoever has sent it:
@@ -1477,7 +1477,7 @@ What is kept longer than a request has a limit of its own, whoever has sent it:
 | Criteria | 1,000 per test |
 | Constraints | 100 per test, with IDs of up to 256 bytes |
 | Signals from outside | Names of up to 256 bytes, and 100 different ones per test within 9 seconds. Then `PUT /signal` answers 429 |
-| Changes that a running test has not taken yet | 100 at an agent or a `test`, 1,000 at a leader daemon. Then they are refused with 429. A test can be ended in any case |
+| Changes that a running test has not taken yet | 100 at an agent or a `test`, or 4 with new targets among them, and 1,000 at a leader daemon. Then they are refused with 429. A test can be ended in any case |
 | Test of an old release | Comes back in the current format without the rest of long lists, or not at all if it has more than 1 MiB or 5,000 values |
 | Line of the log | 8 KiB. The same place in the program writes up to 1,000 lines per minute, except for those of the audit log and at the level `debug` |
 

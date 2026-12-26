@@ -437,6 +437,7 @@ async fn get_metrics(
         (status = 400, body = ApiResponse, description = "What is wrong with the request"),
         (status = 404, body = ApiResponse, description = "There is no such test"),
         (status = 409, body = ApiResponse, description = "It is not running, or generates no more load"),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
     ),
     tag = "tests")]
 async fn put_rate(
@@ -461,6 +462,7 @@ async fn put_rate(
         (status = 400, body = ApiResponse, description = "What is wrong with the request"),
         (status = 404, body = ApiResponse, description = "There is no such test"),
         (status = 409, body = ApiResponse, description = "It is not running, or generates no more load"),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
     ),
     tag = "tests")]
 async fn put_hold(
@@ -482,6 +484,7 @@ async fn put_hold(
         (status = 200, body = ReleaseResponse),
         (status = 404, body = ApiResponse, description = "There is no such test"),
         (status = 409, body = ApiResponse, description = "It is not running, or generates no more load"),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
     ),
     tag = "tests")]
 async fn delete_hold(
@@ -501,6 +504,7 @@ async fn delete_hold(
         (status = 200, body = ControllerView),
         (status = 404, body = ApiResponse, description = "There is no such test"),
         (status = 409, body = ApiResponse, description = "It is not running, or generates no more load"),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
     ),
     tag = "tests")]
 async fn get_controller(
@@ -530,6 +534,7 @@ async fn get_controller(
         (status = 400, body = ApiResponse, description = "What is wrong with the request"),
         (status = 404, body = ApiResponse, description = "There is no such test"),
         (status = 409, body = ApiResponse, description = "It is not running, or generates no more load"),
+        (status = 429, body = ApiResponse, description = "Too many others wait for the test"),
     ),
     tag = "tests")]
 async fn put_controller(

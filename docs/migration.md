@@ -465,9 +465,9 @@ Apart from the names:
   a plugin above 2 MB as an array of numbers: write it as base64 text.
 - A test for agents can have at most 500,000 targets.
 - Up to 1,000 tests of one person can wait, which take up to 128 MiB of memory together.
-  `POST /tests` answers 429 if there are more, and 503 if others are just submitting several large ones. Such
-  a test can be submitted again later. Those that are waiting during the upgrade stay. See
-  [the limits](architecture.md#limits-for-large-tests).
+  `POST /tests` answers 429 if there are more, and 503 if others are just submitting
+  several large ones. Such a test can be submitted again later. Those that are waiting
+  during the upgrade stay. See [the limits](architecture.md#limits-for-large-tests).
 - A program that submits tests, however small, should send their `Content-Length`. The
   service cannot know how large a body with `Transfer-Encoding: chunked` will be, so it
   counts as a large one: one person can only submit one at a time, and may have to wait

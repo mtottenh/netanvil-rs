@@ -33,6 +33,7 @@ mod growth;
 mod history;
 mod metric;
 mod presence;
+mod reaction;
 pub mod setpoint;
 mod shortfall;
 pub mod smoothing;

@@ -20,6 +20,7 @@ use super::floor::KnownGoodRate;
 use super::growth::{growth_ticks, Growth};
 use super::history::RateHistory;
 use super::policy_ticks;
+use super::reaction::Reaction;
 use super::shortfall::Shortfall;
 use super::threshold::EXTREME_SEVERITY;
 use super::trace::{ArbiterRecord, EvaluationRecord, Participation, TickRecord, TraceRecorder};
@@ -40,13 +41,6 @@ const MAX_LATENCY_DELAY: Duration = Duration::from_secs(60);
 const MAX_LEARNED_COOLDOWN: Duration = POLICY_TICK.saturating_mul(20);
 /// Weight of the latest recovery time in its moving average.
 const RECOVERY_ALPHA: f64 = 0.3;
-/// A violation that shrank to this part of what it was at the last cut is
-/// recovering, so it does not need another cut yet.
-const RECOVERING: f64 = 0.8;
-/// A violation that grew by this factor since the last cut is not waited out...
-const ESCALATING: f64 = 2.0;
-/// ... if it is not just one bad window.
-const ESCALATING_WINDOWS: u32 = 2;
 /// Part of the requests of a window that must have completed for the rate to grow.
 const MIN_COMPLETED: f64 = 0.5;
 /// By which factor an earlier rate has to exceed the present one for its metrics
@@ -65,52 +59,6 @@ pub struct ArbiterConfig {
     pub timing: ControlTiming,
     pub clock: Arc<dyn Clock>,
     pub trace: TraceRecorder,
-}
-
-/// The last backoff. Its effect shows up in the metrics only after the feedback
-/// delay; until then, cutting again would be a reaction to old news.
-struct Backoff {
-    /// When each constraint started to wait for the effect: when the rate
-    /// reached the intended value, or when its violation was last found to be
-    /// shrinking. The last entry is for missing completions.
-    waiting_since: Vec<Instant>,
-    /// When that ends, if it does not depend on the latency any more.
-    waiting_until: Vec<Option<Instant>>,
-    /// Highest momentary severity of each constraint while it waited.
-    peak: Vec<f64>,
-    /// How bad it was at the cut, by the worst metric. One event shows in several
-    /// of them, and not in all at the same time. After a command, that is not
-    /// known until the next window ends.
-    level: Option<f64>,
-    /// Each constraint: for how many windows it has been much worse than that.
-    worse: Vec<u32>,
-    /// This cut did not wait for the effect of the one before. The same news
-    /// must not lead to a third.
-    escalated: bool,
-    /// The known-good floor reduced this cut.
-    floored: bool,
-    /// Somebody lowered the rate; no constraint asked for it.
-    commanded: bool,
-}
-
-impl Backoff {
-    fn is_waiting(&self, slot: usize, delay: Duration, now: Instant) -> bool {
-        match self.waiting_until[slot] {
-            Some(end) => now < end,
-            None => now.duration_since(self.waiting_since[slot]) < delay,
-        }
-    }
-
-    fn wait_again(&mut self, slot: usize, now: Instant) {
-        self.waiting_since[slot] = now;
-        self.waiting_until[slot] = None;
-    }
-}
-
-/// A cut that rate-of-change limits spread over several ticks.
-struct Descent {
-    target: f64,
-    binding: usize,
 }
 
 /// Rate controller that composes constraints and applies rate-wide policies.
@@ -136,20 +84,13 @@ pub struct Arbiter {
     /// Latest measured p99, as an estimate of how long requests take.
     latency: Duration,
     cooldown_until: Instant,
-    backoff: Option<Backoff>,
-    descent: Option<Descent>,
-    /// Severity of each constraint at the last cut; the last entry is for
-    /// missing completions.
-    cut_severity: Vec<f64>,
-    /// Start of the current run of violations, from its first cut.
-    episode: Option<Instant>,
+    /// Cuts, commands and violations whose effect or end is awaited.
+    reaction: Reaction,
     /// Average time from the first cut to the end of an episode, in seconds.
     recovery: Option<f64>,
     stalled_since: Option<Instant>,
     /// At least one request has completed.
     answered: bool,
-    /// The rate that caused the violation that is going on.
-    culprit: Option<f64>,
 
     binding: Option<usize>,
     backoff_count: u32,
@@ -180,7 +121,7 @@ impl Arbiter {
             ceiling.start_now();
         }
         Self {
-            cut_severity: vec![0.0; config.constraints.len() + 1],
+            reaction: Reaction::new(config.constraints.len() + 1),
             constraints: config.constraints,
             rate,
             bounds,
@@ -198,13 +139,9 @@ impl Arbiter {
             held: None,
             latency: Duration::ZERO,
             cooldown_until: now,
-            backoff: None,
-            descent: None,
-            episode: None,
             recovery: None,
             stalled_since: None,
             answered: false,
-            culprit: None,
             binding: None,
             backoff_count: 0,
             ticks: 0,
@@ -213,7 +150,7 @@ impl Arbiter {
         }
     }
 
-    /// Slot in `cut_severity` and `binding` that stands for a stalled target.
+    /// Slot in `reaction` and `binding` that stands for a stalled target.
     fn stall_slot(&self) -> usize {
         self.constraints.len()
     }
@@ -265,120 +202,26 @@ impl Arbiter {
         patience.max(timing.request_timeout + timing.control_interval + timing.metrics_delay)
     }
 
-    /// Whether a cut requested by `slot` should happen now.
-    fn may_cut(&mut self, slot: usize, severity: f64, momentary: f64, now: Instant) -> bool {
-        let delay = self.delay_for(slot);
-        let at_last_cut = self.cut_severity[slot];
-        let Some(backoff) = &mut self.backoff else {
-            return true;
-        };
-        if backoff.is_waiting(slot, delay, now) {
-            // Old news: it may still get worse before the cut shows.
-            backoff.peak[slot] = backoff.peak[slot].max(momentary);
-            return !backoff.escalated
-                && severity >= EXTREME_SEVERITY
-                && backoff.worse[slot] >= ESCALATING_WINDOWS;
-        }
-        if momentary < 1.0 {
-            // Only the smoothing still remembers it.
-            return false;
-        }
-        let shrinking = severity <= RECOVERING * at_last_cut
-            || (severity >= EXTREME_SEVERITY && momentary < RECOVERING * backoff.peak[slot]);
-        if shrinking && momentary.is_finite() {
-            // The cut works. Give it another delay, and judge the next step
-            // from here.
-            backoff.wait_again(slot, now);
-            backoff.peak[slot] = momentary;
-            self.cut_severity[slot] = severity;
-            return false;
-        }
-        true
+    /// Same for every slot, the last of which is for missing completions.
+    fn delays(&self) -> Vec<Duration> {
+        (0..=self.constraints.len())
+            .map(|slot| self.delay_for(slot))
+            .collect()
     }
 
     /// Whether the metrics may still show the rate before it was lowered by a
     /// command.
     fn awaits_command(&self, slot: usize, now: Instant) -> bool {
-        self.backoff
-            .as_ref()
-            .is_some_and(|b| b.commanded && b.is_waiting(slot, self.delay_for(slot), now))
+        self.reaction
+            .awaits_command(slot, self.delay_for(slot), now)
     }
 
     /// Wait for the effect of a command that has lowered the rate, as after a
     /// cut. Otherwise the new rate gets a cut for what the old one has caused.
-    ///
-    /// The wait starts when a clearly higher rate was last applied. So commands
-    /// that hardly change the rate do not put off a cut again and again.
     fn wait_for_command(&mut self, now: Instant) {
-        let Some(since) = self.history.last_above(self.rate * CLEARLY_HIGHER) else {
-            return;
-        };
-        let slots = self.constraints.len() + 1;
-        if (0..slots).all(|slot| now.duration_since(since) >= self.delay_for(slot)) {
-            return;
-        }
-        let mut waiting_since = vec![since; slots];
-        if let Some(backoff) = &self.backoff {
-            if backoff.waiting_since.iter().all(|at| *at >= since) {
-                return;
-            }
-            for (at, old) in waiting_since.iter_mut().zip(&backoff.waiting_since) {
-                *at = since.max(*old);
-            }
-        }
-        self.backoff = Some(Backoff {
-            waiting_since,
-            waiting_until: vec![None; slots],
-            peak: vec![0.0; slots],
-            level: None,
-            worse: vec![0; slots],
-            escalated: false,
-            floored: false,
-            commanded: true,
-        });
-    }
-
-    /// Decide with the first window that ends after a command what may end the
-    /// wait for it.
-    ///
-    /// If a limit was violated already, the requests from before can get slower
-    /// for as long as the target works on their queue. So the wait follows the
-    /// latency, and it does not matter how bad it gets, unless requests pile up
-    /// at the new rate as well. If all was well, there is
-    /// no such queue: what gets bad now is news, and must neither prolong the
-    /// wait nor be ignored. In both cases, a wait that is over stays over.
-    fn see_command(&mut self, momentary: &[f64], now: Instant) {
-        let delays: Vec<_> = (0..momentary.len()).map(|i| self.delay_for(i)).collect();
-        let Some(backoff) = self.backoff.as_mut().filter(|b| b.commanded) else {
-            return;
-        };
-        let is_first = backoff.level.is_none();
-        if is_first {
-            let worst = momentary.iter().copied().fold(0.0, f64::max);
-            backoff.level = Some(worst.max(1.0));
-            backoff.escalated = worst >= 1.0;
-        }
-        for (slot, delay) in delays.into_iter().enumerate() {
-            if backoff.waiting_until[slot].is_some() {
-                continue;
-            }
-            if is_first && !backoff.escalated {
-                backoff.waiting_until[slot] = Some(backoff.waiting_since[slot] + delay);
-            } else if !backoff.is_waiting(slot, delay, now) {
-                backoff.waiting_until[slot] = Some(now);
-            }
-        }
-    }
-
-    /// Requests pile up at the new rate. So it is not only the old ones that are
-    /// slow, and the metrics can be judged.
-    fn stop_waiting_for_command(&mut self, now: Instant) {
-        let Some(backoff) = self.backoff.as_mut().filter(|b| b.commanded) else {
-            return;
-        };
-        for end in &mut backoff.waiting_until {
-            *end = Some(end.map_or(now, |end| end.min(now)));
-        }
+        let since = self.history.last_above(self.rate * CLEARLY_HIGHER);
+        let delays = self.delays();
+        self.reaction.command(self.rate, since, &delays, now);
     }
 
     /// Where a cut by `slot` leads, after the known-good floor.
@@ -391,7 +234,7 @@ impl Arbiter {
                 .map_or(true, |c| c.class() == ConstraintClass::Catastrophic);
         match self.known_good.floor() {
             Some(floor) if !catastrophic && target < floor => {
-                let was_floored = self.backoff.as_ref().is_some_and(|b| b.floored);
+                let was_floored = self.reaction.last_cut_was_floored();
                 if was_floored && self.rate <= floor * 1.001 {
                     // Already waited at the floor, and the violation persists.
                     tracing::info!(floor, "known-good floor no longer holds, discarding it");
@@ -415,34 +258,14 @@ impl Arbiter {
         momentary: &[f64],
         now: Instant,
     ) {
-        self.cut_severity.copy_from_slice(severities);
         let delay = self.delay_for(slot);
-        let escalated = self
-            .backoff
-            .as_ref()
-            .is_some_and(|b| b.is_waiting(slot, delay, now));
-        // What the cut was made for. If smoothing still hid how bad it is, the
-        // cut was too gentle, and another one has to be possible.
-        let worst = severities.iter().copied().fold(0.0, f64::max);
-        let level = match worst >= EXTREME_SEVERITY {
-            true => momentary.iter().copied().fold(worst, f64::max),
-            false => worst,
-        };
-        self.backoff = Some(Backoff {
-            waiting_since: vec![now; severities.len()],
-            waiting_until: vec![None; severities.len()],
-            peak: momentary.to_vec(),
-            level: Some(level),
-            worse: vec![0; severities.len()],
-            escalated,
-            floored,
-            commanded: false,
-        });
+        let begins = self
+            .reaction
+            .cut(slot, floored, severities, momentary, delay, now);
         self.backoff_count += 1;
-        if self.episode.is_none() {
-            self.episode = Some(now);
+        if begins {
             self.growth
-                .record_failure(self.culprit.unwrap_or(self.rate));
+                .record_failure(self.reaction.culprit().unwrap_or(self.rate));
         }
 
         let learned = self.recovery.map_or(Duration::ZERO, |secs| {
@@ -486,7 +309,7 @@ impl Arbiter {
         let latency = self.timing.metrics_delay + self.latency.min(MAX_LATENCY_DELAY);
         self.shortfall.observe(summary, &self.history, latency, now);
         if self.shortfall.is_certain() {
-            self.stop_waiting_for_command(now);
+            self.reaction.requests_pile_up(now);
         }
         if let Some(ns) = summary.latency_p99_ns {
             self.latency = Duration::from_nanos(ns);
@@ -539,39 +362,26 @@ impl Arbiter {
             .collect();
         momentary.push(severities[stall_slot]);
 
-        let level = self.backoff.as_ref().and_then(|b| b.level);
-        self.see_command(&momentary, now);
-        if let (Some(backoff), Some(level)) = (&mut self.backoff, level) {
-            for (worse, momentary) in backoff.worse.iter_mut().zip(&momentary) {
-                // Severities have no upper bound here: after a bad start it can
-                // still get much worse. What is infinitely bad counts as worse
-                // than itself, since nothing shows whether it did get worse: a
-                // target that does not answer after the first cut gets a second.
-                let is_worse = *momentary >= ESCALATING * level && *momentary > 1.0;
-                *worse = if is_worse { *worse + 1 } else { 0 };
-            }
-        }
+        let delays = self.delays();
+        self.reaction.window(&momentary, &delays, now);
 
         let violated = stalled || evaluations.iter().flatten().any(|e| e.violated);
-        if !violated {
-            self.culprit = None;
-        } else if self.culprit.is_none() {
-            let worst = (0..severities.len())
-                .max_by(|a, b| severities[*a].total_cmp(&severities[*b]))
-                .unwrap_or(stall_slot);
-            self.culprit = self.history.rate_before(now, self.delay_for(worst));
-        }
+        let worst = (0..severities.len())
+            .max_by(|a, b| severities[*a].total_cmp(&severities[*b]))
+            .unwrap_or(stall_slot);
+        let caused = self.delay_for(worst);
+        self.reaction
+            .violation(violated, || self.history.rate_before(now, caused));
         let healthy = !stalled
             && summary.total_requests > 0
             && evaluations.iter().any(Option::is_some)
             && evaluations.iter().flatten().all(|e| e.healthy);
         if summary.total_requests > 0 && !violated {
-            if let Some(start) = self.episode.take() {
-                let secs = now.duration_since(start).as_secs_f64();
+            if let Some(length) = self.reaction.violation_over(now) {
+                let secs = length.as_secs_f64();
                 self.recovery = Some(self.recovery.map_or(secs, |old| {
                     RECOVERY_ALPHA * secs + (1.0 - RECOVERY_ALPHA) * old
                 }));
-                self.cut_severity.fill(0.0);
             }
         }
         let slowest = (0..self.constraints.len())
@@ -616,7 +426,12 @@ impl Arbiter {
         let mut desired = vec![None; self.constraints.len()];
         let mut cut: Option<(f64, usize, bool)> = None;
         let mut consider_cut = |this: &mut Self, slot: usize, factor: f64| {
-            if this.may_cut(slot, severities[slot], momentary[slot], now) {
+            let delay = this.delay_for(slot);
+            let (severity, momentary) = (severities[slot], momentary[slot]);
+            let verdict = this
+                .reaction
+                .consider_cut(slot, severity, momentary, delay, now);
+            if verdict.cuts() {
                 let (target, floored) = this.cut_target(slot, factor, severities[slot]);
                 if cut.map_or(true, |(lowest, ..)| target < lowest) {
                     cut = Some((target, slot, floored));
@@ -663,12 +478,9 @@ impl Arbiter {
         let engaged = cut.is_some();
         if let Some((target, slot, floored)) = cut {
             self.start_backoff(slot, floored, &severities, &momentary, now);
-            self.descent = Some(Descent {
-                target,
-                binding: slot,
-            });
+            self.reaction.descend_to(target, slot);
         }
-        if let Some(descent) = &self.descent {
+        if let Some(descent) = self.reaction.descent() {
             if descent.target <= rate {
                 rate = descent.target;
                 binding = Some(descent.binding);
@@ -681,14 +493,7 @@ impl Arbiter {
         let rate = rate
             .max(lowest)
             .clamp(self.bounds.min_rps, self.bounds.max_rps);
-        if let Some(descent) = &self.descent {
-            if let Some(backoff) = &mut self.backoff {
-                (0..=self.constraints.len()).for_each(|slot| backoff.wait_again(slot, now));
-            }
-            if rate <= descent.target.max(self.bounds.min_rps) * 1.001 {
-                self.descent = None;
-            }
-        }
+        self.reaction.applied(rate, self.bounds.min_rps, now);
         let bound = if rate <= self.bounds.min_rps * 1.001 {
             Some(Bound::Lowest)
         } else if rate >= self.bounds.max_rps * 0.999 {
@@ -801,10 +606,6 @@ impl Arbiter {
         let lowered = rate < self.rate;
         self.rate = rate;
         if lowered {
-            // A cut that is still under way may lead further down.
-            if self.descent.as_ref().is_some_and(|d| d.target >= rate) {
-                self.descent = None;
-            }
             self.wait_for_command(now);
         } else {
             self.last_increase = Some(now);
@@ -859,11 +660,8 @@ impl RateController for Arbiter {
         }
         self.last_tick = now;
         // Whatever was in progress belongs to the time before the hold.
-        self.backoff = None;
-        self.descent = None;
-        self.episode = None;
+        self.reaction.resume();
         self.stalled_since = None;
-        self.culprit = None;
         if let Some(held) = self.held.take() {
             // The rate may have been held for less than a window.
             self.history.record(now, held);
@@ -871,7 +669,6 @@ impl RateController for Arbiter {
         }
         self.history.start_over(now);
         self.cooldown_until = now;
-        self.cut_severity.fill(0.0);
         self.known_good.restart_streak();
         for c in &mut self.constraints {
             c.on_resume(now);

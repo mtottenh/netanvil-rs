@@ -364,3 +364,140 @@ fn decision_command_during_a_cut() {
     sim.controller.finish().unwrap();
     print_trace(&path, 100, 112);
 }
+
+// ---------------------------------------------------------------------------
+// A transition that nobody seems to have intended
+// ---------------------------------------------------------------------------
+
+fn state_of(sim: &Loop, id: &str, name: &str) -> Option<f64> {
+    let info = sim.controller.controller_info();
+    info.params["constraints"]
+        .as_array()?
+        .iter()
+        .find(|c| c["id"] == json!(id))?["state"][name]
+        .as_f64()
+}
+
+fn metric_of(sim: &Loop, name: &str) -> Option<f64> {
+    sim.controller
+        .controller_state()
+        .iter()
+        .find(|m| m.name == name)
+        .map(|m| m.value)
+}
+
+const BACKOFFS: &str = "netanvil_arbiter_backoffs_total";
+const FAILURE_RATE: &str = "netanvil_arbiter_failure_rate_requests_per_second";
+
+/// `set_gains` while the autotuning is recovering from an overshoot.
+///
+/// The command makes the constraint `Tuned`, but the overshoot is not ended, so
+/// the constraint reports a violation in every window from then on, whatever the
+/// metric says. The arbiter then never ends the episode of violations: it does
+/// not learn where the target fails again, nor how long a recovery takes.
+///
+/// `delay` is the number of windows between the first cut for the overshoot and
+/// the command. With enough of them the overshoot is over, and all is well.
+///
+/// Returns the rate at which the target is believed to fail, 300 s after each of
+/// the two later drops of the capacity, and the number of cuts and the highest
+/// rate after the last drop.
+fn gains_during_an_overshoot(delay: usize, verbose: bool) -> ([Option<f64>; 2], f64, f64) {
+    let config = p99_setpoint(100.0, json!({}));
+    let mut sim = traced(config, 3.0, 3600.0, None);
+    let mut queue = RequestQueue::pool(1);
+    // Two later, unrelated violations: the capacity falls from 1000 rps to 500
+    // at 1200 s, and to 250 at 2100 s.
+    queue.servers = Box::new(|t: f64| match t {
+        t if t < 1200.0 => 20.0,
+        t if t < 2100.0 => 10.0,
+        _ => 5.0,
+    });
+    let mut overshoot_at = None;
+    let mut commanded = false;
+    let mut believed = [None; 2];
+    let (mut cuts_before, mut highest): (f64, f64) = (0.0, 0.0);
+    for _ in 0..1000 {
+        let rate = sim.rate();
+        let summary = queue.window(rate, sim.dt);
+        sim.time += sim.dt;
+        sim.clock.advance(Duration::from_secs_f64(sim.dt));
+        let backoffs = metric_of(&sim, BACKOFFS).unwrap_or(0.0);
+        sim.controller.update(&summary);
+        let cut_by_pid = metric_of(&sim, BACKOFFS).unwrap_or(0.0) > backoffs
+            && sim.controller.last_binding() == Some("pid");
+        let tuning = state_of(&sim, "pid", "tuning") == Some(1.0);
+        if overshoot_at.is_none() && cut_by_pid && tuning {
+            overshoot_at = Some(sim.time);
+        }
+        if let Some(at) = overshoot_at {
+            if !commanded && sim.time >= at + delay as f64 * sim.dt {
+                commanded = true;
+                let gains = json!({ "kp": 0.05, "ki_per_s": 0.005, "kd_s": 0.0 });
+                let answer = sim.controller.apply_update("constraint.pid.set_gains", &gains);
+                if verbose {
+                    eprintln!("  t={:.0}: set_gains -> {answer:?}", sim.time);
+                }
+            }
+        }
+        if sim.time == 1500.0 {
+            believed[0] = metric_of(&sim, FAILURE_RATE);
+        }
+        if sim.time == 2400.0 {
+            believed[1] = metric_of(&sim, FAILURE_RATE);
+        }
+        if sim.time <= 2100.0 {
+            cuts_before = metric_of(&sim, BACKOFFS).unwrap_or(0.0);
+        } else {
+            highest = highest.max(rate);
+        }
+        let shown = sim.time < 200.0
+            || (sim.time > 1190.0 && sim.time < 1300.0)
+            || (sim.time > 2090.0 && sim.time < 2200.0);
+        if verbose && shown {
+            eprintln!(
+                "{} | tuning={:?} failure_rate={:?} backoffs={:?}",
+                show(&sim, rate, &summary),
+                state_of(&sim, "pid", "tuning"),
+                metric_of(&sim, FAILURE_RATE),
+                metric_of(&sim, BACKOFFS),
+            );
+        }
+    }
+    assert!(commanded, "there was no overshoot to interrupt");
+    let cuts = metric_of(&sim, BACKOFFS).unwrap_or(0.0) - cuts_before;
+    (believed, cuts, highest)
+}
+
+#[test]
+fn unintended_gains_during_an_overshoot_windows() {
+    let delay = std::env::var("DELAY").ok().and_then(|d| d.parse().ok()).unwrap_or(0);
+    let result = gains_during_an_overshoot(delay, true);
+    eprintln!("{result:?}");
+}
+
+/// The same command, in the window of the first cut for the overshoot and three
+/// windows later, when the overshoot is over. In both runs the rate is cut again
+/// when the capacity falls to 250 rps, at about 500 rps. Only the second run
+/// learns from it where the target fails now.
+#[test]
+fn unintended_gains_during_an_overshoot() {
+    let mut believed_at_the_end = Vec::new();
+    for delay in [0, 3] {
+        let (believed, cuts, highest) = gains_during_an_overshoot(delay, false);
+        println!(
+            "set_gains {delay} windows after the cut: failure rate believed after the drop to \
+             500 rps: {:?}, after the drop to 250 rps: {:?}; {cuts} cuts after that drop, from \
+             at most {highest:.0} rps",
+            believed[0].map(f64::round),
+            believed[1].map(f64::round),
+        );
+        assert!(cuts >= 1.0);
+        assert!(highest < 600.0);
+        believed_at_the_end.push(believed[1].unwrap());
+    }
+    // During the overshoot: still the rate of the very first failure.
+    assert_between("failure rate, stuck", believed_at_the_end[0], 900.0, 1100.0);
+    // After it: the rate of the last one.
+    assert_between("failure rate, not stuck", believed_at_the_end[1], 400.0, 600.0);
+}

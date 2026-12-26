@@ -1032,3 +1032,140 @@ impl Constraint for SetpointConstraint {
         }
     }
 }
+
+// SCRATCH for the assessment of the rate control. Not for main.
+#[cfg(test)]
+mod scratch_tests {
+    use netanvil_types::{ExternalMetricRef, MetricRef, MetricsSummary, SmootherConfig};
+
+    use super::super::history::RateHistory;
+    use super::*;
+
+    const DT: Duration = Duration::from_secs(3);
+
+    struct Bench {
+        constraint: SetpointConstraint,
+        history: RateHistory,
+        now: Instant,
+        rate: f64,
+    }
+
+    impl Bench {
+        /// A setpoint of 100 on a signal that rises with the rate, with gains to
+        /// be found by autotuning.
+        fn new() -> Self {
+            let now = Instant::now();
+            let config = SetpointConstraintConfig {
+                id: "load".into(),
+                metric: MetricRef::External(ExternalMetricRef::new(
+                    "load",
+                    SignalDirection::HigherIsWorse,
+                )),
+                smoother: None,
+                target: 100.0,
+                gains: GainsConfig::Auto {
+                    autotune_duration: GainsConfig::DEFAULT_AUTOTUNE_DURATION,
+                    smoothing: 1.0,
+                },
+            };
+            let smoother = Smoother::new(&SmootherConfig::None, DT);
+            Self {
+                constraint: SetpointConstraint::new(&config, smoother, DT, now),
+                history: RateHistory::default(),
+                now,
+                rate: 100.0,
+            }
+        }
+
+        /// One window with this value of the signal. The arbiter applies what the
+        /// constraint asks for.
+        fn window(&mut self, value: f64) -> Evaluation {
+            self.now += DT;
+            self.history.record(self.now, self.rate);
+            let summary = MetricsSummary {
+                total_requests: (self.rate * 3.0) as u64,
+                window_duration: DT,
+                external_signals: vec![("load".into(), value)],
+                ..Default::default()
+            };
+            let evaluation = self.constraint.evaluate(&EvalContext {
+                summary: &summary,
+                now: self.now,
+                dt: 3.0,
+                rate: self.rate,
+                history: &self.history,
+                delay: DT,
+                last_increase: None,
+            });
+            let applied = match evaluation.request {
+                RateRequest::Cut(factor) => self.rate * factor,
+                RateRequest::Track(rate) => rate,
+                _ => self.rate,
+            };
+            self.constraint.settle(self.rate, applied);
+            self.constraint.decided(applied, Some("load"), None, DT);
+            self.rate = applied;
+            evaluation
+        }
+    }
+
+    /// The command `set_gains` makes the constraint `Tuned` whatever it was doing.
+    /// If it was recovering from an overshoot of the autotuning, the overshoot is
+    /// never ended: the constraint reports a violation in every window from then
+    /// on, with the metric at half the target.
+    #[test]
+    fn set_gains_during_an_overshoot_leaves_a_violation_that_never_ends() {
+        let mut bench = Bench::new();
+        // On the way up, the signal is far below the target.
+        for _ in 0..3 {
+            let evaluation = bench.window(40.0);
+            assert!(!evaluation.violated);
+        }
+        // Then it is at twice the target: an overshoot, which is cut.
+        let evaluation = bench.window(200.0);
+        assert!(matches!(evaluation.request, RateRequest::Cut(_)));
+        assert!(evaluation.violated);
+        assert!(matches!(bench.constraint.mode, Mode::Approach));
+        assert!(bench.constraint.approach.overshoot.is_some());
+
+        let gains = json!({ "kp": 0.05, "ki_per_s": 0.005, "kd_s": 0.0 });
+        bench.constraint.apply_update("set_gains", &gains).unwrap();
+
+        // The state that no transition was written for.
+        assert!(matches!(bench.constraint.mode, Mode::Tuned));
+        assert!(bench.constraint.approach.overshoot.is_some());
+        // Ten minutes at half the target, and it still counts as violated.
+        for _ in 0..200 {
+            let evaluation = bench.window(50.0);
+            assert!(matches!(evaluation.request, RateRequest::Track(_)));
+            assert!(evaluation.severity < 0.6);
+            assert!(evaluation.violated, "the overshoot has ended");
+        }
+        // Only what aborts a test ends it: a hold and release, a lost signal, a
+        // command of the arbiter, or a new target.
+        bench.constraint.on_resume(bench.now);
+        assert!(!bench.window(50.0).violated);
+    }
+
+    /// The same command one window after the overshoot has ended is harmless.
+    #[test]
+    fn set_gains_after_the_overshoot_is_fine() {
+        let mut bench = Bench::new();
+        for _ in 0..3 {
+            bench.window(40.0);
+        }
+        assert!(bench.window(200.0).violated);
+        // The cut works: the signal falls, and the overshoot ends.
+        let mut windows = 0;
+        while bench.constraint.approach.overshoot.is_some() {
+            bench.window(50.0);
+            windows += 1;
+            assert!(windows < 20);
+        }
+        let gains = json!({ "kp": 0.05, "ki_per_s": 0.005, "kd_s": 0.0 });
+        bench.constraint.apply_update("set_gains", &gains).unwrap();
+        for _ in 0..20 {
+            assert!(!bench.window(50.0).violated);
+        }
+    }
+}

@@ -10,7 +10,7 @@ use netanvil_api::{ControlServer, SharedState, TestSide};
 use netanvil_core::report::ProgressLine;
 use netanvil_core::WorkerCommand;
 use netanvil_proto::log::Log;
-use netanvil_runner::Hooks;
+use netanvil_runner::{Hooks, Machine};
 use netanvil_serve::Access;
 use netanvil_types::{
     MetricsSource, NetAnvilError, PluginType, ProtocolConfig, RateConfig, TestConfig,
@@ -53,7 +53,10 @@ pub fn run(
         // Before the test looks how many connections it can have.
         netanvil_dashboard::open_files();
     }
-    let test = netanvil_runner::prepare(config).map_err(|e| match e {
+    let load = config.planned_load();
+    // The API only starts once there is a test.
+    let machine = Machine::this().reserve_files(api.as_ref().map_or(0, |_| ControlServer::FILES));
+    let test = netanvil_runner::prepare_on(&machine, config, load).map_err(|e| match e {
         // For example a plugin with a syntax error.
         NetAnvilError::Config(_) => Failure::usage(e),
         _ => anyhow::Error::from(e).into(),

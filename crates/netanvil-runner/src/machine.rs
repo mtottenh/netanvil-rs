@@ -24,6 +24,8 @@ pub struct Machine {
     root: PathBuf,
     /// How many files this process may open.
     open_file_limit: Option<u64>,
+    /// How many it is going to open that a test does not know of.
+    reserved_files: u64,
 }
 
 /// The ports that the kernel assigns to sockets that do not ask for one.
@@ -55,8 +57,15 @@ impl std::fmt::Display for LocalPorts {
 }
 
 /// Whether this error means that the process has as many open files as it may.
-pub fn has_no_file_left(error: &io::Error) -> bool {
+fn has_no_file_left(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::EMFILE)
+}
+
+/// The same for what people get to see. That of the engine is not an
+/// [`io::Error`], but has the text of one.
+pub fn is_out_of_files(error: &(dyn std::error::Error + 'static)) -> bool {
+    let code = format!("(os error {})", libc::EMFILE);
+    error.to_string().contains(&code)
 }
 
 /// How often a cgroup used up its CPU quota. Running totals.
@@ -92,6 +101,7 @@ impl Machine {
         Self {
             root: root.into(),
             open_file_limit,
+            reserved_files: 0,
         }
     }
 
@@ -103,8 +113,16 @@ impl Machine {
         self.read(path)?.trim().parse().ok()
     }
 
-    /// Files that this process has open for good, and how many it may have. If it
-    /// cannot even open one more to find out, it has as many as it may.
+    /// Leave this many files for whatever the process starts after a test was
+    /// prepared.
+    pub fn reserve_files(mut self, files: u64) -> Self {
+        self.reserved_files += files;
+        self
+    }
+
+    /// Files that this process has open for good or are reserved, and how many it
+    /// may have. If it cannot even open one more to find out, it has as many as it
+    /// may.
     pub(crate) fn open_files(&self) -> Option<(u64, u64)> {
         let limit = self.open_file_limit?;
         let open = match fs::read_dir(self.root.join("proc/self/fd")) {
@@ -130,7 +148,7 @@ impl Machine {
             };
             number.is_ok_and(|number| number < limit) && stays
         });
-        Some((stays_open.count() as u64, limit))
+        Some((stays_open.count() as u64 + self.reserved_files, limit))
     }
 
     /// The inodes of sockets that stay open: those that wait for connections, and
@@ -500,9 +518,21 @@ pub(crate) mod fixture {
 mod tests {
     use super::fixture::{Fixture, PORTS};
     use super::*;
+    use netanvil_types::NetAnvilError;
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_lack_of_files_is_known_from_the_text_of_an_error() {
+        let engine_says = |errno| {
+            let error = io::Error::from_raw_os_error(errno);
+            NetAnvilError::Engine(format!("cannot create the I/O runtime: {error}"))
+        };
+        assert!(is_out_of_files(&engine_says(libc::EMFILE)));
+        assert!(!is_out_of_files(&engine_says(libc::EACCES)));
+        assert!(is_out_of_files(&io::Error::from_raw_os_error(libc::EMFILE)));
     }
 
     #[test]

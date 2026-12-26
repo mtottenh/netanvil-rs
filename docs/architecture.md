@@ -454,9 +454,9 @@ of the targets. A missing file means that a limit is not known, and nothing is
 said about it.
 
 A test is **refused** only if it could not send anything, whatever the target
-does: if the open files are not enough for the runtime of each worker and one
-connection, if there is no local port, or if the test wants TCP Fast Open and the
-kernel does not allow it. All else is a **warning**:
+does: if the open files are not enough for the runtime and the event log of each
+worker, the control API and one connection, if there is no local port, or if the
+test wants TCP Fast Open and the kernel does not allow it. All else is a **warning**:
 
 - *UDP sockets, with a configured limit.* The default limit leaves some local ports
   free: all workers together use nine tenths of them at most.

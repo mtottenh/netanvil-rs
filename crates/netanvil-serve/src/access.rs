@@ -316,12 +316,19 @@ pub(crate) enum Person {
     Named(Name),
 }
 
+impl Person {
+    /// With the ID of the user, if there is a list of them.
+    pub fn new(user: Option<&String>, name: &Name) -> Self {
+        match user {
+            Some(id) => Self::User(id.clone()),
+            None => Self::Named(name.clone()),
+        }
+    }
+}
+
 impl Who {
     pub(crate) fn person(&self) -> Person {
-        match &self.user {
-            Some(id) => Person::User(id.clone()),
-            None => Person::Named(self.name.clone()),
-        }
+        Person::new(self.user.as_ref(), &self.name)
     }
 
     /// Whether that is the same person or program, maybe with a newer certificate. The

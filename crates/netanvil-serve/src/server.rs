@@ -71,6 +71,9 @@ impl Service {
 
     pub const CHANGES_PERIOD: Duration = Duration::from_secs(60);
 
+    /// The same for logins, which have a line each as well.
+    pub const MAX_LOGINS: usize = 600;
+
     /// How long the body of a request may take.
     pub const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 

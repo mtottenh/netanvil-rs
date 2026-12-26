@@ -216,8 +216,9 @@ Refusals and signals can come in any number. If the same one comes again and aga
 is at most one line per minute: for the first one at once, and for the last one at the
 end of the minute, so it can come after others with a later _time_. _left\_out_ says how
 many there were in between. A signal with another name or for another test is not the
-same. If one certificate has more than 100 different ones within a minute, each further
-signal has a line, and all further refusals share one. Refused logins from one network
+same. If there are more than 100 different ones of one person within a minute, with however
+many certificates, all further signals share one line per minute, and so do all further
+refusals. So signals and refusals of one person add at most 60 MB a day. Refused logins from one network
 always count as the same, as everybody can send one. The lines that still wait for the end
 of a minute are written when the daemon is stopped, and are lost if it is killed.
 
@@ -226,8 +227,8 @@ minute. The next one is answered with 429, and _Retry-After_ says in how many se
 is room again. Signals have no such limit. A test can always be ended: only if somebody does
 so more than 600 times within a minute, repetitions share their lines, as with signals.
 
-The file grows with each change and with each login. A user can log in as often as he or
-she wants, because many jobs can share one entry in the list. The file can be moved away at
+The file grows with each change and with each login. Many jobs can share one entry in the
+list, but it is only good for 600 logins within a minute. The file can be moved away at
 any time, without a signal to the daemon: it then begins a new one, which only its user can
 read. For example, with this configuration logrotate(8) keeps the last 90 days, if the
 daemon runs as _netanvil_:

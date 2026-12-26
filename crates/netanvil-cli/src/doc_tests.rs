@@ -1995,7 +1995,7 @@ fn limits_of_records() -> Vec<Place> {
         seconds => format!("{seconds} seconds"),
     };
     assert_eq!(Service::CHANGES_PERIOD, Audit::PAUSE);
-    let most = Service::MAX_CHANGES;
+    let (most, logins) = (Service::MAX_CHANGES, Service::MAX_LOGINS);
     let at_most_one = format!("at most one line per {pause}");
     let different = format!("{} different ones", Audit::DIFFERENT);
     let (changes, signals) = (TestInfo::KEPT_CHANGES, TestInfo::KEPT_SIGNALS);
@@ -2017,7 +2017,10 @@ fn limits_of_records() -> Vec<Place> {
         (
             architecture,
             row(architecture, "| Changes of one person |"),
-            vec![format!("| {most} within a {pause}")],
+            vec![
+                format!("| {most} within a {pause}"),
+                format!("{logins} logins"),
+            ],
         ),
         (
             "man/netanvil-cli-test.1.scd",
@@ -2052,6 +2055,7 @@ fn limits_of_records() -> Vec<Place> {
                 different,
                 changes,
                 format!("{most} changes within a {pause}"),
+                format!("{logins} logins within a {pause}"),
             ],
         ),
         (

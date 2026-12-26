@@ -337,7 +337,10 @@ fn serve(service: Service, routes: Routes) -> SocketAddr {
 }
 
 fn bind(port: Port) -> Service {
-    Service::bind(port, "127.0.0.1:0", access()).unwrap()
+    let mut service = Service::bind(port, "127.0.0.1:0", access()).unwrap();
+    // This machine can have a lot to do. Tests about this set it.
+    service.guard.limits.stuck = Duration::from_secs(3600);
+    service
 }
 
 fn service() -> SocketAddr {
@@ -1673,6 +1676,71 @@ fn a_client_gets_one_large_answer_at_a_time() {
     assert_eq!(made(), 3);
 }
 
+/// Asks for a large answer, of which nothing more is read yet.
+fn ask_for_large(addr: SocketAddr) -> Connection {
+    let mut stream = connect(addr, Some("viewer:ann"));
+    let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.read_exact(&mut [0; 100]).unwrap();
+    stream
+}
+
+fn with_large_answers(stuck: Duration) -> SocketAddr {
+    let mut service = bind(Port::LeaderServer);
+    service.guard.limits.stuck = stuck;
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_large));
+    serve(service, routes.with_state(Made::default()))
+}
+
+/// How much comes until the end, and whether that is all.
+fn rest(stream: &mut Connection) -> (usize, bool) {
+    let mut rest = Vec::new();
+    let end = stream.read_to_end(&mut rest);
+    (rest.len(), end.is_ok() && rest.len() > LONG - 100)
+}
+
+/// The network of the first client is gone. The system would only notice after a quarter of
+/// an hour, and until then, the client could not even see its test with a new connection.
+#[test]
+fn an_answer_that_does_not_move_makes_room_for_the_next_one() {
+    let addr = with_large_answers(Duration::from_secs(1));
+    let mut gone = ask_for_large(addr);
+    for _ in 0..2 {
+        assert!(rest(&mut ask_for_large(addr)).1);
+    }
+    let (received, is_all) = rest(&mut gone);
+    assert!(!is_all && received < LONG / 2, "{received}");
+}
+
+/// The one after it waits for as long as it moves at all.
+#[test]
+fn a_slow_client_gets_all_of_its_answer() {
+    let stuck = Duration::from_secs(3);
+    let addr = with_large_answers(stuck);
+    let mut slow = ask_for_large(addr);
+    let next = std::thread::spawn(move || rest(&mut ask_for_large(addr)).1);
+    let begin = Instant::now();
+    let mut part = vec![0; LONG / 50];
+    for _ in 0..45 {
+        slow.read_exact(&mut part).unwrap();
+        std::thread::sleep(stuck / 20);
+    }
+    assert!(begin.elapsed() > 2 * stuck);
+    assert!(!next.is_finished());
+    let (received, _) = rest(&mut slow);
+    assert!(received > LONG / 50 * 5 - 100, "{received}");
+    assert!(next.join().unwrap());
+}
+
+/// It is only in the way of others if there are any.
+#[test]
+fn a_client_can_pause_for_as_long_as_it_wants() {
+    let stuck = Duration::from_millis(100);
+    let mut patient = ask_for_large(with_large_answers(stuck));
+    std::thread::sleep(10 * stuck);
+    assert!(rest(&mut patient).1);
+}
+
 /// However many of them there are.
 #[test]
 fn others_who_do_not_read_their_large_answers_keep_nobody_out() {
@@ -1799,8 +1867,9 @@ fn a_client_is_checked_again_if_an_answer_is_larger_than_expected() {
     std::sync::LazyLock::force(&GROWN);
     let made = Made::default();
     let tls = Tls::new();
-    let service =
+    let mut service =
         Service::bind(Port::LeaderServer, "127.0.0.1:0", access_with(tls.clone())).unwrap();
+    service.guard.limits.stuck = Duration::from_secs(3600);
     let routes = Routes::default().add_large(Permission::ReadTests, route!(get_grown));
     let addr = serve(service, routes.with_state(made.clone()));
     let request = "GET /grown HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";

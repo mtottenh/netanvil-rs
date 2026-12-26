@@ -19,6 +19,7 @@ libc = { workspace = true }
 rustls = { version = "0.23", features = ["ring"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+socket2 = { workspace = true }
 time = { version = "0.3", features = ["std"] }
 tokio = { workspace = true, features = ["io-util"] }
 tokio-rustls = "0.26"
@@ -33,6 +34,5 @@ hyper = { workspace = true, features = ["client"] }
 base64 = "0.22"
 rcgen = "0.13"
 ring = "0.17"
-socket2 = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }

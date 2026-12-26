@@ -1833,8 +1833,17 @@ fn limits_of_services() -> Vec<Place> {
         HealthPort::MAX_HEAD_BYTES / 1024
     );
     let kept = Service::KEPT_CONNECTIONS_PER_CERTIFICATE;
+    let stuck = Service::STUCK.as_secs();
     places.extend(
         [
+            (
+                "- Bodies of `POST /tests`",
+                format!("has not moved for {stuck} seconds"),
+            ),
+            (
+                "- Bodies of `POST /tests`",
+                format!("for up to {for_body} seconds"),
+            ),
             ("**Health.**", probes),
             (
                 "With one certificate, somebody keeps",

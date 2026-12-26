@@ -12,7 +12,9 @@
 //!   route at a time. The place is held until that is done.
 //!
 //! The same holds for large answers ([`LargeAnswers`]): one at a time is made, on another
-//! thread, and it has its place until the client has received it.
+//! thread, and it has its place until the client has received it. If nothing of it gets
+//! through any more, the next one takes the place: its client may have lost the network,
+//! which the system only finds out after a quarter of an hour.
 //!
 //! Whatever reads or makes something large goes through one of these two. They are also
 //! what gives the memory back.
@@ -20,20 +22,25 @@
 //! Commands are small and need no place, so they never wait for any of this.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::panic::resume_unwind;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
+use hyper::body::{Frame, SizeHint};
 use serde::Serialize;
 use tokio::sync::{Mutex as Turns, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 
 use crate::access::Person;
 use crate::guard::Peer;
@@ -56,20 +63,31 @@ const LARGE: u64 = 256 * 1024;
 #[derive(Clone)]
 pub(crate) struct Places {
     all: Arc<Semaphore>,
-    of_clients: Arc<Mutex<HashMap<Person, Weak<Semaphore>>>>,
+    of_clients: Arc<Mutex<HashMap<Person, Weak<OfClient>>>>,
     turn: Arc<Turns<()>>,
+    /// After how long an answer that does not move has to go for the next one.
+    stuck: Duration,
+}
+
+/// The one place of a client.
+struct OfClient {
+    place: Arc<Semaphore>,
+    /// The answer that has it.
+    sending: Mutex<Weak<Sending>>,
 }
 
 /// A place for something large, until it is dropped.
 pub(crate) struct Place {
-    _of_client: OwnedSemaphorePermit,
+    of_client: Arc<OfClient>,
+    _own: OwnedSemaphorePermit,
     _one: OwnedSemaphorePermit,
     turn: Arc<Turns<()>>,
 }
 
 impl Places {
-    pub fn new(places: usize) -> Self {
+    pub fn new(places: usize, stuck: Duration) -> Self {
         Self {
+            stuck,
             all: Arc::new(Semaphore::new(places)),
             of_clients: Arc::default(),
             turn: Arc::default(),
@@ -83,16 +101,24 @@ impl Places {
             let known = clients.get(client).and_then(Weak::upgrade);
             known.unwrap_or_else(|| {
                 clients.retain(|_, one| one.strong_count() > 0);
-                let one = Arc::new(Semaphore::new(1));
+                let one = Arc::new(OfClient {
+                    place: Arc::new(Semaphore::new(1)),
+                    sending: Mutex::default(),
+                });
                 clients.insert(client.clone(), Arc::downgrade(&one));
                 one
             })
         };
         // In this order, so that one client waits only once for a place of all.
-        let of_client = own.acquire_owned().await.expect("never closed");
+        let place = own.place.clone().acquire_owned();
+        let of_client = tokio::select! {
+            place = place => place.expect("never closed"),
+            never = own.make_room(self.stuck) => match never {},
+        };
         let one = self.all.clone().acquire_owned().await;
         Place {
-            _of_client: of_client,
+            of_client: own,
+            _own: of_client,
             _one: one.expect("never closed"),
             turn: self.turn.clone(),
         }
@@ -106,6 +132,17 @@ impl Places {
                          client can only do that once at a time";
             Refused::new(StatusCode::SERVICE_UNAVAILABLE, error)
         })
+    }
+}
+
+impl OfClient {
+    /// End each answer that is stuck, until somebody else has the place.
+    async fn make_room(&self, stuck: Duration) -> Infallible {
+        loop {
+            let sending = self.sending.lock().unwrap().upgrade();
+            let left = sending.map_or(stuck, |sending| sending.end_if_stuck(stuck));
+            tokio::time::sleep(left.max(Duration::from_millis(1))).await;
+        }
     }
 }
 
@@ -432,21 +469,116 @@ fn to_json(value: &impl Serialize) -> Result<Vec<u8>, Refused> {
     json.map_err(|e| Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-/// An answer that holds a place until it has been sent. For a small one, that is at once.
+/// An answer that holds a place until it has been sent.
 fn answer(content_type: &'static str, text: Vec<u8>, place: Option<Place>) -> Response {
-    struct Held(Vec<u8>, #[allow(dead_code)] Option<Place>);
-    impl AsRef<[u8]> for Held {
-        fn as_ref(&self) -> &[u8] {
-            &self.0
-        }
-    }
-    let body = Body::from(Bytes::from_owner(Held(text, place)));
+    let body = match place {
+        Some(place) => Body::new(Sent {
+            left: text.len(),
+            sending: Sending::new(text, place),
+        }),
+        None => Body::from(text),
+    };
     ([(header::CONTENT_TYPE, content_type)], body).into_response()
+}
+
+/// An answer on its way to the client. `None` if it has nothing more to give, or if the next
+/// one has taken its place.
+struct Sending(Mutex<Option<Rest>>);
+
+struct Rest {
+    text: Vec<u8>,
+    sent: usize,
+    /// When there was room for more of it the last time.
+    moved: Instant,
+    _place: Place,
+}
+
+impl Sending {
+    fn new(text: Vec<u8>, place: Place) -> Arc<Self> {
+        let of_client = place.of_client.clone();
+        let sending = Arc::new(Self(Mutex::new(Some(Rest {
+            text,
+            sent: 0,
+            moved: Instant::now(),
+            _place: place,
+        }))));
+        *of_client.sending.lock().unwrap() = Arc::downgrade(&sending);
+        sending
+    }
+
+    /// The next part. A copy, so that nothing else keeps all of it.
+    fn next(&self) -> Option<Bytes> {
+        let mut this = self.0.lock().unwrap();
+        let rest = this.as_mut()?;
+        rest.moved = Instant::now();
+        let end = rest.text.len().min(rest.sent + PART);
+        let part = Bytes::copy_from_slice(&rest.text[rest.sent..end]);
+        rest.sent = end;
+        if end == rest.text.len() {
+            *this = None;
+        }
+        Some(part)
+    }
+
+    /// If it has not moved for this long, it loses its place and its memory. Returns when to
+    /// look again.
+    fn end_if_stuck(&self, stuck: Duration) -> Duration {
+        let mut this = self.0.lock().unwrap();
+        let Some(rest) = &*this else {
+            return stuck;
+        };
+        let left = stuck.saturating_sub(rest.moved.elapsed());
+        if left.is_zero() {
+            *this = None;
+        }
+        left
+    }
+}
+
+/// How much of an answer is given to a connection at a time. The system keeps some more, so
+/// it takes about 40 KB/s to have room for the next part before the answer counts as stuck.
+const PART: usize = 16 * 1024;
+
+/// What a connection gets of an answer.
+struct Sent {
+    sending: Arc<Sending>,
+    /// How many bytes are still to come. The client was told how many there are.
+    left: usize,
+}
+
+impl HttpBody for Sent {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if self.left == 0 {
+            return Poll::Ready(None);
+        }
+        let part = self.sending.next().ok_or_else(|| {
+            let error = "the client did not read this answer, and wanted the next one";
+            io::Error::new(io::ErrorKind::TimedOut, error)
+        });
+        self.left -= part.as_ref().map_or(self.left, Bytes::len);
+        Poll::Ready(Some(part.map(Frame::data)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.left == 0
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.left as u64)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STUCK: Duration = Service::STUCK;
 
     fn name(name: &str) -> Person {
         Person::Named(name.parse().unwrap())
@@ -495,7 +627,7 @@ mod tests {
     /// Without this, whoever opens many connections would have all places.
     #[tokio::test(start_paused = true)]
     async fn everybody_has_one_place_at_most() {
-        let places = Places::new(2);
+        let places = Places::new(2, STUCK);
         let patience = Duration::from_secs(1);
         let ann = places.wait_for(&name("ann"), patience).await.ok().unwrap();
         let again = places.wait_for(&name("ann"), patience).await.err().unwrap();
@@ -516,7 +648,7 @@ mod tests {
     /// Ann waits with many requests, and Bob comes after them.
     #[tokio::test(start_paused = true)]
     async fn many_requests_of_one_client_are_not_all_served_before_those_of_others() {
-        let places = Places::new(1);
+        let places = Places::new(1, STUCK);
         let (served, mut order) = tokio::sync::mpsc::unbounded_channel();
         let clients = ["carl", "ann", "ann", "ann", "bob"];
         for client in clients {

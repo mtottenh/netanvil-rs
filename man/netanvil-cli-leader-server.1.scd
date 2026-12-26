@@ -357,7 +357,8 @@ some large ones are received at a time. A signal or another change is answered w
 if there are more than the test can take, and so are more than 600 changes of one person
 within a minute, see *AUDIT LOG*. A test without a _Content-Length_ counts as a
 large one, however small it is. Whoever does not read a long answer, such as that of
-*GET /tests*, gets the next one only after it, or 503 after 60 seconds.
+*GET /tests*, gets the next one only after it, or 503 after 60 seconds. If nothing of the
+long one could be sent for 3 seconds, it is cut off for the next one.
 
 # FIELDS OF A TEST
 

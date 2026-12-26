@@ -382,10 +382,11 @@ impl Routes {
             let mut handler = handler.route_layer(from_fn_with_state(purpose, require));
             if size == Size::Large {
                 // Whoever is slow to receive an answer only holds up their own next one.
-                let places = Places::new(match route.method {
+                let places = match route.method {
                     Method::GET => Semaphore::MAX_PERMITS,
                     _ => guard.limits.large_bodies,
-                });
+                };
+                let places = Places::new(places, guard.limits.stuck);
                 handler = handler.route_layer(Extension(places));
             }
             router = router.route(&route.path, handler);

@@ -1652,11 +1652,10 @@ large tests must not get in its way:
 - Everything that takes long with a large body is done on another thread, which has an
   ordinary priority. Each of these endpoints works on one body above 256 KiB at a time.
 - For a body above 256 KiB, or one of unknown size, a client needs a place before the
-  service receives it. Each endpoint has 4 places, and one person or program, by the
-  name in the certificate, has at most one of them. Two certificates with the same name
-  are the same person here, also if they are of different kinds, as they are for who may
-  change a test. So whoever sends slowly keeps out nobody else, and all bodies together
-  have a limited size. Whoever gets no place within 60 seconds is refused with 503. The
+  service receives it. Each endpoint has 4 places, and one person or program has at most
+  one of them, with all certificates together: those of one entry in the list of users, or
+  without such a list, those with the same name, also if they are of different kinds. So
+  whoever sends slowly keeps out nobody else, and all bodies together have a limited size. Whoever gets no place within 60 seconds is refused with 503. The
   place is kept until the body has been worked on, also if the client hangs up. As
   agents have places of their own for the tests of leaders, those do not wait for tests
   that are started by hand, and neither do their lists of revoked certificates.
@@ -1667,9 +1666,10 @@ large tests must not get in its way:
   bytes in a list takes more than ten times as much memory, and lists in lists up to
   sixty times. So a body takes up to 300 MB while it is read, and the service gives this
   back to the system afterwards. An agent, and a `test` with `--api-port`, only does so
-  when its test is over: it takes tens of milliseconds, and could delay the requests. A plugin in base64 is one value, but as an array of
-  numbers it has one for each byte. `POST /tests` also refuses a test if it would be too
-  large for the agents with all its defaults.
+  when its test is over: it takes tens of milliseconds, and could delay the requests. A
+  plugin in base64 is one value, but as an array of numbers it has one for each byte.
+  `POST /tests` also refuses a test if it would be too large for the agents with all its
+  defaults.
 - A test for agents can have at most 500,000 targets, whether a daemon or
   `netanvil-cli leader` gives it to them. Each agent looks at all of them before it is
   ready, which has to happen in time.
@@ -1681,10 +1681,18 @@ large tests must not get in its way:
   people together: one for each of them stays in memory if none of them reads it, up to
   64 MiB for a very large test. A limit would let a few who do not read keep out all
   others.
+- Whoever has not received the last large answer waits for the next one from the same
+  endpoint for up to 60 seconds, and then gets 503. But if the last one has not moved for
+  3 seconds, it is cut off, and the next one is sent: the network of its client may have
+  failed, which the system only notices after about 15 minutes. As long as nobody wants
+  the next one, a client can pause for longer, and it can take as much time as it needs in
+  any case. With less than about 40 KB/s, an answer can seem not to move, so there one
+  person should ask for one after the other. Once it is somebody's turn, there is no limit
+  for how long it takes until an answer is made.
 - An answer of `GET /tests/{id}/live` has no more than about 512 KiB, the rest follows
   with the next one. What is new since the last second is so small that whoever watches a
-  test never waits for other answers. It repeats 2,000 characters of an error of an agent, and 1,000 bytes
-  of a line of a log.
+  test never waits for other answers. It repeats 2,000 characters of an error of an agent,
+  and 1,000 bytes of a line of a log.
 - 1,000 tests of one person can wait. They can take up to 128 MiB of memory together,
   but one test can always wait. A test counts with its size as JSON and 60 bytes for
   each value in it, but with 8 KiB at least. Beyond that, `POST /tests` answers 429.

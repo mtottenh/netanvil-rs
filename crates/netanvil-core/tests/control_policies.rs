@@ -558,6 +558,91 @@ fn a_long_gap_is_not_integrated_in_full() {
     assert_between("change", (sim.rate() / 1000.0).ln(), -0.046, -0.044);
 }
 
+/// The later cuts of an episode happen at rates that did not cause it.
+#[test]
+fn a_failure_counts_once_however_many_cuts_it_takes() {
+    let extra = json!({
+        "floor": null,
+        "cooldown": { "feedback_delay": secs(3.0) },
+        "increase": {
+            "type": "Multiplicative",
+            "congestion_avoidance": { "failure_rate_alpha": 0.5 },
+        },
+    });
+    let mut sim = controller(load_limit(json!({})), 1000.0, extra, 3.0);
+    let mut fail_at = |rate: f64, windows: f64| {
+        sim.controller.resume_from(rate);
+        sim.run(9.0, |_, rate, dt| with_load(rate, dt, 97.0));
+        let run = sim.run(3.0 * windows, |_, rate, dt| with_load(rate, dt, 130.0));
+        let failure = state(&sim, "netanvil_arbiter_failure_rate_requests_per_second");
+        sim.run(9.0, |_, rate, dt| with_load(rate, dt, 97.0));
+        (number_of_cuts(&run), failure.unwrap())
+    };
+    assert_eq!(fail_at(1000.0, 6.0), (5, 1000.0));
+    assert_eq!(fail_at(1080.0, 6.0), (5, 1040.0));
+    assert_eq!(fail_at(1000.0, 6.0), (5, 1020.0), "another episode");
+}
+
+// ---------------------------------------------------------------------------
+// The first window after a command
+// ---------------------------------------------------------------------------
+
+/// Load and p99 in milliseconds.
+type Answers = (f64, f64);
+
+/// Seconds from a command that lowers the rate until the first cut. The first window
+/// after the command is `first`, the later ones are as `then` says for their number.
+fn cut_after_command(
+    delay: Option<f64>,
+    first: Answers,
+    then: impl Fn(usize) -> Answers,
+) -> Option<f64> {
+    let cooldown = delay.map_or(json!({}), |delay| json!({ "feedback_delay": secs(delay) }));
+    let extra = json!({ "floor": null, "cooldown": cooldown });
+    let mut sim = controller(load_limit(json!({})), 1000.0, extra, 3.0);
+    let answers = |rate, dt, (load, ms)| with_p99(with_load(rate, dt, load), ms);
+    sim.run(30.0, |_, rate, dt| answers(rate, dt, (97.0, 10.0)));
+    let params = json!({ "max_rps": 200.0 });
+    sim.controller.apply_update("set_max_rps", &params).unwrap();
+    let start = sim.time;
+    let run = sim.run(60.0, |t, rate, dt| {
+        let answers_of = match ((t - start) / dt).round() as usize {
+            0 => first,
+            window => then(window),
+        };
+        answers(rate, dt, answers_of)
+    });
+    time_to_cut(&run, start)
+}
+
+#[test]
+fn how_long_a_wait_for_a_command_is_depends_on_how_the_target_was() {
+    let slow = |_| (130.0, 20_000.0);
+    // All was well, so there are no old requests that get slower and slower.
+    assert_eq!(cut_after_command(None, (97.0, 10.0), slow), Some(6.0));
+    // There may be a queue of them.
+    assert_eq!(cut_after_command(None, (130.0, 10.0), slow), Some(24.0));
+}
+
+#[test]
+fn a_wait_for_a_command_that_is_over_does_not_begin_again() {
+    let then = |window| match window {
+        1..=3 => (97.0, 10.0),
+        _ => (130.0, 20_000.0),
+    };
+    let first = (130.0, 10.0);
+    // The first bad window ends after 15 s, the command was 20 s and more ago.
+    assert_eq!(cut_after_command(None, first, then), Some(15.0));
+}
+
+#[test]
+fn much_worse_than_at_a_command_is_news_only_if_the_target_was_fine() {
+    let then = |_| (400.0, 10.0);
+    let cut_after = |first| cut_after_command(Some(30.0), (first, 10.0), then);
+    assert_eq!(cut_after(97.0), Some(9.0), "after two bad windows");
+    assert_eq!(cut_after(130.0), Some(30.0), "maybe the old requests");
+}
+
 // ---------------------------------------------------------------------------
 // Autotuning is interrupted
 // ---------------------------------------------------------------------------
@@ -606,6 +691,48 @@ fn a_step_test_starts_over_for_a_new_target() {
         with_load(rate, dt, target.step(rate, dt))
     });
     assert_between("rate", sim.rate(), 930.0, 970.0);
+}
+
+/// Autotuning on its way to `load` = 100, where it has seen only `load` so far.
+fn approaching(load: f64, smoother: Value) -> Loop {
+    let mut c = setpoint(json!({ "name": "load" }), 100.0, json!({}));
+    c["smoother"] = smoother;
+    let mut sim = controller(json!([c]), 1000.0, json!({ "floor": null }), 3.0);
+    let run = sim.run(15.0, |_, rate, dt| with_load(rate, dt, load));
+    assert!(sim.rate() > run[4].1 * 1.05, "it does not grow: {run:?}");
+    sim
+}
+
+#[test]
+fn an_overshoot_that_smoothing_hides_is_cut_at_once() {
+    let rate_after = |load| {
+        let mut sim = approaching(20.0, json!({ "type": "Ema", "alpha": 0.3 }));
+        let before = sim.rate();
+        sim.run(3.0, |_, rate, dt| with_load(rate, dt, load));
+        sim.rate() / before
+    };
+    // Smoothed, this is 92.
+    assert_eq!(rate_after(260.0), 0.5);
+    // This may be noise, and a step test begins.
+    assert_eq!(rate_after(140.0), 1.0);
+}
+
+#[test]
+fn there_is_no_step_test_where_the_last_one_showed_nothing() {
+    let mut sim = approaching(60.0, json!({ "type": "None" }));
+    // One bad window begins a test, in which the load does not depend on the rate.
+    sim.run(3.0, |_, rate, dt| with_load(rate, dt, 105.0));
+    let base = sim.rate();
+    let mut stepped = false;
+    while !stepped || sim.rate() < base {
+        assert!(sim.time < 600.0, "the test does not end");
+        sim.run(3.0, |_, rate, dt| with_load(rate, dt, 60.0));
+        stepped |= sim.rate() < base;
+    }
+    // This is near enough to the target for a test, which begins with a constant rate.
+    let run = sim.run(60.0, |_, rate, dt| with_load(rate, dt, 90.0));
+    let grows = run.windows(2).take_while(|w| w[1].1 > w[0].1).count();
+    assert_between("growth", run[grows].1 / base, 1.49, 1.65);
 }
 
 // ---------------------------------------------------------------------------

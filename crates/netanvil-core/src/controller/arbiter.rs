@@ -1037,3 +1037,171 @@ impl RateController for Arbiter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use netanvil_types::{IncreasePolicyConfig, SmootherConfig};
+
+    use super::super::clock::TestClock;
+    use super::super::smoothing::Smoother;
+    use super::super::threshold::ThresholdConstraint;
+    use super::*;
+
+    const DELAY: Duration = Duration::from_secs(30);
+
+    /// An arbiter with two constraints, whose metrics take 30 s to show the effect of
+    /// a cut.
+    struct Bench {
+        arbiter: Arbiter,
+        /// When the first constraint cut the rate.
+        cut_at: Instant,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let interval = Duration::from_secs(3);
+            let clock = Arc::new(TestClock::new());
+            let now = clock.now();
+            let constraint = |id| -> Box<dyn Constraint> {
+                let config = json!({ "id": id, "metric": { "name": id }, "threshold": 100.0 });
+                Box::new(ThresholdConstraint::new(
+                    &serde_json::from_value(config).unwrap(),
+                    ConstraintClass::OperatingPoint,
+                    Smoother::new(&SmootherConfig::None, interval),
+                    1000.0,
+                    interval,
+                    now,
+                ))
+            };
+            let arbiter = Arbiter::new(ArbiterConfig {
+                constraints: vec![constraint("first"), constraint("second")],
+                initial_rps: 1000.0,
+                bounds: BoundsConfig {
+                    min_rps: 1.0,
+                    max_rps: 10_000.0,
+                },
+                warmup: None,
+                growth: Growth::new(IncreasePolicyConfig::default()),
+                cooldown: CooldownPolicyConfig {
+                    feedback_delay: Some(DELAY),
+                    ..Default::default()
+                },
+                known_good: KnownGoodRate::new(Default::default(), now),
+                limits: Default::default(),
+                timing: ControlTiming {
+                    control_interval: interval,
+                    metrics_delay: Duration::ZERO,
+                    request_timeout: Duration::from_secs(30),
+                    test_duration: Duration::from_secs(600),
+                },
+                clock,
+                trace: TraceRecorder::Noop,
+            });
+            Self {
+                arbiter,
+                cut_at: now,
+            }
+        }
+
+        /// Right after a cut for a violation of the first constraint.
+        fn after_cut(severities: [f64; 2], momentary: [f64; 2]) -> Self {
+            let mut bench = Self::new();
+            let with_stall = |[a, b]: [f64; 2]| [a, b, 0.0];
+            let (severities, momentary) = (with_stall(severities), with_stall(momentary));
+            let now = bench.cut_at;
+            let arbiter = &mut bench.arbiter;
+            arbiter.start_backoff(0, false, &severities, &momentary, now);
+            bench
+        }
+
+        /// The answer for a constraint, some seconds after the cut.
+        fn may_cut(&mut self, slot: usize, secs: u64, severity: f64, momentary: f64) -> bool {
+            let now = self.cut_at + Duration::from_secs(secs);
+            self.arbiter.may_cut(slot, severity, momentary, now)
+        }
+
+        fn worse_for(&mut self, windows: u32) {
+            self.arbiter.backoff.as_mut().unwrap().worse[0] = windows;
+        }
+    }
+
+    #[test]
+    fn a_cut_waits_for_the_effect_of_the_one_before() {
+        assert!(Bench::new().may_cut(0, 0, 1.5, 1.5), "the first");
+        let mut bench = Bench::after_cut([1.5, 1.2], [1.5, 1.2]);
+        for (slot, severity) in [(0, 1.5), (1, 1.2)] {
+            assert!(!bench.may_cut(slot, 29, severity, severity), "{slot}");
+            assert!(bench.may_cut(slot, 30, severity, severity), "{slot}");
+        }
+    }
+
+    #[test]
+    fn only_what_gets_extremely_bad_for_long_enough_does_not_wait_and_only_once() {
+        let mut bench = Bench::after_cut([1.5, 0.0], [1.5, 0.0]);
+        bench.worse_for(ESCALATING_WINDOWS - 1);
+        assert!(!bench.may_cut(0, 3, 4.0, 4.0), "maybe just one bad window");
+        bench.worse_for(ESCALATING_WINDOWS);
+        assert!(!bench.may_cut(0, 6, 2.9, 4.0), "not extreme");
+        assert!(!bench.may_cut(1, 6, 4.0, 4.0), "another constraint");
+        assert!(bench.may_cut(0, 6, 4.0, 4.0));
+
+        let now = bench.cut_at + Duration::from_secs(6);
+        let severities = [4.0, 0.0, 0.0];
+        let arbiter = &mut bench.arbiter;
+        arbiter.start_backoff(0, false, &severities, &severities, now);
+        bench.worse_for(ESCALATING_WINDOWS);
+        assert!(!bench.may_cut(0, 12, 9.0, 9.0), "the second time");
+        assert!(bench.may_cut(0, 36, 9.0, 9.0), "after waiting");
+    }
+
+    #[test]
+    fn a_violation_that_only_smoothing_remembers_is_neither_cut_nor_waited_for() {
+        let mut bench = Bench::after_cut([2.0, 0.0], [2.0, 0.0]);
+        assert!(!bench.may_cut(0, 30, 1.9, 0.99));
+        assert!(bench.may_cut(0, 33, 1.9, 1.9));
+    }
+
+    #[test]
+    fn a_violation_that_recedes_gets_more_time_and_is_then_judged_by_what_is_left() {
+        let mut bench = Bench::after_cut([2.0, 0.0], [2.0, 0.0]);
+        assert!(!bench.may_cut(0, 30, 1.5, 1.5), "less than 0.8 of 2");
+        assert!(!bench.may_cut(0, 59, 1.5, 1.5), "waits again");
+        assert!(bench.may_cut(0, 60, 1.4, 1.4), "more than 0.8 of 1.5");
+    }
+
+    /// Of an extreme violation, the severity may be bounded or lag behind.
+    #[test]
+    fn an_extreme_violation_recedes_when_a_single_window_shows_it() {
+        let cut = || Bench::after_cut([5.0, 0.0], [100.0, 0.0]);
+        assert!(cut().may_cut(0, 30, 5.0, 90.0));
+        assert!(!cut().may_cut(0, 30, 5.0, 70.0));
+        // It is compared with the worst window since the cut.
+        let mut bench = cut();
+        assert!(!bench.may_cut(0, 10, 5.0, 200.0));
+        assert!(!bench.may_cut(0, 30, 5.0, 150.0), "less than 0.8 of 200");
+        assert!(!bench.may_cut(0, 59, 5.0, 130.0), "waits again");
+        assert!(bench.may_cut(0, 60, 5.0, 130.0), "more than 0.8 of 150");
+    }
+
+    #[test]
+    fn one_better_window_does_not_mean_that_a_mild_violation_recedes() {
+        let mut bench = Bench::after_cut([2.0, 0.0], [10.0, 0.0]);
+        assert!(bench.may_cut(0, 30, 2.0, 2.0));
+    }
+
+    #[test]
+    fn a_violation_without_a_bound_does_not_recede() {
+        let mut bench = Bench::after_cut([10.0, 0.0], [f64::INFINITY, 0.0]);
+        assert!(bench.may_cut(0, 30, 5.0, f64::INFINITY));
+    }
+
+    #[test]
+    fn a_cut_by_one_constraint_can_make_the_violation_of_another_recede() {
+        let mut bench = Bench::after_cut([2.0, 5.0], [2.0, 100.0]);
+        assert!(!bench.may_cut(1, 30, 5.0, 70.0));
+        // Each of them waits on its own from then on.
+        assert!(bench.may_cut(0, 31, 2.0, 2.0));
+        assert!(!bench.may_cut(1, 59, 5.0, 70.0));
+        assert!(bench.may_cut(1, 60, 5.0, 70.0));
+    }
+}

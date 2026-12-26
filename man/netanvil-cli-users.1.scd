@@ -100,7 +100,8 @@ A role also decides how long a login lasts:
 
 *--until* _DATE_
 	The last day on which the user can do anything, such as _2027-03-31_. It ends at midnight
-	UTC. With *set*, _never_ takes the date away.
+	UTC, and cannot be in the past: to end everything at once, use *remove*. With *set*,
+	_never_ takes the date away.
 
 *--results-dir* _DIR_
 	That of the daemon. The list of users and the CA for their certificates are in it.

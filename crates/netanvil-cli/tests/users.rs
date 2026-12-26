@@ -445,6 +445,15 @@ fn a_mistake_in_a_command_about_users_changes_nothing() {
             "add bob --as viewer --ssh-key results/users.json",
             "results/users.json: ",
         ),
+        // Nobody is added or let in who could do nothing.
+        (
+            "add bob --as viewer --ssh-key b.pub --until 2026-01-31",
+            "the last day ended at 2026-01-31 23:59 UTC",
+        ),
+        (
+            "set ann --as viewer --until 2026-01-31",
+            "netanvil-cli users remove NAME",
+        ),
         ("set bob --as viewer", "bob is not in the list of users"),
         ("set ann", "nothing to change"),
         (

@@ -108,11 +108,19 @@ impl LastDay {
         Ok(Self::Until(end))
     }
 
-    fn time(self) -> Option<Time> {
-        match self {
-            Self::Never => None,
-            Self::Until(time) => Some(time),
-        }
+    /// The end of this day, which must not be over: `remove` is for those who should have
+    /// nothing any more.
+    fn time(self, now: SystemTime) -> Result<Option<Time>> {
+        let Self::Until(end) = self else {
+            return Ok(None);
+        };
+        ensure!(
+            end > now.into(),
+            "the last day ended at {}, so this user could do nothing. To take everything away \
+             from somebody: netanvil-cli users remove NAME",
+            utc(end.into())
+        );
+        Ok(Some(end))
     }
 }
 
@@ -157,7 +165,9 @@ impl Args {
                 };
                 let mut user = User::new(name.clone(), role, first.clone(), now)?;
                 user.proofs.extend(others.iter().cloned());
-                user.until = until.and_then(LastDay::time);
+                if let Some(until) = until {
+                    user.until = until.time(now)?;
+                }
                 let mut said = create(files::above(&list))?;
                 change(&list, now, |users| {
                     if users.iter().any(|user| user.name == name) {
@@ -188,6 +198,7 @@ impl Args {
                 until,
             } => {
                 let new = proofs(&add_ssh_key)?;
+                let until = until.map(|until| until.time(now)).transpose()?;
                 let is_nothing = role.is_none() && until.is_none();
                 ensure!(
                     !(is_nothing && new.is_empty() && remove_ssh_key.is_empty()),
@@ -207,9 +218,7 @@ impl Args {
                     }
                     user.proofs.extend(new.iter().cloned());
                     user.role = role.unwrap_or(user.role);
-                    if let Some(until) = until {
-                        user.until = until.time();
-                    }
+                    user.until = until.unwrap_or(user.until);
                     Ok(user.clone())
                 })?;
                 Ok(format!("{}\n{IN_USE}", table([&user])))
@@ -461,9 +470,25 @@ mod tests {
 
     #[test]
     fn a_day_ends_at_midnight() {
-        let time = |day: &str| LastDay::parse(day).map(|day| day.time().unwrap().to_string());
+        let at = |time: &str| -> SystemTime { time.parse::<Time>().unwrap().into() };
+        let time = |day: &str| {
+            let day = LastDay::parse(day)?.time(at("2027-03-01T00:00:00Z"));
+            Ok::<_, String>(day.unwrap().unwrap().to_string())
+        };
         assert_eq!(time("2027-03-31").unwrap(), "2027-03-31T23:59:59Z");
         assert_eq!(LastDay::parse("never"), Ok(LastDay::Never));
+        assert_eq!(
+            LastDay::Never.time(at("2027-03-01T00:00:00Z")).unwrap(),
+            None
+        );
+        // The day itself is a part of it.
+        let day = LastDay::parse("2027-03-31").unwrap();
+        assert!(day.time(at("2027-03-31T23:59:58Z")).is_ok());
+        let error = day.time(at("2027-03-31T23:59:59Z")).unwrap_err();
+        let error = error.to_string();
+        for part in ["ended at 2027-03-31 23:59 UTC", "netanvil-cli users remove"] {
+            assert!(error.contains(part), "{error}");
+        }
         for bad in [
             "",
             "2027-3-31",

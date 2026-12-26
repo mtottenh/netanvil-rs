@@ -106,8 +106,13 @@ impl Insight {
     pub async fn answer(&self, request: &DetailsRequest) -> Details {
         let now = self.0.created.elapsed().as_millis() as u64;
         self.0.asked.store(now.max(1), Relaxed);
-        let after = request.lines_after.unwrap_or(self.0.last_line);
-        let lines = self.0.log.as_ref().map(|log| log.after(after, MAX_BYTES));
+        let begin = self.0.last_line;
+        let after = request.lines_after.unwrap_or(begin);
+        let lines = self
+            .0
+            .log
+            .as_ref()
+            .map(|log| log.after_begin(begin, after, MAX_BYTES));
         Details {
             threads: self.threads(request.closely).await,
             lines: lines.unwrap_or_default(),
@@ -474,5 +479,9 @@ mod tests {
             lines.extend(next.into_iter().map(|line| line.text));
         }
         assert!(lines.into_iter().eq((0..100).map(text)));
+        // Those of an earlier test are not for whoever looks at this one.
+        for after in [0, u64::MAX] {
+            assert_eq!(test.ask(Some(after)).lines[0].text, text(0), "{after}");
+        }
     }
 }

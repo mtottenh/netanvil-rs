@@ -720,7 +720,7 @@ impl Test {
             _ => self.taken.elapsed(),
         };
         let lines = question.lines_after;
-        let lines = lines.map(|after| log.after(after.max(self.before), LINE_BYTES));
+        let lines = lines.map(|after| log.after_begin(self.before, after, LINE_BYTES));
         let mut lines = lines.unwrap_or_default();
         let last_line = self.last_line.unwrap_or(log.last());
         let is_last = lines.last().is_none_or(|line| line.number >= last_line);
@@ -1803,6 +1803,12 @@ mod tests {
                 one_says("12")
             ]
         );
+        // Also with a number that no line has yet.
+        let ahead = Question {
+            lines_after: Some(u64::MAX),
+            ..question.clone()
+        };
+        assert_eq!(live.look(&id(), &ahead).lines, lines);
         let question = Question {
             lines_after: Some(lines[2].number),
             ..question

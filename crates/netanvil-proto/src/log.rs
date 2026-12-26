@@ -182,9 +182,16 @@ impl Log {
     /// but at least one. With a number that does not exist yet, all of them, because
     /// it comes from the log of an earlier process.
     pub fn after(&self, after: u64, bytes: usize) -> Vec<Line> {
+        self.after_begin(0, after, bytes)
+    }
+
+    /// The same for somebody who may only have the lines after number `begin`, whatever
+    /// they ask for.
+    pub fn after_begin(&self, begin: u64, after: u64, bytes: usize) -> Vec<Line> {
         let now = Instant::now();
         let kept = self.read();
-        let after = if after > kept.last { 0 } else { after };
+        let is_known = (begin..=kept.last).contains(&after);
+        let after = if is_known { after } else { begin };
         let mut room = bytes;
         let new = kept.lines.partition_point(|entry| entry.number <= after);
         let new = kept.lines.range(new..).take_while(|entry| {
@@ -264,6 +271,18 @@ mod tests {
         let next = log.after(2, 1000);
         assert_eq!(texts(&next), ["line 5", "line 6", "line 7"]);
         assert_eq!((missing(2, &next), next[2].number, log.last()), (2, 7, 7));
+    }
+
+    #[test]
+    fn nobody_gets_lines_from_before_their_begin() {
+        let log = Log::new(100);
+        write(&log, 1..=5);
+        for (after, expected) in [(0, 4), (2, 4), (3, 4), (4, 5), (6, 4), (u64::MAX, 4)] {
+            let first = log.after_begin(3, after, 1000)[0].number;
+            assert_eq!(first, expected, "after {after}");
+        }
+        assert_eq!(log.after_begin(3, 5, 1000), vec![]);
+        assert_eq!(log.after_begin(5, u64::MAX, 1000), vec![]);
     }
 
     #[test]

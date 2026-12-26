@@ -352,7 +352,9 @@ fn main() -> ExitCode {
     // Install the ring crypto provider for rustls before any TLS usage.
     // Without this, rustls 0.23 panics on auto-detection when no single
     // provider feature is unambiguously enabled across the dependency tree.
-    rustls::crypto::ring::default_provider()
+    #[allow(deprecated, reason = "we do without its post-quantum key exchange")]
+    let provider = rustls::crypto::ring::default_provider();
+    provider
         .install_default()
         .expect("failed to install rustls crypto provider");
 

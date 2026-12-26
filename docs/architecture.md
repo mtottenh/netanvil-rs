@@ -1952,25 +1952,22 @@ Numbers are medians, and in brackets the lowest and the highest run.
 |-|---------|---------------|-----------------------------------------|
 | Requests per second | 20,000.0 in all runs | 20,000.0 in all runs | 20,000.0 in all runs |
 | Requests not sent | 0 in all runs | 0 in all runs | 0 in all runs |
-| Started more than 1 ms late | 0.03% (0 to 0.72) | 0.01% (0 to 0.60) | 0.03% (0 to 0.90) |
-| p50 of the response time | 28.7 µs (27.5 to 59.8) | 28.9 µs (27.8 to 58.8) | 30.1 µs (27.8 to 58.4) |
-| p99 of the response time | 0.09 ms (0.04 to 1.4) | 0.15 ms (0.05 to 1.7) | 0.14 ms (0.05 to 1.3) |
-| p99 of the service time | 0.08 ms (0.04 to 0.9) | 0.12 ms (0.05 to 1.2) | 0.10 ms (0.04 to 0.8) |
-| CPU time of the view | | 0.41% of one CPU | 0.39% of one CPU |
+| Started more than 1 ms late | 0.000% (0 to 0.096) | 0.000% (0 to 0.053) | 0.003% (0 to 0.164) |
+| p50 of the response time | 28.5 µs (26.2 to 36.4) | 28.8 µs (26.0 to 33.2) | 27.4 µs (25.8 to 38.6) |
+| p99 of the response time | 0.06 ms (0.04 to 0.76) | 0.06 ms (0.04 to 0.08) | 0.06 ms (0.04 to 0.09) |
+| p99 of the service time | 0.06 ms (0.04 to 0.44) | 0.06 ms (0.04 to 0.07) | 0.05 ms (0.04 to 0.08) |
+| CPU time of the view | | 0.26% of one CPU | 0.26% of one CPU |
 
 None of these differences is larger than what chance explains (sign test over the 23
-rounds, p > 0.05). The p99 was higher with the view in 15 of the rounds, and also in 15
-of 23 with an earlier build. So this was measured in 45 more rounds: there it was lower
-in 30 of them. In all 91 rounds it was higher in 45, and the median of the differences is
-0.001 ms less with the view. The high values of single runs come from the machine: in most
-of them, the hypervisor took the CPUs away for a while. The coordinator uses 0.09% of a CPU
-instead of 0.08%, because it also adds up what each worker does.
+rounds, p > 0.2). The high values of single runs come from the machine, whose hypervisor
+takes the CPUs away now and then. The coordinator uses 0.03% of a CPU instead of 0.02%,
+because it also adds up what each worker does.
 
-It is the same with an agent whose leader shows one of its threads, compared with a
-leader without the view (16 runs each): 20,000.0 requests per second in all runs, and a
-p99 of 0.08 ms (0.06 to 0.8) instead of 0.09 ms (0.05 to 0.6). The helper thread of the
-agent takes 0.17% of a CPU, the view of the leader 0.23%, and the rest of the leader 0.07%
-more than without.
+With an earlier build, it was the same with an agent whose leader shows one of its
+threads, compared with a leader without the view (16 runs each): 20,000.0 requests per
+second in all runs, and a p99 of 0.08 ms (0.06 to 0.8) instead of 0.09 ms (0.05 to 0.6).
+The helper thread of the agent takes 0.17% of a CPU, the view of the leader 0.23%, and
+the rest of the leader 0.07% more than without.
 
 A leader daemon keeps its snapshots also if nobody watches. That takes about 0.3 ms
 per agent and heartbeat, and 3 MB with 24 agents, or at most 12 MB if some of their

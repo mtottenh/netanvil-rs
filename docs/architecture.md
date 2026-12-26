@@ -991,6 +991,7 @@ build without it.
 | Somebody who is not a user of a leader daemon any more | Use the certificate of the last login | Each request is compared with the list of users, which is read every 10 seconds and before each new test |
 | Somebody who wants to be a user | Try to log in, any number of times | A login needs a proof that only this connection can use, and a place among few |
 | Somebody with a copy of a leader's key | Everything on every agent, until that certificate is revoked | Agents tell each leader who has used them last with its name. A leader daemon knows what it has done itself, and warns about the rest |
+| Somebody with a copy of the key for the API of a leader daemon | Pose as this daemon at its address, and get the tests that are sent there | Only the end of that certificate, as users do not know what was revoked. So they are told another address |
 | Somebody with a copy of the CA for users | Pose as each user of this one leader whose entry in the list they know | `users reset-ca` ends all certificates from it. Agents and other leaders do not trust it |
 | A web site that somebody visits with a certificate in the browser | Make the browser send requests, to which it adds the certificate | `Origin` and content type are checked. No CORS headers are sent |
 | Somebody who may read metrics or send signals | Hold a certificate for that | It is not accepted for anything else |
@@ -1341,7 +1342,9 @@ again or pass it on to another leader.
 The client has to know the leader before it says anything: by its CA or the fingerprint of
 that, which the administrator has given to the user. It is never asked to believe what it sees
 the first time. The leader shows its CA together with its certificate, so a fingerprint is
-enough.
+enough. But the client has no list of revoked certificates, and nobody that it could believe
+says so. A leader daemon whose key was stolen therefore needs another address, see *AFTER A
+BREAK-IN* in netanvil-cli-certs(1).
 
 A method can need several messages, for example to wait until somebody has confirmed something
 elsewhere. Each has a connection of its own, and `Desk` keeps what has been said so far. The

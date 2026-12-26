@@ -56,7 +56,14 @@ leader would get all tests, with the credentials in them.
 
 The CA of the leader is stored with the certificate. If the leader has got another one,
 the next login fails. Ask the administrator whether this is right, and then use one of the
-options again.
+options again:
+
+	netanvil-cli login leader.example --ca-fingerprint sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+
+This program does not know which certificates the CA has revoked. If the key of a leader was
+stolen, the administrator gives it another address. Then do not log in at the old one any
+more, and send nothing there, even if it answers as before. *logout* deletes what this
+machine remembers of it.
 
 # OPTIONS
 

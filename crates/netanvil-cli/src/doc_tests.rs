@@ -1282,6 +1282,8 @@ const OF_ANOTHER_COMMAND: &[(&str, &str, &str)] = &[
     ("man/netanvil-cli-certs.1.scd", "--workers", "leader"),
     ("man/netanvil-cli-certs.1.scd", "--metrics-port", "leader"),
     ("man/netanvil-cli-certs.1.scd", "--api-port", "test"),
+    // What users have to do when the CA is another one.
+    ("man/netanvil-cli-certs.1.scd", "--ca-fingerprint", "login"),
     // Its examples begin with a user.
     ("man/netanvil-cli-leader-server.1.scd", "--as", "users"),
     ("man/netanvil-cli-leader-server.1.scd", "--ssh-key", "users"),

@@ -267,7 +267,10 @@ fn a_leader_is_replaced_after_a_break_in() {
     let (code, stderr) = use_agent();
     assert_eq!(code, 0, "{stderr}");
 
-    admin.succeed("revoke first --yes --certs cluster");
+    let said = admin.succeed("revoke first --yes --certs cluster");
+    let (_, about_its_api) = said.split_once("\nThe users of a server ").unwrap();
+    let expected = "could still answer there:\n  localhost until 20";
+    assert!(about_its_api.contains(expected), "{said}");
     join(&next, "next", &of_a_leader);
     fs::create_dir(next.path("results")).unwrap();
     let users = "results/users.json";

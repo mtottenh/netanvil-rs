@@ -276,8 +276,10 @@ For a serial number instead of a name, only this certificate is revoked. That al
 for one of which the CA has no copy, because it was signed before *init* *--ca* took over
 the CA.
 
-Programs like *curl*(1) do not know the list unless somebody gives it to them. So if the
-key of a server got into wrong hands, give the service another address as well.
+The clients of a server do not get the list: neither *netanvil-cli login* nor *curl*(1)
+notices that a certificate was revoked. So if the key of a server got into wrong hands, give
+the service another address as well. *revoke* shows until when somebody could pose as the old
+one.
 
 # AFTER A BREAK-IN
 
@@ -288,11 +290,18 @@ machine was.
 *An agent.* Its key does not control anything, but somebody could pose as this agent.
 Revoke it, and replace the credentials for targets in the tests that this agent has got.
 
-*A leader.* Its key controls all agents.
+*A leader.* Its key controls all agents, and with that for its API (_server.key_), somebody
+can pose as this leader daemon.
 
 . Revoke the certificates of the leader, and install the list on the machine of the next
-  leader, which should have another address. Start that one, and it gives the list to the
-  agents. They end whatever somebody still runs with a revoked certificate.
+  leader, which needs another address if it is a daemon. Start that one, and it gives the
+  list to the agents. They end whatever somebody still runs with a revoked certificate.
+. Tell all users of the daemon the new address, and that they must neither log in nor send a
+  test at the old one any more, even if it answers as before. They do not get the list, so
+  whoever has the old key could answer there until its certificate ends, and would get their
+  tests with the credentials in them. *revoke* shows that day. Do not give a leader the old
+  address before that. *netanvil-cli logout* _LEADER_ deletes what the machine of a user
+  remembers of the old one.
 . Look at each agent with *GET /agents*, or at what *netanvil-cli leader* says before a
   test. Install the list by hand on every agent that does not have the new one.
 . If somebody has used an agent in the name of the leader since then, and nobody knows that
@@ -315,6 +324,11 @@ do not wait until a certificate ends. Make a new CA, put its certificate and tha
 one into one file, and *install* this file with the list of the new CA on every machine. Then
 *renew* all certificates, let the new CA sign them, and at last *install* the _ca.crt_ of the
 new CA alone.
+
+The users of a leader daemon recognize it by its CA. If that is another one than before, each
+of them needs the new fingerprint, which *list* shows, for the next login:
+
+	netanvil-cli login leader1.example.com --ca-fingerprint sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 
 # AN AGENT BESIDE A LEADER
 

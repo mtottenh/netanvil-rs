@@ -418,6 +418,8 @@ fn a_revoked_leader_is_refused_by_each_agent_that_has_the_list() {
         "{said}"
     );
     assert_eq!(commands(&said), ["netanvil-cli certs install crl.pem"]);
+    // It had no API.
+    assert!(!said.contains("The users of a server"), "{said}");
     let list = user.succeed("list --certs cluster");
     assert!(list.contains("  leader  lost  revoked 20"), "{list}");
     assert!(list.contains("  agent   a     until 20"), "{list}");
@@ -1230,35 +1232,38 @@ fn the_example_for_kubernetes_works() {
     let (_, workers) = leader_args.split_once("--workers ").unwrap();
     let workers: Vec<_> = workers.split(' ').next().unwrap().split(',').collect();
     assert_eq!(workers.len(), 2);
-    // The leader shows its agents what is in the secret.
-    let ask_leader = || {
-        let api = "leader.default.svc.cluster.local:8080";
-        ask(api, "/tests", "ann/client", &leader)
+    let ask_leader = |name: &str| {
+        let api = format!("{name}.default.svc.cluster.local:8080");
+        ask(&api, "/tests", "ann/client", &leader)
     };
-    let ask_all = || {
+    // The leader shows its agents what is in the secret.
+    let ask_all = |name: &str| {
         let agents = workers.iter().map(|worker| {
             let client = "netanvil-leader/leader";
             ask(worker, "/info", client, &agent)
         });
-        for (code, _, stderr) in agents.chain([ask_leader()]) {
+        for (code, _, stderr) in agents.chain([ask_leader(name)]) {
             assert_eq!(code, 0, "{stderr}");
         }
     };
-    ask_all();
+    ask_all("leader");
 
     // Nothing is started again, and nothing may be left that is in the way of the next
     // time.
     let secret = |name: &str| fs::read(user.path("netanvil-leader").join(name)).unwrap();
     for is_revoked in [false, false, true] {
+        let mut same = renew;
         if is_revoked {
+            // With other requests than the usual ones.
             follow(&commands[revoke..remove]);
+            same += 1;
             let news = "from now on, trusts what is in netanvil-agents/ca.crt: ";
             soon("the agent does not know the new list", || {
                 agent.has_said(news)
             });
         }
         let before = ["leader.crt", "leader.key", "server.crt", "server.key"].map(secret);
-        follow(&commands[renew..revoke]);
+        follow(&commands[same..revoke]);
         let after = ["leader.crt", "leader.key", "server.crt", "server.key"].map(secret);
         assert!(before.iter().zip(&after).all(|(old, new)| old != new));
         for name in ["leader", "server"] {
@@ -1271,12 +1276,16 @@ fn the_example_for_kubernetes_works() {
                 leader.has_said(&news)
             });
         }
-        ask_all();
+        ask_all(if is_revoked { "leader2" } else { "leader" });
     }
+    // This is what curl says if the certificate is for another name.
+    assert_eq!(ask_leader("leader").0, 60);
 
     follow(&commands[remove..]);
-    // curl says that for a status like 403.
-    soon("Ann can still use the leader", || ask_leader().0 == 22);
+    // And this for a status like 403.
+    soon("Ann can still use the leader", || {
+        ask_leader("leader2").0 == 22
+    });
 }
 
 #[test]

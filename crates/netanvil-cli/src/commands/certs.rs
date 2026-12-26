@@ -747,6 +747,7 @@ fn revoke(dir: &Dir, what: &[String], yes: bool, now: SystemTime) -> Result<Stri
         .iter()
         .filter(|one| found.contains(&one.serial))
         .collect();
+    let about_servers = about_servers(&known);
     let mut shown = table(known, now, [&list]);
     for serial in found.iter().filter(|serial| !is_known(serial)) {
         shown += &format!("  {serial}, of which this CA has no copy\n");
@@ -762,10 +763,24 @@ fn revoke(dir: &Dir, what: &[String], yes: bool, now: SystemTime) -> Result<Stri
          netanvil-cli certs install crl.pem\n\
          Each leader gives it to its agents, a daemon within about a minute and 'netanvil-cli \
          leader' with its next test. Whoever does not have it yet still accepts these \
-         certificates.\n",
+         certificates.\n{about_servers}",
         dir.revoked().display(),
         now_in_use(dir, &[]),
     ))
+}
+
+/// What the list does not help against.
+fn about_servers(revoked: &[&Details]) -> String {
+    let servers = revoked.iter().filter(|one| one.mark.kind == Kind::Server);
+    let servers = servers.map(|one| format!("  {} until {}\n", addresses(one), utc(one.until)));
+    match servers.collect::<String>() {
+        none if none.is_empty() => none,
+        servers => format!(
+            "\nThe users of a server do not get this list. So whoever has a copy of its key could \
+             still answer there:\n{servers}If that can be, give the server another address and \
+             tell its users, see AFTER A BREAK-IN in netanvil-cli-certs(1).\n"
+        ),
+    }
 }
 
 /// What a name has now, or the one with this serial number.

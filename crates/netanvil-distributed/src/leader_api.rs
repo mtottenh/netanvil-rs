@@ -19,10 +19,10 @@ use netanvil_proto::{
     HoldResponse, PushSignalRequest, ReleaseResponse, UpdateControllerRequest, UpdateRateRequest,
 };
 use netanvil_serve::{
-    elsewhere, json as send_json, route, timestamp, About, ApiResponse, Caller, JsonBody,
+    elsewhere, json as send_json, route, timestamp, About, ApiResponse, Caller, Explain, JsonBody,
     LargeAnswers, Path, Permission, Query, Refused, Route, Routes, Service,
 };
-use netanvil_types::old_format::explain_test;
+use netanvil_types::old_format::{explain_test, IF_LARGE};
 use netanvil_types::{ControllerView, TestConfig, HIDDEN};
 use utoipa::{IntoParams, ToSchema};
 
@@ -208,9 +208,13 @@ async fn create_test(
     caller: Caller,
     request: Request,
 ) -> Result<(Extension<About>, Json<Submitted>), Refused> {
+    let explain = Explain {
+        explain: explain_test,
+        if_large: IF_LARGE,
+    };
     let queue = state.queue.clone();
     let enqueue = move |config: TestConfig| Ok(queue.enqueue(config, &caller)?);
-    let id = JsonBody::read(request, explain_test, enqueue).await?;
+    let id = JsonBody::read(request, Some(explain), enqueue).await?;
     let test = state.queue.get_info(&id);
     // It may wait for hours, and nobody might look at it when it fails.
     let time = state.queue.longest(&id);

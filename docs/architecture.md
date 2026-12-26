@@ -1408,17 +1408,20 @@ large tests must not get in its way:
 - Just before anything is done that the client wants, its certificate is checked again.
   It may have been revoked while the body waited for a place or for its turn, or was
   read.
-- A body can have at most 2,000,000 values: a number of two bytes in a list takes more
-  than ten times as much memory. A plugin in base64 is one value, but as an array of
+- A body can have at most 2,000,000 values, with all lists and objects: a number of two
+  bytes in a list takes more than ten times as much memory, and an empty list in a list a
+  hundred times. So a body takes up to 300 MB while it is read, and the service gives this
+  back to the system afterwards. A plugin in base64 is one value, but as an array of
   numbers it has one for each byte. `POST /tests` also refuses a test if it would be too
   large for the agents with all its defaults.
 - A test for agents can have at most 500,000 targets, whether a daemon or
   `netanvil-cli leader` gives it to them. Each agent looks at all of them before it is
   ready, which has to happen in time.
-- One person gets one large answer at a time of `GET /tests/{id}`, one of its result, and
-  one of `GET /tests/{id}/controller` and `GET /controller`, which are as long as the
+- One person gets one large answer at a time of `GET /tests`, one of `GET /tests/{id}`,
+  one of its result, and one of `GET /tests/{id}/controller` and `GET /controller`, which are as long as the
   test wants. An error never has more than 64 KiB, and a test of an old release comes
-  back in the current format without the rest of long lists. So nobody can keep much
+  back in the current format without the rest of long lists, or not at all if it has more
+  than 1 MiB or 5,000 values. Of what an agent says about an error, 4 KiB are kept. So nobody can keep much
   memory by not reading answers.
 - 1,000 tests of one person can wait. They can have up to 128 MiB together, and count as
   4 KiB if they are smaller, but one test can always wait. Beyond that, `POST /tests`

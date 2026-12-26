@@ -37,8 +37,8 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Largest body everywhere else. Commands and the numbers in them are much smaller.
 pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
 
-/// How many values a large body can have. Each takes some 30 bytes of memory, but can be
-/// only two bytes long. A plugin in base64 is one of them.
+/// How many values a large body can have, with all lists and objects. Each takes 30 bytes
+/// of memory or more, but can be only two bytes long. A plugin in base64 is one of them.
 pub const MAX_VALUES: usize = 2_000_000;
 
 /// From this size on, a body needs a place.
@@ -157,9 +157,24 @@ pub async fn work_on<R: Send + 'static>(
                 ),
             ));
         }
-        Ok(work(body, &client))
+        let done = work(body, &client);
+        if place.is_some() {
+            give_back_memory();
+        }
+        Ok(done)
     };
     elsewhere(on_its_own).await
+}
+
+/// The allocator keeps what is freed for the thread that had it. The next large body can be
+/// worked on by another one, so there would be the memory for as many of them as there are
+/// threads.
+fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it can be called at any time, by any thread.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 /// Do something that takes long on another thread.
@@ -172,8 +187,10 @@ pub async fn elsewhere<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'sta
 #[derive(Default)]
 pub struct JsonSize {
     pub bytes: usize,
-    /// Between two values of a list or an object.
+    /// All that are not the first one in their list or object.
     commas: usize,
+    /// The beginnings of lists and objects.
+    brackets: usize,
     in_text: bool,
     is_escaped: bool,
 }
@@ -192,7 +209,7 @@ impl JsonSize {
         size
     }
 
-    /// Counts the commas, which is much faster than to read the values.
+    /// Counts commas and brackets, which is much faster than to read the values.
     fn add(&mut self, json: &[u8]) {
         self.bytes += json.len();
         for byte in json {
@@ -201,14 +218,16 @@ impl JsonSize {
                 b'\\' => self.is_escaped = self.in_text,
                 b'"' => self.in_text = !self.in_text,
                 b',' if !self.in_text => self.commas += 1,
+                b'[' | b'{' if !self.in_text => self.brackets += 1,
                 _ => {}
             }
         }
     }
 
-    /// At least so many values are in its lists and objects, for [`MAX_VALUES`].
+    /// It has as many values, for [`MAX_VALUES`]: each is the whole, or the first of a list
+    /// or an object, or comes after a comma. One more for each of these that is empty.
     pub fn values(&self) -> usize {
-        self.commas + 1
+        self.commas + self.brackets + 1
     }
 }
 
@@ -291,9 +310,11 @@ mod tests {
     #[test]
     fn only_values_are_counted() {
         for (json, values) in [
-            ("[0,1,2]", 3),
-            (r#"{"a": 1, "b": [1, {}]}"#, 3),
-            (r#"["a,b\",,", "\\", ","]"#, 3),
+            ("[0,1,2]", 4),
+            (r#"{"a": 1, "b": [1, 2]}"#, 5),
+            ("[[[[0]]]]", 5),
+            (r#"["a,b\",,", "\\", ","]"#, 4),
+            (r#"["[{"]"#, 2),
             (r#""one,,,,""#, 1),
         ] {
             assert_eq!(

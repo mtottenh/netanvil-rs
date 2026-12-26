@@ -309,7 +309,8 @@ thing. Now a field has the name of its option everywhere, and durations are text
 - The old format is refused. The error shows the same test in the new one, without what
   may be secret, and `--rate-config` does so too. Where the default has changed, it has
   the old one: `"timeout": "30s"`, which is shorter for UDP and DNS now, and
-  `"on_missing": "Ignore"`. A test that still has `[fill in]` or `[hidden]` in the place of
+  `"on_missing": "Ignore"`. A test with more than 1 MiB or 5,000 values is only refused.
+  One that still has `[fill in]` or `[hidden]` in the place of
   a value is refused.
 - For an agent, all fields but `targets`, `duration` and `rate` can now be left out.
 - `config` in the answer to `GET /tests/{id}` has the new names as well, and durations
@@ -473,7 +474,7 @@ These no longer compile:
   `SharedState::protocol()` is `None` until the test is known.
 - Routes of a service that is made with `netanvil-serve` accept bodies of up to 64 KiB.
   `Routes::add_large` instead of `Routes::add` allows 64 MiB. `JsonBody::read` has a third
-  argument, a closure that gets the value. It runs on another thread if the body is large,
+  argument, a closure that gets the value, and the second one is an `Explain`. It runs on another thread if the body is large,
   so everything that takes long with it belongs there.
 - `netanvil_proto::ApiResponse` is in `netanvil_serve`, and `WorkerCommand::UpdateRate`
   is gone: `WorkerCommand::Hold` does the same. The handlers of the control API are in

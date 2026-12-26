@@ -774,6 +774,45 @@ fn an_explanation_shows_the_same_test() {
     }
 }
 
+/// An error has a limit, and is cut there.
+#[test]
+fn an_explanation_is_never_cut_in_the_middle() {
+    let texts = |count: usize, length: usize| vec!["\\".repeat(length); count];
+    let signal = json!({"name": "a".repeat(2000)});
+    let [mut rate, _] = with_gains(json!({}), json!({"metric": signal}));
+    let constraint = rate["constraints"][0].clone();
+    rate["constraints"] = vec![constraint; 100].into();
+    for (field, value) in [
+        ("tracked_response_headers", json!(texts(100, 2000))),
+        (
+            "targets",
+            json!(vec![format!("http://{}/", "a".repeat(2000)); 100]),
+        ),
+        ("rate", rate),
+    ] {
+        let mut old = json!({
+            "targets": ["http://a"],
+            "duration": "10s",
+            "num_cores": 1,
+            "rate": {"type": "Static", "rps": 1.0},
+        });
+        old[field] = value;
+        let Some(explanation) = explain_test(&old) else {
+            panic!("{field}: {:?}", netanvil_types::old_format::read_test(&old));
+        };
+        assert!(
+            explanation.len() < 48 * 1024,
+            "{field}: {}",
+            explanation.len()
+        );
+        let (_, new) = explanation.split_once("current format: ").unwrap();
+        let new: Value = serde_json::from_str(new).unwrap();
+        // What comes after it is still there.
+        assert_eq!(new["duration"], "10s", "{field}");
+        assert_eq!(new["warmup"], Value::Null, "{field}");
+    }
+}
+
 /// The answer to a client has it, who may never read that.
 #[test]
 fn an_explanation_does_not_repeat_what_is_long() {

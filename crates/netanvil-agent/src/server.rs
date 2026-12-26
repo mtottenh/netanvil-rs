@@ -17,7 +17,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::Json;
 use netanvil_core::TestResult;
-use netanvil_types::old_format::explain_test;
+use netanvil_types::old_format::{explain_test, IF_LARGE};
 use netanvil_types::{NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig};
 
 use netanvil_api::control::{self, Controls, Needed, Purpose, RunningTest};
@@ -25,8 +25,8 @@ use netanvil_api::SharedState;
 use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::*;
 use netanvil_serve::{
-    route, Access, ApiResponse, Caller, ClientAddress, HealthPort, JsonBody, Permission, Port,
-    Refused, Route, Routes, Service,
+    route, Access, ApiResponse, Caller, ClientAddress, Explain, HealthPort, JsonBody, Permission,
+    Port, Refused, Route, Routes, Service,
 };
 
 use crate::cluster;
@@ -296,7 +296,11 @@ async fn post_test_start(
         Ok(()) => Ok(config),
         Err(e) => Err(rejected(e)),
     };
-    let config: TestConfig = JsonBody::read(request, explain_test, check).await?;
+    let explain = Explain {
+        explain: explain_test,
+        if_large: IF_LARGE,
+    };
+    let config: TestConfig = JsonBody::read(request, Some(explain), check).await?;
     let leader = caller.who();
     tracing::info!(
         leader = %leader.name,

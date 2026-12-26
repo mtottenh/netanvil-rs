@@ -309,13 +309,19 @@ fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
 
     // However many there are, whoever does not read the answer keeps no memory with them.
     let mut long = old.clone();
-    long["targets"] = vec!["http://localhost:9999/a"; 20_000].into();
+    long["targets"] = vec!["http://localhost:9999/a"; 4_000].into();
     let (status, answer) = post(&addr, "/tests", &long.to_string());
     assert_eq!(status, 400);
     let error = answer["error"].as_str().unwrap();
     assert!(error.contains("current format: "), "{error}");
-    assert!(error.contains("in targets, headers by"), "{error}");
+    assert!(error.contains("in headers, targets by"), "{error}");
     assert!(error.len() < 10_000, "{}", error.len());
+    long["targets"] = vec!["http://localhost:9999/a"; 20_000].into();
+    let (status, answer) = post(&addr, "/tests", &long.to_string());
+    assert_eq!(status, 400);
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("unknown field"), "{error}");
+    assert!(error.contains("migration guide"), "{error}");
 
     // With a mistake, it is not known what was meant.
     let mut wrong = old;

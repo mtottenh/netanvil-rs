@@ -1201,7 +1201,7 @@ async fn submit_slowly(
         state.go_on.lock().unwrap().recv().unwrap();
         Ok("submitted")
     };
-    JsonBody::read(request, |_| None, submit).await
+    JsonBody::read(request, None, submit).await
 }
 
 /// The work on what others have sent can take a while.
@@ -1265,7 +1265,7 @@ fn a_client_is_checked_again_when_its_body_was_read() {
     }
     #[utoipa::path(post, path = "/work", responses((status = 200)))]
     async fn submit(request: Request<Body>) -> Result<&'static str, Refused> {
-        JsonBody::read(request, |_| None, |_: Slow| Ok("submitted")).await
+        JsonBody::read(request, None, |_: Slow| Ok("submitted")).await
     }
     let access = access_with(TLS.clone());
     let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
@@ -1339,8 +1339,8 @@ fn only_some_routes_accept_large_bodies() {
 #[test]
 fn a_large_body_cannot_have_any_number_of_values() {
     let (addr, begins, go_on) = with_long_work(|_| ());
-    let most = format!("[0{}]", ",0".repeat(MAX_VALUES - 1));
-    let more = format!("[0{}]", ",0".repeat(MAX_VALUES));
+    let most = format!("[0{}]", ",0".repeat(MAX_VALUES - 2));
+    let more = format!("[0{}]", ",0".repeat(MAX_VALUES - 1));
     assert_eq!(status(addr, OPERATOR, "POST /work", JSON, &more), 413);
     assert!(begins.try_recv().is_err());
     go_on.send(()).unwrap();

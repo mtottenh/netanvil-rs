@@ -32,6 +32,7 @@ socket2 = { version = "0.6", features = ["all"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+netanvil-clock = { workspace = true, features = ["sim"] }
 netanvil-test-servers = { workspace = true }
 compio = { workspace = true }
 io-uring = "0.7"

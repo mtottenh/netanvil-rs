@@ -311,6 +311,12 @@ impl Drop for Sim {
     }
 }
 
+/// Run an asynchronous test on a simulated clock of its own: [`Sim::start`] and
+/// [`Sim::block_on`].
+pub fn run<F: Future>(future: F) -> F::Output {
+    Sim::start().block_on(future)
+}
+
 /// Whether this thread is on a simulated clock.
 pub fn is_active() -> bool {
     ACTIVE.get()

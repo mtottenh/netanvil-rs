@@ -237,6 +237,7 @@ impl Attempt {
 
 #[cfg(test)]
 mod tests {
+    use netanvil_clock::{blocking, sim};
     use std::io::Write;
 
     use compio::io::AsyncRead;
@@ -245,7 +246,7 @@ mod tests {
     use super::*;
 
     fn context() -> RequestContext {
-        let now = Instant::now();
+        let now = netanvil_clock::now();
         RequestContext {
             request_id: 9,
             intended_time: now,
@@ -258,140 +259,155 @@ mod tests {
         }
     }
 
-    #[compio::test]
-    async fn timeout_reports_what_was_sent() {
-        let a = Attempt::start();
-        let r = a
-            .run(&context(), Duration::from_millis(5), async {
-                a.wrote(10);
-                a.sent();
-                std::future::pending().await
-            })
-            .await;
-        assert!(matches!(r.error, Some(ExecutionError::Timeout)));
-        assert_eq!((r.request_id, r.bytes_sent), (9, 10));
-        assert!(r.timing.total >= Duration::from_millis(5));
-    }
-
-    /// It gets no processor from the time the request is sent until after its timeout.
-    #[compio::test]
-    async fn a_reply_in_time_counts_even_if_it_is_noticed_late() {
-        // Each time, the choice could be right by accident.
-        for _ in 0..30 {
-            let (socket, mut sender) = std::os::unix::net::UnixStream::pair().unwrap();
-            sender.write_all(b"reply").unwrap();
-            let mut socket = compio::net::UnixStream::from_std(socket).unwrap();
-            let a = Attempt::start();
-            let context = context();
-            let mut request = pin!(a.run(&context, Duration::from_millis(5), async {
-                let received = socket.read(Vec::with_capacity(10)).await;
-                a.received(received.0.unwrap() as u64);
-                Ok(())
-            }));
-            assert!(futures::poll!(request.as_mut()).is_pending());
-            std::thread::sleep(Duration::from_millis(10));
-            let r = request.await;
-            assert!(r.error.is_none(), "{:?}", r.error);
-            assert_eq!(r.response_size, 5);
-        }
-    }
-
-    #[compio::test]
-    async fn timeout_after_a_short_wait_is_not_pool_exhaustion() {
-        let a = Attempt::start();
-        let r = a
-            .run(&context(), Duration::from_millis(400), async {
-                let _ = a.wait.begins(3, &Default::default());
-                a.wait.left();
-                std::future::pending().await // e.g. connecting
-            })
-            .await;
-        assert!(matches!(r.error, Some(ExecutionError::Timeout)));
-    }
-
-    #[compio::test]
-    async fn timeout_while_queued_is_pool_exhaustion() {
-        let a = Attempt::start();
-        let r = a
-            .run(&context(), Duration::from_millis(5), async {
-                let _ = a.wait.begins(3, &Default::default());
-                std::future::pending().await
-            })
-            .await;
-        assert!(matches!(
-            r.error,
-            Some(ExecutionError::Client(ClientError::PoolExhausted {
-                limit: 3
-            }))
-        ));
-    }
-
-    #[compio::test]
-    async fn timeout_after_a_long_wait_is_pool_exhaustion_even_if_sent() {
-        let a = Attempt::start();
-        let r = a
-            .run(&context(), Duration::from_millis(400), async {
-                let _ = a.wait.begins(3, &Default::default());
-                compio::time::sleep(Duration::from_millis(360)).await;
-                a.wait.left();
-                a.wrote(10);
-                a.sent();
-                std::future::pending().await
-            })
-            .await;
-        assert!(matches!(
-            r.error,
-            Some(ExecutionError::Client(ClientError::PoolExhausted { .. }))
-        ));
-    }
-
-    #[compio::test]
-    async fn reply_that_never_ends_is_reported_with_what_arrived() {
-        for (timeout, progresses) in [(50, false), (1000, true)] {
+    #[test]
+    fn timeout_reports_what_was_sent() {
+        sim::run(async {
             let a = Attempt::start();
             let r = a
-                .run(&context(), Duration::from_millis(timeout), async {
-                    a.framed_reply(Some(64), "check the framing");
-                    a.received(3);
-                    // A reply that still makes progress is just slow.
-                    if progresses {
-                        loop {
-                            compio::time::sleep(Duration::from_millis(1)).await;
-                            a.received(1);
-                        }
-                    }
+                .run(&context(), Duration::from_millis(5), async {
+                    a.wrote(10);
+                    a.sent();
                     std::future::pending().await
                 })
                 .await;
-            match r.error {
-                Some(ExecutionError::TimedOut(m)) if !progresses => {
-                    assert!(m.ends_with("3 of 64 bytes: check the framing"), "{m}")
-                }
-                Some(ExecutionError::Timeout) if progresses => {}
-                other => panic!("{other:?}"),
-            }
-            assert!(r.response_size >= 3);
-        }
+            assert!(matches!(r.error, Some(ExecutionError::Timeout)));
+            assert_eq!((r.request_id, r.bytes_sent), (9, 10));
+            assert_eq!(r.timing.total, Duration::from_millis(5));
+        });
     }
 
-    #[compio::test]
-    async fn first_byte_during_the_write_is_measured_from_its_start() {
-        let a = Attempt::start();
-        let pause = Duration::from_millis(5);
-        let r = a
-            .run(&context(), Duration::from_secs(5), async {
-                compio::time::sleep(pause).await; // e.g. connecting
-                a.write_started();
-                compio::time::sleep(pause).await;
-                a.first_byte();
-                compio::time::sleep(pause).await;
-                a.wrote(10);
-                a.sent();
-                Ok(())
-            })
-            .await;
-        let t = r.timing;
-        assert!(t.time_to_first_byte >= pause);
-        assert!(t.time_to_first_byte + t.content_transfer + pause <= t.total);
+    /// It gets no processor from the time the request is sent until after its timeout.
+    #[test]
+    fn a_reply_in_time_counts_even_if_it_is_noticed_late() {
+        sim::run(async {
+            // Each time, the choice could be right by accident.
+            for _ in 0..30 {
+                let (socket, mut sender) = std::os::unix::net::UnixStream::pair().unwrap();
+                sender.write_all(b"reply").unwrap();
+                let mut socket = compio::net::UnixStream::from_std(socket).unwrap();
+                let a = Attempt::start();
+                let context = context();
+                let mut request = pin!(a.run(&context, Duration::from_millis(5), async {
+                    let received = socket.read(Vec::with_capacity(10)).await;
+                    a.received(received.0.unwrap() as u64);
+                    Ok(())
+                }));
+                assert!(futures::poll!(request.as_mut()).is_pending());
+                blocking::sleep(Duration::from_millis(10));
+                let r = request.await;
+                assert!(r.error.is_none(), "{:?}", r.error);
+                assert_eq!(r.response_size, 5);
+            }
+        });
+    }
+
+    #[test]
+    fn timeout_after_a_short_wait_is_not_pool_exhaustion() {
+        sim::run(async {
+            let a = Attempt::start();
+            let r = a
+                .run(&context(), Duration::from_millis(400), async {
+                    let _ = a.wait.begins(3, &Default::default());
+                    a.wait.left();
+                    std::future::pending().await // e.g. connecting
+                })
+                .await;
+            assert!(matches!(r.error, Some(ExecutionError::Timeout)));
+        });
+    }
+
+    #[test]
+    fn timeout_while_queued_is_pool_exhaustion() {
+        sim::run(async {
+            let a = Attempt::start();
+            let r = a
+                .run(&context(), Duration::from_millis(5), async {
+                    let _ = a.wait.begins(3, &Default::default());
+                    std::future::pending().await
+                })
+                .await;
+            assert!(matches!(
+                r.error,
+                Some(ExecutionError::Client(ClientError::PoolExhausted {
+                    limit: 3
+                }))
+            ));
+        });
+    }
+
+    #[test]
+    fn timeout_after_a_long_wait_is_pool_exhaustion_even_if_sent() {
+        sim::run(async {
+            let a = Attempt::start();
+            let r = a
+                .run(&context(), Duration::from_millis(400), async {
+                    let _ = a.wait.begins(3, &Default::default());
+                    netanvil_clock::sleep(Duration::from_millis(360)).await;
+                    a.wait.left();
+                    a.wrote(10);
+                    a.sent();
+                    std::future::pending().await
+                })
+                .await;
+            assert!(matches!(
+                r.error,
+                Some(ExecutionError::Client(ClientError::PoolExhausted { .. }))
+            ));
+        });
+    }
+
+    #[test]
+    fn reply_that_never_ends_is_reported_with_what_arrived() {
+        sim::run(async {
+            for (timeout, progresses) in [(50, false), (1000, true)] {
+                let a = Attempt::start();
+                let r = a
+                    .run(&context(), Duration::from_millis(timeout), async {
+                        a.framed_reply(Some(64), "check the framing");
+                        a.received(3);
+                        // A reply that still makes progress is just slow.
+                        if progresses {
+                            loop {
+                                netanvil_clock::sleep(Duration::from_millis(1)).await;
+                                a.received(1);
+                            }
+                        }
+                        std::future::pending().await
+                    })
+                    .await;
+                match r.error {
+                    Some(ExecutionError::TimedOut(m)) if !progresses => {
+                        assert!(m.ends_with("3 of 64 bytes: check the framing"), "{m}")
+                    }
+                    Some(ExecutionError::Timeout) if progresses => {}
+                    other => panic!("{other:?}"),
+                }
+                assert!(r.response_size >= 3);
+            }
+        });
+    }
+
+    #[test]
+    fn first_byte_during_the_write_is_measured_from_its_start() {
+        sim::run(async {
+            let a = Attempt::start();
+            let pause = Duration::from_millis(5);
+            let r = a
+                .run(&context(), Duration::from_secs(5), async {
+                    netanvil_clock::sleep(pause).await; // e.g. connecting
+                    a.write_started();
+                    netanvil_clock::sleep(pause).await;
+                    a.first_byte();
+                    netanvil_clock::sleep(pause).await;
+                    a.wrote(10);
+                    a.sent();
+                    Ok(())
+                })
+                .await;
+            let t = r.timing;
+            assert_eq!(t.time_to_first_byte, pause);
+            assert_eq!(t.total, 3 * pause);
+            assert!(t.time_to_first_byte + t.content_transfer + pause <= t.total);
+        });
     }
 }

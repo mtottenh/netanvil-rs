@@ -749,6 +749,7 @@ impl<K: Key, C: Reusable> Drop for Lease<K, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_clock::{blocking, sim};
     use std::future::Future;
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
@@ -791,7 +792,7 @@ mod tests {
             let slow = self.shared.slow_close.get();
             slow.then(|| -> Closing {
                 Box::pin(async move {
-                    compio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    netanvil_clock::sleep(std::time::Duration::from_millis(20)).await;
                     drop(self);
                 })
             })
@@ -872,6 +873,7 @@ mod tests {
 
     #[test]
     fn idle_timeout_discards_old_connections() {
+        let _sim = sim::Sim::start();
         let shared = Rc::default();
         let pool = Pool::new(PoolConfig {
             max_connections: 0,
@@ -879,7 +881,7 @@ mod tests {
             idle_timeout: Some(Duration::ZERO),
         });
         open(&pool, "a", Conn::new(1, &shared)).release();
-        std::thread::sleep(Duration::from_millis(1));
+        blocking::sleep(Duration::from_millis(1));
         assert!(matches!(now(&pool, "a"), Checkout::Vacant(_)));
     }
 
@@ -926,71 +928,77 @@ mod tests {
 
     /// Otherwise, there are more connections than allowed when many requests
     /// time out together.
-    #[compio::test]
-    async fn an_evicted_connection_is_closed_before_its_slot_is_used() {
-        for (max_connections, max_total) in [(1, 0), (0, 1)] {
-            let (pool, shared) = pool_with_total(max_connections, max_total);
-            shared.slow_close.set(true);
-            open(&pool, "a", Conn::new(1, &shared)).release();
-            let Checkout::Vacant(vacancy) = pool.acquire(&"a2").await else {
-                panic!("reused for another key");
-            };
-            assert_eq!((shared.alive.get(), pool.open()), (0, 1));
+    #[test]
+    fn an_evicted_connection_is_closed_before_its_slot_is_used() {
+        sim::run(async {
+            for (max_connections, max_total) in [(1, 0), (0, 1)] {
+                let (pool, shared) = pool_with_total(max_connections, max_total);
+                shared.slow_close.set(true);
+                open(&pool, "a", Conn::new(1, &shared)).release();
+                let Checkout::Vacant(vacancy) = pool.acquire(&"a2").await else {
+                    panic!("reused for another key");
+                };
+                assert_eq!((shared.alive.get(), pool.open()), (0, 1));
 
-            // Also if the request does not live to see it.
-            vacancy.fill(Conn::new(2, &shared)).release();
-            assert!(poll(pin!(pool.acquire(&"a3"))).is_pending());
-            assert_eq!((shared.alive.get(), pool.open()), (1, 1));
-            let _next = pool.acquire(&"a3").await;
-            assert_eq!((shared.alive.get(), pool.open()), (0, 1));
-        }
+                // Also if the request does not live to see it.
+                vacancy.fill(Conn::new(2, &shared)).release();
+                assert!(poll(pin!(pool.acquire(&"a3"))).is_pending());
+                assert_eq!((shared.alive.get(), pool.open()), (1, 1));
+                let _next = pool.acquire(&"a3").await;
+                assert_eq!((shared.alive.get(), pool.open()), (0, 1));
+            }
+        });
     }
 
     /// The same if the connection was in use, and a request waits that needs
     /// another kind.
-    #[compio::test]
-    async fn a_connection_of_another_kind_is_closed_before_its_slot_is_used() {
-        let (pool, shared) = pool(1);
-        shared.slow_close.set(true);
-        let lease = open(&pool, "a", Conn::new(1, &shared));
-        let mut other = pin!(pool.acquire(&"a2"));
-        assert!(poll(other.as_mut()).is_pending());
-        lease.release();
-        assert!(poll(other.as_mut()).is_pending());
-        assert_eq!((shared.alive.get(), pool.open()), (1, 1));
-        assert!(matches!(other.await, Checkout::Vacant(_)));
-        assert_eq!(shared.alive.get(), 0);
+    #[test]
+    fn a_connection_of_another_kind_is_closed_before_its_slot_is_used() {
+        sim::run(async {
+            let (pool, shared) = pool(1);
+            shared.slow_close.set(true);
+            let lease = open(&pool, "a", Conn::new(1, &shared));
+            let mut other = pin!(pool.acquire(&"a2"));
+            assert!(poll(other.as_mut()).is_pending());
+            lease.release();
+            assert!(poll(other.as_mut()).is_pending());
+            assert_eq!((shared.alive.get(), pool.open()), (1, 1));
+            assert!(matches!(other.await, Checkout::Vacant(_)));
+            assert_eq!(shared.alive.get(), 0);
+        });
     }
 
-    #[compio::test]
-    async fn slot_is_free_once_the_connection_is_really_closed() {
-        let (pool, shared) = pool(1);
-        shared.slow_close.set(true);
-        drop(open(&pool, "a", Conn::new(1, &shared)));
-        assert_eq!((pool.open(), shared.alive.get()), (1, 1));
-        let vacancy = pool.acquire(&"a").await;
-        assert!(matches!(vacancy, Checkout::Vacant(_)));
-        assert_eq!((pool.open(), shared.alive.get()), (1, 0));
-        drop(vacancy);
+    #[test]
+    fn slot_is_free_once_the_connection_is_really_closed() {
+        sim::run(async {
+            let (pool, shared) = pool(1);
+            shared.slow_close.set(true);
+            drop(open(&pool, "a", Conn::new(1, &shared)));
+            assert_eq!((pool.open(), shared.alive.get()), (1, 1));
+            let vacancy = pool.acquire(&"a").await;
+            assert!(matches!(vacancy, Checkout::Vacant(_)));
+            assert_eq!((pool.open(), shared.alive.get()), (1, 0));
+            drop(vacancy);
 
-        // The same for a stale connection that is replaced.
-        open(&pool, "a", Conn::new(2, &shared)).release();
-        shared.stale.set(true);
-        let vacancy = pool.acquire(&"a").await;
-        assert!(matches!(vacancy, Checkout::Vacant(_)));
-        assert_eq!((pool.open(), shared.alive.get()), (1, 0));
-        drop(vacancy);
+            // The same for a stale connection that is replaced.
+            open(&pool, "a", Conn::new(2, &shared)).release();
+            shared.stale.set(true);
+            let vacancy = pool.acquire(&"a").await;
+            assert!(matches!(vacancy, Checkout::Vacant(_)));
+            assert_eq!((pool.open(), shared.alive.get()), (1, 0));
+            drop(vacancy);
 
-        // And if it was handed to a waiting request, but closed by the server
-        // before that ran.
-        shared.stale.set(false);
-        let lease = open(&pool, "a", Conn::new(3, &shared));
-        let mut waiting = pin!(pool.acquire(&"a"));
-        assert!(poll(waiting.as_mut()).is_pending());
-        lease.release();
-        shared.stale.set(true);
-        assert!(matches!(waiting.await, Checkout::Vacant(_)));
-        assert_eq!(shared.alive.get(), 0);
+            // And if it was handed to a waiting request, but closed by the server
+            // before that ran.
+            shared.stale.set(false);
+            let lease = open(&pool, "a", Conn::new(3, &shared));
+            let mut waiting = pin!(pool.acquire(&"a"));
+            assert!(poll(waiting.as_mut()).is_pending());
+            lease.release();
+            shared.stale.set(true);
+            assert!(matches!(waiting.await, Checkout::Vacant(_)));
+            assert_eq!(shared.alive.get(), 0);
+        });
     }
 
     /// Nobody waits for a slot any more, and the next in line is still served.

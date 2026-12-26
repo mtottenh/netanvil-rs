@@ -613,8 +613,16 @@ mod simulation;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_clock::{blocking, sim::Sim};
 
     const MARGIN: Duration = Duration::from_millis(20);
+
+    /// A clock on which waiting takes no time. Every look at it takes a moment,
+    /// though: a reply comes later than its request was sent, never at the same
+    /// instant.
+    fn sim() -> Sim {
+        Sim::start().read_cost(Duration::from_nanos(100))
+    }
 
     fn setup() -> (Reclaimer, Rc<Waiting>) {
         let reclaimer = Reclaimer::new(MARGIN);
@@ -624,6 +632,7 @@ mod tests {
 
     #[test]
     fn answered_requests_do_not_pile_up_behind_a_lost_one() {
+        let _sim = sim();
         let (reclaimer, waiting) = setup();
         let _lost = reclaimer.sent(&waiting);
         for _ in 0..100_000 {
@@ -641,11 +650,12 @@ mod tests {
     /// It answers all of them now, but the last one a little before the others.
     #[test]
     fn requests_are_not_lost_because_the_target_stopped_for_a_moment() {
+        let _sim = sim();
         let (reclaimer, waiting) = setup();
         waiting.usual_loss.set(losing(0.0).usual_loss.get());
         is_working(&reclaimer, &waiting);
         let early: Vec<_> = (0..100).map(|_| reclaimer.sent(&waiting)).collect();
-        std::thread::sleep(MARGIN);
+        blocking::sleep(MARGIN);
         let late: Vec<_> = (0..3).map(|_| reclaimer.sent(&waiting)).collect();
         late.into_iter().for_each(GiveUp::answered);
         reclaimer.reclaim(100);
@@ -660,6 +670,7 @@ mod tests {
 
     #[test]
     fn only_requests_overtaken_by_others_are_given_up() {
+        let _sim = sim();
         let (reclaimer, waiting) = setup();
         let early: Vec<_> = (0..4).map(|_| reclaimer.sent(&waiting)).collect();
         // Overtaken, but by too little.
@@ -667,10 +678,10 @@ mod tests {
         reclaimer.reclaim(4);
         assert!(early.iter().all(|r| r.told.is_pending()));
 
-        std::thread::sleep(MARGIN);
+        blocking::sleep(MARGIN);
         let late = reclaimer.sent(&waiting);
         // In time, and in order: the server is just slow.
-        waiting.answered_at.set(Some(Instant::now()));
+        waiting.answered_at.set(Some(netanvil_clock::now()));
         reclaimer.reclaim(4);
         assert!(early.iter().all(|r| r.told.is_pending()));
 
@@ -687,11 +698,12 @@ mod tests {
 
     #[test]
     fn requests_have_to_be_overdue() {
+        let _sim = sim();
         let (reclaimer, waiting) = setup();
-        let start = Instant::now();
+        let start = netanvil_clock::now();
         waiting.replies.usual_wait.set(Some(MARGIN * 100));
         let _in_time = reclaimer.sent(&waiting);
-        std::thread::sleep(MARGIN);
+        blocking::sleep(MARGIN);
         is_working(&reclaimer, &waiting);
         reclaimer.sent(&waiting).answered();
         let usual = waiting.replies.usual_wait.get().unwrap();
@@ -702,16 +714,14 @@ mod tests {
 
     #[test]
     fn a_single_reply_makes_only_some_give_up() {
-        // If this thread is held up for that long, the first replies do count.
-        const MARGIN: Duration = Duration::from_millis(500);
-        let reclaimer = Reclaimer::new(MARGIN);
-        let waiting = reclaimer.waiting("127.0.0.1:1".parse().unwrap());
+        let _sim = sim();
+        let (reclaimer, waiting) = setup();
         let early: Vec<_> = (0..100).map(|_| reclaimer.sent(&waiting)).collect();
         // In order, so these say nothing.
         for _ in 0..10 {
             reclaimer.sent(&waiting).answered();
         }
-        std::thread::sleep(MARGIN);
+        blocking::sleep(MARGIN);
         for replies in 1..=3 {
             reclaimer.sent(&waiting).answered();
             reclaimer.reclaim(100);
@@ -739,7 +749,7 @@ mod tests {
         mut is_lost: impl FnMut(usize) -> bool,
     ) -> (Waiting, Instant) {
         let waiting = losing(usual);
-        let start = Instant::now();
+        let start = netanvil_clock::now();
         for i in 0..sent {
             let (give_up, told) = oneshot();
             waiting.push(start + Duration::from_millis(i as u64), give_up);
@@ -759,6 +769,7 @@ mod tests {
 
     #[test]
     fn a_backlog_is_limited_after_a_burst_of_losses() {
+        let _sim = sim();
         const MS: Duration = Duration::from_millis(1);
         // 80 of them are lost, and this many between them were answered.
         for (sent, step, answered) in [(80, 1, 0), (120, 3, 40), (159, 2, 79)] {
@@ -774,6 +785,7 @@ mod tests {
 
     #[test]
     fn a_burst_of_losses_is_found_among_others() {
+        let _sim = sim();
         let is_lost = |i: usize| i.is_multiple_of(10) || (500..600).contains(&i);
         let (waiting, now) = after_losses(0.1, 1000, is_lost);
         assert_eq!(sent_of_backlog(&waiting, now - MARGIN), 0);
@@ -781,6 +793,7 @@ mod tests {
 
     #[test]
     fn a_backlog_is_sent_if_the_target_only_loses_some_requests() {
+        let _sim = sim();
         for (sent, step) in [(80, 10), (1000, 5), (1000, 3)] {
             let usual = 1.0 / step as f64;
             let (waiting, now) = after_losses(usual, sent, |i| i.is_multiple_of(step));
@@ -799,6 +812,7 @@ mod tests {
     /// However many get lost, and wherever the last one is.
     #[test]
     fn random_losses_do_not_limit_the_backlog() {
+        let _sim = sim();
         use rand::{Rng, SeedableRng};
         let mut rng = rand::rngs::SmallRng::seed_from_u64(1);
         for percent in [1, 10, 20, 40, 60] {
@@ -822,8 +836,9 @@ mod tests {
 
     #[test]
     fn requests_that_can_still_be_answered_do_not_limit_the_backlog() {
+        let _sim = sim();
         let waiting = losing(0.0);
-        let start = Instant::now();
+        let start = netanvil_clock::now();
         waiting.replies.usual_wait.set(Some(MARGIN * 2));
         let pending: Vec<_> = (0..100).map(|_| oneshot()).collect();
         let _told: Vec<_> = pending
@@ -847,18 +862,17 @@ mod tests {
     /// the same about the rest of them.
     #[test]
     fn only_the_first_of_several_replies_limits_the_backlog() {
+        let _sim = sim();
         let (reclaimer, waiting) = setup();
         waiting.usual_loss.set(losing(0.0).usual_loss.get());
         let _lost: Vec<_> = (0..100).map(|_| reclaimer.sent(&waiting)).collect();
-        std::thread::sleep(MARGIN);
+        blocking::sleep(MARGIN);
         is_working(&reclaimer, &waiting);
         reclaimer.sent(&waiting).answered();
         assert!(waiting.backlog.take().is_some());
-        // Unless this thread was just held up.
-        let at = Instant::now();
         reclaimer.sent(&waiting).answered();
-        assert!(waiting.backlog.take().is_none() || at.elapsed() > MARGIN / 4);
-        std::thread::sleep(MARGIN / 2);
+        assert!(waiting.backlog.take().is_none());
+        blocking::sleep(MARGIN / 2);
         is_working(&reclaimer, &waiting);
         reclaimer.sent(&waiting).answered();
         assert!(waiting.backlog.take().is_some());
@@ -868,14 +882,15 @@ mod tests {
     /// about requests that are sent after that.
     #[test]
     fn a_reply_only_speaks_against_requests_it_has_overtaken() {
+        let _sim = sim();
         let (reclaimer, waiting) = setup();
         let lost = reclaimer.sent(&waiting);
-        std::thread::sleep(MARGIN);
+        blocking::sleep(MARGIN);
         for _ in 0..1000 {
             reclaimer.sent(&waiting).answered();
         }
         let later: Vec<_> = (0..100).map(|_| reclaimer.sent(&waiting)).collect();
-        std::thread::sleep(MARGIN);
+        blocking::sleep(MARGIN);
         is_working(&reclaimer, &waiting);
         reclaimer.sent(&waiting).answered();
         reclaimer.reclaim(100);
@@ -888,10 +903,11 @@ mod tests {
     /// for a while. But if they were not needed for long, they must not add up.
     #[test]
     fn several_replies_let_more_requests_give_up_than_one() {
+        let _sim = sim();
         for (replies, count) in [(3, 3), (1000, MAX_EVIDENCE)] {
             let (reclaimer, waiting) = setup();
             let early: Vec<_> = (0..3000).map(|_| reclaimer.sent(&waiting)).collect();
-            std::thread::sleep(MARGIN);
+            blocking::sleep(MARGIN);
             is_working(&reclaimer, &waiting);
             for _ in 0..replies {
                 reclaimer.sent(&waiting).answered();
@@ -908,10 +924,11 @@ mod tests {
 
     #[test]
     fn requests_give_up_before_the_in_flight_limit_is_reached() {
+        let _sim = sim();
         let (reclaimer, waiting) = setup();
         reclaimer.set_in_flight_limit(Some(4)); // so 3 may wait
         let mut early: Vec<_> = (0..2).map(|_| reclaimer.sent(&waiting)).collect();
-        std::thread::sleep(MARGIN);
+        blocking::sleep(MARGIN);
         is_working(&reclaimer, &waiting);
         reclaimer.sent(&waiting).answered();
         // There is evidence, but no need.
@@ -933,6 +950,7 @@ mod tests {
 
     #[test]
     fn requests_to_removed_targets_make_room_first() {
+        let _sim = sim();
         let (reclaimer, waiting) = setup();
         let (kept, gone) = (
             "127.0.0.1:1".parse().unwrap(),
@@ -945,7 +963,7 @@ mod tests {
         reclaimer.retain(|target| *target == kept);
         reclaimer.reclaim(2);
         assert_eq!(told(&requests), [false; 4]);
-        std::thread::sleep(MARGIN);
+        blocking::sleep(MARGIN);
         reclaimer.reclaim(2);
         assert_eq!(told(&requests), [false, true, true, false]);
 
@@ -960,26 +978,27 @@ mod tests {
         let request = reclaimer.sent(&other);
         reclaimer.targets.borrow_mut().insert(gone, other.clone());
         reclaimer.retain(|_| true);
-        std::thread::sleep(MARGIN);
-        assert!(!other.is_oldest_hopeless(MARGIN, Instant::now()));
+        blocking::sleep(MARGIN);
+        assert!(!other.is_oldest_hopeless(MARGIN, netanvil_clock::now()));
         drop(request);
     }
 
     #[test]
     fn the_best_candidates_give_up_first() {
+        let _sim = sim();
         let reclaimer = Reclaimer::new(MARGIN);
         let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
         let targets: Vec<_> = (0..4).map(|port| reclaimer.waiting(addr(port))).collect();
         let mut requests = Vec::new();
         for target in &targets {
             requests.push(reclaimer.sent(target));
-            std::thread::sleep(Duration::from_millis(1));
+            blocking::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(MARGIN);
+        blocking::sleep(MARGIN);
         is_working(&reclaimer, &targets[2]);
         reclaimer.sent(&targets[2]).answered();
         // Although a search has just taken place, this leads to another one.
-        let long_after = Instant::now() + Duration::from_secs(60);
+        let long_after = netanvil_clock::now() + Duration::from_secs(60);
         reclaimer.next_search.set(Some(long_after));
         reclaimer.retain(|target| *target != addr(3));
         // Removed, overtaken, and silent for the longest time.
@@ -999,12 +1018,13 @@ mod tests {
     /// each of them.
     #[test]
     fn a_search_is_not_repeated_at_once() {
+        let _sim = sim();
         let reclaimer = Reclaimer::new(Duration::from_secs(60));
         let addr = |i: u16| SocketAddr::from(([127, 0, 0, 1], i));
         let targets: Vec<_> = (0..1000).map(|i| reclaimer.waiting(addr(i))).collect();
         let _requests: Vec<_> = targets.iter().map(|t| reclaimer.sent(t)).collect();
         let (mut searches, mut last) = (0, None);
-        let start = Instant::now();
+        let start = netanvil_clock::now();
         for _ in 0..10_000 {
             reclaimer.reclaim(1);
             let next = reclaimer.next_search.get();
@@ -1012,20 +1032,21 @@ mod tests {
             last = next;
         }
         // One takes 10 ms with all these targets.
-        let most = 1 + start.elapsed().as_millis() / 10;
+        let most = 1 + netanvil_clock::since(start).as_millis() / 10;
         assert!((1..=most as usize).contains(&searches), "{searches}");
     }
 
     /// Not even if a search has just found nothing.
     #[test]
     fn a_reply_that_overtook_others_has_an_effect_at_once() {
+        let _sim = sim();
         let (reclaimer, waiting) = setup();
         let early = reclaimer.sent(&waiting);
-        std::thread::sleep(MARGIN);
+        blocking::sleep(MARGIN);
         is_working(&reclaimer, &waiting);
         let late = reclaimer.sent(&waiting);
         reclaimer.reclaim(1);
-        let long_after = Instant::now() + Duration::from_secs(60);
+        let long_after = netanvil_clock::now() + Duration::from_secs(60);
         reclaimer.next_search.set(Some(long_after));
         reclaimer.reclaim(1);
         assert!(early.told.is_pending());
@@ -1037,13 +1058,14 @@ mod tests {
 
     #[test]
     fn silent_target_is_probed_with_one_socket_at_a_time() {
+        let _sim = sim();
         let (reclaimer, waiting) = setup();
         let requests: Vec<_> = (0..4).map(|_| reclaimer.sent(&waiting)).collect();
         let told = || requests.iter().filter(|r| !r.told.is_pending()).count();
         reclaimer.reclaim(4);
         assert_eq!(told(), 0);
         for probes in 1..3 {
-            std::thread::sleep(MARGIN);
+            blocking::sleep(MARGIN);
             reclaimer.reclaim(4);
             reclaimer.reclaim(4);
             assert_eq!(told(), probes);
@@ -1054,6 +1076,7 @@ mod tests {
     /// probe is lost as well.
     #[test]
     fn a_fast_target_is_probed_more_often() {
+        let _sim = sim();
         let margin = Duration::from_millis(160);
         for (usual, patience) in [(1, 10), (15, 60), (100, 160)] {
             let (usual, patience) = (
@@ -1061,7 +1084,7 @@ mod tests {
                 Duration::from_millis(patience),
             );
             let waiting = Waiting::default();
-            let start = Instant::now();
+            let start = netanvil_clock::now();
             waiting.replies.usual_wait.set(Some(usual));
             waiting.answered_at.set(Some(start));
             let (give_up, _told) = oneshot();
@@ -1082,10 +1105,11 @@ mod tests {
 
     #[test]
     fn usual_wait_follows_the_replies() {
+        let _sim = sim();
         let (reclaimer, waiting) = setup();
         assert_eq!(waiting.replies.usual_wait.get(), None);
         let first = reclaimer.sent(&waiting);
-        std::thread::sleep(Duration::from_millis(40));
+        blocking::sleep(Duration::from_millis(40));
         first.answered();
         let slow = waiting.replies.usual_wait.get().unwrap();
         assert!(slow >= Duration::from_millis(40));

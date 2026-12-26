@@ -1370,6 +1370,32 @@ async fn the_words_of_an_agent_are_only_text() {
     assert!(error.contains("go\\naway"), "{error:?}");
 }
 
+/// Its error can repeat any part of the test, and is in every list of all tests.
+#[tokio::test(start_paused = true)]
+async fn the_last_words_of_an_agent_are_only_kept_up_to_a_limit() {
+    let words: &str = "x\n".repeat(1 << 20).leak();
+    let failing = Fake {
+        fails_at: Some(2.0),
+        last_words: words,
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[agent("a"), failing]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    let error = seen.result().nodes[1].error.as_ref().unwrap();
+    assert_eq!(error.len(), 4096);
+    assert!(error.starts_with("x\\n"), "{error:.20}");
+    let all = seen.result().error.as_ref().unwrap();
+    assert!(all.len() < 5000, "{}", all.len());
+    // Also in the log.
+    let refused = NodeError::Refused {
+        code: RefusalCode::Busy,
+        message: words.into(),
+    };
+    for error in [refused, NodeError::NoAnswer(words.into())] {
+        assert_eq!(error.to_string().len(), 4096);
+    }
+}
+
 /// It has the test of somebody else, or answers for another agent.
 #[tokio::test(start_paused = true)]
 async fn an_agent_that_only_answers_about_another_test_is_given_up() {

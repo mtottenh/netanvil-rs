@@ -22,6 +22,7 @@ pub(crate) struct Limits {
     /// For those who log in on their connection, instead of the one above.
     pub login: Duration,
     pub body: Duration,
+    pub large_bodies: usize,
 }
 
 impl Default for Limits {
@@ -34,6 +35,7 @@ impl Default for Limits {
             unproven: Service::PROOF_TIMEOUT,
             login: Service::LOGIN_TIMEOUT,
             body: Service::BODY_TIMEOUT,
+            large_bodies: Service::LARGE_BODIES,
         }
     }
 }

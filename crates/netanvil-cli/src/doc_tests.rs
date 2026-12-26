@@ -37,7 +37,7 @@ use netanvil_core::controller::{STALL_PATIENCE, WRONG_WAY_PATIENCE};
 use netanvil_core::engine::SETUP_TIMEOUT;
 use netanvil_distributed::client::MAX_ANSWER_BYTES;
 use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_TIMEOUT};
-use netanvil_distributed::{TestInfo, LOOK_AGAIN};
+use netanvil_distributed::{TestInfo, TestQueue, LOOK_AGAIN};
 use netanvil_login::{roles, Entrance, Issuer, Proof, User, Users};
 use netanvil_proto::cluster::{
     lease_for, MAX_CA_NAME_BYTES, MAX_HEARTBEAT, MAX_LEADERS, MAX_WORD_BYTES,
@@ -45,6 +45,7 @@ use netanvil_proto::cluster::{
 use netanvil_proto::AGENT_START_TIMEOUT;
 use netanvil_serve::{
     Audit, HealthPort, Kind, Name, Permission, Port, Route, Service, LOGIN_PATH, MAX_BODY_BYTES,
+    MAX_COMMAND_BYTES, MAX_VALUES,
 };
 use netanvil_types::{
     InFlightCap, PluginLimits, PluginType, Protocol, RateChangeLimitsConfig, RateConfig,
@@ -1774,6 +1775,11 @@ fn limits_of_services() -> Vec<Place> {
     );
     let unproven = Service::MAX_UNPROVEN_CONNECTIONS;
     let (head, body) = (Service::MAX_HEAD_BYTES / 1024, MAX_BODY_BYTES / 1024 / 1024);
+    let command = MAX_COMMAND_BYTES / 1024;
+    let waiting = TestQueue::MAX_WAITING_BYTES / 1024 / 1024;
+    let tests = format!("{},000 tests", TestQueue::MAX_WAITING_TESTS / 1000);
+    let targets = format!("{},000 targets", TestQueue::MAX_TARGETS / 1000);
+    let values = format!("{},000,000 values", MAX_VALUES / 1_000_000);
     let (proof, for_body) = (
         Service::PROOF_TIMEOUT.as_secs(),
         Service::BODY_TIMEOUT.as_secs(),
@@ -1791,7 +1797,10 @@ fn limits_of_services() -> Vec<Place> {
         ),
         (
             "| Body |",
-            format!("then {body} MiB within {for_body} seconds."),
+            format!(
+                "then {command} KiB, or {body} MiB [where one can be large](#limits-for-large-tests), \
+                 within {for_body} seconds."
+            ),
         ),
     ]
     .map(|(cell, limit)| (architecture, row(architecture, cell), vec![limit]))
@@ -1823,13 +1832,51 @@ fn limits_of_services() -> Vec<Place> {
                 "So connections that somebody opens",
                 format!("With {unproven} places"),
             ),
-            (
-                "The bodies are the same",
-                format!("A body above {body} MiB is refused"),
-            ),
         ]
         .map(|(start, limit)| (architecture, paragraph(architecture, start), vec![limit])),
     );
+
+    let large = |start, limits: &[String]| {
+        let place = paragraph(architecture, start);
+        (architecture, place, limits.to_vec())
+    };
+    places.extend([
+        large(
+            "A test can contain a plugin, a body",
+            &[format!("can have up to {body} MiB.")],
+        ),
+        large(
+            "- Bodies of `POST /tests`",
+            &[
+                format!("can have up to {body} MiB, and all others up to {command} KiB"),
+                format!("Each endpoint has {} places", Service::LARGE_BODIES),
+                format!("within {for_body} seconds is refused"),
+                values.clone(),
+                format!("They can have up to {waiting} MiB together"),
+                format!("at most {targets}"),
+                format!("- {tests} of one person can wait"),
+            ],
+        ),
+    ]);
+    let daemon = "man/netanvil-cli-leader-server.1.scd";
+    let limits = [
+        format!("{command} KiB"),
+        format!("{body} MiB and {values}"),
+        format!("{waiting} MiB together"),
+        tests,
+        targets,
+    ];
+    places.push((
+        daemon,
+        paragraph(daemon, "A request that is refused"),
+        limits.into(),
+    ));
+    let agent = "man/netanvil-cli-agent.1.scd";
+    places.push((
+        agent,
+        paragraph(agent, "The body of a test can have"),
+        vec![format!("{body} MiB and {values}")],
+    ));
 
     // The manual page has the settings for probes that are in the example.
     let example = read("examples/kubernetes.yaml");
@@ -1839,7 +1886,6 @@ fn limits_of_services() -> Vec<Place> {
     });
     let settings: Vec<_> = settings.map(|setting| format!("_{setting}_")).collect();
     assert_eq!(settings.len(), 6, "{settings:?}");
-    let agent = "man/netanvil-cli-agent.1.scd";
     places.push((agent, section(agent, "# HEALTH OPTIONS"), settings));
     places
 }

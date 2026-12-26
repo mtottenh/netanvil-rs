@@ -1000,7 +1000,8 @@ so:
 | is over, or was cancelled in the queue | 409 | | Nothing, however often |
 
 The bodies are the same, and so is the form of a refusal in all services:
-`{"ok": false, "error": "..."}`, from `netanvil-serve`. A body above 64 MiB is refused
+`{"ok": false, "error": "..."}`, from `netanvil-serve`. A body that is
+[too large](#limits-for-large-tests) is refused
 with 413, if possible after the client has sent it, because many clients only look at
 the answer then.
 Who may use them, and from where, is described under [Security](#security).
@@ -1460,7 +1461,7 @@ the service only sees its certificate, and all its users can do the same.
 | Head of a request | 16 KiB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
 | Other certificates that come with that of a client or a service | 3: those of the CAs between it and the one in `ca.crt`, and maybe that itself. Nobody needs more, and looking at them takes time |
-| Body | Not read before authentication; then 64 MiB within 60 seconds. Never read from clients that can only read something |
+| Body | Not read before authentication; then 64 KiB, or 64 MiB [where one can be large](#limits-for-large-tests), within 60 seconds. Never read from clients that can only read something |
 | Logging in | One message of 16 KiB for each connection, and 120 seconds for all of it, in which somebody may have to type a passphrase. A method has 10 seconds for each message |
 | Logins that need another message | 100, and 4 from one address. For a new one, the oldest from the same address has to make room, or else a random one. Each ends after 15 minutes |
 
@@ -1505,6 +1506,54 @@ An unproven connection costs about 5 KB. With an unfinished TLS handshake it cos
 without TLS: the client is told at once that it needs it.
 Whoever can send that much can also occupy the CPU or the network of the machine, so
 a service that strangers can reach needs a firewall.
+
+### Limits for large tests
+
+A test can contain a plugin, a body and a long list of targets, so it can have up to
+64 MiB. To read, check and store one of that size takes seconds. An agent and a leader
+answer each other on one thread, and a running test ends if that takes too long, so
+large tests must not get in its way:
+
+- Bodies of `POST /tests`, `POST /test/start`, `POST /cluster/prepare`, `POST
+  /cluster/revoked` and `PUT /targets` can have up to 64 MiB, and all others up to 64
+  KiB. Those commands are read at once and never wait for a large body.
+- Everything that takes long with a large body is done on another thread, which has an
+  ordinary priority. Each of these endpoints works on one body above 256 KiB at a time.
+- For a body above 256 KiB, or one of unknown size, a client needs a place before the
+  service receives it. Each endpoint has 4 places, and one person or program, by the
+  name in the certificate, has at most one of them. Two certificates with the same name
+  are the same person here, also if they are of different kinds, as they are for who may
+  change a test. So whoever sends slowly keeps out nobody else, and all bodies together
+  have a limited size. Whoever gets no place within 60 seconds is refused with 503. The
+  place is kept until the body has been worked on, also if the client hangs up. As
+  agents have places of their own for the tests of leaders, those do not wait for tests
+  that are started by hand, and neither do their lists of revoked certificates.
+- Just before anything is done that the client wants, its certificate is checked again.
+  It may have been revoked while the body waited for a place or for its turn, or was
+  read.
+- A body can have at most 2,000,000 values, with all lists and objects: a number of two
+  bytes in a list takes more than ten times as much memory, and lists in lists up to
+  sixty times. So a body takes up to 300 MB while it is read, and the service gives this
+  back to the system afterwards. A plugin in base64 is one value, but as an array of
+  numbers it has one for each byte. `POST /tests` also refuses a test if it would be too
+  large for the agents with all its defaults.
+- A test for agents can have at most 500,000 targets, whether a daemon or
+  `netanvil-cli leader` gives it to them. Each agent looks at all of them before it is
+  ready, which has to happen in time.
+- One person gets one large answer at a time of `GET /tests`, one of `GET /tests/{id}`,
+  one of its result, and one of `GET /tests/{id}/controller` and `GET /controller`, which are as long as the
+  test wants. An error never has more than 64 KiB, and a test of an old release comes
+  back in the current format without the rest of long lists, or not at all if it has more
+  than 1 MiB or 5,000 values. Of what an agent says about an error, 4 KiB are kept. So nobody can keep much
+  memory by not reading answers.
+- 1,000 tests of one person can wait. They can have up to 128 MiB together, and count as
+  4 KiB if they are smaller, but one test can always wait. Beyond that, `POST /tests`
+  answers 429. Tests that have waited since before the daemon was started stay in any
+  case.
+
+A leader daemon runs its tests on a thread of their own, which does nothing for the
+clients of the API. Whatever takes long with a file of a test is done without holding
+the state of the queue, so that the scheduler and other clients can go on.
 
 ### What a submitted test may contain
 

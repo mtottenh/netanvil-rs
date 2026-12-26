@@ -809,7 +809,7 @@ async fn stored_tests_are_not_in_the_queue_yet() {
         let dir = tempfile::tempdir().unwrap();
         let queue = open(dir.path());
         let ann = caller(Kind::Submitter, "ann");
-        let [first, second, third] = [(); 3].map(|()| queue.store(endless(), &ann).unwrap());
+        let [first, second, third] = [(); 3].map(|()| queue.store_new(endless(), &ann).unwrap());
         assert_eq!((stored_in(dir.path()), queue.list().len()), (3, 0));
         drop(second);
         assert_eq!((stored_in(dir.path()), queue.list().len()), (2, 0));

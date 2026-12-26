@@ -7,13 +7,15 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use netanvil_proto::cluster::{
     NodeDescription, PrepareAnswer, PrepareRequest, RateRequest, Refusal, RefusalCode,
     ReportRequest, RevocationList, RevocationLists, RevokedAnswer, RevokedRequest, StartRequest,
-    StopRequest, TestOutcome, TestReport, TestRequest,
+    StopRequest, TestOutcome, TestRef, TestReport, TestRequest, MAX_AGENT_ERROR_BYTES,
 };
-use netanvil_serve::{timestamp, ClientTls, Kind, Mark, Name, MAX_BODY_BYTES};
+use netanvil_serve::{shortened_to, timestamp, ClientTls, Kind, Mark, Name, MAX_BODY_BYTES};
 use netanvil_types::text::printable;
+use netanvil_types::PlannedLoad;
 use reqwest::header::CONTENT_TYPE;
 use reqwest::tls::TlsInfo;
 use rustls::pki_types::UnixTime;
@@ -35,11 +37,16 @@ const MAX_CONNECTIONS: usize = 5;
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
     /// It is unknown whether the agent carried the request out.
-    #[error("{}", printable(.0))]
+    #[error("{}", brief(.0))]
     NoAnswer(String),
     /// The agent did not carry the request out.
-    #[error("{}", printable(message))]
+    #[error("{}", brief(message))]
     Refused { code: RefusalCode, message: String },
+}
+
+/// What an agent says about an error, for logs and for what is stored about a test.
+pub(crate) fn brief(words: &str) -> String {
+    shortened_to(MAX_AGENT_ERROR_BYTES, printable(words).into_owned())
 }
 
 /// The certificate that an agent has shown.
@@ -121,6 +128,8 @@ pub struct HttpNodeClient {
     connections: Mutex<Connections>,
     /// What each address has shown last.
     agents: Mutex<HashMap<String, AgentCertificate>>,
+    /// See [`Self::prepared`].
+    prepared: Mutex<Vec<((TestRef, PlannedLoad), Bytes)>>,
 }
 
 /// Those that began with the same certificates and CAs.
@@ -152,6 +161,7 @@ impl HttpNodeClient {
             connections: Mutex::new(Connections::new(tls.config())?),
             tls,
             agents: Mutex::default(),
+            prepared: Mutex::default(),
         })
     }
 
@@ -272,6 +282,20 @@ impl HttpNodeClient {
             until: self.tls.server_until(&der)?,
             der,
         })
+    }
+
+    /// The body of a `prepare` request. Agents with the same share of the load get the
+    /// same one, which exists once for all of them: it can have many megabytes.
+    fn prepared(&self, request: &PrepareRequest) -> Result<Bytes, NodeError> {
+        let mut prepared = self.prepared.lock().unwrap();
+        let which = (request.test.clone(), request.planned_load);
+        if let Some((_, body)) = prepared.iter().find(|(known, _)| *known == which) {
+            return Ok(body.clone());
+        }
+        let body = serde_json::to_vec(request).map_err(|e| NodeError::NoAnswer(e.to_string()))?;
+        let body = Bytes::from(body);
+        prepared.push((which, body.clone()));
+        Ok(body)
     }
 
     fn no_answer(&self, error: &reqwest::Error) -> NodeError {
@@ -468,7 +492,7 @@ impl NodeClient for HttpNodeClient {
         addr: &str,
         request: &PrepareRequest,
     ) -> Result<PrepareAnswer, NodeError> {
-        let body = serde_json::to_vec(request).map_err(|e| NodeError::NoAnswer(e.to_string()))?;
+        let body = self.prepared(request)?;
         if body.len() > MAX_BODY_BYTES {
             // The agent would close the connection before it is sent.
             return Err(NodeError::Refused {
@@ -488,6 +512,7 @@ impl NodeClient for HttpNodeClient {
     }
 
     async fn start(&self, addr: &str, request: &StartRequest) -> Result<(), NodeError> {
+        self.prepared.lock().unwrap().clear();
         self.order(addr, "start", request).await
     }
 
@@ -528,7 +553,7 @@ mod tests {
     use super::*;
     use hyper::client::conn::http1::handshake;
     use netanvil_certs::testing;
-    use netanvil_proto::cluster::{TestRef, PROTOCOL_VERSION};
+    use netanvil_proto::cluster::PROTOCOL_VERSION;
     use netanvil_serve::Kind;
     use netanvil_types::TestConfig;
 
@@ -556,6 +581,30 @@ mod tests {
         };
         assert_eq!(code, RefusalCode::Invalid);
         assert!(message.contains("no more than 67108864"), "{message}");
+    }
+
+    /// Otherwise there would be as many copies of a large test as there are agents.
+    #[test]
+    fn agents_with_the_same_share_get_the_same_bytes() {
+        let client = HttpNodeClient::new(testing::client(Kind::Leader, Kind::Agent)).unwrap();
+        let load = TestConfig::default().planned_load();
+        let request = |fraction| PrepareRequest {
+            protocol_version: PROTOCOL_VERSION,
+            release: "1.2.3".into(),
+            test: TestRef {
+                test_id: "t".into(),
+                leader_id: "l".into(),
+            },
+            lease_ms: 1000,
+            planned_load: load.share(fraction),
+            config: TestConfig::default(),
+        };
+        let [first, same, other] =
+            [0.5, 0.5, 0.25].map(|share| client.prepared(&request(share)).unwrap());
+        assert_eq!(first.as_ptr(), same.as_ptr());
+        for (body, share) in [(&first, 0.5), (&other, 0.25)] {
+            assert_eq!(**body, serde_json::to_vec(&request(share)).unwrap());
+        }
     }
 
     /// A connection that an agent has refused.

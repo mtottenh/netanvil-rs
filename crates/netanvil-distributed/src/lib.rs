@@ -16,6 +16,7 @@ pub mod result_store;
 pub mod signal;
 pub mod test_info;
 pub mod test_queue;
+mod tests_by_id;
 
 pub use agents::{AgentStatus, Memory, NoMemory, PastUse, LOOK_AGAIN};
 pub use client::{AgentCertificate, HttpNodeClient, NodeClient, NodeError};

@@ -1,6 +1,6 @@
 //! What all services have in common in what they accept and answer.
 
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::{self, FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
@@ -9,6 +9,9 @@ use axum::Json;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+
+use crate::bodies::{work_on, JsonSize, StillGood};
+use crate::guard::{is_json, NOT_JSON};
 
 /// The answer to a request that asks for nothing but success, and to everyone
 /// that is refused.
@@ -35,6 +38,28 @@ impl ApiResponse {
     }
 }
 
+/// The longest error that a client gets. Whoever asks for something wrong can have as many
+/// errors as they want at the same time, without reading any.
+pub const MAX_ERROR_BYTES: usize = 64 * 1024;
+
+/// An error, without its end if it is too long, as it can repeat a part of the request.
+pub fn shortened(error: String) -> String {
+    shortened_to(MAX_ERROR_BYTES, error)
+}
+
+/// The same for another limit.
+pub fn shortened_to(max_bytes: usize, mut error: String) -> String {
+    const END: &str = "... (shortened)";
+    if error.len() > max_bytes {
+        let mut ends = (0..=max_bytes - END.len()).rev();
+        let end = ends.find(|end| error.is_char_boundary(*end));
+        error.truncate(end.expect("0 is one"));
+        error += END;
+        error.shrink_to_fit();
+    }
+    error
+}
+
 /// Why a request is not carried out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
@@ -44,7 +69,7 @@ pub struct Refused {
 
 impl Refused {
     pub fn new(status: StatusCode, error: impl Into<String>) -> Self {
-        let error = error.into();
+        let error = shortened(error.into());
         Self { status, error }
     }
 
@@ -126,41 +151,68 @@ fn invalid(error: impl ToString) -> Refused {
 /// refuses what is not a `T` in the same form as everything else.
 pub struct JsonBody<T>(pub T);
 
-impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
+impl<S: Send + Sync, T: DeserializeOwned + Send + 'static> FromRequest<S> for JsonBody<T> {
     type Rejection = Refused;
 
-    async fn from_request(request: Request, state: &S) -> Result<Self, Refused> {
-        match Json::from_request(request, state).await {
-            Ok(Json(body)) => Ok(Self(body)),
-            Err(e) => Err(Refused::invalid(without_values(&format!(
-                "invalid JSON: {e}"
-            )))),
+    async fn from_request(request: Request, _: &S) -> Result<Self, Refused> {
+        Self::read(request, None, |value| Ok(Self(value))).await
+    }
+}
+
+/// JSON is only explained if it is no longer than this and has no more values. An
+/// explanation takes several copies of it, and that of a small object can have a hundred
+/// times its size.
+const MAX_EXPLAINED: (usize, usize) = (1024 * 1024, 5000);
+
+/// What explains JSON that is not in the expected form, but perhaps in an older one.
+pub struct Explain {
+    /// Returns nothing about JSON that is not in the older form either. What it returns
+    /// must not repeat secrets.
+    pub explain: fn(&serde_json::Value) -> Option<String>,
+    /// What to say in addition to the error of serde if the JSON is too large for that.
+    pub if_large: &'static str,
+}
+
+impl Explain {
+    fn error(&self, body: &[u8], error: String) -> String {
+        let (bytes, values) = MAX_EXPLAINED;
+        if body.len() > bytes || JsonSize::of_json(body).values() > values {
+            return format!("{error}; {}", self.if_large);
         }
+        let json = serde_json::from_slice(body).ok();
+        json.and_then(|json| (self.explain)(&json)).unwrap_or(error)
     }
 }
 
 impl<T: DeserializeOwned> JsonBody<T> {
-    /// Read a body for which there may be a better error than what serde says.
-    /// `explain` gets JSON that is not a `T`. What it returns must not repeat
-    /// secrets.
-    pub async fn read(
+    /// Read a body for which there may be a better error than what serde says about JSON
+    /// that is not a `T`.
+    ///
+    /// `then` gets a `T`. For everything that takes long with a large one: like the rest
+    /// of this, it holds nobody up, see [`work_on`]. It can also act on it, as the
+    /// certificate of the client was checked [again](StillGood) just before.
+    pub async fn read<R: Send + 'static>(
         request: Request,
-        explain: impl FnOnce(&serde_json::Value) -> Option<String>,
-    ) -> Result<T, Refused> {
-        let (parts, body) = request.into_parts();
-        let request = Request::from_parts(parts.clone(), body);
-        let body = Bytes::from_request(request, &()).await;
-        let body = body.map_err(|e| Refused::invalid(format!("cannot read the body: {e}")))?;
-        let request = Request::from_parts(parts, Body::from(body.clone()));
-        let refused = match Self::from_request(request, &()).await {
-            Ok(Self(value)) => return Ok(value),
-            Err(refused) => refused,
+        explain: Option<Explain>,
+        then: impl FnOnce(T) -> Result<R, Refused> + Send + 'static,
+    ) -> Result<R, Refused> {
+        if !is_json(request.headers()) {
+            return Err(Refused::invalid(NOT_JSON));
+        }
+        let read = move |body: Bytes, client: &StillGood| {
+            let error = match Json::from_bytes(&body) {
+                Ok(Json(value)) => {
+                    client.check()?;
+                    return then(value);
+                }
+                Err(e) => without_values(&format!("invalid JSON: {e}")),
+            };
+            Err(Refused::invalid(match explain {
+                Some(explain) => explain.error(&body, error),
+                None => error,
+            }))
         };
-        // Otherwise only the header with the type is wrong.
-        let is_value = serde_json::from_slice::<T>(&body).is_ok();
-        let json = serde_json::from_slice(&body).ok().filter(|_| !is_value);
-        let explained = json.and_then(|json| explain(&json));
-        Err(explained.map_or(refused, Refused::invalid))
+        work_on(request, read).await?
     }
 }
 
@@ -200,6 +252,8 @@ pub fn without_values(error: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
+
     use super::*;
 
     #[tokio::test]
@@ -207,11 +261,14 @@ mod tests {
         let read = |kind: &'static str, body: &'static str| async move {
             let request = Request::post("/").header("content-type", kind);
             let request = request.body(Body::from(body)).unwrap();
-            let explain = |json: &serde_json::Value| {
-                let old = json.get("old").or(json.get(0))?;
-                Some(format!("it is {old}"))
+            let explain = Explain {
+                explain: |json| {
+                    let old = json.get("old").or(json.get(0))?;
+                    Some(format!("it is {old}"))
+                },
+                if_large: "see the guide",
             };
-            let read = JsonBody::<Vec<u8>>::read(request, explain).await;
+            let read = JsonBody::<Vec<u8>>::read(request, Some(explain), Ok).await;
             read.map_err(|refused| (refused.status.as_u16(), refused.error))
         };
         let json = "application/json";
@@ -228,6 +285,38 @@ mod tests {
             assert_eq!(status, 400);
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    /// That would take many times its size in memory.
+    #[test]
+    fn only_small_json_is_explained() {
+        let explain = Explain {
+            explain: |_| Some("it is old".into()),
+            if_large: "see the guide",
+        };
+        let (bytes, values) = MAX_EXPLAINED;
+        let long = |bytes| format!("\"{}\"", "x".repeat(bytes - 2));
+        let many = |values| format!("[{{}}{}]", ",{}".repeat(values / 2 - 1));
+        for (json, expected) in [
+            (long(bytes), "it is old"),
+            (long(bytes + 1), "wrong; see the guide"),
+            (many(values - 1), "it is old"),
+            (many(values + 1), "wrong; see the guide"),
+        ] {
+            let error = explain.error(json.as_bytes(), "wrong".into());
+            assert_eq!(error, expected, "{} bytes", json.len());
+        }
+    }
+
+    #[test]
+    fn an_error_is_never_as_long_as_the_body() {
+        for letter in ["x", "\u{fc}", "\u{1f600}"] {
+            let error = Refused::invalid(letter.repeat(MAX_ERROR_BYTES + 1)).error;
+            assert!((MAX_ERROR_BYTES - 3..=MAX_ERROR_BYTES).contains(&error.len()));
+            assert!(error.starts_with(letter) && error.ends_with("(shortened)"));
+        }
+        let exact = "x".repeat(MAX_ERROR_BYTES);
+        assert_eq!(Refused::invalid(&exact).error, exact);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use compio::net::TcpStream;
 use netanvil_net::{
     classify_connect, classify_fast_open, classify_io, close_socket, connect, fast_open_outcome,
     probe, Attempt, BufferCache, Checkout, Closing, ConnectOptions, Lease, Message, Metered, Pool,
-    PoolConfig, Reusable, ReusePolicy, SocketState, StreamReader, Uses,
+    PoolConfig, Reusable, ReusePolicy, SocketState, StreamReader, Uses, Vacancy,
 };
 use netanvil_types::redis_spec::RedisRequestSpec;
 use netanvil_types::request::{ExecutionError, ExecutionResult, RequestContext};
@@ -91,6 +91,8 @@ struct Conn {
     stream: TcpStream,
     replies: Replies,
     uses: Uses,
+    /// Ready for commands. Otherwise the request that gets it has to log in first.
+    is_set_up: bool,
 }
 
 /// The replies arriving on a connection.
@@ -226,28 +228,43 @@ impl RedisExecutor {
         target: SocketAddr,
         attempt: &Attempt,
     ) -> Result<Lease<SocketAddr, Conn>, ExecutionError> {
-        let vacancy = match self.pool.acquire_for(&target, attempt).await? {
-            Checkout::Reused(lease) => return Ok(lease),
-            Checkout::Vacant(vacancy) => vacancy,
+        let mut lease = match self.pool.acquire_for(&target, attempt).await? {
+            Checkout::Reused(lease) => lease,
+            Checkout::Vacant(vacancy) => self.open(target, vacancy, attempt).await?,
         };
+        if lease.conn().is_set_up {
+            return Ok(lease);
+        }
+        let may_be_reused = self.reuse.allows_reuse();
+        let password = self.config.password.clone().map(|p| ("AUTH", p));
+        let db = self.config.db.map(|db| ("SELECT", db.to_string()));
+        for (command, arg) in [password, db].into_iter().flatten() {
+            lease = lease.in_time(attempt, may_be_reused)?;
+            self.set_up(lease.conn(), command, arg).await?;
+        }
+        lease.conn().is_set_up = true;
+        lease.in_time(attempt, may_be_reused)
+    }
 
+    /// Open a connection, on which nothing was sent yet.
+    async fn open(
+        &self,
+        target: SocketAddr,
+        vacancy: Vacancy<SocketAddr, Conn>,
+        attempt: &Attempt,
+    ) -> Result<Lease<SocketAddr, Conn>, ExecutionError> {
         let connecting = Instant::now();
         let stream = self.config.connect.tcp_socket(target);
         let mut lease = vacancy.fill(Conn {
             stream: stream.map_err(classify_connect)?,
             replies: Replies::default(),
             uses: self.reuse.start(),
+            is_set_up: false,
         });
         connect(&lease.conn().stream, target)
             .await
             .map_err(classify_connect)?;
         attempt.connected(connecting.elapsed());
-        if let Some(password) = &self.config.password {
-            self.set_up(lease.conn(), "AUTH", password.clone()).await?;
-        }
-        if let Some(db) = self.config.db {
-            self.set_up(lease.conn(), "SELECT", db.to_string()).await?;
-        }
         Ok(lease)
     }
 

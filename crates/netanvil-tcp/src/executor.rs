@@ -285,7 +285,8 @@ impl TcpExecutor {
         if agreement.drained {
             conn.inbound = Inbound::Drained(Drain::spawn(&conn.stream));
         }
-        Ok(lease)
+        let may_be_reused = agreement.mode != TcpTestMode::CRR && self.reuse.allows_reuse();
+        lease.in_time(attempt, may_be_reused)
     }
 
     fn agreement(&self, spec: &TcpRequestSpec) -> Agreement {

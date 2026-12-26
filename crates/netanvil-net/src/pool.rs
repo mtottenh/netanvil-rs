@@ -695,6 +695,22 @@ impl<K: Key, C: Reusable> Lease<K, C> {
         &mut parts.expect("only taken apart when consumed").0
     }
 
+    /// The new connection is open, and `attempt` is about to send something on it.
+    ///
+    /// Fails if it took all of the timeout until now. Then others can have the connection
+    /// as it is, if it `may_be_reused`.
+    pub fn in_time(self, attempt: &Attempt, may_be_reused: bool) -> Result<Self, ExecutionError> {
+        match attempt.wait().may_send(Instant::now()) {
+            Ok(()) => Ok(self),
+            Err(e) => {
+                if may_be_reused {
+                    self.release();
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Return the connection for reuse. Only correct at a message boundary.
     pub fn release(self) {
         let (conn, key, mut slot) = self.take();

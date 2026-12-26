@@ -40,26 +40,30 @@
 //!   assert_eq!(sim.elapsed(), Duration::from_secs(60));
 //!   ```
 //!
-//! # What it cannot do
-//!
-//! - Only this thread is on the clock. Another thread has the real one, and
-//!   what it sends arrives at whatever instant the clock has reached.
-//! - The clock does not wait for sockets: when no task can run, it jumps, also
-//!   if an answer is on its way. So a test on a simulated clock should not use
-//!   the network. What has arrived already is seen before the clock moves.
-//! - A timer of compio itself (`compio::time`) still takes its real time.
-//! - A loop that waits for the clock without giving up the thread never ends.
-//!
 //! # Several threads in one
 //!
 //! What would be a thread of its own can run on the thread of the simulation
-//! instead: start it with [`thread::spawn_owned`](crate::thread::spawn_owned)
-//! or [`thread::spawn_event_loop`](crate::thread::spawn_event_loop) on a
-//! simulated thread. It becomes an *actor*: an event loop of compio of its own,
-//! with the future of the thread as its root task. Actors take turns, one task
-//! a turn, in the order in which they were started, whenever the thread of the
-//! simulation waits at its root: in a blocking wait, in [`Sim::advance`], in
-//! [`Sim::block_on`]. The clock moves when none of them can go on.
+//! instead. [`thread::spawn_owned`](crate::thread::spawn_owned) and
+//! [`thread::spawn_event_loop`](crate::thread::spawn_event_loop), called on a
+//! simulated thread, start no thread of the system. They start an *actor*: a
+//! task of the calling thread that stands for the thread which it would have
+//! been. So the timer thread, the workers and the coordinator of a test can
+//! all be on one clock, and nothing that they do depends on the machine.
+//!
+//! There are two kinds of actors, as there are two kinds of threads:
+//!
+//! - **A loop that owns its thread** (`spawn_owned`) waits through
+//!   [`owned`](crate::owned). Its future is all there is of it. It has no event
+//!   loop, as on a thread of the system: `compio::runtime::spawn` panics there.
+//! - **A thread with an event loop** (`spawn_event_loop`) gets an event loop of
+//!   compio from the simulation, with its future as the root task. The tasks
+//!   that it spawns are its own, and end with it.
+//!
+//! The thread of the simulation itself is *the root*: the test, and the events
+//! that it has scheduled. Actors run only while the root waits: in a blocking
+//! wait, in [`Sim::advance`], in [`JoinHandle::join`](crate::thread::JoinHandle::join)
+//! and in [`Sim::block_on`]. The future of `block_on` is one more actor, with
+//! an event loop, for as long as it runs.
 //!
 //! ```
 //! use std::time::Duration;
@@ -87,11 +91,140 @@
 //! assert!(counter.is_finished());
 //! ```
 //!
-//! A blocking sleep *in a turn* does not move the clock for all: it means that
-//! this actor computes for so long. Its own clock is ahead by that much for the
-//! rest of the turn, and it gets no other turn before the clock is there
-//! ([`catch_up`](crate::catch_up) waits for that). That is how a test says that
-//! a thread is stuck, or what a piece of work costs.
+//! ## Turns
+//!
+//! One thing runs at a time. A *turn* lets an actor run one task until that
+//! waits: a loop that owns its thread until its next wait, an event loop for
+//! one poll of one task. Turns go round the actors that have something to run
+//! in the order in which the actors were started, and the round goes on where
+//! it was when the clock has moved. So the order is the same in every run.
+//!
+//! When no actor has anything to run, what the kernel has finished is looked
+//! for (see below), and then the clock jumps to the one thing that is due
+//! next: an event happens, or a task whose wait ends is woken. Whoever has
+//! something to run after that takes turns before the next thing happens,
+//! also if that is due at the same instant. Things of one instant happen in
+//! the order in which they were scheduled, and tasks are woken in the order
+//! in which they began to wait. Events are nobody's turn. They run on the
+//! root, and may wait like the test itself.
+//!
+//! The simulation gives a turn to an actor when it knows that the actor has
+//! something to run: the clock has woken one of its tasks, its root task or
+//! its loop was woken, or its last turn left tasks waiting to run. A task that
+//! is not a root and that another actor or an event wakes directly, by a
+//! message or a waker, is not seen. Such tasks are looked for when nobody else
+//! has anything to run, and after every 64 turns, so they still run at the
+//! instant at which they were woken, but after the others.
+//!
+//! ## An actor that computes
+//!
+//! A blocking sleep *in a turn* ([`blocking::sleep`](crate::blocking::sleep))
+//! cannot let the others run: it is in the middle of a task. It means that
+//! this thread computes for so long. From then on the actor is *ahead*: its
+//! own clock ([`now`](crate::now)) shows the time at which it is done, and it
+//! gets no other turn before the clock of the simulation is there. A thread
+//! that ends while it is ahead has ended when the clock is there. That is how
+//! a test says that a thread is stuck, or what a piece of work costs.
+//!
+//! The turn itself goes on right after the sleep, before the others have had
+//! the time in between. What they send in that time, the actor finds in its
+//! next turn, where a thread would find it as soon as it has computed, and
+//! what it sends itself, the others see too early. A task that can wait says
+//! [`catch_up`](crate::catch_up) after it has computed: then the clock is
+//! where the task is, and both are exact.
+//!
+//! ```
+//! use std::time::Duration;
+//! use netanvil_clock::{blocking, catch_up, owned, sim, thread};
+//!
+//! let simulation = sim::Sim::start();
+//! let second = Duration::from_secs(1);
+//! let (tx, rx) = flume::unbounded();
+//! let (done, results) = flume::unbounded();
+//! thread::spawn_owned(
+//!     "slow".into(),
+//!     move || async move {
+//!         while let Ok(sent) = owned::recv(&rx).await {
+//!             // Every message takes this thread three seconds.
+//!             blocking::sleep(3 * second);
+//!             catch_up().await;
+//!             let _ = done.send((sent, sim::elapsed()));
+//!         }
+//!     },
+//!     |ended: std::thread::Result<()>| ended.unwrap(),
+//! )
+//! .unwrap();
+//! simulation.every(second, move || drop(tx.send(sim::elapsed())));
+//! simulation.advance(10 * second);
+//! // A message comes in every second, and one goes out every three.
+//! let times = |(sent, done): (Duration, Duration)| (sent.as_secs(), done.as_secs());
+//! let results: Vec<_> = results.try_iter().map(times).collect();
+//! assert_eq!(results, [(1, 4), (2, 7), (3, 10)]);
+//! ```
+//!
+//! An actor that is the only one needs no approximation. While it computes,
+//! nobody else could act, so the clock moves at once, and what is scheduled
+//! until then happens on the way, each thing at its instant. The clock does
+//! not pass the end of the wait of the root, and it stops where an event
+//! starts another actor: from there on the actor is ahead, as among others.
+//!
+//! [`Sim::read_cost`] makes every look at the clock a short sleep of this
+//! kind, for code that gives up after some time and would otherwise never see
+//! time pass.
+//!
+//! # A test that would not end
+//!
+//! A simulation ends a test that cannot go on, with a panic of the root that
+//! says why:
+//!
+//! - Nothing is scheduled, no task can run, and nobody does I/O: the thread
+//!   would wait forever.
+//! - The clock would pass its limit ([`Sim::limit`], an hour by default):
+//!   something repeats without an end, or waits for what never comes.
+//! - Tasks take turns without the clock moving ([`Sim::turns`]): one polls the
+//!   clock instead of waiting for it, or they keep waking each other.
+//! - A task never waits ([`Sim::looks`], [`Sim::turn_cost`]): it sleeps or
+//!   looks at the clock again and again in one turn, while nothing else can
+//!   run. A thread of the system that has more to do than it has time for
+//!   does that, and keeps one CPU busy. Here it has to let the clock
+//!   [catch up](crate::catch_up).
+//! - Nothing has happened for a while by the real clock ([`Sim::patience`]),
+//!   while the event loop of [`Sim::block_on`] waits for the kernel or for
+//!   another thread.
+//!
+//! A panic ends what a panic ends on threads. That of a task belongs to
+//! whoever waits for the task, as in any event loop of compio, and is lost if
+//! nobody does. That of the future of an actor ends the actor, and `exited`
+//! is told. A panic of `exited` itself, of an event, or of the future of
+//! `block_on` is a panic of the root, where it waits. When the root panics or
+//! the [`Sim`] is dropped, the actors that are left end without being told,
+//! as the threads of a process that exits, and what they own is dropped.
+//!
+//! # What it cannot do
+//!
+//! - Only this thread is on the clock. Another thread has the real one, and
+//!   what it sends arrives at whatever instant the clock has reached. A
+//!   [`JoinHandle`](crate::thread::JoinHandle) of an actor can only be joined
+//!   by the root.
+//! - Only the event loop of [`Sim::block_on`] is asked for what the kernel has
+//!   finished. An actor that was started as a thread gets no I/O done, and has
+//!   no pool of threads: `compio::runtime::spawn_blocking` panics there. The
+//!   engine in a simulation needs executors that wait for the clock and for
+//!   each other, not for sockets.
+//! - The clock does not wait for sockets either: when no task can run, it
+//!   jumps, also if an answer is on its way. What has arrived already is seen
+//!   before the clock moves. So a test should not depend on both.
+//! - A task cannot wait like a thread. [`blocking::recv`](crate::blocking::recv)
+//!   and the like take what is there and panic otherwise, [`Sim::advance`] and
+//!   `join` panic, and code that starts threads and waits for them, like the
+//!   engine, has to run on the root.
+//! - A timer of compio itself (`compio::time`) still takes its real time in
+//!   `block_on`, and never ends in an actor that was started as a thread.
+//! - An event that waits while the only actor computes keeps that actor: it
+//!   goes on when the wait of the event has ended, however short its own time
+//!   was.
+//! - A task that computes without ever looking at the clock keeps the thread,
+//!   as it would keep its own.
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -204,7 +337,9 @@ struct State {
     asked: Cell<u64>,
     /// Until when the thread of the simulation waits, if its wait has an end.
     root_deadline: Cell<Option<Instant>>,
-    /// What an event has panicked with in the turn of an actor.
+    /// What the test has failed with in the turn of an actor: the panic of an
+    /// event, the limit of the clock, a turn without an end. The thread of the
+    /// simulation goes on with it when the turn is left.
     failed: RefCell<Option<Box<dyn Any + Send>>>,
     /// How many times a task may sleep or look at a clock that stands still in
     /// one turn, and how long it may spend on looks that take time.
@@ -235,8 +370,8 @@ struct Actor {
     /// nothing to run. Nothing that the simulation does not see can have
     /// woken a task of it while that is still the count.
     idle_at: Cell<u64>,
-    /// It is in the middle of a turn. Set while it computes with others going
-    /// on, and it cannot have a second turn within the first.
+    /// It is in the middle of a turn. The others can get turns meanwhile, if
+    /// an event waits while this one computes, but not this one again.
     running: Cell<bool>,
     /// How many times it has slept in this turn, or looked at a clock that
     /// stands still for it, and how long it has spent on looks that take time.
@@ -252,8 +387,8 @@ struct Actor {
 /// An event loop that was never seen with nothing to run.
 const NEVER: u64 = u64::MAX;
 
-/// What the turn of an actor is left with when the test has failed in it: an
-/// event has panicked, or the clock is at its limit.
+/// What the turn of an actor is left with when the test has failed in it. The
+/// cause is kept in [`State::failed`].
 const TEST_FAILED: &str = "the test has failed while this thread of its simulation was computing";
 
 enum Kind {
@@ -265,11 +400,17 @@ enum Kind {
 }
 
 struct Owned {
-    /// Polls the future. When that has ended, returns what tells its outcome
-    /// to whoever started the actor.
-    poll: Box<dyn FnMut(&mut Context<'_>) -> Option<Told>>,
+    poll: PollOwned,
     waker: Waker,
 }
+
+/// Polls the future of a loop that owns its thread. When that has ended,
+/// returns what tells its outcome to whoever started the actor.
+type PollOwned = Box<dyn FnMut(&mut Context<'_>) -> Option<Told>>;
+
+/// Looks whether the root task of an event loop has ended. If so, returns what
+/// tells its outcome to whoever started the actor.
+type RootEnded = Box<dyn FnMut() -> Option<Told>>;
 
 struct EventLoop {
     /// Gone when the actor has ended.
@@ -277,9 +418,9 @@ struct EventLoop {
     /// What it is asked for finished I/O with, if it is.
     io: Option<IoLook>,
     marker: Rc<Marker>,
-    /// Looks whether the root task has ended. If so, returns what tells its
-    /// outcome to whoever started the actor.
-    root: RefCell<Option<Box<dyn FnMut() -> Option<Told>>>>,
+    /// Gone when the actor has ended, and for the event loop of
+    /// [`Sim::block_on`], whose future is not a task.
+    root: RefCell<Option<RootEnded>>,
 }
 
 /// Tells whoever started an actor how it ended.
@@ -390,7 +531,8 @@ impl Actor {
     }
 
     fn has_io(&self) -> bool {
-        self.event_loop().is_some_and(|event_loop| event_loop.io.is_some())
+        self.event_loop()
+            .is_some_and(|event_loop| event_loop.io.is_some())
     }
 }
 
@@ -451,8 +593,14 @@ impl State {
         if !never_ends {
             return;
         }
-        let (looks, spent) = (actor.looks.replace(0), actor.turn_cost.replace(Duration::ZERO));
-        let ahead = actor.busy_until.get().saturating_duration_since(self.now.get());
+        let (looks, spent) = (
+            actor.looks.replace(0),
+            actor.turn_cost.replace(Duration::ZERO),
+        );
+        let ahead = actor
+            .busy_until
+            .get()
+            .saturating_duration_since(self.now.get());
         let name = &*actor.name;
         let what = match cost.is_zero() {
             true => format!(
@@ -486,7 +634,7 @@ impl State {
             *failed = Some(panic);
         }
         drop(failed);
-        // Unwinding without a message: the panic above has given it.
+        // Unwinding without a message: the panic that is kept has given its own.
         resume_unwind(Box::new(TEST_FAILED));
     }
 
@@ -541,7 +689,7 @@ impl State {
     /// which an event starts another actor, this one is only ahead.
     fn pass_time_alone(&self, until: Instant, with_events: bool) {
         let alone = || self.actors.borrow().len() == 1;
-        // After an event has failed, the turn is only left.
+        // After the test has failed, the turn is only left.
         if !alone() || self.failed.borrow().is_some() {
             return;
         }
@@ -565,7 +713,8 @@ impl State {
         }
     }
 
-    /// Go on with the panic of an event that has failed during a turn.
+    /// Go on, on the thread of the simulation, with what the test has failed
+    /// with during a turn.
     fn raise_failure(&self) {
         let failed = self.failed.borrow_mut().take();
         if let Some(panic) = failed {
@@ -805,7 +954,8 @@ impl State {
         let count = actors.len();
         let first = self.next_turn.get();
         let mut places = (0..count).map(|offset| (first + offset) % count);
-        let place = places.find(|place| self.can_run(&actors[*place]) && wanted(&actors[*place]))?;
+        let place =
+            places.find(|place| self.can_run(&actors[*place]) && wanted(&actors[*place]))?;
         Some((place, actors[place].clone()))
     }
 
@@ -899,12 +1049,16 @@ impl State {
     fn wait_for_outside(&self) {
         let runtimes = self.io_runtimes();
         if runtimes.is_empty() {
-            let event_loops = self.actors.borrow().iter().any(|a| a.event_loop().is_some());
+            let event_loops = self
+                .actors
+                .borrow()
+                .iter()
+                .any(|a| a.event_loop().is_some());
             // The only thing that an event loop can still be waiting for.
             let hint = match event_loops {
                 true => {
-                    ". A thread that was started on a simulated clock gets no I/O done: only \
-                     the event loop of `Sim::block_on` does"
+                    ". A thread that was started on a simulated clock gets no I/O done, and \
+                     no timer of compio: only the event loop of `Sim::block_on` does"
                 }
                 false => "",
             };
@@ -1782,7 +1936,9 @@ impl IoLook {
     fn new() -> Self {
         Self {
             #[cfg(target_os = "linux")]
-            ready: std::os::unix::net::UnixDatagram::unbound().ok().map(Rc::new),
+            ready: std::os::unix::net::UnixDatagram::unbound()
+                .ok()
+                .map(Rc::new),
             unfinished: RefCell::new(None),
         }
     }
@@ -2555,7 +2711,10 @@ mod tests {
 
     /// Start an actor with an event loop. If it panics, so does the wait of the
     /// test during which it does.
-    fn event_loop<Fut>(name: &str, main: impl FnOnce() -> Fut + Send + 'static) -> thread::JoinHandle
+    fn event_loop<Fut>(
+        name: &str,
+        main: impl FnOnce() -> Fut + Send + 'static,
+    ) -> thread::JoinHandle
     where
         Fut: Future<Output = ()> + 'static,
     {
@@ -2965,6 +3124,40 @@ mod tests {
     }
 
     #[test]
+    fn the_round_of_turns_goes_on_where_it_was_when_the_clock_moves() {
+        let sim = Sim::start();
+        let log = Shared::default();
+        let mut senders = Vec::new();
+        for name in ["a", "b", "c"] {
+            let (tx, rx) = flume::unbounded();
+            senders.push(tx);
+            let log = log.clone();
+            actor(name, move || async move {
+                while owned::recv(&rx).await.is_ok() {
+                    log.add(name);
+                }
+            });
+        }
+        // The last turn of the first second is that of `b`.
+        let to_b = senders[1].clone();
+        sim.at(SECOND, move || to_b.send(()).unwrap());
+        // All three have something to run at once. The next one is `c`.
+        sim.at(2 * SECOND, move || {
+            for tx in &senders {
+                tx.send(()).unwrap();
+            }
+        });
+        sim.advance(3 * SECOND);
+        let order = [
+            (SECOND, "b"),
+            (2 * SECOND, "c"),
+            (2 * SECOND, "a"),
+            (2 * SECOND, "b"),
+        ];
+        assert_eq!(log.take(), order);
+    }
+
+    #[test]
     fn an_actor_with_tasks_to_run_gets_its_turns_without_the_others_being_asked() {
         let sim = Sim::start();
         for name in ["first", "second", "third"] {
@@ -3299,7 +3492,17 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "gets no I/O done: only the event loop of `Sim::block_on` does")]
+    #[should_panic(expected = "gets no I/O done, and no timer of compio")]
+    fn a_timer_of_compio_never_ends_in_a_thread_of_a_simulation() {
+        let _sim = Sim::start();
+        let waits = event_loop("waits for the real clock", || async {
+            compio::time::sleep(MILLI).await;
+        });
+        let _ = waits.join();
+    }
+
+    #[test]
+    #[should_panic(expected = "gets no I/O done, and no timer of compio")]
     fn io_of_a_thread_of_a_simulation_is_never_done() {
         let _sim = Sim::start();
         let waits = event_loop("waits for the kernel", || async {
@@ -3490,10 +3693,15 @@ mod tests {
         // A wait without an end, so that the clock goes as far as the thread
         // computes.
         let (_never, nothing) = flume::unbounded::<()>();
-        let panic = panic_of(|| drop(blocking::recv(&nothing)));
+        let panic = panic_of(|| {
+            let _ = blocking::recv(&nothing);
+        });
         let panic = panic.expect("the clock is at its limit");
         assert!(panic.contains("would pass its limit of 10s"), "{panic}");
-        assert!(outcome.try_recv().is_err(), "nobody was told that it has failed");
+        assert!(
+            outcome.try_recv().is_err(),
+            "nobody was told that it has failed"
+        );
         assert!(computes.join().is_err(), "it did not end by itself");
         assert_eq!(sim.actors(), 0);
     }
@@ -3504,9 +3712,14 @@ mod tests {
         let sim = Sim::start().patience(50 * MILLI);
         let (_never, rx) = flume::unbounded::<()>();
         let real = Instant::now();
-        let panic = panic_of(|| drop(sim.block_on(rx.recv_async())));
+        let panic = panic_of(|| {
+            let _ = sim.block_on(rx.recv_async());
+        });
         let panic = panic.expect("nothing comes");
-        assert!(panic.contains("nothing has happened for 50ms by the real clock"), "{panic}");
+        assert!(
+            panic.contains("nothing has happened for 50ms by the real clock"),
+            "{panic}"
+        );
         assert!(real.elapsed() >= 50 * MILLI);
         assert_eq!(sim.elapsed(), Duration::ZERO);
     }

@@ -13,18 +13,19 @@ use serde::{Deserialize, Serialize};
 
 /// Unique identifier for a test run.
 ///
-/// Format: `t-YYYYMMDD-HHMMSS-XXXX` where XXXX is 4 random hex chars.
+/// Format: `t-YYYYMMDD-HHMMSS-XXXXXXXX` where the end is 8 random hex
+/// characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TestId(pub String);
 
 impl TestId {
     /// Generate a new test ID from the current wall-clock time. Two IDs from the
-    /// same second can be equal.
+    /// same second can be equal, however unlikely that is.
     pub fn generate() -> Self {
         let now = timestamp(SystemTime::now());
         let now = now.replace(['-', ':', 'Z'], "").replace('T', "-");
         let random = netanvil_proto::cluster::random_id();
-        Self(format!("t-{now}-{}", &random[..4]))
+        Self(format!("t-{now}-{}", &random[..8]))
     }
 }
 
@@ -214,7 +215,7 @@ mod tests {
             .collect();
         assert_eq!(
             (form.as_str(), id.len()),
-            ("t-00000000-000000-", 22),
+            ("t-00000000-000000-", 26),
             "{id}"
         );
     }

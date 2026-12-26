@@ -485,6 +485,23 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_is_late_after_a_long_wait_was_cut_short() {
+        for (queued, connecting, expected) in [
+            (100, 100, None),
+            (100, 910, Some(false)),
+            (700, 310, Some(true)),
+        ] {
+            let sent = wait(queued * MS, connecting * MS).may_send(Instant::now());
+            let is_exhausted = sent.err().map(|e| match e {
+                ExecutionError::Timeout => false,
+                ExecutionError::Client(ClientError::PoolExhausted { limit: 1 }) => true,
+                e => panic!("{e}"),
+            });
+            assert_eq!(is_exhausted, expected, "{queued} {connecting}");
+        }
+    }
+
+    #[test]
     fn waits_add_up() {
         let replies = Rc::<ReplyTimes>::default();
         let wait = wait(200 * MS, Duration::ZERO);

@@ -1191,7 +1191,7 @@ async fn only_modes_with_replies_have_bodies() {
 /// connection, as there can only be one.
 #[compio::test]
 async fn a_connection_that_opens_too_late_is_left_to_the_next_request() {
-    use ConnectionPolicy::{AlwaysNew, KeepAlive};
+    use ConnectionPolicy::{AlwaysNew, KeepAlive, NoReuse};
 
     let timeout = Duration::from_millis(300);
     for (mode, expect_response, policy, is_reused) in [
@@ -1202,6 +1202,7 @@ async fn a_connection_that_opens_too_late_is_left_to_the_next_request() {
         // Each request is to open a connection.
         (TcpTestMode::CRR, true, KeepAlive, false),
         (TcpTestMode::Echo, true, AlwaysNew, false),
+        (TcpTestMode::Echo, true, NoReuse, false),
     ] {
         let received = Arc::new(Mutex::new([vec![], vec![]]));
         let log = received.clone();

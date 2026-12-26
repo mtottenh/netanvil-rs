@@ -20,6 +20,7 @@ pub const LEADER_START_TIMEOUT: Duration = Duration::from_secs(40);
 pub mod cluster;
 pub mod live;
 pub mod messages;
+pub mod possible;
 pub mod prometheus;
 pub mod result;
 
@@ -28,4 +29,5 @@ pub use messages::{
     HoldResponse, PushSignalRequest, ReleaseResponse, TestStatus, UpdateControllerRequest,
     UpdateMetadataRequest, UpdateRateRequest, UpdateTargetsRequest,
 };
+pub use possible::Possible;
 pub use result::ResultDocument;

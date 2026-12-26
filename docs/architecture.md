@@ -1486,6 +1486,7 @@ What is kept longer than a request has a limit of its own, whoever has sent it:
 | Signals from outside | Names of up to 256 bytes, and 100 different ones per test within 9 seconds. Then `PUT /signal` answers 429 |
 | Changes that a running test has not taken yet | 100 at an agent or a `test`, or 4 with new targets among them, and 1,000 at a leader daemon. Then they are refused with 429. A test can be ended in any case |
 | Test of an old release | Comes back in the current format without the rest of long lists, or not at all if it has more than 1 MiB or 5,000 values |
+| Report or result of an agent | 8 MiB and 100,000 values are read. Of these, the leader keeps what there can be in the test: tracked headers and signals by the names in the test, 256 KiB of header values, 100 warnings with 16 KiB, and lists without repetitions. A warning in the result says what an agent has sent beyond that. A report with an impossible number, such as a negative time, is not used at all |
 | Tests that were cancelled twice while an agent could not be told | The IDs of the latest 100 |
 | Line of the log | 8 KiB. The same place in the program writes up to 1,000 lines per minute, except for those of the audit log and at the level `debug` |
 

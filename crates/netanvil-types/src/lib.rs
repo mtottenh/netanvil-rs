@@ -48,7 +48,7 @@ pub use controller::{
 };
 pub use counts::{
     header_value_bytes, merge_header_counts, Counts, FastOpenCounts, HeaderCounts, HeaderValues,
-    SignalValues, MAX_HEADER_VALUE_BYTES,
+    SignalValues, MAX_HEADER_VALUE_BYTES, MAX_SIGNAL_VALUE,
 };
 pub use criteria::{Criterion, Judgement, Measured, Verdict};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
@@ -61,7 +61,7 @@ pub use load::PlannedLoad;
 pub use metrics::{
     ClientSignal, ConnectionWaits, LatencyPercentiles, LossRange, MetricsSnapshot, MetricsSummary,
     PacketCounterDeltas, RateDecision, SaturationAssessment, SaturationInfo, ServerSignal,
-    TcpHealthSnapshot, WorkerDrops,
+    TcpHealthSnapshot, WorkerDrops, MAX_WORST_WORKERS,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;

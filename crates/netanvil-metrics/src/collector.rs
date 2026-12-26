@@ -9,7 +9,7 @@ use netanvil_types::text::printable;
 use netanvil_types::{
     header_value_bytes, ConnectionWaits, Counts, ExecutionResult, FailureKind, FirstErrors,
     GenerateError, HeaderCounts, MetricsCollector, MetricsSnapshot, NoopPacketSource, Outcome,
-    PacketCounterSource, SignalValues, TimingBreakdown, MAX_HEADER_VALUE_BYTES,
+    PacketCounterSource, SignalValues, TimingBreakdown, MAX_HEADER_VALUE_BYTES, MAX_SIGNAL_VALUE,
 };
 
 use crate::histogram::{new_latency_histogram, new_size_histogram, MAX_LATENCY_NS};
@@ -322,7 +322,8 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
                     continue;
                 }
                 // "NaN" and "inf" are numbers to the parser.
-                let Some(value) = value.parse::<f64>().ok().filter(|v| v.is_finite()) else {
+                let is_usable = |value: &f64| value.abs() <= MAX_SIGNAL_VALUE;
+                let Some(value) = value.parse::<f64>().ok().filter(is_usable) else {
                     continue;
                 };
                 let new = SignalValues::new(value, received);
@@ -785,7 +786,7 @@ mod tests {
             aggregation: Default::default(),
         };
         let collector = HdrMetricsCollector::with_signal_configs(0, vec![], false, vec![signal]);
-        for load in ["-3", "NaN", "inf", "-5"] {
+        for load in ["-3", "NaN", "inf", "1e300", "-1e300", "-5"] {
             collector.record(&ExecutionResult {
                 response_headers: Some(vec![("X-Load".into(), load.into())]),
                 ..make_result(Duration::from_millis(1), None)

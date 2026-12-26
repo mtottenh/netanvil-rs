@@ -183,6 +183,10 @@ impl std::ops::AddAssign for Counts {
     }
 }
 
+/// Larger values of a signal, positive or negative, are ignored like those that are no
+/// numbers: the sum of many would not be one.
+pub const MAX_SIGNAL_VALUE: f64 = 1e280;
+
 /// Values of a numeric response header. `T` is a time on a clock that all
 /// sources share: an `Instant` within a process, seconds since the start of the
 /// test between nodes.
@@ -282,16 +286,16 @@ pub fn merge_header_counts(target: &mut HeaderCounts, source: &HeaderCounts) {
             target.insert(header.clone(), HeaderValues::default());
         }
         let known = target.get_mut(header).expect("just inserted");
-        known.other += more.other;
+        known.other = known.other.saturating_add(more.other);
         for (value, count) in &more.values {
             let needed = header_value_bytes(value);
             match known.values.get_mut(value) {
-                Some(sum) => *sum += count,
+                Some(sum) => *sum = sum.saturating_add(*count),
                 None if needed <= room => {
                     room -= needed;
                     known.values.insert(value.clone(), *count);
                 }
-                None => known.other += count,
+                None => known.other = known.other.saturating_add(*count),
             }
         }
     }

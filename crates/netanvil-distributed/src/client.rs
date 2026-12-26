@@ -13,7 +13,9 @@ use netanvil_proto::cluster::{
     ReportRequest, RevocationList, RevocationLists, RevokedAnswer, RevokedRequest, StartRequest,
     StopRequest, TestOutcome, TestRef, TestReport, TestRequest, MAX_AGENT_ERROR_BYTES,
 };
-use netanvil_serve::{shortened_to, timestamp, ClientTls, Kind, Mark, Name, MAX_BODY_BYTES};
+use netanvil_serve::{
+    shortened_to, timestamp, ClientTls, JsonSize, Kind, Mark, Name, MAX_BODY_BYTES,
+};
 use netanvil_types::text::printable;
 use netanvil_types::PlannedLoad;
 use reqwest::header::CONTENT_TYPE;
@@ -25,6 +27,11 @@ use serde::{Deserialize, Serialize};
 
 /// Largest accepted report or result. They usually have less than 100 KB.
 const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
+
+/// How many values an answer can have. Each one takes many times the memory of its text, and
+/// what is too much is only left out when all have been read. Tracked headers and signals
+/// have fewer than 30,000 in the largest report that an agent makes.
+const MAX_ANSWER_VALUES: usize = 100_000;
 
 /// The same for all other answers. Some of what they say comes into the log each time, and
 /// to everybody who asks this leader about its agents.
@@ -204,7 +211,13 @@ impl HttpNodeClient {
         request: reqwest::RequestBuilder,
         max_bytes: usize,
     ) -> Result<T, NodeError> {
-        serde_json::from_slice(&self.body(addr, request, max_bytes).await?)
+        let body = self.body(addr, request, max_bytes).await?;
+        let values = JsonSize::of_json(&body).values();
+        if values > MAX_ANSWER_VALUES {
+            let message = format!("the answer has more than {MAX_ANSWER_VALUES} values: {values}");
+            return Err(NodeError::NoAnswer(message));
+        }
+        serde_json::from_slice(&body)
             .map_err(|e| NodeError::NoAnswer(format!("cannot understand the answer: {e}")))
     }
 

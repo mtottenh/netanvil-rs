@@ -138,6 +138,35 @@ fn whoever_is_not_an_agent_gets_to_know_nothing() {
     }
 }
 
+/// Each value takes many times the memory of its text, before anything can be left out.
+#[tokio::test]
+async fn an_answer_with_any_number_of_values_is_not_read() {
+    for (values, expected) in [
+        (90_000, "cannot understand the answer"),
+        (110_000, "more than 100000 values"),
+    ] {
+        let agent = agent_like(move |mut connection| {
+            let _ = connection.read(&mut [0; 4096]);
+            let body = format!("[0{}]", ",0".repeat(values));
+            let _ = write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        let client = HttpNodeClient::new(testing::client(Kind::Leader, Kind::Agent)).unwrap();
+        let test = TestRef {
+            test_id: "test".into(),
+            leader_id: "leader".into(),
+        };
+        let request = ReportRequest { test, heard_ms: 0 };
+        match client.report(&agent, &request).await {
+            Err(NodeError::NoAnswer(why)) => assert!(why.contains(expected), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// The certificates of all of them are valid for the address, so only the name in
 /// it says who that is.
 #[tokio::test]

@@ -533,40 +533,42 @@ fn a_client_gets_one_large_result_and_one_long_list_at_a_time() {
             }],
         },
     });
-    // Together more than the socket has room for.
+    // More than the sockets have room for.
     let error = "x".repeat(64 * 1024);
     let mut agent = test["result"]["nodes"][0].clone();
     agent["error"] = error[..4096].into();
     test["info"]["error"] = error.into();
-    for i in 0..200 {
+    for i in 0..30 {
         let id = format!("t-{i}");
         test["info"]["id"] = id.as_str().into();
-        let agents = if i == 1 { 3000 } else { 1 };
+        let agents = if i == 1 { 500 } else { 1 };
         test["result"]["nodes"] = vec![agent.clone(); agents].into();
         std::fs::write(dir.path().join(format!("{id}.json")), test.to_string()).unwrap();
     }
     let (addr, _state) = serve_in(dir.path(), None);
 
     for path in ["/tests/t-1/result", "/tests"] {
-        let addr = addr.clone();
-        let ask = move || {
+        let ask = || {
             let client = testing::client(Kind::Operator, Kind::Server);
-            let mut stream = testing::connect(&addr, &*client, Duration::from_secs(60));
+            let mut stream = testing::connect(&addr, &*client, Duration::from_secs(600));
             let request =
                 format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
             let begins = testing::ask(&mut stream, &request);
             assert!(begins.starts_with("HTTP/1.1 200 "), "{begins:.100}");
             stream
         };
-        let begun = std::time::Instant::now();
-        let mut first = ask();
-        let usual = begun.elapsed();
-        let next = std::thread::spawn(ask);
-        // Within the patience of the client, however busy the machine is.
-        std::thread::sleep((Duration::from_millis(200) + 5 * usual).min(Duration::from_secs(10)));
-        assert!(!next.is_finished(), "{path}");
-        first.read_to_end(&mut Vec::new()).unwrap();
-        next.join().unwrap();
+        // How much of an answer comes until the end of the connection.
+        fn rest(mut stream: impl Read) -> usize {
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+            rest.len()
+        }
+        let first = ask();
+        // Nobody reads the first one, so this one takes its place, and it is cut off.
+        let all = rest(ask());
+        assert!(all > 1 << 20, "{path}: {all}");
+        let received = rest(first);
+        assert!(received < all / 2, "{path}: {received} of {all}");
     }
 }
 

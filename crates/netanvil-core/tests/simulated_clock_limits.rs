@@ -109,8 +109,8 @@ fn a_simulated_test_does_not_poll_a_server_for_signals() {
 /// A timer that has more to hand out than it has time for never waits. On a
 /// thread of its own that only keeps one CPU busy. Here nothing else could run.
 #[test]
-#[should_panic(expected = "`netanvil-timer` has looked at the clock or slept 1000000 times \
-                           without waiting for anything")]
+#[should_panic(expected = "`netanvil-timer` has spent 5s on looking at the clock, at 1µs a look \
+                           (`Sim::read_cost`), without waiting for anything")]
 fn a_timer_that_cannot_keep_up_does_not_keep_a_simulated_test_forever() {
     let _sim = Sim::start().read_cost(Duration::from_micros(1));
     let _ = run_test(one_second_at(5_000_000.0), |_| Instantly);

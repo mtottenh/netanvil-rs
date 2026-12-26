@@ -121,12 +121,18 @@ pub const DEFAULT_LIMIT: Duration = Duration::from_secs(3600);
 /// instead of waiting for it, which would never end.
 pub const DEFAULT_TURNS: u32 = 1_000_000;
 
-/// How many times a task may look at the clock or sleep in one turn, unless the
-/// test says otherwise. A thread of a simulation that does not wait keeps
-/// everything else from running, so one that does this more often is taken for
-/// a loop that would never end: it polls the clock, or it has more to do than
-/// it has time for.
+/// How many times a task may sleep in one turn, or look at a clock that stands
+/// still for it, unless the test says otherwise. A thread of a simulation that
+/// does not wait keeps everything else from running, so one that does this
+/// more often is taken for a loop that would never end.
 pub const DEFAULT_LOOKS: u32 = 1_000_000;
+
+/// How long a task may spend in one turn on looking at the clock, where that
+/// takes time ([`Sim::read_cost`]), unless the test says otherwise. Code that
+/// gives up after some time is done long before. Code that has more to do than
+/// it has time for, and so never waits, would keep everything else from
+/// running forever.
+pub const DEFAULT_TURN_COST: Duration = Duration::from_secs(5);
 
 /// How long a simulation waits for the world outside (I/O, another thread)
 /// while nothing else happens, by the real clock, unless the test says
@@ -200,8 +206,10 @@ struct State {
     root_deadline: Cell<Option<Instant>>,
     /// What an event has panicked with in the turn of an actor.
     failed: RefCell<Option<Box<dyn Any + Send>>>,
-    /// How many times a task may look at the clock or sleep in one turn.
+    /// How many times a task may sleep or look at a clock that stands still in
+    /// one turn, and how long it may spend on looks that take time.
     most_looks: Cell<u32>,
+    most_turn_cost: Cell<Duration>,
     /// How long the thread may wait for the world outside, by the real clock.
     patience: Cell<Duration>,
     /// Since when, by the real clock, nothing has happened but that.
@@ -230,8 +238,10 @@ struct Actor {
     /// It is in the middle of a turn. Set while it computes with others going
     /// on, and it cannot have a second turn within the first.
     running: Cell<bool>,
-    /// How many times it has looked at the clock or slept in this turn.
+    /// How many times it has slept in this turn, or looked at a clock that
+    /// stands still for it, and how long it has spent on looks that take time.
     looks: Cell<u32>,
+    turn_cost: Cell<Duration>,
     /// Its future has ended while it was ahead of the clock. This tells so when
     /// the clock is there.
     end: RefCell<Option<Told>>,
@@ -321,6 +331,7 @@ impl<'a> Turn<'a> {
     fn of(state: &'a State, actor: &'a Rc<Actor>) -> Self {
         actor.running.set(true);
         actor.looks.set(0);
+        actor.turn_cost.set(Duration::ZERO);
         let before = state.current.replace(Some(actor.clone()));
         Self {
             state,
@@ -425,44 +436,67 @@ impl State {
         }
     }
 
-    /// A task has looked at the clock or slept, and the others still wait for
-    /// its turn to end.
-    fn count_look(&self, actor: &Actor) {
-        let looks = actor.looks.get() + 1;
-        actor.looks.set(looks);
-        if looks <= self.most_looks.get() {
+    /// A task has slept, or looked at the clock, and the others still wait for
+    /// its turn to end. `cost` is what a look has taken.
+    fn count_look(&self, actor: &Actor, cost: Duration) {
+        let never_ends = if cost.is_zero() {
+            let looks = actor.looks.get() + 1;
+            actor.looks.set(looks);
+            looks > self.most_looks.get()
+        } else {
+            let spent = actor.turn_cost.get() + cost;
+            actor.turn_cost.set(spent);
+            spent > self.most_turn_cost.get()
+        };
+        if !never_ends {
             return;
         }
-        // Found again if the task goes on after the panic.
-        actor.looks.set(0);
+        let (looks, spent) = (actor.looks.replace(0), actor.turn_cost.replace(Duration::ZERO));
         let ahead = actor.busy_until.get().saturating_duration_since(self.now.get());
-        let message = format!(
-            "`{}` has looked at the clock or slept {} times without waiting for anything, and \
-             is {ahead:?} ahead of the clock. In a simulation nothing else can run meanwhile, \
-             so the test would never end. It polls the clock instead of waiting for it, or it \
-             has more to do than it has time for, where every look at the clock costs \
-             {:?} (`Sim::read_cost`). Let it wait, for example with `catch_up`, or allow more \
-             with `Sim::looks`",
-            actor.name,
-            looks - 1,
-            self.read_cost.get(),
-        );
-        // The failure of the test, not of this thread.
+        let name = &*actor.name;
+        let what = match cost.is_zero() {
+            true => format!(
+                "has slept, or looked at a clock that stands still for it, {} times",
+                looks - 1
+            ),
+            false => format!(
+                "has spent {:?} on looking at the clock, at {cost:?} a look (`Sim::read_cost`),",
+                spent - cost
+            ),
+        };
+        // Panicking here puts the message where the test shows what went wrong.
+        let found = catch_unwind(|| {
+            panic!(
+                "`{name}` {what} without waiting for anything, and is {ahead:?} ahead of the \
+                 clock. In a simulation nothing else can run meanwhile, so the test would \
+                 never end. It polls the clock instead of waiting for it, or it has more to do \
+                 than it has time for. Let it wait, for example with `catch_up`, or allow more \
+                 with `Sim::looks` or `Sim::turn_cost`"
+            )
+        });
+        self.fail_the_test(found.expect_err("it has panicked"));
+    }
+
+    /// Leave the turn of an actor with a failure that is not its own: the
+    /// thread of the simulation goes on with `panic` where it waits.
+    fn fail_the_test(&self, panic: Box<dyn Any + Send>) -> ! {
         let mut failed = self.failed.borrow_mut();
+        // The first one is the cause.
         if failed.is_none() {
-            *failed = Some(Box::new(message));
+            *failed = Some(panic);
         }
         drop(failed);
+        // Unwinding without a message: the panic above has given it.
         resume_unwind(Box::new(TEST_FAILED));
     }
 
     /// What the code that is tested sees.
     fn read(&self) -> Instant {
+        let cost = self.read_cost.get();
         if let Some(actor) = &*self.current.borrow() {
-            self.count_look(actor);
+            self.count_look(actor, cost);
         }
         let now = self.local_now();
-        let cost = self.read_cost.get();
         // What is due meanwhile happens at the next wait, as for a thread that
         // is busy.
         if !cost.is_zero() && !self.keep_busy(cost, false) {
@@ -485,7 +519,7 @@ impl State {
         };
         if with_events {
             // A sleep. A look at the clock is counted where it is made.
-            self.count_look(&actor);
+            self.count_look(&actor, Duration::ZERO);
         }
         let from = self.now.get().max(actor.busy_until.get());
         // Forever is past the limit of the clock, where the simulation ends.
@@ -526,11 +560,8 @@ impl State {
         }));
         if let Err(panic) = passed {
             // An event has failed, or the clock is at its limit. That is the
-            // failure of the test, not of the actor: the turn is left by
-            // unwinding, and the thread of the simulation goes on with the
-            // panic.
-            *self.failed.borrow_mut() = Some(panic);
-            resume_unwind(Box::new(TEST_FAILED));
+            // failure of the test, not of the actor.
+            self.fail_the_test(panic);
         }
     }
 
@@ -636,6 +667,7 @@ impl State {
             idle_at: Cell::new(NEVER),
             running: Cell::new(false),
             looks: Cell::new(0),
+            turn_cost: Cell::new(Duration::ZERO),
             end: RefCell::new(None),
             ended: Cell::new(false),
             life: Arc::new(Life {
@@ -1034,6 +1066,7 @@ impl Sim {
             root_deadline: Cell::new(None),
             failed: RefCell::new(None),
             most_looks: Cell::new(DEFAULT_LOOKS),
+            most_turn_cost: Cell::new(DEFAULT_TURN_COST),
             patience: Cell::new(DEFAULT_PATIENCE),
             waits_since: Cell::new(None),
             turns: Cell::new(0),
@@ -1054,10 +1087,17 @@ impl Sim {
         self
     }
 
-    /// Let a task look at the clock or sleep this many times in one turn,
-    /// instead of [`DEFAULT_LOOKS`].
+    /// Let a task sleep this many times in one turn, or look this many times at
+    /// a clock that stands still for it, instead of [`DEFAULT_LOOKS`].
     pub fn looks(self, looks: u32) -> Self {
         self.state.most_looks.set(looks);
+        self
+    }
+
+    /// Let a task spend this long in one turn on looking at the clock, where
+    /// that takes time ([`Sim::read_cost`]), instead of [`DEFAULT_TURN_COST`].
+    pub fn turn_cost(self, cost: Duration) -> Self {
+        self.state.most_turn_cost.set(cost);
         self
     }
 
@@ -3495,7 +3535,9 @@ mod tests {
     /// As a timer does that has more to hand out than it has time for.
     #[test]
     fn a_thread_that_never_waits_because_it_is_behind_is_found() {
-        let sim = Sim::start().read_cost(Duration::from_micros(1)).looks(1000);
+        let sim = Sim::start()
+            .read_cost(Duration::from_micros(1))
+            .turn_cost(10 * MILLI);
         let log = Shared::default();
         let other = log.clone();
         actor("other", move || async move {
@@ -3514,11 +3556,10 @@ mod tests {
             }
         });
         let panic = panic_of(|| sim.advance(SECOND)).expect("the timer never waits");
-        // A thousand looks of a microsecond each.
-        let expected = "`timer` has looked at the clock or slept 1000 times without waiting for \
-                        anything, and is 1ms ahead of the clock";
+        let expected = "`timer` has spent 10ms on looking at the clock, at 1µs a look \
+                        (`Sim::read_cost`), without waiting for anything, and is 10ms ahead of \
+                        the clock";
         assert!(panic.starts_with(expected), "{panic}");
-        assert!(panic.contains("every look at the clock costs 1µs"), "{panic}");
         // Nobody else has had a turn since.
         assert_eq!(sim.elapsed(), Duration::ZERO);
         assert_eq!(log.take(), []);
@@ -3537,8 +3578,9 @@ mod tests {
         };
         thread::spawn_owned("spins".into(), main, exited).unwrap();
         let panic = panic_of(|| sim.advance(2 * SECOND)).expect("the clock stands still");
-        let expected = "`spins` has looked at the clock or slept 1000000 times without waiting \
-                        for anything, and is 0ns ahead of the clock";
+        let expected = "`spins` has slept, or looked at a clock that stands still for it, \
+                        1000000 times without waiting for anything, and is 0ns ahead of the \
+                        clock";
         assert!(panic.starts_with(expected), "{panic}");
         assert_eq!(sim.elapsed(), Duration::ZERO);
     }
@@ -3553,9 +3595,33 @@ mod tests {
             }
         });
         let panic = panic_of(|| sim.advance(2 * SECOND)).expect("its turn has no end");
-        let expected = "`computes` has looked at the clock or slept 100 times without waiting \
-                        for anything, and is 100ms ahead of the clock";
+        let expected = "`computes` has slept, or looked at a clock that stands still for it, \
+                        100 times without waiting for anything, and is 100ms ahead of the clock";
         assert!(panic.starts_with(expected), "{panic}");
+    }
+
+    /// Like the timer when it is told to stop and has a second to hand out what
+    /// is overdue.
+    #[test]
+    fn a_thread_that_gives_up_after_some_time_is_left_alone() {
+        let sim = Sim::start().read_cost(100 * Duration::from_micros(1));
+        let other = actor("other", || owned::sleep_until(crate::now() + MILLI));
+        let (done, looks) = flume::unbounded();
+        actor("flushes", move || async move {
+            let end = crate::now() + SECOND;
+            let mut looks = 1;
+            loop {
+                looks += 1;
+                if crate::now() >= end {
+                    break;
+                }
+            }
+            done.send(looks).unwrap();
+        });
+        other.join().unwrap();
+        // The look that found the end is one more than fit into the second.
+        assert_eq!(looks.try_recv(), Ok(10_001));
+        assert_eq!(sim.elapsed(), MILLI);
     }
 
     #[test]

@@ -81,7 +81,7 @@ fn resident() -> usize {
 
 /// The answer to a test.
 fn submit(addr: &str, client: &dyn ClientTls, body: &str) -> String {
-    let mut stream = testing::connect(addr, client, Duration::from_secs(60));
+    let mut stream = testing::connect(addr, client, PATIENCE);
     let head = format!(
         "POST /tests HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
          Connection: close\r\nContent-Length: {}\r\n\r\n",
@@ -96,14 +96,25 @@ fn submit(addr: &str, client: &dyn ClientTls, body: &str) -> String {
 
 /// Ask for something, and do not read the answer yet.
 fn ask(addr: &str, client: &dyn ClientTls, path: &str) -> impl Read {
-    let mut stream = testing::connect(addr, client, Duration::from_secs(60));
+    let mut stream = testing::connect(addr, client, PATIENCE);
+    // The system would take most of the answer otherwise.
+    let socket = socket2::SockRef::from(&stream.sock);
+    socket.set_recv_buffer_size(16 << 10).unwrap();
     let head = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(head.as_bytes()).unwrap();
     stream
 }
 
-/// Beside the body itself. A value takes up to 150 bytes until it is a part of a test.
-const LIMIT: usize = 300 << 20;
+/// Only for a leader that does not answer at all. All others wait while something large is
+/// worked on, which takes long if this machine has more to do.
+const PATIENCE: Duration = Duration::from_secs(600);
+
+/// How many values a body here has, at most. It could have ten times as many, but then all of
+/// this takes ten times as long.
+const VALUES: usize = 200_000;
+
+/// Beside the body itself: a value takes up to 150 bytes until it is a part of a test.
+const LIMIT: usize = 200 * VALUES;
 
 fn begin() -> usize {
     let held = HELD.load(Relaxed);
@@ -114,6 +125,15 @@ fn begin() -> usize {
 /// How much more there was since then.
 fn most(begun: usize) -> usize {
     MOST.load(Relaxed).saturating_sub(begun)
+}
+
+/// Until the leader has done all that it can. If it only seems so, too little is measured.
+fn wait_for_silence() {
+    let mut held = usize::MAX;
+    while held != HELD.load(Relaxed) {
+        held = HELD.load(Relaxed);
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// Small values can take sixty times the memory of their text.
@@ -129,7 +149,7 @@ fn nothing_that_clients_do_takes_more_memory_than_there_is_for_it() {
     let ann = client("ann");
     let list = |item: &str, count: usize| vec![item; count].join(",");
     let deep = "[".repeat(100) + &"]".repeat(100);
-    let steps: Vec<_> = (0..600_000).map(|i| format!(r#"["{i}s",1]"#)).collect();
+    let steps: Vec<_> = (0..VALUES / 3).map(|i| format!(r#"["{i}s",1]"#)).collect();
     let steps = steps.join(",");
     let test = |fields: String| {
         let target = r#""targets": ["http://127.0.0.1:1/"]"#;
@@ -145,18 +165,22 @@ fn nothing_that_clients_do_takes_more_memory_than_there_is_for_it() {
         ))
     };
     let mut accepted = Vec::new();
-    let small_objects = rate("Static", "x", list(r#"{"a":0}"#, 900_000));
+    let small_objects = rate("Static", "x", list(r#"{"a":0}"#, VALUES / 2));
     for (what, body, expected) in [
-        ("not a field", with("x", list(r#"{"a":0}"#, 900_000)), "400"),
+        (
+            "not a field",
+            with("x", list(r#"{"a":0}"#, VALUES / 2)),
+            "400",
+        ),
         ("small objects", small_objects.clone(), "400"),
         (
             "deep lists",
-            rate("Static", "x", list(&deep, 19_000)),
+            rate("Static", "x", list(&deep, VALUES / 101)),
             "400",
         ),
         (
             "too many deep lists",
-            rate("Static", "x", list(&deep, 100_000)),
+            rate("Static", "x", list(&deep, 20_000)),
             "413",
         ),
         ("steps", rate("Step", "steps", steps.clone()), "200"),
@@ -167,7 +191,7 @@ fn nothing_that_clients_do_takes_more_memory_than_there_is_for_it() {
         ),
         (
             "headers",
-            with("headers", list(r#"["a","b"]"#, 600_000)),
+            with("headers", list(r#"["a","b"]"#, VALUES / 3)),
             "400",
         ),
     ] {
@@ -182,7 +206,7 @@ fn nothing_that_clients_do_takes_more_memory_than_there_is_for_it() {
     }
 
     // They are worked on by several threads, but one after the other.
-    let before = resident();
+    let (begun, before) = (begin(), resident());
     let clients = ["ann", "bob", "carl", "dora"].map(client);
     std::thread::scope(|scope| {
         for client in &clients {
@@ -191,6 +215,7 @@ fn nothing_that_clients_do_takes_more_memory_than_there_is_for_it() {
         }
     });
     let kept = resident().saturating_sub(before);
+    assert!(most(begun) < LIMIT, "{} MB", most(begun) >> 20);
     assert!(kept < LIMIT / 3, "{} MB", kept >> 20);
 
     // The same for those who look at a test with many parts, whatever they may see of it.
@@ -201,18 +226,29 @@ fn nothing_that_clients_do_takes_more_memory_than_there_is_for_it() {
         std::thread::scope(|scope| {
             for client in clients {
                 scope.spawn(|| {
-                    let mut answer = Vec::new();
-                    let read = ask(&addr, &**client, &path).read_to_end(&mut answer);
-                    assert!(read.is_ok() && answer.starts_with(b"HTTP/1.1 200 "));
+                    let mut answer = ask(&addr, &**client, &path);
+                    let mut begin = [0; 13];
+                    answer.read_exact(&mut begin).unwrap();
+                    assert_eq!(&begin, b"HTTP/1.1 200 ");
+                    // It takes no memory here.
+                    std::io::copy(&mut answer, &mut std::io::sink()).unwrap();
                 });
             }
         });
-        assert!(most(begun) < LIMIT, "{} MB", most(begun) >> 20);
         let kept = resident().saturating_sub(before);
+        assert!(most(begun) < LIMIT, "{} MB", most(begun) >> 20);
         assert!(kept < LIMIT / 3, "{} MB", kept >> 20);
     }
 
-    // Whatever there is to look at, and whoever leaves it unread.
+    // Whatever there is to look at, and whoever leaves it unread. The system takes up to
+    // 4 MB of each answer, so there have to be larger ones.
+    let large = with("x", "0".into()).replace(
+        r#""x": [0]"#,
+        &format!(r#""body": "{}""#, "x".repeat(6 << 20)),
+    );
+    let answer = submit(&addr, &*ann, &large);
+    let (_, id) = answer.split_once(r#""id":""#).expect(&answer);
+    let large = id.split('"').next().unwrap();
     let said = "x".repeat(500);
     let agents = (0..20_000).map(|i| AgentStatus {
         error: Some(said.clone()),
@@ -233,13 +269,11 @@ fn nothing_that_clients_do_takes_more_memory_than_there_is_for_it() {
         if route.method.as_str() != "GET" {
             continue;
         }
-        let path = route.path.replace("{id}", &accepted[0]);
+        let path = route.path.replace("{id}", large);
         let begun = begin();
-        let unread: Vec<_> = (0..24).map(|_| ask(&addr, &*ann, &path)).collect();
-        // There is no sign of a leader that has nothing more to do.
-        std::thread::sleep(Duration::from_secs(2));
-        // A stored test has to be read again for each answer.
-        assert!(most(begun) < LIMIT / 2, "{path}: {} MB", most(begun) >> 20);
+        let unread: Vec<_> = (0..12).map(|_| ask(&addr, &*ann, &path)).collect();
+        wait_for_silence();
+        assert!(most(begun) < LIMIT, "{path}: {} MB", most(begun) >> 20);
         drop(unread);
     }
 }

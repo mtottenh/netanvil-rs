@@ -7,6 +7,7 @@ mod logins;
 #[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -19,7 +20,7 @@ use clients::https;
 use common::OutputInTime;
 use logins::Logins;
 use netanvil_certs::testing::{machine, Machine};
-use netanvil_certs::Files;
+use netanvil_certs::{Clock, Files, Fingerprint, LeaderCa, Visitor};
 use netanvil_login::roles;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION};
 use netanvil_serve::{unix_seconds, Kind, Usage};
@@ -27,6 +28,9 @@ use netanvil_test_servers::recording;
 use netanvil_types::config::TlsClientConfig;
 use netanvil_types::{EventLogOutput, TestConfig};
 use reqwest::blocking::Client;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
+use rustls::ClientConnection;
 use serde_json::{json, Value};
 
 /// With the certificates of the running test.
@@ -1104,9 +1108,10 @@ fn nobody_else_can_talk_to_any_port() {
         trusted: own.trusted(),
         ..stranger.dir().files(Kind::Operator)
     };
-    let ca = std::fs::read(own.trusted()).unwrap();
-    let ca = reqwest::Certificate::from_pem(&ca).unwrap();
-    let nobody = Client::builder().no_proxy().add_root_certificate(ca);
+    let pem = std::fs::read(own.trusted()).unwrap();
+    let ca = Fingerprint::of(&CertificateDer::from_pem_slice(&pem).unwrap());
+    let pem = reqwest::Certificate::from_pem(&pem).unwrap();
+    let nobody = Client::builder().no_proxy().add_root_certificate(pem);
     let refused = [
         (nobody.build().unwrap(), "CertificateRequired"),
         (https(&stranger), "UnknownCA"),
@@ -1133,6 +1138,15 @@ fn nobody_else_can_talk_to_any_port() {
             let error = format!("{:?}", answer.unwrap_err());
             assert!(error.contains(alert), "{}: {error}", port.name);
         }
+        // There is one place to log in.
+        let visitor = Visitor::new(LeaderCa::Fingerprint(ca), Clock::system());
+        let server = "localhost".try_into().unwrap();
+        let mut tls = ClientConnection::new(visitor.config(), server).unwrap();
+        let mut stream = TcpStream::connect(&port.addr).unwrap();
+        let handshake = tls.complete_io(&mut stream);
+        let expected = port.name == "leader-server";
+        assert_eq!(handshake.is_ok(), expected, "{}: {handshake:?}", port.name);
+
         let plain = url(&port.addr, "/metrics/prometheus").replace("https", "http");
         let answer = client(Kind::Operator).get(plain).send().unwrap();
         assert_eq!(answer.status().as_u16(), 400, "{}", port.name);

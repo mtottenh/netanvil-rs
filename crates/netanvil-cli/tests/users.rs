@@ -4,21 +4,25 @@ mod clients;
 mod home;
 
 use std::fs;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use clients::https;
 use home::{
     command_in, finish, has_openssh, in_the_readme, soon, terminal, with, Running, Service, User,
     PUBLIC_KEY,
 };
-use netanvil_certs::{Details, Files};
+use netanvil_certs::testing::{access, machine};
+use netanvil_certs::{Details, Files, LeaderFiles, UserCa};
 use netanvil_login::roles;
-use netanvil_serve::Kind;
+use netanvil_serve::{Answer, Door, Kind, Port, Refused, Routes, Visit};
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 
@@ -680,6 +684,49 @@ fn whoever_cannot_log_in_is_told_why() {
     let why = refused["error"].as_str().unwrap();
     let expected = "belongs to ann, but somebody wanted to log in with it as bob";
     assert!(why.contains(expected), "{why}");
+}
+
+/// A leader that is not what it should be, although it has a certificate.
+struct Rude(Arc<LeaderFiles>);
+
+impl Door for Rude {
+    fn config(&self) -> Arc<rustls::ServerConfig> {
+        self.0.door()
+    }
+
+    fn answer(&self, _: Visit) -> Pin<Box<dyn Future<Output = Answer> + Send + '_>> {
+        Box::pin(async { Err(Refused::forbidden("go away\u{1b}[2J\u{7}")) })
+    }
+}
+
+/// It could clear the screen, or do worse things.
+#[test]
+fn a_leader_cannot_control_the_terminal() {
+    if !has_openssh() {
+        return;
+    }
+    let (machine, ann, tmp) = (machine(), person(), tempfile::tempdir().unwrap());
+    let users = tmp.path().join(UserCa::DIR);
+    UserCa::open(&users, machine.now()).unwrap();
+    let files = machine.dir().files(Kind::Server);
+    let door = files.leader(&users, machine.clock()).unwrap();
+    let service =
+        netanvil_serve::Service::bind(Port::LeaderServer, "127.0.0.1:0", access(Kind::Server));
+    let mut service = service.unwrap();
+    service.set_door(Arc::new(Rude(door)));
+    let port = service.local_addr().unwrap().port();
+    std::thread::spawn(|| {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        runtime.block_on(service.serve(Routes::default()))
+    });
+    fs::copy(machine.dir().trusted(), ann.path("ca.crt")).unwrap();
+    let error = ann.refused(&format!(
+        "netanvil-cli login localhost:{port} --name ann --ca ca.crt --ssh-key key"
+    ));
+    assert!(error.contains("go away"), "{error:?}");
+    let controls = error.trim_end().chars().filter(|c| c.is_control());
+    assert_eq!(controls.count(), 0, "{error:?}");
 }
 
 /// Otherwise both would run the tests that wait there.

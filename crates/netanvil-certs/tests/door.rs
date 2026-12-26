@@ -3,7 +3,8 @@
 
 mod common;
 
-use std::fs;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -16,11 +17,13 @@ use netanvil_certs::{
 };
 use netanvil_serve::{ClientTls, Kind, Mark, ServerTls, LOGIN_PROTOCOL};
 use rcgen::{CertificateParams, KeyPair};
+use rustls::client::Resumption;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
+use rustls::server::ServerSessionMemoryCache;
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::version::TLS12;
-use rustls::{ClientConfig, ServerConfig};
+use rustls::{ClientConfig, HandshakeKind, ServerConfig};
 use tracing::Level;
 
 const YEAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
@@ -460,6 +463,60 @@ fn a_damaged_ca_for_users_changes_nothing_and_is_reported() {
     let error = leader.machine.dir.files(Kind::Server);
     let error = error.leader(&leader.users(), leader.clock());
     assert!(error.is_err(), "nobody could use it");
+}
+
+/// Whoever can put a CA there would be every user of this leader.
+#[test]
+fn a_ca_for_users_does_not_count_where_others_can_write() {
+    let leader = Leader::new();
+    let files = leader.files();
+    let place = leader.users();
+    let shown = |files: &Files| [certificate(&files.certificate)];
+    let ann = shown(&leader.log_in(Kind::Operator));
+    let (good, open_to_all) = (place.join("ca.crt"), Permissions::from_mode(0o777));
+    let their = leader.machine.tmp.path().join("their-ca");
+    UserCa::open(&their, now()).unwrap();
+    fs::set_permissions(&place, open_to_all).unwrap();
+    fs::copy(their.join("ca.crt"), &good).unwrap();
+    for _ in 0..3 {
+        for notice in files.refresh() {
+            assert_eq!(notice.level, Level::ERROR, "{notice:?}");
+            assert!(notice.text.contains("others can replace"), "{notice:?}");
+        }
+        assert!(files.check(&ann).is_ok());
+    }
+    let start = leader.machine.dir.files(Kind::Server);
+    assert!(start.leader(&place, leader.clock()).is_err());
+
+    // It is not about that CA.
+    fs::set_permissions(&place, Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(files.refresh().len(), 1);
+    assert!(files.check(&ann).is_err());
+}
+
+/// The leader has not seen anything of the client then that would be worth something, nor the
+/// other way round. One side is enough for that.
+#[test]
+fn no_login_goes_on_from_an_earlier_one() {
+    let leader = Leader::new();
+    let files = leader.files();
+    let ours = (leader.visitor().config(), files.door());
+    let mut client = ClientConfig::clone(&ours.0);
+    client.resumption = Resumption::in_memory_sessions(8);
+    let mut server = ServerConfig::clone(&ours.1);
+    server.session_storage = ServerSessionMemoryCache::new(8);
+    server.send_tls13_tickets = 1;
+    let others = (Arc::new(client), Arc::new(server));
+    for (client, server, last) in [
+        (&ours.0, &others.1, HandshakeKind::Full),
+        (&others.0, &ours.1, HandshakeKind::Full),
+        // It is possible.
+        (&others.0, &others.1, HandshakeKind::Resumed),
+    ] {
+        connect(client, server, "localhost").unwrap();
+        let again = connect(client, server, "localhost").unwrap();
+        assert_eq!(again.server.handshake_kind(), Some(last));
+    }
 }
 
 #[test]

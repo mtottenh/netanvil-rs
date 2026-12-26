@@ -101,12 +101,30 @@ channel, is scheduled on the same clock. `Sim::block_on` is an event loop for
 the tasks of a worker that jumps in the same way when no task can run, after
 real I/O that is ready has been delivered.
 
-Only the thread that started a simulation is on its clock, so such a test has
-one thread: one loop of the engine, or the tasks of one worker. What needs
-several threads, the kernel's own time or the time of a CPU keeps the real
-clock, in tests and in the code: the breaks of real-time threads, the wait for
-CPUs that another test still uses, ports that were closed recently, sockets that
-the kernel has yet to give back, the watchdog of plugins.
+A simulation has one thread, and a test has several. So the engine starts its
+threads through `netanvil_clock::thread`. On a simulated thread that starts no
+thread of the system, but a task of the calling thread that stands for one. The
+timer and the workers then take turns while the thread of the test waits, which
+is the coordinator, and the clock moves when none of them can go on. It is the
+same `run()` as on real threads, so a test of the whole engine is exact as well:
+five minutes with a minute of overload in the middle take a few seconds, and of
+42,000 requests, each sent at its time, the target refuses 5,950. A thread that
+computes says so with a blocking sleep. Its own clock is ahead until the clock of
+the simulation is there, and the others go on meanwhile: that is a worker that is
+stuck, or a timer that is behind.
+
+The simulated clock does not wait for the kernel, so such a test has no socket.
+Its target is a model behind `RequestExecutor` (`netanvil_test_servers::model`):
+so many requests at a time, each for so long, so many that may wait, and a
+refusal for the rest. The engine cannot tell its answers from those of a server.
+
+What needs threads of the system, the kernel's own time or the time of a CPU
+keeps the real clock, in tests and in the code: the breaks of real-time threads,
+the wait for CPUs that another test still uses, ports that were closed recently,
+sockets that the kernel has yet to give back, the watchdog of plugins, the thread
+that polls `external_metrics`. A simulated test that asks for one of these is
+refused, with what to do instead. The executors of the protocols, pinning and
+real-time priority are tested on real threads with loopback sockets.
 
 A single `Instant::now()` in between would compare instants of two clocks. In
 the crates that are on the clock, clippy therefore denies it, and every other
@@ -1883,8 +1901,8 @@ netanvil-topology       Cores and their kinds, last-level caches, NUMA domains a
                         sockets of this machine; affinity masks and pinning.
                         Facts only, no policy.
 netanvil-clock          The clock of the threads that send requests: what time it
-                        is, and every wait. A test can replace it with a
-                        simulated one.
+                        is, every wait, and how they are started. A test can
+                        replace it with a simulated one, for all of them at once.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
 netanvil-net            Connection layer shared by TCP, UDP, DNS and Redis. Its
@@ -2006,7 +2024,7 @@ layer:
 | Async runtime | compio | Thread-per-core, io_uring |
 | Timer thread model | Dedicated thread that hands out requests up to 1 ms early; workers start them by their own clock | Requests are on time although both sleep in between |
 | Hot-path trait bounds | `!Send` (except scheduler) | Matches thread-per-core; `Rc`, not `Arc` |
-| Time | A clock per thread (`netanvil-clock`) that tests can simulate | Tests of timing are exact and take no time; a normal build calls the system directly |
+| Time | A clock per thread (`netanvil-clock`) that tests can simulate, with all threads of a test on one | Tests of timing are exact and take no time, also those of a whole test; a normal build calls the system directly |
 | Control plane | Synchronous main-thread loop | A tick at most once a second does not need async |
 | Rate controller dispatch | `Box<dyn RateController>` | Runtime-selected; one virtual call per tick costs nothing |
 | Metrics pipeline | Snapshot → Aggregate → Summary | Decouples histogram dependency from rate controller trait |

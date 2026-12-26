@@ -1567,9 +1567,10 @@ fn idle_connections_are_closed() {
 /// The timer cannot keep up with this rate. The result must not claim more than
 /// the limit on requests in flight makes possible.
 ///
-/// That needs a timer that is behind while the workers go on. On a simulated
-/// clock it is never behind, and if every look at the clock costs time there,
-/// it never waits again: as a task it then keeps the workers from running.
+/// That needs a timer that is behind while the workers go on, because it has
+/// more to do than a CPU can. On a simulated clock a timer is only as far
+/// behind as the test says that its work costs: see
+/// `a_timer_that_cannot_keep_up_hands_out_what_it_has_time_for`.
 #[test]
 fn an_overloaded_timer_does_not_make_the_rate_look_higher() {
     let config = TestConfig {

@@ -27,7 +27,8 @@ cargo run --bin netanvil-cli -- [args] # Run CLI
 - Cross-core communication via `flume` channels, plus a few atomics (drop counters, the request permit).
 - Each I/O worker core runs its own compio runtime with its own io_uring instance.
 - HTTP runs hyper directly on compio sockets (not tokio).
-- Timer, coordinator and workers take the time and every wait from `netanvil-clock` (`now()`, `since()`, `sleep()`, `timeout()`, `blocking::*`), never from `Instant::now()`, `std::thread::sleep`, `compio::time` or a flume timeout. Clippy denies those in the libraries of core, net and the protocol crates; an exception needs `#[allow(clippy::disallowed_methods, reason = "...")]`.
+- Timer, coordinator and workers take the time and every wait from `netanvil-clock` (`now()`, `since()`, `sleep()`, `timeout()`, `blocking::*`, `owned::*`), never from `Instant::now()`, `std::thread::sleep`, `compio::time` or a flume timeout. Clippy denies those in the libraries of core, net and the protocol crates; an exception needs `#[allow(clippy::disallowed_methods, reason = "...")]`.
+- The engine starts its threads with `netanvil_clock::thread` (`spawn_owned` for the timer, `spawn_event_loop` for a worker), so that a test can run all of them on its own thread.
 - The control plane (leader, API and agent servers) uses tokio and axum.
 
 ### System Structure (N:M Timer Thread Model)
@@ -56,7 +57,7 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-types` — Traits, data types, `TestConfig` with its one JSON form and validation, the reader for tests of older releases (`old_format`), pass/fail criteria, the facts about protocols and plugin types (`kinds`). No async runtime or channels.
 - `netanvil-proto` — Messages between leader, agents and API clients, and the one form of results: at the end, as a live view, and for Prometheus. Depends on types and metrics.
 - `netanvil-topology` — CPUs, cores and their kinds, last-level caches, NUMA domains, sockets, affinity. Facts only, no placement policy. Depends on no other crate of the workspace.
-- `netanvil-clock` — The clock of the threads that send requests: what time it is, and every wait, of tasks and of whole threads. With the feature `sim`, for tests only, a thread can be put on a simulated clock that jumps to the next thing that is due. Depends on no other crate of the workspace, only on compio and flume.
+- `netanvil-clock` — The clock of the threads that send requests: what time it is, every wait, of tasks and of whole threads, and how those threads are started. With the feature `sim`, for tests only, a thread can be put on a simulated clock that jumps to the next thing that is due; the threads that are started there become tasks of it. Depends on no other crate of the workspace, only on compio and flume.
 - `netanvil-sampling` — Samplers for value distributions.
 - `netanvil-metrics` — HDR histogram metrics collector and aggregation. Depends on types and hdrhistogram.
 - `netanvil-core` — Engine, Coordinator, timer thread, I/O workers, rate controllers. Depends on types, metrics, topology and compio.
@@ -111,7 +112,9 @@ Every advanced feature is a new trait implementation or a decorator:
 
 - Unit tests colocated with implementation
 - Async tests of hot-path code use `#[compio::test]`; those of the leader and the control APIs use tokio
-- Tests of timing do not sleep: they put their thread on a simulated clock (`netanvil_clock::sim`, feature `sim` in dev-dependencies only) and assert exact times and counts. `Sim::start()` for a synchronous loop (timer, coordinator), with what comes from outside scheduled by `Sim::at`/`every`; `sim::run(async { ... })` for tasks of a worker. Only tests that need other threads, real sockets or CPU time use the real clock
+- Tests of timing do not sleep: they put their thread on a simulated clock (`netanvil_clock::sim`, feature `sim` in dev-dependencies only) and assert exact times and counts. `Sim::start()` for a synchronous loop (timer, coordinator), with what comes from outside scheduled by `Sim::at`/`every`; `sim::run(async { ... })` for tasks of a worker
+- A whole test runs on a simulated clock too: `Sim::start()`, then `GenericTestBuilder::run()` on the thread of the test, with `cores` given and executors that need no socket, such as the target of `netanvil_test_servers::model`. A thread that is to be slow sleeps with `blocking::sleep`
+- Only tests that need threads of the system, real sockets, the kernel or CPU time use the real clock
 - The examples in README.md, docs/*.md and man/ are tested by `netanvil-cli` (`src/doc_tests.rs`), Markdown links by `tests/doc_links.rs`
 - Manual mock implementations for traits (no mockall needed — traits are simple)
 - Integration tests in `tests/` directory of each crate

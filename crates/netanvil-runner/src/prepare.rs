@@ -18,7 +18,7 @@ use netanvil_types::target::{TargetChanges, Targets};
 use netanvil_types::{
     ConnectionPolicy, EventLogOutput, NetAnvilError, PlannedLoad, Protocol, ProtocolConfig,
     RequestExecutor, RequestGenerator, RequestTransformer, Result, TcpProtocolConfig, TcpTestMode,
-    TestConfig, TlsClientConfig, ValueDistribution,
+    TestConfig, TlsClientConfig, UdpProtocolConfig, ValueDistribution,
 };
 
 use crate::machine::Machine;
@@ -61,12 +61,16 @@ impl PreparedTest {
     }
 
     /// Run the test, blocking until it completes.
-    pub fn run(self, hooks: Hooks) -> Result<TestResult> {
+    pub fn run(self, mut hooks: Hooks) -> Result<TestResult> {
         let watch = Rc::new(OnceCell::new());
         let started = watch.clone();
         let machine = self.machine.clone();
+        let callback = hooks.on_layout.take();
         let on_layout = move |layout: &CoreLayout| {
             let _ = started.set(Watch::start(machine, layout));
+            if let Some(callback) = callback {
+                callback(layout);
+            }
         };
         let mut result = (self.start)(hooks, Box::new(on_layout))?;
         result.warnings = self.warnings;
@@ -185,9 +189,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assemb
             let executor_config = netanvil_udp::UdpConfig {
                 request_timeout: timeout,
                 matching: udp.matching,
-                max_sockets: udp
-                    .max_sockets
-                    .unwrap_or_else(|| socket_budget(machine, &config)),
+                max_sockets: udp_sockets(machine, &config, &udp),
                 loss_timeout: udp.loss_timeout,
                 ..Default::default()
             };
@@ -295,6 +297,12 @@ fn no_tcp_replies(tcp: &TcpProtocolConfig) -> Option<String> {
 /// tell any more how many of them share the limits of the process.
 fn workers(config: &TestConfig) -> usize {
     netanvil_core::placement::worker_count(config.cores)
+}
+
+/// UDP sockets per worker.
+fn udp_sockets(machine: &Machine, config: &TestConfig, udp: &UdpProtocolConfig) -> usize {
+    let configured = udp.max_sockets;
+    configured.unwrap_or_else(|| socket_budget(machine, config))
 }
 
 /// Connections per core: to each target, and in total.
@@ -490,10 +498,13 @@ where
             builder = builder.on_progress(callback);
         }
         if let Some(commands) = hooks.commands {
-            builder = match hooks.only_stops {
-                true => builder.stop_commands(commands),
-                false => builder.external_commands(commands),
-            };
+            builder = builder.external_commands(commands);
+        }
+        if hooks.keep_in_flight_limit {
+            builder = builder.keep_in_flight_limit();
+        }
+        if let Some(observer) = hooks.workers_observer {
+            builder = builder.watch_workers(observer);
         }
         if let Some(source) = hooks.pushed_signals {
             builder = builder.pushed_signal_source(source);
@@ -517,9 +528,8 @@ where
         if let Some(callback) = hooks.on_window {
             builder = builder.on_window(callback);
         }
-        if let Some(callback) = hooks.on_drain {
-            builder = builder.on_drain(callback);
-        }
+        let on_drain = hooks.on_drain;
+        builder = builder.on_drain(|| on_drain.into_iter().for_each(|callback| callback()));
         builder.run()
     });
     Ok(Assembled {

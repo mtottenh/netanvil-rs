@@ -95,6 +95,8 @@ pub struct MetricsSnapshot {
     pub packets_surplus: u64,
     /// Current in-flight request count at snapshot time.
     pub in_flight_count: u64,
+    /// The connections at the same time. `None` if the executor does not know.
+    pub connections: Option<ConnectionUse>,
     /// Per-core in-flight capacity (0 = unlimited).
     pub in_flight_capacity: u64,
     /// Dispatched requests without an outcome when the worker exited. Only set
@@ -146,6 +148,47 @@ impl ConnectionWaits {
         self.max_ns = self.max_ns.max(other.max_ns);
         self.longer_than_service += other.longer_than_service;
         self.service_sum_ns = self.service_sum_ns.saturating_add(other.service_sum_ns);
+    }
+}
+
+/// How the connections of an executor are used at one moment, or its sockets if
+/// each request needs one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ConnectionUse {
+    /// Those that exist or are being opened.
+    pub open: u64,
+    /// Requests that wait for one of a limited number. They count as in flight,
+    /// but are not sent yet.
+    pub waiting: u64,
+    /// They would wait with any `--max-connections`, because the limit on open
+    /// files allows no more. For several executors, this is so wherever
+    /// requests wait.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_file_limit: bool,
+    /// More requests may wait for a stream of an HTTP/2 connection, and nobody
+    /// knows how many.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_streams: bool,
+}
+
+impl std::ops::AddAssign for ConnectionUse {
+    fn add_assign(&mut self, other: Self) {
+        self.has_streams |= other.has_streams;
+        let has_room = |one: &Self| one.waiting > 0 && !one.at_file_limit;
+        self.at_file_limit =
+            (self.at_file_limit || other.at_file_limit) && !has_room(self) && !has_room(&other);
+        self.open = self.open.saturating_add(other.open);
+        self.waiting = self.waiting.saturating_add(other.waiting);
+    }
+}
+
+impl std::iter::Sum for ConnectionUse {
+    fn sum<I: Iterator<Item = Self>>(all: I) -> Self {
+        all.fold(Self::default(), |mut sum, one| {
+            sum += one;
+            sum
+        })
     }
 }
 
@@ -441,6 +484,10 @@ pub struct SaturationInfo {
     /// Current number of in-flight requests across all cores.
     #[serde(default)]
     pub in_flight_count: u64,
+    /// How the connections of all cores were used at the same time. Absent if
+    /// that is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connections: Option<ConnectionUse>,
     /// In-flight capacity summed across all cores (0 = unlimited).
     #[serde(default)]
     pub in_flight_capacity: u64,
@@ -682,6 +729,28 @@ impl SaturationAssessment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn more_connections_help_if_any_request_could_have_one() {
+        let of = |waiting, at_file_limit| ConnectionUse {
+            open: 10,
+            waiting,
+            at_file_limit,
+            has_streams: false,
+        };
+        let sum = |all: [ConnectionUse; 3]| all.into_iter().sum::<ConnectionUse>();
+        let whole = sum([of(3, true), of(0, false), of(4, true)]);
+        assert_eq!(
+            whole,
+            ConnectionUse {
+                open: 30,
+                ..of(7, true)
+            }
+        );
+        assert!(!sum([of(3, true), of(1, false), of(4, true)]).at_file_limit);
+        assert!(!sum([of(1, false), of(3, true), of(0, false)]).at_file_limit);
+        assert!(!sum([of(0, false); 3]).at_file_limit);
+    }
 
     #[test]
     fn waits_for_connections_blame_nobody() {

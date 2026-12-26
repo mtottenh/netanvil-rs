@@ -280,7 +280,7 @@ impl Certificates {
 }
 
 const UNUSABLE: &str = "cannot use the certificates";
-const UNWATCHED: &str = "cannot look whether the certificates change";
+pub const UNWATCHED: &str = "cannot look whether the certificates change";
 
 /// What the services that others can control have in common.
 #[derive(clap::Args, Default)]

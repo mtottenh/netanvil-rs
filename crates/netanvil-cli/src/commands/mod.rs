@@ -6,6 +6,7 @@ pub mod login;
 pub mod signals;
 pub mod test;
 pub mod users;
+pub mod watch;
 
 use anyhow::Context;
 use netanvil_serve::{Access, Port, Service};

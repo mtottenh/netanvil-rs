@@ -26,6 +26,8 @@ this is enough for the next certificate:
 	netanvil-cli login
 
 Each login makes a new key for the certificate, which never leaves this machine.
+*netanvil-cli-watch*(1) finds both by itself. For other programs, *login* shows how to use
+them.
 
 # THE SSH KEY
 
@@ -153,7 +155,11 @@ The next morning:
 
 	netanvil-cli login
 
-Look at the tests of the leader:
+Look at the test that is running:
+
+	netanvil-cli watch --leader leader.example
+
+Get the list of all tests:
 
 	curl --cacert ~/.config/netanvil-logins/leader.example_8080/ca.crt --cert ~/.config/netanvil-logins/leader.example_8080/client.crt --key ~/.config/netanvil-logins/leader.example_8080/client.key https://leader.example:8080/tests
 
@@ -163,5 +169,5 @@ At the end of a CI job:
 
 # SEE ALSO
 
-*netanvil-cli*(1), *netanvil-cli-users*(1), *netanvil-cli-leader-server*(1), *curl*(1),
-*ssh-keygen*(1)
+*netanvil-cli*(1), *netanvil-cli-users*(1), *netanvil-cli-leader-server*(1),
+*netanvil-cli-watch*(1), *curl*(1), *ssh-keygen*(1)

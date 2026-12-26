@@ -27,7 +27,7 @@ impl LoginDir {
     pub fn of_leader(host: &str, port: u16) -> Result<Self, Error> {
         let place = Self::usual_place().ok_or_else(|| {
             let why = "nobody knows where the home directory is, as HOME is not set. Name a \
-                       directory with --out";
+                       directory for the login";
             Error::Refused(why.into())
         })?;
         Ok(Self(place.join(Self::name(host, port))))

@@ -18,6 +18,7 @@ to disk.
 
 This mode is intended for long-running deployments (systemd service, container
 workload) where an external scheduler or UI drives test execution.
+*netanvil-cli-watch*(1) shows the running test on any terminal.
 
 # REQUIRED OPTIONS
 
@@ -116,8 +117,10 @@ agents. What users can do depends on their role in the list:
 What a test sends is only shown to operators and to the one who has submitted it. In
 place of values of headers, bodies, payloads, the code of a plugin and what a URL asks
 for after a _?_, all others see _[hidden]_. The same goes for the _first_errors_ of all tests
-and every error of a test with a plugin, which can quote what is sent or its code.
-Everybody who can see tests sees the path of a URL, so no secret belongs there.
+and every error of a test with a plugin, which can quote what is sent or its code, and for
+what the daemon and the agents write to their logs about failed requests, or during a test
+with a plugin. Everybody who can see tests sees the path of a URL, so no secret belongs
+there.
 
 The daemon reads the list again every 10 seconds, and twice for each new test, before and
 after it is stored. Whoever is not in it any more, has another role, or has logged in with an
@@ -282,12 +285,19 @@ The daemon has a REST-style API on *--listen*:
   _cancelled_ or _stopping_. If the load has already ended by itself, or the test
   has failed, it is _waiting_, and the first one has no effect. The status is 409
   once the test is over, and 500 if a cancelled test may run when the daemon is
-  started again.
+  started again. Whoever does not know whether somebody else has sent the first one
+  says what they want: _?now=true_ ends the wait or does not begin it, and
+  _?now=false_ never ends it.
 - *GET /tests/{id}/result* -- fetch the result, also that of a test which was
   cancelled or during which an agent failed. It has the state of each agent
   with _warnings_ about the limits of its machine (see *netanvil-cli*(1)), and in
   _verdict_ whether the test has passed its _criteria_. A test that did not is
   _completed_ nevertheless.
+- *GET /tests/{id}/live* -- how the test and each of its agents are, for
+  *netanvil-cli-watch*(1). While somebody asks for this, the agents also tell what
+  their threads do and what is in their logs, see *netanvil-dashboard*(7). The daemon
+  has it from the beginning of its latest test until the next one begins, in memory.
+  Other programs should not rely on its form, which can change with every release.
 - *GET /tests/{id}/metrics* -- the latest numbers of a running test, with the names
   that they have in the result. _window_ has those of the latest control interval.
 - *PUT /tests/{id}/hold* -- hold the rate of a running test, for example _{"rps": 500}_.
@@ -406,5 +416,5 @@ Submit a test via curl, in the directory with the certificate of a login:
 # SEE ALSO
 
 *netanvil-cli*(1), *netanvil-cli-users*(1), *netanvil-cli-login*(1),
-*netanvil-cli-leader*(1), *netanvil-cli-agent*(1), *netanvil-cli-certs*(1),
-*netanvil-rate-control*(7), *netanvil-protocols*(7)
+*netanvil-cli-watch*(1), *netanvil-cli-leader*(1), *netanvil-cli-agent*(1),
+*netanvil-cli-certs*(1), *netanvil-rate-control*(7), *netanvil-protocols*(7)

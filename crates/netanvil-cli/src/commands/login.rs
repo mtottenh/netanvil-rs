@@ -1,4 +1,5 @@
-//! `netanvil-cli login` and `logout`: certificates from a leader daemon.
+//! `netanvil-cli login` and `logout`: certificates from a leader daemon, also for other
+//! commands that use one.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -7,12 +8,14 @@ use std::time::SystemTime;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use netanvil_certs::files::{self, quoted};
 use netanvil_certs::{utc, Clock, Details, Fingerprint, LeaderCa, LoginDir, NewKey, Visitor};
+use netanvil_distributed::LeaderClient;
 use netanvil_login::{about_clocks, Leader, LoginError, SshKeygen};
 use netanvil_serve::{Kind, Mark, Name, Port};
 use netanvil_types::text::printable;
 use serde::{Deserialize, Serialize};
 
 use super::certs::request_for_curl;
+use crate::access::UNWATCHED;
 use crate::output::{print, Failure};
 
 /// Where a leader daemon listens if nobody has said anything else.
@@ -58,14 +61,18 @@ struct At {
     out: Option<PathBuf>,
 }
 
-fn parse_leader(text: &str) -> Result<Leader, String> {
+pub fn parse_leader(text: &str) -> Result<Leader, String> {
     Leader::parse(text, PORT)
+}
+
+pub fn help_on_leader() -> String {
+    format!("Where the leader daemon listens: HOST, or HOST:PORT if that is not {PORT}")
 }
 
 fn help_on_leaders() -> String {
     format!(
-        "Where the leader daemon listens: HOST, or HOST:PORT if that is not {PORT}. Not needed if \
-         there is only one login"
+        "{}. Not needed if there is only one login",
+        help_on_leader()
     )
 }
 
@@ -117,18 +124,21 @@ impl At {
                 "nobody has logged in here yet, so name the leader. On its machine, \
                  'netanvil-cli users add' shows the whole command"
             ),
-            several => {
-                let names = several.iter().map(|dir| match Memory::read(dir) {
-                    Ok(Some(memory)) => memory.leader,
-                    _ => dir.path().display().to_string(),
-                });
-                bail!(
-                    "there are several logins, so name the leader: {}",
-                    names.collect::<Vec<_>>().join(", ")
-                )
-            }
+            several => bail!(
+                "there are several logins, so name the leader: {}",
+                leaders(several)
+            ),
         }
     }
+}
+
+/// Where somebody has logged in, as far as that is known.
+fn leaders(logins: &[LoginDir]) -> String {
+    let names = logins.iter().map(|dir| match Memory::read(dir) {
+        Ok(Some(memory)) => memory.leader,
+        _ => dir.path().display().to_string(),
+    });
+    names.collect::<Vec<_>>().join(", ")
 }
 
 pub fn log_in(args: LoginArgs) -> Result<ExitCode, Failure> {
@@ -142,7 +152,8 @@ impl LoginArgs {
         let last = Memory::read(&dir)?;
         let leader = match (self.at.leader, &last) {
             (Some(leader), _) => leader,
-            (None, Some(last)) => parse_leader(&last.leader).map_err(|e| anyhow!(e))?,
+            (None, Some(last)) => parse_leader(&last.leader)
+                .map_err(|e| anyhow!("cannot use the leader {:?} again: {e}", last.leader))?,
             (None, None) => bail!(
                 "nobody has logged in with {} yet, so name the leader",
                 dir.path().display()
@@ -231,6 +242,64 @@ impl LoginArgs {
              {request}\n{hint}",
             utc(details.until),
         ))
+    }
+}
+
+/// Of other commands.
+pub fn help_on_login() -> String {
+    format!(
+        "Directory of your login there, if that was one of your own (login --out) [default: the \
+         one for this leader in ~/{}]",
+        LoginDir::PLACE
+    )
+}
+
+/// The API of a leader daemon, for whoever has logged in there. `dir` is where that login is
+/// if somebody has named one. An error if it is over.
+pub fn client(leader: &Leader, dir: Option<PathBuf>) -> Result<LeaderClient> {
+    let (dir, again) = match dir {
+        Some(dir) => {
+            let again = format!("netanvil-cli login --out {}", quoted(&dir));
+            (LoginDir::at(dir), again)
+        }
+        None => {
+            let dir = LoginDir::of_leader(&leader.host(), leader.port())?;
+            check_usual(leader, &dir)?;
+            (dir, format!("netanvil-cli login {leader}"))
+        }
+    };
+    let files = dir.files();
+    ensure!(
+        files::exists(&files.certificate)?,
+        "there is no login in {}. 'netanvil-cli login --out' makes one there",
+        dir.path().display()
+    );
+    let details = dir.details()?;
+    ensure!(
+        SystemTime::now() < details.until,
+        "your login at {leader} ended at {}, so log in again: {again}",
+        utc(details.until)
+    );
+    let tls = files.client(details.mark.kind, Kind::Server, Clock::system());
+    let tls = tls.context("cannot use your login")?;
+    // The next login counts without a restart.
+    tls.keep_fresh().context(UNWATCHED)?;
+    LeaderClient::new(&leader.to_string(), again, tls).map_err(|e| anyhow!(e))
+}
+
+/// An error if nobody has logged in at this leader, for whom the directory is.
+fn check_usual(leader: &Leader, dir: &LoginDir) -> Result<()> {
+    const HOW: &str = "On its machine, 'netanvil-cli users add' shows the whole command for \
+                       that. If you have used --out with it, name the directory with --login";
+    if files::exists(&dir.files().certificate)? {
+        return Ok(());
+    }
+    match &LoginDir::all()?[..] {
+        [] => bail!("you have not logged in at {leader} yet. {HOW}"),
+        others => bail!(
+            "you have not logged in at {leader}, only at {}. {HOW}",
+            leaders(others)
+        ),
     }
 }
 

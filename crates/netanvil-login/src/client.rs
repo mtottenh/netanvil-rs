@@ -64,8 +64,19 @@ impl Leader {
         Self { host, port }
     }
 
-    /// `leader.example:8080`, or with this port if it names none.
+    /// `leader.example:8080`, or with this port if it names none. The error does not repeat
+    /// the text, as somebody may have put a password into it.
     pub fn parse(leader: &str, port: u16) -> Result<Self, String> {
+        let error = || {
+            let hint = match leader.is_ascii() {
+                true => "",
+                false => ". Write a name with other letters as DNS does, beginning with xn--",
+            };
+            format!(
+                "it has to be HOST or HOST:PORT, as in leader.example:{port} or \
+                 [2001:db8::1]:{port}{hint}"
+            )
+        };
         // Neither of them has a port, although there are colons in the second one.
         let without_port = leader.strip_prefix('[').and_then(|l| l.strip_suffix(']'));
         if let Ok(host) = Address::from_str(without_port.unwrap_or(leader)) {
@@ -73,14 +84,12 @@ impl Leader {
         }
         let parts = leader.rsplit_once(':');
         let parts = parts.and_then(|(host, port)| Some((host, port.parse().ok()?)));
-        let (host, port) = parts.ok_or_else(|| {
-            format!("{leader:?} is no address of a leader, such as leader.example:{port}")
-        })?;
+        let (host, port) = parts.ok_or_else(error)?;
         let host = host
             .strip_prefix('[')
             .and_then(|host| host.strip_suffix(']'))
             .unwrap_or(host);
-        let host = host.parse()?;
+        let host = host.parse().map_err(|_| error())?;
         Ok(Self { host, port })
     }
 
@@ -297,7 +306,16 @@ mod tests {
             "[::1",
             "[::1]9000",
         ] {
-            assert!(Leader::parse(bad, 8080).is_err(), "{bad:?}");
+            let error = Leader::parse(bad, 8080).unwrap_err();
+            assert!(error.ends_with("or [2001:db8::1]:8080"), "{error}");
+        }
+        for (secret, word) in [
+            ("me:c2VjcmV0@leader:8080", "c2VjcmV0"),
+            ("löwe:1:2", "löwe"),
+        ] {
+            let error = Leader::parse(secret, 8080).unwrap_err();
+            assert!(!error.contains(word), "{error}");
+            assert_eq!(error.contains("xn--"), !secret.is_ascii(), "{error}");
         }
     }
 }

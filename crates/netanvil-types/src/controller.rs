@@ -55,6 +55,17 @@ pub struct ControllerView {
     pub held: bool,
     /// The held RPS value (if held).
     pub held_rps: Option<f64>,
+    /// What a hold at 0 has replaced. Only for this program: the API does not say it.
+    #[serde(skip)]
+    pub before_pause: Option<BeforePause>,
+}
+
+/// The rate of a test before somebody held it at 0.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BeforePause {
+    pub rps: f64,
+    /// Whether somebody held it there. Otherwise, the controller wanted it.
+    pub held: bool,
 }
 
 /// Hold state for coordinator-level rate override.

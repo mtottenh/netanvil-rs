@@ -1,0 +1,24 @@
+ checkout-soak  POST https://shop.example/checkout      STARTING  0:00 of 10:00
+ ━┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log
+ Load     ?      4 of 5 agents are ready
+ Target   ?      no figures yet
+ Client   ?      no figures yet
+ Agents   0/5    ·····
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
+      ┤                                        ┤
+      ┤                                        ┤
+      ┤           no figures                   ┤           no figures
+      ┤                                        ┤
+      ┤                                        ┤
+─ Problems ─────────────────────────────────────────────────────────────────────
+   –
+─ Agents 5 ─────────── rate/s── done── late─ p99, ms─ failed─ threads───────────
+▶ lg-01      ready          –      –      –        –       – ········
+  lg-02      loads          –      –      –        –       – ········
+  lg-03      ready          –      –      –        –       – ········
+  lg-04      ready          –      –      –        –       – ········
+  lg-05      ready          –      –      –        –       – ········
+
+
+ ↑↓ choose  Enter open  l log  s stop  Space look back  ? help  q leave

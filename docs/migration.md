@@ -354,6 +354,7 @@ Apart from the names:
 - Leader and agents have to be of the same release.
 - A test can still have up to 64 MiB, but no more than 2,000,000 values. This concerns
   a plugin above 2 MB as an array of numbers: write it as base64 text.
+- A test for agents can have at most 500,000 targets.
 - Up to 1,000 tests of one person can wait, with 128 MiB together. `POST /tests` answers
   429 if there are more, and 503 if others are just submitting several large ones. Such
   a test can be submitted again later. Those that are waiting during the upgrade stay. See

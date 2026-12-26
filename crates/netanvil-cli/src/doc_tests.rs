@@ -1698,6 +1698,7 @@ fn limits_of_services() -> Vec<Place> {
     let command = MAX_COMMAND_BYTES / 1024;
     let waiting = TestQueue::MAX_WAITING_BYTES / 1024 / 1024;
     let tests = format!("{},000 tests", TestQueue::MAX_WAITING_TESTS / 1000);
+    let targets = format!("{},000 targets", TestQueue::MAX_TARGETS / 1000);
     let values = format!("{},000,000 values", MAX_VALUES / 1_000_000);
     let (proof, for_body) = (
         Service::PROOF_TIMEOUT.as_secs(),
@@ -1772,6 +1773,7 @@ fn limits_of_services() -> Vec<Place> {
                 format!("within {for_body} seconds is refused"),
                 values.clone(),
                 format!("They can have up to {waiting} MiB together"),
+                format!("at most {targets}"),
                 format!("- {tests} of one person can wait"),
             ],
         ),
@@ -1782,6 +1784,7 @@ fn limits_of_services() -> Vec<Place> {
         format!("{body} MiB and {values}"),
         format!("{waiting} MiB together"),
         tests,
+        targets,
     ];
     places.push((
         daemon,

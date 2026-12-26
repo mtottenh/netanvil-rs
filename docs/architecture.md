@@ -1412,6 +1412,9 @@ large tests must not get in its way:
   than ten times as much memory. A plugin in base64 is one value, but as an array of
   numbers it has one for each byte. `POST /tests` also refuses a test if it would be too
   large for the agents with all its defaults.
+- A test for agents can have at most 500,000 targets, whether a daemon or
+  `netanvil-cli leader` gives it to them. Each agent looks at all of them before it is
+  ready, which has to happen in time.
 - One person gets one large answer at a time of `GET /tests/{id}`, one of its result, and
   one of `GET /tests/{id}/controller` and `GET /controller`, which are as long as the
   test wants. An error never has more than 64 KiB, and a test of an old release comes

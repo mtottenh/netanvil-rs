@@ -208,9 +208,17 @@ impl From<EnqueueError> for Refused {
 const MORE_BYTES: usize = 4096;
 const MORE_VALUES: usize = 100;
 
-/// Whether agents accept a test of this size. It is not the one that was submitted, as all
+/// Whether agents can run a test of this size. It is not the one that was submitted, as all
 /// defaults are there. Otherwise, this would only be known when it is its turn.
-fn check_size(test: &JsonSize) -> Result<(), String> {
+fn check_size(test: &JsonSize, targets: usize) -> Result<(), String> {
+    if targets > TestQueue::MAX_TARGETS {
+        return Err(format!(
+            "agents would not get ready for this test in time: it has {targets} targets, and no \
+             more than {} are possible",
+            TestQueue::MAX_TARGETS
+        ));
+    }
+
     let of_what = [
         ("bytes", test.bytes, MAX_BODY_BYTES - MORE_BYTES),
         ("values", test.values(), MAX_VALUES - MORE_VALUES),
@@ -231,6 +239,10 @@ impl TestQueue {
     /// How many bytes the waiting tests of one person can have together. One test can
     /// always wait. The documentation gives this, and is tested with it.
     pub const MAX_WAITING_BYTES: u64 = 128 * 1024 * 1024;
+
+    /// How many targets a test can have. An agent looks at each of them before it is ready,
+    /// for which there is a limit. With so many, it has several times as long as it needs.
+    pub const MAX_TARGETS: usize = 500_000;
 
     /// How many of them there can be. Those that have waited since before the leader was
     /// started stay in any case.
@@ -319,7 +331,7 @@ impl TestQueue {
         }
         let config = checked(config, &self.policy).map_err(EnqueueError::Invalid)?;
         let size = JsonSize::of(&config).map_err(std::io::Error::from)?;
-        check_size(&size).map_err(EnqueueError::TooLarge)?;
+        check_size(&size, config.targets.len()).map_err(EnqueueError::TooLarge)?;
         let (mut entry, reserved) = self.new_entry(config);
         entry.info.submitted_by = Some(by.who().clone());
         entry.info.plugin_sha256 = plugin_sha256(&entry.config);
@@ -350,7 +362,7 @@ impl TestQueue {
             .validate()
             .map_err(|e| EnqueueError::Invalid(e.to_string()))?;
         let size = JsonSize::of(&config).map_err(std::io::Error::from)?;
-        check_size(&size).map_err(EnqueueError::TooLarge)?;
+        check_size(&size, config.targets.len()).map_err(EnqueueError::TooLarge)?;
         let (entry, _reserved) = self.new_entry(config);
         let mut inner = self.lock();
         Ok(self.push(&mut inner, entry))
@@ -1702,7 +1714,7 @@ mod tests {
 
         let sized = |bytes, commas| {
             let json = [b" ".repeat(bytes - commas), b",".repeat(commas)].concat();
-            check_size(&JsonSize::of_json(&json))
+            check_size(&JsonSize::of_json(&json), 1)
         };
         let (bytes, values) = (MAX_BODY_BYTES - MORE_BYTES, MAX_VALUES - MORE_VALUES);
         assert_eq!(sized(bytes, 0), Ok(()));
@@ -1722,6 +1734,18 @@ mod tests {
         let refused = queue.enqueue_own(large).unwrap_err();
         assert!(matches!(refused, EnqueueError::TooLarge(_)), "{refused}");
         assert!(queue.list().is_empty());
+        for (targets, is_accepted) in [
+            (TestQueue::MAX_TARGETS, true),
+            (TestQueue::MAX_TARGETS + 1, false),
+        ] {
+            let test = TestConfig {
+                targets: vec!["http://a".into(); targets],
+                ..config()
+            };
+            let result = queue.enqueue(test, &operator("olga"));
+            assert_eq!(result.is_ok(), is_accepted, "{targets}");
+            assert_eq!(queue.list().len(), 1);
+        }
     }
 
     #[test]

@@ -1594,8 +1594,17 @@ hundred, do not hold up a client from another one. But with IPv6, where all addr
 same /64 count as one client, everybody with a /48 has 65,536 of them, and then each
 connection can come from a new one. If the service has no time for all, it serves as many as
 it can, and these at once. In the order in which they have come, all of them would give up
-before it is their turn. Whoever comes from a known address hardly notices any of this. The
-service remembers 1024 addresses, for each certificate the last 32.
+before it is their turn. Whoever comes from a known address hardly notices any of this.
+
+The service remembers 1024 addresses, for each certificate the last 32. If there are more,
+the one goes from which nobody has proven anything for the longest time, and a service that
+starts knows none. To be known gives no rights, only an earlier turn, and there are two cases
+in which it does not help. Whoever shares the address of a leader, for example behind the same
+proxy, cannot be told apart from it before the end of a handshake. And a leader that comes
+back with a new address is as unknown as everybody else. In a flood from the same address, or
+from thousands of others, its connection then has the same chance as all new ones, which is
+the share of them for which the service has time. It tries that several times before its lease
+ends.
 
 With one certificate, somebody keeps at most 32 connections when others need a place.
 A client that has proven who it is and finds none, or none for its address, takes that

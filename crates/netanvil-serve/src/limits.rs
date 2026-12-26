@@ -822,17 +822,25 @@ mod tests {
 
     /// Each has its own connection and wants to do two steps, as in a handshake, of which the
     /// next one could always be at once. Returns all of them in their order. The same name is
-    /// the same client, `K` has been there before, `P` has proven who that is, and `L` logs in,
-    /// for which it does four more steps.
+    /// the same client, and `S` shares the address of `K`. With a capital letter, somebody has
+    /// been there before with a certificate, `K` with one of its own. `P` has proven who that
+    /// is, and `L` logs in, for which it does four more steps.
     async fn steps(names: &str) -> String {
         let limits = Limits::default();
         let connections = Connections::default();
         let admit = |name: char| {
-            let client = Ipv4Addr::from_bits(10 << 24 | u32::from(name));
+            let address = if name == 'S' { 'K' } else { name };
+            let client = Ipv4Addr::from_bits(10 << 24 | u32::from(address));
             connections.admit(client.into(), &limits)
         };
         let prove = |slot: &Slot| assert!(slot.place.prove(operator("o"), &limits));
         prove(&admit('K'));
+        for name in names
+            .chars()
+            .filter(|one| one.is_uppercase() && !"KSPL".contains(*one))
+        {
+            assert!(admit(name).place.prove(operator("another"), &limits));
+        }
         let steps = Arc::<Mutex<String>>::default();
         let begin = |name| {
             let slot = admit(name);
@@ -897,9 +905,21 @@ mod tests {
 
         let all = steps(&("xn".to_owned() + &"K".repeat(20))).await;
         assert!(waits_for(&all, 'n').len() <= 9, "{all}");
+
+        // Somebody with a certificate of their own can make 32 addresses known. However many
+        // connections come from them, each of them goes first with one of these at most.
+        let [of_another, more]: [String; 2] =
+            ['\u{10400}', '\u{10410}'].map(|c| (c..).take(16).collect::<String>().repeat(10));
+        let all = steps(&format!("x{of_another}K{more}")).await;
+        assert!(waits_for(&all, 'K').len() <= 2 * 32 + 2, "{all}");
+
+        // Whoever comes from the same address cannot be told apart, so the newest is next.
+        let [others, more] = [300, 10].map(|n| "K".repeat(n));
+        let all = steps(&format!("x{others}S{more}")).await;
+        assert!(waits_for(&all, 'S').len() <= 2 * 10 + 2, "{all}");
     }
 
-    /// All of them are in the middle of a handshake when their next messages arrive.
+    /// All of them are in the middle of a handshake or a login when their next messages arrive.
     #[tokio::test]
     async fn whoever_has_begun_takes_turns_too() {
         let limits = Limits::default();
@@ -917,6 +937,9 @@ mod tests {
             let (arrived, steps) = (arrived.clone(), steps.clone());
             all.spawn(async move {
                 let work = async {
+                    if client % 2 == 1 {
+                        slot.place.log_in();
+                    }
                     arrived.wait().await;
                     for _ in 0..steps_of_it {
                         steps.lock().unwrap().push(name);

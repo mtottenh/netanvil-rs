@@ -1849,7 +1849,7 @@ fn limits_of_services() -> Vec<Place> {
         [
             ("**Health.**", probes),
             (
-                "Of the same kind, the client is next",
+                "The service remembers",
                 format!("remembers {known} addresses, for each certificate the last {kept}."),
             ),
             (

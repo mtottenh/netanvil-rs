@@ -129,6 +129,12 @@ Everybody else is refused, also with a certificate of the same CA, and the log s
 so. So the key of one agent is of no use at another, and people need the API of a
 leader, which writes down what they change.
 
+Only leaders and whoever reads the metrics have to reach this port. A firewall that lets
+nobody else through protects running tests: strangers cannot do anything here, but each of
+their connections takes time of the thread that also answers the leader. A test goes on
+while they open thousands per second. With many more of them, a leader that has lost its
+connection may not get through in time, and then the agent stops the test.
+
 The agent reads its files again every 10 seconds, also during a test, so a new
 certificate, CA or list of revoked certificates (_crl.pem_) needs no restart. Each
 request is checked against the present ones. The agent warns when it is time for its

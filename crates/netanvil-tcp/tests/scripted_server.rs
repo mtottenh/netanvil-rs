@@ -1185,3 +1185,66 @@ async fn only_modes_with_replies_have_bodies() {
         assert_eq!(r.status, None);
     }
 }
+
+/// The worker is held up until all time is over. Then the connection is there, but
+/// nobody would wait for the reply. A request that starts at that moment waits for the
+/// connection, as there can only be one.
+#[compio::test]
+async fn a_connection_that_opens_too_late_is_left_to_the_next_request() {
+    use ConnectionPolicy::{AlwaysNew, KeepAlive};
+
+    let timeout = Duration::from_millis(300);
+    for (mode, expect_response, policy, is_reused) in [
+        (TcpTestMode::Echo, true, KeepAlive, true),
+        (TcpTestMode::Echo, false, KeepAlive, true),
+        (TcpTestMode::RR, true, KeepAlive, true),
+        (TcpTestMode::Sink, true, KeepAlive, true),
+        // Each request is to open a connection.
+        (TcpTestMode::CRR, true, KeepAlive, false),
+        (TcpTestMode::Echo, true, AlwaysNew, false),
+    ] {
+        let received = Arc::new(Mutex::new([vec![], vec![]]));
+        let log = received.clone();
+        let server = serve(move |s, index| {
+            echo(s, |s, data| {
+                log.lock().unwrap()[index].extend_from_slice(data);
+                s.write_all(data)
+            })
+        });
+        let mut spec = TcpRequestSpec {
+            mode,
+            expect_response,
+            request_size: 4,
+            ..echo_spec(server.addr, b"ping")
+        };
+        let mut message = b"ping".to_vec();
+        if mode != TcpTestMode::Echo {
+            // Its size does not depend on the size of the reply, which has it all.
+            spec.response_size = netanvil_tcp::encode_header(&spec, false).len() as u32 + 4;
+            message.splice(..0, netanvil_tcp::encode_header(&spec, false));
+        }
+        let what = format!("{mode:?}, {policy:?}");
+        let executor = TcpExecutor::with_pool(timeout, 1, policy);
+        // It runs first whenever anything happens, and lets the kernel connect.
+        let next = async {
+            netanvil_net::take_turn().await;
+            std::thread::sleep(timeout + Duration::from_millis(100));
+            run_ok(&executor, &spec).await
+        };
+        let (next, late) = futures::join!(next, run(&executor, &spec));
+        let error = &late.error;
+        assert!(
+            matches!(error, Some(ExecutionError::Timeout)),
+            "{what}: {error:?}"
+        );
+        assert_eq!(late.bytes_sent, 0, "{what}");
+        assert_eq!(next.bytes_sent, message.len() as u64, "{what}");
+        let expected = match is_reused {
+            true => [message, vec![]],
+            false => [vec![], message],
+        };
+        eventually(&what, || *received.lock().unwrap() == expected).await;
+        let accepted = server.accepted.load(SeqCst);
+        assert_eq!(accepted, 2 - usize::from(is_reused), "{what}");
+    }
+}

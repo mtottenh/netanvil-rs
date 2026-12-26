@@ -693,11 +693,8 @@ impl Test {
     fn bytes_of_news(&self, log: &Log, question: &Question) -> usize {
         let first = self.history.partition_point(|s| s.number <= question.after);
         let new = self.history.range(first..);
-        let threads = |node: &Node| {
-            let shown = |thread: &&Thread| question.shows(node, thread);
-            node.threads.iter().filter(shown).count()
-        };
-        let snapshots: usize = new.map(|snapshot| bytes(snapshot, threads)).sum();
+        let snapshots = new.map(|snapshot| bytes(snapshot, |n, t| question.shows(n, t)));
+        let snapshots: usize = snapshots.sum();
         let snapshots = snapshots.min(SNAPSHOT_BYTES);
         let lines = question.lines_after;
         let lines = lines.map(|after| log.bytes_after_begin(self.before, after, LINE_BYTES));
@@ -717,7 +714,7 @@ impl Test {
         let (count, mut room) = (new.len(), SNAPSHOT_BYTES);
         let snapshots = new.take_while(|snapshot| {
             let fits = room > 0;
-            room = room.saturating_sub(bytes(snapshot, |node| node.threads.len()));
+            room = room.saturating_sub(bytes(snapshot, |_, _| true));
             fits
         });
         let snapshots = snapshots.map(|snapshot| {
@@ -757,14 +754,29 @@ impl Test {
     }
 }
 
-/// About how many a snapshot takes as JSON with so many threads of each agent.
-fn bytes(snapshot: &Snapshot, threads: impl Fn(&Node) -> usize) -> usize {
-    let parts: usize = snapshot.nodes.iter().map(|node| 1 + threads(node)).sum();
+/// About how many a snapshot takes as JSON with these threads of each agent.
+fn bytes(snapshot: &Snapshot, is_shown: impl Fn(&Node, &Thread) -> bool) -> usize {
+    let of_node = |node: &Node| {
+        let shown = node.threads.iter().filter(|thread| is_shown(node, thread));
+        let threads: usize = shown.map(|thread| 500 + bytes_of_texts(thread)).sum();
+        500 + node.error.as_ref().map_or(0, String::len) + threads
+    };
+    let nodes: usize = snapshot.nodes.iter().map(of_node).sum();
     let control = snapshot.control.as_ref();
     let limits = control.map_or(0, |control| control.limits.len());
     let plan = control.and_then(|control| control.plan.as_ref());
     let steps = plan.map_or(0, |plan| plan.near.len());
-    500 * (1 + parts + limits) + 25 * steps
+    nodes + 500 * (1 + limits) + 25 * steps
+}
+
+/// An agent can put anything into these.
+fn bytes_of_texts(thread: &Thread) -> usize {
+    let others = thread.others.as_ref();
+    let users = others.map_or(&[][..], |others| &others.users);
+    let sibling = others.and_then(|others| others.sibling.as_ref());
+    let users: usize = users.iter().map(|user| 30 + user.name.len()).sum();
+    let cpus = thread.cpus.as_ref().map_or(0, String::len);
+    cpus + users + sibling.map_or(0, |sibling| sibling.cpus.len())
 }
 
 /// An error can quote what a plugin or a server has said. All of it is in the result.
@@ -892,7 +904,7 @@ mod tests {
     use netanvil_proto::cluster::NodeResult;
     use netanvil_proto::cluster::Tally;
     use netanvil_proto::log::Level;
-    use netanvil_proto::watch::{Cause, Kind, Time};
+    use netanvil_proto::watch::{Cause, Kind, Time, User};
     use netanvil_types::{ClientSignal, ConnectionUse, SaturationInfo};
 
     fn id() -> TestId {
@@ -1600,7 +1612,18 @@ mod tests {
             },
         });
         let thread: Thread = serde_json::from_value(thread).unwrap();
-        for (threads, lines) in [(1_000, 100), (10, 3), (10, 0)] {
+        // With all that an agent can put into it.
+        let mut longest = thread.clone();
+        let name = "\u{1f600}".repeat(1_000);
+        longest.cpus = Some(name.clone());
+        longest.others.as_mut().unwrap().users = vec![User { name, part: 1.0 }; 100];
+        longest.make_harmless();
+        for (thread, threads, lines) in [
+            (&thread, 1_000, 100),
+            (&thread, 10, 3),
+            (&thread, 10, 0),
+            (&longest, 100, 0),
+        ] {
             agents.report(0, 100, 10);
             let line = |number| Line {
                 number,
@@ -1621,12 +1644,13 @@ mod tests {
             question.advance(&news);
             let size = serde_json::to_string(&news).unwrap().len();
             assert!(
-                expected < 3 * size && size < 3 * expected,
+                expected < 3 * size && size < 2 * expected,
                 "{size}: {expected}"
             );
             sizes.push(expected);
         }
         assert!(sizes[0] > 256 << 10 && sizes[2] < 10 << 10, "{sizes:?}");
+        assert!(sizes[3] < 200 << 10, "{sizes:?}");
         let lines = Question {
             lines_after: Some(0),
             ..Default::default()

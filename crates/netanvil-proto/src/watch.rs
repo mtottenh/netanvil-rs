@@ -396,7 +396,8 @@ pub struct Others {
     /// Given to other machines by the hypervisor.
     pub stolen: f64,
     /// The programs that used most of it, if that was looked at. Others may not be
-    /// visible from where the test runs, as in a container.
+    /// visible from where the test runs, as in a container. No more than
+    /// [`Self::MOST_USERS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<User>,
     /// What shares a core with its CPU, and slows it down when it is busy.
@@ -1094,7 +1095,7 @@ impl Snapshot {
 const MOST: f64 = 1e15;
 /// Seconds: more than 100 years.
 const LONGEST: f64 = 4e9;
-/// Longer names do not help anybody.
+/// Bytes of a name. Longer ones do not help anybody.
 const MAX_NAME: usize = 200;
 /// What is in every snapshot has to be small: a test can have any number of rules and of
 /// steps. Nobody writes more rules than that, and no screen has more lines.
@@ -1120,7 +1121,10 @@ fn clean(text: &mut String) {
         *text = changed;
     }
     if text.len() > MAX_NAME {
-        *text = text.chars().take(MAX_NAME).chain(['…']).collect();
+        let ends = text.char_indices().map(|(at, _)| at);
+        let end = ends.take_while(|end| *end <= MAX_NAME).last();
+        text.truncate(end.unwrap_or(0));
+        text.push('…');
     }
 }
 
@@ -1166,6 +1170,8 @@ impl Thread {
 }
 
 impl Others {
+    pub const MOST_USERS: usize = 4;
+
     fn make_harmless(&mut self) {
         let Self {
             programs,
@@ -1177,7 +1183,7 @@ impl Others {
         for part in [programs, interrupts, stolen] {
             bound(part, 1.0);
         }
-        users.truncate(20);
+        users.truncate(Self::MOST_USERS);
         for User { name, part } in users {
             clean(name);
             bound(part, 1.0);
@@ -2331,8 +2337,8 @@ mod tests {
         let time = node.threads[0].time.unwrap();
         assert_eq!((time.works, time.waits), (1.0, 0.0));
         let users = &node.threads[0].others.as_ref().unwrap().users;
-        assert_eq!((users.len(), users[0].part), (20, 1.0));
-        assert_eq!(users[0].name.chars().count(), 201);
+        assert_eq!((users.len(), users[0].part), (4, 1.0));
+        assert_eq!(users[0].name, "ä".repeat(100) + "…");
     }
 
     #[test]

@@ -31,9 +31,9 @@ use serde::{Deserialize, Serialize};
 pub(crate) const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
 
 /// How many values an answer can have. Each one takes many times the memory of its text, and
-/// what is too much is only left out when all have been read. Tracked headers and signals
-/// have fewer than 30,000 in the largest report that an agent makes.
-const MAX_ANSWER_VALUES: usize = 100_000;
+/// what is too much is only left out when all have been read. The largest report that an
+/// agent makes has fewer.
+const MAX_ANSWER_VALUES: usize = 250_000;
 
 /// The same for all other answers. Some of what they say comes into the log each time, and
 /// to everybody who asks this leader about its agents.
@@ -724,9 +724,155 @@ mod tests {
     use super::*;
     use hyper::client::conn::http1::handshake;
     use netanvil_certs::testing;
-    use netanvil_proto::cluster::PROTOCOL_VERSION;
+    use netanvil_proto::cluster::{Details, TestPhase, WindowReport, PROTOCOL_VERSION};
+    use netanvil_proto::log::{Level, Line};
+    use netanvil_proto::possible::{MAX_THREADS, MAX_WARNINGS};
+    use netanvil_proto::watch::{
+        self, Delays, Failed, Figures, Others, Quantiles, Role, Sibling, Thread, Time, User,
+    };
+    use netanvil_proto::Possible;
     use netanvil_serve::Kind;
-    use netanvil_types::TestConfig;
+    use netanvil_types::{
+        header_value_bytes, FailureKind, FirstErrors, HeaderValues, SignalValues, TestConfig,
+        MAX_HEADERS, MAX_HEADER_VALUE_BYTES,
+    };
+    use serde_json::json;
+
+    /// With everything that a test and a machine can have. An agent that sends more than a
+    /// leader reads counts as lost.
+    #[test]
+    fn the_largest_report_of_an_agent_can_be_read() {
+        let name = |i: usize| format!("{i:0>256}");
+        let config = TestConfig {
+            tracked_response_headers: (0..MAX_HEADERS).map(name).collect(),
+            response_signal_headers: (0..MAX_HEADERS)
+                .map(|i| serde_json::from_value(json!({ "header": name(i) })).unwrap())
+                .collect(),
+            ..Default::default()
+        };
+        // The shorter they are, the more there can be.
+        let each = MAX_HEADER_VALUE_BYTES / header_value_bytes("x") / MAX_HEADERS;
+        let values = |_| (0..each).map(|i| (format!("{i}"), 1 << 48)).collect();
+        let headers = (0..MAX_HEADERS).map(|i| {
+            let header = HeaderValues {
+                values: values(i),
+                other: 1 << 48,
+            };
+            (name(i), header)
+        });
+        let (part, rate) = (0.123456, 0.00123456);
+        let failed = Failed {
+            per_sec: rate,
+            total: 1 << 50,
+        };
+        let quantiles = Quantiles {
+            p50: Some(rate),
+            p90: Some(rate),
+            p99: Some(rate),
+        };
+        let figures = Figures {
+            asked: Some(rate),
+            sent: Some(rate),
+            done: Some(rate),
+            response: quantiles,
+            service: quantiles,
+            unanswered: Some(rate),
+            late: Some(part),
+            delays: Some(Delays {
+                timer: rate,
+                worker: rate,
+                tasks: rate,
+                connection: Some(rate),
+                longest: rate,
+            }),
+            in_flight: Some(1 << 50),
+            waiting: Some(1 << 50),
+            busy_connections: Some(1 << 50),
+            too_few_files: true,
+            in_flight_limit: Some(1 << 50),
+            failed: Some(
+                watch::Kind::ALL
+                    .into_iter()
+                    .map(|kind| (kind, failed))
+                    .collect(),
+            ),
+        };
+        let user = User {
+            name: "x".repeat(200),
+            part,
+        };
+        let thread = |i| Thread {
+            role: Role::Worker(i as u16),
+            cpus: Some("1,".repeat(100)),
+            time: Some(Time {
+                works: part,
+                waits: part,
+            }),
+            others: Some(Others {
+                programs: part,
+                interrupts: part,
+                stolen: part,
+                users: vec![user.clone(); Others::MOST_USERS],
+                sibling: Some(Sibling {
+                    cpus: "1,".repeat(100),
+                    busy: part,
+                }),
+            }),
+            silent: Some(rate),
+            figures: figures.clone(),
+            cause: Some(watch::Cause::CpuTaken(watch::By::Programs)),
+        };
+        let line = Line {
+            number: 1 << 50,
+            age_ms: 1 << 50,
+            level: Level::Warn,
+            node: None,
+            thread: Some(Role::Worker(1)),
+            text: String::new(),
+        };
+        // Twice as many as an agent sends at a time.
+        let lines = 128 * 1024 / line.bytes();
+        let mut errors = FirstErrors::default();
+        for kind in FailureKind::OF_ERRORS {
+            errors.add(kind, part, &"\u{1f600}".repeat(200));
+        }
+        let signals = (0..MAX_HEADERS).map(|i| (name(i), SignalValues::new(part, part)));
+        let mut report = TestReport {
+            test: TestRef {
+                test_id: "t".into(),
+                leader_id: "l".into(),
+            },
+            at_ms: 1,
+            phase: TestPhase::Running,
+            error: None,
+            invalid: false,
+            warnings: vec!["x".into(); MAX_WARNINGS],
+            workers: MAX_THREADS - 1,
+            window: Some(WindowReport {
+                header_counts: headers.collect(),
+                signals: signals.collect(),
+                first_errors: errors,
+                ..Default::default()
+            }),
+            details: Some(Details {
+                threads: (0..MAX_THREADS).map(thread).collect(),
+                lines: vec![line; lines],
+            }),
+        };
+        let size = JsonSize::of(&report).unwrap();
+        // The rest of it, such as the counts of a window, is as good as nothing.
+        assert!(
+            size.values() < MAX_ANSWER_VALUES * 9 / 10,
+            "{}",
+            size.values()
+        );
+        assert!(size.bytes < MAX_REPORT_BYTES * 9 / 10, "{}", size.bytes);
+        // All of it was possible.
+        let before = serde_json::to_value(&report).unwrap();
+        let left_out = Possible::of(&config).in_report(&mut report).unwrap();
+        assert!(left_out.is_empty(), "{left_out:?}");
+        assert!(serde_json::to_value(&report).unwrap() == before);
+    }
 
     /// It would only see that the connection breaks.
     #[tokio::test]

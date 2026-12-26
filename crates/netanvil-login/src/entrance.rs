@@ -506,6 +506,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        clippy::readonly_write_lock,
+        reason = "only the threads of the method wait for it"
+    )]
     async fn the_end_of_a_login_is_no_matter_of_others() {
         static UNTIL: RwLock<()> = RwLock::new(());
         let ends = UNTIL.write().unwrap();
@@ -625,6 +630,10 @@ mod tests {
 
     /// Whoever wants to submit a test hears about that, and nobody else has to wait.
     #[tokio::test(start_paused = true)]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "only the threads for the disk wait for it"
+    )]
     async fn a_test_is_refused_if_the_disk_does_not_answer() {
         let (machine, tmp) = (Machine::new(), tempfile::tempdir().unwrap());
         let entrance = entrance(&machine, tmp.path());

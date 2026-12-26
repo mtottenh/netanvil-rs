@@ -628,6 +628,10 @@ async fn a_client_only_takes_so_much_from_a_leader() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "only the threads of the method wait for it"
+)]
 async fn a_method_that_hangs_keeps_nobody_else_waiting() {
     static UNTIL: RwLock<()> = RwLock::new(());
     // To the end of this test, when all threads have to end as well.

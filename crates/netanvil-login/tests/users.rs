@@ -469,20 +469,23 @@ async fn other_changes_end_no_login() {
     let key = SshKeyPair::ed25519();
     leader.add("ann", Kind::Metrics, key.proof());
     let certificate = leader.log_in(start("ann", &key)).await;
-    let end = |by: Duration| Some(Time::from(now() + by));
-    let changes: [&dyn Fn(&mut Vec<User>); 8] = [
-        &|users| users[0].add(proof("a")).unwrap(),
-        &|users| drop(users[0].proofs.pop()),
+    fn end(by: Duration) -> Option<Time> {
+        Some(Time::from(now() + by))
+    }
+    type Change = fn(&mut Vec<User>);
+    let changes: [Change; 8] = [
+        |users| users[0].add(proof("a")).unwrap(),
+        |users| drop(users[0].proofs.pop()),
         // An end that comes later than now ends nothing yet, even if it comes nearer.
-        &|users| users[0].until = end(10 * DAY),
-        &|users| users[0].until = end(DAY),
-        &|users| users[0].until = end(20 * DAY),
-        &|users| users[0].until = None,
-        &|users| users.push(user("bob", Kind::Viewer, "b")),
-        &|users| drop(users.remove(1)),
+        |users| users[0].until = end(10 * DAY),
+        |users| users[0].until = end(DAY),
+        |users| users[0].until = end(20 * DAY),
+        |users| users[0].until = None,
+        |users| users.push(user("bob", Kind::Viewer, "b")),
+        |users| drop(users.remove(1)),
     ];
     for (i, change) in changes.into_iter().enumerate() {
-        leader.change(|users| change(users));
+        leader.change(change);
         let users = leader.users();
         let owner = users.owner(&certificate, now());
         assert_eq!(

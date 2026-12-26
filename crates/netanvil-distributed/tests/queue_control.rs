@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use control_sim::queue::{during, Client, RequestQueue};
+use control_sim::recorder::build_rate_controller;
 use control_sim::*;
-use netanvil_core::{build_rate_controller, Clock, ControlTiming};
+use netanvil_core::{Clock, ControlTiming};
 use netanvil_distributed::{AgentCertificate, DistributedCoordinator, NodeClient, NodeError};
 use netanvil_proto::cluster::*;
 use netanvil_serve::Name;

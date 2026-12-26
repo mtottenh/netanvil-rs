@@ -7,8 +7,9 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Duration;
 
+use control_sim::recorder::build_rate_controller;
 use control_sim::Noise;
-use netanvil_core::{build_rate_controller, Clock, ControlTiming, TestClock};
+use netanvil_core::{Clock, ControlTiming, TestClock};
 use netanvil_types::parse::format_duration;
 use netanvil_types::{LatencyPercentiles, MetricsSummary, RateConfig};
 use serde_json::{json, Map, Value};

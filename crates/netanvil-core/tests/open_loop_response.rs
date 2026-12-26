@@ -4,11 +4,15 @@
 //! steadiness. See closed_loop_control.rs for behaviour against simulated
 //! targets.
 
+#[path = "control_sim/recorder.rs"]
+mod recorder;
+
 use std::sync::Arc;
 use std::time::Duration;
 
-use netanvil_core::{build_rate_controller, Clock, ControlTiming, TestClock};
+use netanvil_core::{Clock, ControlTiming, TestClock};
 use netanvil_types::{LatencyPercentiles, MetricsSummary, RateConfig};
+use recorder::build_rate_controller;
 use serde_json::{json, Value};
 
 /// Run the configuration over a trace of p99 values in milliseconds, one per

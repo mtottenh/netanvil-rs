@@ -16,9 +16,9 @@ use netanvil_types::config::{ConstraintConfig, InternalMetric, MetricRef, Signal
 use netanvil_types::target::without_secrets;
 use netanvil_types::text::printable;
 use netanvil_types::{
-    BeforePause, ClientSignal, ConnectionUse, ControllerType, ControllerView, Counts, HttpVersion,
-    MetricsSummary, Protocol, ProtocolConfig, RateConfig, SaturationInfo, SchedulerConfig,
-    ServerSignal, TcpTestMode, TestConfig, UdpMatching, Waited,
+    BeforePause, ClientSignal, ConnectionUse, ControllerType, ControllerView, Counts, FailureKind,
+    HttpVersion, MetricsSummary, Protocol, ProtocolConfig, RateConfig, SaturationInfo,
+    SchedulerConfig, ServerSignal, TcpTestMode, TestConfig, UdpMatching, Waited,
 };
 use serde::{Deserialize, Serialize};
 
@@ -304,12 +304,24 @@ netanvil_types::kinds! {
 }
 
 impl Kind {
+    /// Where the errors of the result are shown.
+    fn of(failure: FailureKind) -> Self {
+        match failure {
+            FailureKind::Rejected => Self::Rejected,
+            FailureKind::NotConnected => Self::NoConnection,
+            FailureKind::TimedOut => Self::TimedOut,
+            FailureKind::Broken => Self::Broken,
+            FailureKind::ClientError => Self::FailedHere,
+            FailureKind::GeneratorError => Self::NotGenerated,
+        }
+    }
+
     /// Whether the target has a part in it.
     pub fn is_of_target(self) -> bool {
-        matches!(
-            self,
-            Self::Rejected | Self::TimedOut | Self::NoConnection | Self::Broken
-        )
+        match self {
+            Self::Rejected | Self::TimedOut | Self::NoConnection | Self::Broken => true,
+            Self::FailedHere | Self::Dropped | Self::NotSent | Self::NotGenerated => false,
+        }
     }
 }
 
@@ -687,15 +699,21 @@ fn busy_connections(
 }
 
 fn failures(secs: f64, counts: &Counts, dropped: u64, totals: Option<(&Counts, u64)>) -> Failures {
-    let of = |counts: &Counts, dropped: u64, kind| match kind {
-        Kind::Rejected => counts.rejected,
-        Kind::TimedOut => counts.timeouts,
-        Kind::NoConnection => counts.not_connected,
-        Kind::Broken => counts.broken(),
-        Kind::FailedHere => counts.client_errors,
-        Kind::Dropped => dropped,
-        Kind::NotSent => counts.in_flight_drops,
-        Kind::NotGenerated => counts.generator_errors,
+    let of = |counts: &Counts, dropped: u64, kind| {
+        let failed = FailureKind::ALL.iter().filter(|f| Kind::of(**f) == kind);
+        let failed: u64 = failed.map(|failure| failure.count(counts)).sum();
+        // These are no failures of a request in the result.
+        let not_sent = match kind {
+            Kind::Dropped => dropped,
+            Kind::NotSent => counts.in_flight_drops,
+            Kind::Rejected
+            | Kind::TimedOut
+            | Kind::NoConnection
+            | Kind::Broken
+            | Kind::FailedHere
+            | Kind::NotGenerated => 0,
+        };
+        failed + not_sent
     };
     let all = Kind::ALL.iter().copied().map(|kind| {
         let failed = Failed {
@@ -1424,6 +1442,39 @@ mod tests {
 
     fn seconds(secs: u64) -> Duration {
         Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn every_failure_is_shown_as_what_it_is() {
+        let counts = |factor: u64| Counts {
+            requests: 100 * factor,
+            // 5 more than all that is known.
+            errors: 15 * factor,
+            rejected: factor,
+            not_connected: 2 * factor,
+            timeouts: 3 * factor,
+            client_errors: 4 * factor,
+            in_flight_drops: 6 * factor,
+            generator_errors: 7 * factor,
+            ..Default::default()
+        };
+        let (window, total) = (counts(1), counts(10));
+        let shown = failures(1.0, &window, 8, Some((&total, 80)));
+        let expected = [
+            (Kind::Rejected, 1),
+            (Kind::TimedOut, 3),
+            (Kind::NoConnection, 2),
+            (Kind::Broken, 5),
+            (Kind::FailedHere, 4),
+            (Kind::Dropped, 8),
+            (Kind::NotSent, 6),
+            (Kind::NotGenerated, 7),
+        ];
+        let expected = expected.map(|(kind, n)| {
+            let (per_sec, total) = (n as f64, 10 * n);
+            (kind, Failed { per_sec, total })
+        });
+        assert_eq!(shown, expected.into_iter().collect());
     }
 
     /// So many requests, and so many connections, of which some wait for one.

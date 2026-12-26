@@ -644,12 +644,12 @@ impl Origin {
         let grant = grant.await;
         drop(counted);
         self.will_serve(progress.wait.ends(&self.replies)?);
+        if !matches!(grant, Some(Grant::Failed(_) | Grant::Retry)) {
+            self.has_connection(progress);
+        }
         match grant {
             Some(grant) => Ok(grant),
-            None => {
-                self.has_connection(progress);
-                Ok(wait.await)
-            }
+            None => Ok(wait.await),
         }
     }
 

@@ -5,7 +5,7 @@ mod common;
 use std::io::Write;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -582,6 +582,51 @@ fn a_target_that_never_replies_is_to_blame_over_http2_too() {
         let count = gave_up(policy.clone(), HttpVersion::Http2c);
         assert!(count < 100, "{count} of 200 with {policy:?}");
     }
+}
+
+/// Requests that got their connection too late for a reply would only keep it from others.
+#[test]
+fn requests_over_http2_are_not_sent_too_late() {
+    let received = Arc::new(AtomicUsize::new(0));
+    let also_received = received.clone();
+    let server = hyper_server(None, move |_| {
+        also_received.fetch_add(1, Ordering::SeqCst);
+        async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            Response::new(full("hello"))
+        }
+    });
+    // 10 requests in 150 ms are possible, and 30 arrive.
+    let answered = || {
+        block_on(async {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                connection_policy: fixed(10),
+                http_version: HttpVersion::Http2c,
+                max_connections: 1,
+                request_timeout: Duration::from_millis(400),
+                ..Default::default()
+            });
+            let request = |i: u64| {
+                let (executor, spec) = (&executor, get(server.url("http")));
+                async move {
+                    sleep_ms(i * 5).await;
+                    send(executor, spec).await
+                }
+            };
+            let results = join_all((0..600).map(request)).await;
+            results.iter().filter(|r| r.error.is_none()).count()
+        })
+    };
+    // If they were sent all the same, it would be 7 of 10. On a busy machine, replies can take
+    // longer than expected, but not each time.
+    let are_answered = (0..5).any(|_| {
+        received.store(0, Ordering::SeqCst);
+        let answered = answered();
+        let received = received.load(Ordering::SeqCst);
+        println!("{answered} of {received} were answered");
+        answered * 100 >= received * 85
+    });
+    assert!(are_answered);
 }
 
 /// hyper lets requests wait for a stream, and does not say how many. With a connection for

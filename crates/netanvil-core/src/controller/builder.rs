@@ -114,7 +114,7 @@ pub fn build_rate_controller(
         None => TraceRecorder::Noop,
     };
     let now = clock.now();
-    Ok(Box::new(Arbiter::new(ArbiterConfig {
+    Ok(super::golden::wrap(Box::new(Arbiter::new(ArbiterConfig {
         constraints: constraints
             .iter()
             .map(|c| build_constraint(c, rate.initial_rps(), timing.control_interval, now))
@@ -129,7 +129,7 @@ pub fn build_rate_controller(
         timing: timing.clone(),
         clock,
         trace,
-    })))
+    }))))
 }
 
 /// Without an explicit policy, growth slows down near a known failure rate.

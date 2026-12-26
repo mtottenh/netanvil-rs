@@ -28,6 +28,7 @@ pub mod clock;
 pub mod constraint;
 mod evidence;
 mod floor;
+mod golden;
 mod growth;
 mod history;
 mod metric;

@@ -6,7 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{EventLogOutput, HttpProtocolConfig, ProtocolConfig, TlsClientConfig};
+use crate::config::{
+    DnsProtocolConfig, EventLogOutput, HttpProtocolConfig, ProtocolConfig, RedisProtocolConfig,
+    TcpProtocolConfig, TlsClientConfig, UdpProtocolConfig,
+};
 use crate::{NetAnvilError, Result, Secret, TestConfig};
 
 /// What the operator allows in submitted tests.
@@ -130,10 +133,37 @@ impl SubmissionPolicy {
             ProtocolConfig::Http(http) => check_http(http),
             // What to send, and numbers and switches for sending it. None is a
             // name of something on this machine.
-            ProtocolConfig::Tcp(_)
-            | ProtocolConfig::Udp(_)
-            | ProtocolConfig::Dns(_)
-            | ProtocolConfig::Redis(_) => Ok(()),
+            ProtocolConfig::Tcp(TcpProtocolConfig {
+                mode: _,
+                payload: _,
+                framing: _,
+                request_size: _,
+                response_size: _,
+                expect_response: _,
+                max_response_bytes: _,
+                latency_us: _,
+                error_rate: _,
+                connections: _,
+            })
+            | ProtocolConfig::Udp(UdpProtocolConfig {
+                payload: _,
+                expect_response: _,
+                matching: _,
+                max_sockets: _,
+                loss_timeout: _,
+            })
+            | ProtocolConfig::Dns(DnsProtocolConfig {
+                domains: _,
+                query_type: _,
+                recursion: _,
+            })
+            | ProtocolConfig::Redis(RedisProtocolConfig {
+                password: _,
+                db: _,
+                command: _,
+                args: _,
+                connections: _,
+            }) => Ok(()),
         }
     }
 

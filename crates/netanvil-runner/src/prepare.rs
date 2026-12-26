@@ -16,10 +16,10 @@ use netanvil_plugin::PluginSpec;
 use netanvil_types::kinds::is_encrypted;
 use netanvil_types::target::{TargetChanges, Targets};
 use netanvil_types::{
-    ConnectionConfig, ConnectionPolicy, EventLogOutput, HttpProtocolConfig, NetAnvilError,
-    PlannedLoad, Protocol, ProtocolConfig, RequestExecutor, RequestGenerator, RequestTransformer,
-    Result, TcpProtocolConfig, TcpTestMode, TestConfig, TlsClientConfig, UdpProtocolConfig,
-    ValueDistribution,
+    ConnectionConfig, ConnectionPolicy, DnsProtocolConfig, EventLogOutput, HttpProtocolConfig,
+    NetAnvilError, PlannedLoad, Protocol, ProtocolConfig, RedisProtocolConfig, RequestExecutor,
+    RequestGenerator, RequestTransformer, Result, TcpProtocolConfig, TcpTestMode, TestConfig,
+    TlsClientConfig, UdpProtocolConfig, ValueDistribution,
 };
 
 use crate::machine::Machine;
@@ -170,35 +170,48 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assemb
     let timeout = config.request_timeout();
     match config.protocol.clone() {
         ProtocolConfig::Http(http) => prepare_http(config, http),
-        ProtocolConfig::Tcp(tcp) => {
-            let options = tcp.clone();
-            let no_replies = no_tcp_replies(&tcp);
+        ProtocolConfig::Tcp(options) => {
+            let no_replies = no_tcp_replies(&options);
+            // Without `..`, here and below, so that a new option cannot be forgotten.
+            let TcpProtocolConfig {
+                mode,
+                payload,
+                framing,
+                request_size,
+                response_size,
+                expect_response,
+                max_response_bytes,
+                latency_us,
+                error_rate,
+                connections,
+            } = options.clone();
             let native = move |targets| {
                 let mut generator = netanvil_tcp::SimpleTcpGenerator::new(
                     targets,
-                    tcp.payload.clone(),
-                    tcp.framing.clone(),
-                    tcp.expect_response,
+                    payload.clone(),
+                    framing.clone(),
+                    expect_response,
                 )
-                .with_response_max_bytes(tcp.max_response_bytes)
-                .with_mode(tcp.mode)
-                .with_request_size_dist(tcp.request_size.clone())
-                .with_response_size_dist(tcp.response_size.clone());
-                if let Some(us) = tcp.latency_us {
+                .with_response_max_bytes(max_response_bytes)
+                .with_mode(mode)
+                .with_request_size_dist(request_size.clone())
+                .with_response_size_dist(response_size.clone());
+                if let Some(us) = latency_us {
                     generator = generator.with_latency_us(us);
                 }
-                if let Some(rate) = tcp.error_rate {
+                if let Some(rate) = error_rate {
                     generator = generator.with_error_rate(rate);
                 }
                 generator
             };
             let (max_connections, max_total_connections) = connection_limits(&config);
+            let (policy, connect) = connection_options(connections);
             let executor_config = netanvil_tcp::TcpConfig {
                 request_timeout: timeout,
                 max_connections,
                 max_total_connections,
-                policy: options.connections.connection_policy.clone(),
-                connect: connect_options(&options.connections),
+                policy,
+                connect,
                 ..Default::default()
             };
             prepare_socket(
@@ -215,14 +228,21 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assemb
                 },
             )
         }
-        ProtocolConfig::Udp(udp) => {
-            let options = udp.clone();
-            let no_replies = (!udp.expect_response).then(|| NO_RESPONSE.to_string());
+        ProtocolConfig::Udp(options) => {
+            let UdpProtocolConfig {
+                payload,
+                expect_response,
+                matching,
+                // With its default, see below.
+                max_sockets: _,
+                loss_timeout,
+            } = options.clone();
+            let no_replies = (!expect_response).then(|| NO_RESPONSE.to_string());
             let executor_config = netanvil_udp::UdpConfig {
                 request_timeout: timeout,
-                matching: udp.matching,
-                max_sockets: udp_sockets(machine, &config, &udp),
-                loss_timeout: udp.loss_timeout,
+                matching,
+                max_sockets: udp_sockets(machine, &config, &options),
+                loss_timeout,
                 ..Default::default()
             };
             prepare_socket(
@@ -230,11 +250,7 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assemb
                 options,
                 no_replies,
                 move |targets| {
-                    netanvil_udp::SimpleUdpGenerator::new(
-                        targets,
-                        udp.payload.clone(),
-                        udp.expect_response,
-                    )
+                    netanvil_udp::SimpleUdpGenerator::new(targets, payload.clone(), expect_response)
                 },
                 || netanvil_udp::UdpNoopTransformer,
                 move |keep_response_bodies| {
@@ -245,8 +261,12 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assemb
                 },
             )
         }
-        ProtocolConfig::Dns(dns) => {
-            let options = dns.clone();
+        ProtocolConfig::Dns(options) => {
+            let DnsProtocolConfig {
+                domains,
+                query_type,
+                recursion,
+            } = options.clone();
             let executor_config = netanvil_dns::DnsConfig {
                 request_timeout: timeout,
                 max_sockets: socket_budget(machine, &config),
@@ -259,9 +279,9 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assemb
                 move |targets| {
                     netanvil_dns::SimpleDnsGenerator::new(
                         targets,
-                        dns.domains.clone(),
-                        dns.query_type,
-                        dns.recursion,
+                        domains.clone(),
+                        query_type,
+                        recursion,
                     )
                 },
                 || netanvil_dns::DnsNoopTransformer,
@@ -273,17 +293,24 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assemb
                 },
             )
         }
-        ProtocolConfig::Redis(redis) => {
-            let options = redis.clone();
+        ProtocolConfig::Redis(options) => {
+            let RedisProtocolConfig {
+                password,
+                db,
+                command,
+                args,
+                connections,
+            } = options.clone();
             let (max_connections, max_total_connections) = connection_limits(&config);
+            let (policy, connect) = connection_options(connections);
             let executor_config = netanvil_redis::RedisConfig {
                 request_timeout: timeout,
-                password: redis.password.clone(),
-                db: redis.db,
+                password,
+                db,
                 max_connections,
                 max_total_connections,
-                policy: options.connections.connection_policy.clone(),
-                connect: connect_options(&options.connections),
+                policy,
+                connect,
                 ..Default::default()
             };
             prepare_socket(
@@ -293,8 +320,8 @@ fn assemble_for_protocol(machine: &Machine, config: TestConfig) -> Result<Assemb
                 move |targets| {
                     netanvil_redis::SimpleRedisGenerator::new(
                         targets,
-                        redis.command.clone(),
-                        redis.args.clone(),
+                        command.clone(),
+                        args.clone(),
                     )
                 },
                 || netanvil_redis::RedisNoopTransformer,
@@ -345,12 +372,19 @@ pub(crate) fn connection_limits(config: &TestConfig) -> (usize, usize) {
     )
 }
 
-/// How TCP and Redis connections are opened.
-fn connect_options(connections: &ConnectionConfig) -> ConnectOptions {
-    ConnectOptions {
-        fast_open: connections.tcp_fast_open,
+/// How long TCP and Redis connections are used, and how they are opened.
+fn connection_options(connections: ConnectionConfig) -> (ConnectionPolicy, ConnectOptions) {
+    let ConnectionConfig {
+        // With its default, see above.
+        max_connections: _,
+        connection_policy,
+        tcp_fast_open,
+    } = connections;
+    let connect = ConnectOptions {
+        fast_open: tcp_fast_open,
         ..Default::default()
-    }
+    };
+    (connection_policy, connect)
 }
 
 /// Assemble a TCP, UDP, DNS or Redis test. `options` are the defaults for

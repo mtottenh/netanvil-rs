@@ -777,7 +777,31 @@ impl TestConfig {
                 } = redis;
                 secrets.extend(password.as_mut().map(Secret::text_mut));
             }
-            ProtocolConfig::Tcp(_) | ProtocolConfig::Udp(_) | ProtocolConfig::Dns(_) => {}
+            // None of them is for secrets.
+            ProtocolConfig::Tcp(TcpProtocolConfig {
+                mode: _,
+                payload: _,
+                framing: _,
+                request_size: _,
+                response_size: _,
+                expect_response: _,
+                max_response_bytes: _,
+                latency_us: _,
+                error_rate: _,
+                connections: _,
+            }) => {}
+            ProtocolConfig::Udp(UdpProtocolConfig {
+                payload: _,
+                expect_response: _,
+                matching: _,
+                max_sockets: _,
+                loss_timeout: _,
+            }) => {}
+            ProtocolConfig::Dns(DnsProtocolConfig {
+                domains: _,
+                query_type: _,
+                recursion: _,
+            }) => {}
         }
         let metrics_url = external_metrics
             .iter_mut()

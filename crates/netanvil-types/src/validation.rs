@@ -10,14 +10,15 @@ use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use crate::config::{
-    ConnectionConfig, ConnectionPolicy, ConstraintConfig, HttpProtocolConfig, MetricRef,
-    PluginLimits, ProtocolConfig, RateConfig, TcpProtocolConfig, TestConfig, UdpMatching,
-    UdpProtocolConfig,
+    ConnectionConfig, ConnectionPolicy, ConstraintConfig, DnsProtocolConfig, HttpProtocolConfig,
+    MetricRef, PluginLimits, ProtocolConfig, RateConfig, RedisProtocolConfig, TcpProtocolConfig,
+    TestConfig, TlsClientConfig, UdpMatching, UdpProtocolConfig,
 };
 use crate::error::{NetAnvilError, Result};
 use crate::hidden::HIDDEN;
 use crate::kinds::{is_encrypted, Protocol};
 use crate::old_format::PLACEHOLDER;
+use crate::secret::Secret;
 use crate::target::{check_target, quoted};
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
@@ -238,15 +239,45 @@ impl TestConfig {
                 source.is_some_and(|source| ends_with_one(&source.url)),
             ),
         ];
+        // Without `..`, as this has to name all that is hidden, or left out of an old test.
         match &self.protocol {
             ProtocolConfig::Http(http) => {
-                let tls = http.tls_client.iter();
-                let mut pem = tls.flat_map(|tls| [&tls.client_cert, &tls.client_key, &tls.ca_cert]);
-                let body = http.body.as_ref().map_or([].as_slice(), |body| &body.0);
+                let HttpProtocolConfig {
+                    headers,
+                    body,
+                    tls_client,
+
+                    // Nothing stands for these.
+                    method: _,
+                    error_threshold: _,
+                    http_version: _,
+                    connect_timeout: _,
+                    connections: _,
+                    dns_mode: _,
+                    bandwidth: _,
+                    // If it is one, it is no name of a header, which is an error already.
+                    tracked_response_headers: _,
+                    response_signal_headers: _,
+                    check_md5: _,
+                    health_sample_rate: _,
+                } = http;
+                let mut pem = tls_client.iter().flat_map(|tls| {
+                    let TlsClientConfig {
+                        client_cert,
+                        client_key,
+                        ca_cert,
+                        verify_server: _,
+                        sni_override: _,
+                        cipher_list: _,
+                        disable_session_resumption: _,
+                    } = tls;
+                    [client_cert, client_key, ca_cert]
+                });
+                let body = body.as_ref().map_or([].as_slice(), |body| &body.0);
                 options.extend([
                     (
                         "protocol.headers",
-                        http.headers.iter().any(|(n, v)| is_one(n) || is_one(v)),
+                        headers.iter().any(|(n, v)| is_one(n) || is_one(v)),
                     ),
                     ("protocol.body", std::str::from_utf8(body).is_ok_and(is_one)),
                     (
@@ -255,19 +286,46 @@ impl TestConfig {
                     ),
                 ]);
             }
-            ProtocolConfig::Redis(redis) => options.extend([
-                (
-                    "protocol.password",
-                    redis
-                        .password
-                        .as_ref()
-                        .is_some_and(|password| is_one(password.reveal())),
-                ),
-                ("protocol.command", is_one(&redis.command)),
-                ("protocol.args", any(&redis.args)),
-            ]),
+            ProtocolConfig::Redis(redis) => {
+                let RedisProtocolConfig {
+                    password,
+                    command,
+                    args,
+                    db: _,
+                    connections: _,
+                } = redis;
+                let password = password.as_ref().map(Secret::reveal);
+                options.extend([
+                    ("protocol.password", password.is_some_and(is_one)),
+                    ("protocol.command", is_one(command)),
+                    ("protocol.args", any(args)),
+                ]);
+            }
             // Payloads are hexadecimal digits, and nothing else is hidden.
-            ProtocolConfig::Tcp(_) | ProtocolConfig::Udp(_) | ProtocolConfig::Dns(_) => {}
+            ProtocolConfig::Tcp(TcpProtocolConfig {
+                mode: _,
+                payload: _,
+                framing: _,
+                request_size: _,
+                response_size: _,
+                expect_response: _,
+                max_response_bytes: _,
+                latency_us: _,
+                error_rate: _,
+                connections: _,
+            }) => {}
+            ProtocolConfig::Udp(UdpProtocolConfig {
+                payload: _,
+                expect_response: _,
+                matching: _,
+                max_sockets: _,
+                loss_timeout: _,
+            }) => {}
+            ProtocolConfig::Dns(DnsProtocolConfig {
+                domains: _,
+                query_type: _,
+                recursion: _,
+            }) => {}
         }
         let mut found = options.into_iter().filter(|(_, is_there)| *is_there);
         found.next().map(|(name, _)| name)

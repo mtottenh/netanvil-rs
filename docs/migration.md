@@ -99,6 +99,32 @@ to get the old number, which was the number of CPUs minus 2.
   because a connection was refused. So they can be lower or higher than before for
   the same target. Latency fields and `error_rate` in JSON are `null` if there is
   nothing to calculate them from. They used to be 0.
+- **The service time no longer contains the wait for a connection**, as it was always
+  documented. If requests have to wait because all connections or sockets are in use,
+  it is lower than before, and so `--require service-time-pN` can be met by a test that
+  used to fail. Do not compare it with that of results from earlier releases then. The
+  latency is the same as before. The wait is in the report and in the `saturation` part
+  of JSON results as `connection_wait_mean_ns`, `connection_wait_max_ns` and
+  `connection_wait_ratio`, in results of a leader as `connection_wait_mean_ms`, and
+  in the metrics for Prometheus. The event log has a new column `connection_wait_us`
+  before `total_us`, which still contains it, so read its columns by name. A criterion
+  about the service time can still fail because of the queue alone: requests without an
+  answer count as slower than all others, also if they were still waiting for a
+  connection when the test ended or gave up waiting.
+- **A test in which requests wait for a connection for longer than the server takes to
+  answer them is not healthy.** It used to be, or the server was said to answer slowly.
+  The `assessment` in JSON has a new value for it, `WaitedForConnections`, and
+  `client_signals` has `TooFewConnections`. It does not say that the client is at
+  fault, nor that the server is not: that cannot be told from the waits, and the report
+  says so. The same is said of requests that were given up because no connection became
+  free, which used to be `ClientSaturated`. If there is also something wrong with the
+  client or the server, `assessment` names that, and `client_signals` still has the
+  waits. For Prometheus, `netanvil_client_saturated` is 0 if there were only waits, and
+  the new gauge `netanvil_too_few_connections` is 1. New in the `saturation` part are
+  `service_time_usual_ns` and `service_time_mean_ns`. If the mean is much higher, look
+  for pauses and slow requests of the server. Errors of the server count as a part of
+  the requests that did not fail inside the client, so the server is also blamed if it
+  failed many of the few that it got.
 - **Received bytes of HTTP include the status line, headers and framing**, as those sent
   always did. They used to be the bodies alone, and 0 for answers without one. So
   `total_bytes_received` and `throughput_recv_mbps` are higher than before, by far if
@@ -364,7 +390,9 @@ Apart from the names:
     length of the configured body (0 without one). The right one is sent where one is
     needed, so the header can be left out. With a plugin, which generates the bodies,
     any number is accepted.
-- Leader and agents have to be of the same release.
+- Leader and agents have to be of the same release. A leader refuses agents with another
+  version of the cluster protocol: among other things, they would measure the service
+  time differently.
 
 #### Gains of a setpoint
 
@@ -457,6 +485,9 @@ These no longer compile:
 - A `HttpRequestSpec { .. }` without `shared_headers` needs `..Default::default()`.
 - `HttpRequestSpec` is not `Send` any more. Send what you need of it to another
   thread, not the whole.
+- `TimingBreakdown` has a new field `connection_wait`. An executor of your own that
+  makes requests wait for a connection should set it. `total` still contains it, and
+  `service_time()` does not.
 - `TestSpec` and the types for its rate are gone. `TestConfig` has the same options, and
   its fields have the names from the table [above](#configurations-and-submitted-tests).
   `TestQueue::enqueue` takes a `TestConfig`, and `enqueue_config` is `enqueue_own`.

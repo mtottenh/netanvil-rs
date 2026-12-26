@@ -14,8 +14,9 @@ use netanvil_test_servers::network;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    DnsProtocolConfig, InFlightCap, Protocol, ProtocolConfig, RateConfig, RedisProtocolConfig,
-    SaturationAssessment, TcpProtocolConfig, TestConfig, UdpMatching, UdpProtocolConfig,
+    ClientSignal, DnsProtocolConfig, InFlightCap, Protocol, ProtocolConfig, RateConfig,
+    RedisProtocolConfig, SaturationAssessment, TcpProtocolConfig, TestConfig, UdpMatching,
+    UdpProtocolConfig,
 };
 
 fn tcp() -> ProtocolConfig {
@@ -710,12 +711,11 @@ fn a_backlog_that_is_not_sent_is_not_blamed_on_the_server() {
     let errors_of_server = result.total_errors - result.client_errors;
     assert!(errors_of_server <= dropped, "{errors_of_server}, {dropped}");
     assert!(result.packets_lost + given_up <= dropped, "{dropped}");
-    assert_eq!(
-        result.saturation.assessment,
-        SaturationAssessment::ClientSaturated,
-        "{:?}",
-        result.saturation
-    );
+    // It did not fail these requests.
+    let s = &result.saturation;
+    let too_few = ClientSignal::TooFewConnections;
+    assert!(s.client_signals.contains(&too_few), "{s:?}");
+    assert_eq!(s.server_signals, [], "{s:?}");
     assert_summary_says(&result, "too few connections");
 }
 
@@ -748,12 +748,13 @@ fn a_lack_of_sockets_is_not_blamed_on_the_server() {
     assert_eq!(result.packets_lost, blamed);
     // Otherwise the server may be saturated as well.
     if blamed == 0 {
-        assert_eq!(
-            result.saturation.assessment,
-            SaturationAssessment::ClientSaturated,
-            "{:?}",
-            result.saturation
-        );
+        let s = &result.saturation;
+        // Requests may also start late if the machine is busy.
+        let expected = match s.client_signals[..] {
+            [ClientSignal::TooFewConnections] => SaturationAssessment::WaitedForConnections,
+            _ => SaturationAssessment::ClientSaturated,
+        };
+        assert_eq!(s.assessment, expected, "{s:?}");
     }
     // 200 are possible.
     let answered = result.total_requests - result.total_errors;

@@ -1117,6 +1117,49 @@ fn http2_another_request_takes_over_when_the_first_is_cancelled() {
     });
 }
 
+/// The worker is held up until all time is over. Then the connection is there, but nobody
+/// would wait for the replies. With HTTP/2, the second request waits for the connection
+/// that the first opens.
+#[test]
+fn a_connection_that_opens_too_late_is_left_to_the_next_request() {
+    for http_version in [HttpVersion::Http1, HttpVersion::Http2c] {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let server = hyper_server(None, move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { Response::new(full("hello")) }
+        });
+        block_on(async {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                http_version,
+                ..timeout(300)
+            });
+            let url = server.url("http");
+            // It runs first whenever anything happens, and lets the kernel connect.
+            let hold_up = async {
+                netanvil_net::take_turn().await;
+                std::thread::sleep(Duration::from_millis(400));
+            };
+            let ((), first, second) = futures_util::join!(
+                hold_up,
+                send(&executor, get(&url)),
+                send(&executor, get(&url)),
+            );
+            for result in [first, second] {
+                let error = result.error;
+                assert!(matches!(error, Some(ExecutionError::Timeout)), "{error:?}");
+                assert_eq!(result.bytes_sent, 0, "{http_version:?}");
+            }
+            sleep_ms(100).await;
+            assert_eq!(requests.load(Ordering::SeqCst), 0, "{http_version:?}");
+            let opened = server.accepted();
+            assert!(opened > 0, "{http_version:?}");
+            assert_ok(&send(&executor, get(&url)).await);
+            assert_eq!(server.accepted(), opened, "{http_version:?}");
+        });
+    }
+}
+
 #[test]
 fn http2_connection_that_ends_is_replaced() {
     let server = hello_server(None);

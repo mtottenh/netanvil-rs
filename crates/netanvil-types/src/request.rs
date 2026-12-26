@@ -122,8 +122,20 @@ pub struct TimingBreakdown {
     pub tls_handshake: Duration,
     pub time_to_first_byte: Duration,
     pub content_transfer: Duration,
-    /// Service time: from the start of execution to completion.
+    /// How long the request waited because all connections or sockets that it
+    /// could have used were taken. 0 if it got or opened one at once.
+    pub connection_wait: Duration,
+    /// From the start of execution to completion, with the wait for a
+    /// connection.
     pub total: Duration,
+}
+
+impl TimingBreakdown {
+    /// What the target took, including DNS lookup, connect and TLS handshake:
+    /// everything but the wait for a connection.
+    pub fn service_time(&self) -> Duration {
+        self.total.saturating_sub(self.connection_wait)
+    }
 }
 
 /// What became of the attempt to send data along with the SYN of a connection.

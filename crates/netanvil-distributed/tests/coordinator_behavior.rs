@@ -1645,7 +1645,7 @@ async fn an_agent_that_is_always_a_bit_late_keeps_its_share() {
             "{:?}",
             cluster.get("b").rates
         );
-        assert_eq!(rates("b").last(), Some(1000.0));
+        assert_eq!(rates("b").next_back(), Some(1000.0));
     }
 }
 

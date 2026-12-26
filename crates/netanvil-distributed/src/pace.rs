@@ -219,7 +219,7 @@ mod tests {
                 pace.judge(step / STEPS, started, end - start, is_saturated);
             }
             // The rate is told more often than reports are judged.
-            if part % STEPS_PER_TICK == 0 {
+            if part.is_multiple_of(STEPS_PER_TICK) {
                 let capacity = |limit| Capacity { workers: 1, limit };
                 let total = 2.0 * test.scale * (test.share)(time);
                 let shares = allocate(total, &[capacity(None), capacity(pace.limit())]);

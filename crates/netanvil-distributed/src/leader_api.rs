@@ -336,7 +336,7 @@ struct ShownTest {
 #[serde(untagged)]
 enum ShownConfig {
     All(Box<TestConfig>),
-    WithoutContent(WithoutContent),
+    WithoutContent(Box<WithoutContent>),
 }
 
 fn shown_test(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<ShownTest, Refused> {
@@ -352,7 +352,7 @@ fn shown_test(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Sh
 
     let config = state.queue.get_entry(id).map(|entry| match sees_all {
         true => ShownConfig::All(entry.config.into()),
-        false => ShownConfig::WithoutContent(WithoutContent(entry.config)),
+        false => ShownConfig::WithoutContent(WithoutContent(entry.config).into()),
     });
     Ok(ShownTest {
         info,

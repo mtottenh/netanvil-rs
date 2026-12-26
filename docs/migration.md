@@ -415,7 +415,8 @@ thing. Now a field has the name of its option everywhere, and durations are text
 - The old format is refused. The error shows the same test in the new one, without what
   may be secret, and `--rate-config` does so too. Where the default has changed, it has
   the old one: `"timeout": "30s"`, which is shorter for UDP and DNS now, and
-  `"on_missing": "Ignore"`. A test that still has `[fill in]` or `[hidden]` in the place of
+  `"on_missing": "Ignore"`. A test with more than 1 MiB or 5,000 values is only refused.
+  One that still has `[fill in]` or `[hidden]` in the place of
   a value is refused.
 - For an agent, all fields but `targets`, `duration` and `rate` can now be left out.
 - `config` in the answer to `GET /tests/{id}` has the new names as well, and durations
@@ -460,6 +461,18 @@ Apart from the names:
 - Leader and agents have to be of the same release. A leader refuses agents with another
   version of the cluster protocol: among other things, they would measure the service
   time differently.
+- A test can still have up to 64 MiB, but no more than 2,000,000 values. This concerns
+  a plugin above 2 MB as an array of numbers: write it as base64 text.
+- A test for agents can have at most 500,000 targets.
+- Up to 1,000 tests of one person can wait, with 128 MiB together. `POST /tests` answers
+  429 if there are more, and 503 if others are just submitting several large ones. Such
+  a test can be submitted again later. Those that are waiting during the upgrade stay. See
+  [the limits](architecture.md#limits-for-large-tests).
+- A program that submits tests, however small, should send their `Content-Length`. The
+  service cannot know how large a body with `Transfer-Encoding: chunked` will be, so it
+  counts as a large one: one person can only submit one at a time, and may have to wait
+  for others.
+- The ID of a test ends with 8 random characters instead of 4.
 
 #### Gains of a setpoint
 
@@ -506,6 +519,7 @@ they accept and refuse, see [Control API](architecture.md#control-api).
 | `DELETE /tests/{id}` when the load has ended by itself | The test was cancelled, although nothing was missing | No effect, the `action` is `waiting`. A second one cancels the test. The same goes for Ctrl-C and `kill` with `leader` |
 | A second `DELETE /tests/{id}` | No effect | Ends the wait for the last requests. Agents that do not confirm it within 4 seconds count as lost |
 | A method that a path does not have | 405 without a body | 405 with the reason as JSON |
+| A body above 64 KiB, except that of a test and of `PUT /targets` | Accepted up to 64 MiB | 413 |
 
 A script that waits for the end of a test with `GET /status` should go on waiting
 while the state is `starting`, `running` or `draining`, and not wait for `completed`:
@@ -569,6 +583,11 @@ These no longer compile:
 - `Protocol::from_target` returns an error for an unknown scheme instead of `Http`, and
   `Protocol::default_request_timeout()` is now `facts().default_request_timeout`.
   `SharedState::protocol()` is `None` until the test is known.
+- Routes of a service that is made with `netanvil-serve` accept bodies of up to 64 KiB.
+  `Routes::add_large` instead of `Routes::add` allows 64 MiB. `JsonBody::read` has a third
+  argument, a closure that gets the value, and the second one is an `Explain`. The
+  closure runs on another thread if the body is large, so everything that takes long with
+  it belongs there.
 - `netanvil_core::TestResult` cannot be serialized any more, and `netanvil_core::Report`
   is gone. `netanvil_api::document` makes a `netanvil_proto::ResultDocument` of a result,
   which has also replaced `StoredTestResult` of `netanvil-distributed`. `MetricsView` is

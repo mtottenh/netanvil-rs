@@ -1419,7 +1419,9 @@ second and a client that needs the time *t* to prove who it is, that client gets
 through with a probability of about e^(-r·t/n). A TLS handshake takes several round
 trips. With 4096 places and *t* = 100 ms, that is 98% at 1000 connections per second,
 30% at 50,000. A client behind the same address as the attacker has only a quarter of
-the places. Connections that are already proven stay open.
+the places. Connections that are already proven stay open. There is no limit for loopback
+addresses, so everybody who comes through a proxy or a tunnel on the same machine shares all
+places with everybody else there. Such a proxy needs a limit for each of its own clients.
 
 With one certificate, somebody keeps at most 32 connections when others need a place.
 A client that has proven who it is and finds none, or none for its address, takes that

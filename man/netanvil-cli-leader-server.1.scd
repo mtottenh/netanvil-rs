@@ -181,6 +181,10 @@ TLS itself, the API only sees the certificate of the proxy, so all its users can
 the same. Nobody can log in through such a proxy, as what the SSH key signs belongs to
 one connection.
 
+If a proxy or a tunnel runs on this machine, everybody who comes through it has a loopback
+address, for which the daemon has no limit. So let the proxy limit how many connections one
+address can have and open. Otherwise a single stranger can keep all others from logging in.
+
 # AUDIT LOG
 
 The daemon writes down who changes something. For each change, one line of JSON is
@@ -214,9 +218,10 @@ signal has a line, and all further refusals share one. Refused logins from one n
 always count as the same, as everybody can send one. The lines that still wait for the end
 of a minute are written when the daemon is stopped, and are lost if it is killed.
 
-The file grows with each change. It can be moved away at any time: the daemon then
-begins a new one. In addition, *GET /tests/{id}* says who has submitted and stopped a
-test, and shows the first 100 changes, at most 20 of them signals.
+The file grows with each change and with each login. A user can log in as often as he or
+she wants, because many jobs can share one entry in the list. The file can be moved away at
+any time: the daemon then begins a new one. In addition, *GET /tests/{id}* says who has
+submitted and stopped a test, and shows the first 100 changes, at most 20 of them signals.
 
 # METRICS OPTIONS
 

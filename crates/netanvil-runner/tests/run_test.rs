@@ -1408,6 +1408,27 @@ fn the_http_error_threshold_does_not_apply_to_other_protocols() {
     rejects(config(3), "error_threshold is only supported for HTTP");
 }
 
+/// Such as those of signals.
+#[test]
+fn commands_that_can_only_stop_a_test_do_not_raise_the_in_flight_limit() {
+    let _alone = alone();
+    let (_only_stop, stop) = flume::unbounded();
+    let (_all, all) = flume::unbounded();
+    for (hooks, expected) in [
+        // 50 per second, for at most 30 seconds each.
+        (Hooks::new().stop_commands(stop), 1500),
+        (Hooks::new().commands(all), 4096),
+    ] {
+        let config = TestConfig {
+            rate: RateConfig::Static { rps: 50.0 },
+            timeout: Some(Duration::from_secs(30)),
+            ..config(&[format!("http://{}/", recording::http().addr)], None)
+        };
+        let result = run(config, hooks).unwrap();
+        assert_eq!(result.saturation.in_flight_capacity, expected);
+    }
+}
+
 /// What the kernel says before a test and what it says afterwards.
 #[test]
 fn a_result_tells_which_limits_of_the_machine_mattered() {

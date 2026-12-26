@@ -27,6 +27,23 @@ pub struct ControllerInfo {
     pub params: serde_json::Value,
 }
 
+/// A number that a rate controller exports for Prometheus.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ControllerMetric {
+    /// That of a counter ends with `_total`. All others are gauges.
+    pub name: &'static str,
+    /// What it means, in a sentence.
+    pub help: &'static str,
+    pub value: f64,
+}
+
+impl ControllerMetric {
+    /// Whether it only goes up, so that it still says something after the test.
+    pub fn is_counter(&self) -> bool {
+        self.name.ends_with("_total")
+    }
+}
+
 /// Full controller state returned by GET /tests/{id}/controller.
 /// Wraps `ControllerInfo` with hold state from the coordinator.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use common::{http_test, run_test};
 use netanvil_clock::sim::Sim;
 use netanvil_clock::{owned, thread};
-use netanvil_core::{Report, WorkerCommand};
+use netanvil_core::WorkerCommand;
 use netanvil_topology::{affinity, set_affinity, CpuSet, Thread};
 use netanvil_types::{
     ClientSignal, ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HoldCommand,
@@ -1078,9 +1078,6 @@ fn the_result_says_what_is_missing_in_the_event_log() {
         .run()
         .unwrap();
     assert_eq!((result.total_requests, result.event_log_drops), (100, 100));
-    assert!(Report::new(&result)
-        .to_string()
-        .contains("100 requests are missing"));
     assert_eq!(sim.elapsed(), START_LEAD + secs(2) + WORKER_EXIT);
 }
 

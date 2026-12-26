@@ -64,8 +64,8 @@ fn state(sim: &Loop, name: &str) -> Option<f64> {
     sim.controller
         .controller_state()
         .iter()
-        .find(|(key, _)| *key == name)
-        .map(|(_, value)| *value)
+        .find(|metric| metric.name == name)
+        .map(|metric| metric.value)
 }
 
 fn constraint_state(sim: &Loop, name: &str) -> Option<f64> {
@@ -196,7 +196,7 @@ fn a_jump_that_smoothing_hides_at_first_is_answered_with_a_hard_cut_soon() {
         with_load(rate, dt, if t < 10.0 { 98.0 } else { 1000.0 })
     });
     // One cut may take several windows.
-    assert_eq!(state(&sim, "netanvil_arbiter_backoff_count"), Some(2.0));
+    assert_eq!(state(&sim, "netanvil_arbiter_backoffs_total"), Some(2.0));
     assert!(sim.rate() < 500.0, "{run:?}");
 }
 
@@ -224,7 +224,7 @@ fn the_same_event_does_not_lead_to_a_third_cut() {
         let window = (t / 3.0) as usize;
         with_load(rate, dt, loads[window.min(loads.len() - 1)])
     });
-    let backoffs = state(&sim, "netanvil_arbiter_backoff_count");
+    let backoffs = state(&sim, "netanvil_arbiter_backoffs_total");
     assert_eq!(backoffs, Some(2.0));
 }
 
@@ -237,7 +237,7 @@ fn a_hard_cut_is_for_all_of_the_trouble_even_if_smoothing_hides_a_part() {
     sim.run(45.0, |t, rate, dt| {
         with_load(rate, dt, if t < 27.0 { 98.0 } else { 1000.0 })
     });
-    let backoffs = state(&sim, "netanvil_arbiter_backoff_count");
+    let backoffs = state(&sim, "netanvil_arbiter_backoffs_total");
     assert_eq!(backoffs, Some(1.0));
 }
 
@@ -312,7 +312,10 @@ fn a_floor_that_does_not_hold_is_given_up_for_good() {
     let extra = json!({ "cooldown": { "feedback_delay": secs(9.0) } });
     let mut sim = controller(load_limit(json!({})), 1000.0, extra, 3.0);
     sim.run(60.0, |_, rate, dt| with_load(rate, dt, 97.0));
-    assert_eq!(state(&sim, "netanvil_arbiter_floor"), Some(800.0));
+    assert_eq!(
+        state(&sim, "netanvil_arbiter_floor_requests_per_second"),
+        Some(800.0)
+    );
     let run = sim.run(60.0, |_, rate, dt| with_load(rate, dt, 130.0));
     // 0.9 * 0.9 is just above the floor; the third cut stops at it.
     let levels: Vec<f64> = run
@@ -328,7 +331,10 @@ fn a_floor_that_does_not_hold_is_given_up_for_good() {
         levels,
         [1000.0, 900.0, 810.0, 800.0, 720.0, 648.0, 583.0, 525.0]
     );
-    assert_eq!(state(&sim, "netanvil_arbiter_floor"), None);
+    assert_eq!(
+        state(&sim, "netanvil_arbiter_floor_requests_per_second"),
+        None
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -382,7 +388,7 @@ fn the_rate_that_caused_a_failure_is_remembered() {
         with_load(rate, dt, if t < 30.0 { 10.0 } else { 130.0 })
     });
     let culprit = run[run.len() - 3].1;
-    let failure = state(&sim, "netanvil_arbiter_failure_rate").unwrap();
+    let failure = state(&sim, "netanvil_arbiter_failure_rate_requests_per_second").unwrap();
     assert_eq!(failure, culprit);
     assert_between("growth since", run[run.len() - 1].1 / failure, 1.2, 1.22);
 }
@@ -397,7 +403,10 @@ fn set_max_rps_raises_the_ceiling() {
     sim.controller
         .apply_update("set_max_rps", &json!({ "max_rps": 1500.0 }))
         .unwrap();
-    assert_eq!(state(&sim, "netanvil_arbiter_ceiling"), Some(1500.0));
+    assert_eq!(
+        state(&sim, "netanvil_arbiter_ceiling_requests_per_second"),
+        Some(1500.0)
+    );
     sim.run(60.0, calm);
     assert_eq!(sim.rate(), 1500.0);
 }
@@ -640,7 +649,7 @@ fn an_unfinished_descent_ends_with_a_hold() {
 
 #[test]
 fn a_hold_does_not_prove_a_rate_or_blame_an_earlier_one() {
-    let floor = "netanvil_arbiter_floor";
+    let floor = "netanvil_arbiter_floor_requests_per_second";
     let mut sim = controller(load_limit(json!({})), 1000.0, json!({}), 3.0);
     sim.run(9.0, |_, rate, dt| with_load(rate, dt, 97.0));
     assert_eq!(state(&sim, floor), None);
@@ -655,7 +664,10 @@ fn a_hold_does_not_prove_a_rate_or_blame_an_earlier_one() {
     sim.run(30.0, |_, rate, dt| with_load(rate, dt, 97.0));
     sim.controller.resume_from(300.0);
     sim.run(3.0, |_, rate, dt| with_load(rate, dt, 130.0));
-    assert_eq!(state(&sim, "netanvil_arbiter_failure_rate"), Some(300.0));
+    assert_eq!(
+        state(&sim, "netanvil_arbiter_failure_rate_requests_per_second"),
+        Some(300.0)
+    );
 }
 
 #[test]

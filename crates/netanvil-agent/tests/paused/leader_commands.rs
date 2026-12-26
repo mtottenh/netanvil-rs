@@ -159,7 +159,7 @@ impl Agent {
         let samples = text.lines().filter(|line| !line.starts_with('#'));
         samples
             .map(|line| line.rsplit_once(' ').unwrap())
-            .filter(|(name, _)| name.contains("_total") || name.contains("_latency_nanoseconds"))
+            .filter(|(name, _)| name.contains("_total") || name.contains("latency_seconds_"))
             .map(|(name, value)| (name.to_owned(), value.parse().unwrap()))
             .collect()
     }
@@ -226,7 +226,7 @@ fn no_more_requests_are_sent_than_the_leader_allows() {
     assert_eq!(command("rate", 2, 35), None);
     agent.sleep(ms(3000));
     let result = agent.result("t").result.unwrap();
-    assert_eq!(result.counts.requests, 35);
+    assert_eq!(result.tally.counts.requests, 35);
     assert_eq!(agent.sent(), 35);
 }
 
@@ -267,8 +267,8 @@ fn a_test_goes_through_its_phases() {
     assert_eq!(outcome.error, None);
     let result = outcome.result.unwrap();
     // Exact, although the last window was reported before the end.
-    assert_eq!((result.counts.requests, agent.sent()), (150, 150));
-    assert_eq!(result.histograms.response_time.len(), 150);
+    assert_eq!((result.tally.counts.requests, agent.sent()), (150, 150));
+    assert_eq!(result.tally.histograms.response_time.len(), 150);
     assert!(agent.is_idle());
 }
 
@@ -319,20 +319,23 @@ fn counters_only_go_up_and_agree_with_the_result() {
         assert!(found.next().is_none(), "several {name}");
         *value as u64
     };
-    let counts = &result.counts;
+    let counts = &result.tally.counts;
     assert_eq!(result.saturation.backpressure_drops, 22_500);
     assert_eq!((counts.requests, counts.timeouts), (205, 102));
     assert_eq!(counts.in_flight_drops, 2307);
     for (name, expected) in [
         (
-            "backpressure_drops_total",
+            "netanvil_backpressure_drops_total",
             result.saturation.backpressure_drops,
         ),
-        ("requests_total", counts.requests),
+        ("netanvil_requests_total", counts.requests),
         ("\"timed_out\"", counts.timeouts),
-        ("bytes_sent_total", counts.bytes_sent),
-        ("bytes_received_total", counts.bytes_received),
-        ("nanoseconds_count", result.histograms.response_time.len()),
+        ("sent_bytes_total", counts.bytes_sent),
+        ("received_bytes_total", counts.bytes_received),
+        (
+            "latency_seconds_count",
+            result.tally.histograms.response_time.len(),
+        ),
     ] {
         assert_eq!(total(name), expected, "{name}");
     }
@@ -382,7 +385,7 @@ fn commands_for_another_test_are_refused() {
     agent.sleep(ms(50));
     let outcome = agent.result("t");
     assert_eq!(outcome.error, None);
-    assert_eq!(outcome.result.unwrap().counts.requests, 15);
+    assert_eq!(outcome.result.unwrap().tally.counts.requests, 15);
     assert_eq!(agent.about("stop", "t"), None);
     assert_eq!(
         agent.prepare("t", LONG, &test),
@@ -435,7 +438,7 @@ fn late_rate_commands_are_refused() {
     assert!(outcome.error.unwrap().contains("own API"));
     // One every 30th of a second for 2.5 s, the first one at the start. The
     // next one would be due when the test is stopped.
-    assert_eq!(outcome.result.unwrap().counts.requests, 75);
+    assert_eq!(outcome.result.unwrap().tally.counts.requests, 75);
 }
 
 #[test]
@@ -461,7 +464,7 @@ fn a_test_ends_when_its_leader_is_gone() {
     let outcome = agent.result("running");
     let error = outcome.error.unwrap();
     assert!(error.contains("no contact with the leader"), "{error}");
-    assert_eq!(outcome.result.unwrap().counts.requests, 80);
+    assert_eq!(outcome.result.unwrap().tally.counts.requests, 80);
     assert_eq!(agent.sent(), 80);
 
     assert_eq!(agent.prepare("ready", lease, &test), None);
@@ -506,7 +509,10 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
     still_waits();
     agent.stop_by_hand();
     assert!(agent.is_idle());
-    assert_eq!(agent.result("t").result.unwrap().abandoned_requests, 10);
+    assert_eq!(
+        agent.result("t").result.unwrap().tally.abandoned_requests,
+        Some(10)
+    );
 
     // The leader can ask for it, and whether that arrives twice does not matter.
     assert_eq!(agent.prepare("now", LONG, &test), None);
@@ -523,7 +529,7 @@ fn a_second_stop_frees_an_agent_at_once_but_not_that_of_a_leader() {
     }
     let outcome = agent.result("now");
     assert_eq!(outcome.error, None);
-    assert_eq!(outcome.result.unwrap().abandoned_requests, 10);
+    assert_eq!(outcome.result.unwrap().tally.abandoned_requests, Some(10));
 
     // One that was started by hand.
     let (status, body) = agent.send("POST", "/test/start", &test);
@@ -591,7 +597,10 @@ fn whoever_waits_for_the_end_finds_the_result() {
     assert_eq!(agent.phase("t"), TestPhase::Draining);
     // The agent is free for the next one.
     agent.stop_by_hand();
-    assert_eq!(agent.result("t").result.unwrap().abandoned_requests, 1);
+    assert_eq!(
+        agent.result("t").result.unwrap().tally.abandoned_requests,
+        Some(1)
+    );
 }
 
 /// Whoever sends it cannot know whether the test has ended yet.
@@ -613,8 +622,8 @@ fn a_stop_just_after_the_end_does_not_change_the_result() {
     let outcome = agent.result("t");
     assert_eq!(outcome.error, None);
     let result = outcome.result.unwrap();
-    assert_eq!(result.abandoned_requests, 0);
-    assert_eq!((result.counts.requests, agent.sent()), (20, 20));
+    assert_eq!(result.tally.abandoned_requests, Some(0));
+    assert_eq!((result.tally.counts.requests, agent.sent()), (20, 20));
 }
 
 fn refuses_changes(agent: &Agent, why: &str) {
@@ -727,7 +736,7 @@ fn requests_of_a_leader_that_receives_nothing_do_not_renew_the_lease() {
     assert_eq!(agent.sent(), 75, "load after the lease");
     let outcome = agent.result("t");
     assert!(outcome.error.unwrap().contains("no contact"));
-    assert_eq!(outcome.result.unwrap().counts.requests, 75);
+    assert_eq!(outcome.result.unwrap().tally.counts.requests, 75);
 }
 
 #[test]
@@ -762,8 +771,8 @@ fn a_test_that_only_waits_for_answers_needs_no_leader() {
     let outcome = agent.result("t");
     assert_eq!(outcome.error, None);
     let result = outcome.result.unwrap();
-    assert_eq!(result.abandoned_requests, 5);
-    assert_eq!(result.counts.in_flight_drops, 145);
+    assert_eq!(result.tally.abandoned_requests, Some(5));
+    assert_eq!(result.tally.counts.in_flight_drops, 145);
 }
 
 #[test]

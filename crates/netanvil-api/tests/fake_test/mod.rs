@@ -16,7 +16,7 @@ use std::time::Duration;
 use netanvil_api::{SharedState, TestSide};
 use netanvil_core::{ProgressUpdate, WorkerCommand};
 use netanvil_types::target::TargetChanges;
-use netanvil_types::{Counts, HoldCommand, RateConfig, TestConfig};
+use netanvil_types::{Counts, HoldCommand, MetricsSummary, RateConfig, TestConfig};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, timeout_at, Instant};
 
@@ -176,12 +176,17 @@ async fn play(
                 requests: sent.round() as u64,
                 ..Default::default()
             },
-            window: Default::default(),
-            latency_buckets: Vec::new(),
-            latency_sum_ns: 0.0,
+            // The rate that a status shows is that of the window.
+            window: MetricsSummary {
+                request_rate: current_rps,
+                ..Default::default()
+            },
+            latencies: Default::default(),
+            first_errors: Default::default(),
             backpressure_drops: 0,
             saturation: Default::default(),
             packets: Default::default(),
+            controller_state: Vec::new(),
         });
     }
     on_drain();

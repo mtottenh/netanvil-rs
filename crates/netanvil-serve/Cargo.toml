@@ -30,6 +30,8 @@ x509-parser = "0.16"
 [dev-dependencies]
 # The clients whose connection is in memory, as with the feature `testing`.
 hyper = { workspace = true, features = ["client"] }
+base64 = "0.22"
 rcgen = "0.13"
+ring = "0.17"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }

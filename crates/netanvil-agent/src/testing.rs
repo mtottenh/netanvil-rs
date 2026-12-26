@@ -17,9 +17,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use netanvil_core::progress::{latency_buckets, latency_sum_ns};
 use netanvil_core::{AggregateMetrics, ProgressUpdate, SendPermit, TestResult, WorkerCommand};
-use netanvil_metrics::HdrMetricsCollector;
+use netanvil_metrics::{HdrMetricsCollector, LatencyBuckets};
 use netanvil_runner::HookParts;
 use netanvil_types::target::TargetChanges;
 use netanvil_types::{
@@ -399,6 +398,9 @@ impl Test {
             send_permit,
             mut on_window,
             on_drain,
+            // The agent gives its tests all commands, and no recorder of events.
+            only_stops: _,
+            event_recorder: _,
         } = hooks;
         let mut rate = Rate {
             configured: match self.config.rate {
@@ -481,11 +483,15 @@ impl Test {
                             target_rps: rate.now(),
                             counts: model.total.counts(),
                             window: window.to_summary(),
-                            latency_buckets: latency_buckets(model.total.histogram()),
-                            latency_sum_ns: latency_sum_ns(model.total.histogram()),
+                            latencies: LatencyBuckets::of(model.total.histogram()),
+                            first_errors: model.total.first_errors().at(|at| {
+                                at.saturating_duration_since(start).as_secs_f64()
+                            }),
                             backpressure_drops: model.backpressure_drops,
                             saturation,
                             packets: model.total.packet_counters(),
+                            // A test of the fake has no controller.
+                            controller_state: Vec::new(),
                         });
                     }
                     next_tick += interval;

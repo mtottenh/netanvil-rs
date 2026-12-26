@@ -41,7 +41,6 @@ use netanvil_types::{Placement, Result, TestConfig};
 
 pub use machine::{is_out_of_files, Machine};
 pub use plugin::allow_js_plugins;
-pub use preflight::MORE_FILES;
 pub use prepare::{prepare, prepare_on, PreparedTest};
 
 /// Optional connections between a running test and its caller.
@@ -140,15 +139,30 @@ impl Hooks {
     /// What was connected, for something that stands in for a running test and
     /// has to serve the same connections, as the stand-in of a test does.
     pub fn into_parts(self) -> HookParts {
+        // All of them by name, so that a new hook cannot be forgotten here.
+        let Hooks {
+            on_progress,
+            commands,
+            only_stops,
+            pushed_signals,
+            ready,
+            start_gate,
+            send_permit,
+            on_window,
+            on_drain,
+            event_recorder,
+        } = self;
         HookParts {
-            on_progress: self.on_progress,
-            commands: self.commands,
-            pushed_signals: self.pushed_signals,
-            ready: self.ready,
-            start_gate: self.start_gate,
-            send_permit: self.send_permit,
-            on_window: self.on_window,
-            on_drain: self.on_drain,
+            on_progress,
+            commands,
+            only_stops,
+            pushed_signals,
+            ready,
+            start_gate,
+            send_permit,
+            on_window,
+            on_drain,
+            event_recorder,
         }
     }
 }
@@ -160,6 +174,8 @@ pub struct HookParts {
     pub on_progress: Option<netanvil_core::ProgressCallback>,
     /// See [`Hooks::commands`].
     pub commands: Option<flume::Receiver<WorkerCommand>>,
+    /// Whether `commands` can only stop the test, see [`Hooks::stop_commands`].
+    pub only_stops: bool,
     /// See [`Hooks::pushed_signals`].
     pub pushed_signals: Option<netanvil_core::SignalSourceFn>,
     /// See [`Hooks::ready`].
@@ -172,6 +188,8 @@ pub struct HookParts {
     pub on_window: Option<netanvil_core::WindowCallback>,
     /// See [`Hooks::on_drain`].
     pub on_drain: Option<Box<dyn FnOnce()>>,
+    /// See [`Hooks::event_recorder`].
+    pub event_recorder: Option<EventRecorderFactory>,
 }
 
 /// Prepare and run a test, blocking until it completes.

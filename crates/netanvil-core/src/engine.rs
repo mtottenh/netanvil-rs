@@ -486,6 +486,10 @@ impl Plan {
             config
                 .max_in_flight
                 .resolve(rate_ceiling, config.request_timeout(), num_workers);
+        match in_flight_limit {
+            Some(limit) => tracing::debug!(limit, "limit of requests in flight per worker"),
+            None => tracing::debug!("no limit of requests in flight"),
+        }
 
         Ok(Self {
             cpus,

@@ -480,7 +480,9 @@ as most of them were in the queue, unless the server was silent until the end. T
 report shows how long requests waited, and the usual and the mean service time: the
 usual one is the lowest median of any 100 successive requests or more, so it does not
 change when a server stays slow. A mean that is much higher is a reason to look at
-the server.
+the server. With a leader, both are the means of what its agents say, weighted by their
+successful requests: with the lowest of all, an agent that is far from the server would
+make the server look as if it had been slower at times.
 
 If a few workers drop much more of their requests than the others (more than 1%,
 at least 30 requests, and more than twice as large a part as the median worker), `workers_behind` says how many, and `worst_workers` names up to three
@@ -977,6 +979,14 @@ Method and path come from there, so a handler without `#[utoipa::path]` cannot b
 `GET /docs` of every service is made from the routes that it has, with the permission that
 each of them needs. A test looks for each route in the manual pages.
 
+What a test has measured is written in one form, `netanvil-proto` says which:
+`ResultDocument` for a result, `LiveView` for a running test, and `prometheus::write` for
+Prometheus. The engine has types of its own (`TestResult`, `ProgressUpdate`), which
+cannot be serialized. `netanvil-api` converts them, for `test` and for an agent. A leader
+adds up the `Tally` of each agent, so that its result comes about in the same way as that
+of a single machine. A file with all fields (`form.json`) shows every change of a name in
+the diff. A leader also reads results of older releases (`result_store/format1.rs`).
+
 The endpoints for a running test are written once, in `netanvil_api::control`. Each
 server of a single test only says which one they are about (`trait Controls`), so they
 behave the same at a local test and at an agent:
@@ -1071,7 +1081,7 @@ permission that a client needs for it:
 
 | Permission | For | Who has it |
 |------------|-----|------------|
-| `ReadMetrics` | `GET /metrics`, `/metrics/prometheus` and `/health` of every service | `operator`, `submitter`, `viewer`, `metrics` |
+| `ReadMetrics` | `GET /metrics`, `/metrics/prometheus` and `/health` of every service. The messages of failed requests are only shown to those who may change the test, as a target or a plugin has written them | `operator`, `submitter`, `viewer`, `metrics` |
 | `ReadTests` | Everything else that can be read in the API of a leader or a test | `operator`, `submitter`, `viewer` |
 | `PushSignal` | `PUT .../signal` there | `operator`, `signal` |
 | `SubmitTest` | `POST /tests` | `operator`, `submitter` |
@@ -1119,10 +1129,11 @@ target does not know whose test that is.
 how it has ended. What it sends is `[hidden]`: the values of headers, bodies, payloads
 and arguments, the code of a plugin, and what a URL asks for after a `?`. Its path is
 open, because it says what is tested, so no secret belongs there. A new option
-stays hidden until somebody adds it to the list of those that are open, in
-`OPEN` in `netanvil-types/src/hidden.rs`. The errors of a test with a plugin are hidden, too, because they
-can quote its code. For all others there is `plugin_sha256`, which only says whether two
-tests have the same one.
+stays hidden until somebody adds it to the list of those that are open, `OPEN` in
+`netanvil-types/src/hidden.rs`. The messages of failed requests are hidden, too, because
+they can quote what was sent, and so are all errors of a test with a plugin, which can
+quote its code. For all others there is `plugin_sha256`, which only says whether two tests
+have the same one.
 
 **Audit log.** `Audit` in `netanvil-serve` writes one line of JSON for each change, with
 the certificate of the client, and for clients that are refused. That happens in the
@@ -1390,8 +1401,8 @@ somewhere else has caused it. So these checks come first, on every service:
 The page at `/docs` loads its script from a CDN. It is sandboxed, so that the
 script is not of the same origin as the API and cannot use it with the certificate of
 whoever looks at the page. The version of the script is fixed, and the browser only runs
-it if it has the hash that the page names (`docs.html` in `netanvil-serve`). The page can
-neither load nor send anything else, so what it shows stays with its reader.
+it if it has the hash that the page names (`docs.html` in `netanvil-serve`). The page does
+not load or send anything else by itself.
 
 A proxy in front of a service has to pass on connections as they are. If it ends TLS,
 the service only sees its certificate, and all its users can do the same.
@@ -1864,7 +1875,8 @@ Everything else goes to stderr.
 
 ```text
 netanvil-types          Traits, data types, TestConfig parsing and validation.
-netanvil-proto          Leader/agent messages.
+netanvil-proto          Messages of leader, agents and API clients; the one form of
+                        results, live numbers and metrics for Prometheus.
 netanvil-sampling       Distribution sampling.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-topology       Cores and their kinds, last-level caches, NUMA domains and
@@ -1921,10 +1933,10 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `plugin-lua54` | `types`, `plugin`, `plugin-luajit` |
 | `test-servers` | `types`, `topology`, `clock` |
 | `runner` | `types`, `topology`, `core`, `net`, `events`, `http`, `tcp`, `udp`, `dns`, `redis`, `plugin`, `plugin-luajit`, `plugin-lua54`, `plugin-v8` |
-| `api` | `types`, `core`, `proto`, `serve` |
+| `api` | `types`, `metrics`, `core`, `proto`, `serve` |
 | `agent` | `types`, `metrics`, `core`, `proto`, `serve`, `api`, `runner` |
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
-| `cli` | `types`, `core`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |
+| `cli` | `types`, `core`, `proto`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |
 
 Async runtimes, channels and what the network needs are only for some crates. The
 last row has the libraries that need no such rule. One that is not here may be used

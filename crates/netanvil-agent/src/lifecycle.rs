@@ -14,6 +14,7 @@ use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
 use netanvil_proto::cluster::{random_id, LastUse, TestPhase, TestRef, MAX_LEADERS};
 use netanvil_runner::Machine;
 use netanvil_serve::{Caller, ServerTls, Service, Who};
+use netanvil_types::text::printable;
 use netanvil_types::{
     NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, PluginLimits, SubmissionPolicy,
     TestConfig,
@@ -762,7 +763,7 @@ impl Agent {
                 total_errors = r.total_errors,
                 "test completed"
             ),
-            Err(e) => tracing::error!("test failed: {e}"),
+            Err(e) => tracing::error!("test failed: {}", printable(&e.to_string())),
         }
         let (mut outcome, error) = match result {
             Ok(result) => (

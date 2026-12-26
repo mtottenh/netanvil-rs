@@ -14,6 +14,7 @@ testing = []
 [dependencies]
 netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
+netanvil-metrics = { workspace = true }
 netanvil-proto = { workspace = true }
 netanvil-serve = { workspace = true }
 axum = { workspace = true }
@@ -30,7 +31,6 @@ tracing = { workspace = true }
 netanvil-api = { workspace = true, features = ["testing"] }
 netanvil-certs = { workspace = true, features = ["testing"] }
 netanvil-http = { workspace = true }
-netanvil-metrics = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 axum = { workspace = true }

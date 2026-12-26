@@ -875,16 +875,15 @@ fn a_plugin_sees_new_targets_the_way_the_user_wrote_them() {
     assert_eq!(second.distinct(), [named(&second)]);
 }
 
-#[test]
-fn pushed_signals_reach_the_rate_controller() {
-    let agent = Agent::start();
-    let server = recording::http();
+/// A test whose rate goes by a signal that somebody has to send, and that is missed after
+/// so many ticks of 3 seconds.
+fn by_load(server: &Recording, stale_after_ticks: u32) -> TestConfig {
     let load = SetpointConstraintConfig {
         id: "load".into(),
         metric: MetricRef::External(ExternalMetricRef {
             name: "load".into(),
             direction: Default::default(),
-            stale_after_ticks: 3,
+            stale_after_ticks,
             on_missing: Default::default(),
         }),
         smoother: None,
@@ -895,7 +894,7 @@ fn pushed_signals_reach_the_rate_controller() {
             kd_s: 0.1,
         },
     };
-    let test = TestConfig {
+    TestConfig {
         duration: Duration::from_secs(300),
         rate: RateConfig::Adaptive {
             bounds: BoundsConfig {
@@ -914,8 +913,15 @@ fn pushed_signals_reach_the_rate_controller() {
             }),
             rate_change_limits: None,
         },
-        ..config("http", &server, ProtocolConfig::default())
-    };
+        ..config("http", server, ProtocolConfig::default())
+    }
+}
+
+#[test]
+fn pushed_signals_reach_the_rate_controller() {
+    let agent = Agent::start();
+    let server = recording::http();
+    let test = by_load(&server, 3);
     assert_eq!(agent.start_test(&test).0, 200);
     // The load is far above its setpoint, so the rate has to come down.
     let overload = json!({"name": "load", "value": 1000.0});
@@ -925,7 +931,25 @@ fn pushed_signals_reach_the_rate_controller() {
         rps > 0.0 && rps < 50.0
     });
     assert_eq!(agent.send("POST", "/stop", &json!({})).0, 200);
-    agent.finish();
+    let result = agent.finish();
+    assert!(result["notes"].is_null(), "{result}");
+}
+
+/// Where there is no verdict that could say so.
+#[test]
+fn the_result_says_that_a_signal_was_missing() {
+    let agent = Agent::start();
+    let server = recording::http();
+    let test = TestConfig {
+        duration: Duration::from_secs(6),
+        ..by_load(&server, 1)
+    };
+    assert_eq!(agent.start_test(&test).0, 200);
+    let result = agent.finish();
+    let notes = result["notes"].as_array().expect("there are notes");
+    assert_eq!(notes.len(), 1, "{result}");
+    let note = notes[0].as_str().unwrap();
+    assert!(note.contains("'load' was never received"), "{note}");
 }
 
 /// An option that only the CLI used to act on.

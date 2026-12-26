@@ -460,6 +460,16 @@ mod tests {
         assert!(!report(&with(Counts::default(), 0)).contains("not included"));
     }
 
+    #[test]
+    fn a_note_about_the_rate_is_said_once() {
+        let mut result = with(Counts::default(), 0);
+        result.rate_warnings = vec!["the signal was missing".into()];
+        assert_eq!(document(&result, None, None).notes, result.rate_warnings);
+        let judged = document(&result, None, Some(result.judge(&[])));
+        assert!(judged.notes.is_empty(), "{:?}", judged.notes);
+        assert_eq!(judged.verdict.unwrap().notes, result.rate_warnings);
+    }
+
     fn saturated(signals: &[ServerSignal]) -> TestResult {
         TestResult {
             saturation: SaturationInfo {

@@ -15,12 +15,12 @@ use crate::Service;
 #[derive(Default)]
 pub(crate) struct Changes(Mutex<HashMap<Maker, Made>>);
 
-/// Whose changes are counted together. Those that end a test are counted for themselves, as
-/// they go on when the others are refused.
+/// Whose changes are counted together. Those that end something, a test or the hold of its
+/// rate, are counted for themselves, as they go on when the others are refused.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Maker {
     pub person: Person,
-    pub ends_tests: bool,
+    pub ends: bool,
 }
 
 #[derive(Default)]
@@ -83,7 +83,7 @@ mod tests {
     fn maker(name: &str) -> Maker {
         Maker {
             person: Person::Named(name.parse().unwrap()),
-            ends_tests: false,
+            ends: false,
         }
     }
 
@@ -111,7 +111,7 @@ mod tests {
         // Others have their own.
         assert_eq!(changes.begin(&maker("bob"), 2, at(115)), Ok(()));
         let ends = Maker {
-            ends_tests: true,
+            ends: true,
             ..ann.clone()
         };
         assert_eq!(changes.begin(&ends, 2, at(115)), Ok(()));

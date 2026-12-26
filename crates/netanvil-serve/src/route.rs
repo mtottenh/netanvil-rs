@@ -103,7 +103,6 @@ struct Added<S> {
     route: Route,
     handler: MethodRouter<S>,
     size: Size,
-    ends_tests: bool,
 }
 
 /// How large its bodies and answers can be.
@@ -119,6 +118,8 @@ pub struct Route {
     pub method: Method,
     pub path: String,
     pub permission: Permission,
+    /// See [`Routes::add_end`].
+    pub ends: bool,
 }
 
 const TOO_MANY_CHANGES: &str = "This client has made too many changes within a minute. \
@@ -165,8 +166,8 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         self.add_route(permission, route, Size::Large, false)
     }
 
-    /// The same as [`Self::add`] for a route that ends tests, and does nothing else. It works
-    /// for somebody who has made too many other changes.
+    /// The same as [`Self::add`] for a route that ends a test, or the hold of its rate, and does
+    /// nothing else. It works for somebody who has made too many other changes.
     pub fn add_end<H: Handler<T, S>, T: 'static>(
         self,
         permission: Permission,
@@ -180,7 +181,7 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         permission: Permission,
         route: Documented<H>,
         size: Size,
-        ends_tests: bool,
+        ends: bool,
     ) -> Self {
         let Documented {
             mut documentation,
@@ -208,7 +209,7 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         if size == Size::Large {
             refusals.push(("503", "Others are sending or receiving something large"));
         }
-        if is_change(permission) && !ends_tests {
+        if is_change(permission) && !ends {
             refusals.push(("429", TOO_MANY_CHANGES));
         }
         if !refusals.is_empty() {
@@ -228,8 +229,9 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
             method,
             path,
             permission,
+            ends,
         };
-        self.push(route, on(filter, handler), size, ends_tests)
+        self.push(route, on(filter, handler), size)
     }
 
     /// `GET /health`. It says that somebody answers, and no more.
@@ -259,17 +261,12 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
             method: Method::GET,
             path: DOCS.into(),
             permission,
+            ends: false,
         };
-        self.push(route, page, Size::Small, false)
+        self.push(route, page, Size::Small)
     }
 
-    fn push(
-        mut self,
-        route: Route,
-        handler: MethodRouter<S>,
-        size: Size,
-        ends_tests: bool,
-    ) -> Self {
+    fn push(mut self, route: Route, handler: MethodRouter<S>, size: Size) -> Self {
         let Route { method, path, .. } = &route;
         let mut routes = self.added.iter().map(|added| &added.route);
         let last = routes.clone().next_back();
@@ -285,7 +282,6 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
             route,
             handler,
             size,
-            ends_tests,
         });
         self
     }
@@ -312,7 +308,6 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
             route: added.route,
             handler: added.handler.with_state(state.clone()),
             size: added.size,
-            ends_tests: added.ends_tests,
         };
         Routes {
             added: self.added.into_iter().map(with_state).collect(),
@@ -371,12 +366,11 @@ impl Routes {
             route,
             handler,
             size,
-            ends_tests,
         } in self.added
         {
             let purpose = Purpose {
                 needed: route.permission,
-                ends_tests,
+                ends: route.ends,
             };
             let purpose = (guard.clone(), purpose);
             let mut handler = handler.route_layer(from_fn_with_state(purpose, require));

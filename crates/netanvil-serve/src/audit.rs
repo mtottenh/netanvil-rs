@@ -255,7 +255,7 @@ impl Inner {
         };
         let maker = Maker {
             person,
-            ends_tests: false,
+            ends: false,
         };
         let most = Service::MAX_LOGINS;
         let counted = self.logins.begin(&maker, most, Instant::now());

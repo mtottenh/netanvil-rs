@@ -83,7 +83,7 @@ pub(crate) struct Guard {
 #[derive(Clone, Copy)]
 pub(crate) struct Purpose {
     pub needed: Permission,
-    pub ends_tests: bool,
+    pub ends: bool,
 }
 
 impl Guard {
@@ -125,7 +125,7 @@ impl Guard {
         self.refuse(asked, Refused::new(StatusCode::FORBIDDEN, why))
     }
 
-    /// Count a change, or say why it cannot be made now. Whoever ends a test is never refused.
+    /// Count a change, or say why it cannot be made now. Whoever ends something is never refused.
     fn begin_change(&self, asked: &mut Asked, change: &Change) -> Result<(), Response> {
         let most = self.limits.changes;
         let Err(TooMany { wait, is_news }) = self.changes.begin(&change.maker, most, change.at)
@@ -135,9 +135,9 @@ impl Guard {
         let period = Service::CHANGES_PERIOD.as_secs();
         let who = asked.client.caller.as_ref().map(|caller| caller.who());
         let who = who.map_or("?".into(), |who| who.name.to_string());
-        if change.maker.ends_tests {
+        if change.maker.ends {
             if is_news {
-                tracing::warn!("{who} has ended tests more than {most} times in {period} seconds");
+                tracing::warn!("{who} has ended tests or held rates more than {most} times in {period} seconds");
             }
             asked.is_one_of_too_many = true;
             return Ok(());
@@ -175,11 +175,11 @@ struct Change {
 impl Change {
     /// Anything else is none.
     fn new(client: &Client, purpose: Purpose) -> Option<Self> {
-        let Purpose { needed, ends_tests } = purpose;
+        let Purpose { needed, ends } = purpose;
         let caller = client.caller.as_ref().ok().filter(|_| is_change(needed))?;
         let person = caller.who().person();
         Some(Self {
-            maker: Maker { person, ends_tests },
+            maker: Maker { person, ends },
             at: Instant::now(),
         })
     }

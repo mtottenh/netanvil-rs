@@ -1239,16 +1239,17 @@ written at once, and of those that follow the last one, at the end of the minute
 leader daemon ends. If the process is killed before that, this last one is lost. Within a
 minute, 100 different ones of one person are told apart, however many certificates he or she
 has. Beyond that, all signals share one line per minute, and so do all refusals, with their
-number in `left_out`. Reads, and requests
-that are not possible, are only in the log, at the level `debug`. So are those of a leader
-to an agent, which writes down instead whose test it prepares.
+number in `left_out`. Reads, and requests that are not possible, are only in the log, at the
+level `debug`. So are those of a leader to an agent, which writes down instead whose test it
+prepares.
 
 Nothing else is left out or put together, so there is a limit instead: one person can make
 600 changes within a minute. The next one is answered with 429, and `Retry-After` says when
 there is room again. A person is whoever has the same entry in the list of users, or, where
 there is no such list, the same name in the certificate, however many certificates they have.
-Ending a test is never refused. If somebody does so more than 600 times within a minute, the
-same request on the same test shares its lines as signals do.
+Whoever ends a test, or the hold of its rate, is never refused because of this. If somebody
+does so more than 600 times within a minute, the same request on the same test shares its
+lines as signals do.
 
 Logins have the same limit: one person can log in 600 times within a minute, and then gets 503
 until there is room again. So there is an upper limit for what one person can add to the file,
@@ -1259,7 +1260,7 @@ which is more than usual:
 |---|---|
 | Signals and refusals | 60 MB |
 | Changes other than signals | 350 MB |
-| Requests that end a test | 400 MB |
+| Requests that end a test, or the hold of its rate | 400 MB |
 | Logins | 350 MB |
 
 Somebody whose program may only send signals, and who has no SSH key for a login, cannot add
@@ -1710,7 +1711,7 @@ What is kept longer than a request has a limit of its own, whoever has sent it:
 | Constraints | 100 per test, with IDs of up to 256 bytes |
 | Signals from outside | Names of up to 256 bytes, and 100 different ones per test within 9 seconds. Then `PUT /signal` answers 429 |
 | Changes that a running test has not taken yet | 100 at an agent or a `test`, or 4 with new targets among them, and 1,000 at a leader daemon. Then they are refused with 429. A test can be ended in any case |
-| Changes of one person | 600 within a minute at a leader daemon or a `test`, because each has a line in the audit log. Then they are refused with 429. Signals, and requests that end a test, are not among them. Another 600 logins, then 503 |
+| Changes of one person | 600 within a minute at a leader daemon or a `test`, because each has a line in the audit log. Then they are refused with 429. Signals, and requests that end a test or the hold of its rate, are not among them. Another 600 logins, then 503 |
 | Test of an old release | Comes back in the current format without the rest of long lists, or not at all if it has more than 1 MiB or 5,000 values |
 | Report or result of an agent | 8 MiB and 100,000 values are read. Of these, the leader keeps what there can be in the test: tracked headers and signals by the names in the test, 256 KiB of header values, 100 warnings with 16 KiB, and lists without repetitions. For those who watch the test, 2,048 threads and 128 KiB of its log at a time. A warning in the result says what an agent has sent beyond that. A report with an impossible number, such as a negative time, is not used at all |
 | Tests that were cancelled twice while an agent could not be told | The IDs of the latest 100 |

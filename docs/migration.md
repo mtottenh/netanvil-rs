@@ -543,7 +543,7 @@ Apart from the names:
 - One person can make 600 changes within a minute, among them the tests that he or she
   submits, at a leader daemon and at the control API of a `test`. The next one is answered
   with 429, and `Retry-After` says when there is room again. Signals do not count, and a
-  test can always be ended.
+  test, or the hold of its rate, can always be ended.
 - One user can log in 600 times within a minute, and then gets 503.
 - The values of all tracked headers of a node can have 256 KiB together. Beyond that they
   are counted as other values, as they already are beyond 100 values of a header.

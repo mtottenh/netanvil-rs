@@ -218,14 +218,16 @@ end of the minute, so it can come after others with a later _time_. _left\_out_ 
 many there were in between. A signal with another name or for another test is not the
 same. If there are more than 100 different ones of one person within a minute, with however
 many certificates, all further signals share one line per minute, and so do all further
-refusals. So signals and refusals of one person add at most 60 MB a day. Refused logins from one network
-always count as the same, as everybody can send one. The lines that still wait for the end
-of a minute are written when the daemon is stopped, and are lost if it is killed.
+refusals. So signals and refusals of one person add at most 60 MB a day. Refused logins
+from one network always count as the same, as everybody can send one. The lines that still
+wait for the end of a minute are written when the daemon is stopped, and are lost if it is
+killed.
 
 Every other change has a line of its own, so one person can make 600 changes within a
 minute. The next one is answered with 429, and _Retry-After_ says in how many seconds there
-is room again. Signals have no such limit. A test can always be ended: only if somebody does
-so more than 600 times within a minute, repetitions share their lines, as with signals.
+is room again. Signals have no such limit. A test, or the hold of its rate, can always be
+ended: only if somebody does so more than 600 times within a minute, repetitions share
+their lines, as with signals.
 
 The file grows with each change and with each login. Many jobs can share one entry in the
 list, but it is only good for 600 logins within a minute. The file can be moved away at

@@ -124,7 +124,7 @@ pub fn routes<C: Controls>() -> Routes<C> {
         .add(signal, route!(put_signal::<C>))
         .add(change, route!(put_rate::<C>))
         .add(change, route!(put_hold::<C>))
-        .add(change, route!(delete_hold::<C>))
+        .add_end(change, route!(delete_hold::<C>))
         .add(change, route!(put_controller::<C>))
         .add_large(change, route!(put_targets::<C>))
         .add(change, route!(put_headers::<C>))
@@ -473,25 +473,24 @@ mod tests {
         }
     }
 
-    /// Whoever has made too many other changes can still end a test. All else is refused then.
+    /// Whoever has made too many other changes can still end a test and let go of its rate.
     #[test]
-    fn only_a_stop_works_after_too_many_changes() {
+    fn only_an_end_works_after_too_many_changes() {
         let routes = routes::<EndsSoon>();
         let documentation = serde_json::to_value(routes.documentation()).unwrap();
-        let changes = routes.list().into_iter().filter(|route| {
-            let is_signal = route.permission == Permission::PushSignal;
-            route.method.as_str() != "GET" && !is_signal
-        });
-        let has_no_limit = changes.filter(|route| {
+        let (ends, others): (Vec<_>, Vec<_>) = routes.list().into_iter().partition(|r| r.ends);
+        for route in others {
             let method = route.method.as_str().to_lowercase();
             let responses = &documentation["paths"][&route.path][&method]["responses"];
-            assert!(responses["200"].is_object(), "{method} {}", route.path);
-            responses["429"].is_null()
-        });
-        let paths: Vec<_> = has_no_limit
+            let is_signal = route.permission == Permission::PushSignal;
+            let is_change = method != "get" && !is_signal;
+            assert!(!is_change || responses["429"].is_object(), "{route:?}");
+        }
+        let ends: Vec<_> = ends
+            .iter()
             .map(|r| format!("{} {}", r.method, r.path))
             .collect();
-        assert_eq!(paths, ["POST /stop"]);
+        assert_eq!(ends, ["DELETE /hold", "POST /stop"]);
     }
 
     /// Nobody takes them here, as on a machine that has too much to do.

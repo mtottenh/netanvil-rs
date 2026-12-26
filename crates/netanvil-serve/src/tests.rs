@@ -2474,7 +2474,7 @@ fn a_request_that_nobody_has_identified_is_refused() {
     };
     let purpose = Purpose {
         needed: Permission::ReadMetrics,
-        ends_tests: false,
+        ends: false,
     };
     let needed = (Arc::new(guard), purpose);
     let router = Router::new()

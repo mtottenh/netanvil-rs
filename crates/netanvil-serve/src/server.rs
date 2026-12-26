@@ -67,7 +67,8 @@ impl Service {
     pub const MAX_LOGIN_BYTES: usize = 16 * 1024;
 
     /// How many changes one person can make within [`Self::CHANGES_PERIOD`]. Each has a line in
-    /// the audit log. Signals and whatever ends a test have no such limit.
+    /// the audit log. Signals, and whatever ends a test or the hold of its rate, have
+    /// no such limit.
     pub const MAX_CHANGES: usize = 600;
 
     pub const CHANGES_PERIOD: Duration = Duration::from_secs(60);

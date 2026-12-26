@@ -9,9 +9,9 @@ connections share?
 
 1. **Without privileges, with socket options.** `TCP_TX_DELAY` gives every connection a round trip
    of its own. The times agree with a really delayed link to about 1 ms, and the server's TCP
-   measures the round trip. The device needs the queue `fq`: one command of an administrator, once
-   per machine. A slow reader and `SO_MAX_PACING_RATE` give each connection its bandwidth. What is
-   missing is the queue of a slow link, so the server never sees loss.
+   measures the round trip. The device needs the queue `fq`: one command of an administrator,
+   after each start of the machine. A slow reader and `SO_MAX_PACING_RATE` give each connection
+   its bandwidth. What is missing is the queue of a slow link, so the server never sees loss.
 2. **With eBPF** (`CAP_BPF` and `CAP_NET_ADMIN`, or a set-up by root once). Two small programs keep
    a link for each socket: delay, bandwidth in both directions, a queue of its own, loss. The
    server's congestion control then saw the same windows, round trips and repeated packets as on a
@@ -134,7 +134,7 @@ static u64 leaves(u64 *free, u64 now, u32 len, u32 kbit, u32 queue_ms) {
   socket. Only sockets of the tool's cgroup are touched. A second option reads the drops.
 
 That is 108 lines of C. This is the same state machine as in section 6 of the design, so the model
-in the tool and the programs can share their rules and tests.
+in the tool and the programs can share their rules and tests (section 6 here shows how).
 
 | *Measured*: 3 MB down, 150 ms, 1.6 Mbit/s, queue 200 ms | Real link | eBPF link |
 |---|---|---|
@@ -147,10 +147,10 @@ in the tool and the programs can share their rules and tests.
 | 1 MB up, 150 ms, 750 kbit/s | 11.4 to 11.5 s | 10.9 s. A full queue shows to the client's TCP at once, not as a lost packet |
 | Loss of 1 %, 1 MB at 100 ms, 16 runs | 1.0 to 5.8 s, median 3.2; 7.2 repeated | 1.0 to 6.0 s, median 2.0; 6.8 repeated |
 
-The 7 misses of the eBPF link in the table of section 2: three on links with delay only, where a repeated
-request took one round trip less or more (the real link itself varied between one and three there),
-and four on slow links, the worst with a queue of only ten packets (100 KB over 400 kbit/s: 3.7 s
-against 2.3 s). Which packets such a queue drops is decided by microseconds.
+The 7 misses of the eBPF link in the table of section 2: three on links with delay only, where a
+repeated request took one round trip less or more (the real link itself varied between one and three
+there), and four on slow links, the worst with a queue of only ten packets (100 KB over 400 kbit/s:
+3.7 s against 2.3 s). Which packets such a queue drops is decided by microseconds.
 
 **Cost.** *Measured* on this container's own kernel (6.18, with the compiler for eBPF): 186 ns for
 each packet out and 274 ns for each packet in, counted by the kernel. The hook costs about 0.5 µs
@@ -160,10 +160,10 @@ on every `setsockopt` of the tool. The cost of `fq`, of the `ifb` device and of 
 ## 4. Traps, each found by measuring
 
 1. **Without `fq`, `TCP_TX_DELAY` does nothing, and says nothing.** With no queue, `fq_codel` or
-   `pfifo_fast`, a connection with 100 ms took 0.3 to 0.5 ms. `fq` is not the default of most
-   distributions, and devices in containers often have no queue at all. The tool has to check
-   before the test and name the command: read the device's queue, and compare the round trip of a
-   first connection (`TCP_INFO`) with the delay it asked for.
+   `pfifo_fast`, a connection with 100 ms took 0.3 to 0.5 ms. Many systems use `fq_codel` by default
+   (from memory, not checked), and the `veth` devices of containers have no queue at all. The tool
+   has to check before the test and name the command: read the device's queue, and compare the round
+   trip of a first connection (`TCP_INFO`) with the delay it asked for.
 2. **`fq` as it comes drops packets of a delayed connection.** A connection may have 100 packets
    waiting (`flow_limit`). The ACKs of a larger flight were dropped (up to 512 on a 3 MB download
    at 300 ms, which then took 3.18 s once, not 2.84 s), and a 1 MB upload took 22 % longer. With
@@ -201,8 +201,8 @@ on every `setsockopt` of the tool. The cost of `fq`, of the `ifb` device and of 
 2. **Fix the buffer of the slow reader** to rate × (round trip + queue), also for today's
    `--bandwidth`.
 3. **Build the eBPF link as an option of stage 4**, next to source addresses, which need
-   privileges too. A command sets it up once as root (programs, `ifb` device, `fq`); tests then
-   run without privileges. The tool never needs it to run.
+   privileges too. A helper with the two capabilities sets it up (programs, `ifb` device, `fq`)
+   and stays (section 6); tests then run without privileges. The tool never needs it to run.
 4. The link stays one state machine with one set of tests, in Rust for the model and in C for the
    programs.
 
@@ -214,14 +214,69 @@ only delays what the tool sends. Both are wrong for a single connection.
 - A. May a test with `rtt` ask for `fq` on the device (one command of root, once per start of the
   machine), and fall back to the model with a warning? Or should it refuse without `fq`, so that
   there is only one meaning of `rtt`?
-- B. Do you want the eBPF link at all? It brings a loader for eBPF into the tool
-  ([aya](https://github.com/aya-rs/aya), Rust only, MIT or Apache-2.0; or libbpf, which is C under
-  LGPL-2.1 or BSD-2-Clause) and a compiled program. All helpers that the programs call are open to
-  any licence (*from the source*), so the program can be MIT like NetAnvil. Building it needs
-  `clang`, or the compiled object is kept in the repository.
+- B. Do you want the eBPF link at all? It brings aya into the tool, a compiled program into the
+  repository, and nightly Rust into one job of CI (section 6). All helpers that the programs call
+  are open to any licence (*from the source*), so the program can be MIT like NetAnvil.
 - C. Is Linux 5.18 as the oldest kernel for the eBPF link, and 5.3 for the delay, acceptable?
 
-## 6. Not tested
+## 6. The eBPF link in Rust, with aya
+
+**It works.** I wrote the programs of section 3 again in Rust with
+[aya](https://github.com/aya-rs/aya), loaded them with a loader made with aya, and ran the tests
+again on Linux 6.18. *Measured*:
+
+| | Programs in C, `libbpf` loader | Programs in Rust, aya loader | Programs in C, aya loader |
+|---|---|---|---|
+| 3 MB down, 150 ms, 1.6 Mbit/s: time; repeated packets | 15.97 to 16.12 s; 75 | 16.03 to 16.04 s; 75 | 16.03 to 16.04 s; 65 to 72 |
+| 300 KB, the same link | 1.87 to 1.88 s | 1.83 to 1.90 s | 1.83 to 1.90 s |
+| Eight connections at once, each with its own link | 1.82 to 1.92 s | 1.83 to 1.98 s | 1.84 to 1.93 s |
+| Used by a user without capabilities | yes | yes | yes |
+| Cost for a packet out; in (this container's kernel) | 186; 274 ns | 188; 297 ns | 211; 287 ns |
+| Lines; size of the object without debug data | 108; 28 KB with it | 187 and 20 shared; 17 KB | |
+
+**What it takes**
+
+| Part | Crate | Rust | Brings in | Licence |
+|---|---|---|---|---|
+| Loader, in the tool | `aya` 0.14.0 | 1.87 or later: *built* with 1.89 | Rust only: no `libbpf`, `libelf` or `clang`. Three crates that NetAnvil does not have yet (`aya`, `aya-obj`, `assert_matches`) and a second version of `foldhash` | MIT or Apache-2.0; `foldhash`: Zlib |
+| Programs, for the kernel | `aya-ebpf` 0.2.1 | **Nightly**, as `core` has to be built for the eBPF target | `bpf-linker`, a program of 104 MB that is downloaded, or built against LLVM 23 | MIT or Apache-2.0 |
+
+A build takes 15 s. All three kinds of program and the map that we need are there.
+
+**What went wrong on the way**
+
+1. **A division made the kernel refuse the program.** Rust adds a branch that panics on a division
+   by zero, and such a branch has no end that the kernel accepts ("last insn is not an exit or
+   jmp"). `checked_div` cured it. The same goes for an index or anything else that can panic, and
+   nothing warns at build time: only loading shows it.
+2. **The map of a socket has no safe use in our kinds of program.** aya's methods for it take the
+   context of one other kind only, so the programs call the kernel's helper themselves. With the
+   raw pointers of each context, most of the code is `unsafe`. Rust does not make these programs
+   safer than C; the kernel's verifier checks both.
+3. **aya 0.14 cannot leave the programs behind.** It can pin the link of the device (from its
+   source, not run), but not those of the cgroup: that did not compile. The loader in C of section 3
+   left them attached when it ended. With aya the process that loaded them has to stay: NetAnvil
+   itself, started with the two capabilities, or a small helper. "Root sets it up once and leaves"
+   needs a change in aya or a call of our own.
+4. **A C object needs one name changed**: aya knows the section `classifier`, not `tc`.
+
+**The reason to write them in Rust** is the rule of the queue (`leaves`, section 3). I put it into
+a crate without `std` of 20 lines. The programs use it, and so can the model in the tool; ordinary
+unit tests on stable Rust check it (three passed). One rule and one set of tests for both, as
+section 6 of the design asks.
+
+**How I would build it**
+
+- A crate for the rule (`no_std`, stable), a crate for the programs (nightly, outside the default
+  members, as the Lua 5.4 and JavaScript plugins are), and the loader behind a feature of the
+  tool.
+- The compiled object, 17 KB, is kept in the repository, so that nobody needs nightly to build
+  NetAnvil, and its minimum of Rust 1.89 holds. An eighth job of CI builds it again and runs the
+  tests of section 3 in a network namespace (not tried on GitHub's machines).
+- Building twice in one directory gave the same file; in another directory it did not (paths are
+  in it). So that job compares behaviour, not bytes, unless paths are mapped (not tried).
+
+## 7. Not tested
 
 - A real network card: several queues, receive and segmentation offload, a device above another
   (bridge, VLAN, bond). On a card with several queues each needs `fq`.
@@ -233,6 +288,8 @@ only delays what the tool sends. Both are wrong for a single connection.
 - Jitter. `TCP_TX_DELAY` can be changed while a connection lives; the programs could vary each
   packet.
 - An eBPF queue (`sch_bpf`, since 6.16) in place of `ifb` with `fq`: user-mode Linux cannot run it.
+- With aya: kernels before 6.6, where it attaches to the device in the older way; `aya-build`,
+  which builds the programs from a build script; the loader inside NetAnvil.
 - Kernels other than 6.18. The versions in section 1 are those where the pieces first appear in
   the source.
 - The scripts and programs of these measurements are in this session's scratch directory only. I

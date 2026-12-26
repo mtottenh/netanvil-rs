@@ -1,5 +1,4 @@
 use std::ffi::OsString;
-use std::io::IsTerminal;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,6 +11,7 @@ mod commands;
 mod cpu_args;
 #[cfg(test)]
 mod doc_tests;
+mod log;
 mod output;
 mod parsing;
 mod rate_args;
@@ -334,7 +334,7 @@ fn main() -> ExitCode {
             return USAGE.into();
         }
     };
-    start_logging(cli.debug);
+    log::start(cli.debug);
     // Connections are limited to what this allows, so go on with less.
     if let Err(e) = netanvil_runner::raise_descriptor_limit() {
         tracing::debug!("cannot raise the limit on open files: {e}");
@@ -461,25 +461,6 @@ fn is_option_name(argument: &str, is_similar: bool) -> bool {
     let is_usual = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
     name.starts_with(|c: char| c.is_ascii_alphabetic())
         && (name.chars().all(is_in_names) || is_similar && name.chars().all(is_usual))
-}
-
-/// To stderr, since stdout is for the result.
-fn start_logging(debug: bool) {
-    let env_filter = match tracing_subscriber::EnvFilter::try_from_default_env() {
-        Ok(filter) => filter,
-        Err(_) => {
-            let level = if debug { "debug" } else { "info" };
-            tracing_subscriber::EnvFilter::new(level)
-        }
-    };
-    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-    tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_writer(|| stderr::Stderr)
-        // It would panic if stderr cannot be written.
-        .log_internal_errors(false)
-        .with_ansi(std::io::stderr().is_terminal() && !no_color)
-        .init();
 }
 
 fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure> {

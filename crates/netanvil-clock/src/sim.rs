@@ -227,8 +227,8 @@ struct Owned {
 struct EventLoop {
     /// Gone when the actor has ended.
     runtime: RefCell<Option<Runtime>>,
-    /// Whether it is asked for finished I/O.
-    io: bool,
+    /// What it is asked for finished I/O with, if it is.
+    io: Option<IoLook>,
     marker: Rc<Marker>,
     /// Looks whether the root task has ended. If so, returns what tells its
     /// outcome to whoever started the actor.
@@ -324,7 +324,7 @@ impl Actor {
     }
 
     fn has_io(&self) -> bool {
-        self.event_loop().is_some_and(|event_loop| event_loop.io)
+        self.event_loop().is_some_and(|event_loop| event_loop.io.is_some())
     }
 }
 
@@ -534,6 +534,9 @@ impl State {
             Kind::Loop(event_loop) => {
                 drop(event_loop.root.borrow_mut().take());
                 drop(event_loop.marker.task.borrow_mut().take());
+                if let Some(look) = &event_loop.io {
+                    drop(look.unfinished.borrow_mut().take());
+                }
                 let runtime = event_loop.runtime.borrow_mut().take();
                 drop(runtime);
             }
@@ -666,12 +669,18 @@ impl State {
         false
     }
 
+    /// The actors whose event loops do I/O.
+    fn actors_with_io(&self) -> Vec<Rc<Actor>> {
+        let actors = self.actors.borrow();
+        let with_io = actors.iter().filter(|actor| actor.has_io());
+        with_io.cloned().collect()
+    }
+
     /// The event loops that do I/O.
     fn io_runtimes(&self) -> Vec<Runtime> {
-        let actors = self.actors.borrow();
-        let with_io = actors.iter().filter_map(|actor| actor.event_loop());
-        with_io
-            .filter(|event_loop| event_loop.io)
+        let event_loops = self.actors_with_io();
+        let event_loops = event_loops.iter().filter_map(|actor| actor.event_loop());
+        event_loops
             .filter_map(|event_loop| event_loop.runtime.borrow().clone())
             .collect()
     }
@@ -685,12 +694,21 @@ impl State {
 
     /// Look for finished I/O without waiting. False if no actor does any.
     fn look_for_io(&self) -> bool {
-        let runtimes = self.io_runtimes();
-        for runtime in &runtimes {
-            runtime.poll_with(Some(Duration::ZERO));
+        // Most simulations have no event loop, or one.
+        if !self.actors.borrow().iter().any(|actor| actor.has_io()) {
+            return false;
+        }
+        for actor in self.actors_with_io() {
+            let Some(event_loop) = actor.event_loop() else {
+                continue;
+            };
+            let runtime = event_loop.runtime.borrow().clone();
+            if let (Some(runtime), Some(look)) = (runtime, &event_loop.io) {
+                look.look(&runtime);
+            }
         }
         self.io_was_looked_for();
-        !runtimes.is_empty()
+        true
     }
 
     /// Nothing is due and no task can run: only the world outside (I/O, another
@@ -943,7 +961,8 @@ impl Sim {
             "an event loop cannot be started in a task of a simulation"
         );
         let runtime = new_event_loop(true);
-        let actor = state.add_actor("block_on", Kind::Loop(EventLoop::new(&runtime, true)));
+        let event_loop = EventLoop::new(&runtime, Some(IoLook::new()));
+        let actor = state.add_actor("block_on", Kind::Loop(event_loop));
         let _end = EndActor {
             state,
             actor: &actor,
@@ -1247,7 +1266,7 @@ fn new_event_loop(io: bool) -> Runtime {
 }
 
 impl EventLoop {
-    fn new(runtime: &Runtime, io: bool) -> Self {
+    fn new(runtime: &Runtime, io: Option<IoLook>) -> Self {
         Self {
             runtime: RefCell::new(Some(runtime.clone())),
             io,
@@ -1282,7 +1301,7 @@ where
     };
     let actor = if has_event_loop {
         let runtime = new_event_loop(false);
-        let actor = state.add_actor(name, Kind::Loop(EventLoop::new(&runtime, false)));
+        let actor = state.add_actor(name, Kind::Loop(EventLoop::new(&runtime, None)));
         let root = Root {
             future: Box::pin(async move { main().await }),
             teller: Teller::of(&state, &actor),
@@ -1468,6 +1487,69 @@ impl Wake for MainWaker {
         if std::thread::current().id() != self.thread {
             self.driver.wake_by_ref();
         }
+    }
+}
+
+/// Asks an event loop for what the kernel has finished, without waiting.
+///
+/// If the kernel has nothing, it sets up a timer and puts the thread to sleep
+/// for a moment, also for a timeout of zero. That has been measured to take
+/// more than 20 us on a virtual machine, at every step of the clock. So there
+/// is always something: an operation that is complete as soon as it is handed
+/// over.
+struct IoLook {
+    /// Always writable. `None` if it could not be created.
+    #[cfg(target_os = "linux")]
+    ready: Option<Rc<std::os::unix::net::UnixDatagram>>,
+    /// An operation that was not complete when the kernel was asked.
+    unfinished: RefCell<Option<Pin<Box<dyn Future<Output = ()>>>>>,
+}
+
+impl IoLook {
+    fn new() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            ready: std::os::unix::net::UnixDatagram::unbound().ok().map(Rc::new),
+            unfinished: RefCell::new(None),
+        }
+    }
+
+    /// Something that the kernel can finish at once.
+    #[cfg(target_os = "linux")]
+    fn operation(&self) -> Option<Pin<Box<dyn Future<Output = ()>>>> {
+        use compio::driver::op::{Interest, PollOnce};
+        let socket = self.ready.clone()?;
+        Some(Box::pin(async move {
+            let operation = PollOnce::new(socket, Interest::Writable);
+            // If it fails, that is as good.
+            let _ = compio::runtime::submit(operation).await;
+        }))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn operation(&self) -> Option<Pin<Box<dyn Future<Output = ()>>>> {
+        None
+    }
+
+    fn look(&self, runtime: &Runtime) {
+        let mut unfinished = self.unfinished.borrow_mut();
+        if unfinished.is_none() {
+            *unfinished = self.operation();
+        }
+        // Nobody has to be woken: it is polled again right after the kernel.
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut poll = |operation: &mut Option<Pin<Box<dyn Future<Output = ()>>>>| {
+            let done = operation.as_mut().is_some_and(|operation| {
+                runtime.enter(|| operation.as_mut().poll(&mut cx).is_ready())
+            });
+            if done {
+                *operation = None;
+            }
+        };
+        // The first poll hands it over.
+        poll(&mut unfinished);
+        runtime.poll_with(Some(Duration::ZERO));
+        poll(&mut unfinished);
     }
 }
 

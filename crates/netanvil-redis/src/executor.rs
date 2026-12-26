@@ -212,7 +212,7 @@ impl RedisExecutor {
 
         if let Some(message) = reply.first_error() {
             attempt.status(2);
-            return Err(ExecutionError::Other(message.to_owned()));
+            return Err(ExecutionError::Other(without_quotes(message)));
         }
         attempt.status(reply.is_null().into());
         Ok(())
@@ -282,7 +282,7 @@ impl RedisExecutor {
                 false => failed(e.to_string()),
             })?;
         match reply.first_error() {
-            Some(message) => Err(failed(message.to_owned())),
+            Some(message) => Err(failed(without_quotes(message))),
             None => Ok(()),
         }
     }
@@ -328,9 +328,50 @@ impl RedisExecutor {
     }
 }
 
+/// An error of the server without what it quotes. That can be any argument of the
+/// command, and the message ends up in logs and results.
+fn without_quotes(message: &str) -> String {
+    let is_quote = |c| matches!(c, '\'' | '`' | '"');
+    let mut before = None;
+    let start = message.char_indices().find(|&(_, c)| {
+        // Not that of "can't".
+        let after_letter = before.replace(c).is_some_and(char::is_alphanumeric);
+        is_quote(c) && !after_letter
+    });
+    let Some((start, _)) = start else {
+        return message.to_owned();
+    };
+    // An argument can contain quotes, too. So only what follows the last one is safe.
+    let end = match message.rfind(is_quote) {
+        Some(end) if end > start => &message[end + 1..],
+        _ => "",
+    };
+    format!("{}'…'{end}", &message[..start])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_do_not_repeat_the_arguments_of_a_command() {
+        for (message, expected) in [
+            ("ERR syntax error", "ERR syntax error"),
+            ("ERR can't do that", "ERR can't do that"),
+            (
+                "ERR unknown command 'FOO', with args beginning with: 'it's' 'x' ",
+                "ERR unknown command '…' ",
+            ),
+            (
+                "ERR unknown command `FOO`, sorry",
+                "ERR unknown command '…', sorry",
+            ),
+            ("ERR no such user 'x", "ERR no such user '…'"),
+            ("'x'", "'…'"),
+        ] {
+            assert_eq!(without_quotes(message), expected);
+        }
+    }
     use compio::buf::{IoBufMut, IoVectoredBufMut};
 
     /// Everything the server sent has already arrived.

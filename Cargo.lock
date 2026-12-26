@@ -2780,10 +2780,12 @@ name = "netanvil-serve"
 version = "0.1.36"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "hyper",
  "hyper-util",
  "libc",
  "rcgen",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

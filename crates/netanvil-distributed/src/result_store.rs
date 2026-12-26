@@ -8,6 +8,8 @@
 //! A test can contain credentials for its target, in headers for example. So the
 //! files are only for the user who runs the leader.
 
+mod format1;
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
@@ -16,16 +18,14 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use netanvil_metrics::histogram::quantile_ns;
 use netanvil_proto::cluster::random_id;
-use netanvil_serve::{timestamp, Name, Who};
-use netanvil_types::{
-    old_format, ClientSignal, Criterion, FastOpenCounts, HeaderCounts, LossRange, Measured,
-    PacketCounterDeltas, SaturationAssessment, TestConfig, Verdict, Waited, WorkerDrops,
-};
+use netanvil_proto::result::FORMAT_VERSION;
+use netanvil_proto::ResultDocument;
+use netanvil_serve::{timestamp, Who};
+use netanvil_types::{old_format, TestConfig};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::coordinator::{DistributedTestResult, NodeOutcome, NodeStatus};
 use crate::test_info::{plugin_sha256, TestId, TestInfo, TestStatus};
 
 /// A complete test entry stored on disk.
@@ -33,7 +33,7 @@ use crate::test_info::{plugin_sha256, TestId, TestInfo, TestStatus};
 pub struct StoredTestEntry {
     pub info: TestInfo,
     pub config: TestConfig,
-    pub result: Option<StoredTestResult>,
+    pub result: Option<ResultDocument>,
     /// Position in the order of submission.
     #[serde(default)]
     pub number: u64,
@@ -43,278 +43,8 @@ pub struct StoredTestEntry {
     pub ended: Option<u64>,
 }
 
-/// Serializable form of `DistributedTestResult`. Percentiles are those of all
-/// successful requests of all nodes together, `null` if there were none. Results
-/// of older releases lack some fields. They are `null`, too: 0 would claim that
-/// something did not happen.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct StoredTestResult {
-    pub total_requests: u64,
-    pub total_errors: u64,
-    /// This and the following four add up to `total_errors`, if they are known.
-    #[serde(default)]
-    pub timeouts: Option<u64>,
-    /// Requests that the target answered with an error.
-    #[serde(default)]
-    pub rejected: Option<u64>,
-    /// Requests for which there was no connection to the target.
-    #[serde(default)]
-    pub not_connected: Option<u64>,
-    /// Requests whose exchange with the target failed.
-    #[serde(default)]
-    pub broken: Option<u64>,
-    /// Requests that the agents could not issue.
-    #[serde(default)]
-    pub client_errors: Option<u64>,
-    /// Requests agents never sent because their generator failed.
-    #[serde(default)]
-    pub generator_errors: Option<u64>,
-    /// Requests not sent because too many were outstanding.
-    #[serde(default)]
-    pub in_flight_drops: Option<u64>,
-    /// Requests without an outcome when the drain timeout expired.
-    #[serde(default)]
-    pub abandoned_requests: Option<u64>,
-    /// Requests that waited in vain: some of the errors, all `abandoned_requests`
-    /// and all `in_flight_drops`. The latencies do not include them.
-    #[serde(default)]
-    pub unanswered: Option<u64>,
-    /// What became of datagrams, in UDP and DNS tests.
-    #[serde(default)]
-    pub packets: Option<PacketCounterDeltas>,
-    /// The fraction of datagrams without a reply. `None` for other protocols.
-    #[serde(default)]
-    pub packet_loss: Option<LossRange>,
-    /// What came of opening connections with TCP Fast Open, if the test did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tcp_fast_open: Option<FastOpenCounts>,
-    pub duration_secs: f64,
-    pub request_rate: f64,
-    pub error_rate: Option<f64>,
-    pub latency_p50_ms: Option<f64>,
-    pub latency_p90_ms: Option<f64>,
-    pub latency_p99_ms: Option<f64>,
-    /// How long requests waited for a connection on average. Part of the latency.
-    #[serde(default)]
-    pub connection_wait_mean_ms: Option<f64>,
-    /// Latency without the wait inside the client.
-    #[serde(default)]
-    pub service_time_p50_ms: Option<f64>,
-    #[serde(default)]
-    pub service_time_p90_ms: Option<f64>,
-    #[serde(default)]
-    pub service_time_p99_ms: Option<f64>,
-    #[serde(default)]
-    pub bytes_sent: Option<u64>,
-    #[serde(default)]
-    pub bytes_received: Option<u64>,
-    #[serde(default)]
-    pub throughput_send_mbps: Option<f64>,
-    #[serde(default)]
-    pub throughput_recv_mbps: Option<f64>,
-    /// How often each value of the tracked response headers occurred.
-    #[serde(default, skip_serializing_if = "HeaderCounts::is_empty")]
-    pub response_header_values: HeaderCounts,
-    /// Responses whose body did not have the MD5 in their Content-MD5 header.
-    #[serde(default)]
-    pub md5_mismatches: Option<u64>,
-    /// Requests missing in the event logs of the agents.
-    #[serde(default)]
-    pub event_log_drops: Option<u64>,
-    /// That of all nodes together: both are saturated if one node says that of the
-    /// client and another of the server. That some waited for connections only counts
-    /// if nothing is saturated.
-    #[serde(default)]
-    pub saturation: Option<SaturationAssessment>,
-    /// What was noticed about the clients, for all nodes together. That they had too
-    /// few connections alone does not make them count as saturated.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub client_signals: Vec<ClientSignal>,
-    pub nodes: Vec<StoredNodeResult>,
-    /// Whether the test has passed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verdict: Option<Verdict>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct StoredNodeResult {
-    /// What the agent calls itself.
-    pub node_id: String,
-    /// Where the leader has reached it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub addr: Option<String>,
-    /// The name in the certificate that it has shown there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub certificate: Option<Name>,
-    /// `completed`, `failed` or `lost`.
-    #[serde(default)]
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    pub total_requests: u64,
-    pub total_errors: u64,
-    #[serde(default)]
-    pub timeouts: Option<u64>,
-    #[serde(default)]
-    pub generator_errors: Option<u64>,
-    #[serde(default)]
-    pub in_flight_drops: Option<u64>,
-    #[serde(default)]
-    pub abandoned_requests: Option<u64>,
-    /// Average over the test.
-    pub current_rps: f64,
-    /// The last rate that the leader asked for.
-    pub target_rps: f64,
-    pub error_rate: Option<f64>,
-    pub latency_p50_ms: Option<f64>,
-    pub latency_p90_ms: Option<f64>,
-    pub latency_p99_ms: Option<f64>,
-    #[serde(default)]
-    pub saturation: Option<SaturationAssessment>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub client_signals: Vec<ClientSignal>,
-    /// How many of its I/O workers dropped much more of their requests than the
-    /// others.
-    #[serde(default)]
-    pub workers_behind: Option<u64>,
-    /// Whether its other workers keep up, so that more CPUs would not help it.
-    #[serde(default)]
-    pub only_some_workers_behind: Option<bool>,
-    /// Up to three of them, starting with the one that dropped the most.
-    #[serde(default)]
-    pub worst_workers: Vec<WorkerDrops>,
-    /// Limits of its machine that may have influenced the test, and what can be
-    /// done about them. For people to read.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-}
-
-impl StoredTestResult {
-    /// Convert from a `DistributedTestResult`, and judge it by these criteria.
-    pub fn from_distributed(r: &DistributedTestResult, criteria: &[Criterion]) -> Self {
-        let secs = r.duration.as_secs_f64();
-        let response = |q| ms(quantile_ns(&r.histograms.response_time, q));
-        let service = |q| ms(quantile_ns(&r.histograms.service_time, q));
-        let mbps = |bytes: u64| per_second(bytes, secs) * 8.0 / 1e6;
-        let nodes: Vec<_> = r.nodes.iter().map(StoredNodeResult::new).collect();
-        let mut client_signals = Vec::new();
-        for &signal in nodes.iter().flat_map(|n| &n.client_signals) {
-            if !client_signals.contains(&signal) {
-                client_signals.push(signal);
-            }
-        }
-        Self {
-            total_requests: r.counts.requests,
-            total_errors: r.counts.errors,
-            timeouts: Some(r.counts.timeouts),
-            rejected: Some(r.counts.rejected),
-            not_connected: Some(r.counts.not_connected),
-            broken: Some(r.counts.broken()),
-            client_errors: Some(r.counts.client_errors),
-            generator_errors: Some(r.counts.generator_errors),
-            in_flight_drops: Some(r.counts.in_flight_drops),
-            abandoned_requests: Some(r.abandoned_requests),
-            unanswered: Some(Waited::new(&r.counts, r.abandoned_requests).unanswered),
-            packets: Some(r.packets),
-            packet_loss: r.packets.loss(),
-            tcp_fast_open: r.counts.fast_open.any(),
-            duration_secs: secs,
-            request_rate: per_second(r.counts.requests, secs),
-            error_rate: r.counts.error_rate(),
-            latency_p50_ms: response(0.5),
-            latency_p90_ms: response(0.9),
-            latency_p99_ms: response(0.99),
-            connection_wait_mean_ms: ms(r.counts.connection_wait_mean_ns()),
-            service_time_p50_ms: service(0.5),
-            service_time_p90_ms: service(0.9),
-            service_time_p99_ms: service(0.99),
-            bytes_sent: Some(r.counts.bytes_sent),
-            bytes_received: Some(r.counts.bytes_received),
-            throughput_send_mbps: Some(mbps(r.counts.bytes_sent)),
-            throughput_recv_mbps: Some(mbps(r.counts.bytes_received)),
-            response_header_values: r.header_counts.clone(),
-            md5_mismatches: Some(r.counts.md5_mismatches),
-            event_log_drops: Some(r.counts.event_log_drops),
-            saturation: nodes
-                .iter()
-                .filter_map(|n| n.saturation)
-                .reduce(SaturationAssessment::combined_with),
-            client_signals,
-            nodes,
-            verdict: Some(judge(r, criteria)),
-        }
-    }
-}
-
-fn judge(r: &DistributedTestResult, criteria: &[Criterion]) -> Verdict {
-    let dropped = |n: &NodeOutcome| n.result.saturation.backpressure_drops;
-    let backpressure_drops = r.nodes.iter().map(dropped).sum();
-    let mut verdict = Verdict::new(
-        criteria,
-        &Measured {
-            duration: r.duration,
-            counts: r.counts,
-            abandoned_requests: r.abandoned_requests,
-            backpressure_drops,
-            response_time: &|q| quantile_ns(&r.histograms.response_time, q),
-            service_time: &|q| quantile_ns(&r.histograms.service_time, q),
-        },
-    );
-    // Good values of another test than the one that was asked for prove nothing.
-    verdict.passed &= r.error.is_none() && !r.cancelled;
-    verdict.notes.extend(r.rate_warnings.iter().cloned());
-    verdict
-}
-
-impl StoredNodeResult {
-    fn new(node: &NodeOutcome) -> Self {
-        let r = &node.result;
-        let response = |q| ms(quantile_ns(&r.histograms.response_time, q));
-        Self {
-            node_id: node.id.0.clone(),
-            addr: Some(node.addr.clone()),
-            certificate: node.certificate.clone(),
-            status: match node.status {
-                NodeStatus::Completed => "completed",
-                NodeStatus::Failed => "failed",
-                NodeStatus::Lost => "lost",
-            }
-            .into(),
-            error: node.error.clone(),
-            total_requests: r.counts.requests,
-            total_errors: r.counts.errors,
-            timeouts: Some(r.counts.timeouts),
-            generator_errors: Some(r.counts.generator_errors),
-            in_flight_drops: Some(r.counts.in_flight_drops),
-            abandoned_requests: Some(r.abandoned_requests),
-            current_rps: per_second(r.counts.requests, r.duration_secs),
-            target_rps: node.target_rps,
-            error_rate: r.counts.error_rate(),
-            latency_p50_ms: response(0.5),
-            latency_p90_ms: response(0.9),
-            latency_p99_ms: response(0.99),
-            saturation: Some(r.saturation.assessment),
-            client_signals: r.saturation.client_signals.clone(),
-            workers_behind: r.saturation.workers_behind,
-            only_some_workers_behind: (r.saturation.workers_behind)
-                .map(|_| r.saturation.only_some_workers_behind),
-            worst_workers: r.saturation.worst_workers.clone(),
-            warnings: node.warnings.clone(),
-        }
-    }
-}
-
-fn ms(ns: Option<u64>) -> Option<f64> {
-    ns.map(|ns| ns as f64 / 1e6)
-}
-
-fn per_second(count: u64, secs: f64) -> f64 {
-    if secs > 0.0 {
-        count as f64 / secs
-    } else {
-        0.0
-    }
-}
+/// Why the result of a cancelled test is not complete.
+pub(crate) const CANCELLED: &str = "the test was cancelled";
 
 /// The file with the IDs of [`ResultStore::unwanted`], one in each line.
 const UNWANTED: &str = "unwanted";
@@ -396,7 +126,7 @@ fn uses(path: &Path) -> BTreeMap<String, String> {
 
 /// The files with tests in a directory, and what is in them. Each is read when it is its
 /// turn: a test can be as large as its plugin, and there can be many.
-fn stored(
+fn stored_tests(
     dir: &Path,
 ) -> std::io::Result<impl Iterator<Item = (PathBuf, std::io::Result<StoredTestEntry>)>> {
     let mut paths = Vec::new();
@@ -422,7 +152,7 @@ fn stored(
 /// The tests in this directory that have not ended, in no order. This is for others than
 /// the leader that uses it, and changes nothing.
 pub fn unfinished(dir: &Path) -> std::io::Result<Vec<TestInfo>> {
-    let tests = stored(dir)?.filter_map(|(_, entry)| entry.ok());
+    let tests = stored_tests(dir)?.filter_map(|(_, entry)| entry.ok());
     let open = tests.filter(|entry| !entry.info.status.is_final());
     Ok(open.map(|entry| entry.info).collect())
 }
@@ -436,7 +166,7 @@ impl ResultStore {
         new.recursive(true).mode(0o700).create(&dir)?;
         close_to_others(&dir)?;
         let mut index = Vec::new();
-        for (path, entry) in stored(&dir)? {
+        for (path, entry) in stored_tests(&dir)? {
             match entry {
                 Ok(mut entry) => {
                     // Releases up to 0.1.36 stored them.
@@ -712,7 +442,7 @@ fn restrict(path: &Path, allowed: u32) {
 }
 
 fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
-    let mut entry: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    let mut entry: Value = serde_json::from_slice(&fs::read(path)?)?;
     // Releases up to 0.1.36 called it `spec`, and had another format.
     if let Some(old) = entry.get_mut("spec").map(serde_json::Value::take) {
         // Without the reason, which could repeat a password.
@@ -720,12 +450,43 @@ fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
             .map_err(|_| std::io::Error::other("`spec` is not a test of an older release"))?;
         entry["config"] = serde_json::to_value(config)?;
     }
+    let result = entry.get_mut("result").map(Value::take);
     let mut entry: StoredTestEntry = serde_json::from_value(entry)?;
+    entry.result = match result {
+        None | Some(Value::Null) => None,
+        Some(result) => Some(read_result(result, &entry.info)?),
+    };
     // They did not store this one.
     if entry.info.plugin_sha256.is_none() {
         entry.info.plugin_sha256 = plugin_sha256(&entry.config);
     }
     Ok(entry)
+}
+
+/// Only the first format had no number.
+fn read_result(result: Value, test: &TestInfo) -> std::io::Result<ResultDocument> {
+    const KNOWN: u64 = FORMAT_VERSION as u64;
+    let version = match result.get("format_version") {
+        None => {
+            let error = test.error.clone();
+            let was_cancelled = test.status == TestStatus::Cancelled;
+            return Ok(ResultDocument {
+                error: error.or_else(|| was_cancelled.then(|| CANCELLED.into())),
+                ..format1::read(result)?
+            });
+        }
+        Some(version) => version.as_u64(),
+    };
+    match version {
+        Some(KNOWN) => Ok(serde_json::from_value(result)?),
+        Some(version) if version > KNOWN => Err(std::io::Error::other(format!(
+            "its result has format {version}, but this release only knows formats up to \
+             {KNOWN}; use the release that has written it, or a newer one"
+        ))),
+        _ => Err(std::io::Error::other(
+            "its result has no valid `format_version`",
+        )),
+    }
 }
 
 fn write_entry(path: &Path, entry: &StoredTestEntry) -> std::io::Result<()> {
@@ -764,6 +525,9 @@ fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::coordinator::{DistributedTestResult, NodeOutcome, NodeStatus};
+    use netanvil_proto::cluster::{NodeResult, Tally};
+    use netanvil_types::{Criterion, FastOpenCounts, SaturationInfo};
 
     fn make_info(id: &str, status: TestStatus) -> TestInfo {
         TestInfo {
@@ -844,15 +608,12 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = ResultStore::open(dir.path(), 100).unwrap();
         let mut test = entry(1, TestStatus::Completed);
-        test.result = Some(StoredTestResult {
-            total_requests: 1000,
-            latency_p99_ms: Some(10.0),
-            ..Default::default()
-        });
+        test.result = Some(distributed().document(&[]));
         store.save(&test).unwrap();
         assert_eq!(ids(&store), ["t-1"]);
         let loaded = store.load_entry(&test.info.id).unwrap();
-        assert_eq!(loaded.result, test.result);
+        let json = |result: &Option<ResultDocument>| serde_json::to_value(result).unwrap();
+        assert_eq!(json(&loaded.result), json(&test.result));
         assert!(store.load_entry(&TestId("../t-1".into())).is_none());
     }
 
@@ -865,8 +626,8 @@ pub(crate) mod tests {
             error: None,
             warnings: Vec::new(),
             target_rps: 0.0,
-            result: netanvil_proto::cluster::NodeResult {
-                saturation: netanvil_types::SaturationInfo {
+            result: NodeResult {
+                saturation: SaturationInfo {
                     backpressure_drops,
                     ..Default::default()
                 },
@@ -881,8 +642,7 @@ pub(crate) mod tests {
         let (response, service) = (&mut histograms.response_time, &mut histograms.service_time);
         response.record_n(20_000_000, 90).unwrap();
         service.record_n(10_000_000, 90).unwrap();
-        DistributedTestResult {
-            duration: std::time::Duration::from_secs(10),
+        let tally = Tally {
             counts: netanvil_types::Counts {
                 requests: 97,
                 errors: 7,
@@ -890,7 +650,6 @@ pub(crate) mod tests {
                 unanswered: 5,
                 in_flight_drops: 11,
                 generator_errors: 2,
-                connection_wait_ns: 97 * 1_500_000,
                 fast_open: FastOpenCounts {
                     accepted: 3,
                     lost: 1,
@@ -898,10 +657,14 @@ pub(crate) mod tests {
                 },
                 ..Default::default()
             },
-            abandoned_requests: 1,
-            packets: Default::default(),
+            abandoned_requests: Some(1),
+            backpressure_drops: 5,
             histograms,
-            header_counts: HeaderCounts::new(),
+            ..Default::default()
+        };
+        DistributedTestResult {
+            duration: std::time::Duration::from_secs(10),
+            tally,
             nodes: [2, 3].map(node_with_drops).into(),
             cancelled: false,
             error: None,
@@ -929,23 +692,22 @@ pub(crate) mod tests {
         let saturation = &mut result.nodes[1].result.saturation;
         saturation.workers_behind = Some(1);
         saturation.worst_workers = vec![worst.clone()];
-        let stored = StoredTestResult::from_distributed(&result, &[]);
-        let nodes = stored.nodes.iter();
-        let workers: Vec<_> = nodes
-            .map(|n| (n.workers_behind, n.worst_workers.clone()))
+        let agents = result.document(&[]).agents.unwrap();
+        let saturation = agents.iter().map(|agent| &agent.figures.saturation);
+        let workers: Vec<_> = saturation
+            .clone()
+            .map(|s| (s.workers_behind, s.worst_workers.clone().unwrap()))
             .collect();
         // Nothing is known about the first.
         assert_eq!(workers, [(None, vec![]), (Some(1), vec![worst])]);
-        assert_eq!(stored.nodes[0].only_some_workers_behind, None);
+        let others: Vec<_> = saturation.map(|s| s.only_some_workers_behind).collect();
+        assert_eq!(others, [None, Some(false)]);
     }
 
     #[test]
     fn warnings_about_the_rate_are_notes_of_the_verdict() {
         let mut result = distributed();
-        let notes = |r: &DistributedTestResult| {
-            let stored = StoredTestResult::from_distributed(r, &[]);
-            stored.verdict.unwrap().notes
-        };
+        let notes = |r: &DistributedTestResult| r.document(&[]).verdict.unwrap().notes;
         let mut expected = notes(&result);
         result.rate_warnings = vec!["the signal is gone".into()];
         expected.extend(result.rate_warnings.clone());
@@ -968,22 +730,20 @@ pub(crate) mod tests {
         ]
         .map(|text| text.parse().unwrap())
         .into();
-        let stored = StoredTestResult::from_distributed(&distributed(), &criteria);
+        let document = distributed().document(&criteria);
         // The same as in the fields.
-        assert_eq!((stored.total_requests, stored.total_errors), (97, 7));
+        let t = &document.figures.totals;
+        assert_eq!((t.total_requests, t.total_errors), (97, 7));
+        assert_eq!((t.timeouts, t.generator_errors), (Some(4), Some(2)));
         assert_eq!(
-            (stored.timeouts, stored.generator_errors),
-            (Some(4), Some(2))
-        );
-        assert_eq!(
-            (stored.in_flight_drops, stored.abandoned_requests),
+            (t.in_flight_drops, t.abandoned_requests),
             (Some(11), Some(1))
         );
-        assert_eq!(stored.connection_wait_mean_ms, Some(1.5));
-        let fast_open = stored.tcp_fast_open.unwrap();
+        let fast_open = t.tcp_fast_open.unwrap();
         assert_eq!((fast_open.accepted, fast_open.lost), (3, 1));
-        assert_eq!(stored.unanswered, Some(5 + 11 + 1));
-        let verdict = stored.verdict.unwrap();
+        assert_eq!(t.unanswered, Some(5 + 11 + 1));
+        assert_eq!(t.backpressure_drops, Some(5));
+        let verdict = document.verdict.unwrap();
         let actual: Vec<_> = verdict.criteria[1..]
             .iter()
             .map(|c| c.actual.unwrap())
@@ -995,8 +755,7 @@ pub(crate) mod tests {
         assert_eq!(verdict.failures.backpressure_drops, 5);
 
         let criteria = ["latency-p95 < 1".parse().unwrap()];
-        let stored = StoredTestResult::from_distributed(&distributed(), &criteria);
-        let verdict = stored.verdict.unwrap();
+        let verdict = distributed().document(&criteria).verdict.unwrap();
         // More than 5% have no answer.
         assert_eq!(verdict.criteria[1].actual, None);
     }
@@ -1005,13 +764,12 @@ pub(crate) mod tests {
     #[test]
     fn requests_without_an_answer_count_as_slower() {
         let mut result = distributed();
-        let response = &mut result.histograms.response_time;
+        let response = &mut result.tally.histograms.response_time;
         response.reset();
         response.record_n(20_000_000, 85).unwrap();
         response.record_n(500_000_000, 5).unwrap();
         let criteria = ["latency-p80 < 100".parse().unwrap()];
-        let stored = StoredTestResult::from_distributed(&result, &criteria);
-        let judged = &stored.verdict.unwrap().criteria[1];
+        let judged = &result.document(&criteria).verdict.unwrap().criteria[1];
         // The 86th of 90 answered and 17 others.
         assert!((judged.actual.unwrap() - 500.0).abs() < 1.0, "{judged}");
         assert_eq!((judged.met, judged.unanswered), (false, Some(17)));
@@ -1022,12 +780,14 @@ pub(crate) mod tests {
         let passed = |edit: fn(&mut DistributedTestResult)| {
             let mut result = distributed();
             edit(&mut result);
-            let verdict = StoredTestResult::from_distributed(&result, &[]).verdict;
-            verdict.unwrap().passed
+            let document = result.document(&[]);
+            (document.verdict.unwrap().passed, document.error)
         };
-        assert!(passed(|_| {}));
-        assert!(!passed(|r| r.error = Some("lost an agent".into())));
-        assert!(!passed(|r| r.cancelled = true));
+        assert_eq!(passed(|_| {}), (true, None));
+        let lost = passed(|r| r.error = Some("lost an agent".into()));
+        assert_eq!(lost, (false, Some("lost an agent".into())));
+        let cancelled = passed(|r| r.cancelled = true);
+        assert_eq!(cancelled, (false, Some(CANCELLED.into())));
     }
 
     fn mode(path: &Path) -> u32 {
@@ -1098,10 +858,9 @@ pub(crate) mod tests {
         for (number, status) in [(1, TestStatus::Completed), (2, TestStatus::Queued)] {
             let mut entry = entry(number, status);
             entry.config.targets = vec!["redis://:c2VjcmV0@a:1".into()];
-            entry.result = Some(StoredTestResult {
-                total_requests: 5,
-                ..Default::default()
-            });
+            let mut result = ResultDocument::default();
+            result.figures.totals.total_requests = 5;
+            entry.result = Some(result);
             let file = dir.path().join(format!("t-{number}.json"));
             fs::write(file, serde_json::to_string(&entry).unwrap()).unwrap();
         }
@@ -1111,7 +870,7 @@ pub(crate) mod tests {
             assert!(!text.contains("c2VjcmV0"), "{text}");
             let mut entry = store.load_entry(&TestId(id.into())).unwrap();
             assert!(entry.config.lacks_secrets());
-            assert_eq!(entry.result.unwrap().total_requests, 5);
+            assert_eq!(entry.result.unwrap().figures.totals.total_requests, 5);
         }
     }
 
@@ -1204,7 +963,7 @@ pub(crate) mod tests {
         for number in 1..=3 {
             store.save(&entry(number, TestStatus::Completed)).unwrap();
         }
-        let mut all = stored(dir.path()).unwrap();
+        let mut all = stored_tests(dir.path()).unwrap();
         assert!(all.next().unwrap().1.is_ok());
         for number in 1..=3 {
             fs::remove_file(dir.path().join(format!("t-{number}.json"))).unwrap();
@@ -1420,29 +1179,139 @@ pub(crate) mod tests {
         assert_eq!((new.len(), open(a.path())), (16, new));
     }
 
+    /// Written by the last version before the format had a number.
+    const FORMAT_1: &str = include_str!("result_store/format1.json");
+
+    fn stored(dir: &Path, id: &str, content: &Value) {
+        fs::write(dir.join(format!("{id}.json")), content.to_string()).unwrap();
+    }
+
+    /// What has another name or unit now has the same value.
     #[test]
-    fn results_of_older_releases_can_be_read() {
-        let old = r#"{"total_requests": 5, "total_errors": 0, "duration_secs": 1.0,
+    fn a_result_of_the_first_format_is_converted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old: Value = serde_json::from_str(FORMAT_1).unwrap();
+        stored(dir.path(), "t-7", &old);
+        let store = ResultStore::open(dir.path(), 9).unwrap();
+        let read = || store.load_entry(&TestId("t-7".into())).unwrap();
+        let new = serde_json::to_value(read().result.unwrap()).unwrap();
+        assert_eq!(new["format_version"], 2);
+        assert_eq!(new["error"], old["info"]["error"]);
+
+        let mut seen = 0;
+        let mut same = |old: &Value, new: &Value, renamed: &[(&str, &str)]| {
+            for (name, value) in old.as_object().unwrap() {
+                let known = renamed.iter().find(|(old, _)| old == name);
+                let path = known.map_or(name.as_str(), |(_, new)| new);
+                if path.is_empty() {
+                    continue;
+                }
+                let found = path.split('.').fold(new, |new, name| &new[name]);
+                assert_eq!(found, value, "{name}, now {path}");
+                assert!(!value.is_null(), "{name} is not in the sample");
+                seen += 1;
+            }
+        };
+        let of_agents = [
+            ("current_rps", "request_rate_rps"),
+            ("error_rate", "error_ratio"),
+            ("saturation", "saturation.assessment"),
+            ("client_signals", "saturation.client_signals"),
+            ("workers_behind", "saturation.workers_behind"),
+            (
+                "only_some_workers_behind",
+                "saturation.only_some_workers_behind",
+            ),
+            ("worst_workers", "saturation.worst_workers"),
+            ("node_id", "id"),
+        ];
+        same(&old["result"]["nodes"][0], &new["agents"][0], &of_agents);
+        let of_all = [
+            ("request_rate", "request_rate_rps"),
+            ("error_rate", "error_ratio"),
+            ("packet_loss", "packets.loss_ratio"),
+            (
+                "connection_wait_mean_ms",
+                "saturation.connection_wait_mean_ms",
+            ),
+            ("saturation", "saturation.assessment"),
+            ("client_signals", "saturation.client_signals"),
+            // Compared by themselves.
+            ("packets", ""),
+            ("nodes", ""),
+        ];
+        same(&old["result"], &new, &of_all);
+        same(&old["result"]["packets"], &new["packets"], &[]);
+        assert!(seen > 50, "{seen}");
+        assert_eq!(new["agents"][1]["error"], "no answer for 10.5s");
+        let failures = &old["result"]["verdict"]["failures"];
+        assert_eq!(new["backpressure_drops"], failures["backpressure_drops"]);
+        // What it did not have is not known.
+        for name in ["first_errors", "latency_max_ms", "stuck_threads"] {
+            assert_eq!(new.get(name), Some(&Value::Null), "{name}");
+        }
+        assert!(new["saturation"]["server_signals"].is_null());
+
+        // Tests of other protocols had zeros, and one that was cancelled no error.
+        old["result"]["packets"] = serde_json::json!({ "sent": 0, "received": 0 });
+        old["result"]["packet_loss"] = Value::Null;
+        old["info"]["error"] = Value::Null;
+        old["info"]["status"] = "cancelled".into();
+        stored(dir.path(), "t-7", &old);
+        let new = read().result.unwrap();
+        assert_eq!(new.figures.totals.packets, None);
+        assert_eq!(new.error.as_deref(), Some(CANCELLED));
+    }
+
+    /// All that 0.1.36 has stored.
+    #[test]
+    fn what_an_old_result_lacks_is_unknown() {
+        let old = serde_json::json!({
+            "total_requests": 5, "total_errors": 0, "duration_secs": 1.0,
             "request_rate": 5.0, "error_rate": 0.0, "latency_p50_ms": 1.0,
             "latency_p90_ms": 1.0, "latency_p99_ms": 1.0, "nodes": [
               {"node_id": "a", "total_requests": 5, "total_errors": 0, "current_rps": 5.0,
                "target_rps": 5.0, "error_rate": 0.0, "latency_p50_ms": 1.0,
-               "latency_p90_ms": 1.0, "latency_p99_ms": 1.0}]}"#;
-        let old: StoredTestResult = serde_json::from_str(old).unwrap();
-        assert_eq!(old.nodes.len(), 1);
-        // What they did not record is unknown, not 0 and not healthy.
-        let shown = serde_json::to_value(old).unwrap();
+               "latency_p90_ms": 1.0, "latency_p99_ms": 1.0}],
+        });
+        let info = make_info("t-1", TestStatus::Completed);
+        let new = serde_json::to_value(read_result(old, &info).unwrap()).unwrap();
+        assert_eq!(
+            (&new["total_requests"], &new["error_ratio"]),
+            (&5.into(), &0.0.into())
+        );
         for name in [
             "timeouts",
             "not_connected",
             "broken",
             "bytes_sent",
-            "saturation",
+            "packets",
         ] {
-            assert!(shown[name].is_null(), "{name}: {}", shown[name]);
+            assert_eq!(new.get(name), Some(&Value::Null), "{name}");
         }
-        assert!(shown["nodes"][0]["in_flight_drops"].is_null());
-        assert!(shown["nodes"][0]["workers_behind"].is_null());
+        assert!(new["saturation"]["assessment"].is_null());
+        let agent = &new["agents"][0];
+        assert!(agent["in_flight_drops"].is_null() && agent["duration_secs"].is_null());
+        assert!(agent["saturation"]["workers_behind"].is_null());
+        assert!(new.get("verdict").is_none() && new.get("error").is_none());
+    }
+
+    #[test]
+    fn a_result_of_a_later_format_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entry = serde_json::to_value(entry(1, TestStatus::Completed)).unwrap();
+        for version in [Value::from(3), "2".into()] {
+            entry["result"] = serde_json::json!({ "format_version": version });
+            stored(dir.path(), "t-1", &entry);
+            let store = ResultStore::open(dir.path(), 9).unwrap();
+            assert_eq!(ids(&store), [""; 0]);
+            let path = dir.path().join("t-1.json");
+            assert_eq!(fs::read_to_string(&path).unwrap(), entry.to_string());
+        }
+        let info = make_info("t-1", TestStatus::Completed);
+        let later = serde_json::json!({ "format_version": 3 });
+        let error = read_result(later, &info).unwrap_err().to_string();
+        assert!(error.contains("format 3"), "{error}");
     }
 
     /// As version 0.1.36 has written them.
@@ -1540,28 +1409,5 @@ pub(crate) mod tests {
         fs::write(&path, stored.to_string()).unwrap();
         let error = read_entry(&path).unwrap_err().to_string();
         assert!(error.contains("unknown field `k"), "{error}");
-    }
-
-    #[test]
-    fn the_assessment_is_that_of_all_nodes_together() {
-        use SaturationAssessment::*;
-        let waits = (WaitedForConnections, ClientSignal::TooFewConnections);
-        let busy = (ClientSaturated, ClientSignal::LateStarts);
-        let stored = |of_nodes: [(SaturationAssessment, ClientSignal); 2]| {
-            let mut result = distributed();
-            let node = result.nodes[0].clone();
-            result.nodes = of_nodes
-                .map(|(assessment, signal)| {
-                    let mut node = node.clone();
-                    node.result.saturation.assessment = assessment;
-                    node.result.saturation.client_signals = vec![signal];
-                    node
-                })
-                .into();
-            let stored = StoredTestResult::from_distributed(&result, &[]);
-            (stored.saturation.unwrap(), stored.client_signals)
-        };
-        assert_eq!(stored([waits, waits]), (waits.0, vec![waits.1]));
-        assert_eq!(stored([waits, busy]), (busy.0, vec![waits.1, busy.1]));
     }
 }

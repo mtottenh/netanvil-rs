@@ -234,7 +234,8 @@ fn parse_line(line: &[u8]) -> io::Result<Header> {
     let number = || {
         text()
             .parse::<i64>()
-            .map_err(|e| invalid(format!("bad number {:?}: {e}", text())))
+            // What is there instead can be part of a stored value.
+            .map_err(|e| invalid(format!("bad number: {e}")))
     };
     // A length, or `None` for null.
     let length = || match number()? {
@@ -492,8 +493,9 @@ mod tests {
             b"*-2\r\n",
             b"$3\r\nabcde\r\n",
         ] {
-            let (kind, _) = rejection(data).await;
+            let (kind, message) = rejection(data).await;
             assert_eq!(kind, io::ErrorKind::InvalidData, "{data:?}");
+            assert!(!message.contains("12x"), "{message}");
         }
         let (kind, _) = rejection(b"$5\r\nabc").await;
         assert_eq!(kind, io::ErrorKind::UnexpectedEof);

@@ -8,12 +8,13 @@ use std::time::{Duration, SystemTime};
 
 use netanvil_core::{build_rate_controller, Clock, ControlTiming, StaticRateController, TestClock};
 use netanvil_distributed::node_window::NodeWindows;
-use netanvil_distributed::result_store::StoredTestResult;
 use netanvil_distributed::{
-    AgentCertificate, AgentStatus, DistributedCoordinator, DistributedProgressUpdate,
-    DistributedTestResult, LeaderCommand, Memory, NodeClient, NodeError, NodeStatus,
+    AgentCertificate, AgentStatus, DistributedCoordinator, DistributedTestResult, LeaderCommand,
+    Memory, NodeClient, NodeError, NodeStatus,
 };
+use netanvil_metrics::LatencyHistograms;
 use netanvil_proto::cluster::*;
+use netanvil_proto::LiveView;
 use netanvil_serve::Name;
 use netanvil_types::{
     ClientSignal, ControllerInfo, ControllerType, HoldCommand, MetricsSource, MetricsSummary,
@@ -639,18 +640,21 @@ impl NodeClient for Cluster {
             let mut result = NodeResult {
                 duration_secs: sending.as_secs_f64(),
                 last_sent_secs: sending.as_secs_f64(),
-                counts,
-                abandoned_requests: 1,
-                packets: PacketCounterDeltas {
-                    sent: 10,
-                    received: 5,
-                    lost: 1,
-                    given_up: 4,
-                    surplus: 0,
+                tally: Tally {
+                    counts,
+                    abandoned_requests: Some(1),
+                    packets: PacketCounterDeltas {
+                        sent: 10,
+                        received: 5,
+                        lost: 1,
+                        given_up: 4,
+                        surplus: 0,
+                    },
+                    ..Default::default()
                 },
                 ..Default::default()
             };
-            let histogram = &mut result.histograms.response_time;
+            let histogram = &mut result.tally.histograms.response_time;
             histogram.record_n(10_000_000, counts.requests).unwrap();
             Ok(TestOutcome {
                 error: a.fails_at.map(|_| a.last_words.into()),
@@ -699,7 +703,7 @@ fn scheduled_of(leader_id: &str, cluster: &Cluster, config: TestConfig) -> Coord
 /// What happened during a run.
 struct Seen {
     result: netanvil_types::Result<DistributedTestResult>,
-    progress: Vec<DistributedProgressUpdate>,
+    progress: Vec<LiveView>,
     /// Requests per second of the whole cluster, 10 times per second.
     rates: Vec<f64>,
 }
@@ -754,10 +758,10 @@ async fn the_clock_starts_when_every_agent_is_ready() {
     let result = seen.result();
     assert_eq!(result.error, None);
     assert_eq!(result.duration, secs(10.0));
-    assert_eq!(result.counts.requests, 1000);
+    assert_eq!(result.tally.counts.requests, 1000);
     for node in &result.nodes {
         assert_eq!(node.status, NodeStatus::Completed);
-        assert_eq!(node.result.counts.requests, 500, "{}", node.id);
+        assert_eq!(node.result.tally.counts.requests, 500, "{}", node.id);
         assert!(node.addr.starts_with(&node.id.0), "{}", node.addr);
     }
     assert_eq!(seen.highest_rate(), 100.0);
@@ -919,7 +923,7 @@ async fn agents_are_watched_while_the_rate_changes_all_the_time() {
     let config = steps(0.05, 1, 30);
     let seen = run(&cluster, scheduled(&cluster, config.clone())).await;
     assert_eq!(seen.result().error, None);
-    let requests = seen.result().counts.requests;
+    let requests = seen.result().tally.counts.requests;
     assert!((2995..=3035).contains(&requests), "{requests}");
 
     // Limits are checked as well: 50 errors are reached after 5 seconds.
@@ -946,20 +950,20 @@ async fn the_result_has_what_happened_after_the_last_report() {
     // The last tick is after 9 seconds.
     let seen = run(&cluster, coordinator(&cluster, config(11))).await;
     let result = seen.result();
-    assert_eq!(result.counts.requests, 1100);
-    assert_eq!(result.histograms.response_time.len(), 1100);
-    assert_eq!(result.abandoned_requests, 2);
+    assert_eq!(result.tally.counts.requests, 1100);
+    assert_eq!(result.tally.histograms.response_time.len(), 1100);
+    assert_eq!(result.tally.abandoned_requests, Some(2));
     assert_eq!(
-        result.packets.describe_loss().unwrap(),
+        result.tally.packets.describe_loss().unwrap(),
         "10.00% to 50.00% (2 of 20 datagrams got no reply; gave up early on 8)"
     );
-    let stored = serde_json::to_value(StoredTestResult::from_distributed(result, &[])).unwrap();
+    let document = serde_json::to_value(result.document(&[])).unwrap();
     assert_eq!(
-        stored["packet_loss"],
+        document["packets"]["loss_ratio"],
         serde_json::json!({"min": 0.1, "max": 0.5})
     );
-    assert_eq!(stored["packets"]["given_up"], 8);
-    assert_eq!(seen.progress.last().unwrap().counts.requests, 1100);
+    assert_eq!(document["packets"]["given_up"], 8);
+    assert_eq!(seen.progress.last().unwrap().totals.total_requests, 1100);
     // The agents are free for the next test.
     assert!(before.elapsed() >= secs(19.0));
     assert_eq!(cluster.get("b").stopped, None, "not cut short");
@@ -1025,7 +1029,7 @@ async fn of_two_leaders_that_want_the_same_agents_one_gets_them() {
     let leader = |id| run(&cluster, coordinator_of(id, &cluster, config(10)));
     let (left, right) = tokio::join!(leader("left"), leader("right"));
     assert_eq!(left.result().error, None);
-    assert_eq!(left.result().counts.requests, 1000);
+    assert_eq!(left.result().tally.counts.requests, 1000);
     assert!(right.error().contains("a (a:1): busy"), "{}", right.error());
 }
 
@@ -1182,7 +1186,7 @@ async fn a_short_silence_is_tolerated() {
     let seen = run(&cluster, coordinator(&cluster, config(30))).await;
     let result = seen.result();
     assert_eq!(result.error, None);
-    assert_eq!(result.counts.requests, 3000);
+    assert_eq!(result.tally.counts.requests, 3000);
     // The silent agent is still sending, so nobody else may take its share.
     assert_eq!(seen.highest_rate(), 100.0);
     assert!(cluster.get("a").rates.iter().all(|(_, rps)| *rps == 50.0));
@@ -1210,14 +1214,86 @@ async fn the_others_take_over_from_a_lost_agent() {
         "{error}"
     );
     // What it reported after 3 seconds, not nothing.
-    assert_eq!(result.nodes[1].result.counts.requests, 100);
+    assert_eq!(result.nodes[1].result.tally.counts.requests, 100);
     let last_tick = &seen.progress[seen.progress.len() - 2];
-    assert_eq!(last_tick.active_nodes, 2);
+    let agents = last_tick.agents.as_ref().unwrap();
+    let active: Vec<_> = agents.iter().map(|a| a.active).collect();
+    assert_eq!(active, [true, false, true]);
+    let rates: Vec<_> = agents.iter().map(|a| a.target_rps).collect();
+    assert_eq!(rates, [50.0, 0.0, 50.0]);
     assert_eq!(cluster.get("b").stops, 0, "it hears nothing");
     assert_eq!(
-        last_tick.window.request_rate, 100.0,
+        last_tick.window.as_ref().unwrap().request_rate_rps,
+        100.0,
         "without the lost agent"
     );
+}
+
+/// As in the result, during the test and after it.
+#[tokio::test(start_paused = true)]
+async fn live_latencies_do_not_have_those_of_the_warmup() {
+    let warms_up = Fake {
+        lies: Some(|window| {
+            let mut warmup = LatencyHistograms::default();
+            let requests = window.totals.requests.min(200);
+            warmup.response_time.record_n(10_000_000, requests).unwrap();
+            window.measured.requests -= requests;
+            window.warmup = Some(warmup);
+        }),
+        ..agent("a")
+    };
+    let cluster = Cluster::of(&[warms_up]);
+    let seen = run(&cluster, coordinator(&cluster, config(9))).await;
+    let during = seen.progress.iter().filter(|view| view.window.is_some());
+    let counts: Vec<_> = during
+        .map(|view| (view.latencies.count(), view.totals.total_requests))
+        .collect();
+    assert!(counts.contains(&(100, 100)), "{counts:?}");
+    for (latencies, requests) in counts {
+        assert_eq!(latencies, requests);
+    }
+}
+
+/// The waits are those of all requests, the service times those of the successful ones.
+#[tokio::test(start_paused = true)]
+async fn the_live_view_has_the_waits_for_connections_of_all_agents() {
+    fn times(window: &mut WindowReport, successful: u64, wait_ns: u64, service_ns: u64) {
+        let service = &mut window.histograms.service_time;
+        service.record_n(service_ns, successful).unwrap();
+        let s = &mut window.saturation;
+        s.connection_wait_mean_ns = wait_ns;
+        s.connection_wait_max_ns = 2 * wait_ns;
+        s.service_time_usual_ns = Some(service_ns);
+        s.service_time_mean_ns = Some(2 * service_ns);
+    }
+    let near = Fake {
+        lies: Some(|w| times(w, w.totals.requests, 0, 10_000_000)),
+        ..agent("a")
+    };
+    // Only one of five requests succeeds.
+    let far = Fake {
+        lies: Some(|w| {
+            times(w, w.totals.requests / 5, 30_000_000, 70_000_000);
+            w.saturation.assessment = SaturationAssessment::WaitedForConnections;
+            w.saturation.client_signals = vec![ClientSignal::TooFewConnections];
+        }),
+        ..agent("b")
+    };
+    let cluster = Cluster::of(&[near, far]);
+    let seen = run(&cluster, coordinator(&cluster, config(9))).await;
+    let window = seen.progress.iter().filter_map(|view| view.window.as_ref());
+    let s = &window.last().unwrap().saturation;
+    let near = |ms: Option<f64>, expected: f64| {
+        let ms = ms.unwrap();
+        assert!((ms - expected).abs() < 0.1, "{ms}, not {expected}");
+    };
+    near(s.connection_wait_mean_ms, 15.0);
+    near(s.connection_wait_max_ms, 60.0);
+    near(s.service_time_usual_ms, 20.0);
+    near(s.service_time_mean_ms, 40.0);
+    assert!(s.has_too_few_connections());
+    let assessment = s.assessment.unwrap();
+    assert_eq!(assessment, SaturationAssessment::WaitedForConnections);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1254,7 +1330,7 @@ async fn the_result_of_a_lost_agent_that_is_back_at_the_end_is_fetched() {
     // Its last report that was confirmed is that after 3 seconds. It went on
     // for the length of the lease, which is 10.5 seconds.
     assert_eq!(lost.result.duration_secs, 13.5);
-    assert_eq!(lost.result.counts.requests, 675);
+    assert_eq!(lost.result.tally.counts.requests, 675);
     assert_eq!(cluster.get("b").stops, 1);
 }
 
@@ -1313,11 +1389,10 @@ async fn an_agent_that_only_answers_about_another_test_is_given_up() {
 /// Its last usable report counts, and the others do its part.
 #[tokio::test(start_paused = true)]
 async fn an_agent_whose_numbers_are_impossible_is_given_up() {
-    let lies: [fn(&mut WindowReport); 5] = [
+    let lies: [fn(&mut WindowReport); 4] = [
         |w| w.elapsed_secs = -1.0,
         |w| w.elapsed_secs = f64::INFINITY,
         |w| w.target_rps = -5.0,
-        |w| w.current_rps = f64::NAN,
         |w| w.saturation.rate_achievement = -0.1,
     ];
     for lie in lies {
@@ -1347,7 +1422,7 @@ async fn a_result_is_not_less_than_what_was_reported() {
         error.contains("result is missing") && error.contains("less than"),
         "{error}"
     );
-    let known = seen.result().nodes[1].result.counts.requests;
+    let known = seen.result().nodes[1].result.tally.counts.requests;
     assert!(known > 500, "{known}");
 }
 
@@ -1372,7 +1447,10 @@ async fn the_others_take_over_from_a_failed_agent() {
         // Noticed after 9 seconds.
         let rates = &cluster.get("a").rates;
         assert_eq!((rates[2].1, rates[3].1), (50.0, 100.0));
-        assert_eq!(result.nodes[0].result.counts.requests, 9 * 50 + 21 * 100);
+        assert_eq!(
+            result.nodes[0].result.tally.counts.requests,
+            9 * 50 + 21 * 100
+        );
     }
 }
 
@@ -1388,7 +1466,7 @@ async fn a_test_without_any_agent_left_ends() {
     assert!(before.elapsed() < secs(10.0));
     let error = seen.result().error.as_ref().unwrap();
     assert!(error.contains("2 of 2"), "{error}");
-    assert_eq!(seen.result().counts.requests, 500);
+    assert_eq!(seen.result().tally.counts.requests, 500);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1414,7 +1492,7 @@ async fn limits_apply_to_all_agents_together() {
         let result = seen.result();
         assert_eq!(result.error, None);
         // Checked once per control interval of 3 seconds.
-        let requests = result.counts.requests;
+        let requests = result.tally.counts.requests;
         match exact {
             true => assert_eq!(requests, 1000),
             false => assert!((1000..=1300).contains(&requests), "{requests}"),
@@ -1463,7 +1541,7 @@ async fn a_limited_number_of_requests_is_exact_and_does_not_slow_the_load_down()
     let before = Instant::now();
     let seen = run(&cluster, coordinator(&cluster, config)).await;
     let result = seen.result();
-    assert_eq!((&result.error, result.counts.requests), (&None, 5000));
+    assert_eq!((&result.error, result.tally.counts.requests), (&None, 5000));
     // At 100 rps.
     let secs = before.elapsed().as_secs_f64();
     assert!((50.0..75.0).contains(&secs), "{secs}");
@@ -1499,7 +1577,7 @@ async fn slow_answers_do_not_keep_an_agent_from_its_share_of_the_requests() {
     };
     let before = Instant::now();
     let seen = run(&cluster, coordinator(&cluster, config)).await;
-    assert_eq!(seen.result().counts.requests, 5000);
+    assert_eq!(seen.result().tally.counts.requests, 5000);
     // 50 to send them at 100 rps, and 20 to hear of the last one.
     let secs = before.elapsed().as_secs_f64();
     assert!((70.0..76.0).contains(&secs), "{secs}");
@@ -1761,7 +1839,7 @@ async fn a_cancelled_test_stops_the_agents_and_keeps_its_result() {
                 let seen = run(&cluster, leader).await;
                 let result = seen.result();
                 assert!(result.cancelled);
-                let sent = result.counts.requests;
+                let sent = result.tally.counts.requests;
                 assert!(
                     sent.abs_diff(requests) < 150,
                     "{sent} instead of {requests}"
@@ -1814,7 +1892,7 @@ async fn a_test_can_be_cancelled_while_the_leader_looks_for_its_agents() {
                 let error = match cancels {
                     true => {
                         assert!(seen.result().cancelled);
-                        assert_eq!(seen.result().counts.requests, 0);
+                        assert_eq!(seen.result().tally.counts.requests, 0);
                         seen.result().error.clone().unwrap()
                     }
                     false => seen.error(),
@@ -1971,7 +2049,7 @@ async fn the_second_attempt_does_not_wait_for_agents_that_do_not_answer() {
             );
             assert!(error.contains("totals only have") && error.ends_with(": b"));
             // What is known of it still counts.
-            let requests = result.nodes[1].result.counts.requests;
+            let requests = result.nodes[1].result.tally.counts.requests;
             assert!(requests >= 250, "{requests}");
         })
         .await;
@@ -2031,7 +2109,7 @@ async fn the_second_attempt_reaches_an_agent_after_a_short_trouble() {
                 for node in &result.nodes {
                     assert_eq!(node.status, NodeStatus::Completed);
                     // Only its final result has them.
-                    assert_eq!(node.result.abandoned_requests, 1);
+                    assert_eq!(node.result.tally.abandoned_requests, Some(1));
                 }
                 assert_eq!(cluster.get("b").drains_for, 0.0);
             }
@@ -2273,7 +2351,11 @@ async fn the_total_rate_holds_when_only_answers_are_lost_or_late() {
             assert_eq!(result.nodes[1].status, NodeStatus::Lost);
             // The others take over soon after.
             assert_eq!(seen.rates[250], 100.0);
-            assert!(result.counts.requests > 11_500, "{:?}", result.counts);
+            assert!(
+                result.tally.counts.requests > 11_500,
+                "{:?}",
+                result.tally.counts
+            );
         }
     }
 
@@ -2285,7 +2367,7 @@ async fn the_total_rate_holds_when_only_answers_are_lost_or_late() {
     let cluster = Cluster::of(&[agent("a"), hiccup]);
     let seen = run(&cluster, coordinator(&cluster, config(30))).await;
     assert_eq!(seen.result().error, None);
-    assert_eq!(seen.result().counts.requests, 3000);
+    assert_eq!(seen.result().tally.counts.requests, 3000);
     assert_eq!(seen.highest_rate(), 100.0);
 }
 
@@ -2308,7 +2390,7 @@ async fn agents_on_a_slow_link_take_part_with_a_short_control_interval() {
         let seen = run(&cluster, coordinator(&cluster, short(30))).await;
         let result = seen.result();
         assert_eq!(result.error, None, "{delay}");
-        assert_eq!(result.counts.requests, 3000, "{delay}");
+        assert_eq!(result.tally.counts.requests, 3000, "{delay}");
     }
 
     // One that is gone is still replaced soon: after its lease of 5 seconds, the
@@ -2346,7 +2428,7 @@ async fn agents_are_watched_more_often_than_the_rate_is_controlled() {
     let lease = cluster.get("a").config.unwrap().lease_ms;
     assert_eq!(lease, 8750, "3.5 times a quarter of the interval");
     assert_eq!(cluster.get("a").rates[2].1, 100.0, "after 5 seconds");
-    let requests = seen.result().counts.requests;
+    let requests = seen.result().tally.counts.requests;
     assert!((3140..3500).contains(&requests), "{requests}");
     let summaries = &recorded.lock().unwrap().summaries;
     assert_eq!(summaries.len(), 3);
@@ -2370,7 +2452,7 @@ async fn an_agent_may_have_started_without_an_answer() {
         let seen = run(&cluster, coordinator(&cluster, config(30))).await;
         let result = seen.result();
         assert_eq!(result.error, None);
-        assert_eq!(result.counts.requests, 3000);
+        assert_eq!(result.tally.counts.requests, 3000);
         let started = |id| cluster.get(id).started.unwrap();
         // A fifth of the lease of 10.5 seconds later.
         let late = started("b") - started("a");
@@ -2389,8 +2471,12 @@ async fn load_is_not_denied_when_an_agent_cannot_be_started() {
     let seen = run(&cluster, coordinator(&cluster, config(3600))).await;
     assert!(before.elapsed() < secs(20.0));
     let result = seen.result();
-    assert!(result.counts.requests > 400, "{:?}", result.counts);
-    assert_eq!(result.nodes[1].result.counts.requests, 0);
+    assert!(
+        result.tally.counts.requests > 400,
+        "{:?}",
+        result.tally.counts
+    );
+    assert_eq!(result.nodes[1].result.tally.counts.requests, 0);
     let error = result.error.as_ref().unwrap();
     assert!(error.contains("1 of 2") && error.contains("b (b:1)"));
     assert!(error.contains("did not confirm the start"), "{error}");
@@ -2407,7 +2493,7 @@ async fn fast_agents_wait_for_those_that_get_the_test_slowly() {
     let cluster = Cluster::of(&[agent("a"), slow]);
     let seen = run(&cluster, coordinator(&cluster, config(10))).await;
     assert_eq!(seen.result().error, None);
-    assert_eq!(seen.result().counts.requests, 1000);
+    assert_eq!(seen.result().tally.counts.requests, 1000);
 
     // The one that is too slow is blamed, and the other is free.
     let stuck = Fake {
@@ -2447,7 +2533,7 @@ async fn an_earlier_test_of_the_same_leader_is_ended() {
     let cluster = Cluster::of(&[agent("a"), busy("l", 20)]);
     let seen = run(&cluster, coordinator(&cluster, config(10))).await;
     assert_eq!(seen.result().error, None);
-    assert_eq!(seen.result().counts.requests, 1000);
+    assert_eq!(seen.result().tally.counts.requests, 1000);
 
     // It does not wait for the last requests if nobody else does.
     let cluster = Cluster::of(&[agent("a"), busy("l", 10_000)]);
@@ -2536,12 +2622,10 @@ async fn warnings_of_agents_are_part_of_the_result() {
     let cluster = Cluster::of(&[warns, agent("b")]);
     let seen = run(&cluster, coordinator(&cluster, config(20))).await;
     assert_eq!(seen.result().error, None);
-    let stored = StoredTestResult::from_distributed(seen.result(), &[]);
     let warnings = ["few ports", "no CPU time left"];
-    assert_eq!(stored.nodes[0].warnings, warnings);
-    let json = serde_json::to_value(&stored).unwrap();
-    assert_eq!(json["nodes"][0]["warnings"], serde_json::json!(warnings));
-    assert_eq!(json["nodes"][1].get("warnings"), None);
+    let json = serde_json::to_value(seen.result().document(&[])).unwrap();
+    assert_eq!(json["agents"][0]["warnings"], serde_json::json!(warnings));
+    assert_eq!(json["agents"][1].get("warnings"), None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2581,7 +2665,7 @@ async fn a_rate_that_is_held_early_applies_from_the_start() {
     let hold = LeaderCommand::Hold(HoldCommand::Hold(30.0));
     leader.commands().send(hold).unwrap();
     let seen = run(&cluster, leader).await;
-    assert_eq!(seen.result().counts.requests, 150);
+    assert_eq!(seen.result().tally.counts.requests, 150);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2599,7 +2683,7 @@ async fn a_stop_is_repeated_until_it_is_confirmed() {
     let seen = run(&cluster, coordinator(&cluster, config)).await;
     assert_eq!(seen.result().error, None);
     // After 12 seconds, and 2.1 seconds for each stop that was lost.
-    let requests = seen.result().counts.requests;
+    let requests = seen.result().tally.counts.requests;
     assert!((1800..=1900).contains(&requests), "{requests}");
     assert!(before.elapsed() < secs(20.0));
 }
@@ -2617,7 +2701,7 @@ async fn agents_may_drain_as_long_as_the_test_allows() {
     };
     let seen = run(&cluster, coordinator(&cluster, config)).await;
     assert_eq!(seen.result().error, None);
-    assert_eq!(seen.result().abandoned_requests, 1);
+    assert_eq!(seen.result().tally.abandoned_requests, Some(1));
 }
 
 /// Its threads may be busy with the plugin while nothing else is left to do.

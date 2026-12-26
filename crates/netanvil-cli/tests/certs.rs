@@ -130,7 +130,8 @@ fn the_first_steps_lead_to_a_leader_with_two_agents() {
     }
     let (code, stdout, stderr) = finish(&mut user.shell(&line));
     assert_eq!(code, 0, "{stderr}");
-    assert!(stdout.contains("Nodes:          2\n"), "{stdout}");
+    let agents = stdout.split_once("  Agents:\n").expect(&stdout).1;
+    assert_eq!(agents.matches(" req/s, ").count(), 2, "{stdout}");
     assert!(!target.requests().is_empty());
 }
 
@@ -237,7 +238,8 @@ fn a_cluster_comes_about_as_the_readme_says() {
     );
     let (code, stdout, stderr) = finish(&mut leader.shell(&line));
     assert_eq!(code, 0, "{stderr}");
-    assert!(stdout.contains("Nodes:          2\n"), "{stdout}");
+    let agents = stdout.split_once("  Agents:\n").expect(&stdout).1;
+    assert_eq!(agents.matches(" req/s, ").count(), 2, "{stdout}");
     assert!(!target.requests().is_empty());
 }
 

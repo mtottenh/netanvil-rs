@@ -16,6 +16,7 @@ use axum::http::Request;
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use axum::Router;
+use base64::Engine as _;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::server::WantsServerCert;
 use rustls::version::TLS12;
@@ -981,7 +982,12 @@ fn pages_are_not_of_the_same_origin_as_the_service() {
     assert!(policy.contains(&"default-src 'none'"), "{policy:?}");
     let (_, script) = page.split_once("src=\"").unwrap();
     let (script, _) = script.split_once('"').unwrap();
-    let only_script = format!("script-src 'unsafe-inline' {script}");
+    let (_, inline) = page.split_once("<script>").unwrap();
+    let (inline, _) = inline.split_once("</script>").unwrap();
+    let hash = ring::digest::digest(&ring::digest::SHA256, inline.as_bytes());
+    let hash = base64::engine::general_purpose::STANDARD.encode(hash);
+    // Any other script would not run, nor would this one after a change.
+    let only_script = format!("script-src 'sha256-{hash}' {script}");
     assert!(policy.contains(&only_script.as_str()), "{policy:?}");
     let others = policy.iter().filter(|part| part.contains("-src "));
     let others: Vec<_> = others.filter(|part| **part != only_script).collect();

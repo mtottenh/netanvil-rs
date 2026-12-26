@@ -1457,6 +1457,33 @@ fn one_large_answer_is_made_at_a_time() {
     assert_eq!(at_a_time(1), 3);
 }
 
+/// Takes itself for small.
+#[utoipa::path(get, path = "/grown", responses((status = 200)))]
+async fn get_grown(answers: LargeAnswers) -> Result<axum::response::Response, Refused> {
+    answers.make(Some(1), || Ok(" ".repeat(LONG))).await
+}
+
+#[test]
+fn an_answer_that_is_larger_than_expected_needs_a_place() {
+    let service = bind(Port::LeaderServer);
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_grown));
+    let addr = serve(service, routes);
+    let ask = move || {
+        let mut stream = connect(addr, Some("viewer:ann"));
+        let request = "GET /grown HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.read_exact(&mut [0; 100]).unwrap();
+        stream
+    };
+    let begun = std::time::Instant::now();
+    let mut first = ask();
+    let next = std::thread::spawn(ask);
+    std::thread::sleep(3 * begun.elapsed());
+    assert!(!next.is_finished());
+    first.read_to_end(&mut Vec::new()).unwrap();
+    next.join().unwrap();
+}
+
 /// Forgets that there can be many.
 #[utoipa::path(get, path = "/list", responses((status = 200)))]
 async fn get_list() -> String {

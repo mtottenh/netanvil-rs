@@ -362,14 +362,17 @@ async fn discard(mut body: Body, patience: Duration) {
 pub(crate) const DOCS_SCRIPT: &str =
     "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.89.0/dist/browser/standalone.js";
 
+/// The hash of the script that is in `docs.html` itself. A test compares them.
+const INLINE_SCRIPT: &str = "sha256-WFDb9FxtFDm3BoI1esseG1QatILMj0j0cpMxroryPtw=";
+
 /// Keep the script of a page away from the service that it describes, and let it neither
-/// load nor send anything else.
+/// load nor send anything else by itself.
 pub(crate) async fn sandbox(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     let policy = format!(
         "sandbox allow-scripts allow-popups; default-src 'none'; \
-         script-src 'unsafe-inline' {DOCS_SCRIPT}; style-src 'unsafe-inline'; \
+         script-src '{INLINE_SCRIPT}' {DOCS_SCRIPT}; style-src 'unsafe-inline'; \
          img-src data:; font-src data:; base-uri 'none'; form-action 'none'"
     );
     headers.insert(

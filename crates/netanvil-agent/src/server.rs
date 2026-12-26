@@ -16,12 +16,12 @@ use std::time::Duration;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::Json;
-use netanvil_core::TestResult;
 use netanvil_types::old_format::{explain_test, IF_LARGE};
+use netanvil_types::text::printable;
 use netanvil_types::{NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig};
 
 use netanvil_api::control::{self, Controls, Needed, Purpose, RunningTest};
-use netanvil_api::SharedState;
+use netanvil_api::{document, SharedState};
 use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::*;
 use netanvil_serve::{
@@ -176,12 +176,7 @@ pub fn route_list() -> Vec<Route> {
 /// Whoever uses an agent can use all of it, except that others can read metrics.
 fn routes() -> Routes<Agent> {
     let drive = Permission::DriveAgent;
-    let needed = Needed {
-        look: drive,
-        signal: drive,
-        change: drive,
-    };
-    let routes = control::routes(needed)
+    let routes = control::routes()
         .add_large(drive, route!(post_test_start))
         .add(drive, route!(get_test_result))
         .add(drive, route!(get_info));
@@ -189,6 +184,12 @@ fn routes() -> Routes<Agent> {
 }
 
 impl Controls for Agent {
+    const NEEDED: Needed = Needed {
+        look: Permission::DriveAgent,
+        signal: Permission::DriveAgent,
+        change: Permission::DriveAgent,
+    };
+
     fn test(&self, purpose: Purpose) -> Result<RunningTest, Refused> {
         let node = self.lock();
         let test = node.active_test().ok_or_else(no_test)?;
@@ -326,27 +327,27 @@ fn rejected(error: StartError) -> Refused {
         StartError::Rejected(e) => Refused::invalid(e),
         StartError::Failed(e) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    tracing::warn!("test rejected: {}", refused.error);
+    tracing::warn!("test rejected: {}", printable(&refused.error));
     refused
 }
 
 /// The result of the last test, of a leader as well.
 #[utoipa::path(get, path = "/test/result",
     responses(
-        (status = 200, body = Object),
+        (status = 200, body = ResultDocument),
         (status = 404, body = ApiResponse, description = "There is none, or the test has failed"),
     ),
     tag = "agent")]
-async fn get_test_result(State(state): State<Agent>) -> Result<Json<TestResult>, Refused> {
+async fn get_test_result(State(state): State<Agent>) -> Result<Json<ResultDocument>, Refused> {
     let node = state.lock();
     let outcome = node.test.as_ref().and_then(|t| t.outcome.as_ref());
     let Outcome { result, error, .. } =
         outcome.ok_or_else(|| Refused::not_found("no test result available"))?;
     match (result, error) {
-        // The test failed, but what is known of it may still help.
-        (Some(r), _) if r.stuck_threads > 0 => Ok(Json(r.clone())),
+        // The test failed, but what is known of it may still help. It says what is missing.
+        (Some(r), Some(_)) if r.stuck_threads > 0 => Ok(Json(document(r, None, None))),
         (_, Some(e)) => Err(Refused::not_found(format!("the last test failed: {e}"))),
-        (Some(r), None) => Ok(Json(r.clone())),
+        (Some(r), None) => Ok(Json(document(r, None, None))),
         (None, None) => Err(Refused::not_found("no test result available")),
     }
 }

@@ -21,7 +21,8 @@ use crate::reply_times::ReplyTimes;
 ///    and passes that on to the next in line if this fails,
 /// 3. [`has_connection`](Self::has_connection) in any case, whether the request
 ///    had to wait or not,
-/// 4. [`is_over`](Self::is_over) once the request has succeeded or failed.
+/// 4. [`may_send`](Self::may_send) once a new connection is open,
+/// 5. [`is_over`](Self::is_over) once the request has succeeded or failed.
 ///
 /// The first two say when the queue has to be served out of order once.
 pub struct ConnectionWait {
@@ -88,9 +89,19 @@ impl ConnectionWait {
         self.start
     }
 
-    /// Whether the timeout has passed. What is there already is looked at before a
+    /// Fails if the timeout has passed. What is there already is looked at before a
     /// request ends, but nothing new must begin: nobody would wait for the reply.
-    pub fn is_out_of_time(&self, now: Instant) -> bool {
+    ///
+    /// To be called before the request is sent, if there was anything to wait for since
+    /// it started or since [`ends`](Self::ends).
+    pub fn may_send(&self, now: Instant) -> Result<(), ExecutionError> {
+        match self.is_out_of_time(now) {
+            true => Err(self.timed_out().unwrap_or(ExecutionError::Timeout)),
+            false => Ok(()),
+        }
+    }
+
+    fn is_out_of_time(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.start) >= self.timeout.get()
     }
 

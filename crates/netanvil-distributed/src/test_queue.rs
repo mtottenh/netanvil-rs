@@ -11,10 +11,12 @@ use std::time::{Duration, SystemTime};
 
 use axum::http::StatusCode;
 use netanvil_proto::cluster::{LastUse, TestRef};
+use netanvil_proto::{LiveView, ResultDocument};
 use netanvil_serve::{
     shortened, timestamp, Caller, ClientTls, JsonSize, Permission, Refused, Who, MAX_BODY_BYTES,
     MAX_VALUES,
 };
+use netanvil_types::text::printable;
 use netanvil_types::{
     ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
 };
@@ -23,13 +25,10 @@ use tokio::sync::oneshot::Receiver;
 use crate::agents::{look_after, Memory, LOOK_AGAIN};
 use crate::client::HttpNodeClient;
 use crate::coordinator::{
-    longest, DistributedCoordinator, DistributedProgressUpdate, DistributedTestResult,
-    LeaderCommand, NodeStatus,
+    longest, DistributedCoordinator, DistributedTestResult, LeaderCommand, NodeStatus,
 };
 use crate::leader_server::LeaderMetricsState;
-use crate::result_store::{
-    entry_json, in_excess, Files, ResultStore, StoredTestEntry, StoredTestResult,
-};
+use crate::result_store::{entry_json, in_excess, Files, ResultStore, StoredTestEntry};
 use crate::signal::HttpSignalPoller;
 use crate::test_info::{plugin_sha256, TestId, TestInfo, TestStatus};
 use crate::tests_by_id::TestsById;
@@ -104,7 +103,7 @@ struct QueueEntry {
 
 impl QueueEntry {
     /// What has to be in its file. That is no place for secrets. This can take long.
-    fn to_store(&self, result: Option<StoredTestResult>) -> StoredTestEntry {
+    fn to_store(&self, result: Option<ResultDocument>) -> StoredTestEntry {
         let mut config = TestConfig::clone(&self.config);
         config.withhold_secrets();
         StoredTestEntry {
@@ -122,7 +121,7 @@ struct Finished {
     info: TestInfo,
     /// `None` if it is large, or not known to be missing on the disk.
     config: Option<TestConfig>,
-    result: Option<StoredTestResult>,
+    result: Option<ResultDocument>,
     number: u64,
     /// See [`QueueEntry::bytes`].
     bytes: Option<u64>,
@@ -131,7 +130,7 @@ struct Finished {
 struct RunningTest {
     entry: QueueEntry,
     /// Live progress from the coordinator.
-    progress: Arc<Mutex<Option<DistributedProgressUpdate>>>,
+    progress: Arc<Mutex<Option<LiveView>>>,
     commands: flume::Sender<LeaderCommand>,
     /// It generates no more load, or was cancelled. Changes come too late.
     is_ending: Arc<AtomicBool>,
@@ -283,7 +282,7 @@ impl TestQueue {
             } else {
                 "the leader ended while the test was running, or could not store its result".into()
             };
-            tracing::warn!(test_id = %info.id, "the test has failed: {error}");
+            tracing::warn!(test_id = %info.id, "the test has failed: {}", printable(&error));
             entry.info.status = TestStatus::Failed;
             entry.info.completed_at = Some(timestamp(SystemTime::now()));
             entry.info.error = Some(error);
@@ -424,7 +423,7 @@ impl TestQueue {
 
     /// Get a finished test, whether it could be stored or not. `None` as long as
     /// it has not finished.
-    pub fn get_finished(&self, id: &TestId) -> Option<(TestInfo, Option<StoredTestResult>)> {
+    pub fn get_finished(&self, id: &TestId) -> Option<(TestInfo, Option<ResultDocument>)> {
         let info = self.get_info(id).filter(|i| i.status.is_final())?;
         Some((info, self.get_result(id)))
     }
@@ -466,7 +465,7 @@ impl TestQueue {
     }
 
     /// Get the result of a finished test.
-    pub fn get_result(&self, id: &TestId) -> Option<StoredTestResult> {
+    pub fn get_result(&self, id: &TestId) -> Option<ResultDocument> {
         let inner = self.lock();
         if let Some(test) = inner.unstored(id) {
             return test.result.clone();
@@ -478,7 +477,7 @@ impl TestQueue {
     }
 
     /// Get live progress for the currently running test.
-    pub fn get_progress(&self, id: &TestId) -> Option<DistributedProgressUpdate> {
+    pub fn get_progress(&self, id: &TestId) -> Option<LiveView> {
         let inner = self.lock();
         let progress = inner.running(id)?.progress.lock().unwrap().clone();
         progress
@@ -828,7 +827,7 @@ fn still_unwanted(
     result: &DistributedTestResult,
 ) -> Vec<String> {
     // It has then ended the earlier ones on every agent.
-    let has_begun = !result.cancelled || result.counts.requests > 0;
+    let has_begun = !result.cancelled || result.tally.counts.requests > 0;
     let has_lost = result.nodes.iter().any(|n| n.status == NodeStatus::Lost);
     let is_left = |id: &&String| match **id == latest.0 {
         true => has_lost,
@@ -849,17 +848,15 @@ impl QueueInner {
         }
         let criteria = &entry.config.criteria;
         let (status, result, error) = match outcome {
-            Ok(r) => {
+            Ok(mut r) => {
+                // The document repeats it.
+                r.error = r.error.map(shortened);
                 let status = match &r.error {
                     _ if r.cancelled => TestStatus::Cancelled,
                     Some(_) => TestStatus::Failed,
                     None => TestStatus::Completed,
                 };
-                (
-                    status,
-                    Some(StoredTestResult::from_distributed(&r, criteria)),
-                    r.error,
-                )
+                (status, Some(r.document(criteria)), r.error)
             }
             Err(e) => {
                 entry.info.invalid = matches!(e, NetAnvilError::Config(_));
@@ -1072,19 +1069,22 @@ impl QueueInner {
         &mut self,
         mut entry: QueueEntry,
         status: TestStatus,
-        result: Option<StoredTestResult>,
+        result: Option<ResultDocument>,
         error: Option<String>,
     ) -> Option<ToStore> {
         // It has those of all agents, and is in the list of all tests.
         let error = error.map(shortened);
         let info = &mut entry.info;
         match (&error, &result) {
-            (Some(error), _) => tracing::error!(test_id = %info.id, %status, "test ended: {error}"),
+            (Some(error), _) => {
+                let error = printable(error);
+                tracing::error!(test_id = %info.id, %status, "test ended: {error}")
+            }
             (None, Some(r)) => tracing::info!(
                 test_id = %info.id,
                 %status,
-                total_requests = r.total_requests,
-                total_errors = r.total_errors,
+                total_requests = r.figures.totals.total_requests,
+                total_errors = r.figures.totals.total_errors,
                 "test ended"
             ),
             (None, None) => tracing::info!(test_id = %info.id, %status, "test ended"),
@@ -1155,7 +1155,7 @@ impl QueueInner {
 struct ToStore {
     files: Files,
     entry: QueueEntry,
-    result: Option<StoredTestResult>,
+    result: Option<ResultDocument>,
     /// See [`StoredTestEntry::ended`].
     ended: u64,
 }
@@ -1801,9 +1801,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
         let id = queue.enqueue(config(), &operator("olga")).unwrap();
-        queue.fail_first(&id, "x".repeat(1 << 20));
-        let error = queue.get_info(&id).unwrap().error.unwrap();
-        assert_eq!(error.len(), netanvil_serve::MAX_ERROR_BYTES);
+        let long = "x".repeat(1 << 20);
+        queue.fail_first(&id, long.clone());
+        let of_info = |queue: &TestQueue, id| queue.get_info(id).unwrap().error;
+        let limit = Some(netanvil_serve::MAX_ERROR_BYTES);
+        assert_eq!(of_info(&queue, &id).map(|e| e.len()), limit);
+
+        let (queue, id) = with_running(false);
+        queue.record_outcome(Ok(DistributedTestResult {
+            error: Some(long),
+            ..distributed()
+        }));
+        let of_result = queue.get_result(&id).unwrap().error;
+        assert_eq!(of_result.as_ref().map(|e| e.len()), limit);
+        assert_eq!(of_result, of_info(&queue, &id));
     }
 
     /// Everybody who asks for the state of a test and whoever runs one would wait as well.
@@ -1871,8 +1882,8 @@ mod tests {
         assert_eq!(status(&queue.lock()), TestStatus::Completed);
         assert!(queue.lock().unstored.is_empty() && queue.lock().running.is_none());
         assert_eq!(
-            queue.get_result(&id).unwrap().total_requests,
-            distributed().counts.requests
+            queue.get_result(&id).unwrap().figures.totals.total_requests,
+            distributed().tally.counts.requests
         );
     }
 

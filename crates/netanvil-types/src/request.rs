@@ -217,7 +217,7 @@ pub enum ClientError {
     PortsExhausted(String),
 
     /// The process or system file descriptor limit was reached.
-    #[error("file descriptors exhausted: {0}")]
+    #[error("{0}")]
     FdsExhausted(String),
 
     /// The request cannot be expressed in the selected protocol.

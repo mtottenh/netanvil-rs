@@ -18,6 +18,7 @@ use netanvil_proto::cluster::{
 };
 use netanvil_runner::{Hooks, Machine, PreparedTest};
 use netanvil_serve::{shortened_to, Caller, Refused, ServerTls, Service, Who};
+use netanvil_types::text::printable;
 use netanvil_types::{
     NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, PluginLimits, SubmissionPolicy,
     TestConfig,
@@ -799,7 +800,7 @@ impl Agent {
                 total_errors = r.total_errors,
                 "test completed"
             ),
-            Err(e) => tracing::error!("test failed: {}", why_failed(e)),
+            Err(e) => tracing::error!("test failed: {}", printable(&why_failed(e))),
         }
         let (mut outcome, error) = match result {
             Ok(result) => (

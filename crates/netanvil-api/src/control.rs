@@ -16,7 +16,6 @@ use netanvil_types::target::Targets;
 use netanvil_types::{check_headers, ControllerView, HoldCommand, Protocol};
 use serde_json::Value;
 
-use crate::prometheus;
 use crate::state::SharedState;
 
 /// The coordinator answers at once, unless its machine is overloaded.
@@ -50,6 +49,8 @@ impl RunningTest {
 
 /// Where the control API finds its test. The state of the handlers.
 pub trait Controls: Clone + Send + Sync + 'static {
+    const NEEDED: Needed;
+
     /// The test, or why it is not available for that. One that sends no more
     /// requests, or was told to stop, never is: see [`is_ending`].
     fn test(&self, purpose: Purpose) -> Result<RunningTest, Refused>;
@@ -82,19 +83,20 @@ pub struct Needed {
     /// For everything else that only looks at the test.
     pub look: Permission,
     pub signal: Permission,
-    /// For all other changes, and to end the test.
+    /// For all other changes, to end the test, and to see what comes from its target or
+    /// its plugin.
     pub change: Permission,
 }
 
 /// The routes of the control API.
 #[allow(deprecated)] // `PUT /rate` still works.
-pub fn routes<C: Controls>(needed: Needed) -> Routes<C> {
+pub fn routes<C: Controls>() -> Routes<C> {
     let metrics = Permission::ReadMetrics;
     let Needed {
         look,
         signal,
         change,
-    } = needed;
+    } = C::NEEDED;
     Routes::default()
         .add(metrics, route!(get_metrics::<C>))
         .add(metrics, route!(get_metrics_prometheus::<C>))
@@ -125,15 +127,22 @@ async fn get_status<C: Controls>(State(controls): State<C>) -> Json<TestStatus> 
 }
 
 /// All numbers, as of the latest control interval.
+///
+/// The messages in `first_errors` are only shown to those who may change the test.
 #[utoipa::path(get, path = "/metrics",
     responses(
-        (status = 200, body = MetricsView,
+        (status = 200, body = LiveView,
          description = "Or, before there are any: `{\"ok\": false, \"error\": \"no metrics yet\"}`"),
     ),
     tag = "control")]
-async fn get_metrics<C: Controls>(State(controls): State<C>) -> Response {
+async fn get_metrics<C: Controls>(State(controls): State<C>, caller: Caller) -> Response {
     match controls.shown().get_metrics() {
-        Some(metrics) => Json(metrics).into_response(),
+        Some(mut metrics) => {
+            if !caller.may(C::NEEDED.change) {
+                metrics.totals.hide_messages();
+            }
+            Json(metrics).into_response()
+        }
         None => Json(ApiResponse::error("no metrics yet")).into_response(),
     }
 }
@@ -146,9 +155,8 @@ async fn get_metrics_prometheus<C: Controls>(
     State(controls): State<C>,
     own: OwnCertificate,
 ) -> impl IntoResponse {
-    let format = "text/plain; version=0.0.4; charset=utf-8";
-    let body = prometheus::exposition(&controls.shown()) + &own.exposition(&[]);
-    ([(header::CONTENT_TYPE, format)], body)
+    let body = controls.shown().prometheus() + &own.exposition(&[]);
+    ([(header::CONTENT_TYPE, prometheus::CONTENT_TYPE)], body)
 }
 
 /// The older name of `PUT /hold`.
@@ -397,6 +405,12 @@ mod tests {
         assert!(resolve(Protocol::Http, vec![]).await.is_err());
     }
 
+    const ANYTHING: Needed = Needed {
+        look: Permission::ReadTests,
+        signal: Permission::PushSignal,
+        change: Permission::ControlAnyTest,
+    };
+
     /// A test that ends after it was looked at for the first time.
     #[derive(Clone)]
     struct EndsSoon {
@@ -405,6 +419,8 @@ mod tests {
     }
 
     impl Controls for EndsSoon {
+        const NEEDED: Needed = ANYTHING;
+
         fn test(&self, _: Purpose) -> Result<RunningTest, Refused> {
             match self.was_looked_at.swap(true, Ordering::SeqCst) {
                 false => Ok(self.test.clone()),
@@ -426,6 +442,8 @@ mod tests {
         #[derive(Clone)]
         struct Runs(RunningTest);
         impl Controls for Runs {
+            const NEEDED: Needed = ANYTHING;
+
             fn test(&self, _: Purpose) -> Result<RunningTest, Refused> {
                 Ok(self.0.clone())
             }

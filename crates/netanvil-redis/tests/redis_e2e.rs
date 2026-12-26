@@ -83,6 +83,10 @@ fn handle(mut stream: TcpStream, log: impl Fn(&[String])) {
         let reply = match parts[..] {
             ["PING"] => "+PONG\r\n".into(),
             ["AUTH", "secret"] | ["SELECT", "3"] => "+OK\r\n".into(),
+            ["AUTH", "slow"] => {
+                std::thread::sleep(Duration::from_millis(50));
+                "+OK\r\n".into()
+            }
             ["AUTH", _] => "-WRONGPASS invalid password\r\n".into(),
             ["SET", key, value] => {
                 store.insert(key.to_owned(), value.to_owned());
@@ -119,7 +123,8 @@ fn handle(mut stream: TcpStream, log: impl Fn(&[String])) {
             }
             ["HANG"] => continue,
             ["CLOSE"] => return,
-            _ => "-ERR unknown command\r\n".into(),
+            // It repeats the start of what it has got, as Redis does.
+            _ => format!("-ERR unknown command '{:.128}'\r\n", parts.join("' '")),
         };
         if stream.write_all(reply.as_bytes()).is_err() {
             return;
@@ -166,7 +171,7 @@ async fn replies_map_to_status_and_error() {
         (&["BLPOP", "k", "1"], 1, None),
         (&["SPLIT"], 0, None),
         (&["LARGE", "3000000"], 0, None),
-        (&["NONSENSE"], 2, Some("ERR unknown command")),
+        (&["NONSENSE", "token"], 2, Some("ERR unknown command '…'")),
         (&["EXEC"], 2, Some("WRONGTYPE bad value")),
     ];
     for (command, status, error) in cases {
@@ -463,7 +468,7 @@ async fn bodies_are_replies_as_they_are_on_the_wire() {
         ("LARGE", vec!["100000"], &long, 0),
         ("SPLIT", vec![], "*2\r\n$5\r\nhello\r\n:42\r\n", 0),
         // Errors are replies as well.
-        ("WHAT", vec![], "-ERR unknown command\r\n", 2),
+        ("WHAT", vec![], "-ERR unknown command 'WHAT'\r\n", 2),
         ("EXEC", vec![], "*2\r\n+OK\r\n-WRONGTYPE bad value\r\n", 2),
     ] {
         let spec = RedisRequestSpec {
@@ -480,5 +485,76 @@ async fn bodies_are_replies_as_they_are_on_the_wire() {
         assert_eq!(r.error.is_some(), status == 2);
         let r = RedisExecutor::new(TIMEOUT).execute(&spec, &context()).await;
         assert!(r.response_body.is_none());
+    }
+}
+
+/// The worker is held up until all time is over. Then the connection is there, but
+/// nobody would wait for the reply. A request that starts at that moment waits for the
+/// connection, as there can only be one.
+#[compio::test]
+async fn a_connection_that_is_ready_too_late_is_left_to_the_next_command() {
+    let timeout = Duration::from_millis(400);
+    let ping: &[&str] = &["PING"];
+    let (auth, slow, select): (&[_], &[_], &[_]) =
+        (&["AUTH", "secret"], &["AUTH", "slow"], &["SELECT", "3"]);
+    for (password, db, policy, held_up_in_auth, expected) in [
+        (
+            None,
+            None,
+            ConnectionPolicy::KeepAlive,
+            false,
+            vec![vec![ping]],
+        ),
+        (
+            None,
+            None,
+            ConnectionPolicy::AlwaysNew,
+            false,
+            vec![vec![], vec![ping]],
+        ),
+        // It is prepared by the one that uses it.
+        (
+            Some("secret"),
+            Some(3),
+            ConnectionPolicy::KeepAlive,
+            false,
+            vec![vec![auth, select, ping]],
+        ),
+        // Once is enough.
+        (
+            Some("slow"),
+            None,
+            ConnectionPolicy::KeepAlive,
+            true,
+            vec![vec![slow, ping]],
+        ),
+    ] {
+        let server = start();
+        let executor = RedisExecutor::with_config(RedisConfig {
+            request_timeout: timeout,
+            password: password.map(Into::into),
+            db,
+            max_connections: 1,
+            policy,
+            ..Default::default()
+        });
+        // It runs first whenever anything happens, and lets the kernel connect.
+        let next = async {
+            netanvil_net::take_turn().await;
+            while held_up_in_auth && server.commands() == 0 {
+                compio::time::sleep(Duration::from_millis(1)).await;
+            }
+            std::thread::sleep(timeout + Duration::from_millis(100));
+            run(&executor, &server, ping).await
+        };
+        let (next, late) = futures::join!(next, run(&executor, &server, ping));
+        let error = &late.error;
+        assert!(
+            matches!(error, Some(ExecutionError::Timeout)),
+            "{expected:?}: {error:?}"
+        );
+        assert_eq!(late.bytes_sent, 0, "{expected:?}");
+        assert!(next.error.is_none(), "{expected:?}: {:?}", next.error);
+        assert_eq!(*server.log.lock().unwrap(), expected);
     }
 }

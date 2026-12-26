@@ -976,6 +976,14 @@ fn a_service_describes_all_that_it_has() {
         names.dedup();
         assert_eq!(names.len(), count, "{name}: {names:?}");
 
+        let schemas = document["components"]["schemas"].as_object().unwrap();
+        let undescribed = schemas.iter().filter(|(name, schema)| {
+            let is_of_rust = ["BTreeMap", "Vec"].contains(&name.as_str());
+            !is_of_rust && !schema["description"].is_string()
+        });
+        let undescribed: Vec<_> = undescribed.map(|(name, _)| name).collect();
+        assert!(undescribed.is_empty(), "{name}: {undescribed:?}");
+
         let mut referred = Vec::new();
         references(&document, &mut referred);
         assert!(!referred.is_empty());

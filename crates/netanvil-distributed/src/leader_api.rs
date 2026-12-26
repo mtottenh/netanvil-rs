@@ -16,7 +16,8 @@ use serde_json::{json, Value};
 
 use netanvil_proto::cluster::{RevocationList, TestRef};
 use netanvil_proto::{
-    HoldResponse, PushSignalRequest, ReleaseResponse, UpdateControllerRequest, UpdateRateRequest,
+    HoldResponse, LiveView, PushSignalRequest, ReleaseResponse, ResultDocument,
+    UpdateControllerRequest, UpdateRateRequest,
 };
 use netanvil_serve::{
     elsewhere, json as send_json, route, timestamp, About, ApiResponse, Caller, Explain, JsonBody,
@@ -27,11 +28,9 @@ use netanvil_types::{ControllerView, TestConfig, HIDDEN};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::agents::{AgentStatus, PastUse};
-use crate::coordinator::DistributedProgressUpdate;
 use crate::leader_server::{
     __path_get_metrics_prometheus, get_metrics_prometheus, LeaderMetricsState,
 };
-use crate::result_store::StoredTestResult;
 use crate::test_info::{TestId, TestInfo, TestStatus};
 use crate::test_queue::{CancelResult, NotSent, TestQueue};
 
@@ -107,14 +106,27 @@ fn sees_all(caller: &Caller, test: &TestInfo) -> bool {
 }
 
 /// The errors of a plugin can quote its code.
-fn hide_errors(test: &mut TestInfo, result: Option<&mut StoredTestResult>) {
-    if test.plugin_sha256.is_none() {
-        return;
+fn hide_errors(test: &mut TestInfo, result: Option<&mut ResultDocument>) {
+    let has_plugin = test.plugin_sha256.is_some();
+    if has_plugin {
+        hide(&mut test.error);
     }
-    let of_nodes = result.into_iter().flat_map(|r| &mut r.nodes);
-    let errors = of_nodes.map(|node| &mut node.error);
-    for error in errors.chain([&mut test.error]).flatten() {
-        *error = HIDDEN.into();
+    let Some(result) = result else { return };
+    if has_plugin {
+        hide(&mut result.error);
+    }
+    result.figures.totals.hide_messages();
+    for agent in result.agents.iter_mut().flatten() {
+        if has_plugin {
+            hide(&mut agent.error);
+        }
+        agent.figures.totals.hide_messages();
+    }
+}
+
+fn hide(text: &mut Option<String>) {
+    if text.is_some() {
+        *text = Some(HIDDEN.into());
     }
 }
 
@@ -131,6 +143,7 @@ struct ListTestsQuery {
 
 // --- Answers ----------------------------------------------------------------
 
+/// A test that was put into the queue.
 #[derive(Serialize, ToSchema)]
 struct Submitted {
     ok: bool,
@@ -139,16 +152,34 @@ struct Submitted {
     warnings: Vec<String>,
 }
 
+/// Tests that this leader knows, also from before it was started.
 #[derive(Serialize, ToSchema)]
 struct Tests {
     tests: Vec<TestInfo>,
 }
 
+/// A test that has ended.
+#[derive(Serialize, ToSchema)]
+struct Finished {
+    #[schema(value_type = String)]
+    id: TestId,
+    status: TestStatus,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+    /// Why it has no result, or not a complete one.
+    error: Option<String>,
+    /// Why it could not be stored, in which case it is lost when the leader ends.
+    not_stored: Option<String>,
+    result: Option<ResultDocument>,
+}
+
+/// The agents that this leader was given.
 #[derive(Serialize, ToSchema)]
 struct Agents {
     agents: Vec<Agent>,
 }
 
+/// What this leader knows about one of its agents.
 #[derive(Serialize, ToSchema)]
 struct Agent {
     /// The address if the agent has never answered.
@@ -298,7 +329,7 @@ fn test_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Vec
         #[serde(flatten)]
         info: TestInfo,
         #[serde(skip_serializing_if = "Option::is_none")]
-        progress: Option<LiveMetrics>,
+        progress: Option<LiveView>,
         #[serde(skip_serializing_if = "Option::is_none")]
         config: Option<Config>,
     }
@@ -321,7 +352,7 @@ fn test_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Vec
     });
     to_json(&Shown {
         info,
-        progress: progress.as_ref().map(LiveMetrics::from),
+        progress,
         config,
     })
 }
@@ -329,7 +360,7 @@ fn test_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Vec
 /// The result of a test that has ended, also if it was cancelled or has failed.
 #[utoipa::path(get, path = "/tests/{id}/result",
     responses(
-        (status = 200, body = Object),
+        (status = 200, body = Finished),
         (status = 404, body = ApiResponse, description = "There is no such test, or it has not ended"),
     ),
     tag = "tests")]
@@ -348,16 +379,6 @@ async fn get_result(
 }
 
 fn result_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Vec<u8>, Refused> {
-    #[derive(Serialize)]
-    struct Shown {
-        id: TestId,
-        status: TestStatus,
-        started_at: Option<String>,
-        completed_at: Option<String>,
-        result: Option<StoredTestResult>,
-        error: Option<String>,
-        not_stored: Option<String>,
-    }
     let finished = state.queue.get_finished(id);
     let Some((mut info, mut result)) = finished else {
         return Err(match state.queue.get_info(id) {
@@ -368,14 +389,14 @@ fn result_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<V
     if !sees_all(caller, &info) {
         hide_errors(&mut info, result.as_mut());
     }
-    to_json(&Shown {
+    to_json(&Finished {
         id: info.id,
         status: info.status,
         started_at: info.started_at,
         completed_at: info.completed_at,
-        result,
         error: info.error,
         not_stored: info.not_stored,
+        result,
     })
 }
 
@@ -384,82 +405,29 @@ fn to_json(shown: &impl Serialize) -> Result<Vec<u8>, Refused> {
     json.map_err(|e| Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-/// The latest numbers of a running test. Those of requests are since the end of the
-/// warmup, rates and latencies of the latest window.
-#[derive(Serialize, ToSchema)]
-struct LiveMetrics {
-    elapsed_secs: f64,
-    remaining_secs: f64,
-    target_rps: f64,
-    /// Completed requests per second.
-    current_rps: f64,
-    total_requests: u64,
-    total_errors: u64,
-    timeouts: u64,
-    rejected: u64,
-    not_connected: u64,
-    broken: u64,
-    client_errors: u64,
-    generator_errors: u64,
-    in_flight_drops: u64,
-    /// Agents that generate load.
-    active_nodes: usize,
-    /// `null` if nothing completed in the window. So are the others.
-    latency_p50_ms: Option<f64>,
-    latency_p90_ms: Option<f64>,
-    latency_p99_ms: Option<f64>,
-    service_time_p99_ms: Option<f64>,
-    throughput_send_mbps: Option<f64>,
-    throughput_recv_mbps: Option<f64>,
-}
-
-impl From<&DistributedProgressUpdate> for LiveMetrics {
-    fn from(p: &DistributedProgressUpdate) -> Self {
-        let ms = |ns: Option<u64>| ns.map(|ns| ns as f64 / 1e6);
-        let mbps = |bytes: Option<f64>| bytes.map(|bytes| bytes * 8.0 / 1e6);
-        let w = &p.window;
-        Self {
-            elapsed_secs: p.elapsed.as_secs_f64(),
-            remaining_secs: p.remaining.as_secs_f64(),
-            target_rps: p.target_rps,
-            current_rps: w.request_rate,
-            total_requests: p.counts.requests,
-            total_errors: p.counts.errors,
-            timeouts: p.counts.timeouts,
-            rejected: p.counts.rejected,
-            not_connected: p.counts.not_connected,
-            broken: p.counts.broken(),
-            client_errors: p.counts.client_errors,
-            generator_errors: p.counts.generator_errors,
-            in_flight_drops: p.counts.in_flight_drops,
-            active_nodes: p.active_nodes,
-            latency_p50_ms: ms(w.latency_p50_ns),
-            latency_p90_ms: ms(w.latency_p90_ns),
-            latency_p99_ms: ms(w.latency_p99_ns),
-            service_time_p99_ms: ms(w.service_time_p99_ns),
-            throughput_send_mbps: mbps(w.throughput_send_bps),
-            throughput_recv_mbps: mbps(w.throughput_recv_bps),
-        }
-    }
-}
-
 /// The latest numbers of a running test.
 #[utoipa::path(get, path = "/tests/{id}/metrics",
     responses(
-        (status = 200, body = LiveMetrics),
+        (status = 200, body = LiveView),
         (status = 404, body = ApiResponse, description = "The test is not running, or there are no numbers yet"),
     ),
     tag = "tests")]
 async fn get_metrics(
     State(state): State<Arc<LeaderApiState>>,
+    caller: Caller,
     Path(id): Path<String>,
-) -> Answer<LiveMetrics> {
-    match state.queue.get_progress(&TestId(id)) {
-        Some(progress) => Ok(Json(LiveMetrics::from(&progress))),
-        None => Err(Refused::not_found(
+) -> Answer<LiveView> {
+    let id = TestId(id);
+    let Some(mut progress) = state.queue.get_progress(&id) else {
+        return Err(Refused::not_found(
             "no live metrics (test not running or wrong id)",
-        )),
+        ));
+    };
+    let test = state.queue.get_info(&id);
+    if !test.is_some_and(|test| sees_all(&caller, &test)) {
+        progress.totals.hide_messages();
     }
+    Ok(Json(progress))
 }
 
 /// The older name of `PUT /tests/{id}/hold`.

@@ -8,9 +8,10 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use netanvil_metrics::LatencyHistograms;
+use netanvil_types::counts::merge_header_counts;
 use netanvil_types::{
-    HeaderCounts, NodeInfo, PacketCounterDeltas, Placement, PlannedLoad, SaturationInfo,
-    SignalValues, TestConfig,
+    FirstErrors, HeaderCounts, NodeInfo, PacketCounterDeltas, Placement, PlannedLoad,
+    SaturationInfo, SignalValues, TestConfig,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -23,7 +24,7 @@ pub use netanvil_types::Counts;
 ///
 /// That includes a new field anywhere in [`TestConfig`], as agents refuse fields
 /// that they do not know. With another version they say what is wrong.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// The release that this node belongs to. Only for people to read.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -461,12 +462,22 @@ fn check_saturation(s: &SaturationInfo) -> Result<(), String> {
         s.delayed_request_ratio,
         s.connection_wait_ratio,
         s.rate_achievement,
+        s.spin_ratio,
+    ];
+    check_rates("saturation", &values)?;
+    let sampled = [
         s.cpu_affinity_ratio,
         s.tcp_rtt_mean_ms,
         s.tcp_rtt_max_ms,
         s.tcp_retransmit_ratio,
     ];
-    check_rates("saturation", &values)
+    let sampled: Vec<_> = sampled.into_iter().flatten().collect();
+    check_rates("saturation", &sampled)
+}
+
+fn check_first_errors(errors: &FirstErrors<f64>) -> Result<(), String> {
+    let mut times = errors.iter().map(|(_, at, _)| at);
+    times.try_for_each(|at| check_time("the time of an error", at))
 }
 
 impl TestReport {
@@ -480,7 +491,7 @@ impl TestReport {
         };
         check_time("elapsed_secs", window.elapsed_secs)?;
         check_rates("target_rps", &[window.target_rps])?;
-        check_rates("current_rps", &[window.current_rps])?;
+        check_first_errors(&window.first_errors)?;
         for signal in window.signals.values() {
             check_time("last_at", signal.last_at)?;
         }
@@ -494,12 +505,13 @@ impl NodeResult {
     pub fn check(&self, reported: Option<&WindowReport>) -> Result<(), String> {
         check_time("duration_secs", self.duration_secs)?;
         check_time("last_sent_secs", self.last_sent_secs)?;
+        check_first_errors(&self.tally.first_errors)?;
         check_saturation(&self.saturation)?;
         match reported {
-            Some(report) if self.counts.since(report.measured).is_none() => Err(format!(
+            Some(report) if self.tally.counts.since(report.measured).is_none() => Err(format!(
                 "it is less than what was reported during the test, for example {} instead of \
                  {} requests",
-                self.counts.requests, report.measured.requests
+                self.tally.counts.requests, report.measured.requests
             )),
             _ => Ok(()),
         }
@@ -560,9 +572,14 @@ pub struct WindowReport {
     /// Belong to `measured`.
     #[serde(default)]
     pub packets: PacketCounterDeltas,
+    /// Requests that were not sent because a worker was behind. Belong to `measured`,
+    /// unlike those in `saturation`.
+    #[serde(default)]
+    pub backpressure_drops: u64,
+    /// Belong to `measured`. The times are seconds since the start of the test.
+    #[serde(default)]
+    pub first_errors: FirstErrors<f64>,
     pub target_rps: f64,
-    /// Smoothed over a few windows.
-    pub current_rps: f64,
     /// Requests outstanding at the end of the window.
     pub in_flight: u64,
     /// About the latest window.
@@ -597,22 +614,131 @@ pub struct NodeResult {
     /// How many I/O workers sent them.
     #[serde(default)]
     pub workers: usize,
+    pub tally: Tally,
+    /// Over the whole test.
+    pub saturation: SaturationInfo,
+    /// This is only what the leader knows from the reports of an agent that did
+    /// not deliver its result. `saturation` is then that of the last window.
+    #[serde(skip)]
+    pub is_partial: bool,
+}
+
+/// The part of a result that can be added up.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Tally {
     pub counts: Counts,
-    /// Requests without an outcome when the drain timeout expired.
-    pub abandoned_requests: u64,
+    /// Requests that were not sent because a worker was behind.
+    pub backpressure_drops: u64,
+    /// Requests without an outcome when the drain timeout expired. This and all
+    /// others that are `None` are not known.
+    pub abandoned_requests: Option<u64>,
     /// What became of datagrams, in UDP and DNS tests.
     #[serde(default)]
     pub packets: PacketCounterDeltas,
     pub histograms: LatencyHistograms,
+    /// How many latencies are longer than the histogram can record.
+    pub latency_overflow_count: Option<u64>,
     #[serde(default, skip_serializing_if = "HeaderCounts::is_empty")]
     pub header_counts: HeaderCounts,
-    /// Over the whole test.
-    pub saturation: SaturationInfo,
+    /// Threads that did not stop in time.
+    pub stuck_threads: Option<u64>,
+    /// The times are seconds since the start of the test.
+    #[serde(default)]
+    pub first_errors: FirstErrors<f64>,
+}
+
+impl Tally {
+    /// What is not known of one part is left out of the sum.
+    pub fn add(&mut self, other: &Self) {
+        let add = |sum: &mut Option<u64>, more: Option<u64>| {
+            if let Some(more) = more {
+                *sum.get_or_insert(0) += more;
+            }
+        };
+        self.counts += other.counts;
+        self.backpressure_drops += other.backpressure_drops;
+        add(&mut self.abandoned_requests, other.abandoned_requests);
+        self.packets += other.packets;
+        self.histograms.merge(&other.histograms);
+        add(
+            &mut self.latency_overflow_count,
+            other.latency_overflow_count,
+        );
+        merge_header_counts(&mut self.header_counts, &other.header_counts);
+        add(&mut self.stuck_threads, other.stuck_threads);
+        self.first_errors.merge(&other.first_errors);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_types::FailureKind;
+
+    #[test]
+    fn a_sum_has_everything_of_its_parts() {
+        let part = |n: u64, message: &str| {
+            let mut tally = Tally {
+                backpressure_drops: n,
+                abandoned_requests: Some(n),
+                latency_overflow_count: Some(n),
+                stuck_threads: Some(n),
+                ..Default::default()
+            };
+            tally.counts.requests = n;
+            tally.packets.sent = n;
+            tally.histograms.response_time.record(n).unwrap();
+            tally
+                .first_errors
+                .add(FailureKind::Broken, n as f64, message);
+            tally
+        };
+        let mut sum = part(1, "earlier");
+        sum.add(&part(2, "later"));
+        // What is not known of a part is left out.
+        sum.add(&Tally::default());
+        let counted = [
+            Some(sum.counts.requests),
+            Some(sum.packets.sent),
+            Some(sum.backpressure_drops),
+            sum.abandoned_requests,
+            sum.latency_overflow_count,
+            sum.stuck_threads,
+        ];
+        assert_eq!(counted, [Some(3); 6]);
+        assert_eq!(sum.histograms.response_time.len(), 2);
+        assert_eq!(sum.first_errors.list()[0].message, "earlier");
+    }
+
+    /// The leader calculates with it.
+    #[test]
+    fn the_time_of_an_error_has_to_be_one() {
+        for (at, is_usable) in [(1.0, true), (-1.0, false), (f64::NAN, false)] {
+            let mut errors = FirstErrors::default();
+            errors.add(FailureKind::Broken, at, "reset");
+            let window = WindowReport {
+                first_errors: errors.clone(),
+                ..Default::default()
+            };
+            let report = TestReport {
+                test: TestRef {
+                    test_id: "t".into(),
+                    leader_id: "l".into(),
+                },
+                at_ms: 0,
+                phase: TestPhase::Running,
+                error: None,
+                invalid: false,
+                warnings: Vec::new(),
+                workers: 1,
+                window: Some(window),
+            };
+            assert_eq!(report.check().is_ok(), is_usable, "{at}");
+            let mut result = NodeResult::default();
+            result.tally.first_errors = errors;
+            assert_eq!(result.check(None).is_ok(), is_usable, "{at}");
+        }
+    }
 
     #[test]
     fn an_agent_without_a_version_is_recognized() {

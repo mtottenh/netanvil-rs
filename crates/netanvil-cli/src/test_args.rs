@@ -1875,7 +1875,7 @@ mod tests {
         }
 
         for (option, needs, modes) in RATE_EFFECTS {
-            for mode in ["static", "step", "adaptive"] {
+            for mode in RateMode::ALL.iter().map(|mode| mode.name()) {
                 let has_effect = modes.split(' ').any(|m| m == mode);
                 let steps = match mode {
                     "step" if *option != "--steps 0s:1" => "--steps 0s:1",

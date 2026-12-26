@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{ensure, Context, Result};
 
 use netanvil_core::controller::autotune::{MIN_INTERVALS, MIN_LIMIT};
+use netanvil_types::kinds::enumerate;
 use netanvil_types::old_format::explain_rate;
 use netanvil_types::parse::format_duration;
 use netanvil_types::{
@@ -18,14 +19,26 @@ use netanvil_types::{
 
 use crate::parsing::{parse_duration, parse_steps};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RateMode {
-    Static,
-    Step,
-    Adaptive,
+netanvil_types::kinds! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RateMode {
+        Static,
+        Step,
+        Adaptive,
+    }
 }
 
 impl RateMode {
+    /// The one with this result. A kind of rate that cannot be chosen here would need
+    /// another answer than one of these.
+    fn of(rate: &RateConfig) -> Self {
+        match rate {
+            RateConfig::Static { .. } => Self::Static,
+            RateConfig::Step { .. } => Self::Step,
+            RateConfig::Adaptive { .. } => Self::Adaptive,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Static => "static",
@@ -41,20 +54,23 @@ const PID_REPLACEMENT: &str =
      netanvil-rate-control(7)";
 
 fn rate_mode(s: &str) -> Result<RateMode, String> {
-    Ok(match s.to_lowercase().as_str() {
-        "static" | "const" => RateMode::Static,
-        "step" => RateMode::Step,
-        "adaptive" => RateMode::Adaptive,
-        "pid" => return Err(format!("this mode was removed: {PID_REPLACEMENT}")),
-        "ramp" => {
-            return Err(
-                "this mode was removed: --rate-mode adaptive does the same, and the \
-                        options --ramp-* are for it"
-                    .into(),
-            )
+    let s = s.to_lowercase();
+    if let Some(mode) = RateMode::ALL.iter().find(|mode| mode.name() == s) {
+        return Ok(*mode);
+    }
+    match s.as_str() {
+        "const" => Ok(RateMode::Static),
+        "pid" => Err(format!("this mode was removed: {PID_REPLACEMENT}")),
+        "ramp" => Err(
+            "this mode was removed: --rate-mode adaptive does the same, and the \
+             options --ramp-* are for it"
+                .into(),
+        ),
+        _ => {
+            let names: Vec<_> = RateMode::ALL.iter().map(|m| m.name().into()).collect();
+            Err(format!("use {}", enumerate(&names, "or")))
         }
-        _ => return Err("use static, step or adaptive".into()),
-    })
+    }
 }
 
 /// `metric < limit`, or `>` for signals of which low values are bad.
@@ -446,7 +462,7 @@ fn read(path: &Path) -> Result<RateConfig> {
     });
     let rate = rate.with_context(|| format!("invalid --rate-config {}", path.display()))?;
     ensure!(
-        matches!(rate, RateConfig::Adaptive { .. }),
+        RateMode::of(&rate) == RateMode::Adaptive,
         "--rate-config {}: this is no configuration for adaptive mode",
         path.display()
     );

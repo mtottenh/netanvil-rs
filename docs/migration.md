@@ -24,6 +24,10 @@ metrics. Without certificates, none of them starts any more. A `test` without
   and leaders. *Delete it on every machine* to which that directory was copied: whoever has
   it controls all agents and leaders that trust this CA. If somebody else could have read
   it, do not go on with this CA, but make a new one as for a cluster without certificates.
+- *Certificates end sooner* than those of the script, which lasted for ten years: that of an
+  agent after 365 days, and both of a leader after 90 days. Agents and leaders say in their
+  logs when it is time for the next one, and take it without a restart. See
+  netanvil-cli-certs(1), RENEWAL.
 - *Tokens* of a program that was built from source in between are gone. Their options
   and variables are errors now, which say what to do.
 - *Whoever uses `leader-server`* logs in there with an SSH key, and gets a certificate for a

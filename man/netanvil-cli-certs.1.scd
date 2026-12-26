@@ -174,7 +174,7 @@ other command changes a file that exists.
 *--for* can shorten the life of a certificate, but not extend it:
 
 - *agent*: at most 365 days, which is also the default
-- *server*: at most 365 days, which is also the default
+- *server*: at most 90 days, which is also the default
 - *leader*: at most 90 days, which is also the default
 - *operator*: at most 30 days, which is also the default
 - *viewer*: at most 30 days, which is also the default
@@ -198,6 +198,7 @@ On the machine that needs the next certificate:
 
 	netanvil-cli certs renew leader
 
+A leader daemon has two that end at the same time, so there it is *renew leader server*.
 There is then a new key and a request for it beside the present ones, which stay in
 use. As for the first certificate, copy the request to the machine with the CA, and
 the result back. The command shows how, for example:
@@ -298,10 +299,10 @@ can pose as this leader daemon.
   list to the agents. They end whatever somebody still runs with a revoked certificate.
 . Tell all users of the daemon the new address, and that they must neither log in nor send a
   test at the old one any more, even if it answers as before. They do not get the list, so
-  whoever has the old key could answer there until its certificate ends, and would get their
-  tests with the credentials in them. *revoke* shows that day. Do not give a leader the old
-  address before that. *netanvil-cli logout* _LEADER_ deletes what the machine of a user
-  remembers of the old one.
+  whoever has the old key could answer there until its certificate ends, which can take 90
+  days, and would get their tests with the credentials in them. *revoke* shows that day. Do
+  not give a leader the old address before that. *netanvil-cli logout* _LEADER_ deletes what
+  the machine of a user remembers of the old one.
 . Look at each agent with *GET /agents*, or at what *netanvil-cli leader* says before a
   test. Install the list by hand on every agent that does not have the new one.
 . If somebody has used an agent in the name of the leader since then, and nobody knows that

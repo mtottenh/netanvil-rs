@@ -30,9 +30,10 @@ impl Lifetime {
     pub const fn longest(kind: Kind) -> Self {
         match kind {
             // Its key does not give any rights.
-            Kind::Agent | Kind::Server => Self::days(365),
-            // It can use every agent.
-            Kind::Leader => Self::days(90),
+            Kind::Agent => Self::days(365),
+            // With one of these keys somebody can use every agent, and with the other one
+            // get the tests that users send to a leader, with what is secret in them.
+            Kind::Leader | Kind::Server => Self::days(90),
             // A shorter one would mean to visit the administrator every day.
             Kind::Metrics | Kind::Viewer | Kind::Signal | Kind::Submitter | Kind::Operator => {
                 Self::days(30)
@@ -176,7 +177,7 @@ mod tests {
     fn who_gets_which_life() {
         let days = |kind| Lifetime::longest(kind).as_duration().as_secs() / DAY;
         assert_eq!(days(Kind::Agent), 365);
-        assert_eq!(days(Kind::Server), 365);
+        assert_eq!(days(Kind::Server), 90);
         assert_eq!(days(Kind::Leader), 90);
         assert_eq!(Lifetime::CA.as_duration().as_secs() / DAY, 5 * 365);
         assert_eq!(Lifetime::HEAD_START.as_duration().as_secs(), 5 * MINUTE);

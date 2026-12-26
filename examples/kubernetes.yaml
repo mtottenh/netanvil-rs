@@ -30,10 +30,11 @@
 # is no public image: build one with netanvil-cli in it. It needs io_uring, which the seccomp
 # profile RuntimeDefault may forbid.
 #
-# The certificate that the leader shows its agents ends after 90 days, and those of the
-# agents and of the API after 365 days. Get the next one before that, and replace the
+# The certificates of the leader, for its agents and for its API, end after 90 days, and
+# that of the agents ends after 365 days. Get the next ones before that, and replace the
 # secret. Kubernetes gives it to the pods after a while, usually within two minutes. The
-# programs read it again by themselves, so nothing has to be restarted, and a test goes on:
+# programs read it again by themselves, so nothing has to be restarted, and a test goes on.
+# For the leader:
 #
 #   netanvil-cli certs renew leader server --certs leader
 #   netanvil-cli certs sign leader/leader.new.csr --as leader --name leader --certs cluster

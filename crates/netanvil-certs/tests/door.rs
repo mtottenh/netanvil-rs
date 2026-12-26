@@ -27,7 +27,10 @@ use rustls::version::TLS12;
 use rustls::{ClientConfig, HandshakeKind, ServerConfig};
 use tracing::Level;
 
-const YEAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+/// How long the certificate of a leader is good for its users.
+fn life() -> Duration {
+    Lifetime::longest(Kind::Server).as_duration()
+}
 
 /// A leader daemon and those who use it. The clock stands still unless a test turns it.
 struct Leader {
@@ -226,7 +229,7 @@ fn whoever_only_shows_the_right_certificates_is_not_the_leader() {
 fn a_leader_whose_certificate_has_ended_is_not_believed() {
     let leader = Leader::new();
     let door = leader.files().door();
-    leader.wait(YEAR + DAY);
+    leader.wait(life() + DAY);
     let error = refusal(&leader.visitor(), &door);
     assert!(error.contains("was valid until"), "{error}");
     let here = format!(", and here it is {}. ", timestamp(leader.clock().now()));
@@ -637,7 +640,7 @@ fn a_leader_is_warned_before_its_certificate_ends() {
     fs::remove_file(&lists).unwrap();
     assert_eq!(texts(&files.refresh()), []);
     assert!(!lists.exists());
-    leader.wait(YEAR - 20 * DAY);
+    leader.wait(life() - 20 * DAY);
     let notices = files.refresh();
     let [(Level::WARN, text)] = texts(&notices)[..] else {
         panic!("{notices:?}");

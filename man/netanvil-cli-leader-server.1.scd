@@ -142,12 +142,12 @@ without them:
 
 The daemon reads its files again every 10 seconds, also during a test, so a new
 certificate, CA or list of revoked certificates (_crl.pem_) needs no restart. Each
-request is checked against the present ones, and so is each agent. The daemon warns when
-it is time for the next certificate, also about those of the agents of a test, see
-*RENEWAL* in *netanvil-cli-certs*(1). A test that would take longer than one of these
-certificates is valid fails when its turn comes, and names the command that helps, unless
-no certificate could last that long. The answer to *POST /tests* already has this in
-_warnings_.
+request is checked against the present ones, and so is each agent. Both certificates end
+after 90 days. The daemon warns when it is time for the next one, also about those of the
+agents of a test, see *RENEWAL* in *netanvil-cli-certs*(1). A test that would take longer
+than one of these certificates is valid fails when its turn comes, and names the command
+that helps, unless no certificate could last that long. The answer to *POST /tests* already
+has this in _warnings_.
 
 Every 60 seconds, also between tests, the daemon looks at all of its agents. One with an
 older list of revoked certificates gets that of the daemon. Each agent also tells about the

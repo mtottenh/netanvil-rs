@@ -1018,7 +1018,7 @@ build without it.
 | Somebody who is not a user of a leader daemon any more | Use the certificate of the last login | Each request is compared with the list of users, which is read every 10 seconds and before each new test |
 | Somebody who wants to be a user | Try to log in, any number of times | A login needs a proof that only this connection can use, and a place among few |
 | Somebody with a copy of a leader's key | Everything on every agent, until that certificate is revoked | Agents tell each leader who has used them last with its name. A leader daemon knows what it has done itself, and warns about the rest |
-| Somebody with a copy of the key for the API of a leader daemon | Pose as this daemon at its address, and get the tests that are sent there | Only the end of that certificate, as users do not know what was revoked. So they are told another address |
+| Somebody with a copy of the key for the API of a leader daemon | Pose as this daemon at its address, and get the tests that are sent there | Only the end of that certificate, after 90 days at most, as users do not know what was revoked. So they are told another address |
 | Somebody with a copy of the CA for users | Pose as each user of this one leader whose entry in the list they know | `users reset-ca` ends all certificates from it. Agents and other leaders do not trust it |
 | A web site that somebody visits with a certificate in the browser | Make the browser send requests, to which it adds the certificate | `Origin` and content type are checked. No CORS headers are sent |
 | Somebody who may read metrics or send signals | Hold a certificate for that | It is not accepted for anything else |
@@ -1306,7 +1306,9 @@ key has to be copied. Only the public key and the addresses come from the reques
 and whoever signs it is shown both, and what the owner will be able to do. That
 follows from the kind, which has to be given then, and so does the time for which the
 certificate is valid. It can be shortened but not extended, because a lost key is not
-always noticed. The CA of a try-out can only vouch for servers on its own
+always noticed. The time is 365 days for an agent, whose key gives no rights, 90 days for a
+leader, both at its agents and for its own API, and 30 days for everybody who uses a leader
+or a test. The CA of a try-out can only vouch for servers on its own
 machine: its certificate has name constraints, and as they are critical, a client
 that does not know them has to refuse it. New files are for their owner only. The key
 of a CA is refused if others can read it.

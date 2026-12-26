@@ -1912,7 +1912,7 @@ fn limits_of_certificates() -> Vec<Place> {
     let comments = |file: &str| read(file).replace("\n# ", " ");
     let (prometheus, readme) = ("examples/prometheus.yml", "README.md");
     let kubernetes = "examples/kubernetes.yaml";
-    let architecture = "docs/architecture.md";
+    let (architecture, migration) = ("docs/architecture.md", "docs/migration.md");
     let (agent, leader, daemon) = (
         "man/netanvil-cli-agent.1.scd",
         "man/netanvil-cli-leader.1.scd",
@@ -2011,6 +2011,45 @@ fn limits_of_certificates() -> Vec<Place> {
         (page, section(page, "# LIFETIMES"), lifetimes),
         (
             page,
+            section(page, "# AFTER A BREAK-IN"),
+            vec![format!("which can take {},", longest(Kind::Server))],
+        ),
+        (
+            architecture,
+            row(
+                architecture,
+                "| Somebody with a copy of the key for the API",
+            ),
+            vec![format!("after {} at most", longest(Kind::Server))],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "**Making certificates.**"),
+            vec![
+                format!("The time is {} for an agent,", longest(Kind::Agent)),
+                format!("{} for a leader, both", longest(Kind::Leader)),
+                format!("{} for a leader, both", longest(Kind::Server)),
+                format!("{} for everybody who uses", longest(Kind::Operator)),
+            ],
+        ),
+        (
+            migration,
+            paragraph(migration, "- *Everything on one machine*"),
+            vec![
+                format!("that of an agent after {},", longest(Kind::Agent)),
+                format!("both of a leader after {}.", longest(Kind::Leader)),
+                format!("both of a leader after {}.", longest(Kind::Server)),
+            ],
+        ),
+        (
+            daemon,
+            paragraph(daemon, "The daemon reads its files again"),
+            [Kind::Leader, Kind::Server]
+                .map(|kind| format!("Both certificates end after {}.", longest(kind)))
+                .into(),
+        ),
+        (
+            page,
             section(page, "# RENEWAL"),
             vec![format!("at most {} before it ends", Lifetime::LAST_DAYS)],
         ),
@@ -2041,9 +2080,12 @@ fn limits_of_certificates() -> Vec<Place> {
             kubernetes,
             comments(kubernetes),
             vec![
-                format!("its agents ends after {},", longest(Kind::Leader)),
-                format!("agents and of the API after {}.", longest(Kind::Agent)),
-                format!("and of the API after {}.", longest(Kind::Server)),
+                format!(
+                    "for its agents and for its API, end after {},",
+                    longest(Kind::Leader)
+                ),
+                format!("and for its API, end after {},", longest(Kind::Server)),
+                format!("that of the agents ends after {}.", longest(Kind::Agent)),
             ],
         ),
     ]);

@@ -998,6 +998,22 @@ pub(crate) mod tests {
         assert!(agent.lock().test.is_none());
     }
 
+    /// Begin a test. No agent takes one as long as the threads of an earlier one in the same
+    /// process are about to end, and others are tested beside this one.
+    fn launch(agent: &Agent, config: TestConfig, by: &By) -> Launched {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let load = config.planned_load();
+            match agent.launch(config.clone(), load, None, by) {
+                Ok(test) => return test,
+                Err(StartError::Blocked(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => panic!("not started"),
+            }
+        }
+    }
+
     fn await_end(agent: &Agent) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while agent.lock().active_test().is_some() {
@@ -1039,10 +1055,7 @@ pub(crate) mod tests {
             rate: RateConfig::Static { rps: 0.0 },
             ..Default::default()
         };
-        let load = config.planned_load();
-        let Ok(test) = agent.launch(config, load, None, &by_somebody()) else {
-            panic!("not started")
-        };
+        let test = launch(&agent, config, &by_somebody());
         let warnings = || agent.lock().test.as_ref().unwrap().warnings.clone();
         test.ready.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(warnings(), Vec::<String>::new());
@@ -1065,9 +1078,8 @@ pub(crate) mod tests {
             rate: RateConfig::Static { rps: 0.0 },
             ..Default::default()
         };
-        let load = config.planned_load();
         let by = by_somebody();
-        assert!(agent.launch(config, load, None, &by).is_ok());
+        launch(&agent, config, &by);
         let shown = |leader: &Caller, with: usize| {
             let own = leader.certificates()[0].clone();
             let all = vec![own; 1 + with];
@@ -1096,8 +1108,7 @@ pub(crate) mod tests {
             targets: vec![format!("tcp://{}:1", "a".repeat(1 << 20))],
             ..Default::default()
         };
-        let load = config.planned_load();
-        assert!(agent.launch(config, load, None, &by_somebody()).is_ok());
+        launch(&agent, config, &by_somebody());
         await_end(&agent);
         let node = agent.lock();
         let outcome = node.test.as_ref().unwrap().outcome.as_ref().unwrap();
@@ -1114,11 +1125,7 @@ pub(crate) mod tests {
             targets: vec!["udp://127.0.0.1".into()],
             ..Default::default()
         };
-        let load = config.planned_load();
-        assert!(matches!(
-            agent.launch(config, load, None, &by_somebody()),
-            Ok(Launched { number: 1, .. })
-        ));
+        assert_eq!(launch(&agent, config, &by_somebody()).number, 1);
         assert!(agent.lock().unfinished(2).is_none());
         let (error_tx, _error_rx) = flume::bounded(1);
         let stale = Err(NetAnvilError::Other("stale".into()));

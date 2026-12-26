@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use axum::http::StatusCode;
 use netanvil_proto::cluster::{LastUse, TestRef};
+use netanvil_proto::log::Log;
 use netanvil_proto::{LiveView, ResultDocument};
 use netanvil_serve::{
     shortened, timestamp, Caller, ClientTls, JsonSize, Permission, Refused, Who, MAX_BODY_BYTES,
@@ -28,6 +29,7 @@ use crate::coordinator::{
     longest, DistributedCoordinator, DistributedTestResult, LeaderCommand, NodeStatus,
 };
 use crate::leader_server::LeaderMetricsState;
+use crate::live::{Live, News, Question};
 use crate::result_store::{entry_json, in_excess, Files, ResultStore, StoredTestEntry};
 use crate::signal::HttpSignalPoller;
 use crate::test_info::{plugin_sha256, TestId, TestInfo, TestStatus};
@@ -51,6 +53,8 @@ pub struct TestQueue {
     /// Tells the scheduler that there is something to do.
     changed: Arc<tokio::sync::Notify>,
     policy: Arc<SubmissionPolicy>,
+    /// For those who watch a test.
+    live: Option<Live>,
 }
 
 struct QueueInner {
@@ -117,8 +121,8 @@ impl QueueEntry {
     }
 }
 
-/// A test that is stored, but not in the queue yet. It does not run, and nobody else sees it.
-/// If this is dropped, it is forgotten, which takes a while if it is large.
+/// A test that is stored, but not accepted yet. It does not run, and nobody else sees it. If
+/// this is dropped, it is forgotten, which takes a while if it is large.
 pub struct StoredTest {
     /// Until it is in the queue.
     entry: Option<QueueEntry>,
@@ -129,14 +133,16 @@ pub struct StoredTest {
 
 impl StoredTest {
     /// Let it run after those that were stored before it.
-    pub fn enqueue(mut self) -> TestId {
+    pub fn enqueue(mut self) -> Result<TestId, EnqueueError> {
+        // First, so that a test which the client knows of is never forgotten.
+        self.files.accept(&self.reserved.id)?;
         let entry = self.entry.take().expect("only this takes it");
         let queue = &self.reserved.queue;
         let mut inner = queue.lock();
         inner
             .store
             .has_written_new(entry.info.clone(), entry.number);
-        queue.push(&mut inner, entry)
+        Ok(queue.push(&mut inner, entry))
     }
 }
 
@@ -149,8 +155,8 @@ impl Drop for StoredTest {
         if let Err(e) = self.files.take_back(id) {
             tracing::error!(
                 test_id = %id,
-                "a test was not accepted, but its file cannot be removed. As long as that is \
-                 there, the test runs when the leader is started again: {e}"
+                "a test was not accepted, but its file cannot be removed. If that is still there \
+                 when the leader is started again, the test can run: {e}"
             );
         }
     }
@@ -179,11 +185,14 @@ struct RunningTest {
 }
 
 /// Why a command was not passed on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NotSent {
+    #[error("the test is not running")]
     NotRunning,
+    #[error("the test is ending and sends no more requests")]
     Ending,
     /// Not for this client.
+    #[error("{}", .0.error)]
     NotAllowed(Refused),
 }
 
@@ -349,9 +358,17 @@ impl TestQueue {
             })),
             changed: Arc::default(),
             policy: Arc::new(policy),
+            live: None,
         };
         queue.changed.notify_one();
         queue
+    }
+
+    /// Let somebody [`look`](Self::look) at the running test. `log` is what this process
+    /// says.
+    pub fn for_watchers(mut self, log: Arc<Log>) -> Self {
+        self.live = Some(Live::new(log));
+        self
     }
 
     /// The state of all tests. If a request has panicked while it held this, all others
@@ -365,7 +382,7 @@ impl TestQueue {
     /// without queueing anything when they may not do that, or when the test is not
     /// valid or cannot be stored.
     pub fn enqueue(&self, config: TestConfig, by: &Caller) -> Result<TestId, EnqueueError> {
-        Ok(self.store_new(config, by)?.enqueue())
+        self.store_new(config, by)?.enqueue()
     }
 
     /// The first half of that, for whoever has something else to do before the test may run.
@@ -393,8 +410,7 @@ impl TestQueue {
             inner.arriving.insert(id, Some(Arriving { of, bytes }));
             inner.store.files().clone()
         };
-        // First, so that a test which the client knows of is never forgotten.
-        files.write_json(&stored.info.id, &json)?;
+        files.write_new(&stored.info.id, &json)?;
         Ok(StoredTest {
             entry: Some(entry),
             files,
@@ -531,6 +547,15 @@ impl TestQueue {
         progress
     }
 
+    /// What is new about a test for somebody who watches it, and how it is. `None` if
+    /// there is no such test.
+    pub fn look(&self, id: &TestId, question: &Question) -> Option<(TestInfo, News)> {
+        // Before the news, so that those about a test that is over are the last ones.
+        let info = self.get_info(id)?;
+        let news = self.live.as_ref().map(|live| live.look(id, question));
+        Some((info, news.unwrap_or_default()))
+    }
+
     /// Pass a change to the running test, for somebody who may control it.
     fn change(
         &self,
@@ -624,10 +649,20 @@ impl TestQueue {
     /// has ended by itself is not cancelled by the first call, as the client could not
     /// know that. The second call ends the wait for requests in flight.
     pub fn cancel(&self, id: &TestId, by: &Caller) -> Result<CancelResult, Refused> {
+        self.end(id, None, by)
+    }
+
+    /// The same for somebody who knows whether the test still sends requests: `now`
+    /// says whether to wait for those in flight. Calling it again changes nothing.
+    pub fn stop(&self, id: &TestId, now: bool, by: &Caller) -> Result<CancelResult, Refused> {
+        self.end(id, Some(now), by)
+    }
+
+    fn end(&self, id: &TestId, now: Option<bool>, by: &Caller) -> Result<CancelResult, Refused> {
         let (result, to_store) = {
             let mut inner = self.lock();
             inner.check_control(id, by)?;
-            inner.cancel(id, Some(by.who()))
+            inner.cancel(id, now, Some(by.who()))
         };
         Ok(match self.store(to_store) {
             Err(e) if e.can_run_again => CancelResult::NotForGood(e.why),
@@ -659,11 +694,29 @@ impl TestQueue {
 
     /// Cancel a test of this process, from [`enqueue_own`](Self::enqueue_own).
     pub fn cancel_own(&self, id: &TestId) -> CancelResult {
+        self.end_own(id, None)
+    }
+
+    /// The same as [`stop`](Self::stop) for such a test.
+    pub fn stop_own(&self, id: &TestId, now: bool) -> CancelResult {
+        self.end_own(id, Some(now))
+    }
+
+    fn end_own(&self, id: &TestId, now: Option<bool>) -> CancelResult {
         let mut inner = self.lock();
-        match inner.open(id).is_some_and(|entry| entry.bytes.is_none()) {
+        match inner.is_own(id) {
             // Such a test is not stored.
-            true => inner.cancel(id, None).0,
+            true => inner.cancel(id, now, None).0,
             false => CancelResult::NotFound,
+        }
+    }
+
+    /// Hold the rate of a running test of this process, or release it.
+    pub fn hold_own(&self, id: &TestId, command: HoldCommand) -> Result<(), NotSent> {
+        let mut inner = self.lock();
+        match inner.is_own(id) {
+            true => inner.send(id, LeaderCommand::Hold(command)).map(|_| ()),
+            false => Err(NotSent::NotRunning),
         }
     }
 
@@ -723,7 +776,10 @@ impl TestQueue {
                         false => Ok(None),
                     };
                     match artifacts {
-                        Ok(_artifacts) => self.run_test(id, test, &config, &leader_id).await,
+                        Ok(_artifacts) => {
+                            let run = self.run_test(id, submitted, test, &config, &leader_id);
+                            run.await
+                        }
                         Err(e) => self.fail_first(&id, e.to_string()),
                     }
                     next_look = tokio::time::Instant::now() + LOOK_AGAIN;
@@ -763,7 +819,14 @@ impl TestQueue {
     }
 
     /// Run the first test in the queue.
-    async fn run_test(&self, id: TestId, own: TestConfig, config: &QueueConfig, leader_id: &str) {
+    async fn run_test(
+        &self,
+        id: TestId,
+        submitted: bool,
+        own: TestConfig,
+        config: &QueueConfig,
+        leader_id: &str,
+    ) {
         tracing::info!(test_id = %id, "starting queued test");
         let metrics = own.external_metrics.clone();
         let mut coordinator = match HttpNodeClient::new(config.tls.clone()) {
@@ -777,6 +840,9 @@ impl TestQueue {
             }
             Err(e) => return self.fail_first(&id, e),
         };
+        if let Some(live) = &self.live {
+            coordinator.set_live(live.clone());
+        }
         let metrics = metrics.or(config.external_metrics.clone());
         if let Some(source) = metrics {
             coordinator.set_signal_source(HttpSignalPoller::new(source).into_source());
@@ -794,7 +860,7 @@ impl TestQueue {
         let ended = is_ending.clone();
         coordinator.on_load_ended(move || ended.store(true, Ordering::Relaxed));
 
-        let to_store = {
+        let (to_store, shown) = {
             // In one step, so that everybody always finds the test in one state.
             let mut inner = self.lock();
             if inner.closing {
@@ -814,7 +880,8 @@ impl TestQueue {
                 is_ending,
                 was_cancelled: false,
             });
-            entry.bytes.map(|_| (entry, files))
+            let shown = entry.config.clone();
+            (entry.bytes.map(|_| (entry, files)), shown)
         };
         if let Some((entry, files)) = to_store {
             let entry = entry.to_store(None);
@@ -826,8 +893,14 @@ impl TestQueue {
             }
             self.lock().store.has_written(&entry);
         }
+        if let Some(live) = &self.live {
+            live.begin(&id, submitted, &shown);
+        }
         let outcome = coordinator.run().await;
         config.leader_metrics.test_ended();
+        if let Some(live) = &self.live {
+            live.end(outcome.as_ref().map_or(&[], |result| &result.nodes));
+        }
         self.record_outcome(outcome);
     }
 
@@ -1019,6 +1092,11 @@ impl QueueInner {
         self.running.as_mut().filter(|r| r.entry.info.id == *id)
     }
 
+    /// Whether that is a test of this process, which is not over.
+    fn is_own(&self, id: &TestId) -> bool {
+        self.open(id).is_some_and(|entry| entry.bytes.is_none())
+    }
+
     /// Whether somebody may control this test, if there is one.
     fn check_control(&self, id: &TestId, by: &Caller) -> Result<(), Refused> {
         let Some(info) = self.info(id) else {
@@ -1052,31 +1130,38 @@ impl QueueInner {
         Ok(&mut test.entry.info)
     }
 
-    /// See [`TestQueue::cancel`]. If the test has ended with this, that has to be stored.
-    fn cancel(&mut self, id: &TestId, by: Option<&Who>) -> (CancelResult, Option<ToStore>) {
+    /// See [`TestQueue::cancel`] and, if `now` is given, [`TestQueue::stop`]. If the test
+    /// has ended with this, that has to be stored.
+    fn cancel(
+        &mut self,
+        id: &TestId,
+        now: Option<bool>,
+        by: Option<&Who>,
+    ) -> (CancelResult, Option<ToStore>) {
         if let Some(mut entry) = self.pending.remove(id) {
             entry.info.stopped_by = by.cloned();
             let to_store = self.end(entry, TestStatus::Cancelled, None, None);
             return (CancelResult::Cancelled, to_store);
         }
-        (self.cancel_running(id, by), None)
+        (self.cancel_running(id, now, by), None)
     }
 
-    fn cancel_running(&mut self, id: &TestId, by: Option<&Who>) -> CancelResult {
+    fn cancel_running(&mut self, id: &TestId, now: Option<bool>, by: Option<&Who>) -> CancelResult {
         let running = self.running.as_mut();
         if let Some(running) = running.filter(|test| test.entry.info.id == *id) {
             let is_second = std::mem::replace(&mut running.was_cancelled, true);
-            if is_second && !self.store.unwanted().contains(&id.0) {
+            let now = now.unwrap_or(is_second);
+            if now && !self.store.unwanted().contains(&id.0) {
                 let mut ids = self.store.unwanted().to_vec();
                 ids.push(id.0.clone());
                 self.store.set_unwanted(ids);
             }
             let was_ending = running.is_ending.swap(true, Ordering::Relaxed);
-            let _ = running.commands.send(match is_second {
+            let _ = running.commands.send(match now {
                 true => LeaderCommand::CancelNow,
                 false => LeaderCommand::Cancel,
             });
-            if was_ending && !is_second {
+            if was_ending && !now {
                 return CancelResult::OnlyWaiting;
             }
             let stopped_by = &mut running.entry.info.stopped_by;
@@ -1285,6 +1370,16 @@ pub enum CancelResult {
     NotFound,
 }
 
+impl CancelResult {
+    /// Whether the test ends earlier than it would have ended.
+    pub fn cuts_off(&self) -> bool {
+        match self {
+            Self::Cancelled | Self::NotForGood(_) | Self::Stopping => true,
+            Self::OnlyWaiting | Self::AlreadyDone(_) | Self::NotFound => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use netanvil_certs::testing::machine;
@@ -1294,6 +1389,7 @@ mod tests {
 
     use super::*;
     use crate::result_store::tests::{distributed, entry};
+    use crate::result_store::Step;
 
     fn config() -> TestConfig {
         TestConfig {
@@ -1487,21 +1583,24 @@ mod tests {
     fn whoever_writes_a_file_holds_nobody_up() {
         let dir = tempfile::tempdir().unwrap();
         let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
-        let (written, writes) = std::sync::mpsc::channel();
+        let (taken, steps) = std::sync::mpsc::channel();
         let state = Arc::downgrade(&queue.inner);
         // Nobody else uses the queue meanwhile.
-        let before_write = move || {
+        let before = move |step| {
             let is_free = state.upgrade().unwrap().try_lock().is_ok();
-            written.send(is_free).unwrap();
+            taken.send((step, is_free)).unwrap();
+            Ok(())
         };
         let files = queue.lock().store.files().clone();
-        assert!(files.before_write.set(Box::new(before_write)).is_ok());
+        assert!(files.before.set(Box::new(before)).is_ok());
         let olga = operator("olga");
+        let whole_file = [(Step::Write, true), (Step::Sync, true)];
 
         let cancelled = submit(&queue, &olga);
         queue.cancel(&cancelled, &olga).unwrap();
         submit(&queue, &olga);
-        assert_eq!(writes.try_iter().collect::<Vec<_>>(), [true; 3]);
+        let expected = [whole_file; 3].concat();
+        assert_eq!(steps.try_iter().collect::<Vec<_>>(), expected);
         // That it runs, and how it ends, as nobody is there.
         let tls = netanvil_certs::testing::client(Kind::Leader, Kind::Agent);
         let ended = queue.run_on_own_thread(QueueConfig {
@@ -1511,8 +1610,46 @@ mod tests {
             leader_metrics: LeaderMetricsState::new(tls),
         });
         let _ended = ended.unwrap();
-        for _ in 0..2 {
-            assert_eq!(writes.recv_timeout(Duration::from_secs(60)), Ok(true));
+        for expected in [whole_file; 2].concat() {
+            assert_eq!(steps.recv_timeout(Duration::from_secs(60)), Ok(expected));
+        }
+    }
+
+    /// Whoever has submitted it is told so.
+    #[test]
+    fn a_test_that_cannot_be_stored_never_runs() {
+        for failing in [Step::Write, Step::Sync] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+            let queue = open();
+            let is_broken = Arc::new(AtomicBool::new(true));
+            let files = queue.lock().store.files().clone();
+            let broken = is_broken.clone();
+            let before = move |step| match step == failing && broken.swap(false, Ordering::Relaxed)
+            {
+                true => Err(std::io::Error::other("the disk is broken")),
+                false => Ok(()),
+            };
+            assert!(files.before.set(Box::new(before)).is_ok());
+            let olga = operator("olga");
+            let error = Refused::from(queue.enqueue(config(), &olga).unwrap_err());
+            assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(
+                error.error.contains("the disk is broken"),
+                "{}",
+                error.error
+            );
+            assert!(!is_broken.load(Ordering::Relaxed));
+            assert_eq!(queue.list().len(), 0);
+            let files = std::fs::read_dir(dir.path()).unwrap();
+            let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+            let tests = names.filter(|name| name.starts_with("t-"));
+            assert_eq!(tests.count(), 0, "{failing:?}");
+            assert_eq!(queue.lock().arriving.len(), 0);
+            // The next one is fine, and the only one.
+            let id = submit(&queue, &olga);
+            let known = open().list().into_iter().map(|test| test.id);
+            assert_eq!(known.collect::<Vec<_>>(), [id]);
         }
     }
 
@@ -1523,7 +1660,7 @@ mod tests {
         let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
         let olga = operator("olga");
         let id = submit(&queue, &olga);
-        let (result, to_store) = queue.lock().cancel(&id, Some(olga.who()));
+        let (result, to_store) = queue.lock().cancel(&id, None, Some(olga.who()));
         assert_eq!(result, CancelResult::Cancelled);
         let shown = || {
             let of_list = queue.list().into_iter().map(|test| test.status);
@@ -1571,10 +1708,13 @@ mod tests {
         TestQueue::new(ResultStore::open(dir, 10).unwrap())
     }
 
+    /// Whatever certificates they have. Whoever had the same name before is somebody else.
     #[test]
     fn only_so_many_tests_of_one_person_can_wait() {
         let dir = tempfile::tempdir().unwrap();
-        let [ann, bob] = ["ann", "bob"].map(operator);
+        let users = [("ann", "1"), ("ann", "1"), ("ann", "2")];
+        let [ann, ann_again, other] = users.map(|(name, id)| operator(name).of_user(id));
+        assert_ne!(ann.who().serial, ann_again.who().serial);
         let most = TestQueue::MAX_WAITING_TESTS;
         let queue = waiting(dir.path(), &ann, most + 1);
         // They were accepted when there was no such limit.
@@ -1583,9 +1723,9 @@ mod tests {
             queue.list().iter().filter(|t| is_waiting(t)).count(),
             most + 1
         );
-        queue.enqueue(config(), &bob).unwrap();
-        for number in 1..=2 {
-            let refused = Refused::from(queue.enqueue(config(), &ann).unwrap_err());
+        queue.enqueue(config(), &other).unwrap();
+        for (number, who) in [(1, &ann), (2, &ann_again)] {
+            let refused = Refused::from(queue.enqueue(config(), who).unwrap_err());
             assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
             assert!(
                 refused.error.contains("no more than 1000"),
@@ -1596,19 +1736,20 @@ mod tests {
         }
         // One that is being stored counts as well.
         let files = queue.lock().store.files().clone();
-        let (state, who) = (Arc::downgrade(&queue.inner), ann.who().clone());
-        let has_room = move || {
+        let (state, who) = (Arc::downgrade(&queue.inner), ann_again.who().clone());
+        let has_room = move |_| {
             let state = state.upgrade().unwrap();
             let has_room = state.lock().unwrap().check_room(&who, 1).is_ok();
             assert!(!has_room);
+            Ok(())
         };
-        assert!(files.before_write.set(Box::new(has_room)).is_ok());
+        assert!(files.before.set(Box::new(has_room)).is_ok());
         // So does one that is stored, but not in the queue yet.
         let stored = queue.store_new(config(), &ann).unwrap();
-        assert!(queue.store_new(config(), &ann).is_err());
+        assert!(queue.store_new(config(), &ann_again).is_err());
         drop(stored);
         queue.enqueue(config(), &ann).unwrap();
-        assert!(queue.enqueue(config(), &ann).is_err());
+        assert!(queue.enqueue(config(), &ann_again).is_err());
     }
 
     /// Nobody gets an answer while somebody looks at all of them.
@@ -1683,6 +1824,9 @@ mod tests {
             let info = queue.get_info(&id).unwrap();
             assert_eq!(info.status, status);
             assert_eq!(info.stopped_by.is_some(), cancelled);
+            let again = queue.cancel(&id, &operator("olga")).unwrap();
+            assert_eq!(again, CancelResult::AlreadyDone(status));
+            assert!(!again.cuts_off());
         }
     }
 
@@ -1697,6 +1841,7 @@ mod tests {
             (&bob, CancelResult::Stopping, Some(&bob)),
             (&ann, CancelResult::Stopping, Some(&bob)),
         ] {
+            assert_eq!(result.cuts_off(), stopped_by.is_some());
             assert_eq!(queue.cancel(&id, by), Ok(result));
             let info = queue.get_info(&id).unwrap();
             assert_eq!(info.stopped_by.as_ref(), stopped_by.map(Caller::who));

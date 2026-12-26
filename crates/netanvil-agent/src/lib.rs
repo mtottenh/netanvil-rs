@@ -6,6 +6,7 @@
 
 mod capacity;
 mod cluster;
+mod details;
 mod lifecycle;
 mod progress;
 pub mod server;

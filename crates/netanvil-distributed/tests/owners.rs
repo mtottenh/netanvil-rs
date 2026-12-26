@@ -13,10 +13,12 @@ use netanvil_agent::AgentServer;
 use netanvil_certs::testing::{self, machine};
 use netanvil_certs::ServerFiles;
 use netanvil_distributed::leader_api::{self, LeaderApiState};
+use netanvil_distributed::result_store::unfinished;
 use netanvil_distributed::{
-    CancelResult, EnqueueError, LeaderMetricsState, NotSent, QueueConfig, ResultStore, TestId,
-    TestQueue, TestStatus,
+    Answer, CancelResult, EnqueueError, LeaderMetricsState, NotSent, QueueConfig, ResultStore,
+    TestId, TestQueue, TestStatus,
 };
+use netanvil_proto::log::{Level, Log};
 use netanvil_serve::{
     Access, Audit, Caller, ClientTls, Kind, Permission, Port, Refused, ServerTls, Service, Who,
 };
@@ -618,6 +620,129 @@ async fn only_the_owner_and_operators_see_what_a_test_sends() {
     LocalSet::new().run_until(test).await;
 }
 
+/// Whoever may look at a test can watch it as well, but does not learn more that way.
+#[tokio::test]
+async fn whoever_watches_a_test_sees_only_what_they_may() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(Log::new(100));
+        let queue = open(dir.path()).for_watchers(log.clone());
+        run(&queue, &agent());
+        let addr = serve(&queue, Audit::default());
+        let clients = [
+            ("a viewer", Client::new(Kind::Viewer, "ann")),
+            ("another submitter", Client::new(Kind::Submitter, "bob")),
+            ("a submitter", Client::new(Kind::Submitter, "ann")),
+            ("an operator", Client::new(Kind::Operator, "olga")),
+        ];
+        let [.., (_, ann), (_, olga)] = &clients;
+        let look = async |client: &Client, id: &TestId| {
+            let path = format!("/tests/{id}/live?lines_after=0");
+            let (status, answer) = client.ask(&addr, "GET", &path, json!(null)).await;
+            assert_eq!(status, 200, "{answer}");
+            serde_json::from_str::<Answer>(&answer).unwrap()
+        };
+
+        let id = ann.submit(&addr, json!(endless())).await;
+        until(&queue, &id, |s| s == TestStatus::Running).await;
+        let hold = json!({ "rps": 5 });
+        ann.ask(&addr, "PUT", &format!("/tests/{id}/hold"), hold)
+            .await;
+        assert_eq!(queue.get_info(&id).unwrap().changes.len(), 1);
+        log.write(Level::Info, None, "about the test".into());
+        log.write(Level::Debug, None, "word-in-request".into());
+        for ((who, client), may_change) in clients.iter().zip([false, false, true, true]) {
+            let answer = look(client, &id).await;
+            assert_eq!(answer.may_change, may_change, "{who}");
+            let texts: Vec<_> = answer.news.lines.iter().map(|l| l.text.as_str()).collect();
+            assert_eq!(texts.len(), 2, "{who}: {texts:?}");
+            assert_eq!(texts[0], "about the test", "{who}");
+            assert_eq!(
+                texts[1] == "word-in-request",
+                may_change,
+                "{who}: {texts:?}"
+            );
+            // They would come again with every answer.
+            assert!(answer.info.changes.is_empty(), "{who}");
+        }
+        queue.cancel(&id, &caller(Kind::Operator, "olga")).unwrap();
+        until(&queue, &id, TestStatus::is_final).await;
+
+        // Lua quotes what it does not understand, and the agent says that.
+        let scripted = TestConfig {
+            plugin: lua("x = 'word-in-plugin' y word_in_error"),
+            ..endless()
+        };
+        let id = olga.submit(&addr, json!(scripted)).await;
+        until(&queue, &id, TestStatus::is_final).await;
+        log.write(Level::Error, None, "printed by the plugin".into());
+        for ((who, client), may_change) in clients.iter().zip([false, false, false, true]) {
+            let answer = look(client, &id).await;
+            assert_eq!(answer.may_change, may_change, "{who}");
+            let line = &answer.news.lines[0].text;
+            assert_eq!(line == "printed by the plugin", may_change, "{who}: {line}");
+            let end = answer.news.snapshots.last().unwrap();
+            for error in [&answer.info.error, &end.nodes[0].error] {
+                let error = error.as_ref().unwrap();
+                assert_eq!(
+                    error.contains("word_in_error"),
+                    may_change,
+                    "{who}: {error}"
+                );
+                assert_eq!(error.contains("[hidden"), !may_change, "{who}: {error}");
+            }
+        }
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+/// `watch` offers to change a test to those who can do that, and to nobody else.
+#[tokio::test]
+async fn whoever_watches_a_test_knows_whether_they_may_change_it() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(dir.path()).for_watchers(Arc::new(Log::new(100)));
+        run(&queue, &agent());
+        let addr = serve(&queue, Audit::default());
+        let ann = caller(Kind::Submitter, "ann");
+        let earlier = caller(Kind::Submitter, "ann").of_user("somebody else");
+        for (owner, is_of_ann) in [(&ann, true), (&earlier, false)] {
+            for (kind, name, may_change) in [
+                (Kind::Viewer, "ann", false),
+                (Kind::Submitter, "bob", false),
+                (Kind::Submitter, "ann", is_of_ann),
+                (Kind::Operator, "olga", true),
+            ] {
+                let id = queue.enqueue(endless(), owner).unwrap();
+                until(&queue, &id, |s| s == TestStatus::Running).await;
+                let client = Client::new(kind, name);
+                let ask = async |method: &str, path: &str, body: Value| {
+                    let path = format!("/tests/{id}{path}");
+                    client.ask(&addr, method, &path, body).await
+                };
+                let (status, answer) = ask("GET", "/live", json!(null)).await;
+                assert_eq!(status, 200, "{answer}");
+                let answer: Answer = serde_json::from_str(&answer).unwrap();
+                assert_eq!(answer.may_change, may_change, "{kind} {name}");
+                let expected = if may_change { 200 } else { 403 };
+                for (method, path, body) in [
+                    ("PUT", "/hold", json!({ "rps": 5 })),
+                    ("DELETE", "/hold", json!(null)),
+                    ("DELETE", "", json!(null)),
+                ] {
+                    let (status, answer) = ask(method, path, body).await;
+                    assert_eq!(status, expected, "{kind} {name} {method} {path}: {answer}");
+                }
+                if !may_change {
+                    queue.cancel(&id, owner).unwrap();
+                }
+                until(&queue, &id, TestStatus::is_final).await;
+            }
+        }
+    };
+    LocalSet::new().run_until(test).await;
+}
+
 /// An agent can quote the plugin in what it says about its part of the test.
 #[tokio::test]
 async fn an_error_in_a_result_is_only_for_whoever_sees_the_plugin() {
@@ -747,8 +872,15 @@ impl ServerTls for Changed {
             let look = self.looks.fetch_add(1, Ordering::Relaxed) + 1;
             // From the second look on, whoever removes somebody finds the test in its file. It
             // is nowhere else, so nothing can happen to it yet.
-            assert_eq!(stored_in(&self.results), look - 1);
+            assert_eq!(unfinished(&self.results).unwrap().len(), look - 1);
             assert!(self.queue.list().is_empty());
+            // Nor would the next leader run it if this one was killed now.
+            let copy = tempfile::tempdir().unwrap();
+            for file in std::fs::read_dir(&self.results).unwrap() {
+                let file = file.unwrap();
+                std::fs::copy(file.path(), copy.path().join(file.file_name())).unwrap();
+            }
+            assert!(open(copy.path()).list().is_empty());
             if look == self.before_look {
                 self.is_removed.store(true, Ordering::Relaxed);
             }
@@ -813,8 +945,8 @@ async fn stored_tests_are_not_in_the_queue_yet() {
         assert_eq!((stored_in(dir.path()), queue.list().len()), (3, 0));
         drop(second);
         assert_eq!((stored_in(dir.path()), queue.list().len()), (2, 0));
-        let third = third.enqueue();
-        let first = first.enqueue();
+        let third = third.enqueue().unwrap();
+        let first = first.enqueue().unwrap();
         assert_eq!((stored_in(dir.path()), queue.list().len()), (2, 2));
         let (agent, _listener) = silent_agent();
         run(&queue, &agent);

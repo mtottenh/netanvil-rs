@@ -16,7 +16,8 @@ use netanvil_net::{
 };
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ConnectionPolicy, ExecutionError, ExecutionResult, Protocol, RequestContext, RequestExecutor,
+    ConnectionPolicy, ConnectionUse, ExecutionError, ExecutionResult, Protocol, RequestContext,
+    RequestExecutor,
 };
 
 use crate::conn::{Agreement, Drain, Inbound, RrSizes, TcpConn};
@@ -162,6 +163,10 @@ impl RequestExecutor for TcpExecutor {
         attempt
             .run(context, self.request_timeout, self.request(spec, &attempt))
             .await
+    }
+
+    fn connection_use(&self) -> Option<ConnectionUse> {
+        Some(self.pool.connection_use())
     }
 
     fn update_targets(&self, targets: &Targets) {

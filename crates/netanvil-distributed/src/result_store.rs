@@ -5,6 +5,9 @@
 //! store is opened. A file is replaced as a whole, so after a crash it has
 //! either the old or the new content.
 //!
+//! Until a new test is accepted, its file ends in `.tmp`, as does each new content of a
+//! file. Nobody knows of such a test after a crash, and the next leader removes the file.
+//!
 //! A test can contain credentials for its target, in headers for example. So the
 //! files are only for the user who runs the leader.
 
@@ -56,6 +59,9 @@ const COMPLETE_SINCE: &str = "complete-since";
 
 /// The file with [`ResultStore::uses`].
 const USES: &str = "last-uses";
+
+/// The file with [`ResultStore::leader_id`].
+const LEADER_ID: &str = "leader-id";
 
 /// Filesystem-backed store for test entries.
 ///
@@ -121,9 +127,21 @@ type End = (Option<u64>, Option<String>, u64);
 #[derive(Clone)]
 pub struct Files {
     dir: Arc<Path>,
-    /// What a test does whenever something is about to be written.
+    /// What a test does whenever this has to wait for the disk. It can fail as that does.
     #[cfg(test)]
-    pub before_write: Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>,
+    pub(crate) before: Arc<std::sync::OnceLock<Before>>,
+}
+
+#[cfg(test)]
+type Before = Box<dyn Fn(Step) -> std::io::Result<()> + Send + Sync>;
+
+/// Something that can take long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// All of a file.
+    Write,
+    /// The names of the files.
+    Sync,
 }
 
 /// Without the list, an agent may be busy for a minute more when a test begins.
@@ -158,18 +176,19 @@ fn uses(path: &Path) -> BTreeMap<String, String> {
     })
 }
 
-/// The files with tests in a directory, and what is in them. Each is read when it is its
-/// turn: a test can be as large as its plugin, and there can be many.
+/// The files with tests in a directory whose names end like this, and what is in them. Each
+/// is read when it is its turn: a test can be as large as its plugin, and there can be many.
 fn stored_tests(
     dir: &Path,
+    end: &'static str,
 ) -> std::io::Result<impl Iterator<Item = (PathBuf, std::io::Result<StoredTestEntry>)>> {
     let mut paths = Vec::new();
     for file in fs::read_dir(dir)? {
         paths.push(file?.path());
     }
-    Ok(paths.into_iter().filter_map(|path| {
+    Ok(paths.into_iter().filter_map(move |path| {
         let name = path.file_name().and_then(|name| name.to_str());
-        let id = name.and_then(|name| name.strip_suffix(".json"));
+        let id = name.and_then(|name| name.strip_suffix(end));
         let id = id.filter(|id| id.starts_with("t-"))?.to_string();
         let entry = read_entry(&path).and_then(|entry| {
             // The ID is what later becomes a path.
@@ -183,12 +202,42 @@ fn stored_tests(
     }))
 }
 
-/// The tests in this directory that have not ended, in no order. This is for others than
-/// the leader that uses it, and changes nothing.
+/// The tests in this directory that have not ended, also those that are just being accepted.
+/// This is for others than the leader that uses it, and changes nothing.
 pub fn unfinished(dir: &Path) -> std::io::Result<Vec<TestInfo>> {
-    let tests = stored_tests(dir)?.filter_map(|(_, entry)| entry.ok());
-    let open = tests.filter(|entry| !entry.info.status.is_final());
-    Ok(open.map(|entry| entry.info).collect())
+    let mut found = BTreeMap::new();
+    // One of them can get its other name at any time. Whoever reads all of the first kind
+    // before they look for the second one does not miss it.
+    for end in [NOT_YET, ACCEPTED] {
+        let tests = stored_tests(dir, end)?.filter_map(|(_, entry)| entry.ok());
+        found.extend(tests.map(|entry| (entry.info.id.0.clone(), entry.info)));
+    }
+    let open = found.into_values().filter(|info| !info.status.is_final());
+    Ok(open.collect())
+}
+
+/// The names of the files with tests end like this.
+const ACCEPTED: &str = ".json";
+/// And that of a new one before that, or of a new content that is not complete.
+const NOT_YET: &str = ".tmp";
+
+/// Remove what is left if a leader was killed. In a file that was not complete, there is
+/// nothing that anybody has been told about, and neither in a test that was not accepted.
+fn remove_leftovers(dir: &Path) -> std::io::Result<()> {
+    for file in fs::read_dir(dir)? {
+        let path = file?.path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        let Some(name) = name.and_then(|name| name.strip_suffix(NOT_YET)) else {
+            continue;
+        };
+        let others = [LEADER_ID, UNWANTED, COMPLETE_SINCE, USES];
+        if name.starts_with("t-") || others.contains(&name) {
+            if let Err(e) = fs::remove_file(&path) {
+                tracing::warn!("cannot remove {path:?}, which is of no use any more: {e}");
+            }
+        }
+    }
+    Ok(())
 }
 
 impl ResultStore {
@@ -198,9 +247,10 @@ impl ResultStore {
         let dir = dir.into();
         let mut new = fs::DirBuilder::new();
         new.recursive(true).mode(0o700).create(&dir)?;
+        remove_leftovers(&dir)?;
         close_to_others(&dir)?;
         let mut all = Vec::new();
-        for (path, entry) in stored_tests(&dir)? {
+        for (path, entry) in stored_tests(&dir, ACCEPTED)? {
             match entry {
                 Ok(mut entry) => {
                     // Releases up to 0.1.36 stored them.
@@ -235,7 +285,7 @@ impl ResultStore {
             files: Files {
                 dir: dir.into(),
                 #[cfg(test)]
-                before_write: Arc::default(),
+                before: Arc::default(),
             },
             complete_since,
             max_results,
@@ -435,43 +485,61 @@ impl ResultStore {
 
 impl Files {
     fn path(&self, id: &TestId) -> PathBuf {
-        self.dir.join(format!("{}.json", id.0))
+        self.dir.join(format!("{}{ACCEPTED}", id.0))
     }
 
     /// Only the thread that changes the state of a test may write it.
     pub fn write(&self, entry: &StoredTestEntry) -> std::io::Result<()> {
-        self.write_json(&entry.info.id, &entry_json(entry)?)
+        let id = &entry.info.id;
+        self.write_new(id, &entry_json(entry)?)?;
+        self.accept(id)
     }
 
-    /// The same with its [`entry_json`].
-    pub(crate) fn write_json(&self, id: &TestId, json: &[u8]) -> std::io::Result<()> {
-        #[cfg(test)]
-        if let Some(before_write) = self.before_write.get() {
-            before_write();
-        }
-        atomic_write(&self.path(id), json)
+    /// Store a test that is not accepted yet, with its [`entry_json`]. After a crash, it is as
+    /// if it had never been there. The next step is to [`accept`](Self::accept) it or to
+    /// [`take_back`](Self::take_back) what is there of it.
+    pub(crate) fn write_new(&self, id: &TestId, json: &[u8]) -> std::io::Result<()> {
+        self.before(Step::Write)?;
+        write_beside(&self.path(id), json)
+    }
+
+    /// When this returns, the test survives a crash of the machine. If it fails, that is not
+    /// known.
+    pub(crate) fn accept(&self, id: &TestId) -> std::io::Result<()> {
+        put_in_place(&self.path(id))?;
+        self.sync()
+    }
+
+    /// Remove a test that the store does not [know](ResultStore::has_written) yet.
+    pub(crate) fn take_back(&self, id: &TestId) -> std::io::Result<()> {
+        remove_if_there(&beside(&self.path(id)))?;
+        self.remove(id)?;
+        self.sync()
     }
 
     /// Remove the file of a test, if it is still there.
     fn remove(&self, id: &TestId) -> std::io::Result<()> {
-        match fs::remove_file(self.path(id)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        }
+        remove_if_there(&self.path(id))
     }
 
-    /// Without this, a removed file could be back after a crash of the machine.
+    /// Without this, a file could have its old name after a crash of the machine, or be back
+    /// although it was removed.
     fn sync(&self) -> std::io::Result<()> {
+        self.before(Step::Sync)?;
         match fs::File::open(&self.dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             dir => dir?.sync_all(),
         }
     }
 
-    /// Remove a test that the store does not [know](ResultStore::has_written) yet.
-    pub(crate) fn take_back(&self, id: &TestId) -> std::io::Result<()> {
-        self.remove(id)?;
-        self.sync()
+    #[cfg(test)]
+    fn before(&self, step: Step) -> std::io::Result<()> {
+        self.before.get().map_or(Ok(()), |before| before(step))
+    }
+
+    #[cfg(not(test))]
+    fn before(&self, _: Step) -> std::io::Result<()> {
+        Ok(())
     }
 
     /// Everything about a test that the store [knows](ResultStore::info).
@@ -535,7 +603,7 @@ pub(crate) fn in_excess<'a>(
 
 /// Read the leader's ID, or make one up when the directory is new.
 fn leader_id(dir: &Path) -> std::io::Result<String> {
-    let path = dir.join("leader-id");
+    let path = dir.join(LEADER_ID);
     match fs::read_to_string(&path) {
         Ok(id) if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) => return Ok(id),
         Ok(_) => tracing::warn!("{path:?} is damaged, using a new leader ID"),
@@ -553,13 +621,13 @@ fn leader_id(dir: &Path) -> std::io::Result<String> {
 /// leader ID.
 fn close_to_others(dir: &Path) -> std::io::Result<()> {
     let (mut has_tests, mut is_shared) = (false, false);
-    let is_known = dir.join("leader-id").exists();
+    let is_known = dir.join(LEADER_ID).exists();
     for file in fs::read_dir(dir)? {
         let file = file?;
         let name = file.file_name();
         let name = name.to_str().unwrap_or_default();
         let (stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
-        let is_ours = matches!(stem, "leader-id" | "index" | UNWANTED) || stem.starts_with("t-");
+        let is_ours = matches!(stem, LEADER_ID | "index" | UNWANTED) || stem.starts_with("t-");
         let is_ours = is_ours && matches!(extension, "" | "json" | "tmp");
         if is_ours && file.file_type()?.is_file() {
             restrict(&file.path(), 0o600);
@@ -663,28 +731,49 @@ pub(crate) fn entry_json(entry: &StoredTestEntry) -> std::io::Result<Vec<u8>> {
 /// Replace a file so that it has either the old or the new content, whatever
 /// happens meanwhile.
 fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    // One that is left from a crash may have other permissions.
-    match fs::remove_file(&tmp) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let mut new = fs::OpenOptions::new();
-    let mut file = new.write(true).create_new(true).mode(0o600).open(&tmp)?;
-    let mut replace = || {
-        file.write_all(data)?;
-        // Otherwise the new name can reach the disk before the data.
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    };
-    replace().inspect_err(|_| {
-        // On a full disk, others need the space.
-        let _ = fs::remove_file(&tmp);
-    })?;
+    write_beside(path, data)?;
+    put_in_place(path)?;
     if let Some(dir) = path.parent() {
         fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
+}
+
+/// Where the new content of a file is until it is complete.
+fn beside(path: &Path) -> PathBuf {
+    path.with_extension(&NOT_YET[1..])
+}
+
+/// The first part of [`atomic_write`]. The file itself is as it was.
+fn write_beside(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let new = beside(path);
+    // One that is left may have other permissions.
+    remove_if_there(&new)?;
+    let mut options = fs::OpenOptions::new();
+    let options = options.write(true).create_new(true).mode(0o600);
+    let mut file = options.open(&new)?;
+    let written = file.write_all(data);
+    // Otherwise the new name can reach the disk before the data.
+    let written = written.and_then(|()| file.sync_all());
+    written.inspect_err(|_| {
+        // On a full disk, others need the space.
+        let _ = fs::remove_file(&new);
+    })
+}
+
+/// The second part. To survive a crash, it needs the third one, too.
+fn put_in_place(path: &Path) -> std::io::Result<()> {
+    let new = beside(path);
+    fs::rename(&new, path).inspect_err(|_| {
+        let _ = fs::remove_file(&new);
+    })
+}
+
+fn remove_if_there(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -977,14 +1066,15 @@ pub(crate) mod tests {
             fs::remove_file(&files[1]).unwrap();
         };
         open_all();
-        let tmp = dir.join("t-1.tmp");
-        fs::write(&tmp, "").unwrap();
-        open(&tmp, 0o644).unwrap();
         let mut store = ResultStore::open(&dir, 10).unwrap();
         assert_eq!(modes(&dir), (0o700, 0o600, 0o600));
+        // One that is there does not keep its mode, nor its content.
+        let tmp = dir.join("t-1.tmp");
+        fs::write(&tmp, "x".repeat(100_000)).unwrap();
         open(&tmp, 0o644).unwrap();
         store.save(&entry(1, TestStatus::Completed)).unwrap();
         assert_eq!(mode(&files[0]), 0o600);
+        assert!(store.load_entry(&TestId("t-1".into())).is_some());
         // The first user is added before this release is started for the first time.
         let add_user = |dir: &Path| {
             fs::write(dir.join("users.json"), "{}").unwrap();
@@ -1145,7 +1235,7 @@ pub(crate) mod tests {
         for number in 1..=3 {
             store.save(&entry(number, TestStatus::Completed)).unwrap();
         }
-        let mut all = stored_tests(dir.path()).unwrap();
+        let mut all = stored_tests(dir.path(), ACCEPTED).unwrap();
         assert!(all.next().unwrap().1.is_ok());
         for number in 1..=3 {
             fs::remove_file(dir.path().join(format!("t-{number}.json"))).unwrap();
@@ -1169,6 +1259,13 @@ pub(crate) mod tests {
         ] {
             store.save(&entry(number, status)).unwrap();
         }
+        // One that nobody has accepted yet, and new states of two others.
+        for (number, status) in [(2, Completed), (3, Running), (8, Queued)] {
+            let new = entry(number, status);
+            let json = entry_json(&new).unwrap();
+            store.files().write_new(&new.info.id, &json).unwrap();
+        }
+        fs::write(dir.path().join("t-9.tmp"), "{ \"info\":").unwrap();
         fs::write(dir.path().join("t-6.json"), "{ \"info\":").unwrap();
         fs::copy(dir.path().join("t-1.json"), dir.path().join("t-7.json")).unwrap();
         fs::write(dir.path().join("users.json"), "{}").unwrap();
@@ -1184,7 +1281,8 @@ pub(crate) mod tests {
             .into_iter()
             .map(|info| (info.id.0, info.status))
             .collect();
-        assert_eq!(open, [("t-1".into(), Queued), ("t-2".into(), Running)]);
+        let expected = [("t-1", Queued), ("t-2", Running), ("t-8", Queued)];
+        assert_eq!(open, expected.map(|(id, status)| (id.into(), status)));
         assert!(files() == before, "a file has changed");
         assert!(unfinished(&dir.path().join("missing")).is_err());
     }
@@ -1295,6 +1393,37 @@ pub(crate) mod tests {
         assert!(atomic_write(&path, b"new").is_err());
         let files = fs::read_dir(dir.path()).unwrap();
         assert_eq!(files.count(), 1);
+    }
+
+    /// Whoever has submitted it got no answer. And nobody else would ever remove the file.
+    #[test]
+    fn a_test_that_was_not_accepted_is_gone_after_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        store.save(&entry(1, TestStatus::Running)).unwrap();
+        for new in [
+            entry(1, TestStatus::Completed),
+            entry(2, TestStatus::Queued),
+        ] {
+            let json = entry_json(&new).unwrap();
+            store.files().write_new(&new.info.id, &json).unwrap();
+        }
+        for name in [UNWANTED, USES, LEADER_ID, COMPLETE_SINCE, "notes"] {
+            fs::write(dir.path().join(format!("{name}.tmp")), "").unwrap();
+        }
+        fs::write(dir.path().join("t-3.txt"), "").unwrap();
+        let store = ResultStore::open(dir.path(), 10).unwrap();
+        let known = store
+            .list()
+            .into_iter()
+            .map(|test| (test.id.0, test.status));
+        assert!(known.eq([("t-1".into(), TestStatus::Running)]));
+        // Other files belong to somebody else.
+        let files = fs::read_dir(dir.path()).unwrap();
+        let files = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+        let mut files: Vec<_> = files.collect();
+        files.sort();
+        assert_eq!(files, ["leader-id", "notes.tmp", "t-1.json", "t-3.txt"]);
     }
 
     #[test]

@@ -1,0 +1,16 @@
+ checkout-soak  POST https://shop.…  RUNNING  3:48 of 10:00
+ ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+  1 Overview  2Age 3Lat 4Fai 5Con 6Log64!
+ Load     LOW    176,948 of 180,000 requests/s, 98%
+ Target   FAILS  only lg-18: 31% of the requests: no conne…
+ Client   LOST   lg-11: no answer for 24 s  (+2 more)
+ Agents   20/24  ■■!■■!■■!■!■  1 lost, 1 stuck, 1 fails, 1…
+─ Problems 4 ─────────────────────────────────────── since ─
+▶  LOST   lg-11             no answer for 24 s         3:35┃
+   STUCK  lg-21 › worker 5  has not reported for 78 s  2:30┃
+   FAILS  lg-18             31% of the requests: no c… 1:36│
+─ Agents 24 ────────── rate/s── done── late─ p99, ms────────
+  lg-11      LOST           –      –      –        –       ┃
+  lg-21      STUCK      6,845    87%  0.02%       40       │
+  lg-18      FAILS      7,819  99.9%  0.02%       40       │
+ ↑↓ choose  Enter open  l log  p pause  ? help  q leave

@@ -8,6 +8,10 @@ use crate::counts::Counts;
 use crate::request::Outcome;
 use crate::text::printable;
 
+/// How a line of a log begins that repeats the message of a failed request. Whatever comes
+/// after it can quote what was sent, so not everybody who watches a test may read it.
+pub const REQUEST_FAILED: &str = "a request failed: ";
+
 /// The kinds of errors that are counted, with the names that results and metrics give
 /// them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

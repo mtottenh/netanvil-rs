@@ -37,7 +37,7 @@ use crate::certificate::{
 };
 use crate::files::{self, Rule};
 use crate::keys::{has_passphrase, to_pem};
-use crate::{Address, Details, Error, Fingerprint, List, Number, Scope, UserCa};
+use crate::{Address, Details, Error, Fingerprint, Lifetime, List, Number, Scope, UserCa};
 
 /// The name of the file with the lists of revoked certificates.
 pub(crate) const LISTS: &str = "crl.pem";
@@ -157,6 +157,7 @@ impl Files {
             })
         })?;
         Ok(Own {
+            is_login: is_login(&certificate.cert[0]),
             certificate: Arc::new(certificate),
             mark,
             validity,
@@ -188,6 +189,9 @@ pub(crate) struct Own {
     pub mark: Option<Mark>,
     pub validity: Validity,
     pub serial: Serial,
+    /// Whether it comes from a login. Then the other side knows its CA, and nobody else has
+    /// to.
+    pub is_login: bool,
 }
 
 /// Whom one side of a connection believes.
@@ -804,8 +808,12 @@ fn check_own(
     now: SystemTime,
 ) -> Result<Validity, String> {
     let ask = |wrong| format!("{wrong}. To ask for one: {}", how_to_request(kind, dir));
+    let is_login = is_login(certificate);
     if let Some(mark) = Mark::read(certificate)? {
-        check_kind(&mark, kind).map_err(ask)?;
+        // Whoever logs in again can have got another role.
+        if !(is_login && Lifetime::by_login(kind).is_some()) {
+            check_kind(&mark, kind).map_err(ask)?;
+        }
     }
     match kind.usage() {
         Usage::Client => drop(Mark::of_client(certificate).map_err(ask)?),
@@ -818,11 +826,16 @@ fn check_own(
     }
     let validity = Validity::of(certificate)?;
     let remedy = match dir {
+        _ if is_login => "log in again".into(),
         Some(_) => format!("for the next one: {}", how_to_renew(kind, dir)),
         None => "replace it by the next one".into(),
     };
     validity.check("this certificate", now, &remedy)?;
     Ok(validity)
+}
+
+fn is_login(certificate: &CertificateDer) -> bool {
+    Details::read(certificate).is_ok_and(|details| details.login.is_some())
 }
 
 /// Who a server is that should be one of this kind. `None` is an agent whose

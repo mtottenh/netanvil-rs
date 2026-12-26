@@ -36,7 +36,7 @@ The role decides what a user can do at the API:
 - _operator_: everything there is, including plugins and the tests of others.
 - _submitter_: submit tests without a plugin, change and stop the own ones, and see all
   others. For people who only need this, and for CI jobs.
-- _viewer_: see all tests and results.
+- _viewer_: see all tests and results, also with *netanvil-cli-watch*(1).
 - _signal_: send signals that change the rate of a test, for a program that measures
   something that netanvil cannot.
 - _metrics_: read metrics, for Prometheus and other programs that collect them.
@@ -205,5 +205,5 @@ Bob has left:
 
 # SEE ALSO
 
-*netanvil-cli-leader-server*(1), *netanvil-cli-login*(1), *netanvil-cli-certs*(1),
-*ssh-keygen*(1)
+*netanvil-cli-leader-server*(1), *netanvil-cli-login*(1), *netanvil-cli-watch*(1),
+*netanvil-cli-certs*(1), *ssh-keygen*(1)

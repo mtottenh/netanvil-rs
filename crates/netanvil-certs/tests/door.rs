@@ -82,6 +82,11 @@ impl Leader {
 
     /// The files of somebody who has logged in as this.
     fn log_in(&self, kind: Kind) -> Files {
+        self.log_in_to(&format!("login-{kind}"), kind)
+    }
+
+    /// The same if a login before that has left something there.
+    fn log_in_to(&self, dir: &str, kind: Kind) -> Files {
         let users = UserCa::open(&self.users(), now()).unwrap();
         let key = NewKey::new().unwrap();
         let request = Request::from_pem(key.request().unwrap().as_bytes()).unwrap();
@@ -92,7 +97,7 @@ impl Leader {
         let mark: Mark = format!("netanvil:{kind}:ann").parse().unwrap();
         let certificate = users.sign(mark, login, &request.key, None, self.clock().now());
         let certificate = certificate.unwrap().record(|_| Ok::<_, ()>(())).unwrap();
-        let dir = LoginDir::at(self.machine.tmp.path().join(format!("login-{kind}")));
+        let dir = LoginDir::at(self.machine.tmp.path().join(dir));
         let ca = fs::read_to_string(self.machine.dir.trusted()).unwrap();
         dir.store(key, &certificate, &ca, String::new()).unwrap();
         dir.files()
@@ -486,6 +491,53 @@ fn a_cluster_does_not_trust_a_ca_for_users() {
     let error = error.leader(&other.users(), other.clock());
     let error = error.err().unwrap().to_string();
     assert!(error.contains("not a CA for the users"), "{error}");
+}
+
+/// A program can run longer than a login lasts, and the next one can have another role.
+#[test]
+fn a_program_goes_on_with_the_next_login() {
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+    let leader = Leader::new();
+    let api = leader.files();
+    let files = leader.log_in_to("my login", Kind::Viewer);
+    let start = |kind| files.client(kind, Kind::Server, leader.clock());
+    let client = start(Kind::Viewer).unwrap();
+    let is_served = || connect(&client.config(), &api.config(), "localhost").is_ok();
+    // That the leader's CA has not signed it and has brought no list is nothing to worry about.
+    assert_eq!(client.refresh(), Vec::new());
+    assert!(is_served());
+
+    let dir = files.key.parent().unwrap().display();
+    let again = format!("To log in again: netanvil-cli login --out '{dir}'");
+    for (level, text) in [
+        (Level::WARN, "is only valid until"),
+        (Level::ERROR, "nobody accepts it any more"),
+    ] {
+        leader.wait(17 * HOUR);
+        let notices = client.refresh();
+        let [notice] = &notices[..] else {
+            panic!("{notices:?}")
+        };
+        assert_eq!(notice.level, level, "{notices:?}");
+        assert!(notice.text.contains(text), "{notices:?}");
+        assert!(notice.text.ends_with(&again), "{notices:?}");
+        assert!(client.lasts(24 * HOUR).unwrap_err().contains(&again));
+    }
+    assert!(!is_served());
+    let error = start(Kind::Viewer).err().unwrap().to_string();
+    assert!(error.ends_with(": log in again"), "{error}");
+
+    leader.log_in_to("my login", Kind::Operator);
+    let notices = client.refresh();
+    let [(Level::INFO, text)] = texts(&notices)[..] else {
+        panic!("{notices:?}")
+    };
+    assert!(text.starts_with("from now on, uses the new"), "{text}");
+    assert!(is_served());
+    // Not everything can become of somebody who logs in.
+    let error = start(Kind::Leader).err().unwrap().to_string();
+    let expected = "is of kind operator (ann), but has to be one of kind leader";
+    assert!(error.contains(expected), "{error}");
 }
 
 #[test]

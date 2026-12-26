@@ -416,7 +416,7 @@ impl<S: Side> Live<S> {
         let content = files.read_own()?;
         let own = files.own(&content, kind, files.dir(kind), now)?;
         if has_been_revoked(&trust.value.trust, &own.certificate.cert, kind, now) {
-            let revoked = format!("it has been revoked. {}", another(files, kind));
+            let revoked = format!("it has been revoked. {}", another(files, kind, &own));
             return Err(Error::file(&files.certificate)(revoked));
         }
         let side = Self::make(&trust.value, &own, &clock);
@@ -532,7 +532,8 @@ impl<S: Side> Live<S> {
         own.report("the new certificate", &mut notices);
         self.about_own(&own.value, &trust.value.trust, &mut notices);
         let topic = Topic::OfAnotherCa(own.value.serial.clone());
-        notices.once(topic, Level::WARN, *is_foreign, || {
+        let is_strange = *is_foreign && !own.value.is_login;
+        notices.once(topic, Level::WARN, is_strange, || {
             let next = match files.dir(self.kind) {
                 Some(dir) => format!(
                     ". To have one of these sign the next: {}",
@@ -548,7 +549,14 @@ impl<S: Side> Live<S> {
             )
         });
         if S::BELIEVES_THEM {
-            self.about_trust(&trust.value, stored.as_ref().err(), &mut notices);
+            // Whoever logs in gets no lists, and can do nothing about that.
+            let is_strange = !own.value.is_login;
+            self.about_trust(
+                &trust.value,
+                is_strange,
+                stored.as_ref().err(),
+                &mut notices,
+            );
         }
         if let Ok(Some(replaced)) = stored {
             // Whoever has put an older one there should know that it does not count.
@@ -651,7 +659,7 @@ impl<S: Side> Live<S> {
     fn about_own(&self, own: &Own, trust: &Trust, notices: &mut Notices) {
         let (now, until) = (notices.now, own.validity.until);
         let place = self.files.certificate.display();
-        let another = another(&self.files, self.kind);
+        let another = another(&self.files, self.kind, own);
         let revoked = has_been_revoked(trust, &own.certificate.cert, self.kind, now);
         notices.daily(
             Topic::Revoked(own.serial.clone()),
@@ -686,9 +694,11 @@ impl<S: Side> Live<S> {
         );
     }
 
+    /// `needs_lists` says whether it is strange if there is none.
     fn about_trust(
         &self,
         believed: &Believed<S::Verifier>,
+        needs_lists: bool,
         not_stored: Option<&Error>,
         notices: &mut Notices,
     ) {
@@ -716,7 +726,8 @@ impl<S: Side> Live<S> {
                 )
             });
 
-            notices.daily(Topic::NoList(id), Level::WARN, ca.list.is_none(), || {
+            let is_missing = needs_lists && ca.list.is_none();
+            notices.daily(Topic::NoList(id), Level::WARN, is_missing, || {
                 format!(
                     "there is no list of the CA {id} in {lists}. So whatever it has revoked is \
                      still accepted here"
@@ -724,7 +735,7 @@ impl<S: Side> Live<S> {
             });
         }
         for CaWithoutList { id, name } in S::cas_without_list(&believed.verifier) {
-            notices.daily(Topic::NoList(id), Level::WARN, true, || {
+            notices.daily(Topic::NoList(id), Level::WARN, needs_lists, || {
                 format!(
                     "there is no list of the CA {id} in {lists}. Its name is {name:?}, and it is \
                      between a CA in {place} and a certificate that somebody uses. So whatever \
@@ -766,9 +777,13 @@ impl<S: Side> Live<S> {
     }
 }
 
-/// How to get another certificate for these files.
-fn another(files: &Files, kind: Kind) -> String {
+/// How to get another certificate for these files, which now have this one.
+fn another(files: &Files, kind: Kind, own: &Own) -> String {
     match files.dir(kind) {
+        _ if own.is_login => {
+            let dir = files::quoted(files::above(&files.certificate));
+            format!("To log in again: netanvil-cli login --out {dir}")
+        }
         Some(dir) => format!("For another one: {}", how_to_renew(kind, Some(dir))),
         None => "Replace it by another one".into(),
     }
@@ -1113,9 +1128,10 @@ impl ClientTls for ClientFiles {
 
     fn lasts(&self, time: Duration) -> Result<Option<String>, String> {
         self.0.is_kept_fresh()?;
-        let validity = self.0.side().own.validity;
-        let remedy = another(&self.0.files, self.0.kind);
-        lasts(self.0.kind, validity, self.0.clock.now(), time, &remedy)
+        let side = self.0.side();
+        let remedy = another(&self.0.files, self.0.kind, &side.own);
+        let now = self.0.clock.now();
+        lasts(self.0.kind, side.own.validity, now, time, &remedy)
     }
 
     fn server_lasts(&self, certificate: &[u8], time: Duration) -> Result<Option<String>, String> {

@@ -88,7 +88,7 @@ impl LeaderMetricsState {
             certificate_until: until(agent),
             unknown_uses: agent.unknown_uses,
         });
-        test + &prometheus::write_agents(&known.collect::<Vec<_>>())
+        test + &*prometheus::write_agents(&known.collect::<Vec<_>>())
     }
 }
 
@@ -130,7 +130,7 @@ pub(crate) async fn get_metrics_prometheus(
     State(state): State<LeaderMetricsState>,
     own: OwnCertificate,
 ) -> impl IntoResponse {
-    let body = state.exposition() + &own.exposition(&[(Kind::Leader, state.tls.until())]);
+    let body = state.exposition() + &*own.exposition(&[(Kind::Leader, state.tls.until())]);
     ([(header::CONTENT_TYPE, prometheus::CONTENT_TYPE)], body)
 }
 

@@ -38,7 +38,7 @@ use netanvil_core::engine::SETUP_TIMEOUT;
 use netanvil_distributed::client::MAX_ANSWER_BYTES;
 use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_TIMEOUT};
 use netanvil_distributed::{TestInfo, TestQueue, LOOK_AGAIN};
-use netanvil_login::{roles, Entrance, Issuer, Proof, User, Users};
+use netanvil_login::{roles, Entrance, Issuer};
 use netanvil_proto::cluster::{
     lease_for, MAX_CA_NAME_BYTES, MAX_HEARTBEAT, MAX_LEADERS, MAX_WORD_BYTES,
 };
@@ -54,7 +54,7 @@ use netanvil_types::{
 
 use super::{Cli, Commands};
 use crate::access::Certificates;
-use crate::commands::certs;
+use crate::commands::{self, certs};
 
 /// Examples that are expected to fail: those that are wrong on purpose, for
 /// instance to show an error, and those that are ahead of the program. Each has
@@ -500,9 +500,14 @@ fn lex(line: &str) -> Result<Vec<Vec<String>>, LexError> {
 // Checking a command
 // ---------------------------------------------------------------------------
 
+#[path = "../tests/logins/mod.rs"]
+mod logins;
+
 /// Files that stand in for those of the examples.
 struct Fixtures {
     dir: tempfile::TempDir,
+    /// For the users of the daemon that has the same directory.
+    logins: logins::Logins,
     /// Has certificates of all kinds.
     machine: Machine,
 }
@@ -512,18 +517,8 @@ impl Fixtures {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("text"), "text").unwrap();
         std::fs::write(dir.path().join("rate.json"), rate_config_example()).unwrap();
-        let now = std::time::SystemTime::now;
-        let proof = Proof {
-            method: "ssh-key".into(),
-            subject: "ann's".into(),
-        };
-        let ann = User::new("ann".parse().unwrap(), Kind::Operator, proof, now()).unwrap();
-        Users::change(&dir.path().join("users.json"), now, |users| {
-            users.push(ann);
-            Ok(())
-        })
-        .unwrap();
         Self {
+            logins: logins::Logins::at(dir.path()),
             dir,
             machine: Machine::new(),
         }
@@ -544,6 +539,7 @@ impl Fixtures {
         let certs = self.machine.dir();
         let certificate = match option {
             "--certs" => Some(certs.path().into()),
+            "--login" => Some(self.logins.dir(Kind::Viewer)),
             "--tls-ca" | "--api-tls-ca" | "--target-ca" => Some(certs.trusted()),
             "--tls-cert" | "--api-tls-cert" | "--target-cert" => Some(certs.certificate(kind)),
             "--tls-key" | "--api-tls-key" | "--target-key" => Some(certs.key(kind)),
@@ -596,15 +592,19 @@ impl Fixtures {
         }
         // Without the option, the certificates are in the directory of the reader.
         let has = |option: &str| words.iter().any(|word| word == option);
-        let is_service = ["agent", "leader", "leader-server"].contains(&command)
+        let needs_some = ["agent", "leader", "leader-server"].contains(&command)
             || command == "test" && has("--api-port");
         let mut more: Vec<String> = Vec::new();
-        if is_service && !has("--certs") {
+        if needs_some && !has("--certs") {
             let certs = self.machine.dir().path().to_str().unwrap();
             more.extend(["--certs".into(), certs.into()]);
         }
         if command == "leader-server" && !has("--results-dir") {
             more.extend(["--results-dir".into(), self.path(".")]);
+        }
+        if command == "watch" && !has("--login") {
+            let login = self.logins.dir(Kind::Viewer);
+            more.extend(["--login".into(), login.to_str().unwrap().into()]);
         }
         words.extend(more);
         words
@@ -717,6 +717,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             certs,
             cpus: _,
             output: _,
+            dashboard: _,
         } => {
             let config = test.into_config(given).map_err(failed)?;
             crate::commands::test::check(config, api_port, certs).map_err(|f| failed(f.error))?;
@@ -729,6 +730,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             certs,
             files,
             metrics_port,
+            dashboard: _,
         } => {
             let config = test.into_config(given).map_err(failed)?;
             crate::commands::leader::check(config, certs, files, metrics_port)
@@ -774,6 +776,13 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             daemon
                 .entrance(&api_files, Audit::default())
                 .map_err(failed)?;
+        }
+        Commands::Watch {
+            leader,
+            login,
+            test: _,
+        } => {
+            crate::commands::watch::check(&leader, login).map_err(failed)?;
         }
         Commands::Certs(args) => args.check().map_err(failed)?,
         // The parser knows all that can be wrong with the arguments alone.
@@ -1291,6 +1300,10 @@ const OF_ANOTHER_COMMAND: &[(&str, &str, &str)] = &[
     ("man/netanvil-cli-login.1.scd", "--until", "users"),
     ("man/netanvil-cli-login.1.scd", "--add-ssh-key", "users"),
     ("man/netanvil-cli-login.1.scd", "--end-logins", "users"),
+    ("man/netanvil-cli-login.1.scd", "--leader", "watch"),
+    ("man/netanvil-cli-watch.1.scd", "--dashboard", "test"),
+    ("man/netanvil-cli-watch.1.scd", "--out", "login"),
+    ("man/netanvil-dashboard.7.scd", "--leader", "watch"),
 ];
 
 /// The manual page of a command, which some share.
@@ -1394,6 +1407,11 @@ fn manual_pages_name_all_options_and_no_others() {
         (
             "man/netanvil-rate-control.7.scd",
             BTreeSet::new(),
+            test_and_leader.clone(),
+        ),
+        (
+            "man/netanvil-dashboard.7.scd",
+            BTreeSet::new(),
             test_and_leader,
         ),
     ];
@@ -1402,6 +1420,7 @@ fn manual_pages_name_all_options_and_no_others() {
         "agent",
         "leader",
         "leader-server",
+        "watch",
         "certs",
         "users",
         "login",
@@ -1965,6 +1984,7 @@ fn limits_of_certificates() -> Vec<Place> {
         "man/netanvil-cli-leader.1.scd",
         "man/netanvil-cli-leader-server.1.scd",
     );
+    let watch = "man/netanvil-cli-watch.1.scd";
     let again = format!("files again every {} seconds", Files::READ_AGAIN.as_secs());
     let look = format!("very {} seconds", LOOK_AGAIN.as_secs());
     let mut places: Vec<Place> = [
@@ -1973,6 +1993,7 @@ fn limits_of_certificates() -> Vec<Place> {
         (leader, "A test that would take longer", &again),
         (daemon, "The daemon reads its files again", &again),
         (page, "What runs reads its files again", &again),
+        (watch, "\tThis reads the files again", &again),
         (
             architecture,
             "Agents get the list from their leaders.",
@@ -2141,11 +2162,13 @@ fn limits_of_certificates() -> Vec<Place> {
 
 fn limits_of_logins() -> Vec<Place> {
     let architecture = "docs/architecture.md";
-    let (users, login, daemon) = (
+    let (users, login, watch, daemon) = (
         "man/netanvil-cli-users.1.scd",
         "man/netanvil-cli-login.1.scd",
+        "man/netanvil-cli-watch.1.scd",
         "man/netanvil-cli-leader-server.1.scd",
     );
+    let port = vec![format!("The port is _{}_ if", commands::login::PORT)];
     let (readme, prometheus) = ("README.md", "examples/prometheus.yml");
     let life = |role| Lifetime::by_login(role).unwrap();
     let again = format!("every {} seconds", Files::READ_AGAIN.as_secs());
@@ -2221,6 +2244,8 @@ fn limits_of_logins() -> Vec<Place> {
                 format!("{} for a CI job (_submitter_)", life(Kind::Submitter)),
             ],
         ),
+        (login, paragraph(login, "_LEADER_\n"), port.clone()),
+        (watch, paragraph(watch, "*--leader* "), port),
         (
             login,
             section(login, "# PROGRAMS"),

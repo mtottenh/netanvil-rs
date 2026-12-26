@@ -200,6 +200,10 @@ to get the old number, which was the number of CPUs minus 2.
   wait, and a third one the program. As before, it is ended by the signal in the eyes
   of a shell, which then ends its loop or script and has the status 130 or 143. A CI
   runner that kills after some seconds may need a shorter `--drain-timeout`.
+- **Whoever reads stderr too slowly no longer holds up a test**, for example a terminal
+  after Ctrl-S. What is said meanwhile is written later. If more than 1 MB waits, the
+  rest is left out, and a line says how many messages are missing. A file always gets
+  all of them.
 - **`agent` and `leader-server` end with 2 if a certificate is missing** or cannot be
   used, as the other commands do. It was 1.
 

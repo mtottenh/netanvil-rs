@@ -1,0 +1,24 @@
+ checkout-soak  POST https://shop.example/che…  RUNNING  3:21 of 10:00  0 s old
+ ━━━━━━━━━━━━━━━━━━━━━━━━━━▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 1!
+─ p50, ms  █ target ▒ waited ░ late ───  ─ p99, ms  █ target ▒ waited ░ late ───
+   3k ┤                               ▒     4k ┤
+      ┤                               ▒        ┤                               ▒
+ 1.5k ┤                               ▒     2k ┤                               ▒
+      ┤                               ▒        ┤                               ▒
+      ┤▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▒        ┤▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▒
+─ Now, ms ─────────────────────────────  ─ Waited here ────────────── mean, ms ─
+                   p50    p90    p99      for the timer           0
+ From due        2,810  3,004  3,071      for a busy worker    0.01
+ Target            197    208    226      for others in it     0.02
+ Waited here     2,613  2,796  2,845      for a connection    2,600 ▒▒▒▒▒▒▒▒▒▒
+                                          longest              0.10
+ 93% of those in flight wait for a connection, and are not in these figures yet
+ 5.0% got no answer: slower than all of these, and not in the percentiles
+─ p99 of each agent  ms─ █ target ▒ waited ░ late───────────────────────────────
+▶ lg-01           3,071 ▆▆▆▆▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒┃
+  lg-02           3,071 ▆▆▆▆▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒┃
+  lg-03           3,071 ▆▆▆▆▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒│
+  lg-04           3,071 ▆▆▆▆▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒│
+  lg-05           3,071 ▆▆▆▆▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒│
+ ↑↓ choose  Enter open  Esc back  l log  p pause  s stop  ? help  q leave

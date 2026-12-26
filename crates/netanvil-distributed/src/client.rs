@@ -18,13 +18,15 @@ use netanvil_types::text::printable;
 use netanvil_types::PlannedLoad;
 use reqwest::header::CONTENT_TYPE;
 use reqwest::tls::TlsInfo;
+use reqwest::{RequestBuilder, Response};
 use rustls::pki_types::UnixTime;
 use rustls::{AlertDescription, CertificateError, ClientConfig};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Largest accepted report or result. They usually have less than 100 KB.
-const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
+/// Largest accepted report or result, usually with less than 100 KB, and answer of a
+/// leader. The longest of those is for somebody who begins to watch a test.
+pub(crate) const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
 
 /// The same for all other answers. Some of what they say comes into the log each time, and
 /// to everybody who asks this leader about its agents.
@@ -121,15 +123,31 @@ pub trait NodeClient {
     ) -> impl Future<Output = Result<RevokedAnswer, NodeError>>;
 }
 
-/// Agents reached over HTTPS, with certificates on both sides. Made for one test:
-/// an answer from another agent than the first one at an address is an error.
-pub struct HttpNodeClient {
-    tls: Arc<dyn ClientTls>,
+/// The two sides of a connection, as errors call them.
+pub(crate) struct Sides {
+    /// Whoever sends the requests, and with which certificate.
+    pub this: &'static str,
+    pub certificate: &'static str,
+    pub origin: Origin,
+    /// Whoever answers them.
+    pub other: &'static str,
+    pub other_kind: Kind,
+}
+
+/// Where whoever sends the requests has got the certificate.
+pub(crate) enum Origin {
+    /// From a CA that both sides know. It is of this kind.
+    Cluster(Kind),
+    /// From the other side, by logging in there. This command gets the next one.
+    Login(String),
+}
+
+/// Connections to services with a certificate, from somebody with another one.
+pub(crate) struct Https {
+    pub tls: Arc<dyn ClientTls>,
     connections: Mutex<Connections>,
-    /// What each address has shown last.
-    agents: Mutex<HashMap<String, AgentCertificate>>,
-    /// See [`Self::prepared`].
-    prepared: Mutex<Vec<((TestRef, PlannedLoad), Bytes)>>,
+    sides: Sides,
+    patience: Option<Duration>,
 }
 
 /// Those that began with the same certificates and CAs.
@@ -139,40 +157,157 @@ struct Connections {
 }
 
 impl Connections {
-    fn new(config: Arc<ClientConfig>) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
+    fn new(config: Arc<ClientConfig>, patience: Option<Duration>) -> Result<Self, String> {
+        let mut client = reqwest::Client::builder()
             .use_preconfigured_tls((*config).clone())
-            // Agents are not web sites: a proxy for those cannot reach them.
+            // These are not web sites: a proxy for those cannot reach them.
             .no_proxy()
-            // Nor do they send the leader anywhere else.
+            // Nor do they send anybody anywhere else.
             .redirect(reqwest::redirect::Policy::none())
-            .tls_info(true)
-            .build()
-            .map_err(|e| format!("cannot set up the client for agents: {}", chain(&e)))?;
+            .tls_info(true);
+        if let Some(patience) = patience {
+            client = client.read_timeout(patience);
+        }
+        let client = client.build();
+        let client = client.map_err(|e| format!("cannot set up the HTTP client: {}", chain(&e)))?;
         Ok(Self { config, client })
     }
 }
+
+/// Why nobody has answered.
+pub(crate) struct NoAnswer {
+    /// What it means, if that is known.
+    pub meaning: Option<String>,
+    /// Whether the other side can have got the request.
+    pub was_sent: bool,
+    pub error: reqwest::Error,
+}
+
+impl From<NoAnswer> for NodeError {
+    fn from(NoAnswer { meaning, error, .. }: NoAnswer) -> Self {
+        Self::NoAnswer(meaning.unwrap_or_else(|| chain(&error)))
+    }
+}
+
+impl Https {
+    /// `tls` decides who may answer. `patience` is for each part of an answer, unless
+    /// whoever sends a request has a time of their own for it.
+    pub fn new(
+        tls: Arc<dyn ClientTls>,
+        sides: Sides,
+        patience: Option<Duration>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            connections: Mutex::new(Connections::new(tls.config(), patience)?),
+            tls,
+            sides,
+            patience,
+        })
+    }
+
+    /// For the next request. Connections with what is not good any more are gone.
+    pub fn client(&self) -> Result<reqwest::Client, String> {
+        let config = self.tls.config();
+        let mut connections = self.connections.lock().unwrap();
+        if !Arc::ptr_eq(&connections.config, &config) {
+            *connections = Connections::new(config, self.patience)?;
+        }
+        Ok(connections.client.clone())
+    }
+
+    /// The beginning of the answer.
+    pub async fn send(&self, request: RequestBuilder) -> Result<Response, NoAnswer> {
+        let send = async || {
+            let request = request.try_clone().expect("its body is not a stream");
+            request.send().await
+        };
+        until_sent(send).await.map_err(|e| self.no_answer(e))
+    }
+
+    /// The rest of it. An error in it if there is too much.
+    pub async fn body(
+        &self,
+        mut answer: Response,
+        max_bytes: usize,
+    ) -> Result<Result<Vec<u8>, String>, NoAnswer> {
+        let max_bytes = match answer.status().is_success() {
+            true => max_bytes,
+            false => MAX_ANSWER_BYTES,
+        };
+        let mut body = Vec::new();
+        while let Some(chunk) = answer.chunk().await.map_err(|e| self.no_answer(e))? {
+            if body.len() + chunk.len() > max_bytes {
+                let message = format!("the answer is longer than {max_bytes} bytes");
+                return Ok(Err(message));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(Ok(body))
+    }
+
+    /// What to say to whoever is refused because their login has ended.
+    pub fn end_of_login(&self) -> Option<String> {
+        end_of_login(&self.sides, self.tls.until(), self.tls.now())
+    }
+
+    fn no_answer(&self, error: reqwest::Error) -> NoAnswer {
+        let other = self.sides.other;
+        let about_tls = causes::<rustls::Error>(&error).next();
+        let refused =
+            about_tls.and_then(|e| meaning(e, &self.sides, self.tls.until(), self.tls.now()));
+        // One side has refused the other, which each does before it reads anything. This
+        // side can have taken the connection for open by then.
+        let was_sent = refused.is_none() && !error.is_connect() && !is_too_late(&error);
+        let closed = || match error.is_connect() {
+            true => format!(
+                "it closed the connection without showing a certificate, so it is something else \
+                 than {other}, or has too many connections"
+            ),
+            false => "it closed the connection before all of its answer was there, and did not \
+                      say why. It may have been stopped, or have too many connections: see its \
+                      log"
+            .into(),
+        };
+        let is_closed = about_tls.is_none() && is_closed(&error);
+        NoAnswer {
+            meaning: refused.or_else(|| is_closed.then(closed)),
+            was_sent,
+            error,
+        }
+    }
+}
+
+/// Agents reached over HTTPS, with certificates on both sides. Made for one test:
+/// an answer from another agent than the first one at an address is an error.
+pub struct HttpNodeClient {
+    https: Https,
+    /// What each address has shown last.
+    agents: Mutex<HashMap<String, AgentCertificate>>,
+    /// See [`Self::prepared`].
+    prepared: Mutex<Vec<((TestRef, PlannedLoad), Bytes)>>,
+}
+
+const LEADER_AND_AGENT: Sides = Sides {
+    this: "this leader",
+    certificate: "the certificate of this leader",
+    origin: Origin::Cluster(Kind::Leader),
+    other: "an agent",
+    other_kind: Kind::Agent,
+};
 
 impl HttpNodeClient {
     /// `tls` has the certificate of the leader, and decides whom it believes to be an
     /// agent.
     pub fn new(tls: Arc<dyn ClientTls>) -> Result<Self, String> {
         Ok(Self {
-            connections: Mutex::new(Connections::new(tls.config())?),
-            tls,
+            https: Https::new(tls, LEADER_AND_AGENT, None)?,
             agents: Mutex::default(),
             prepared: Mutex::default(),
         })
     }
 
-    /// For the next request. Connections with what is not good any more are gone.
     fn client(&self) -> Result<reqwest::Client, NodeError> {
-        let config = self.tls.config();
-        let mut connections = self.connections.lock().unwrap();
-        if !Arc::ptr_eq(&connections.config, &config) {
-            *connections = Connections::new(config).map_err(NodeError::NoAnswer)?;
-        }
-        Ok(connections.client.clone())
+        self.https.client().map_err(NodeError::NoAnswer)
     }
 
     async fn command<T: DeserializeOwned>(
@@ -201,7 +336,7 @@ impl HttpNodeClient {
     async fn answer<T: DeserializeOwned>(
         &self,
         addr: &str,
-        request: reqwest::RequestBuilder,
+        request: RequestBuilder,
         max_bytes: usize,
     ) -> Result<T, NodeError> {
         serde_json::from_slice(&self.body(addr, request, max_bytes).await?)
@@ -212,28 +347,14 @@ impl HttpNodeClient {
     async fn body(
         &self,
         addr: &str,
-        request: reqwest::RequestBuilder,
+        request: RequestBuilder,
         max_bytes: usize,
     ) -> Result<Vec<u8>, NodeError> {
-        let send = async || {
-            let request = request.try_clone().expect("its body is not a stream");
-            request.send().await
-        };
-        let mut response = until_sent(send).await.map_err(|e| self.no_answer(&e))?;
-        self.check_name(addr, &response)?;
-        let status = response.status();
-        let max_bytes = match status.is_success() {
-            true => max_bytes,
-            false => MAX_ANSWER_BYTES,
-        };
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| self.no_answer(&e))? {
-            if body.len() + chunk.len() > max_bytes {
-                let message = format!("the answer is longer than {max_bytes} bytes");
-                return Err(NodeError::NoAnswer(message));
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let answer = self.https.send(request).await?;
+        self.check_name(addr, &answer)?;
+        let status = answer.status();
+        let body = self.https.body(answer, max_bytes).await?;
+        let body = body.map_err(NodeError::NoAnswer)?;
         if status.is_success() {
             return Ok(body);
         }
@@ -257,7 +378,7 @@ impl HttpNodeClient {
 
     /// Whether this comes from the agent that has answered first. What an agent says
     /// about itself proves nothing, but its certificate was checked.
-    fn check_name(&self, addr: &str, answer: &reqwest::Response) -> Result<(), NodeError> {
+    fn check_name(&self, addr: &str, answer: &Response) -> Result<(), NodeError> {
         let shown = self.shown(answer).map_err(NodeError::NoAnswer)?;
         let mut agents = self.agents.lock().unwrap();
         let first = agents.get(addr).and_then(|first| first.name.as_ref());
@@ -273,13 +394,13 @@ impl HttpNodeClient {
         Ok(())
     }
 
-    fn shown(&self, answer: &reqwest::Response) -> Result<AgentCertificate, String> {
+    fn shown(&self, answer: &Response) -> Result<AgentCertificate, String> {
         let info = answer.extensions().get::<TlsInfo>();
         let der = info.and_then(TlsInfo::peer_certificate);
         let der = der.ok_or("nobody knows its certificate")?.to_vec();
         Ok(AgentCertificate {
             name: Mark::read(&der)?.map(|mark| mark.name),
-            until: self.tls.server_until(&der)?,
+            until: self.https.tls.server_until(&der)?,
             der,
         })
     }
@@ -296,25 +417,6 @@ impl HttpNodeClient {
         let body = Bytes::from(body);
         prepared.push((which, body.clone()));
         Ok(body)
-    }
-
-    fn no_answer(&self, error: &reqwest::Error) -> NodeError {
-        let about_tls = causes::<rustls::Error>(error).next();
-        let known = match about_tls {
-            Some(e) => meaning(e, self.tls.until(), self.tls.now()),
-            None if !is_closed(error) => None,
-            None if error.is_connect() => Some(
-                "it closed the connection without showing a certificate, so it is something else \
-                 than an agent, or has too many connections"
-                    .into(),
-            ),
-            None => Some(
-                "it closed the connection before all of its answer was there, and did not say \
-                 why. It may have been stopped, or have too many connections: see its log"
-                    .into(),
-            ),
-        };
-        NodeError::NoAnswer(known.unwrap_or_else(|| chain(error)))
     }
 }
 
@@ -355,8 +457,8 @@ fn is_too_late(error: &(dyn Error + 'static)) -> bool {
 
 /// An error that is not about a command.
 #[derive(Deserialize)]
-struct OtherError {
-    error: String,
+pub(crate) struct OtherError {
+    pub error: String,
 }
 
 /// An error with its causes. That of reqwest says what failed, not why.
@@ -382,72 +484,128 @@ fn causes<'a, T: Error + 'static>(error: &'a (dyn Error + 'static)) -> impl Iter
     all.filter_map(|error| error.downcast_ref())
 }
 
-/// What it means between a leader and an agent, and what helps. `until` is when
-/// the certificate of this leader ends. `None` if the error has to speak for
-/// itself.
-fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<String> {
+const SAME_CA: &str = "Both need the same ca.crt, and certificates that its CA has signed. On \
+                       each of the two machines, 'netanvil-cli certs list' shows which CA that \
+                       is, and names what it has not signed";
+
+const RENEW: &str = "for the next one, on its machine: netanvil-cli certs renew";
+
+/// What it means between these two, and what helps. `until` is when the certificate
+/// of this side ends. `None` if the error has to speak for itself.
+fn meaning(
+    error: &rustls::Error,
+    sides: &Sides,
+    until: SystemTime,
+    now: SystemTime,
+) -> Option<String> {
     use rustls::Error::{AlertReceived, InvalidCertificate, InvalidMessage, Other};
-    const SAME_CA: &str = "Both need the same ca.crt, and certificates that its CA has signed. \
-                           On each of the two machines, 'netanvil-cli certs list' shows which CA \
-                           that is, and names what it has not signed";
-    const RENEW: &str = "for the next one, on its machine: netanvil-cli certs renew";
     let utc = |time: UnixTime| timestamp(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
+    let Sides {
+        this,
+        origin,
+        other,
+        other_kind,
+        ..
+    } = sides;
     Some(match error {
+        AlertReceived(alert) => return refusal(*alert, sides, until, now),
         InvalidMessage(rustls::InvalidMessage::InvalidContentType) => {
-            "it does not use TLS, so it is something else, or an agent of an older release".into()
+            format!("it does not use TLS, so it is something else, or {other} of an older release")
         }
         // The names of two CAs can be the same.
         InvalidCertificate(CertificateError::UnknownIssuer | CertificateError::BadSignature) => {
-            format!("this leader does not trust the CA of its certificate. {SAME_CA}")
-        }
-        AlertReceived(AlertDescription::UnknownCA | AlertDescription::DecryptError) => {
-            format!("it does not trust the CA of the certificate of this leader. {SAME_CA}")
+            match origin {
+                Origin::Cluster(_) => {
+                    format!("{this} does not trust the CA of its certificate. {SAME_CA}")
+                }
+                Origin::Login(again) => format!(
+                    "its certificate is from another CA than at your login. Ask its administrator \
+                     whether that is right, and for the fingerprint of the new one: {again} \
+                     --ca-fingerprint FINGERPRINT"
+                ),
+            }
         }
         InvalidCertificate(CertificateError::ExpiredContext { time, not_after }) => format!(
             "its certificate was valid until {}, and here it is {}. If this clock is right, \
-             {RENEW} {}",
+             {RENEW} {other_kind}",
             utc(*not_after),
-            utc(*time),
-            Kind::Agent
+            utc(*time)
         ),
-        InvalidCertificate(CertificateError::Revoked) => format!(
-            "its certificate has been revoked. If the agent is to go on, {RENEW} {}",
-            Kind::Agent
-        ),
+        InvalidCertificate(CertificateError::Revoked) => {
+            format!("its certificate has been revoked. If it is to go on, {RENEW} {other_kind}")
+        }
         InvalidCertificate(CertificateError::NotValidYetContext { time, not_before }) => format!(
             "its certificate is not valid before {}, but here it is {}. Check the clock of this \
              machine",
             utc(*not_before),
             utc(*time)
         ),
-        // Whatever is wrong with the dates.
-        AlertReceived(AlertDescription::CertificateExpired) if now >= until => format!(
-            "the certificate of this leader was valid until {}: {RENEW} {}",
-            timestamp(until),
-            Kind::Leader
-        ),
-        // Agents only say so in these two cases, as no leader starts with a certificate that
-        // brings too many others along.
-        AlertReceived(AlertDescription::CertificateUnknown) => {
-            "it knows the CA of the certificate of this leader, but does not accept the \
-             certificate: this CA has ended by the ca.crt there, or the crl.pem there does not \
-             say whether the certificate has been revoked. Put the newest ones on that machine"
-                .into()
-        }
-        AlertReceived(AlertDescription::CertificateRevoked) => format!(
-            "the certificate of this leader has been revoked: {RENEW} {}",
-            Kind::Leader
-        ),
-        AlertReceived(AlertDescription::CertificateExpired) => format!(
-            "by its clock, the certificate of this leader is not valid now. Here it is {}, and \
-             the certificate is valid until {}: check the clock of that machine",
-            timestamp(now),
-            timestamp(until)
-        ),
         // From `netanvil-certs`, about the address and the kind.
         Other(why) => why.to_string(),
         _ => return None,
     })
+}
+
+/// The same if the other side has refused the certificate of this one.
+fn refusal(
+    alert: AlertDescription,
+    sides: &Sides,
+    until: SystemTime,
+    now: SystemTime,
+) -> Option<String> {
+    use AlertDescription::{
+        CertificateExpired, CertificateRevoked, CertificateUnknown, DecryptError, UnknownCA,
+    };
+    if alert == CertificateExpired {
+        if let Some(said) = end_of_login(sides, until, now) {
+            return Some(said);
+        }
+    }
+    let certificate = sides.certificate;
+    Some(match (alert, &sides.origin) {
+        // Whatever is wrong with the dates.
+        (CertificateExpired, Origin::Cluster(kind)) if now >= until => format!(
+            "{certificate} was valid until {}: {RENEW} {kind}",
+            timestamp(until)
+        ),
+        (CertificateExpired, _) => format!(
+            "by its clock, {certificate} is not valid now. Here it is {}, and \
+             the certificate is valid until {}: check the clock of that machine",
+            timestamp(now),
+            timestamp(until)
+        ),
+        // It has made this certificate, so whatever has become of that is its own business.
+        (
+            UnknownCA | DecryptError | CertificateUnknown | CertificateRevoked,
+            Origin::Login(again),
+        ) => format!("it does not accept your login any more, so log in again: {again}"),
+        (UnknownCA | DecryptError, Origin::Cluster(_)) => {
+            format!("it does not trust the CA of {certificate}. {SAME_CA}")
+        }
+        // Services only say so in these two cases, as nothing here starts with a certificate
+        // that brings too many others along.
+        (CertificateUnknown, Origin::Cluster(_)) => format!(
+            "it knows the CA of {certificate}, but does not accept the certificate: this CA has \
+             ended by the ca.crt there, or the crl.pem there does not say whether the \
+             certificate has been revoked. Put the newest ones on that machine"
+        ),
+        (CertificateRevoked, Origin::Cluster(kind)) => {
+            format!("{certificate} has been revoked: {RENEW} {kind}")
+        }
+        _ => return None,
+    })
+}
+
+/// What to say to somebody whose login has ended, if it has.
+fn end_of_login(sides: &Sides, until: SystemTime, now: SystemTime) -> Option<String> {
+    match &sides.origin {
+        // A view may have no room for all of it.
+        Origin::Login(again) if now >= until => Some(format!(
+            "your login has ended, so log in again: {again}. It was good until {}",
+            timestamp(until)
+        )),
+        _ => None,
+    }
 }
 
 impl NodeClient for HttpNodeClient {
@@ -459,19 +617,19 @@ impl NodeClient for HttpNodeClient {
     fn agent_lasts(&self, addr: &str, time: Duration) -> Result<Option<String>, String> {
         let agents = self.agents.lock().unwrap();
         let shown = agents.get(addr).ok_or("it has shown no certificate yet")?;
-        self.tls.server_lasts(&shown.der, time)
+        self.https.tls.server_lasts(&shown.der, time)
     }
 
     fn leader_lasts(&self, time: Duration) -> Result<Option<String>, String> {
-        self.tls.lasts(time)
+        self.https.tls.lasts(time)
     }
 
     fn name(&self) -> Name {
-        self.tls.name()
+        self.https.tls.name()
     }
 
     fn revocation_lists(&self) -> (RevocationLists, String) {
-        let (lists, pem) = self.tls.revocation_lists();
+        let (lists, pem) = self.https.tls.revocation_lists();
         let lists = lists.into_iter().map(|list| RevocationList {
             ca: list.ca,
             number: list.number,
@@ -823,12 +981,79 @@ mod tests {
                 ],
             ),
         ] {
-            let said = meaning(&error, time(until), time(NOW)).unwrap();
+            let said = meaning(&error, &LEADER_AND_AGENT, time(until), time(NOW)).unwrap();
             for part in expected {
                 assert!(said.contains(part), "{error}: {said}");
             }
         }
         let other = AlertReceived(AlertDescription::InternalError);
-        assert_eq!(meaning(&other, time(NOW + HOUR), time(NOW)), None);
+        let said = meaning(&other, &LEADER_AND_AGENT, time(NOW + HOUR), time(NOW));
+        assert_eq!(said, None);
+    }
+
+    /// Nothing else helps after a login, whatever has become of its certificate.
+    #[test]
+    fn whoever_has_logged_in_does_so_again() {
+        use rustls::Error::{AlertReceived, InvalidCertificate};
+        let time = |s| UNIX_EPOCH + Duration::from_secs(s);
+        // 2026-01-01.
+        const NOW: u64 = 1_767_225_600;
+        let sides = Sides {
+            origin: Origin::Login("LOG IN".into()),
+            certificate: "your certificate",
+            other_kind: Kind::Server,
+            ..LEADER_AND_AGENT
+        };
+        for (error, until, expected) in [
+            (
+                AlertReceived(AlertDescription::CertificateExpired),
+                NOW,
+                "your login has ended, so log in again: LOG IN. It was good until 2026-01-01T",
+            ),
+            (
+                AlertReceived(AlertDescription::CertificateExpired),
+                NOW + 1,
+                "by its clock, your certificate is not valid now",
+            ),
+            (
+                AlertReceived(AlertDescription::UnknownCA),
+                NOW + 1,
+                "it does not accept your login any more, so log in again: LOG IN",
+            ),
+            (
+                AlertReceived(AlertDescription::DecryptError),
+                NOW + 1,
+                "it does not accept your login any more, so log in again: LOG IN",
+            ),
+            (
+                AlertReceived(AlertDescription::CertificateUnknown),
+                NOW + 1,
+                "it does not accept your login any more, so log in again: LOG IN",
+            ),
+            (
+                AlertReceived(AlertDescription::CertificateRevoked),
+                NOW + 1,
+                "it does not accept your login any more, so log in again: LOG IN",
+            ),
+            (
+                InvalidCertificate(CertificateError::UnknownIssuer),
+                NOW + 1,
+                "the new one: LOG IN --ca-fingerprint FINGERPRINT",
+            ),
+            (
+                InvalidCertificate(CertificateError::BadSignature),
+                NOW + 1,
+                "the new one: LOG IN --ca-fingerprint FINGERPRINT",
+            ),
+            (
+                InvalidCertificate(CertificateError::Revoked),
+                NOW + 1,
+                "its certificate has been revoked. If it is to go on, for the next one, on its \
+                 machine: netanvil-cli certs renew server",
+            ),
+        ] {
+            let said = meaning(&error, &sides, time(until), time(NOW)).unwrap();
+            assert!(said.contains(expected), "{error}: {said}");
+        }
     }
 }

@@ -777,6 +777,25 @@ request. The smooth models hide what is hard about queues, so a change of the
 control law has to pass both. `tests/any_valid_config.rs` checks
 random configurations with random metrics.
 
+Assertions only notice what somebody thought of. To see everything that a change of
+a rule does, record the decisions of all controllers in these tests before and after
+it, and compare:
+
+```bash
+decisions=crates/netanvil-core/tests/control_sim/decisions.py
+$decisions record /tmp/before   # without the change
+$decisions record /tmp/after    # with it
+$decisions compare /tmp/before /tmp/after
+```
+
+This names the tests in which a decision changed, and how much the mean rate moved.
+A refactoring must not change any. After a change of a rule, look at each kind of
+scenario in the list: either the change was meant for it, or it is a side effect that
+needs a reason. A rule whose removal moves scenarios but fails no test needs a test.
+Tests build their controllers with `control_sim/recorder.rs`, which writes nothing
+unless the script asks for it. Arguments after the directory go to `cargo test`;
+`--release` saves time if both recordings use it.
+
 External signals can feed into the rate controller via two paths: a pull-based
 HTTP poller (`--response-signal`) or push-based delivery through `PUT /signal`
 on the control API. Both inject named values into `MetricsSummary` for

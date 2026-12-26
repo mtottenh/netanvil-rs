@@ -1,11 +1,13 @@
+#[path = "control_sim/recorder.rs"]
+mod recorder;
+
 use std::sync::Arc;
 use std::time::Duration;
 
 use netanvil_core::clock::{Clock, TestClock};
-use netanvil_core::{
-    build_rate_controller, ControlTiming, StaticRateController, StepRateController,
-};
+use netanvil_core::{ControlTiming, StaticRateController, StepRateController};
 use netanvil_types::{LatencyPercentiles, MetricsSummary, RateConfig, RateController};
+use recorder::build_rate_controller;
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
@@ -572,5 +574,69 @@ fn invalid_configuration_is_an_error() {
             None,
         );
         assert!(built.is_err(), "{config}");
+    }
+}
+
+/// What the recorder is for only works if it does not change anything itself.
+#[test]
+fn a_recorded_controller_behaves_like_the_one_inside() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("decisions.log");
+    let run = |config: &Value, recorded: bool| {
+        let clock = Arc::new(TestClock::new());
+        let timing = ControlTiming {
+            control_interval: INTERVAL,
+            metrics_delay: Duration::ZERO,
+            request_timeout: Duration::from_secs(30),
+            test_duration: Duration::from_secs(60),
+        };
+        let config: RateConfig = serde_json::from_value(config.clone()).unwrap();
+        let start = clock.now();
+        let mut c =
+            netanvil_core::build_rate_controller(&config, &timing, start, clock.clone(), None)
+                .unwrap();
+        if recorded {
+            c = Box::new(recorder::Recorder::new(
+                c,
+                std::fs::File::create(&path).unwrap(),
+            ));
+        }
+        let mut seen = vec![];
+        for tick in 0..12 {
+            clock.advance(INTERVAL);
+            match tick {
+                4 => c.pause(300.0),
+                5 => c.resume_from(400.0),
+                8 => {
+                    let answer = c.apply_update("set_max_rps", &json!({ "max_rps": 350.0 }));
+                    seen.push(format!("{answer:?}"));
+                }
+                _ => {
+                    let p99 = if tick < 9 { 20.0 } else { 900.0 };
+                    seen.push(format!("{:?}", c.update(&measured(p99, 0.0))));
+                }
+            }
+            let now = (c.current_rate(), c.until_next_change(), c.take_change());
+            let info = (c.controller_info(), c.controller_info_in_brief());
+            seen.push(format!("{now:?} {info:?} {:?}", c.controller_state()));
+            seen.push(format!("{:?} {:?}", c.last_binding(), c.warnings()));
+        }
+        seen.push(format!("{:?}", c.finish()));
+        seen
+    };
+    let limited = json!({
+        "type": "Adaptive",
+        "bounds": { "min_rps": 10.0, "max_rps": 5000.0 },
+        "initial_rps": 1000.0,
+        "constraints": [
+            { "type": "Threshold", "id": "p99", "metric": "LatencyP99", "threshold": 100.0 },
+        ],
+    });
+    let steps = json!({ "type": "Step", "steps": [["0s", 100.0], ["10s", 700.0]] });
+    for (config, kinds) in [(limited, "uuuupruuauuuw"), (steps, "uuuuprtuuauuuw")] {
+        assert_eq!(run(&config, true), run(&config, false), "{config}");
+        let lines = std::fs::read_to_string(&path).unwrap();
+        let written: String = lines.lines().filter_map(|l| l.chars().next()).collect();
+        assert_eq!(written, kinds, "{lines}");
     }
 }

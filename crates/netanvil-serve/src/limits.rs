@@ -88,6 +88,8 @@ struct Places {
     turn: Option<u64>,
     /// Where in [`Standing::TURNS`] the last turn was.
     last: usize,
+    /// How many connections have had their first turn.
+    begun: u64,
 }
 
 struct Open {
@@ -107,8 +109,9 @@ struct Standing {
     stage: Stage,
     /// How many turns the unproven connections of the same client have had.
     turns: u64,
-    /// Since when it waits for one, if it does.
-    since: Option<u64>,
+    /// Since when it waits for one, if it does: how many connections had begun before, and
+    /// a random number.
+    since: Option<(u64, u64)>,
 }
 
 /// How far a connection has got.
@@ -249,6 +252,7 @@ impl Places {
         self.last = at;
         if next.standing.stage == Stage::New {
             next.standing.stage = Stage::Handshake;
+            self.begun += 1;
         }
         next.standing.since = None;
         let client = next.client;
@@ -277,6 +281,10 @@ impl Places {
 /// who has come last. When there are more than the service can do anything for, it is in
 /// time for some of them like this. In the order in which they have come, all would have
 /// given up before it is their turn.
+///
+/// Time only goes on here when a new connection has its first turn. Of those who wait since
+/// the same time, a random one is next. Otherwise the order would count in which the runtime
+/// looks at them, and with that when exactly their first messages have come.
 fn whose_turn<'a>(all: impl Iterator<Item = &'a Standing>, last: usize) -> Option<(usize, usize)> {
     let after = |turns: usize| (last + 1 + turns) % Standing::TURNS.len();
     let turns_before: [usize; Standing::KINDS] = from_fn(|kind| {
@@ -463,7 +471,7 @@ impl Place {
 
     fn wait_for_turn(&self) {
         let mut places = self.connections.0.lock().unwrap();
-        let now = places.next;
+        let now = (places.begun, places.random.hash_one(places.next));
         places.next += 1;
         let own = places.unproven.iter_mut().find(|o| o.number == self.number);
         // It may just have been closed.
@@ -902,7 +910,7 @@ mod tests {
                     _ => Stage::New,
                 },
                 turns: turns.parse().unwrap_or(0),
-                since: (letter != "-").then_some(i as u64),
+                since: (letter != "-").then_some((i as u64, 0)),
             }
         };
         all.split(' ').enumerate().map(standing).collect()
@@ -951,7 +959,8 @@ mod tests {
     /// next one could always be at once. Returns all of them in their order. The same name is
     /// the same client, and `S` shares the address of `K`. With a capital letter, somebody has
     /// been there before with a certificate, `K` with one of its own. `P` has proven who that
-    /// is, and `L` logs in, for which it does four more steps.
+    /// is, and `L` logs in, for which it does four more steps. Those after `/` come when one of
+    /// the others has begun.
     async fn steps(names: &str) -> String {
         let limits = Limits::default();
         let connections = Connections::default();
@@ -995,13 +1004,20 @@ mod tests {
                 slot.in_turns(work).await
             })
         };
-        let all: Vec<_> = names.chars().map(begin).collect();
+        let mut all = Vec::new();
+        for (i, group) in names.split('/').enumerate() {
+            let has_begun = |n| connections.0.lock().unwrap().begun >= n;
+            while !has_begun(2 * i as u64) {
+                tokio::task::yield_now().await;
+            }
+            all.extend(group.chars().map(&begin));
+        }
         for one in all {
             one.await.unwrap();
         }
         let steps = steps.lock().unwrap().clone();
         let of_one = |name| if name == 'L' { 6 } else { 2 };
-        let expected: usize = names.chars().map(of_one).sum();
+        let expected: usize = names.replace('/', "").chars().map(of_one).sum();
         assert_eq!(steps.chars().count(), expected);
         steps
     }
@@ -1018,7 +1034,7 @@ mod tests {
         // `m` has many connections, and all the others have one.
         let [others, more]: [String; 2] =
             ['\u{4e00}', '\u{5e00}'].map(|c| (c..).take(250).collect());
-        let all = steps(&format!("xK{others}{}{more}LP", "m".repeat(20))).await;
+        let all = steps(&format!("xK{others}{}{more}/LP", "m".repeat(20))).await;
         assert!(waits_for(&all, 'P').len() <= 3, "{all}");
         assert!(waits_for(&all, 'K').len() <= 6, "{all}");
         assert!(waits_for(&all, 'L').len() <= 15, "{all}");
@@ -1041,10 +1057,10 @@ mod tests {
         let all = steps(&format!("x{of_another}K{more}")).await;
         assert!(waits_for(&all, 'K').len() <= 2 * 32 + 2, "{all}");
 
-        // Whoever comes from the same address cannot be told apart, so the newest is next.
+        // Whoever comes from the same address cannot be told apart, so the newest are next.
         let [others, more] = [300, 10].map(|n| "K".repeat(n));
-        let all = steps(&format!("x{others}S{more}")).await;
-        assert!(waits_for(&all, 'S').len() <= 2 * 10 + 2, "{all}");
+        let all = steps(&format!("x{others}/{more}S")).await;
+        assert!(waits_for(&all, 'S').len() <= 2 * 10 + 8, "{all}");
     }
 
     /// All of them are in the middle of a handshake or a login when their next messages arrive.
@@ -1151,19 +1167,51 @@ mod tests {
         assert_eq!(turns(1).1, 0, "nothing is left of it");
     }
 
+    /// In which order they come does not count then, nor who else has a turn in the meantime.
+    #[test]
+    fn everybody_has_the_same_chance_until_somebody_new_begins() {
+        let limits = Limits::default();
+        let mut chosen = [0; 4];
+        for _ in 0..200 {
+            let connections = Connections::default();
+            let wait = |client: u8| {
+                let slot = connections.admit([192, 0, 2, client].into(), &limits);
+                slot.place.wait_for_turn();
+                slot
+            };
+            let next_turn = || {
+                let mut places = connections.0.lock().unwrap();
+                places.next_turn();
+                places.turn
+            };
+            let begun = [8, 9].map(wait);
+            assert_eq!(next_turn(), Some(begun[1].place.number));
+            begun[0].place.wait_for_turn();
+            let [a, b] = [0, 1].map(wait);
+            assert_eq!(next_turn(), Some(begun[0].place.number));
+            let [c, d] = [2, 3].map(wait);
+            let next = next_turn();
+            let numbers = [&a, &b, &c, &d].map(|slot| Some(slot.place.number));
+            chosen[numbers.iter().position(|n| *n == next).unwrap()] += 1;
+            let later = wait(4);
+            assert_eq!(next_turn(), Some(later.place.number));
+        }
+        assert!(chosen.iter().all(|times| *times > 10), "{chosen:?}");
+    }
+
     /// The connection can go on without the work.
     #[tokio::test(start_paused = true)]
     async fn whoever_does_not_wait_any_more_has_no_turn() {
         let limits = Limits::default();
         let connections = Connections::default();
         let admit = |client: u8| connections.admit([192, 0, 2, client].into(), &limits);
-        let slots = [1, 2, 3].map(admit);
+        let slots = [1, 1, 2].map(admit);
         let [first, second, third] = &slots;
         let turn = first.turn().await;
         let mut waiting = pin!(second.turn());
         let is_ready = poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx).is_ready()));
         assert!(!is_ready.await);
-        // As the newest one, it would be the next.
+        // It would be the next, because its client has had no turn.
         let second = Duration::from_secs(1);
         let gives_up = tokio::time::timeout(second, third.turn()).await;
         assert!(gives_up.is_err(), "it is the turn of somebody else");

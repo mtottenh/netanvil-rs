@@ -4,13 +4,14 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use netanvil_serve::{Kind, Mark, Usage};
+use netanvil_serve::{Kind, Mark, Serial, Usage};
 
+use crate::ca::is_same_ca;
 use crate::certificate::{Details, Draft};
-use crate::files::{self, Rule};
-use crate::keys::PrivateKey;
-use crate::tls::{certificates, is_of_another_ca, without_mark, TrustedCa};
-use crate::{Address, Ca, Error, Files, Fingerprint};
+use crate::files::{self, Rule, Step};
+use crate::keys::{one, PrivateKey};
+use crate::tls::{certificates, is_of_another_ca, without_mark, Trust, TrustedCa, LISTS, LOCK};
+use crate::{Address, Ca, Error, Files, List, Number, Revoked};
 
 /// Where the directory can be. The first one that exists is used, never several
 /// of them together.
@@ -51,10 +52,26 @@ impl Places {
                 false => Ok(Self(vec![dir])),
             };
         }
+        Ok(Self(Self::usual_ones(home)))
+    }
+
+    /// All places where certificates of this machine can be, whichever of them is used.
+    pub(crate) fn usual() -> Vec<Dir> {
+        Self::all_usual_ones(std::env::var_os(Self::VARIABLE), std::env::var_os("HOME"))
+    }
+
+    fn all_usual_ones(variable: Option<OsString>, home: Option<OsString>) -> Vec<Dir> {
+        let named = variable.filter(|dir| !dir.is_empty());
+        let mut all = Self::usual_ones(home);
+        all.extend(named.map(PathBuf::from));
+        all.into_iter().map(Dir).collect()
+    }
+
+    fn usual_ones(home: Option<OsString>) -> Vec<PathBuf> {
         let home = home.filter(|home| !home.is_empty());
         let user = home.map(|home| Path::new(&home).join(Self::OF_THE_USER));
         let places = user.into_iter().chain([Self::OF_THE_MACHINE.into()]);
-        Ok(Self(places.collect()))
+        places.collect()
     }
 
     /// The directory with the certificates, or `None` if none of them exists.
@@ -99,9 +116,6 @@ impl std::fmt::Display for Places {
     }
 }
 
-/// The list of the certificates that a CA has revoked.
-const LIST: &str = "crl.pem";
-
 /// The directory with a copy of each certificate that a CA has signed.
 const ISSUED: &str = "issued";
 
@@ -112,7 +126,6 @@ pub struct Dir(PathBuf);
 
 impl Dir {
     /// The directory with this path, whether it exists or not.
-    #[cfg(feature = "testing")]
     pub(crate) fn at(path: PathBuf) -> Self {
         Self(path)
     }
@@ -126,9 +139,9 @@ impl Dir {
         self.0.join("ca.crt")
     }
 
-    /// The certificates that they have revoked.
+    /// The lists of the certificates that they have revoked.
     pub fn revoked(&self) -> PathBuf {
-        self.0.join(LIST)
+        self.0.join(LISTS)
     }
 
     pub fn certificate(&self, kind: Kind) -> PathBuf {
@@ -174,17 +187,16 @@ impl Dir {
     /// The certificates of this machine that none of the CAs has signed which it
     /// trusts. Whoever trusts the same ones does not accept them.
     pub fn of_another_ca(&self) -> Result<Vec<Kind>, Error> {
-        let cas = self.cas()?;
-        match cas.is_empty() {
-            true => Ok(Vec::new()),
-            false => self.not_signed_by(&cas, None),
+        match self.trust()? {
+            Some(trust) => self.not_signed_by(&trust, None),
+            None => Ok(Vec::new()),
         }
     }
 
     /// The same for these CAs, and without the certificate of one kind.
     pub(crate) fn not_signed_by(
         &self,
-        cas: &[TrustedCa],
+        trust: &Trust,
         without: Option<Kind>,
     ) -> Result<Vec<Kind>, Error> {
         let mut found = Vec::new();
@@ -195,28 +207,30 @@ impl Dir {
             }
             // One that cannot be read is of no use either, but for another reason.
             let chain = files::read(&path, Rule::Trusted).map(|pem| certificates(&pem));
-            if matches!(chain, Ok(Ok(chain)) if is_of_another_ca(cas, &chain, *kind)) {
+            if matches!(chain, Ok(Ok(chain)) if is_of_another_ca(trust, &chain, *kind)) {
                 found.push(*kind);
             }
         }
         Ok(found)
     }
 
-    /// The CAs that this machine trusts, and when each of them ends.
-    pub fn trusted_cas(&self) -> Result<Vec<(Fingerprint, SystemTime)>, Error> {
-        let cas = self.cas()?;
-        let about = |ca: &TrustedCa| (Fingerprint::of(&ca.der), ca.until());
-        Ok(cas.iter().map(about).collect())
+    /// The CAs that this machine trusts, each with its newest list.
+    pub fn trusted_cas(&self) -> Result<Vec<TrustedCa>, Error> {
+        Ok(self.trust()?.map_or_else(Vec::new, |trust| trust.cas))
     }
 
-    pub(crate) fn cas(&self) -> Result<Vec<TrustedCa>, Error> {
-        let path = self.trusted();
-        if !files::exists(&path)? {
-            return Ok(Vec::new());
+    /// Whom this machine trusts, if there is something that says so.
+    pub(crate) fn trust(&self) -> Result<Option<Trust>, Error> {
+        if !files::exists(&self.0)? {
+            return Ok(None);
         }
-        let cas = certificates(&files::read(&path, Rule::Trusted)?);
-        cas.and_then(|cas| cas.into_iter().map(TrustedCa::read).collect())
-            .map_err(Error::file(&path))
+        files::check_dir(&self.0)?;
+        if !files::exists(&self.trusted())? {
+            return Ok(None);
+        }
+        // This is the same for all kinds.
+        let files = self.files(Kind::Agent);
+        files.trust(&files.read_trust()?).map(Some)
     }
 
     /// What a server or client of this kind needs for its connections.
@@ -250,6 +264,11 @@ impl Dir {
     /// present one.
     pub fn old_key(&self, kind: Kind) -> PathBuf {
         files::old(&self.key(kind))
+    }
+
+    /// All keys of this kind that can be in this directory.
+    pub(crate) fn keys(&self, kind: Kind) -> [PathBuf; 3] {
+        [self.key(kind), self.next_key(kind), self.old_key(kind)]
     }
 
     /// The directory of the CA, which is on one machine only.
@@ -307,13 +326,11 @@ impl Dir {
     }
 
     fn fill(&self, ca: &Ca, kinds: &[Kind], now: SystemTime) -> Result<(), Error> {
-        let list = ca.empty_list(now)?;
         files::create_dir(&self.of_ca())?;
         files::create_dir(&self.issued_dir())?;
         ca.write(&self.of_ca())?;
-        files::create(&self.of_ca().join(LIST), &list)?;
         files::create(&self.trusted(), ca.certificate_pem())?;
-        files::create(&self.revoked(), &list)?;
+        self.write_list(ca, &ca.list(&Number::from(1), &[], now)?)?;
         for kind in kinds {
             let mark = Mark {
                 kind: *kind,
@@ -326,28 +343,141 @@ impl Dir {
             let key = PrivateKey::new()?;
             let certificate = ca.sign(mark, &addresses, &key.public()?, None, now)?;
             files::create(&self.key(*kind), key.pem())?;
-            self.issue(certificate, &self.certificate(*kind))?;
+            self.keep_copy(&certificate)?;
+            files::create(&self.certificate(*kind), &certificate.pem)?;
         }
         Ok(())
     }
 
-    /// Give a certificate of the CA in this directory to its owner. The CA keeps
-    /// a copy, which is written first: what is not recorded could not be
-    /// revoked.
-    pub fn issue(&self, certificate: Draft, to: &Path) -> Result<(), Error> {
+    /// Replace the CA in this directory by the same one with another life, and tell this
+    /// machine.
+    pub fn renew_ca(&self, ca: &Ca) -> Result<(), Error> {
+        let _lock = self.lock()?;
+        let pem = ca.certificate_pem();
+        let mut trusted = String::new();
+        for old in self.trusted_cas()? {
+            let is_same = is_same_ca(&old.der, ca.certificate());
+            if !is_same.map_err(Error::file(&self.trusted()))? {
+                trusted += &old.pem();
+            }
+        }
+        trusted += &pem;
+        let [certificate, _] = Ca::files(&self.of_ca());
+        files::change(&[
+            Step::Public(certificate, pem.into_bytes()),
+            Step::Public(self.trusted(), trusted.into_bytes()),
+        ])
+    }
+
+    /// Give a certificate of the CA in this directory to its owner. The list of revoked
+    /// ones gets a new date. So whoever brings a new certificate to its owner can bring
+    /// along a list that is as new.
+    pub fn issue(
+        &self,
+        ca: &Ca,
+        certificate: Draft,
+        to: &Path,
+        now: SystemTime,
+    ) -> Result<(), Error> {
+        let _lock = self.lock()?;
+        self.give_out(ca, certificate, to, now)
+    }
+
+    /// The same while the directory is locked.
+    pub(crate) fn give_out(
+        &self,
+        ca: &Ca,
+        certificate: Draft,
+        to: &Path,
+        now: SystemTime,
+    ) -> Result<(), Error> {
         if files::exists(to)? {
             return Err(Error::Exists(to.into()));
         }
-        let copies = self.issued_dir();
-        files::check_dir(&copies)?;
-        let copy = format!("{}.crt", certificate.details().serial);
-        files::create(&copies.join(copy), &certificate.pem)?;
+        let list = self.list()?;
+        let list = ca.list(&list.number().next(), list.revoked(), now)?;
+        self.keep_copy(&certificate)?;
+        self.write_list(ca, &list)?;
         files::create(to, &certificate.pem)
     }
 
-    /// Nobody else replaces a certificate in this directory until the result is dropped.
+    /// The CA has a copy of all that it signs, before the owner has it: what is not
+    /// recorded could not be revoked.
+    fn keep_copy(&self, certificate: &Draft) -> Result<(), Error> {
+        let copies = self.issued_dir();
+        files::check_dir(&copies)?;
+        let copy = format!("{}.crt", certificate.details().serial);
+        files::create(&copies.join(copy), &certificate.pem)
+    }
+
+    /// Revoke the certificates with these numbers. Returns the new list. All others have
+    /// to get it.
+    pub fn revoke(&self, ca: &Ca, serials: &[Serial], now: SystemTime) -> Result<List, Error> {
+        let _lock = self.lock()?;
+        let old = self.list()?;
+        let mut revoked = old.revoked().to_vec();
+        for serial in serials {
+            if !revoked.iter().any(|one| one.serial == *serial) {
+                let serial = serial.clone();
+                revoked.push(Revoked { serial, since: now });
+            }
+        }
+        let new = ca.list(&old.number().next(), &revoked, now)?;
+        self.write_list(ca, &new)?;
+        Ok(new)
+    }
+
+    /// What the CA in this directory has revoked so far.
+    pub fn list(&self) -> Result<List, Error> {
+        let dir = self.of_ca();
+        files::check_dir(&dir)?;
+        let [certificate, _] = Ca::files(&dir);
+        let ca = files::read(&certificate, Rule::Trusted)?;
+        let ca = one(&ca, "certificate").and_then(TrustedCa::read);
+        let mut ca = ca.map_err(Error::file(&certificate))?;
+        let path = self.list_of_ca();
+        let missing = "without it, nobody knows what this CA has revoked. Put the newest crl.pem \
+                       of an agent or a leader there, or that of a backup";
+        if !files::exists(&path)? {
+            return Err(Error::file(&path)(format!(
+                "this is missing, and {missing}"
+            )));
+        }
+        let lists = List::all(&files::read(&path, Rule::Trusted)?).map_err(Error::file(&path))?;
+        for list in &lists {
+            ca.take(list).map_err(Error::file(&path))?;
+        }
+        let of_another = || Error::file(&path)(format!("this is of another CA, and {missing}"));
+        ca.list.ok_or_else(of_another)
+    }
+
+    /// Write a new list of the CA in this directory, for the CA and for this machine.
+    fn write_list(&self, ca: &Ca, list: &List) -> Result<(), Error> {
+        let of_machine = self.revoked();
+        let mut all = vec![list.clone()];
+        if files::exists(&of_machine)? {
+            // This machine can trust other CAs as well.
+            let present = List::all(&files::read(&of_machine, Rule::Trusted)?);
+            for other in present.map_err(Error::file(&of_machine))? {
+                let is_of_this_ca = other.is_signed_by(ca.certificate());
+                if !is_of_this_ca.map_err(Error::file(&of_machine))? {
+                    all.push(other);
+                }
+            }
+        }
+        files::change(&[
+            Step::Public(self.list_of_ca(), list.pem().into_bytes()),
+            Step::Public(of_machine, List::to_pem(&all).into_bytes()),
+        ])
+    }
+
+    fn list_of_ca(&self) -> PathBuf {
+        self.of_ca().join(LISTS)
+    }
+
+    /// Nobody else changes anything in this directory until the result is dropped.
     pub(crate) fn lock(&self) -> Result<std::fs::File, Error> {
-        files::lock(&self.0.join("certs"))
+        files::lock(&self.0.join(LOCK))
     }
 
     /// The certificates that the CA in this directory has signed, the oldest
@@ -379,12 +509,22 @@ impl Dir {
     }
 }
 
+/// Whether the CAs in a file can only vouch for servers on this machine. If the file
+/// cannot be read, nobody says so.
+pub(crate) fn are_for_this_machine(cas: &Path) -> bool {
+    let Ok(Ok(cas)) = files::read(cas, Rule::Trusted).map(|pem| certificates(&pem)) else {
+        return false;
+    };
+    let is_for_this_machine = |ca| TrustedCa::read(ca).is_ok_and(|ca| ca.is_for_this_machine());
+    cas.into_iter().all(is_for_this_machine)
+}
+
 impl Ca {
     /// Read the CA in a directory that is not one of ours, to go on with it:
     /// `ca.crt` and `ca.key`.
     pub fn take_over(dir: &Path) -> Result<Self, Error> {
         // Its new list would be empty, and nobody would notice what is missing.
-        for record in [LIST, ISSUED].map(|name| dir.join(name)) {
+        for record in [LISTS, ISSUED].map(|name| dir.join(name)) {
             if files::exists(&record)? {
                 return Err(Error::file(&record)(
                     "this shows what the CA has signed or revoked, and would be missing in the \
@@ -425,7 +565,7 @@ impl Ca {
         files::create(&certificate, self.certificate_pem())
     }
 
-    fn files(dir: &Path) -> [PathBuf; 2] {
+    pub(crate) fn files(dir: &Path) -> [PathBuf; 2] {
         ["ca.crt", "ca.key"].map(|name| dir.join(name))
     }
 }
@@ -457,6 +597,13 @@ mod tests {
         let empty = Some(OsString::new());
         assert!(Places::from(None, empty, Some("/home/ann".into())).is_err());
         assert!(Places::from(Some(PathBuf::new()), None, None).is_err());
+
+        let all = |variable: &str| {
+            let all = Places::all_usual_ones(Some(variable.into()), home.map(OsString::from));
+            all.into_iter().map(|dir| dir.0).collect::<Vec<_>>()
+        };
+        assert_eq!(all("b"), paths(&[usual[0], usual[1], "b"]));
+        assert_eq!(all(""), paths(&usual));
     }
 
     #[test]

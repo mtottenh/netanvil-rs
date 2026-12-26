@@ -73,6 +73,11 @@ for both together.
 	Target requests per second, *total across all agents*. Each agent gets a
 	share in proportion to its I/O workers. Default: _100_.
 
+	All agents together send as many requests as one node would. But if an
+	agent falls behind, others take over a part of its rate during the test.
+	The agents learn of that one after the other, so in the end there can be
+	a few more or fewer requests. For an exact number, use *--max-requests*.
+
 *--duration* _DURATION_
 	Test duration. Default: _10s_.
 
@@ -106,8 +111,9 @@ Rate-mode flags are documented in full in *netanvil-rate-control*(7):
 	it: see *netanvil-cli-test*(1).
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _30s_ for HTTP, TCP and Redis, _5s_ for
-	UDP and DNS.
+	Per-request timeout. A reply that has arrived by then still counts, also if
+	the agent only gets to it later. Default: _30s_ for HTTP, TCP and Redis,
+	_5s_ for UDP and DNS.
 
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core of each agent: _auto_, _unlimited_
@@ -173,6 +179,18 @@ shows _leader.crt_ with the key _leader.key_. Each agent needs one that is signe
 the CA in _ca.crt_ and valid for its address in *--workers*. For the target of a
 test, see the *--target-* options in *netanvil-protocols*(7).
 
+A test that would take longer than one of these certificates is valid does not start,
+unless no certificate could last that long. The leader reads its files again every 10
+seconds, also during a test, so a new certificate or list of revoked ones (_crl.pem_)
+needs no restart. See *RENEWAL* in *netanvil-cli-certs*(1). An agent with an older list
+gets that of the leader.
+
+Before the test starts, a line in the log says for each agent who has brought the last test
+to it: the name in the certificate of the leader, its serial number, from where, when, and
+which test that was. It is a warning if it was the name of this leader, but from another
+address than now. If nobody has done that on purpose, somebody else has a copy of the
+key, see *REVOKING* in *netanvil-cli-certs*(1).
+
 *--certs* _DIR_
 	Directory with these files. The default is the one in the variable
 	_NETANVIL_CERTS_, or else the first of these that exists:
@@ -180,7 +198,8 @@ test, see the *--target-* options in *netanvil-protocols*(7).
 
 *--tls-ca* _PATH_, *--tls-cert* _PATH_, *--tls-key* _PATH_
 	CA, certificate and key (PEM) if they have other names or are somewhere
-	else. It is an error if only some of the three are given.
+	else. It is an error if only some of the three are given. The list of
+	revoked certificates is then _crl.pem_ beside the file of the CA.
 
 # OBSERVABILITY OPTIONS
 

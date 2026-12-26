@@ -34,6 +34,9 @@ metrics. Without certificates, none of them starts any more. A `test` without
   `tls_config`. This also goes for `--metrics-port`.
   [examples/prometheus.yml](../examples/prometheus.yml) is complete.
 - *Direct use of an agent*, without a leader, needs the certificate of a leader.
+- *An agent beside a leader* refuses tests with a plugin if it can read the key of the
+  leader, or another private key beside its own. Let both run as users of their own, with
+  a directory for each. After `certs init` without `--cluster`, nothing has to be changed.
 - *Probes* of Kubernetes and load balancers, which have no certificate, cannot use
   `/health` of a leader any more. There is a port for them, if you want it:
   `--health-listen 0.0.0.0:8081`, also for agents.
@@ -96,6 +99,15 @@ to get the old number, which was the number of CPUs minus 2.
   because a connection was refused. So they can be lower or higher than before for
   the same target. Latency fields and `error_rate` in JSON are `null` if there is
   nothing to calculate them from. They used to be 0.
+- **Received bytes of HTTP include the status line, headers and framing**, as those sent
+  always did. They used to be the bodies alone, and 0 for answers without one. So
+  `total_bytes_received` and `throughput_recv_mbps` are higher than before, by far if
+  the bodies are small. The same goes for `throughput-recv` in `--require` and in
+  limits and setpoints of an adaptive rate. `--max-bytes` ends a test earlier.
+  `response_size` in the event log and in plugins is still the size of the body.
+- **A latency can be slightly longer than the timeout.** A reply that has arrived by
+  the time a request is given up counts, even if the load generator was held up and
+  only gets to it later. Some of these used to be timeouts.
 - **Requests without an answer raise the latency in `--require`.** If 4% of all
   got none, `latency-p95` is nearly the highest latency of the others, as these are
   slower than all of them. It used to be the 95th percentile of the others, as in the

@@ -22,7 +22,9 @@ use crate::servers::{Destinations, Server};
 /// kernel's count of how long it waited for a CPU.
 const FILES_PER_WORKER: u64 = 4;
 
-const MORE_FILES: &str = "Raise the hard limit on open files (LimitNOFILE= of a systemd service, \
+/// What to do if a process may open too few files.
+pub const MORE_FILES: &str =
+    "Raise the hard limit on open files (LimitNOFILE= of a systemd service, \
                           --ulimit nofile= of a container, or /etc/security/limits.conf)";
 
 const MORE_PORTS: &str = "use more target addresses, ports or agents, or widen the range";
@@ -179,18 +181,39 @@ fn mean(lifetime: &CountDistribution) -> Option<f64> {
 
 // --- Whether the machine has it ---------------------------------------------------
 
-/// This process may have `limit` open files and has `open` already.
+/// The files of the engine that are open for the whole test: of each worker, and of
+/// all together.
+fn engine_files(config: &TestConfig) -> (u64, u64) {
+    let has = |there_is: bool| u64::from(there_is);
+    let per_worker = FILES_PER_WORKER + has(config.event_log.is_some());
+    // The poller has a connection to the source.
+    let shared = has(config.control_trace.is_some()) + has(config.external_metrics.is_some());
+    (per_worker, shared)
+}
+
+/// This process may have `limit` open files and has `open` already, or needs them
+/// for something else than the test.
 fn files(needs: &Needs, open: u64, limit: u64) -> Result<Option<String>> {
     let workers = needs.workers as u64;
-    let engine = open + FILES_PER_WORKER * workers;
+    let (per_worker, shared) = engine_files(needs.config);
+    let open = open + shared;
+    let engine = open + per_worker * workers;
     if engine >= limit {
         return Err(NetAnvilError::Config(format!(
             "this machine allows too few open files for {workers} workers: this process may have \
-             {limit} and has {open} already, each worker needs {FILES_PER_WORKER}, and that leaves \
-             none for a connection. {MORE_FILES}, or use fewer workers (--cores)"
+             {limit} and has or needs {open} for other things, each worker needs {per_worker}, \
+             and that leaves none for a connection. {MORE_FILES}, or use fewer workers (--cores)"
         )));
     }
-    let left = (limit - engine) as f64;
+    let left = limit - engine;
+    if left < workers {
+        return Ok(Some(format!(
+            "this process can only open {left} more files, so not all of the {workers} workers can \
+             have a connection. The requests of the others fail. {MORE_FILES}, or use fewer \
+             workers (--cores)"
+        )));
+    }
+    let left = left as f64;
     let requests = needs.load.requests;
     if needs.abandons_connections() && requests > left {
         let will = match needs.load.is_upper_bound {
@@ -387,7 +410,10 @@ mod tests {
     use super::*;
     use crate::machine::fixture::{Fixture, PORTS};
     use crate::servers::Target;
-    use netanvil_types::{ConnectionConfig, RateConfig, TcpProtocolConfig, UdpProtocolConfig};
+    use netanvil_types::{
+        ConnectionConfig, EventLogOutput, MetricsSource, RateConfig, TcpProtocolConfig,
+        UdpProtocolConfig,
+    };
     use std::time::Duration;
 
     /// Two addresses that belong to nobody.
@@ -782,7 +808,7 @@ mod tests {
         let error = refused(35, 8).unwrap();
         for part in [
             "too few open files for 8 workers",
-            "may have 35 and has 3 already",
+            "may have 35 and has or needs 3",
             "LimitNOFILE",
         ] {
             assert!(error.contains(part), "{error}");
@@ -798,6 +824,53 @@ mod tests {
             error.contains("28232 of them in net.ipv4.ip_local_reserved"),
             "{error}"
         );
+    }
+
+    /// Of everything that a test has open besides connections.
+    #[test]
+    fn every_file_of_the_engine_counts() {
+        let fixture = Fixture::new(&[PORTS, OPEN].concat());
+        let plain = config(FAR, ConnectionPolicy::KeepAlive, 1.0, 10);
+        let logged = TestConfig {
+            event_log: Some(EventLogOutput {
+                output_dir: "log".into(),
+                sample_rate: 1.0,
+            }),
+            ..plain.clone()
+        };
+        let traced = TestConfig {
+            control_trace: Some("trace".into()),
+            ..plain.clone()
+        };
+        let polling = TestConfig {
+            external_metrics: Some(MetricsSource {
+                url: "http://192.0.2.1/".into(),
+                field: "load".into(),
+            }),
+            ..plain.clone()
+        };
+        // Three are open, and there has to be one for a connection.
+        for (config, reserved, needed) in [
+            (&plain, 0, 3 + 2 * 4 + 1),
+            (&plain, 5, 3 + 5 + 2 * 4 + 1),
+            (&logged, 0, 3 + 2 * 5 + 1),
+            (&traced, 0, 3 + 1 + 2 * 4 + 1),
+            (&polling, 0, 3 + 1 + 2 * 4 + 1),
+        ] {
+            let on = |allowed| {
+                let machine = fixture
+                    .with_open_files(Some(allowed))
+                    .reserve_files(reserved);
+                let (open, limit) = machine.open_files().unwrap();
+                files(&needs(config, 2, (10, 10)), open, limit)
+            };
+            assert!(on(needed - 1).is_err(), "{needed}");
+            // One of the two workers gets none.
+            let warning = on(needed).unwrap().unwrap();
+            assert!(warning.contains("only open 1 more files"), "{warning}");
+            assert!(warning.contains(MORE_FILES), "{warning}");
+            assert_eq!(on(needed + 1).unwrap(), None, "{needed}");
+        }
     }
 
     #[test]

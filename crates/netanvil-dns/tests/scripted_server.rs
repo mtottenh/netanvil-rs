@@ -443,6 +443,30 @@ async fn sending_resumes_after_an_outage_that_filled_the_in_flight_limit() {
     assert!(gave_up(&stuck.next().await.unwrap()));
 }
 
+/// The worker is held up, and then told to make room before it gets to the response.
+#[compio::test]
+async fn a_response_in_the_socket_counts_before_its_request_gives_up() {
+    let (server, received) = slow_server(Duration::from_millis(50), 0);
+    let executor = DnsExecutor::with_config(DnsConfig {
+        request_timeout: Duration::from_secs(60),
+        loss_timeout: Duration::from_millis(100),
+        ..Default::default()
+    });
+    executor.set_in_flight_limit(Some(1));
+    let spec = spec(server);
+    let mut request = pin!(run_with(&executor, &spec));
+    while received.load(SeqCst) == 0 {
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        compio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // Now it knows that it was sent.
+    assert!(futures::poll!(request.as_mut()).is_pending());
+    std::thread::sleep(Duration::from_millis(200));
+    executor.in_flight_limit_reached();
+    let result = request.await;
+    assert!(result.error.is_none(), "{result:?}");
+}
+
 #[compio::test]
 async fn waiting_for_a_socket_is_not_packet_loss() {
     let (server, _) = slow_server(Duration::from_millis(600), 0);

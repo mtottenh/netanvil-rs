@@ -320,7 +320,8 @@ impl ReplyTimes {
 /// little longer. But never ask for all of the timeout, or nothing would be sent to
 /// a target that is that slow.
 pub(crate) fn with_margin(longest: Duration, timeout: Duration) -> Duration {
-    longest + (longest / 4).min(timeout.saturating_sub(longest) / 2)
+    let longest = longest.min(timeout);
+    longest + (longest / 4).min((timeout - longest) / 2)
 }
 
 #[cfg(test)]
@@ -331,6 +332,14 @@ mod tests {
     use super::*;
 
     const MARGIN: Duration = Duration::from_millis(20);
+
+    #[test]
+    fn a_margin_is_never_more_than_the_timeout() {
+        let ms = Duration::from_millis;
+        for (longest, enough) in [(0, 0), (40, 50), (90, 95), (100, 100), (103, 100)] {
+            assert_eq!(with_margin(ms(longest), ms(100)), ms(enough), "{longest}");
+        }
+    }
 
     #[test]
     fn longest_wait_ignores_an_outlier() {

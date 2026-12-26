@@ -403,6 +403,7 @@ fn failure(took_ms: u64, status: Option<u16>, error: Option<ExecutionError>) -> 
         },
         status,
         bytes_sent: 0,
+        bytes_received: 0,
         response_size: 0,
         error,
         response_headers: None,
@@ -465,6 +466,36 @@ fn a_target_that_stops_answering_does_not_look_fast() {
         assert!(outage[5].1 < 500.0, "{what}: {outage:?}");
         assert!(outage[19].1 < 100.0, "{what}: {outage:?}");
         assert!(sim.rate() > 500.0, "{what}: recovered to {}", sim.rate());
+    }
+}
+
+/// A target that answers fast and loses what is too much, as many UDP servers do.
+/// A lost request keeps its socket until another one needs it, and only then the
+/// client knows about it. So nothing is wrong at first, however much gets lost.
+#[test]
+fn lost_requests_that_give_up_their_sockets_keep_the_load_near_the_capacity() {
+    const CAPACITY: f64 = 1000.0;
+    const SOCKETS: f64 = 600.0;
+    let after = Duration::from_secs(1);
+    let given_up = failure(1_000, None, Some(ClientError::GaveUp { after }.into()));
+    for dt in [1.0, 3.0] {
+        let constraints = json!([threshold("latency", json!("LatencyP99"), 100.0, json!({}))]);
+        let config = adaptive(10.0, 10_000.0, 500.0, constraints, json!({}));
+        let mut sim = Loop::new(config, dt, 600.0);
+        let mut stuck = 0.0;
+        let run = sim.run(600.0, |_, rate, dt| {
+            let sent = rate * dt;
+            let answered = sent.min(CAPACITY * dt);
+            stuck += sent - answered;
+            let giving_up = (stuck - SOCKETS).max(0.0);
+            stuck -= giving_up;
+            let ended = (answered + giving_up).round() as u64;
+            measure(ended, giving_up.round() as u64, &given_up, dt)
+        });
+        let late = &run[run.len() / 2..];
+        let late = late.iter().map(|s| s.1).sum::<f64>() / late.len() as f64;
+        assert_between("peak", peak(&run), CAPACITY, 1.3 * CAPACITY);
+        assert_between("mean", late, 0.75 * CAPACITY, CAPACITY);
     }
 }
 

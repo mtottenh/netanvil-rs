@@ -341,7 +341,11 @@ fn main() -> ExitCode {
     let is_test = matches!(cli.command, Commands::Test { .. } | Commands::Leader { .. });
     let code = match run(cli.command, given) {
         Ok(code) => code,
-        Err(failure) => {
+        Err(mut failure) => {
+            // Tests are checked for this, but the program needs some files to get there.
+            if failure.error.chain().any(netanvil_runner::is_out_of_files) {
+                failure.error = failure.error.context(netanvil_runner::MORE_FILES);
+            }
             output::note(format_args!("Error: {:?}\n", failure.error));
             if !failure.reported {
                 output.failure(&format!("{:#}", failure.error));

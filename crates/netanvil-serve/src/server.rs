@@ -3,7 +3,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::Router;
@@ -24,7 +24,6 @@ use crate::{Access, Audit, Permission, Port, Routes};
 /// A service that listens. It talks to nobody without a certificate.
 pub struct Service {
     listener: std::net::TcpListener,
-    tls: TlsAcceptor,
     pub(crate) guard: Guard,
 }
 
@@ -36,6 +35,9 @@ impl Service {
     /// Those from one address. Does not apply to loopback, where a reverse proxy may
     /// be.
     pub const MAX_CONNECTIONS_PER_CLIENT: usize = 64;
+
+    /// As many with the same certificate stay open when somebody else finds no place.
+    pub const KEPT_CONNECTIONS_PER_CERTIFICATE: usize = 32;
 
     /// Connections of all others, if the process may open enough files. They do not
     /// take places from those who have proven it.
@@ -51,6 +53,10 @@ impl Service {
     /// Enough for the head of a usual request. Limits what a client can make the
     /// service keep in memory.
     pub const MAX_HEAD_BYTES: usize = 16 * 1024;
+
+    /// Files that are open for a moment whenever a service looks at its certificates: one
+    /// after the other, besides a lock.
+    pub const CERTIFICATE_FILES: u64 = 2;
 
     /// Listen on an address, given as `port` or `address:port`. A port alone means
     /// all interfaces.
@@ -70,9 +76,9 @@ impl Service {
     fn with_rules(rules: Rules, address: &str, access: Access) -> io::Result<Self> {
         Ok(Self {
             listener: listen(address)?,
-            tls: access.tls.into(),
             guard: Guard {
                 rules,
+                tls: access.tls,
                 allowed_hosts: access.allowed_hosts,
                 limits: Limits::default(),
                 audit: Audit::default(),
@@ -96,24 +102,16 @@ impl Service {
             Some(permission) => routes.only(permission),
             None => routes,
         };
-        let listener = TcpListener::from_std(self.listener)?;
+        let mut clients = Clients::of(self.listener)?;
         let guard = Arc::new(self.guard);
         let router = routes.into_router(guard.clone());
         let connections = Connections::default();
         loop {
-            let (stream, client) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(e) => {
-                    tracing::warn!("cannot accept a connection: {e}");
-                    // It may be out of file descriptors.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
+            let (stream, client) = clients.next().await;
             let slot = connections.admit(client.ip(), &guard.limits);
-            let (tls, router, guard) = (self.tls.clone(), router.clone(), guard.clone());
+            let (router, guard) = (router.clone(), guard.clone());
             tokio::spawn(async move {
-                if let Err(e) = converse(stream, client, &tls, router, &guard, &slot).await {
+                if let Err(e) = converse(stream, client, router, &guard, &slot).await {
                     tracing::debug!(%client, "connection ended: {e}");
                 }
             });
@@ -124,13 +122,48 @@ impl Service {
     }
 }
 
+/// Those who connect to a port.
+pub(crate) struct Clients {
+    listener: TcpListener,
+    /// When it was last said that nobody can be accepted.
+    said: Option<Instant>,
+}
+
+impl Clients {
+    /// How often that is said while it lasts, or comes and goes.
+    const SAID_EVERY: Duration = Duration::from_secs(60);
+
+    /// Has to be called in a tokio runtime.
+    pub fn of(listener: std::net::TcpListener) -> io::Result<Self> {
+        Ok(Self {
+            listener: TcpListener::from_std(listener)?,
+            said: None,
+        })
+    }
+
+    pub async fn next(&mut self) -> (TcpStream, SocketAddr) {
+        loop {
+            let error = match self.listener.accept().await {
+                Ok(accepted) => return accepted,
+                Err(e) => e,
+            };
+            if self.said.is_none_or(|at| at.elapsed() >= Self::SAID_EVERY) {
+                let addr = self.listener.local_addr().ok();
+                tracing::warn!(?addr, "cannot accept connections, trying again: {error}");
+                self.said = Some(Instant::now());
+            }
+            // It may be out of file descriptors.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
 type Ended = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 /// Serve one connection.
 async fn converse(
     stream: TcpStream,
     address: SocketAddr,
-    tls: &TlsAcceptor,
     router: Router,
     guard: &Guard,
     slot: &Slot,
@@ -140,6 +173,7 @@ async fn converse(
             // Closing the connection would leave the client guessing.
             return ask_for_tls(stream).await;
         }
+        let tls = TlsAcceptor::from(guard.tls.config());
         let stream = match tls.accept(stream).into_fallible().await {
             Ok(stream) => stream,
             Err((why, stream)) => {
@@ -150,11 +184,11 @@ async fn converse(
             }
         };
         let certificates = stream.get_ref().1.peer_certificates();
-        let certificate = certificates.and_then(|all| all.first());
-        let client = guard.rules.client(address, certificate.map(|c| c.as_ref()));
+        let certificates = certificates.unwrap_or_default().into();
         let peer = Peer {
-            client: client.into(),
+            client: guard.rules.client(address, certificates).into(),
             place: slot.place.clone(),
+            service: guard.tls.clone(),
         };
         // If there is none, the answer to the request says so.
         peer.has_room(&guard.limits);

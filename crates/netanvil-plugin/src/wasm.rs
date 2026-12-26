@@ -603,6 +603,7 @@ mod tests {
             timing: Default::default(),
             status: Some(200),
             bytes_sent: 0,
+            bytes_received: 4,
             response_size: 4,
             error: None,
             response_headers: Some(vec![("a".into(), "b".into())]),

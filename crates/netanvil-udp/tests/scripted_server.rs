@@ -19,6 +19,7 @@ use netanvil_types::{
     RequestExecutor, RequestGenerator,
 };
 use netanvil_udp::{SimpleUdpGenerator, UdpConfig, UdpExecutor, UdpMatching, UdpRequestSpec};
+use socket2::SockRef;
 
 const BOTH: [UdpMatching; 2] = [UdpMatching::Raw, UdpMatching::Sequenced];
 
@@ -53,6 +54,9 @@ fn serve_on(
     mut handler: impl FnMut(&UdpSocket, SocketAddr, &[u8], usize) + Send + 'static,
 ) -> Server {
     let socket = UdpSocket::bind(bind).unwrap();
+    // The kernel limits this.
+    let buffer = SockRef::from(&socket).set_recv_buffer_size(4 << 20);
+    buffer.unwrap();
     let addr = socket.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Seen::default()));
     let log = seen.clone();
@@ -178,6 +182,79 @@ async fn overlapping_requests_get_their_own_replies() {
             UdpMatching::Sequenced => 1,
         };
         assert_eq!(server.clients(), sockets, "{matching:?}");
+    }
+}
+
+/// The worker gets no processor until all requests have timed out, and all replies
+/// have arrived. More than it takes from the socket in one go.
+#[compio::test]
+async fn replies_in_the_socket_count_if_the_worker_was_held_up() {
+    // Small datagrams that fit into the sockets on both sides, even with the buffers
+    // that the kernel allows by default.
+    const REQUESTS: usize = 400;
+    let timeout = Duration::from_millis(500);
+    for matching in BOTH {
+        let server = echo_server();
+        let executor = UdpExecutor::with_config(UdpConfig {
+            request_timeout: timeout,
+            matching,
+            max_sockets: REQUESTS,
+            ..Default::default()
+        });
+        let spec = spec(server.addr, b"ping");
+        let hold_up = async {
+            let start = Instant::now();
+            while server.datagrams() < REQUESTS {
+                let arrived = server.datagrams();
+                assert!(start.elapsed() < 20 * timeout, "only {arrived} arrived");
+                compio::time::sleep(Duration::from_millis(1)).await;
+            }
+            std::thread::sleep(timeout + Duration::from_millis(50));
+        };
+        let requests = join_all((0..REQUESTS).map(|_| run(&executor, &spec)));
+        let (results, ()) = futures::join!(requests, hold_up);
+        let failed = results.iter().filter(|r| r.error.is_some()).count();
+        assert_eq!(failed, 0, "{matching:?}");
+        let all = REQUESTS as u64;
+        assert_eq!(counts(&executor), (all, all, 0), "{matching:?}");
+    }
+}
+
+/// The worker is held up, and then told to make room before it gets to the reply.
+#[compio::test]
+async fn a_reply_in_the_socket_counts_before_its_request_gives_up() {
+    for matching in BOTH {
+        let (answer, may_answer) = std::sync::mpsc::channel::<()>();
+        let server = serve(move |s, peer, data, _| {
+            may_answer.recv().unwrap();
+            if matching == UdpMatching::Sequenced {
+                // More than the worker takes in the turns that a request still gets.
+                // Nobody waits for these.
+                for _ in 0..400 {
+                    s.send_to(&u64::MAX.to_be_bytes(), peer).unwrap();
+                }
+            }
+            s.send_to(data, peer).unwrap();
+        });
+        let executor = UdpExecutor::with_config(UdpConfig {
+            request_timeout: Duration::from_secs(60),
+            loss_timeout: Duration::from_millis(50),
+            matching,
+            ..Default::default()
+        });
+        executor.set_in_flight_limit(Some(1));
+        let spec = spec(server.addr, b"ping");
+        let mut request = pin!(run_ok(&executor, &spec));
+        while server.datagrams() == 0 {
+            assert!(futures::poll!(request.as_mut()).is_pending());
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Now it knows that it was sent.
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        answer.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        executor.in_flight_limit_reached();
+        request.await;
     }
 }
 

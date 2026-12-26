@@ -11,9 +11,11 @@
 #   netanvil-cli certs request leader.default.svc.cluster.local --as server --certs leader
 #   netanvil-cli certs sign leader/server.csr --as server --name leader --certs cluster
 #
-#   kubectl create secret generic netanvil-agents --from-file cluster/ca.crt \
+#   kubectl create secret generic netanvil-agents \
+#     --from-file cluster/ca.crt --from-file cluster/crl.pem \
 #     --from-file agents/agent.crt --from-file agents/agent.key
-#   kubectl create secret generic netanvil-leader --from-file cluster/ca.crt \
+#   kubectl create secret generic netanvil-leader \
+#     --from-file cluster/ca.crt --from-file cluster/crl.pem \
 #     --from-file leader/leader.crt --from-file leader/leader.key \
 #     --from-file leader/server.crt --from-file leader/server.key
 #
@@ -23,16 +25,29 @@
 #
 # The certificate that the leader shows its agents ends after 90 days, and those of the
 # agents and of the API after 365 days. Get the next one before that, and replace the
-# secret. It is read when a program starts, so do this between two tests:
+# secret. Kubernetes gives it to the pods after a while, usually within two minutes. The
+# programs read it again by themselves, so nothing has to be restarted, and a test goes on:
 #
-#   netanvil-cli certs renew leader --certs leader
+#   netanvil-cli certs renew leader server --certs leader
 #   netanvil-cli certs sign leader/leader.new.csr --as leader --name leader --certs cluster
+#   netanvil-cli certs sign leader/server.new.csr --as server --name leader --certs cluster
 #   netanvil-cli certs install leader/leader.new.crt cluster/ca.crt --certs leader
-#   kubectl create secret generic netanvil-leader --from-file cluster/ca.crt \
+#   netanvil-cli certs install leader/server.new.crt cluster/ca.crt --certs leader
+#   kubectl create secret generic netanvil-leader \
+#     --from-file cluster/ca.crt --from-file cluster/crl.pem \
 #     --from-file leader/leader.crt --from-file leader/leader.key \
 #     --from-file leader/server.crt --from-file leader/server.key \
 #     --dry-run=client -o yaml | kubectl apply -f -
-#   kubectl rollout restart deployment/leader
+#
+# If a key could have got into wrong hands, revoke all that its name has. Then do the same as
+# above, so that the leader has something new. It gives the new list to the agents, but they
+# cannot write to their secret, so replace that as well:
+#
+#   netanvil-cli certs revoke leader --certs cluster
+#   kubectl create secret generic netanvil-agents \
+#     --from-file cluster/ca.crt --from-file cluster/crl.pem \
+#     --from-file agents/agent.crt --from-file agents/agent.key \
+#     --dry-run=client -o yaml | kubectl apply -f -
 
 apiVersion: v1
 kind: Service

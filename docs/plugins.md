@@ -660,6 +660,9 @@ netanvil-cli leader --workers agent1:9090,agent2:9090 \
   --rps 20000 --duration 60s
 ```
 
+An agent takes no plugins if it finds a private key beside its own, such as that of a leader:
+let it run as a user of its own, see *AN AGENT BESIDE A LEADER* in netanvil-cli-certs(1).
+
 A plugin is a program that all agents run, so a leader daemon only takes it from somebody
 with the certificate of an `operator`.
 
@@ -1316,10 +1319,10 @@ function response_config()     -- returns { headers = bool or "list", body = boo
 ```
 
 **result fields** of `on_response`: `request_id`, `status` (nil without a
-response), `latency_ms`, `bytes_sent`, `response_size`, `error` (nil or a
-message), `headers` and `body`. The last two are there if `response_config` asks
-for them; without that function, the headers are. What they are depends on the
-[protocol](#responses-of-each-protocol).
+response), `latency_ms`, `bytes_sent`, `response_size` (of the body for HTTP),
+`error` (nil or a message), `headers` and `body`. The last two are there if
+`response_config` asks for them; without that function, the headers are. What they
+are depends on the [protocol](#responses-of-each-protocol).
 
 `headers` has one of two forms, in all the languages. Names are in lower case.
 
@@ -1556,7 +1559,7 @@ like any other failure of `on_response`.
   | 11     | [u8;5] | _pad          | Alignment padding                             |
   | 16     | u64    | latency_ns    | Time the request took                         |
   | 24     | u64    | bytes_sent    |                                               |
-  | 32     | u64    | response_size |                                               |
+  | 32     | u64    | response_size | Of the body for HTTP                          |
 
 - **Target lists** (init/update_targets): `postcard`-encoded `Vec<String>`.
 

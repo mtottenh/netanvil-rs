@@ -53,7 +53,7 @@ I/O Worker (per-core, compio runtime, !Send)
 ### Crate Structure
 
 - `netanvil-types` — Traits, data types, `TestConfig` with its one JSON form and validation, the reader for tests of older releases (`old_format`), pass/fail criteria, the facts about protocols and plugin types (`kinds`). No async runtime or channels.
-- `netanvil-proto` — Messages between leader, agents and API clients. Depends on types and metrics.
+- `netanvil-proto` — Messages between leader, agents and API clients, and the one form of results: at the end, as a live view, and for Prometheus. Depends on types and metrics.
 - `netanvil-topology` — CPUs, cores and their kinds, last-level caches, NUMA domains, sockets, affinity. Facts only, no placement policy. Depends on no other crate of the workspace.
 - `netanvil-sampling` — Samplers for value distributions.
 - `netanvil-metrics` — HDR histogram metrics collector and aggregation. Depends on types and hdrhistogram.
@@ -65,7 +65,7 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-serve` — How the network services listen, authenticate and limit their clients, and the form of their answers (axum, rustls). Makes `GET /docs` from the routes of a service. Depends on no other crate of the workspace. Every service has to be run by it.
 - `netanvil-certs` — Certificates of a cluster: CA, requests, lifetimes, files that only their owner can read (rcgen, rustls, x509-parser). Depends on serve.
 - `netanvil-login` — Login at a leader: list of users, proofs of identity behind a trait (SSH keys), issuer of short-lived certificates. Depends on certs and serve.
-- `netanvil-api` — What a running test answers to, for `test --api-port` and the agent (axum). Depends on types, core, proto and serve.
+- `netanvil-api` — What a running test answers to, for `test --api-port` and the agent (axum). Converts results into the form of proto. Depends on types, metrics, core, proto and serve.
 - `netanvil-runner` — The only crate that turns a `TestConfig` into a running test. Depends on core, protocols and plugins.
 - `netanvil-agent` — Remotely controlled node. Depends on runner, api, proto and serve.
 - `netanvil-distributed` — Leader (HTTP-based multi-node). Depends on core, metrics, proto and serve; must not depend on the runner, protocol or plugin crates.

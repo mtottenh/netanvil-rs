@@ -217,7 +217,7 @@ impl Files {
 }
 
 /// Whether as many `others` come with a certificate as there may be.
-fn check_number(others: &[CertificateDer]) -> Result<(), String> {
+pub(crate) fn check_number(others: &[CertificateDer]) -> Result<(), String> {
     match others.len() {
         0..=Files::MOST_OTHERS => Ok(()),
         number => Err(format!(

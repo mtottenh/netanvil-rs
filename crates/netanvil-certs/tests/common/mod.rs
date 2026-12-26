@@ -13,7 +13,7 @@ use netanvil_certs::{
     Address, Ca, Details, Dir, Error, Lifetime, Places, PublicKey, Request, Scope,
 };
 use netanvil_serve::{Kind, Mark};
-use rcgen::{CertificateParams, KeyPair};
+use rcgen::{BasicConstraints, Certificate, CertificateParams, DnType, IsCa, KeyPair};
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::CryptoProvider;
@@ -70,7 +70,7 @@ impl Machine {
     }
 
     /// The CA in the hands of somebody who does not use this program.
-    pub fn stolen(&self) -> (rcgen::Certificate, KeyPair) {
+    pub fn stolen(&self) -> (Certificate, KeyPair) {
         stolen(&self.dir.of_ca())
     }
 
@@ -110,12 +110,26 @@ impl Machine {
 }
 
 /// The CA in this directory.
-pub fn stolen(ca: &Path) -> (rcgen::Certificate, KeyPair) {
+pub fn stolen(ca: &Path) -> (Certificate, KeyPair) {
     let key = std::fs::read(ca.join("ca.key")).unwrap();
     let key = PrivatePkcs8KeyDer::from_pem_slice(&key).unwrap();
     let key = KeyPair::try_from(&key).unwrap();
     let params = CertificateParams::from_ca_cert_der(&certificate(&ca.join("ca.crt"))).unwrap();
     (params.self_signed(&key).unwrap(), key)
+}
+
+/// Another CA that this one has signed.
+pub fn ca_below(
+    (ca, ca_key): &(Certificate, KeyPair),
+    name: &str,
+    change: impl FnOnce(&mut CertificateParams),
+) -> (Certificate, KeyPair) {
+    let mut below = CertificateParams::default();
+    below.distinguished_name.push(DnType::CommonName, name);
+    below.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    change(&mut below);
+    let key = KeyPair::generate().unwrap();
+    (below.signed_by(&key, ca, ca_key).unwrap(), key)
 }
 
 pub fn dir(path: &Path) -> Dir {

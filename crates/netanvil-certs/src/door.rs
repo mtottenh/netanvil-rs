@@ -26,8 +26,8 @@ use crate::live::{
     forget_everybody, still_looks, Live, Notices, Part, ServerSide, Side, Topic, HAS_CIPHERS,
 };
 use crate::tls::{
-    certificates, provider, CaWithoutList, Clients, Own, Servers, Trust, TrustedCa, Validity,
-    WrongServer,
+    certificates, check_number, provider, CaWithoutList, Clients, Own, Servers, Trust, TrustedCa,
+    Validity, WrongServer,
 };
 use crate::user_ca::NOT_FOR_USERS;
 use crate::{Clock, Details, Error, Files, Fingerprint, Notice, UserCa};
@@ -206,9 +206,11 @@ impl Side for Door {
     fn new(trust: Arc<Trust>, _: Arc<()>, own: &Own, clock: &Clock) -> Self {
         let mut shown = CertifiedKey::clone(&own.certificate);
         // The client may only know the fingerprint of the CA.
-        let ca = trust.signer(&shown.cert, Kind::Server);
-        let ca = ca.filter(|ca| !shown.cert.contains(&ca.der));
-        shown.cert.extend(ca.map(|ca| ca.der.clone()));
+        if let Some(TrustedCa { der: ca, .. }) = trust.signer(&shown.cert, Kind::Server) {
+            // It can be in the file of the certificate as well, maybe as it was before.
+            shown.cert.retain(|shown| !is_life_of(ca, shown));
+            shown.cert.push(ca.clone());
+        }
         let mut config = ServerConfig::builder_with_details(provider(), Arc::new(clock.clone()))
             // Nothing older has a value that only one connection has.
             .with_protocol_versions(&[&TLS13])
@@ -320,6 +322,9 @@ impl Leader {
         ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, String> {
+        // Before anything else. One more is the CA, which the leader shows as well for those
+        // who only know the fingerprint.
+        check_number(others.get(1..).unwrap_or_default())?;
         // Whether that is true or not, nobody logs in there.
         if let Ok(Some(Mark { kind, name })) = Mark::read(end_entity) {
             if kind != Kind::Server {
@@ -337,8 +342,10 @@ impl Leader {
         )?;
         let trusted = cas.iter().cloned().map(TrustedCa::read);
         let trust = Trust::new(trusted.collect::<Result<_, _>>()?, Vec::new())?;
+        let is_between = |shown: &&CertificateDer| !cas.iter().any(|ca| is_life_of(ca, shown));
+        let between: Vec<_> = others.iter().filter(is_between).cloned().collect();
         let verified = Servers::new(Kind::Server, &trust)?
-            .verify_server_cert(end_entity, others, name, ocsp, now)
+            .verify_server_cert(end_entity, &between, name, ocsp, now)
             .map_err(|e| what_is_wrong(&e))?;
         let known = cas.into_iter().map(|ca| newest(ca, others)).collect();
         *self.known.lock().unwrap() = known;
@@ -367,9 +374,14 @@ fn newest(ca: CertificateDer<'static>, shown: &[CertificateDer]) -> CertificateD
     let until = |ca: &CertificateDer| Validity::of(ca).map(|validity| validity.until).ok();
     let renewed = shown
         .iter()
-        .filter(|new| is_same_ca(&ca, new).unwrap_or(false) && until(new) > until(&ca))
+        .filter(|new| is_life_of(&ca, new) && until(new) > until(&ca))
         .max_by_key(|new| until(new));
     renewed.map_or(ca, |new| new.clone().into_owned())
+}
+
+/// Whether this is the same CA, now or as it was at another time.
+fn is_life_of(ca: &CertificateDer, shown: &CertificateDer) -> bool {
+    is_same_ca(ca, shown).unwrap_or(false)
 }
 
 /// What to tell somebody who wanted to log in.

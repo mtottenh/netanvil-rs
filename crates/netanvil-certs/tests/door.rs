@@ -16,8 +16,9 @@ use netanvil_certs::{
     Notice, Request, Scope, UserCa, Visitor,
 };
 use netanvil_serve::{timestamp, ClientTls, Kind, Mark, ServerTls, LOGIN_PROTOCOL};
-use rcgen::{CertificateParams, KeyPair};
+use rcgen::{Certificate, CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
 use rustls::client::Resumption;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use rustls::server::ServerSessionMemoryCache;
@@ -172,12 +173,19 @@ fn posing_as_leader(
     key: &Files,
 ) -> Arc<ServerConfig> {
     let mut config = door.clone();
-    let key = PemObject::from_pem_file(&key.key).unwrap();
-    let key = config.crypto_provider().key_provider.load_private_key(key);
-    // Nobody checks here whether they belong together.
-    let own = CertifiedKey::new(chain, key.unwrap());
-    config.cert_resolver = Arc::new(SingleCertAndKey::from(own));
+    config.cert_resolver = shows(config.crypto_provider(), chain, key);
     config.into()
+}
+
+/// Shows these certificates with this key. Nobody checks here whether they belong together.
+fn shows(
+    provider: &CryptoProvider,
+    chain: Vec<CertificateDer<'static>>,
+    key: &Files,
+) -> Arc<SingleCertAndKey> {
+    let key = PemObject::from_pem_file(&key.key).unwrap();
+    let key = provider.key_provider.load_private_key(key).unwrap();
+    Arc::new(CertifiedKey::new(chain, key).into())
 }
 
 #[test]
@@ -257,6 +265,52 @@ fn nobody_logs_in_with_an_old_version_of_tls() {
     assert!(error.contains("server: "), "{error}");
 }
 
+/// In a company, there can be other CAs between the one that people know and the leader. That
+/// one comes along as well, and does not count as one of those.
+#[test]
+fn a_leader_can_be_some_cas_below_the_one_that_people_know() {
+    let leader = Leader::new();
+    let dir = &leader.machine.dir;
+    let known = leader.machine.trusted();
+    let key = fs::read_to_string(dir.key(Kind::Server)).unwrap();
+    let key = KeyPair::from_pem(&key).unwrap();
+    let signed_by = |(ca, ca_key): &(Certificate, KeyPair)| {
+        let mut own = CertificateParams::new(["localhost".into()]).unwrap();
+        let mark = "netanvil:server:x".try_into().unwrap();
+        own.subject_alt_names.push(SanType::URI(mark));
+        own.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        own.signed_by(&key, ca, ca_key).unwrap()
+    };
+    let mut above = leader.machine.stolen();
+    let (mut between, mut between_pem) = (Vec::new(), String::new());
+    for number in 1..=3 {
+        above = ca_below(&above, &format!("ca{number}"), |_| {});
+        between.insert(0, above.0.der().clone());
+        between_pem.insert_str(0, &above.0.pem());
+        let own = signed_by(&above).pem() + &between_pem;
+        fs::write(dir.certificate(Kind::Server), own).unwrap();
+        let door = leader.files().door();
+        let ca = LeaderCa::read(&dir.trusted()).unwrap();
+        for visitor in [leader.visitor(), leader.visitor_with(ca)] {
+            visit(&visitor, &door).unwrap();
+            let ca = CertificateDer::from_pem_slice(visitor.ca().as_bytes()).unwrap();
+            assert_eq!(ca, known);
+        }
+    }
+    // No leader starts with one more than that. Their number comes first, even for somebody
+    // who knows another CA.
+    let last = ca_below(&above, "ca4", |_| {});
+    let own = [signed_by(&last), last.0].map(CertificateDer::from);
+    let another = LeaderCa::Fingerprint(Fingerprint::of(b"another CA"));
+    let shown = [&own[..], &between, &[known]].concat();
+    let door = posing_as_leader(&leader.files().door(), shown, &dir.files(Kind::Server));
+    let reason = "4 other certificates come with it, and no more than 3 are accepted";
+    for visitor in [leader.visitor(), leader.visitor_with(another)] {
+        let error = refusal(&visitor, &door);
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
 /// The administrator has renewed the CA.
 #[test]
 fn a_visitor_gets_the_renewed_ca() {
@@ -264,6 +318,10 @@ fn a_visitor_gets_the_renewed_ca() {
     let old = LeaderCa::read(&leader.machine.dir.trusted()).unwrap();
     let before = leader.machine.trusted();
     let dir = &leader.machine.dir;
+    // Some programs put it into the file of the certificate as well.
+    let own = dir.certificate(Kind::Server);
+    let with_ca = [&own, &dir.trusted()].map(|path| fs::read_to_string(path).unwrap());
+    fs::write(&own, with_ca.concat()).unwrap();
     let renewed = dir.ca().unwrap().renewed(now() + DAY).unwrap();
     dir.renew_ca(&renewed).unwrap();
     let after = leader.machine.trusted();
@@ -350,6 +408,30 @@ fn a_leader_only_believes_those_who_have_logged_in() {
     assert!(files.check(&[]).is_err());
     let own = leader.machine.own(Kind::Operator);
     assert!(files.check(&[own]).is_err());
+}
+
+/// The same as at every other service.
+#[test]
+fn a_user_brings_along_a_few_others_at_most() {
+    let leader = Leader::new();
+    let (files, ann) = (leader.files(), leader.log_in(Kind::Operator));
+    let config = leader.client(&ann, Kind::Operator, Kind::Server);
+    for (number, is_accepted) in [(3, true), (4, false)] {
+        let others = vec![leader.machine.trusted(); number];
+        let shown = [&[certificate(&ann.certificate)], &others[..]].concat();
+        let mut config = ClientConfig::clone(&config);
+        config.client_auth_cert_resolver = shows(config.crypto_provider(), shown, &ann);
+        match connect(&config.into(), &files.config(), "localhost") {
+            Ok(connected) => {
+                files.check(&chain(&connected)).unwrap();
+                assert!(is_accepted);
+            }
+            Err(error) => {
+                assert!(!is_accepted, "{error}");
+                assert!(error.contains("4 other certificates come"), "{error}");
+            }
+        }
+    }
 }
 
 /// So the key of the CA for users is worth nothing at an agent, or where a test is watched.

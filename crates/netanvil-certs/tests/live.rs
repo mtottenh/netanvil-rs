@@ -146,20 +146,6 @@ impl Cluster {
     }
 }
 
-/// Another CA that this one has signed.
-fn ca_below(
-    (ca, ca_key): &(Certificate, KeyPair),
-    name: &str,
-    change: impl FnOnce(&mut CertificateParams),
-) -> (Certificate, KeyPair) {
-    let mut below = CertificateParams::default();
-    below.distinguished_name.push(DnType::CommonName, name);
-    below.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    change(&mut below);
-    let key = KeyPair::generate().unwrap();
-    (below.signed_by(&key, ca, ca_key).unwrap(), key)
-}
-
 /// A certificate of a leader that this CA has signed, with the number 7.
 fn leader_of(ca: &(Certificate, KeyPair)) -> CertificateDer<'static> {
     leader_numbered(ca, 7)

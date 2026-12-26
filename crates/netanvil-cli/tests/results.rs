@@ -1961,9 +1961,20 @@ fn a_plugin_cannot_forge_lines_of_a_log_or_control_a_terminal() {
     let shown = "boom \\u{1b}[31mX\nFORGED\nstack traceback:";
     assert!(ended.stderr.contains(shown), "{}", ended.stderr);
     assert!(!ended.stderr.contains('\x1b'), "{}", ended.stderr);
+    // A leader has words of its own as well.
+    let other = serde_json::json!({
+        "protocol_version": 0,
+        "release": "of \u{1b}[31mX\nFORGED",
+    });
+    let client = https(&machine().dir().files(Kind::Leader));
+    let request = client.post(format!("https://{addr}/cluster/prepare"));
+    let request = request.header("Content-Type", "application/json");
+    let answer = request.body(other.to_string()).send().unwrap();
+    let status = answer.status();
+    assert_eq!(status, 409, "{}", answer.text().unwrap());
     drop(agent);
     let of_agent = log.join().unwrap();
-    for said in ["said ", "boom "] {
+    for said in ["said ", "boom ", "of "] {
         let has_said = |line: &String| line.contains(&format!(r"{said}\u{{1b}}[31mX\nFORGED"));
         assert!(of_agent.iter().any(has_said), "{of_agent:#?}");
     }

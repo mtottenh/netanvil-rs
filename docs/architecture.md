@@ -955,6 +955,10 @@ adds up the `Tally` of each agent, so that its result comes about in the same wa
 of a single machine. A file with all fields (`form.json`) shows every change of a name in
 the diff. A leader also reads results of older releases (`result_store/format1.rs`).
 
+When a leader daemon is started, it checks each waiting test again, like a new one. If it
+does not accept one any more, that test has failed and says why. Tests that have ended are
+not checked, and are there even if this release cannot read their settings.
+
 The endpoints for a running test are written once, in `netanvil_api::control`. Each
 server of a single test only says which one they are about (`trait Controls`), so they
 behave the same at a local test and at an agent:

@@ -160,7 +160,8 @@ fn uses(path: &Path) -> BTreeMap<String, String> {
 
 impl ResultStore {
     /// Open or create a result store at the given directory. A file in it that
-    /// cannot be read is reported and left alone.
+    /// cannot be read is reported and left alone. If only the settings of a test cannot be
+    /// read, the rest is there, and the test has [ended](without_settings).
     pub fn open(dir: impl Into<PathBuf>, max_results: usize) -> std::io::Result<Self> {
         let dir = dir.into();
         let mut new = fs::DirBuilder::new();
@@ -193,7 +194,10 @@ impl ResultStore {
                     }
                     all.push(Known::new(&entry, 0));
                 }
-                Err(e) => tracing::error!("cannot read the stored test {path:?}: {e}"),
+                Err(e) => {
+                    tracing::error!("cannot read the stored test {path:?}: {e}");
+                    all.extend(without_settings(&path, id));
+                }
             }
         }
         all.sort_by(|a, b| a.submitted().cmp(&b.submitted()));
@@ -579,6 +583,52 @@ fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
         entry.info.plugin_sha256 = plugin_sha256(&entry.config);
     }
     Ok(entry)
+}
+
+/// What is known of a test whose settings this release cannot read. Older ones accepted
+/// more, for example any text as the mode of TCP. Its result stays there, but if it has not
+/// run, then it cannot do so any more. The file is left alone. `None` if anything else in it
+/// cannot be read either.
+fn without_settings(path: &Path, id: &str) -> Option<Known> {
+    #[derive(Deserialize)]
+    struct OnDisk {
+        info: TestInfo,
+        spec: Option<Value>,
+        result: Option<Value>,
+        #[serde(default)]
+        number: u64,
+        ended: Option<u64>,
+    }
+    let read: OnDisk = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let mut info = read.info;
+    let result = read.result.map(|result| read_result(result, &info));
+    if info.id.0 != id || result.is_some_and(|result| result.is_err()) {
+        return None;
+    }
+    info.error = info.error.map(shortened);
+    let spec = read.spec.unwrap_or_default();
+    if info.plugin_sha256.is_none() && !spec["plugin"].is_null() {
+        // Whoever may not see the plugin may not see its errors.
+        info.plugin_sha256 = Some("unknown".into());
+    }
+    if !info.status.is_final() {
+        let what = match old_format::unreadable_field(&spec) {
+            Some(field) => format!("the `{field}`"),
+            None => "the settings".into(),
+        };
+        info.status = TestStatus::Failed;
+        info.completed_at = Some(timestamp(SystemTime::now()));
+        info.error = Some(format!(
+            "this release cannot use {what} of this test, which another release has stored: \
+             submit it again with settings that this one accepts"
+        ));
+    }
+    Some(Known {
+        place: 0,
+        number: read.number,
+        ended: read.ended,
+        info,
+    })
 }
 
 fn read_result(result: Value, test: &TestInfo) -> std::io::Result<ResultDocument> {
@@ -1482,6 +1532,69 @@ pub(crate) mod tests {
         fs::write(&path, stored.to_string()).unwrap();
         let error = read_entry(&path).unwrap_err().to_string();
         assert!(!error.contains("c2VjcmV0"), "{error}");
+    }
+
+    /// Releases up to 0.1.36 did not look at them when a test was submitted.
+    #[test]
+    fn a_test_with_settings_that_cannot_be_read_is_there_without_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let tcp = serde_json::json!({
+            "type": "Tcp", "mode": "c2VjcmV0", "payload_hex": "", "framing": "raw",
+            "request_size": {"type": "Fixed", "params": 0},
+            "response_size": {"type": "Fixed", "params": 0},
+        });
+        let mut old = serde_json::json!({
+            "targets": ["tcp://a:1"], "duration": "5s", "rate": {"type": "Static", "rps": 1.0},
+            "protocol": tcp,
+        });
+        let mut test: Value = serde_json::from_str(FORMAT_1).unwrap();
+        test.as_object_mut().unwrap().remove("config");
+        test["spec"] = old.clone();
+        stored(dir.path(), "t-7", &test);
+        let result = test["result"].take();
+        for (id, status) in [("t-1", "queued"), ("t-2", "running"), ("t-3", "queued")] {
+            if id == "t-3" {
+                old["plugin"] = serde_json::json!({"plugin_type": "Lua", "source": [45]});
+            }
+            test["spec"] = old.clone();
+            test["info"] = serde_json::json!({
+                "id": id, "status": status, "created_at": "2026-01-01T00:00:00Z",
+                "config_summary": "",
+            });
+            stored(dir.path(), id, &test);
+        }
+        let before = fs::read(dir.path().join("t-1.json")).unwrap();
+
+        let store = ResultStore::open(dir.path(), 9).unwrap();
+        assert_eq!(ids(&store), ["t-1", "t-2", "t-3", "t-7"]);
+        for id in ["t-1", "t-2", "t-3"] {
+            let test = store.info(&TestId(id.into())).unwrap();
+            assert_eq!(test.status, TestStatus::Failed, "{id}");
+            assert!(test.completed_at.is_some());
+            assert_eq!(test.plugin_sha256.is_some(), id == "t-3");
+            let error = test.error.as_ref().unwrap();
+            assert!(error.contains("the `protocol` of this test"), "{error}");
+            assert!(!error.contains("c2VjcmV0"), "{error}");
+        }
+        let finished = TestId("t-7".into());
+        let known = store.info(&finished).unwrap();
+        assert_eq!(
+            known.error,
+            store.files().read_result(&finished).unwrap().error
+        );
+        let shown = store.files().read_result(&finished).unwrap();
+        assert_eq!(
+            shown.figures.totals.total_requests,
+            result["total_requests"]
+        );
+        assert_eq!(fs::read(dir.path().join("t-1.json")).unwrap(), before);
+
+        // It counts as one of the finished tests.
+        let mut store = ResultStore::open(dir.path(), 1).unwrap();
+        let mut last = entry(9, TestStatus::Completed);
+        last.ended = Some(store.next_end());
+        store.save(&last).unwrap();
+        assert_eq!(ids(&store), ["t-9"]);
     }
 
     /// Those of development versions had the units of today, but not the names.

@@ -304,7 +304,7 @@ fn tests(state: &LeaderApiState, caller: &Caller, params: &ListTestsQuery) -> Te
 /// What it sends is only shown to those who may control it.
 #[utoipa::path(get, path = "/tests/{id}",
     responses(
-        (status = 200, body = TestInfo, description = "With `config` and `progress` as well"),
+        (status = 200, body = TestInfo, description = "With `config`, unless this release cannot read that of an older one, and `progress` as well"),
         (status = 404, body = ApiResponse, description = "There is no such test"),
         (status = 503, body = ApiResponse, description = "The test is large, and the client has not received another one yet"),
     ),

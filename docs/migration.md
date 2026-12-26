@@ -449,6 +449,15 @@ Apart from the names:
   releases have stored.
 - Queued tests that contain a password or a private key fail if the leader daemon
   is restarted, as those are no longer stored.
+- Tests that were waiting in a leader daemon run when the new release is started. Those
+  of 0.1.36 are there as well, which forgot them whenever it was restarted, but went on
+  to list them as `queued`. Look at `GET /tests?status=queued` before the upgrade: to get
+  rid of such a test, remove its file from `--results-dir` while no daemon runs.
+- A waiting test that the new release does not accept, for example because it is beyond
+  one of the limits below, does not run. It has the status `failed`, with an `error` that
+  says why, and the others go on. Tests that have ended stay as they are, whatever is in
+  them. If a setting cannot even be read, such as a `mode` of TCP that does not exist,
+  then `GET /tests/{id}` has no `config`, and the file is not changed.
 - Headers that would fail every request are refused, at the start of a test and by
   `PUT /headers`, which answers 400:
   - an invalid name or value, and any header for a protocol other than HTTP;
@@ -467,7 +476,7 @@ Apart from the names:
 - Up to 1,000 tests of one person can wait, which take up to 128 MiB of memory together.
   `POST /tests` answers 429 if there are more, and 503 if others are just submitting
   several large ones. Such a test can be submitted again later. Those that are waiting
-  during the upgrade stay. See [the limits](architecture.md#limits-for-large-tests).
+  during the upgrade stay, however many they are. See [the limits](architecture.md#limits-for-large-tests).
 - A program that submits tests, however small, should send their `Content-Length`. The
   service cannot know how large a body with `Transfer-Encoding: chunked` will be, so it
   counts as a large one: one person can only submit one at a time, and may have to wait

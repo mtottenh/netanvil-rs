@@ -276,11 +276,10 @@ impl TestQueue {
                 continue;
             };
             let error = if entry.info.status == TestStatus::Queued {
-                match checked(entry.config.clone(), &policy) {
-                    Ok(config) => {
+                match can_still_run(entry.config.clone(), &policy) {
+                    Ok((config, size)) => {
                         tracing::info!(test_id = %info.id, "the test is still queued");
                         let id = info.id.clone();
-                        let size = JsonSize::of(&config).unwrap_or_default();
                         let entry = QueueEntry {
                             config: config.into(),
                             memory: memory(&size),
@@ -1265,6 +1264,18 @@ fn checked(mut config: TestConfig, policy: &SubmissionPolicy) -> Result<TestConf
     Ok(config)
 }
 
+/// The same for a test that waits since before the leader was started. That may have been
+/// one with other limits.
+fn can_still_run(
+    config: TestConfig,
+    policy: &SubmissionPolicy,
+) -> Result<(TestConfig, JsonSize), String> {
+    let config = checked(config, policy)?;
+    let size = JsonSize::of(&config).map_err(|e| e.to_string())?;
+    check_size(&size, config.targets.len())?;
+    Ok((config, size))
+}
+
 /// Result of attempting to cancel a test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelResult {
@@ -1288,7 +1299,8 @@ mod tests {
     use netanvil_certs::testing::machine;
     use netanvil_proto::cluster::{PrepareRequest, MAX_WORD_BYTES};
     use netanvil_serve::{Kind, Port};
-    use netanvil_types::{PlannedLoad, RequestBody};
+    use netanvil_types::{PlannedLoad, RateConfig, RequestBody};
+    use serde_json::json;
 
     use super::*;
     use crate::result_store::tests::{distributed, entry};
@@ -1867,6 +1879,115 @@ mod tests {
         let file = std::fs::metadata(dir.path().join(format!("{id}.json"))).unwrap();
         assert_eq!(sizes(&queue), [Some(file.len())]);
         assert_eq!(sizes(&open()), [Some(file.len())]);
+    }
+
+    /// Older releases accepted them. Each has an error that says what is wrong with it,
+    /// and the others go on.
+    #[test]
+    fn waiting_tests_beyond_the_limits_fail_when_the_leader_is_started() {
+        let long = "x".repeat(257);
+        let constraint = |id: &str, metric: serde_json::Value| json!({"type": "Setpoint", "id": id, "metric": metric, "target": 50.0});
+        let adaptive = |constraints: Vec<serde_json::Value>| {
+            let bounds = json!({"min_rps": 1.0, "max_rps": 9.0});
+            json!({"type": "Adaptive", "bounds": bounds, "constraints": constraints})
+        };
+        let internal = json!("LatencyP99");
+        let external = |name: &str| json!({"name": name});
+        let constraints = (0..101).map(|i| constraint(&format!("c{i}"), internal.clone()));
+        let headers: Vec<_> = (0..1001).map(|i| format!("x-{i}")).collect();
+        let signals = headers.iter().map(|name| json!({"header": name}));
+        let source = json!({"url": "http://127.0.0.1:1/", "field": long});
+        let cases = [
+            ("criteria", json!(vec!["error-rate < 1"; 1001]), "criteria"),
+            ("tracked_response_headers", json!(headers), "there are 1001"),
+            ("tracked_response_headers", json!([long]), "257 bytes"),
+            (
+                "response_signal_headers",
+                signals.collect(),
+                "there are 1001",
+            ),
+            (
+                "response_signal_headers",
+                json!([{"header": "x", "signal_name": long}]),
+                "257 bytes",
+            ),
+            ("external_metrics", source, "257 bytes"),
+            ("rate", adaptive(constraints.collect()), "there are 101"),
+            (
+                "rate",
+                adaptive(vec![constraint(&long, internal.clone())]),
+                "257 bytes",
+            ),
+            (
+                "rate",
+                adaptive(vec![constraint("c", external(&long))]),
+                "257 bytes",
+            ),
+            (
+                "targets",
+                json!(vec!["http://a"; TestQueue::MAX_TARGETS + 1]),
+                "500001 targets",
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (number, (field, value, _)) in (1..).zip(&cases) {
+            let mut test = json!(entry(number, TestStatus::Queued));
+            test["config"][field] = value.clone();
+            // Otherwise, the test would be about something else.
+            serde_json::from_value::<TestConfig>(test["config"].clone()).unwrap();
+            std::fs::write(
+                dir.path().join(format!("t-{number}.json")),
+                test.to_string(),
+            )
+            .unwrap();
+        }
+        let last = cases.len() as u64 + 1;
+        let allowed = entry_json(&entry(last, TestStatus::Queued)).unwrap();
+        std::fs::write(dir.path().join(format!("t-{last}.json")), allowed).unwrap();
+
+        // The second time, it reads what it has stored the first time.
+        for _ in 0..2 {
+            let queue = TestQueue::new(ResultStore::open(dir.path(), 100).unwrap());
+            assert_eq!(queue.list().len(), cases.len() + 1);
+            for (number, (field, _, expected)) in (1..).zip(&cases) {
+                let id = TestId(format!("t-{number}"));
+                let (test, _) = queue.get_finished(&id).expect(field);
+                assert_eq!(test.status, TestStatus::Failed, "{field}");
+                assert!(test.completed_at.is_some() && test.not_stored.is_none());
+                let error = test.error.unwrap();
+                assert!(error.contains(expected), "{field}: {error}");
+                assert!(!error.contains(&long) && error.len() < 300, "{error}");
+            }
+            let first = queue.lock().pending.first().map(|e| e.info.id.0.clone());
+            assert_eq!(first, Some(format!("t-{last}")));
+        }
+    }
+
+    /// Only new ones have to wait until there is room.
+    #[test]
+    fn waiting_tests_that_take_too_much_memory_together_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let ann = operator("ann");
+        // A step is three values.
+        let steps = (0..400_000).map(|at| (Duration::from_secs(at), 1.0));
+        let rate = RateConfig::Step {
+            steps: steps.collect(),
+        };
+        for number in 1..=2 {
+            let mut test = entry(number, TestStatus::Queued);
+            test.info.submitted_by = Some(ann.who().clone());
+            test.config.rate = rate.clone();
+            let json = entry_json(&test).unwrap();
+            std::fs::write(dir.path().join(format!("t-{number}.json")), json).unwrap();
+        }
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let waits = |test: &TestInfo| test.status == TestStatus::Queued;
+        assert_eq!(queue.list().iter().filter(|t| waits(t)).count(), 2);
+        let refused = Refused::from(queue.enqueue(config(), &ann).unwrap_err());
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        let first = TestId("t-1".into());
+        assert_eq!(queue.cancel(&first, &ann), Ok(CancelResult::Cancelled));
+        queue.enqueue(config(), &ann).unwrap();
     }
 
     /// To store one that is large takes longer than to store the next one.

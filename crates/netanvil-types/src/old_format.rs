@@ -182,6 +182,21 @@ pub fn read_test(old: &Value) -> Result<TestConfig> {
     parse(new)
 }
 
+/// Because of which field [`read_test`] fails, if it is a single one. This does not repeat
+/// its value.
+pub fn unreadable_field(old: &Value) -> Option<&str> {
+    let readable = json!({
+        "targets": ["http://a"], "duration": "1s", "rate": {"type": "Static", "rps": 1.0},
+    });
+    let is_unreadable = |(name, value): &(&String, &Value)| {
+        let mut only = readable.clone();
+        only[name.as_str()] = (*value).clone();
+        read_test(&only).is_err()
+    };
+    let (name, _) = old.as_object()?.iter().find(is_unreadable)?;
+    Some(name)
+}
+
 /// Same for a configuration of the rate.
 pub fn read_rate(old: &Value) -> Result<RateConfig> {
     parse(translate_rate(old)?)

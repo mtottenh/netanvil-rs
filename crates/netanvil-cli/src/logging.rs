@@ -61,7 +61,7 @@ fn writes_to(
     capture: Option<Capture>,
 ) -> impl Subscriber + Send + Sync {
     let lines = tracing_subscriber::fmt::layer()
-        .with_writer(lines)
+        .with_writer(Short(lines))
         // It would panic if stderr cannot be written.
         .log_internal_errors(false)
         .with_ansi(ansi);
@@ -70,6 +70,33 @@ fn writes_to(
         .with(lines)
         .with(capture)
         .with(Limited::default())
+}
+
+/// Writes no line that is too long.
+struct Short<W>(W);
+
+impl<'a, W: MakeWriter<'a>> MakeWriter<'a> for Short<W> {
+    type Writer = Short<W::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        Short(self.0.make_writer())
+    }
+
+    fn make_writer_for(&'a self, about: &Metadata<'_>) -> Self::Writer {
+        Short(self.0.make_writer_for(about))
+    }
+}
+
+impl<W: io::Write> io::Write for Short<W> {
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        let short = shortened(line);
+        self.0.write_all(short.as_deref().unwrap_or(line))?;
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
 }
 
 struct ToStderr(&'static Stderr);
@@ -99,9 +126,7 @@ impl<'a> MakeWriter<'a> for ToStderr {
 
 impl io::Write for Line {
     fn write(&mut self, line: &[u8]) -> io::Result<usize> {
-        let short = shortened(line);
-        let text = short.as_deref().unwrap_or(line);
-        self.stderr.say(self.is_important, text);
+        self.stderr.say(self.is_important, line);
         Ok(line.len())
     }
 
@@ -228,6 +253,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::log_limits::LONGEST_LINE;
 
     /// What a program with this log keeps of what it says.
     fn kept(by: Program, says: impl FnOnce()) -> Vec<(Level, Option<Role>, String)> {
@@ -299,9 +325,13 @@ mod tests {
                 tracing::warn!("the same again");
                 tracing::debug!("nobody wants to know this");
             }
+            tracing::warn!("{}", "x".repeat(1 << 20));
         });
-        assert_eq!(written.into_iter().count(), 1_000);
-        assert_eq!(log.after(0, usize::MAX).len(), 1_000);
+        let written: Vec<_> = written.into_iter().collect();
+        assert_eq!(written.len(), 1_001);
+        let longest = LONGEST_LINE..LONGEST_LINE + 40;
+        assert!(longest.contains(&written[1_000]), "{}", written[1_000]);
+        assert_eq!(log.after(0, usize::MAX).len(), 1_001);
     }
 
     /// Where a leader says how its test is going.

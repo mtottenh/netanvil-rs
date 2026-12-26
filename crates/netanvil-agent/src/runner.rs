@@ -290,4 +290,24 @@ mod tests {
 
         assert!(run(|_| false).is_none());
     }
+
+    /// Memory that a leader makes it use is given back later: that would delay requests.
+    #[test]
+    fn a_test_is_a_measurement() {
+        let config = TestConfig {
+            targets: vec!["http://127.0.0.1:9".into()],
+            duration: std::time::Duration::from_millis(100),
+            cores: 1,
+            ..Default::default()
+        };
+        let load = config.planned_load();
+        let (sender, seen) = std::sync::mpsc::channel();
+        let hooks = Hooks::new().on_drain(move || {
+            sender.send(Measurement::is_there()).unwrap();
+        });
+        let machine = Machine::this();
+        run_unless_abandoned(&machine, config, load, hooks, |_| !Measurement::is_there());
+        assert_eq!(seen.recv(), Ok(true));
+        assert!(!Measurement::is_there());
+    }
 }

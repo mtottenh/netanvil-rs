@@ -268,6 +268,12 @@ impl Measurement {
         MEMORY.measurements.fetch_add(1, SeqCst);
         Self(())
     }
+
+    /// Whether there is one now.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn is_there() -> bool {
+        MEMORY.measurements.load(SeqCst) > 0
+    }
 }
 
 impl Drop for Measurement {

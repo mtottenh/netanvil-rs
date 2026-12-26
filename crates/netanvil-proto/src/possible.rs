@@ -42,7 +42,7 @@ pub const MAX_WARNINGS: usize = 100;
 pub const MAX_WARNING_BYTES: usize = 16 * 1024;
 
 /// More threads of a test than any agent has.
-const MAX_THREADS: usize = 2_048;
+pub const MAX_THREADS: usize = 2_048;
 
 /// An agent sends half as much of its log at a time, and the rest later.
 const MAX_LINE_BYTES: usize = 128 * 1024;
@@ -920,6 +920,18 @@ mod tests {
             let (heard, left_out) = heard(&said).unwrap();
             assert_eq!(heard.report.warnings.len(), kept);
             assert_eq!(left_out.contains(WARNINGS), sent > kept);
+        }
+    }
+
+    #[test]
+    fn a_report_has_a_limited_number_of_delays() {
+        for (sent, kept) in [(MAX_LONGEST_DELAYS, MAX_LONGEST_DELAYS), (10_000, 100)] {
+            let mut said = said();
+            said["report"]["window"]["load"]["longest_delays_ns"] = json!(vec![1; sent]);
+            let (heard, left_out) = heard(&said).unwrap();
+            let load = heard.report.window.unwrap().load.unwrap();
+            assert_eq!(load.longest_delays_ns.len(), kept);
+            assert_eq!(left_out.is_empty(), sent == kept);
         }
     }
 

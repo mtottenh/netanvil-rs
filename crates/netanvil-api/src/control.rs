@@ -472,6 +472,27 @@ mod tests {
         }
     }
 
+    /// Whoever has made too many other changes can still end a test. All else is refused then.
+    #[test]
+    fn only_a_stop_works_after_too_many_changes() {
+        let routes = routes::<EndsSoon>();
+        let documentation = serde_json::to_value(routes.documentation()).unwrap();
+        let changes = routes.list().into_iter().filter(|route| {
+            let is_signal = route.permission == Permission::PushSignal;
+            route.method.as_str() != "GET" && !is_signal
+        });
+        let has_no_limit = changes.filter(|route| {
+            let method = route.method.as_str().to_lowercase();
+            let responses = &documentation["paths"][&route.path][&method]["responses"];
+            assert!(responses["200"].is_object(), "{method} {}", route.path);
+            responses["429"].is_null()
+        });
+        let paths: Vec<_> = has_no_limit
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect();
+        assert_eq!(paths, ["POST /stop"]);
+    }
+
     /// Nobody takes them here, as on a machine that has too much to do.
     #[test]
     fn only_so_many_commands_wait() {

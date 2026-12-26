@@ -1627,6 +1627,12 @@ mod tests {
             sizes.push(expected);
         }
         assert!(sizes[0] > 256 << 10 && sizes[2] < 10 << 10, "{sizes:?}");
+        let lines = Question {
+            lines_after: Some(0),
+            ..Default::default()
+        };
+        let of_lines = live.bytes_of_news(&id(), &lines);
+        assert!(of_lines > 90 << 10, "{of_lines}");
         // Nobody gets the threads of an agent that he does not look at.
         let of_nobody = live.bytes_of_news(&id(), &Question::default());
         assert!(of_nobody < 10 << 10, "{of_nobody}");

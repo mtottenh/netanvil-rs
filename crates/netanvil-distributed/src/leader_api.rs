@@ -758,6 +758,27 @@ mod tests {
     use super::*;
     use crate::client::AgentCertificate;
 
+    /// Whoever has made too many other changes can still end a test. All else is refused then.
+    #[test]
+    fn only_a_cancellation_works_after_too_many_changes() {
+        let routes = routes();
+        let documentation = serde_json::to_value(routes.documentation()).unwrap();
+        let changes = routes.list().into_iter().filter(|route| {
+            let is_signal = route.permission == Permission::PushSignal;
+            route.method.as_str() != "GET" && !is_signal
+        });
+        let has_no_limit = changes.filter(|route| {
+            let method = route.method.as_str().to_lowercase();
+            let responses = &documentation["paths"][&route.path][&method]["responses"];
+            assert!(responses["200"].is_object(), "{method} {}", route.path);
+            responses["429"].is_null()
+        });
+        let paths: Vec<_> = has_no_limit
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect();
+        assert_eq!(paths, ["DELETE /tests/{id}"]);
+    }
+
     /// The manual has these names.
     #[test]
     fn an_agent_is_shown_with_all_that_is_known_about_it() {

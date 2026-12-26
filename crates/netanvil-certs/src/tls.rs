@@ -222,7 +222,8 @@ pub(crate) fn check_number(others: &[CertificateDer]) -> Result<(), String> {
         0..=Files::MOST_OTHERS => Ok(()),
         number => Err(format!(
             "{number} other certificates come with it, and no more than {} are accepted. Only \
-             those of the CAs between it and the trusted one are needed",
+             those of the CAs between it and the trusted one are needed: leave out the trusted \
+             one itself, and older ones of a CA that has been renewed",
             Files::MOST_OTHERS
         )),
     }

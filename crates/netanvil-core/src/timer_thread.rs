@@ -229,6 +229,13 @@ impl SendPermit {
         self.budget.allowed.store(total, Ordering::Relaxed);
     }
 
+    /// How many requests are allowed in total, see
+    /// [`allow_requests`](Self::allow_requests). `None` = as many as are due.
+    pub fn allowed_requests(&self) -> Option<u64> {
+        let allowed = self.budget.allowed.load(Ordering::Relaxed);
+        (allowed != u64::MAX).then_some(allowed)
+    }
+
     /// Whether all requests that are allowed have been sent.
     pub fn is_used_up(&self) -> bool {
         let sent = self.budget.sent.load(Ordering::Relaxed);

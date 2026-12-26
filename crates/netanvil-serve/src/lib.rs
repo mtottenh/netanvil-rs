@@ -16,7 +16,9 @@
 //! - [`Caller`] is a client as a handler sees it: a name, and what it may do.
 //!   [`ClientAddress`] is where it comes from.
 //! - [`Audit`] is the record of who has changed something.
-//! - [`Service`] accepts connections and applies the limits.
+//! - [`Service`] accepts connections and applies the limits. With the feature
+//!   `testing`, it also has a way in for the tests of other crates that needs no
+//!   socket: `Local`.
 //! - [`ClientTls`] is the counterpart of [`ServerTls`] for those who use a service.
 //! - [`OwnCertificate`] tells programs when somebody has to renew one.
 //! - [`HealthPort`] is for those without a certificate who can restart a service. It
@@ -31,6 +33,8 @@ mod ends;
 mod guard;
 mod health;
 mod limits;
+#[cfg(any(test, feature = "testing"))]
+mod local;
 mod mark;
 mod permission;
 mod route;
@@ -47,6 +51,8 @@ pub use audit::{timestamp, About, Audit};
 pub use ends::{unix_seconds, OwnCertificate};
 pub use guard::MAX_BODY_BYTES;
 pub use health::HealthPort;
+#[cfg(any(test, feature = "testing"))]
+pub use local::Local;
 pub use mark::{Kind, Mark, Name, Serial, Usage};
 pub use permission::Permission;
 pub use route::{Documented, Route, Routes};

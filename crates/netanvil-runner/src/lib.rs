@@ -136,6 +136,42 @@ impl Hooks {
         self.event_recorder = Some(factory);
         self
     }
+
+    /// What was connected, for something that stands in for a running test and
+    /// has to serve the same connections, as the stand-in of a test does.
+    pub fn into_parts(self) -> HookParts {
+        HookParts {
+            on_progress: self.on_progress,
+            commands: self.commands,
+            pushed_signals: self.pushed_signals,
+            ready: self.ready,
+            start_gate: self.start_gate,
+            send_permit: self.send_permit,
+            on_window: self.on_window,
+            on_drain: self.on_drain,
+        }
+    }
+}
+
+/// The connections of [`Hooks`], each as the method of the same name took it.
+/// `None` for one that was not made.
+pub struct HookParts {
+    /// See [`Hooks::on_progress`].
+    pub on_progress: Option<netanvil_core::ProgressCallback>,
+    /// See [`Hooks::commands`].
+    pub commands: Option<flume::Receiver<WorkerCommand>>,
+    /// See [`Hooks::pushed_signals`].
+    pub pushed_signals: Option<netanvil_core::SignalSourceFn>,
+    /// See [`Hooks::ready`].
+    pub ready: Option<flume::Sender<()>>,
+    /// See [`Hooks::start_gate`].
+    pub start_gate: Option<flume::Receiver<Placement>>,
+    /// See [`Hooks::send_permit`].
+    pub send_permit: Option<SendPermit>,
+    /// See [`Hooks::on_window`].
+    pub on_window: Option<netanvil_core::WindowCallback>,
+    /// See [`Hooks::on_drain`].
+    pub on_drain: Option<Box<dyn FnOnce()>>,
 }
 
 /// Prepare and run a test, blocking until it completes.

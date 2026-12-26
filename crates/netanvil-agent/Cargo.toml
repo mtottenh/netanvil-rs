@@ -12,6 +12,7 @@ netanvil-core = { workspace = true }
 netanvil-proto = { workspace = true }
 netanvil-api = { workspace = true }
 netanvil-runner = { workspace = true }
+netanvil-metrics = { workspace = true, optional = true }
 axum = { workspace = true }
 netanvil-serve = { workspace = true }
 tokio = { workspace = true }
@@ -27,11 +28,20 @@ utoipa = { workspace = true }
 default = ["luajit"]
 luajit = ["netanvil-runner/luajit"]
 lua54 = ["netanvil-runner/lua54"]
+# A runner whose tests send nothing, and a way to an agent that needs no socket,
+# for tests of what an agent does with its tests. Enable it in dev-dependencies
+# only.
+testing = ["dep:netanvil-metrics", "netanvil-serve/testing"]
 
 [dev-dependencies]
+# Its own tests use that runner.
+netanvil-agent = { workspace = true, features = ["testing"] }
 netanvil-certs = { workspace = true, features = ["testing"] }
+# They let the clock of the permit to send follow the paused clock of tokio.
+netanvil-clock = { workspace = true, features = ["sim"] }
 netanvil-metrics = { workspace = true }
 netanvil-plugin = { workspace = true }
 netanvil-test-servers = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

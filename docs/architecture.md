@@ -1876,7 +1876,7 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `test-servers` | `types`, `topology`, `clock` |
 | `runner` | `types`, `topology`, `core`, `net`, `events`, `http`, `tcp`, `udp`, `dns`, `redis`, `plugin`, `plugin-luajit`, `plugin-lua54`, `plugin-v8` |
 | `api` | `types`, `core`, `proto`, `serve` |
-| `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |
+| `agent` | `types`, `metrics`, `core`, `proto`, `serve`, `api`, `runner` |
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
 | `cli` | `types`, `core`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |
 

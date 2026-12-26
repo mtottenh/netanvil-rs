@@ -7,8 +7,9 @@ license.workspace = true
 description = "How the network services of netanvil-rs listen, authenticate and limit their clients"
 
 [features]
-# Clients without a connection, for the tests of other crates.
-testing = []
+# Clients without a connection, and clients whose connection is in memory, for
+# the tests of other crates.
+testing = ["hyper/client"]
 
 [dependencies]
 axum = { workspace = true }
@@ -27,6 +28,8 @@ utoipa = { workspace = true }
 x509-parser = "0.16"
 
 [dev-dependencies]
+# The clients whose connection is in memory, as with the feature `testing`.
+hyper = { workspace = true, features = ["client"] }
 rcgen = "0.13"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }

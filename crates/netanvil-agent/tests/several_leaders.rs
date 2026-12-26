@@ -1,7 +1,6 @@
 //! What an agent believes, tells and refuses if several machines control it, one of
 //! which could have fallen into the wrong hands.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -13,10 +12,10 @@ use netanvil_certs::{Ca, ClientFiles, Dir, Places, Scope, ServerFiles};
 use netanvil_proto::cluster::*;
 use netanvil_serve::{Access, Caller, ClientTls, Kind, Port, Serial, ServerTls};
 use netanvil_test_servers::recording;
-use netanvil_types::{Placement, PluginConfig, PluginType, RateConfig, TestConfig};
+use netanvil_types::{Placement, RateConfig, TestConfig};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 const SECOND: Duration = Duration::from_secs(1);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -88,12 +87,6 @@ impl Leader {
         // Leaders have no use for an agent that says more.
         assert_eq!(info.check(), Ok(()));
         info
-    }
-
-    /// The IDs of the last uses, the latest first.
-    fn uses(&self) -> Vec<String> {
-        let uses = self.info().last_uses.into_iter();
-        uses.map(|used| used.id).collect()
     }
 
     fn prepare(&self, id: &str, config: &TestConfig) -> Result<Option<LastUse>, String> {
@@ -204,18 +197,6 @@ fn config(target: &str) -> TestConfig {
         cores: 1,
         control_interval: SECOND,
         ..Default::default()
-    }
-}
-
-fn with_plugin(target: &str) -> TestConfig {
-    let source = "function generate() return { method = 'GET', url = 'http://127.0.0.1:1/' } end";
-    TestConfig {
-        plugin: Some(PluginConfig {
-            plugin_type: PluginType::Lua,
-            source: source.into(),
-            limits: Default::default(),
-        }),
-        ..config(target)
     }
 }
 
@@ -525,67 +506,6 @@ fn an_agent_only_passes_on_what_is_short() {
     assert!(of_ca.ca.ends_with(&"\u{1f980}".repeat(200)), "{of_ca:?}");
 }
 
-/// Whoever has a copy of a leader's key looks like that leader, except that this one
-/// does not know the test, nor what the agent calls that.
-#[test]
-fn an_agent_tells_who_has_used_it_before() {
-    let machine = Machine::new();
-    let agent = start_agent(machine.server(Kind::Agent));
-    let [first, second] = ["first", "second"].map(|name| Leader::new(&machine, name, &agent));
-    let here: IpAddr = "127.0.0.1".parse().unwrap();
-    let is_by = |said: &LastUse, leader: &Leader, name: &str, test: Option<TestRef>| {
-        assert_eq!((said.leader.as_str(), &said.test), (name, &test));
-        assert_eq!(said.serial, leader.serial.to_string());
-        assert_eq!([said.address, said.your_address], [here; 2]);
-        assert!(said.ago_ms < 60_000);
-    };
-    assert_eq!(first.info().last_uses, []);
-    let config = config("127.0.0.1:1");
-    let t = first.use_agent("t", &config).unwrap();
-    assert_eq!(t.last_use, None);
-    assert_eq!(second.uses(), [t.use_id.as_str()]);
-    is_by(
-        &second.info().last_uses[0],
-        &first,
-        "first",
-        Some(test("t")),
-    );
-    // A command that is repeated is no other use.
-    assert_eq!(first.use_agent("t", &config).unwrap().use_id, t.use_id);
-    // Nor is one that is refused.
-    let refused = second.prepare("u", &config).unwrap_err();
-    assert!(refused.contains("busy with test t"), "{refused}");
-    assert_eq!(second.uses(), [t.use_id.as_str()]);
-    first.stop("t");
-
-    // One leader cannot make another one forget what was done with its name.
-    let u = second.use_agent("u", &config).unwrap();
-    assert_eq!(u.last_use, None);
-    assert_eq!(first.uses(), [&*u.use_id, &*t.use_id]);
-    second.stop("u");
-    first.send::<Value>("/test/start", &config).unwrap();
-    let uses = second.info().last_uses;
-    is_by(&uses[0], &first, "first", None);
-    is_by(&uses[1], &second, "second", Some(test("u")));
-    let [by_hand, second_last] = &second.uses()[..] else {
-        panic!("{uses:?}");
-    };
-    assert_eq!(second_last, &u.use_id);
-    first.send::<Value>("/stop", &json!({})).unwrap();
-    until("the agent is free", || first.is_free());
-
-    let v = second.use_agent("v", &config).unwrap();
-    assert_eq!(v.last_use.unwrap().id, u.use_id);
-    second.stop("v");
-    // The answer may have been lost.
-    for _ in 0..2 {
-        let w = first.use_agent("w", &config).unwrap();
-        assert_eq!(&w.last_use.unwrap().id, by_hand);
-        assert_eq!(first.uses(), [w.use_id, v.use_id.clone()]);
-    }
-    first.stop("w");
-}
-
 /// That is how a leader recognises what it has done itself, if it stores nothing.
 #[test]
 fn an_agent_tells_a_leader_which_address_it_has() {
@@ -610,31 +530,6 @@ fn an_agent_tells_a_leader_which_address_it_has() {
     again.stop("u");
 }
 
-#[test]
-fn an_agent_does_not_remember_everybody() {
-    let machine = Machine::new();
-    let agent = start_agent(machine.server(Kind::Agent));
-    let config = config("127.0.0.1:1");
-    let uses = (0..MAX_LEADERS + 2).map(|i| {
-        let leader = Leader::new(&machine, &format!("leader{i}"), &agent);
-        let id = format!("t{i}");
-        let used = leader.use_agent(&id, &config).unwrap();
-        leader.stop(&id);
-        used.use_id
-    });
-    let mut uses: Vec<String> = uses.collect();
-    uses.reverse();
-    let other = Leader::new(&machine, "other", &agent);
-    assert_eq!(other.uses(), uses[..MAX_LEADERS]);
-
-    // Each has another ID, also on other agents, as an address can change.
-    let another = start_agent(machine.server(Kind::Agent));
-    let leader = Leader::new(&machine, "leader0", &another);
-    uses.push(leader.use_agent("t0", &config).unwrap().use_id);
-    let different: BTreeSet<_> = uses.iter().collect();
-    assert_eq!(different.len(), uses.len());
-}
-
 fn cluster(tmp: &tempfile::TempDir) -> Dir {
     let places = Places::new(Some(tmp.path().join("cluster"))).unwrap();
     let dir = places.for_new_files().unwrap();
@@ -642,39 +537,6 @@ fn cluster(tmp: &tempfile::TempDir) -> Dir {
     let ca = Ca::new(Scope::Cluster, now).unwrap();
     dir.init(&ca, &[Kind::Leader], now).unwrap();
     dir
-}
-
-/// Plugins are code of somebody else. If one got out of its limits, it should not find
-/// a key that controls every agent.
-#[test]
-fn an_agent_beside_a_leader_runs_no_plugins() {
-    let machine = Machine::new();
-    let tmp = tempfile::tempdir().unwrap();
-    let cluster = cluster(&tmp);
-    let agent = start_agent(machine.server_beside(Kind::Agent, &[&cluster]));
-    let leader = Leader::new(&machine, "leader1", &agent);
-    let [plain, plugin] = [config, with_plugin].map(|config| config("127.0.0.1:1"));
-    for key in [cluster.of_ca().join("ca.key"), cluster.key(Kind::Leader)] {
-        let by_hand = leader.send::<Value>("/test/start", &plugin).map(drop);
-        let of_leader = leader.prepare("t", &plugin).map(drop);
-        for refused in [by_hand, of_leader] {
-            let error = refused.unwrap_err();
-            assert!(error.contains("runs no plugins"), "{error}");
-            assert!(error.contains("AN AGENT BESIDE A LEADER"), "{error}");
-        }
-        assert_eq!(leader.info().last_uses, []);
-        fs::remove_file(key).unwrap();
-    }
-    // The keys of the try-out are of no use for others, and they are all there.
-    assert!(machine.dir().key(Kind::Leader).exists());
-    assert_eq!(leader.prepare("plugin", &plugin), Ok(None));
-    leader.stop("plugin");
-
-    fs::write(cluster.key(Kind::Leader), "").unwrap();
-    assert!(leader.prepare("plugin2", &plugin).is_err());
-    // Other tests are only numbers and addresses.
-    assert!(leader.prepare("plain", &plain).is_ok());
-    leader.stop("plain");
 }
 
 /// Each time, as a key can come later.

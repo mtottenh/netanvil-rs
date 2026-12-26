@@ -6,14 +6,13 @@
 
 use std::convert::Infallible;
 use std::net::IpAddr;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
 use netanvil_proto::cluster::{random_id, LastUse, TestPhase, TestRef, MAX_LEADERS};
-use netanvil_runner::{Hooks, Machine, PreparedTest};
+use netanvil_runner::Machine;
 use netanvil_serve::{Caller, ServerTls, Service, Who};
 use netanvil_types::{
     NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, PluginLimits, SubmissionPolicy,
@@ -21,10 +20,9 @@ use netanvil_types::{
 };
 
 use crate::capacity::{self, LoadingThread};
+use crate::clock::now;
 use crate::progress::Progress;
-
-/// How long metrics stay visible after a test, for the last scrapes.
-const METRICS_LINGER: Duration = Duration::from_secs(5);
+use crate::runner::{Connections, Job, NodeSide, OnItsThread, Started, TestRunner};
 
 /// How often a node looks whether the certificates still count with which somebody
 /// controls its test.
@@ -41,6 +39,8 @@ pub(crate) struct Agent {
     /// The certificate of this agent, and the leaders that it obeys.
     pub tls: Arc<dyn ServerTls>,
     machine: Machine,
+    /// What prepares and runs the tests.
+    pub runner: Arc<dyn TestRunner>,
 }
 
 pub(crate) struct Node {
@@ -86,7 +86,7 @@ impl Use {
             leader: by.leader.who().clone(),
             address: by.address,
             test,
-            at: (Instant::now(), SystemTime::now()),
+            at: (now(), SystemTime::now()),
         }
     }
 
@@ -95,7 +95,8 @@ impl Use {
         let (at, by_the_clock) = self.at;
         // One of them stands still while the machine is suspended, and somebody can set
         // the other one back.
-        let ago = at.elapsed().max(by_the_clock.elapsed().unwrap_or_default());
+        let ago = now().saturating_duration_since(at);
+        let ago = ago.max(by_the_clock.elapsed().unwrap_or_default());
         LastUse {
             id: self.id.clone(),
             leader: self.leader.name.to_string(),
@@ -160,7 +161,7 @@ pub(crate) struct Owner {
 
 impl Owner {
     fn new(test: TestRef, lease: Duration) -> Self {
-        let accepted = Instant::now();
+        let accepted = now();
         Self {
             test,
             lease,
@@ -217,7 +218,7 @@ impl Node {
     }
 
     /// Test `number`, unless it has been replaced or has finished.
-    fn unfinished(&mut self, number: u64) -> Option<&mut Test> {
+    pub fn unfinished(&mut self, number: u64) -> Option<&mut Test> {
         self.test
             .as_mut()
             .filter(|t| t.number == number && !t.is_finished())
@@ -262,7 +263,7 @@ impl Test {
         }
         if let Some(owner) = &self.owner {
             // Not longer than a report from now would.
-            let heard = heard.min(owner.accepted.elapsed());
+            let heard = heard.min(now().saturating_duration_since(owner.accepted));
             owner.permit.extend(owner.accepted + heard + owner.lease);
         }
     }
@@ -378,6 +379,14 @@ impl Test {
         self.stop();
     }
 
+    /// It is prepared: from now on it can be told to stop, and its thread is not
+    /// one that loads any more.
+    pub fn begins(&mut self, warnings: &[String]) {
+        self.loading = false;
+        self.thread = None;
+        self.warnings = warnings.to_vec();
+    }
+
     /// Let the ready test begin. False if it is not waiting for that.
     pub fn begin(&mut self, placement: Placement) -> bool {
         if self.phase != TestPhase::Ready {
@@ -450,7 +459,13 @@ impl Agent {
             tls,
             // Whoever has started a test keeps a connection to this agent.
             machine: Machine::this().reserve_files(1 + Service::CERTIFICATE_FILES),
+            runner: Arc::new(OnItsThread),
         }
+    }
+
+    /// The machine that the tests run on.
+    pub fn machine(&self) -> &Machine {
+        &self.machine
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Node> {
@@ -512,7 +527,7 @@ impl Agent {
     /// test that starts after that does not wait again for their CPUs: it is refused if any
     /// are left.
     pub async fn wait_until_free(&self) {
-        let deadline = Instant::now() + THREAD_EXIT_TIMEOUT;
+        let deadline = now() + THREAD_EXIT_TIMEOUT;
         let in_the_way = || {
             let node = self.lock();
             match node.active_test() {
@@ -520,7 +535,7 @@ impl Agent {
                 None => node.stuck_threads(Duration::ZERO) > 0,
             }
         };
-        while in_the_way() && Instant::now() < deadline {
+        while in_the_way() && now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -690,64 +705,26 @@ impl Agent {
             .plugin
             .as_ref()
             .map_or(Duration::ZERO, |plugin| plugin.limits.load_timeout);
-        let agent = self.clone();
-        let run = move || {
-            let prepared = shared_state.clone();
-            // Loading a plugin can take long. The engine sees to the test itself.
-            netanvil_core::priority::be_ordinary();
-            let (recorder, signals) = (std::rc::Rc::new(progress.recorder()), shared_state.clone());
-            let (windows, updates) = (recorder.clone(), shared_state.clone());
-            let draining = agent.clone();
-            let mut hooks = Hooks::new()
-                .on_window(move |window, measured| windows.on_window(window, measured))
-                .on_progress(move |update| {
-                    updates.update_from_progress(update);
-                    recorder.on_progress(update);
-                })
-                .on_drain(move || {
-                    if let Some(test) = draining.lock().unfinished(number) {
-                        test.phase = TestPhase::Draining;
-                    }
-                })
-                .commands(command_rx)
-                .pushed_signals(move || signals.pushed_signals())
-                .ready(ready_tx);
-            if let Some(permit) = permit {
-                hooks = hooks.send_permit(permit);
-            }
-            if let Some(gate) = gate_rx {
-                hooks = hooks.start_gate(gate);
-            }
-            // False if the test was abandoned while it was loading.
-            let begin_run = |ready: &PreparedTest| match agent.lock().unfinished(number) {
-                Some(test) => {
-                    prepared.set_target_changes(ready.target_changes());
-                    test.loading = false;
-                    test.thread = None;
-                    test.warnings = ready.warnings().to_vec();
-                    true
-                }
-                None => false,
-            };
-            let result = run_unless_abandoned(&agent.machine, config, load, hooks, begin_run);
-            let Some(result) = result else { return };
-            if let Ok(result) = &result {
-                shared_state.complete(result);
-            }
-            // Before anybody knows that they can try again.
-            drop(artifacts);
-            if !agent.record_outcome(number, result, &error_tx) {
-                return;
-            }
-            // Gone at once if the next test starts earlier.
-            std::thread::sleep(METRICS_LINGER);
-            shared_state.reset_metrics();
+        let connections = Connections {
+            commands: command_rx,
+            ready: ready_tx,
+            permit,
+            gate: gate_rx,
         };
-        let spawned = std::thread::Builder::new()
-            .name("netanvil-agent-test".into())
-            .spawn(run);
-        match spawned {
-            Ok(thread) => {
+        let node = NodeSide::new(
+            self.clone(),
+            number,
+            shared_state,
+            progress,
+            connections,
+            artifacts,
+            error_tx,
+        );
+        match self.runner.start(Job { config, load, node }) {
+            Ok(Started { thread: None }) => {}
+            Ok(Started {
+                thread: Some(thread),
+            }) => {
                 let mut node = self.lock();
                 let test = node.test.as_mut();
                 if let Some(test) = test.filter(|t| t.number == number && t.loading) {
@@ -773,7 +750,7 @@ impl Agent {
     }
 
     /// False if the test was ended while it was loading.
-    fn record_outcome(
+    pub fn record_outcome(
         &self,
         number: u64,
         result: netanvil_types::Result<TestResult>,
@@ -848,59 +825,12 @@ impl Drop for AbandonOnDrop<'_> {
     }
 }
 
-/// Prepare and run a test. `begin_run` is asked in between; `None` means that it said no.
-///
-/// A panic becomes an error: an agent has to survive whatever a configuration
-/// provokes and be ready for the next test.
-fn run_unless_abandoned(
-    machine: &Machine,
-    config: TestConfig,
-    load: PlannedLoad,
-    hooks: Hooks,
-    begin_run: impl FnOnce(&PreparedTest) -> bool,
-) -> Option<netanvil_types::Result<TestResult>> {
-    let run = || match netanvil_runner::prepare_on(machine, config, load) {
-        Err(e) => Some(Err(e)),
-        Ok(test) => begin_run(&test).then(|| test.run(hooks)),
-    };
-    // Unwind safety: the closure and its hooks share the node and the live
-    // metrics with the server. Both are behind mutexes that are only held to
-    // copy values in and out. Everything else is dropped by unwinding.
-    catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|panic| {
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("unknown reason");
-        Some(Err(NetAnvilError::Other(format!(
-            "the test panicked: {message}"
-        ))))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use netanvil_certs::testing;
     use netanvil_serve::{Kind, Port};
     use netanvil_types::RateConfig;
-
-    #[test]
-    fn a_panic_becomes_an_error() {
-        let config = TestConfig {
-            targets: vec!["http://127.0.0.1:9".into()],
-            ..Default::default()
-        };
-        let run = |begin_run: fn(&PreparedTest) -> bool| {
-            let hooks = Hooks::new();
-            let load = config.planned_load();
-            run_unless_abandoned(&Machine::this(), config.clone(), load, hooks, begin_run)
-        };
-        let error = run(|_| panic!("boom {}", 1)).unwrap().unwrap_err();
-        assert!(error.to_string().contains("boom 1"), "{error}");
-
-        assert!(run(|_| false).is_none());
-    }
 
     fn agent() -> Agent {
         let start_timeout = Duration::from_secs(1);

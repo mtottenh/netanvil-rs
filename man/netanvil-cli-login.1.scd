@@ -34,6 +34,11 @@ passphrase of the key, or for a touch if the key is in hardware, and for a PIN i
 _-O verify-required_. If an SSH agent has the key, the file with its public part is enough. This
 program never sees the key.
 
+Another key has to be added by the administrator first (*netanvil-cli users set*
+*--add-ssh-key*). Then name it once, and the next logins use it:
+
+	netanvil-cli login leader.example --ssh-key ~/.ssh/new_ed25519
+
 What the key signs is only good for this connection to this leader and for this certificate, and
 for nothing else, such as a login with *ssh*(1). A leader that is not what it claims to be can
 do nothing with it.

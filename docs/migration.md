@@ -27,7 +27,8 @@ metrics. Without certificates, none of them starts any more. A `test` without
 - *Tokens* of a program that was built from source in between are gone. Their options
   and variables are errors now, which say what to do.
 - *Whoever uses `leader-server`* logs in there with an SSH key, and gets a certificate for a
-  short time. The daemon does not start without a list of its users, so add them first:
+  short time. That needs `ssh-keygen` from OpenSSH 8.2 or newer on the machine of the user.
+  The daemon does not start without a list of its users, so add them first:
   `netanvil-cli users add NAME --as ROLE --ssh-key FILE.pub`. This shows the command with which
   they log in. An `operator` can do everything, a `submitter` is enough for a program that
   submits tests without a plugin, and a `viewer` for one that only looks at them. Programs
@@ -56,6 +57,26 @@ metrics. Without certificates, none of them starts any more. A `test` without
 
 Files that are in `~/.config/netanvil` or `/etc/netanvil` do not need the options
 `--tls-*` any more. If these are used, it has to be all three.
+
+A cluster with a `leader-server` gets there in these steps:
+
+1. Wait until its tests have ended, stop the daemon and the agents, and make a copy of the
+   directory for the results.
+2. Install the new program on all machines, also on those of the users.
+3. On the machine for the CA: `netanvil-cli certs init --cluster`, or with `--ca DIR` for a
+   CA of `scripts/gen-certs.sh`. This shows the commands for the next step.
+4. Get the certificates. On each machine: `certs request`. Where the CA is: `certs sign`.
+   On the machine again, as the user of the service: `certs install`. The daemon needs one as
+   a `leader` and one as a `server`. Agents need one if they had none.
+5. On the machine of the daemon, as its user: `netanvil-cli users add` for everybody who
+   uses it. This shows the command for each of them.
+6. Remove `--tls-ca`, `--tls-cert` and `--tls-key` from the service file of the daemon: they
+   name the certificate of before, which agents do not accept from a leader any more. Agents
+   that keep their files also keep these options.
+7. Start the agents, and then the daemon. `GET /agents` there shows what each agent still
+   needs, if anything.
+8. Let the users log in, and change what sends requests: `https`, the files of a login, and
+   the port for probes.
 
 **Threads run on other CPUs than before**, except on machines with one L3 cache,
 one NUMA domain and one kind of core with one thread each. CPUs used to be taken in

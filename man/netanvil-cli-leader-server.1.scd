@@ -351,6 +351,10 @@ the defaults of the options.
 |  _event_log_, _control_trace_, _health_sample_rate_
 :  *--event-log-dir*, *--control-trace*, *--health-sample-rate*
 
+_plugin_ is an object with the file of the plugin in Base64 as _source_ and its
+_plugin_type_, for example _"Lua"_. _docs/plugins.md_ in the source of the program has a
+complete test with one.
+
 _max_requests_ is the exact number of requests of all agents together. Only if an
 agent is lost there can be more, because the others replace what it did not
 report. The other limits for the whole test are checked whenever the agents have

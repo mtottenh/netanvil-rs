@@ -201,8 +201,9 @@ netanvil-cli users add ann --as operator --ssh-key ann.pub --results-dir results
 netanvil-cli leader-server --workers 10.0.0.2:9090,10.0.0.3:9090 --results-dir results
 ```
 
-`users add` shows the command for Ann, who runs it on her own machine. The fingerprint in it
-makes sure that this is the right server:
+`users add` shows the command for Ann, who runs it on her own machine. It needs `ssh-keygen`,
+which is a part of OpenSSH (8.2 or newer). The fingerprint makes sure that this is the right
+server:
 
 ```sh
 netanvil-cli login leader.example.com --name ann --ssh-key ~/.ssh/id_ed25519 \

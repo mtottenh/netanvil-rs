@@ -185,6 +185,11 @@ Ann has a new laptop, and the old one was stolen:
 
 	sudo -u netanvil netanvil-cli users set ann --add-ssh-key new.pub --remove-ssh-key SHA256:uNiVztksCsDhcc0u9e8BrFCd8E4OAJrLpI2Hm+Lk1ZM
 
+On the new one, she logs in as for the first time. Where she has logged in before, the new key
+is enough:
+
+	netanvil-cli login leader.example --ssh-key ~/.ssh/new_ed25519
+
 Bob has left:
 
 	sudo -u netanvil netanvil-cli users remove bob

@@ -38,7 +38,7 @@ use netanvil_core::engine::SETUP_TIMEOUT;
 use netanvil_distributed::client::MAX_ANSWER_BYTES;
 use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_TIMEOUT};
 use netanvil_distributed::{TestInfo, TestQueue, LOOK_AGAIN};
-use netanvil_login::{roles, Entrance, Issuer};
+use netanvil_login::{roles, Entrance, Issuer, Leader};
 use netanvil_proto::cluster::{
     lease_for, MAX_CA_NAME_BYTES, MAX_HEARTBEAT, MAX_LEADERS, MAX_WORD_BYTES,
 };
@@ -2213,6 +2213,24 @@ fn limits_of_logins() -> Vec<Place> {
                 format!("and {} seconds for all", Service::LOGIN_TIMEOUT.as_secs()),
                 format!("has {} seconds for each", Issuer::PATIENCE.as_secs()),
             ],
+        ),
+        (
+            architecture,
+            paragraph_with(architecture, "`login` opens"),
+            vec![
+                format!("one every {} ms ", Leader::PAUSE.as_millis()),
+                format!("for {} seconds at most", Leader::PATIENCE.as_secs()),
+            ],
+        ),
+        (
+            login,
+            paragraph(login, "If the leader does not answer"),
+            vec![format!("others for {} seconds", Leader::PATIENCE.as_secs())],
+        ),
+        (
+            daemon,
+            paragraph(daemon, "Strangers with thousands of addresses"),
+            vec![format!("itself for {} seconds", Leader::PATIENCE.as_secs())],
         ),
         (
             architecture,

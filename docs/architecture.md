@@ -1599,7 +1599,10 @@ hundred, do not hold up a client from another one. But with IPv6, where all addr
 same /64 count as one client, everybody with a /48 has 65,536 of them, and then each
 connection can come from a new one. If the service has no time for all, it serves as many as
 it can, and these at once. In the order in which they have come, all of them would give up
-before it is their turn. Whoever comes from a known address hardly notices any of this.
+before it is their turn. The others are closed when they have to make room, so a client
+gets on faster with another connection than by waiting for the first one. `login` opens
+one every 250 ms until one of them is through its handshake, for 10 seconds at most. Whoever
+comes from a known address hardly notices any of this.
 
 The service remembers 1024 addresses, for each certificate the last 32. If there are more,
 the one goes from which nobody has proven anything for the longest time, and a service that

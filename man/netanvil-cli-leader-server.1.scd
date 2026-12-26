@@ -188,9 +188,10 @@ If a proxy or a tunnel runs on this machine, everybody who comes through it has 
 address, for which the daemon has no limit. So let the proxy limit how many connections one
 address can have and open. Otherwise a single stranger can keep all others from logging in.
 
-Strangers with thousands of addresses can open so many connections that others wait, mostly
-those who come from an address for the first time. A firewall that only lets through the
-networks of your users prevents that.
+Strangers with thousands of addresses can open so many connections that the daemon closes those
+of others before it has answered, mostly of those who come from an address for the first time.
+They have to try again, as *netanvil-cli login* does by itself for 10 seconds. A firewall that
+only lets through the networks of your users prevents that.
 
 # AUDIT LOG
 

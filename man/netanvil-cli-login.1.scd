@@ -25,6 +25,9 @@ this is enough for the next certificate:
 
 	netanvil-cli login
 
+If the leader does not answer, or closes the connection because it has too many of them,
+*login* tries others for 10 seconds.
+
 Each login makes a new key for the certificate, which never leaves this machine.
 *netanvil-cli-watch*(1) finds both by itself. For other programs, *login* shows how to use
 them.

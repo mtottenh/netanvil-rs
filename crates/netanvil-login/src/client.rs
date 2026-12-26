@@ -1,6 +1,7 @@
 //! Logging in at a leader.
 
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
@@ -16,15 +17,13 @@ use rustls::pki_types::ServerName;
 use rustls::{AlertDescription, InvalidMessage};
 use serde::Serialize;
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::task::JoinSet;
+use tokio::time::{interval, timeout};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 use crate::messages::{Again, Next, Reply};
 use crate::{Prover, Start};
-
-/// How long it can take until there is a connection to a leader.
-const PATIENCE_FOR_CONNECTION: Duration = Duration::from_secs(10);
 
 /// How long its answer can take. It may have to ask somebody else, or to wait for its disk.
 const PATIENCE_FOR_ANSWER: Duration = Duration::from_secs(60);
@@ -60,6 +59,12 @@ pub struct Leader {
 }
 
 impl Leader {
+    /// How long it can take until there is a connection.
+    pub const PATIENCE: Duration = Duration::from_secs(10);
+    /// How long after a connection the next one is tried, if none is open by then. RFC 8305
+    /// recommends this for the addresses of a host.
+    pub const PAUSE: Duration = Duration::from_millis(250);
+
     pub fn new(host: Address, port: u16) -> Self {
         Self { host, port }
     }
@@ -157,15 +162,24 @@ impl Connection {
     async fn open(leader: &Leader, visitor: &Visitor) -> Result<Self, String> {
         let host = leader.host();
         let name = ServerName::try_from(host.clone()).map_err(|e| format!("{host}: {e}"))?;
-        let connect = async {
-            let stream = TcpStream::connect((host.as_str(), leader.port)).await?;
-            let connector = TlsConnector::from(visitor.config());
-            connector.connect(name, stream).await
+        let port = leader.port;
+        let connector = TlsConnector::from(visitor.config());
+        let connect = || {
+            let (host, name, connector) = (host.clone(), name.clone(), connector.clone());
+            async move {
+                let stream = TcpStream::connect((host.as_str(), port)).await?;
+                connector.connect(name, stream).await
+            }
         };
-        let stream = timeout(PATIENCE_FOR_CONNECTION, connect).await;
-        let stream = stream
-            .map_err(|_| format!("{leader} does not answer"))?
-            .map_err(|e| format!("{leader}: {}", meaning(&e)))?;
+        let stream = first_open(connect).await;
+        let stream = stream.map_err(|why| match why {
+            NotOpen::Silent => format!("{leader} does not answer"),
+            NotOpen::Closed(e) => format!(
+                "{leader} closes connections before they are open: {e}. It may have more of them \
+                 than it has time for"
+            ),
+            NotOpen::Failed(e) => format!("{leader}: {}", meaning(&e)),
+        })?;
         let tls = stream.get_ref().1;
         // Another service may not even look at what we have asked for.
         if tls.alpn_protocol() != Some(LOGIN_PROTOCOL) {
@@ -230,6 +244,57 @@ impl Connection {
     }
 }
 
+/// Why there is no connection.
+#[derive(Debug)]
+enum NotOpen {
+    /// Nobody has answered in time.
+    Silent,
+    /// The other side has closed some of them, and not answered on the others.
+    Closed(io::Error),
+    /// It would be the same with another one.
+    Failed(io::Error),
+}
+
+/// The first of several connections that is open. A leader to which more strangers connect
+/// than it has time for serves a new one at once or hardly ever, and closes some of the others
+/// after a while. So this tries another one after each pause, and leaves those before it open,
+/// as it can also be the way that is long.
+async fn first_open<T, F>(connect: impl Fn() -> F) -> Result<T, NotOpen>
+where
+    T: Send + 'static,
+    F: Future<Output = io::Result<T>> + Send + 'static,
+{
+    let mut closed = None;
+    let first = async {
+        let mut pause = interval(Leader::PAUSE);
+        let mut attempts = JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                Some(attempt) = attempts.join_next() => {
+                    match attempt.expect("an attempt does not panic") {
+                        Err(e) if is_closed(&e) => closed = Some(e),
+                        ended => return ended,
+                    }
+                }
+                _ = pause.tick() => {
+                    attempts.spawn(connect());
+                }
+            }
+        }
+    };
+    match timeout(Leader::PATIENCE, first).await {
+        Ok(ended) => ended.map_err(NotOpen::Failed),
+        Err(_) => Err(closed.map_or(NotOpen::Silent, NotOpen::Closed)),
+    }
+}
+
+/// Whether the other side has closed a connection without saying why.
+fn is_closed(error: &io::Error) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    [BrokenPipe, ConnectionReset, UnexpectedEof].contains(&error.kind())
+}
+
 /// What an error means for somebody who wants to log in.
 fn meaning(error: &io::Error) -> String {
     use rustls::Error::{AlertReceived, InvalidMessage as Invalid, Other};
@@ -276,7 +341,118 @@ pub fn about_clocks(certificate: &Details, now: SystemTime) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::io::ErrorKind;
+
+    use netanvil_certs::{Clock, Fingerprint, LeaderCa};
+    use tokio::net::TcpListener;
+    use tokio::time::{sleep, Instant};
+
     use super::*;
+
+    /// What becomes of a connection, and after how many milliseconds.
+    #[derive(Clone, Copy)]
+    enum Fate {
+        Open(u64),
+        Fails(u64, ErrorKind),
+        Silent,
+    }
+
+    /// Which connection was the first that was open, after how long, and when each of them has
+    /// begun.
+    async fn attempts(fate: impl Fn(usize) -> Fate) -> (Result<usize, String>, u128, Vec<u128>) {
+        let begun = Instant::now();
+        let begins = RefCell::new(Vec::new());
+        let connect = || {
+            let i = begins.borrow().len();
+            begins.borrow_mut().push(begun.elapsed().as_millis());
+            let (after, end) = match fate(i) {
+                Fate::Open(after) => (after, Ok(i)),
+                Fate::Fails(after, kind) => (after, Err(kind)),
+                Fate::Silent => (u64::MAX, Ok(i)),
+            };
+            async move {
+                sleep(Duration::from_millis(after)).await;
+                end.map_err(io::Error::from)
+            }
+        };
+        let first = first_open(connect).await;
+        let first = first.map_err(|why| format!("{why:?}"));
+        (first, begun.elapsed().as_millis(), begins.into_inner())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_connection_that_is_open_counts() {
+        use ErrorKind::{BrokenPipe, ConnectionRefused, ConnectionReset, UnexpectedEof};
+        use Fate::{Fails, Open, Silent};
+        type Expected<'a> = (Result<usize, &'a str>, u128, &'a [u128]);
+        let cases: [(&[Fate], Expected); 7] = [
+            (&[Open(0)], (Ok(0), 0, &[0])),
+            (&[Open(249)], (Ok(0), 249, &[0])),
+            // It is a long way to the leader.
+            (&[Open(600); 3], (Ok(0), 600, &[0, 250, 500])),
+            (&[Silent, Open(300), Open(10)], (Ok(2), 510, &[0, 250, 500])),
+            (
+                &[Fails(10, ConnectionReset), Open(5)],
+                (Ok(1), 255, &[0, 250]),
+            ),
+            (
+                &[
+                    Silent,
+                    Fails(0, BrokenPipe),
+                    Fails(300, UnexpectedEof),
+                    Open(1),
+                ],
+                (Ok(3), 751, &[0, 250, 500, 750]),
+            ),
+            // Nobody listens there.
+            (
+                &[Silent, Fails(20, ConnectionRefused)],
+                (Err("Failed(Kind(ConnectionRefused))"), 270, &[0, 250]),
+            ),
+        ];
+        for (fates, (first, after, begins)) in cases {
+            let expected = (first.map_err(String::from), after, begins.to_vec());
+            assert_eq!(attempts(|i| fates[i]).await, expected);
+        }
+        for (fate, error) in [
+            (Silent, "Silent"),
+            (Fails(1, UnexpectedEof), "Closed(Kind(UnexpectedEof))"),
+        ] {
+            let (first, after, begins) = attempts(|_| fate).await;
+            assert_eq!((first, after), (Err(error.into()), 10_000));
+            assert_eq!(begins, Vec::from_iter((0..=40).map(|i| i * 250)));
+        }
+    }
+
+    /// One accepts nobody, and another one hangs up on everybody.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_hears_that_it_gets_no_connection() {
+        let nobody = LeaderCa::Fingerprint(Fingerprint::of(b"a CA"));
+        let visitor = Visitor::new(nobody, Clock::system());
+        for (accepts, expected) in [
+            (false, "does not answer"),
+            (true, "closes connections before they are open: "),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let leader = Leader::parse(&addr, 0).unwrap();
+            let hang_up = async {
+                loop {
+                    match accepts {
+                        true => drop(listener.accept().await.unwrap()),
+                        false => std::future::pending().await,
+                    }
+                }
+            };
+            let opened = tokio::select! {
+                opened = Connection::open(&leader, &visitor) => opened,
+                never = hang_up => never,
+            };
+            let error = opened.map(|_| ()).unwrap_err();
+            assert!(error.starts_with(&format!("{addr} {expected}")), "{error}");
+        }
+    }
 
     #[test]
     fn a_leader_has_a_host_and_a_port() {

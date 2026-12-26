@@ -101,12 +101,15 @@ impl Audit {
     /// certificates he has. Beyond them, all refusals are the same, and so are all signals.
     pub const DIFFERENT: usize = 100;
 
-    /// So many characters of what a client has written are in a line. A real path is
+    /// So many bytes a text can have in a line that a client has written. A real path is
     /// shorter.
-    pub const LONGEST_TEXT: usize = 200;
+    pub const LONGEST_TEXT: usize = 100;
 
     /// The same for the reason of a refused login, which can repeat what the client has sent.
     pub const LONGEST_REASON: usize = 500;
+
+    /// So long is a line about a signal or a refusal at most, in bytes.
+    pub const LONGEST_LINE: usize = 810;
 
     /// From so many networks, refused logins are told apart within that time. Everybody
     /// can send one, so there have to be fewer lines than somebody could cause.
@@ -456,13 +459,26 @@ impl Asked {
             test: self.test.as_ref().or(test).map(|id| text(id)),
             signal: signal.map(|name| text(name)),
             status: Some(answer.status().as_u16()),
-            error: of_answer.get::<Refused>().map(|r| r.error.clone()),
+            error: of_answer
+                .get::<Refused>()
+                .map(|refused| shortened(&refused.error, Audit::LONGEST_REASON)),
         }
     }
 }
 
+/// No more of it than fits into so many bytes of a line.
 fn shortened(text: &str, longest: usize) -> String {
-    match text.char_indices().nth(longest) {
+    let mut bytes = 0;
+    let is_too_much = |(_, c): &(usize, char)| {
+        bytes += match c {
+            '"' | '\\' => 2,
+            ' '..='~' => 1,
+            // As `in_ascii` writes it.
+            _ => 6 * c.len_utf16(),
+        };
+        bytes > longest
+    };
+    match text.char_indices().find(is_too_much) {
         Some((end, _)) => format!("{}...", &text[..end]),
         None => text.into(),
     }
@@ -921,30 +937,40 @@ mod tests {
     }
 
     /// Whatever somebody who may only send signals sends, and with however many certificates.
-    /// The documentation says how much that is in a day.
+    /// The documentation says how much that is in a day, and is tested with these numbers.
     #[tokio::test(start_paused = true)]
     async fn nobody_can_fill_the_disk_with_what_changes_nothing() {
         let ca = Ca::new();
-        let mut written = Written::new();
-        let mark = "netanvil:signal:monitoring";
-        let of_one = [(); 4].map(|()| one_of(&ca, "1", mark, Permission::PushSignal));
+        let written = Written::new();
+        // All that he can choose is as long as possible, also in the form in which it is written.
+        let mark = format!("netanvil:signal:{}", "m".repeat(Name::MAX_LENGTH));
+        let of_one = [(); 4].map(|()| {
+            let mut asked = one_of(&ca, "1234567890abcdef", &mark, Permission::PushSignal);
+            asked.path = format!("/tests/{}/signal", "%C3%A4".repeat(1000));
+            asked.test = Some("\u{e4}".repeat(1000));
+            asked
+        });
+        let named = |n: usize| signal(format!("{n}{}", "\u{1f600}".repeat(1000)));
+        let why = of_one[0].client.refusal(Some(Permission::ControlOwnTests));
         let (minutes, mut n) = (30, 0);
         for _ in 0..minutes * 12 {
             for _ in 0..100 {
                 n += 1;
                 let one = &of_one[n % of_one.len()];
-                written.audit.record(one, &signal(format!("signal-{n}")));
+                written.audit.record(one, &named(n));
                 // What was there before, too.
-                written
-                    .audit
-                    .record(one, &signal(format!("signal-{}", n / 2)));
-                let about = About::Test(format!("t-{n}"));
-                let refused = (FORBIDDEN, axum::Extension(about)).into_response();
-                written.audit.record(one, &refused);
+                written.audit.record(one, &named(n / 2));
+                let mut refused = one_of(&ca, "1234567890abcdef", &mark, Permission::PushSignal);
+                refused.path = format!("/{n}{}", "x".repeat(1000));
+                refused.test = Some(format!("{n}{}", "\u{7f}".repeat(1000)));
+                let why = Refused::forbidden(why.clone());
+                written.audit.record(&refused, &why.into_response());
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
-        let lines = written.lines().len();
+        let path = written.dir.path().join("audit");
+        let text = std::fs::read_to_string(path).unwrap();
+        let (lines, longest) = (text.lines().count(), text.lines().map(str::len).max());
         let per_minute = lines as f64 / minutes as f64;
         // Each of those that are told apart has one, and so have both kinds of the others. All
         // of them have one more for the first time.
@@ -954,12 +980,9 @@ mod tests {
             per_minute <= most + first && per_minute > most / 2.0,
             "{per_minute}"
         );
-        let bytes = std::fs::metadata(written.dir.path().join("audit"))
-            .unwrap()
-            .len();
-        let line = bytes as f64 / lines as f64;
-        assert!(line < 400.0, "{line}");
-        assert!(most * 24.0 * 60.0 * line < 60e6);
+        let line = longest.unwrap() + "\n".len();
+        assert!(line <= Audit::LONGEST_LINE, "{line}");
+        assert!(line > Audit::LONGEST_LINE * 9 / 10, "{line}");
     }
 
     /// Each has a line, for which the disk has to be waited for.
@@ -1095,20 +1118,44 @@ mod tests {
     /// The path and the name come from the client.
     #[tokio::test]
     async fn a_line_is_never_long() {
+        let in_a_line = |text: &str| in_ascii(&json!(text).to_string()).len() - "\"\"".len();
+        let limit = Audit::LONGEST_TEXT;
+        for c in [
+            'x',
+            '~',
+            '"',
+            '\\',
+            '\n',
+            '\0',
+            '\u{7f}',
+            '\u{e4}',
+            '\u{1f600}',
+        ] {
+            let cut = shortened(&c.to_string().repeat(5000), limit);
+            let bytes = in_a_line(&cut) - "...".len();
+            assert!(cut.ends_with("...") && bytes <= limit, "{c:?}: {bytes}");
+            // One more would be too much. Some are shorter than they could be.
+            assert!(bytes > limit - 12 || c == '\n', "{c:?}: {bytes}");
+        }
+        let text = "x".repeat(limit);
+        assert_eq!(shortened(&text, limit), text);
+
         let ca = Ca::new();
         let mut asked = asked(&ca, "netanvil:signal:s", Permission::PushSignal);
-        asked.path = format!("/tests/{}/signal", "\u{e4}".repeat(5000));
+        asked.path = format!("/tests/{}/signal", "x".repeat(5000));
         asked.test = Some("t".repeat(5000));
         let about = axum::Extension(About::Signal("x".repeat(100_000)));
         let event = asked.event(&(about, "ok").into_response());
-        for text in [event.path, event.test, event.signal] {
+        let refused = asked.event(&Refused::forbidden("x".repeat(5000)).into_response());
+        for (text, limit) in [
+            (event.path, limit),
+            (event.test, limit),
+            (event.signal, limit),
+            (refused.error, Audit::LONGEST_REASON),
+        ] {
             let text = text.unwrap();
-            assert!(
-                text.ends_with("...") && text.chars().count() == 203,
-                "{text}"
-            );
+            assert!(text.ends_with("...") && text.len() == limit + 3, "{text}");
         }
-        assert_eq!(shortened(&"x".repeat(200), 200), "x".repeat(200));
 
         // Whoever logs in can have sent all of it.
         let mut written = Written::new();
@@ -1117,8 +1164,9 @@ mod tests {
         written.audit.record_refused_login(client, &refused, &why);
         let error = written.lines().remove(0)["error"].take();
         let error = error.as_str().unwrap();
+        let limit = Audit::LONGEST_REASON;
         assert!(
-            error.ends_with("...") && error.chars().count() == 503,
+            error.ends_with("...") && in_a_line(error) <= limit + 3,
             "{error}"
         );
     }

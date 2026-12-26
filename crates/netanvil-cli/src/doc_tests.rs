@@ -2011,6 +2011,12 @@ fn limits_of_records() -> Vec<Place> {
     };
     assert_eq!(Service::CHANGES_PERIOD, Audit::PAUSE);
     let (most, logins) = (Service::MAX_CHANGES, Service::MAX_LOGINS);
+    // For each of those that are told apart, and for the others of both kinds.
+    let a_day = |lines: usize| {
+        let bytes = lines * 24 * 60 * Audit::LONGEST_LINE;
+        format!("{} MB", bytes.div_ceil(10_000_000) * 10)
+    };
+    let of_signals = a_day(Audit::DIFFERENT + 2);
     let at_most_one = format!("at most one line per {pause}");
     let different = format!("{} different ones", Audit::DIFFERENT);
     let (changes, signals) = (TestInfo::KEPT_CHANGES, TestInfo::KEPT_SIGNALS);
@@ -2031,6 +2037,31 @@ fn limits_of_records() -> Vec<Place> {
         ),
         (
             architecture,
+            paragraph(architecture, "Logins have the same limit"),
+            vec![format!("a line has {} bytes", Audit::LONGEST_LINE)],
+        ),
+        (
+            architecture,
+            row(architecture, "| Signals and refusals |"),
+            vec![format!("| {of_signals} |")],
+        ),
+        (
+            architecture,
+            row(architecture, "| Changes other than signals |"),
+            vec![format!("| {} |", a_day(most))],
+        ),
+        (
+            architecture,
+            row(architecture, "| Logins |"),
+            vec![format!("| {} |", a_day(logins))],
+        ),
+        (
+            daemon,
+            paragraph(daemon, "Refusals and signals can come in any number."),
+            vec![format!("at most {of_signals} a day")],
+        ),
+        (
+            architecture,
             row(architecture, "| Changes of one person |"),
             vec![
                 format!("| {most} within a {pause}"),
@@ -2045,12 +2076,12 @@ fn limits_of_records() -> Vec<Place> {
         (
             architecture,
             row(architecture, "`method`, `path`"),
-            vec![format!("cut after {} characters", Audit::LONGEST_TEXT)],
+            vec![format!("cut after {} bytes", Audit::LONGEST_TEXT)],
         ),
         (
             architecture,
             paragraph(architecture, "A refused login has the reason"),
-            vec![format!("cut after {} characters", Audit::LONGEST_REASON)],
+            vec![format!("cut after {} bytes", Audit::LONGEST_REASON)],
         ),
         (
             architecture,

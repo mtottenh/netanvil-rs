@@ -1254,7 +1254,7 @@ and does not start without it.
 | `serial` | The serial number of the certificate, as in `certs list` |
 | `user` | At a leader daemon, the ID in the list of users, as in `users list` |
 | `permission` | What was needed, such as `submit_plugin`. For a path that does not exist, `null` |
-| `method`, `path` | The request. What a client has written is cut after 200 characters |
+| `method`, `path` | The request. What a client has written is cut after 100 bytes, as they are in the line |
 | `test`, `signal` | The ID of the test, however the path is written, and the name of the signal that it is about, or `null` |
 | `status`, `error` | The answer, and what was wrong if it is not a success |
 | `proof` | For a login: with what somebody has proven who they are, for example `ssh-key` and the fingerprint of the key |
@@ -1287,19 +1287,19 @@ it gets a line each time.
 
 Logins have the same limit: one person can log in 600 times within a minute, and then gets 503
 until there is room again. So there is an upper limit for what one person can add to the file,
-and to the log of the daemon, which has the same lines. It is per day, with lines of 400 bytes,
-which is more than usual:
+and to the log of the daemon, which has the same lines. It is per day, with paths, IDs and
+names that are as long as possible. Then a line has 810 bytes, and usually less than half of
+that:
 
 | Lines | At most |
 |---|---|
-| Signals and refusals | 60 MB |
-| Changes other than signals | 350 MB |
-| Requests that end a test, or the hold of its rate | 400 MB |
-| Logins | 350 MB |
+| Signals and refusals | 120 MB |
+| Changes other than signals | 700 MB |
+| Requests that end a test, or the hold of its rate | 700 MB |
+| Logins | 700 MB |
 
 Somebody whose program may only send signals, and who has no SSH key for a login, cannot add
-more than the first of these. With paths and names that are as long as possible, a line can
-have about 3 KB.
+more than the first of these.
 
 To rotate the file of `--audit-log`, move it away. It is opened again for each line, so the
 daemon needs no signal: the next line begins a new file, which only its user can read. The
@@ -1308,7 +1308,7 @@ with `copytruncate` of logrotate, works as well, but lines that are written betw
 are lost.
 
 A refused login has the reason, of which the client is only told that it was refused. It can
-repeat what the client has sent, so it is cut after 500 characters. As everybody can send one,
+repeat what the client has sent, so it is cut after 500 bytes. As everybody can send one,
 all of them from one network count as the same, whatever they say.
 
 A client whose certificate has ended, comes from another CA or is not there at all gets

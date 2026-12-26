@@ -1945,7 +1945,7 @@ use:
 
 | Crate (`netanvil-`) | All its libraries |
 |---|---|
-| `types` | `base64`, `bytes`, `hdrhistogram`, `http`, `serde`, `serde_json`, `thiserror`, `url`, `utoipa` |
+| `types` | `base64`, `bytes`, `hdrhistogram`, `http`, `serde`, `serde_json`, `serde_path_to_error`, `thiserror`, `url`, `utoipa` |
 | `topology` | `libc`, `tempfile`, `thiserror` |
 
 A test (`crates/netanvil-cli/tests/crates.rs`) reads the list and the tables and

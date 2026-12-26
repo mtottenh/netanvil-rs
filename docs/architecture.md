@@ -731,7 +731,21 @@ There are two kinds of constraints:
 The error, timeout and drop fractions are judged by an exact binomial test on as
 many recent windows as it takes to be conclusive (`evidence.rs`). At a few
 requests per second a single failure is above any useful limit, and cutting the
-rate for it would make the next one look worse still.
+rate for it would make the next one look worse still. After five minutes, the fraction
+is taken as it is, conclusive or not. So with less than one request every three
+seconds, a single timeout is a violation of a limit of 1% in the end.
+
+Timeouts are a fraction of the requests that did not fail inside the client, as the
+errors are that count against the server (`Counts::requests_without_client_errors`).
+With few connections, most requests give up waiting for one if the rate is too high.
+As a fraction of all, the timeouts of the others would become fewer the higher the
+rate is.
+
+If the others are answered in time, there are no timeouts, however many give up. A
+limit on errors keeps the rate where few do. A file can leave it out. Then the rate
+stops growing when more than half of the requests that were due fail inside the
+client, because so few of them do not show that the target can take more. That is
+still up to twice what the connections allow.
 
 If too many requests got no answer, the latency is not known, only that it is
 longer than some time, and a setpoint has no error to work with. It takes the
@@ -1813,9 +1827,19 @@ rate of those that it did send. A share that is too small to schedule is a rate 
 An agent that starts everything still starts fewer requests than were due in every
 second window, by chance or because its report was made a little earlier. So an agent
 only counts as too weak if it started less than 95% of what was due and chance does not
-explain this. One window can be enough at a high rate; at a low one, the last windows
-are judged together. Around a change of the rate, only what was due in any case counts.
-The limit goes away once the share is below it. Until then it rises with every report,
+explain this, nor that the counts in a report are up to 0.1 s old. One window can be
+enough at a high rate; at a low one, or if little is missing, the last windows are
+judged together. Around a change of the rate, only what was due in any case counts. So
+an agent that is too weak only for bursts of up to two control intervals, 6 s by
+default, is not noticed: each window then also counts as one of the lower rate.
+
+If all agents are limited, each gets its limit, and what is left is divided in proportion
+to the limits, so that none is much further behind than the others. For that, no agent
+counts as weaker than a quarter of what it would get by its workers. So one that has
+stalled gets something to do, and shows when it is well again: the rate that it has just
+kept up with is the least that it can do.
+
+A limit goes away once the share is below it. Until then it rises with every report,
 by 10% if the agent is not saturated any more, and by 2% if it still says so but
 starts everything, for example because it is always a little late. So an agent that was
 busy with something else for a few seconds has its share back after some minutes, and

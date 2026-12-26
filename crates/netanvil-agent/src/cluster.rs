@@ -39,7 +39,7 @@ struct Refused(RefusalCode, String);
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
         let Self(code, error) = self;
-        let error = serve::shortened(error);
+        let error = serve::shortened_to(MAX_AGENT_ERROR_BYTES, error);
         tracing::warn!(?code, "refusing a command: {error}");
         let status = match code {
             RefusalCode::Invalid | RefusalCode::Other => StatusCode::BAD_REQUEST,

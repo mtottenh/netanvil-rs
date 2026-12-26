@@ -11,9 +11,9 @@ use axum::body::Bytes;
 use netanvil_proto::cluster::{
     NodeDescription, PrepareAnswer, PrepareRequest, RateRequest, Refusal, RefusalCode,
     ReportRequest, RevocationList, RevocationLists, RevokedAnswer, RevokedRequest, StartRequest,
-    StopRequest, TestOutcome, TestRef, TestReport, TestRequest,
+    StopRequest, TestOutcome, TestRef, TestReport, TestRequest, MAX_AGENT_ERROR_BYTES,
 };
-use netanvil_serve::{timestamp, ClientTls, Kind, Mark, Name, MAX_BODY_BYTES};
+use netanvil_serve::{shortened_to, timestamp, ClientTls, Kind, Mark, Name, MAX_BODY_BYTES};
 use netanvil_types::text::printable;
 use netanvil_types::PlannedLoad;
 use reqwest::header::CONTENT_TYPE;
@@ -37,11 +37,16 @@ const MAX_CONNECTIONS: usize = 5;
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
     /// It is unknown whether the agent carried the request out.
-    #[error("{}", printable(.0))]
+    #[error("{}", brief(.0))]
     NoAnswer(String),
     /// The agent did not carry the request out.
-    #[error("{}", printable(message))]
+    #[error("{}", brief(message))]
     Refused { code: RefusalCode, message: String },
+}
+
+/// What an agent says about an error, for logs and for what is stored about a test.
+pub(crate) fn brief(words: &str) -> String {
+    shortened_to(MAX_AGENT_ERROR_BYTES, printable(words).into_owned())
 }
 
 /// The certificate that an agent has shown.

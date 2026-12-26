@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime};
 use axum::http::StatusCode;
 use netanvil_proto::cluster::{LastUse, TestRef};
 use netanvil_serve::{
-    timestamp, Caller, ClientTls, JsonSize, Permission, Refused, Who, MAX_BODY_BYTES, MAX_VALUES,
+    shortened, timestamp, Caller, ClientTls, JsonSize, Permission, Refused, Who, MAX_BODY_BYTES,
+    MAX_VALUES,
 };
 use netanvil_types::{
     ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
@@ -1074,6 +1075,8 @@ impl QueueInner {
         result: Option<StoredTestResult>,
         error: Option<String>,
     ) -> Option<ToStore> {
+        // It has those of all agents, and is in the list of all tests.
+        let error = error.map(shortened);
         let info = &mut entry.info;
         match (&error, &result) {
             (Some(error), _) => tracing::error!(test_id = %info.id, %status, "test ended: {error}"),
@@ -1778,6 +1781,29 @@ mod tests {
             queue.list().into_iter().map(|t| t.id).collect::<Vec<_>>(),
             ids
         );
+    }
+
+    /// They have waited for longer.
+    #[test]
+    fn tests_from_before_the_leader_was_started_run_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let olga = operator("olga");
+        let queue = waiting(dir.path(), &olga, 2);
+        let new = queue.enqueue(config(), &olga).unwrap();
+        let ids: Vec<_> = queue.list().into_iter().map(|t| t.id.0).collect();
+        assert_eq!(ids, ["t-1", "t-2", &new.0]);
+        assert_eq!(queue.lock().pending.first().unwrap().info.id.0, "t-1");
+    }
+
+    /// It is in the list of all tests.
+    #[test]
+    fn the_error_of_a_test_with_many_agents_has_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let id = queue.enqueue(config(), &operator("olga")).unwrap();
+        queue.fail_first(&id, "x".repeat(1 << 20));
+        let error = queue.get_info(&id).unwrap().error.unwrap();
+        assert_eq!(error.len(), netanvil_serve::MAX_ERROR_BYTES);
     }
 
     /// Everybody who asks for the state of a test and whoever runs one would wait as well.

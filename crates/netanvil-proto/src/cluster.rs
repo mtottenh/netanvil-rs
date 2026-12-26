@@ -35,6 +35,11 @@ const MIN_LEASE: Duration = Duration::from_secs(5);
 /// The longest time between two requests to an agent.
 pub const MAX_HEARTBEAT: Duration = Duration::from_secs(3);
 
+/// The longest error of an agent that is kept, here and at the leader. It can repeat any part
+/// of the test, and an agent that somebody has taken over can say anything. The last test of
+/// an agent keeps its error, and a leader keeps the errors of all agents for each test.
+pub const MAX_AGENT_ERROR_BYTES: usize = 4096;
+
 /// How often the leader asks its agents for reports: once per control interval,
 /// or several times if that is long.
 pub fn heartbeats_per_interval(control_interval: Duration) -> u32 {

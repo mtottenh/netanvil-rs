@@ -13,9 +13,11 @@ use std::time::{Duration, Instant, SystemTime};
 use axum::http::StatusCode;
 use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
-use netanvil_proto::cluster::{random_id, LastUse, TestPhase, TestRef, MAX_LEADERS};
+use netanvil_proto::cluster::{
+    random_id, LastUse, TestPhase, TestRef, MAX_AGENT_ERROR_BYTES, MAX_LEADERS,
+};
 use netanvil_runner::{Hooks, Machine, PreparedTest};
-use netanvil_serve::{Caller, Refused, ServerTls, Service, Who};
+use netanvil_serve::{shortened_to, Caller, Refused, ServerTls, Service, Who};
 use netanvil_types::{
     NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, PluginLimits, SubmissionPolicy,
     TestConfig,
@@ -797,7 +799,7 @@ impl Agent {
                 total_errors = r.total_errors,
                 "test completed"
             ),
-            Err(e) => tracing::error!("test failed: {e}"),
+            Err(e) => tracing::error!("test failed: {}", why_failed(e)),
         }
         let (mut outcome, error) = match result {
             Ok(result) => (
@@ -816,7 +818,7 @@ impl Agent {
             Err(e) => (
                 Outcome {
                     result: None,
-                    error: Some(e.to_string()),
+                    error: Some(why_failed(&e)),
                     invalid: matches!(e, NetAnvilError::Config(_)),
                 },
                 Some(e),
@@ -843,6 +845,11 @@ impl Agent {
         }
         current
     }
+}
+
+/// For the log, and for whoever asks for the result.
+fn why_failed(error: &NetAnvilError) -> String {
+    shortened_to(MAX_AGENT_ERROR_BYTES, error.to_string())
 }
 
 /// Abandons a test that was started by hand when its client goes away.
@@ -1047,6 +1054,24 @@ pub(crate) mod tests {
         test.stop_now();
         drop(node);
         await_end(&agent);
+    }
+
+    /// The leader asks for it with every report, and it is kept until the next test.
+    #[test]
+    fn an_error_that_repeats_a_long_target_is_shortened() {
+        let agent = agent();
+        let config = TestConfig {
+            targets: vec![format!("tcp://{}:1", "a".repeat(1 << 20))],
+            ..Default::default()
+        };
+        let load = config.planned_load();
+        assert!(agent.launch(config, load, None, &by_somebody()).is_ok());
+        await_end(&agent);
+        let node = agent.lock();
+        let outcome = node.test.as_ref().unwrap().outcome.as_ref().unwrap();
+        let error = outcome.error.as_ref().unwrap();
+        assert_eq!(error.len(), MAX_AGENT_ERROR_BYTES, "{error:.200}");
+        assert!(outcome.invalid);
     }
 
     #[test]

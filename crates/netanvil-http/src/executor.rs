@@ -18,8 +18,8 @@ use netanvil_net::ReusePolicy;
 use netanvil_types::config::HttpVersion;
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ConnectionPolicy, ExecutionError, ExecutionResult, HttpRequestSpec, RequestContext,
-    RequestExecutor,
+    ConnectionPolicy, ConnectionUse, ExecutionError, ExecutionResult, HttpRequestSpec,
+    RequestContext, RequestExecutor,
 };
 
 use crate::config::{CaptureHeaders, HttpConfig};
@@ -27,7 +27,7 @@ use crate::connect::{Connector, Endpoint, TlsSetup};
 use crate::deadline::Deadlines;
 use crate::error;
 use crate::observed::ObserveConfig;
-use crate::pool::{Checkout, Conn, HttpRequest, Origin, Retry, SendFailure};
+use crate::pool::{Checkout, Conn, HttpRequest, InAll, Origin, Retry, SendFailure};
 use crate::progress::Progress;
 use crate::tasks::Tasks;
 
@@ -63,6 +63,8 @@ pub struct HttpExecutor {
     connector: Connector,
     reuse: Rc<ReusePolicy>,
     origins: RefCell<HashMap<OriginKey, Rc<Origin>>>,
+    /// The counters of all origins.
+    in_all: Rc<InAll>,
     urls: RefCell<HashMap<String, Rc<Target>>>,
     deadlines: Rc<Deadlines>,
     tasks: Rc<Tasks>,
@@ -117,6 +119,7 @@ impl HttpExecutor {
     ) -> Self {
         let tasks = Rc::<Tasks>::default();
         Self {
+            in_all: Rc::default(),
             connector: Connector::new(config.clone(), tls, observe, tasks.clone()),
             deadlines: Deadlines::new(config.request_timeout),
             reuse: Rc::new(ReusePolicy::new(config.connection_policy.clone())),
@@ -142,7 +145,8 @@ impl HttpExecutor {
     }
 
     fn parse(&self, url: &str) -> Result<Target, ExecutionError> {
-        let invalid = |why: String| error::invalid_request(format!("URL '{url}': {why}"));
+        // Not the URL itself, which can contain a token.
+        let invalid = |why: String| error::invalid_request(format!("invalid URL: {why}"));
         let absolute = match url.parse::<Uri>() {
             // `Uri` lets other characters pass, but they must be encoded.
             Ok(uri) if url.is_ascii() => uri,
@@ -207,6 +211,7 @@ impl HttpExecutor {
                 self.reuse.clone(),
                 is_h2,
                 self.tasks.clone(),
+                self.in_all.clone(),
             )
         });
         let path = match absolute.path_and_query().map_or("", |path| path.as_str()) {
@@ -414,6 +419,17 @@ impl RequestExecutor for HttpExecutor {
         progress.into_result(context, error)
     }
 
+    fn connection_use(&self) -> Option<ConnectionUse> {
+        Some(ConnectionUse {
+            open: self.in_all.open.get() as u64,
+            waiting: self.in_all.waiting.get() as u64,
+            // There is only one limit.
+            at_file_limit: false,
+            // hyper lets requests wait for one, and does not say how many.
+            has_streams: self.origins.borrow().values().any(|o| o.is_h2()),
+        })
+    }
+
     fn update_targets(&self, targets: &Targets) {
         let current = targets.names().iter().filter_map(|t| self.target(t).ok());
         let current: HashSet<_> = current.map(|t| Rc::as_ptr(&t.origin)).collect();
@@ -502,7 +518,7 @@ fn address(request: &mut HttpRequest, target: &Target, is_h2: bool) -> Result<()
 fn with_authority(uri: &Uri, host: &HeaderValue) -> Result<Uri, ExecutionError> {
     let mut parts = uri.clone().into_parts();
     let authority = Authority::try_from(host.as_bytes())
-        .map_err(|e| error::invalid_request(format!("Host header {host:?}: {e}")))?;
+        .map_err(|e| error::invalid_request(format!("Host header: {e}")))?;
     parts.authority = Some(authority);
     Uri::from_parts(parts).map_err(|e| error::invalid_request(e.to_string()))
 }

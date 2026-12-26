@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use common::*;
 use netanvil_certs::{utc, Address, Ca, Lifetime, Request, Scope};
-use netanvil_serve::{Kind, Mark, Usage};
+use netanvil_serve::{timestamp, Kind, Mark, Usage};
 use rcgen::{
     Attribute, CertificateParams, CustomExtension, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, SanType,
@@ -266,7 +266,7 @@ fn nothing_is_valid_for_longer_than_its_ca() {
         (never, "check the clock"),
     ] {
         let error = sign(wrong).err().unwrap().to_string();
-        let expected = format!("here it is {}: ", utc(wrong));
+        let expected = format!("here it is {}: ", timestamp(wrong));
         assert!(error.contains(&expected), "{error}");
         assert!(error.contains(remedy), "{error}");
     }

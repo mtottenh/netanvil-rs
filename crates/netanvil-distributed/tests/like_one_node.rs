@@ -155,7 +155,10 @@ fn on_a_cluster(config: TestConfig, load: Load, push: bool) -> Seen {
             if push {
                 let _ = queue.send_signal(&id, "load".into(), load.now(), &program);
             }
-            rates.push((progress.elapsed, progress.target_rps));
+            rates.push((
+                Duration::from_secs_f64(progress.elapsed_secs),
+                progress.target_rps,
+            ));
         }
         std::thread::sleep(Duration::from_millis(100));
     };
@@ -166,8 +169,8 @@ fn on_a_cluster(config: TestConfig, load: Load, push: bool) -> Seen {
     rates.retain(|(_, rate)| *rate > 0.0);
     Seen {
         rates,
-        requests: result.total_requests,
-        duration: Duration::from_secs_f64(result.duration_secs),
+        requests: result.figures.totals.total_requests,
+        duration: Duration::from_secs_f64(result.figures.duration_secs.unwrap()),
     }
 }
 

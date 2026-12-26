@@ -15,7 +15,7 @@ Runs a load test from the local machine. Workers are spawned across I/O cores,
 share nothing, and generate traffic against the target URL(s). Metrics are
 collected via HDR histograms and emitted to stdout (text or JSON) at the end of
 the test. Live metrics and mid-test rate changes can be exposed over an HTTP
-control API (*--api-port*).
+control API (*--api-port*). To look at a test while it runs, use *--dashboard*.
 
 For distributed tests across multiple nodes, see *netanvil-cli-leader*(1).
 
@@ -182,7 +182,7 @@ The following rate-mode flags are documented in full in
 	is met. Those of the last kind do not matter for that.
 
 	The verdict lists how many there were of each kind. The _Error rate_ of
-	the report above it, _error_rate_ in JSON, is only about requests with an
+	the report above it, _error_ratio_ in JSON, is only about requests with an
 	outcome.
 
 	A test that keeps *--max-in-flight* requests waiting on purpose, at a rate
@@ -243,6 +243,13 @@ protocol than that of the target, unless it is given with its default value.
 *--output* _FORMAT_
 	_text_, for people, or _json_. Default: _text_. Both go to stdout. See
 	*netanvil-cli*(1).
+
+*--dashboard*
+	Show the test on the whole terminal while it runs: whether the load is the one
+	that was asked for, which side has the trouble if it is not, down to the thread,
+	and the log. Keys can change the rate and stop the test. The usual output comes
+	afterwards. Without a terminal, there is only that one. See
+	*netanvil-dashboard*(7).
 
 *--api-port* _PORT_
 	Enable the HTTP control API on this port, on all interfaces. Allows
@@ -307,7 +314,9 @@ With *--api-port*, the test answers to:
 
 - *GET /status* -- the state of the test and its most important numbers. The state is
   _running_, or _draining_ while the test waits for its last requests.
-- *GET /metrics* -- all numbers as JSON, as of the latest control interval.
+- *GET /metrics* -- all numbers as JSON, with the names that they have in the result.
+  _window_ has those of the latest control interval. The messages in _first_errors_
+  are _[hidden]_ for those who may not change the test.
 - *GET /metrics/prometheus* -- the same for Prometheus.
 - *PUT /hold* -- hold the rate, for example _{"rps": 500}_. 0 pauses the load.
   *PUT /rate* is an older name.
@@ -324,7 +333,8 @@ With *--api-port*, the test answers to:
 
 A request that is refused is answered with _{"ok": false, "error": "..."}_. The status
 is 400 if the body is wrong, 403 if the certificate is not for this, and 409 if the test
-has not started yet or sends no more requests.
+has not started yet or sends no more requests. It is 413 if the body is larger than 64 KiB,
+or than 64 MiB with new targets.
 
 # SIGNALS
 
@@ -354,6 +364,10 @@ Redis commands with a password:
 Simple HTTP test at 1000 RPS for 30 seconds:
 
 	netanvil-cli test --url http://target:8080/ --rps 1000 --duration 30s
+
+The same, with a view of what happens:
+
+	netanvil-cli test --url http://target:8080/ --rps 1000 --duration 30s --dashboard
 
 Poisson arrivals against two targets, keepalive disabled:
 
@@ -389,5 +403,5 @@ interval.
 
 # SEE ALSO
 
-*netanvil-cli*(1), *netanvil-cli-leader*(1), *netanvil-rate-control*(7),
-*netanvil-protocols*(7), *netanvil-test-server*(1)
+*netanvil-cli*(1), *netanvil-cli-leader*(1), *netanvil-dashboard*(7),
+*netanvil-rate-control*(7), *netanvil-protocols*(7), *netanvil-test-server*(1)

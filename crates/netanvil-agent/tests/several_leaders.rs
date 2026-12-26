@@ -114,8 +114,12 @@ impl Leader {
     }
 
     fn report(&self, id: &str, heard_ms: u64) -> Result<TestReport, String> {
-        let test = test(id);
-        self.send("/cluster/report", &ReportRequest { test, heard_ms })
+        let request = ReportRequest {
+            test: test(id),
+            heard_ms,
+            details: None,
+        };
+        self.send("/cluster/report", &request)
     }
 
     fn start(&self, id: &str) {
@@ -131,6 +135,7 @@ impl Leader {
         let request = ReportRequest {
             test: test(id),
             heard_ms: 0,
+            details: None,
         };
         self.send::<Value>("/cluster/stop", &request).unwrap();
         until("the agent is free", || self.is_free());
@@ -342,6 +347,8 @@ fn a_revoked_leader_cannot_even_end_a_command() {
     let revoked = [caller.who().serial.clone()];
     machine.dir().revoke(&ca, &revoked, machine.now()).unwrap();
     let list = fs::read_to_string(machine.dir().revoked()).unwrap();
+    // A real one can be as long, unlike other commands.
+    let list = format!("{list}{}", "\n".repeat(100_000));
     other.revoked(&list).unwrap();
     for (mut stream, body) in begun {
         let answer = testing::ask(&mut stream, &body);
@@ -406,6 +413,7 @@ fn no_test_outlasts_the_certificate_of_its_leader() {
             let stop = ReportRequest {
                 test: test("t"),
                 heard_ms: 0,
+                details: None,
             };
             thief.send::<Value>("/cluster/stop", &stop).unwrap();
             assert!(!other.is_free());

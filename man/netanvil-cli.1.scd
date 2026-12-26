@@ -17,13 +17,13 @@ rate control (static, step, adaptive constraint arbitration), plugin
 runtimes (Lua, Rhai, WASM, JavaScript), and distributed execution across multiple
 agent nodes.
 
-Four operational modes are exposed as subcommands:
+These subcommands run tests:
 
 - *test* runs a single-node load test from the local machine.
 - *agent* runs the node as a remotely controllable worker for a distributed test.
 - *leader* drives a one-shot distributed test across a fleet of agents.
 - *leader-server* runs a persistent leader daemon with an HTTP API and result
-  queue, suitable for deployment as a systemd service.
+  queue, suitable for deployment as a systemd service. *watch* shows its tests.
 
 # COMMANDS
 
@@ -41,9 +41,21 @@ Four operational modes are exposed as subcommands:
 	Run a persistent HTTP-API-driven leader daemon.
 	See *netanvil-cli-leader-server*(1).
 
+*watch*
+	Show a test of a leader daemon on the whole terminal, from any machine.
+	See *netanvil-cli-watch*(1).
+
 *certs*
-	Make the certificates that agents, leaders, APIs and all their clients need.
+	Make the certificates that agents, leaders, APIs and their clients need.
 	See *netanvil-cli-certs*(1).
+
+*users*
+	Say who can log in at a leader daemon, and what for.
+	See *netanvil-cli-users*(1).
+
+*login*, *logout*
+	Get a certificate for the API of a leader daemon, or delete it.
+	See *netanvil-cli-login*(1).
 
 # GLOBAL OPTIONS
 
@@ -70,16 +82,33 @@ Four operational modes are exposed as subcommands:
 # RESULTS
 
 *test* and *leader* write the result to stdout, and everything else, such as the
-log and the progress, to stderr. With *--output json*, stdout has exactly one JSON
-document, also if the arguments are wrong or the test cannot run. In addition to
-the measurements it has:
+log and the progress, to stderr. If the terminal takes nothing for a while, as after
+Ctrl-S, the test goes on, and what was said meanwhile is written later. With *--output
+json*, stdout has exactly one JSON document, also if the arguments are wrong or the test
+cannot run. Both commands
+write the same fields, and _null_ for what is not known. A name says the unit: _\_ms_,
+_\_secs_, _\_rps_, _\_mbps_, and _\_ratio_ from 0 to 1. In addition to the
+measurements there are:
+
+*format_version*
+	2. It goes up when a field is renamed or removed.
+
+*first_errors*
+	The first message of each kind of error, at most 200 characters long. The report has
+	them after _first_, and the log has each of them once. Of a plugin, a message
+	can be about anything that the plugin has access to.
+
+*agents*
+	With *leader*, the same measurements for each agent. If one was lost, the
+	totals of the test only have what is known of it, and its own
+	_abandoned_requests_, _unanswered_ and _stuck_threads_ are _null_.
 
 *verdict*
 	Whether the test was completed and has _passed_, and the _criteria_ with
 	the measured _actual_ values. If there is none, _reason_ says why.
 	_failures_ has the number of requests that count as failed, by what became
-	of them, and _notes_ explain those that were never sent. Missing if there
-	is no result.
+	of them, and _notes_ explain those that were never sent, and say if
+	somebody held the rate. Missing if there is no result.
 
 *error*
 	Why the test could not be started, or why the result is not complete.
@@ -87,7 +116,7 @@ the measurements it has:
 
 *warnings*
 	Limits of the machine that may have influenced the test, see *LIMITS OF THE
-	MACHINE*. With *leader*, each of the _nodes_ has those of its machine.
+	MACHINE*. With *leader*, each of the _agents_ has those of its machine.
 	Missing if there are none.
 
 Both commands stop the load, wait for the requests in flight and write the result when
@@ -96,7 +125,8 @@ requests any longer, but still write the result. The third time, or if they have
 ended 2 seconds after the second one, they end at once with only an _error_, and so
 they do if the test has not started yet. A signal while they write the result ends
 them without another word. Signals within 0.2 seconds of the first one count as the
-same one.
+same one. In the view of *--dashboard*, the key Ctrl-C does the same, see
+*netanvil-dashboard*(7).
 
 A signal that is ignored when a command starts stays ignored: SIGHUP with *nohup*, or Ctrl-C
 for a command that a script has started in the background.
@@ -251,7 +281,8 @@ Distributed test across three agents:
 # SEE ALSO
 
 *netanvil-cli-test*(1), *netanvil-cli-agent*(1), *netanvil-cli-leader*(1),
-*netanvil-cli-leader-server*(1), *netanvil-cli-certs*(1),
+*netanvil-cli-leader-server*(1), *netanvil-cli-watch*(1), *netanvil-cli-certs*(1),
+*netanvil-cli-users*(1), *netanvil-cli-login*(1), *netanvil-dashboard*(7),
 *netanvil-rate-control*(7), *netanvil-protocols*(7), *netanvil-test-server*(1)
 
 Project: https://github.com/mtottenh/netanvil-rs

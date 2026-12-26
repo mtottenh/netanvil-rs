@@ -17,7 +17,7 @@ use netanvil_net::{
 use netanvil_types::dns_spec::DnsRequestSpec;
 use netanvil_types::request::{ClientError, ExecutionError, ExecutionResult, RequestContext};
 use netanvil_types::target::Targets;
-use netanvil_types::{Protocol, RequestExecutor, UdpProtocolConfig};
+use netanvil_types::{ConnectionUse, Protocol, RequestExecutor, UdpProtocolConfig};
 
 use crate::counter::{DnsPacketSource, QueryCounter};
 use crate::wire::{self, Response, NXDOMAIN};
@@ -149,6 +149,10 @@ impl RequestExecutor for DnsExecutor {
         self.sockets.in_flight_limit_reached();
     }
 
+    fn connection_use(&self) -> Option<ConnectionUse> {
+        Some(self.sockets.connection_use())
+    }
+
     fn update_targets(&self, targets: &Targets) {
         self.sockets
             .retain(|server| targets.addrs().contains(server));
@@ -273,6 +277,7 @@ impl DnsExecutor {
         attempt: &Attempt,
     ) -> Result<Response, ExecutionError> {
         let connecting = Instant::now();
+        attempt.wait().may_send(connecting)?;
         let mut retry = TcpRetry {
             stream: self
                 .connect
@@ -283,6 +288,7 @@ impl DnsExecutor {
         let stream = &mut retry.stream;
         connect(stream, spec.server).await.map_err(no_connection)?;
         attempt.connected(connecting.elapsed());
+        attempt.wait().may_send(Instant::now())?;
 
         // Names are limited to 255 bytes, so queries are far below 64 KiB.
         let mut message = (query.len() as u16).to_be_bytes().to_vec();

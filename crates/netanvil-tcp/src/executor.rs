@@ -16,7 +16,8 @@ use netanvil_net::{
 };
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ConnectionPolicy, ExecutionError, ExecutionResult, Protocol, RequestContext, RequestExecutor,
+    ConnectionPolicy, ConnectionUse, ExecutionError, ExecutionResult, Protocol, RequestContext,
+    RequestExecutor,
 };
 
 use crate::conn::{Agreement, Drain, Inbound, RrSizes, TcpConn};
@@ -164,6 +165,10 @@ impl RequestExecutor for TcpExecutor {
             .await
     }
 
+    fn connection_use(&self) -> Option<ConnectionUse> {
+        Some(self.pool.connection_use())
+    }
+
     fn update_targets(&self, targets: &Targets) {
         let current: HashSet<_> = targets.addrs().iter().collect();
         self.pool.retire(|target| current.contains(target));
@@ -280,7 +285,8 @@ impl TcpExecutor {
         if agreement.drained {
             conn.inbound = Inbound::Drained(Drain::spawn(&conn.stream));
         }
-        Ok(lease)
+        let may_be_reused = agreement.mode != TcpTestMode::CRR && self.reuse.allows_reuse();
+        lease.in_time(attempt, may_be_reused)
     }
 
     fn agreement(&self, spec: &TcpRequestSpec) -> Agreement {

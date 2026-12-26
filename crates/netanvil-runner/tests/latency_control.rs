@@ -64,7 +64,8 @@ fn run_until_halved(
     let (stop, commands) = flume::unbounded();
     let seen = Rc::new(RefCell::new((false, Vec::new())));
     let progress = seen.clone();
-    let hooks = Hooks::new().stop_commands(commands).on_progress(move |p| {
+    let hooks = Hooks::new().commands(commands).keep_in_flight_limit();
+    let hooks = hooks.on_progress(move |p| {
         let (is_down, rates) = &mut *progress.borrow_mut();
         rates.push(p.target_rps);
         if p.target_rps < initial_rps / 2.0 && has_enough(p) {

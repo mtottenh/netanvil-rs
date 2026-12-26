@@ -10,15 +10,24 @@ description = "Login at a netanvil-rs leader: who can log in, how they prove who
 netanvil-certs = { workspace = true }
 netanvil-serve = { workspace = true }
 base64 = "0.22"
+http-body-util = "0.1"
+hyper = { workspace = true, features = ["client"] }
+hyper-util = { workspace = true }
 ring = "0.17"
+rustls = { version = "0.23", features = ["ring"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Reads SSH keys and signatures; `ring` verifies them.
 ssh-key = { version = "0.6.7", default-features = false, features = ["alloc", "ecdsa"] }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing", "std"] }
+tokio = { workspace = true }
+tokio-rustls = "0.26"
+tracing = { workspace = true }
 
 [dev-dependencies]
 libc = { workspace = true }
+netanvil-certs = { workspace = true, features = ["testing"] }
 rcgen = "0.13"
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+utoipa = { workspace = true }

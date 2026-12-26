@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use netanvil_types::{
-    BoundsConfig, ControllerInfo, ControllerType, CooldownPolicyConfig, MetricsSummary,
-    RateChangeLimitsConfig, RateController, RateDecision, WarmupConfig, POLICY_TICK,
+    BoundsConfig, ControllerInfo, ControllerMetric, ControllerType, CooldownPolicyConfig,
+    MetricsSummary, RateChangeLimitsConfig, RateController, RateDecision, WarmupConfig,
+    POLICY_TICK,
 };
 use serde_json::json;
 
@@ -75,7 +76,16 @@ struct Backoff {
     waiting_since: Vec<Instant>,
     /// When that ends, if it does not depend on the latency any more.
     waiting_until: Vec<Option<Instant>>,
-    /// Highest momentary severity of each constraint while it waited.
+    /// Highest momentary severity of each constraint while it waited. Smoothing can
+    /// still rise when the trouble is already getting less.
+    ///
+    /// This is kept when the violation ends. So a later, less severe one looks as if a
+    /// cut was already working, and its first cut has to wait. That can take several
+    /// feedback delays, up to about a minute, if a setpoint lowers the rate a bit
+    /// meanwhile and the violation gets less severe with it. To forget the value at the
+    /// end costs more with a target that hangs for some seconds again and again: it then
+    /// gets more cuts, although waiting would be enough, and after each one it takes a
+    /// setpoint minutes to reach the old rate.
     peak: Vec<f64>,
     /// How bad it was at the cut, by the worst metric. One event shows in several
     /// of them, and not in all at the same time. After a command, that is not
@@ -584,7 +594,8 @@ impl Arbiter {
         // ── Growth ──
         // Requires evidence that the target answers, and data for at least one
         // constraint if there are any. A few answers out of many that were due
-        // prove nothing, also if it was the client that did not get on.
+        // prove nothing, also if it was the client that did not get on, or if the
+        // others gave up in its queue for connections.
         let informed =
             self.constraints.is_empty() || warming_up || evaluations.iter().any(Option::is_some);
         let ceiling = match self.warmup {
@@ -595,7 +606,7 @@ impl Arbiter {
             tracing::info!(progress_pct = milestone, ceiling, "rate ceiling milestone");
         }
         let due = self.rate * summary.window_duration.as_secs_f64();
-        let answers = summary.total_requests as f64;
+        let answers = summary.requests_without_client_errors() as f64;
         let answering = answers > 0.0 && answers >= MIN_COMPLETED * due;
         let grown = if answering && informed && now >= self.cooldown_until {
             let limit = self.rate * (1.0 + self.limits.max_increase_pct).powf(growth_ticks(dt));
@@ -882,23 +893,44 @@ impl RateController for Arbiter {
         self.binding.map(|slot| self.label(slot))
     }
 
-    fn controller_state(&self) -> Vec<(&'static str, f64)> {
-        let now = self.clock.now();
-        let remaining = self.cooldown_remaining(now);
+    fn controller_state(&self) -> Vec<ControllerMetric> {
+        let remaining = self.cooldown_remaining(self.clock.now());
+        let metric = |name, help, value| ControllerMetric { name, help, value };
         let mut state = vec![
-            ("netanvil_arbiter_ceiling", self.ceiling.ceiling()),
-            (
+            metric(
+                "netanvil_arbiter_ceiling_requests_per_second",
+                "Highest rate that the controller may choose at the moment.",
+                self.ceiling.ceiling(),
+            ),
+            metric(
                 "netanvil_arbiter_in_cooldown",
+                "Whether the rate may not rise yet after it was lowered (0 or 1).",
                 if remaining > 0.0 { 1.0 } else { 0.0 },
             ),
-            ("netanvil_arbiter_cooldown_remaining_seconds", remaining),
-            ("netanvil_arbiter_backoff_count", self.backoff_count as f64),
+            metric(
+                "netanvil_arbiter_cooldown_remaining_seconds",
+                "How long the rate may not rise yet.",
+                remaining,
+            ),
+            metric(
+                "netanvil_arbiter_backoffs_total",
+                "How often the controller has lowered the rate because of a limit.",
+                self.backoff_count as f64,
+            ),
         ];
         if let Some(floor) = self.known_good.floor() {
-            state.push(("netanvil_arbiter_floor", floor));
+            state.push(metric(
+                "netanvil_arbiter_floor_requests_per_second",
+                "Rate that has proved good. A single cut does not go below it.",
+                floor,
+            ));
         }
         if let Some(rate) = self.growth.failure_rate() {
-            state.push(("netanvil_arbiter_failure_rate", rate));
+            state.push(metric(
+                "netanvil_arbiter_failure_rate_requests_per_second",
+                "Rate at which a limit was exceeded last.",
+                rate,
+            ));
         }
         state
     }

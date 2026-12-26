@@ -1,20 +1,44 @@
-# Metrics of a leader and its agents.
+# Metrics of a leader daemon and of its agents.
 #
-# They need a certificate that is for metrics and good for nothing else. On the machine
-# with Prometheus, as the user who runs it, because nobody else can read the key:
+# Prometheus needs a certificate that is for metrics and good for nothing else. For the
+# agents, the CA of the cluster signs one. The daemon has users of its own, so Prometheus
+# logs in there. All of this belongs to the user who runs Prometheus, because nobody else can
+# read the keys. On its machine:
 #
 #   sudo install -d -o prometheus -g prometheus -m 700 /etc/prometheus/netanvil
+#
+# For the agents:
+#
 #   sudo -u prometheus netanvil-cli certs request --as metrics --certs /etc/prometheus/netanvil
 #
 # This says how to have it signed. The last command that it shows is for the same user,
-# who has to be able to read the files that it names. Then there are three files, which
-# Prometheus reads again for each request, so it does not have to be restarted for the next
-# certificate. That is 30 days later:
+# who has to be able to read the files that it names. The next one is needed 30 days later:
 #
 #   sudo -u prometheus netanvil-cli certs renew metrics --certs /etc/prometheus/netanvil
+#
+# For the daemon, an SSH key that is used for nothing else:
+#
+#   sudo -u prometheus ssh-keygen -q -t ed25519 -N '' -f /etc/prometheus/netanvil/ssh
+#
+# Copy ssh.pub to the machine of the daemon. There, as the user who runs it:
+#
+#   netanvil-cli users add prometheus --as metrics --ssh-key ssh.pub
+#
+# This shows the command for the first login, on the machine of Prometheus:
+#
+#   sudo -u prometheus netanvil-cli login leader1.example.com --name prometheus \
+#     --ssh-key /etc/prometheus/netanvil/ssh --ca-fingerprint FINGERPRINT \
+#     --out /etc/prometheus/netanvil/leader1
+#
+# A login lasts 30 days. Let a timer get the next one each week, such as this line in
+# /etc/cron.d/netanvil:
+#
+#   17 4 * * 1 prometheus netanvil-cli login --out /etc/prometheus/netanvil/leader1
+#
+# Prometheus reads all these files again for each request, so nothing has to be restarted.
 
 scrape_configs:
-  - job_name: netanvil
+  - job_name: netanvil-agents
     scheme: https
     metrics_path: /metrics/prometheus
     tls_config:
@@ -23,4 +47,14 @@ scrape_configs:
       key_file: /etc/prometheus/netanvil/metrics.key
     static_configs:
       # By names or addresses that are in their certificates.
-      - targets: ["leader1.example.com:8080", "10.0.0.2:9090", "10.0.0.3:9090"]
+      - targets: ["10.0.0.2:9090", "10.0.0.3:9090"]
+
+  - job_name: netanvil-leader
+    scheme: https
+    metrics_path: /metrics/prometheus
+    tls_config:
+      ca_file: /etc/prometheus/netanvil/leader1/ca.crt
+      cert_file: /etc/prometheus/netanvil/leader1/client.crt
+      key_file: /etc/prometheus/netanvil/leader1/client.key
+    static_configs:
+      - targets: ["leader1.example.com:8080"]

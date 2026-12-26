@@ -7,12 +7,15 @@ use std::time::{Duration, Instant};
 use netanvil_core::coordinator::{Coordinator, ProgressUpdate};
 use netanvil_core::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use netanvil_core::timer_thread::{TimerStats, TimerThreadHandle};
-use netanvil_core::{Limits, TimerCommand, WorkerCommand, WorkerControl};
+use netanvil_core::{
+    Limits, Stretch, TimerCommand, WorkerCommand, WorkerControl, WorkersObserver, WorkersUpdate,
+};
 use netanvil_metrics::HdrMetricsCollector;
+use netanvil_types::target::Targets;
 use netanvil_types::{
-    Counts, Criterion, ExecutionResult, HoldCommand, MetricsCollector, MetricsSnapshot,
-    MetricsSummary, RateController, RateDecision, SaturationAssessment, ServerSignal,
-    TimingBreakdown,
+    ConnectionUse, Counts, Criterion, ExecutionResult, HoldCommand, MetricsCollector,
+    MetricsSnapshot, MetricsSummary, RateController, RateDecision, SaturationAssessment,
+    ServerSignal, TimingBreakdown,
 };
 
 /// 100 rps until the first tick, then 1000.
@@ -168,7 +171,7 @@ fn load_withheld_at_the_in_flight_limit_shows_in_the_final_assessment() {
 }
 
 #[test]
-fn the_summary_shows_that_a_server_never_answered() {
+fn a_server_that_never_answered_is_saturated() {
     let mut fake = fake(Duration::from_millis(10));
     let mut unanswered = snapshot(0);
     unanswered.abandoned_requests = 42;
@@ -177,10 +180,11 @@ fn the_summary_shows_that_a_server_never_answered() {
     fake.thread_exits(None);
     fake.thread_exits(None);
     let result = fake.coordinator.run().unwrap();
-    let summary = netanvil_core::Report::new(&result).to_string();
-    let line = summary.lines().find(|l| l.contains("Abandoned"));
-    assert!(line.is_some_and(|l| l.contains("42")), "{summary}");
-    assert!(summary.contains("SERVER SATURATED"), "{summary}");
+    assert_eq!(result.abandoned_requests, 42);
+    assert_eq!(
+        result.saturation.assessment,
+        SaturationAssessment::ServerSaturated
+    );
 }
 
 #[test]
@@ -495,9 +499,6 @@ fn live_throughput_does_not_depend_on_the_warmup() {
     let expected = 1.0 / update.measured.as_secs_f64();
     assert!((sent / expected - 1.0).abs() < 1e-9, "{sent}, {expected}");
     assert_eq!(received, 2.0 * sent);
-    let line = netanvil_core::ProgressLine::new(update).to_string();
-    let shown = format!("{sent:.1} Mbps send");
-    assert!(line.contains(&shown), "{line}, {shown}");
 }
 
 #[test]
@@ -575,6 +576,12 @@ fn the_latest_in_flight_count_is_kept_between_reports() {
         let mut report = snapshot(1);
         report.in_flight_count = count;
         report.in_flight_capacity = 50;
+        report.connections = Some(ConnectionUse {
+            open: count - 2,
+            waiting: 2,
+            at_file_limit: true,
+            has_streams: false,
+        });
         fake.metrics_tx.send(report).unwrap();
     }
     fake.coordinator.tick();
@@ -582,7 +589,103 @@ fn the_latest_in_flight_count_is_kept_between_reports() {
     for update in fake.progress.borrow().iter() {
         assert_eq!(update.saturation.in_flight_count, 7);
         assert_eq!(update.saturation.in_flight_capacity, 50);
+        let connections = update.saturation.connections.unwrap();
+        assert_eq!((connections.open, connections.waiting), (5, 2));
+        assert!(connections.at_file_limit);
     }
+}
+
+/// They are about a moment, and the result is about the whole test.
+#[test]
+fn a_result_does_not_tell_who_waited_at_the_end() {
+    let mut report = snapshot(5);
+    report.connections = Some(ConnectionUse {
+        waiting: 3,
+        ..Default::default()
+    });
+    assert_eq!(result_of(report).saturation.connections, None);
+}
+
+/// What the observer of the workers was told, and when progress came.
+struct Listener(Rc<RefCell<Vec<String>>>);
+
+impl WorkersObserver for Listener {
+    fn is_interested(&self) -> bool {
+        true
+    }
+
+    fn update(&mut self, update: &WorkersUpdate) {
+        let requests: Vec<_> = update.workers.iter().map(|w| w.counts.requests).collect();
+        self.0.borrow_mut().push(format!("workers {requests:?}"));
+    }
+
+    fn new_targets(&mut self, targets: &Targets) {
+        let targets = targets.names();
+        self.0.borrow_mut().push(format!("targets {targets:?}"));
+    }
+}
+
+#[test]
+fn the_observer_hears_of_the_workers_before_the_progress() {
+    let mut fake = fake(Duration::from_secs(1));
+    let told = Rc::new(RefCell::new(Vec::new()));
+    fake.coordinator
+        .watch_workers(Box::new(Listener(told.clone())));
+    let (commands, received) = flume::unbounded();
+    fake.coordinator.set_external_commands(received);
+    let also = told.clone();
+    fake.coordinator
+        .on_progress(move |_| also.borrow_mut().push("progress".into()));
+    fake.metrics_tx.send(snapshot(4)).unwrap();
+    fake.metrics_tx.send(snapshot(3)).unwrap();
+    fake.coordinator.tick();
+    let targets = Targets::from(vec!["http://other/".to_string()]);
+    commands
+        .send(WorkerCommand::UpdateTargets(targets))
+        .unwrap();
+    fake.coordinator.tick();
+    let expected = [
+        "workers [7]",
+        "progress",
+        "targets [\"http://other/\"]",
+        "workers [0]",
+        "progress",
+    ];
+    assert_eq!(*told.borrow(), expected);
+}
+
+/// What was due in the time between two ticks, and in the time that the workers tell of.
+struct Due(Rc<RefCell<Vec<[Stretch; 2]>>>);
+
+impl WorkersObserver for Due {
+    fn is_interested(&self) -> bool {
+        false
+    }
+
+    fn update(&mut self, update: &WorkersUpdate) {
+        self.0.borrow_mut().push([update.time, update.reported]);
+    }
+}
+
+/// Also if the workers have reported just before the rate changes.
+#[test]
+fn a_report_is_compared_with_the_rate_of_its_time() {
+    let mut fake = fake(Duration::from_millis(200));
+    let due = Rc::new(RefCell::new(Vec::new()));
+    fake.coordinator.watch_workers(Box::new(Due(due.clone())));
+    let (commands, received) = flume::unbounded();
+    fake.coordinator.set_external_commands(received);
+    fake.metrics_tx.send(snapshot(1)).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let faster = WorkerCommand::Hold(HoldCommand::Hold(1e6));
+    commands.send(faster).unwrap();
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    fake.coordinator.run().unwrap();
+    let [time, reported] = due.borrow()[0];
+    assert!(time.due > 1_000.0, "{time:?}");
+    let expected = 100.0 * reported.length.as_secs_f64();
+    assert!((reported.due - expected).abs() < 1e-6, "{reported:?}");
 }
 
 /// When a request was due decides whether it belongs to the warmup. The
@@ -703,8 +806,6 @@ fn a_test_that_was_stopped_does_not_pass() {
     let verdict = result.judge(&[]);
     assert!(verdict.criteria.iter().all(|c| c.met));
     assert!(!verdict.passed);
-    let json = serde_json::to_value(&result).unwrap();
-    assert!(json["error"].as_str().unwrap().contains("stopped"));
 }
 
 fn result_of(report: MetricsSnapshot) -> netanvil_core::TestResult {
@@ -779,57 +880,37 @@ fn criteria_are_compared_with_the_values_of_the_result() {
     assert_eq!(actual[10], None, "more than 5% have no answer");
 }
 
-/// The summary after a test in which `report` was all a worker had to say.
-fn summary_of(report: MetricsSnapshot) -> String {
-    netanvil_core::Report::new(&result_of(report)).to_string()
-}
-
 /// Without them, the latencies look better the more requests get no answer.
 #[test]
-fn the_summary_says_how_many_requests_the_latencies_do_not_include() {
+fn the_result_says_how_many_requests_the_latencies_do_not_include() {
     let mut report = snapshot(1000);
-    let not_included = |summary: &str| -> Vec<u64> {
-        let lines = summary
-            .lines()
-            .filter(|line| line.contains("not included:"));
-        lines
-            .map(|line| line.split_whitespace().nth(2).unwrap().parse().unwrap())
-            .collect()
-    };
-    assert_eq!(not_included(&summary_of(report.clone())), [0; 0]);
+    assert_eq!(result_of(report.clone()).unanswered, 0);
     report.counts.errors = 40;
     report.counts.client_errors = 30;
     report.counts.unanswered = 25;
     report.counts.in_flight_drops = 3;
     report.abandoned_requests = 2;
-    let summary = summary_of(report.clone());
-    // Neither do the service times.
-    assert_eq!(not_included(&summary), [30, 30], "{summary}");
-    let json = serde_json::to_value(result_of(report)).unwrap();
-    assert_eq!(json["unanswered"], 30, "{json}");
+    assert_eq!(result_of(report).unanswered, 30);
 }
 
 #[test]
-fn the_summary_does_not_blame_the_server_for_the_in_flight_limit_alone() {
+fn the_in_flight_limit_is_told_apart_from_other_signs_of_a_slow_server() {
     let mut withheld = snapshot(1000);
     withheld.counts.in_flight_drops = 180;
-    let summary = summary_of(withheld.clone());
-    assert!(summary.contains("--max-in-flight"), "{summary}");
-    assert!(!summary.contains("SERVER SATURATED"), "{summary}");
+    let result = result_of(withheld.clone());
+    assert!(result.saturation.only_in_flight_limit());
 
-    // Not the only sign: raising the limit would not help.
     withheld.abandoned_requests = 500;
     withheld.in_flight_count = 500;
-    let summary = summary_of(withheld);
-    assert!(!summary.contains("--max-in-flight"), "{summary}");
-    assert!(summary.contains("SERVER SATURATED"), "{summary}");
-    assert!(summary.contains("unfinished at the end"), "{summary}");
+    let info = result_of(withheld).saturation;
+    assert!(!info.only_in_flight_limit());
+    assert!(info.server_signals.contains(&ServerSignal::Unfinished));
 }
 
 /// One of two workers takes none of its requests, or both take only half.
 #[test]
-fn the_summary_names_a_worker_only_if_it_is_worse_than_the_others() {
-    let summary_with = |drops: [u64; 2]| {
+fn a_worker_is_named_only_if_it_is_worse_than_the_others() {
+    let result_with = |drops: [u64; 2]| {
         let stats = TimerStats::new(2);
         let mut coordinator = Coordinator::new(
             Box::new(JumpingRate(100.0)),
@@ -854,44 +935,34 @@ fn the_summary_names_a_worker_only_if_it_is_worse_than_the_others() {
             Duration::from_millis(10),
             Duration::from_millis(200),
         );
-        let lines = Rc::new(RefCell::new(Vec::new()));
-        let seen = lines.clone();
+        let windows = Rc::new(RefCell::new(Vec::new()));
+        let seen = windows.clone();
         coordinator.on_progress(move |update| {
-            let line = netanvil_core::ProgressLine::new(update).to_string();
-            seen.borrow_mut().push(line);
+            let worst = update.saturation.describe_workers_behind();
+            seen.borrow_mut().extend(worst);
         });
         for (worker, dropped) in drops.into_iter().enumerate() {
             stats.count_dispatched(worker, 1000 - dropped, Instant::now());
             stats.count_drops(worker, dropped, Instant::now());
         }
         let result = coordinator.run().unwrap();
-        let line = lines.borrow().join("");
-        assert_eq!(result.saturation.backpressure_drops, drops[0] + drops[1]);
-        (netanvil_core::Report::new(&result).to_string(), line)
+        let info = result.saturation;
+        assert_eq!(info.backpressure_drops, drops[0] + drops[1]);
+        let windows = windows.borrow().clone();
+        let worst = info.describe_workers_behind();
+        (worst, info.only_some_workers_behind, windows)
     };
     let expected = "worker 1 (CPU 12) dropped 900 of its 1000 requests (90.0%)";
-    let (summary, line) = summary_with([0, 900]);
-    assert!(
-        summary.contains(&format!("Behind others: {expected}\n")),
-        "{summary}"
-    );
-    assert!(
-        summary.contains("check what else runs on their CPUs"),
-        "{summary}"
-    );
-    assert!(!summary.contains("add more cores"), "{summary}");
-    assert!(line.ends_with(&format!("[{expected}]")), "{line}");
+    let (worst, only_some, windows) = result_with([0, 900]);
+    assert_eq!((worst.as_deref(), only_some), (Some(expected), true));
+    assert_eq!(windows, [expected]);
 
     // It is worse, but the other one does not keep up either.
-    let (summary, _) = summary_with([330, 890]);
-    assert!(summary.contains("Behind others: worker 1"), "{summary}");
-    assert!(summary.contains("add more cores"), "{summary}");
-    assert!(!summary.contains("check what else runs"), "{summary}");
+    let (worst, only_some, _) = result_with([330, 890]);
+    assert!(worst.unwrap().starts_with("worker 1 ") && !only_some);
 
-    let (summary, line) = summary_with([450, 450]);
-    assert!(!summary.contains("Behind others"), "{summary}");
-    assert!(summary.contains("add more cores"), "{summary}");
-    assert!(!line.contains("worker"), "{line}");
+    let (worst, only_some, windows) = result_with([450, 450]);
+    assert_eq!((worst, only_some, windows), (None, false, vec![]));
 }
 
 fn worker_without_thread(cpu: Option<usize>) -> IoWorkerHandle {

@@ -24,6 +24,7 @@ use rand::Rng;
 use netanvil_plugin::error::{shorten, PluginError, Result};
 use netanvil_plugin::watchdog::Expired;
 use netanvil_plugin::Watch;
+use netanvil_types::text::printable;
 use netanvil_types::PluginLimits;
 
 use crate::backend::{libraries, Interrupts, MemoryLimit};
@@ -170,7 +171,8 @@ fn prepare(lua: &Lua, expired: Expired) -> LuaResult<(LuaFunction, LuaFunction)>
     let host_log = lua.create_function(move |_, line: LuaString| {
         if printed.get() < MAX_PRINTED_LINES {
             printed.set(printed.get() + 1);
-            tracing::info!(target: "netanvil_plugin", "{}", shorten(line.display()));
+            let line = shorten(line.display());
+            tracing::info!(target: "netanvil_plugin", "{}", printable(&line));
             if printed.get() == MAX_PRINTED_LINES {
                 tracing::warn!("further output of the plugin is suppressed");
             }

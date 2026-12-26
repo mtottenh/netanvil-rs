@@ -14,23 +14,26 @@ use std::time::{Duration, SystemTime};
 use futures::future::{join, join_all, LocalBoxFuture};
 use futures::stream::{FuturesUnordered, StreamExt};
 use netanvil_core::clock::Clock;
-use netanvil_core::control_loop::{override_signals, ControlLoop};
+use netanvil_core::control_loop::{override_signals, ControlLoop, Holds};
 use netanvil_core::Limits;
 use netanvil_core::TraceFile;
-use netanvil_metrics::LatencyHistograms;
+use netanvil_metrics::histogram::quantile_ns;
+use netanvil_metrics::{LatencyBuckets, LatencyHistograms};
 use netanvil_proto::cluster::{
     heartbeats_per_interval, lease_for, Counts, LastUse, NodeResult, PrepareAnswer, PrepareRequest,
-    RateRequest, RefusalCode, ReportRequest, StartRequest, StopRequest, TestPhase, TestRef,
+    RateRequest, RefusalCode, ReportRequest, StartRequest, StopRequest, Tally, TestPhase, TestRef,
     TestReport, TestRequest, WindowReport, PROTOCOL_VERSION, RELEASE,
 };
-use netanvil_proto::LEADER_START_TIMEOUT;
+use netanvil_proto::live::{AgentWindow, LiveAgent, NodePart, Window};
+use netanvil_proto::result::{AgentSection, Figures, SaturationSection, Totals};
+use netanvil_proto::watch::State;
+use netanvil_proto::{LiveView, ResultDocument, LEADER_START_TIMEOUT};
 use netanvil_serve::Name;
-use netanvil_types::counts::merge_header_counts;
 use netanvil_types::text::printable;
 use netanvil_types::{
-    ControllerView, HeaderCounts, HoldCommand, MetricsSummary, NetAnvilError, NodeId, NodeState,
-    PacketCounterDeltas, Placement, RateConfig, RateController, Result, SaturationInfo,
-    SignalStore, TestConfig,
+    ControllerView, Criterion, FailureKind, HoldCommand, Measured, MetricsSummary, NetAnvilError,
+    NodeId, NodeState, Placement, RateConfig, RateController, Result, SaturationInfo, SignalStore,
+    TestConfig, Verdict, REQUEST_FAILED,
 };
 
 use tokio::time::Instant;
@@ -40,9 +43,11 @@ use crate::agents::{
     REQUEST_TIMEOUT,
 };
 use crate::allocation::{allocate, divide, Capacity};
-use crate::client::{AgentCertificate, NodeClient, NodeError};
+use crate::client::{brief, AgentCertificate, NodeClient, NodeError};
+use crate::live::{Live, Seen};
 use crate::node_window::{NodeWindow, NodeWindows};
 use crate::pace::Pace;
+use crate::result_store::CANCELLED;
 
 /// Length of the agents' measurement windows.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -97,56 +102,49 @@ pub enum LeaderCommand {
     },
 }
 
-/// Progress of a test, sent after every tick and at the end.
-#[derive(Debug, Clone)]
-pub struct DistributedProgressUpdate {
-    pub elapsed: Duration,
-    pub remaining: Duration,
-    pub target_rps: f64,
-    /// Totals of all nodes since the end of the warmup.
-    pub counts: Counts,
-    /// Nodes that are generating load.
-    pub active_nodes: usize,
-    /// What all nodes together did most recently.
-    pub window: MetricsSummary,
-    pub per_node: Vec<NodeProgress>,
-    /// Controller-specific state for Prometheus gauges (e.g., ramp ceiling).
-    pub controller_state: Vec<(&'static str, f64)>,
-}
-
-#[derive(Debug, Clone)]
-pub struct NodeProgress {
-    pub id: NodeId,
-    /// When the certificate of the agent ends.
-    pub certificate_until: Option<SystemTime>,
-    pub active: bool,
-    pub counts: Counts,
-    pub current_rps: f64,
-    pub target_rps: f64,
-    /// Of the latest window, `None` without completed requests.
-    pub latency_p99_ns: Option<u64>,
-}
-
 /// Result of a distributed test.
 #[derive(Debug, Clone)]
 pub struct DistributedTestResult {
     /// How long load was generated.
     pub duration: Duration,
-    pub counts: Counts,
-    /// Requests without an outcome when the drain timeout expired.
-    pub abandoned_requests: u64,
-    /// What became of datagrams, in UDP and DNS tests.
-    pub packets: PacketCounterDeltas,
-    pub histograms: LatencyHistograms,
-    /// Distributions of the tracked response headers.
-    pub header_counts: HeaderCounts,
+    /// The sum of all nodes.
+    pub tally: Tally,
     pub nodes: Vec<NodeOutcome>,
     pub cancelled: bool,
     /// Why this is not the result of the test that was asked for: names each
     /// agent that did not run it to the end.
     pub error: Option<String>,
-    /// What went wrong with the control of the rate.
+    /// What went wrong with the control of the rate, and whether somebody held it.
     pub rate_warnings: Vec<String>,
+}
+
+impl DistributedTestResult {
+    /// The result as programs read it, judged by these criteria.
+    pub fn document(&self, criteria: &[Criterion]) -> ResultDocument {
+        let Tally {
+            counts, histograms, ..
+        } = &self.tally;
+        let verdict = Verdict::new(
+            criteria,
+            &Measured {
+                duration: self.duration,
+                counts: *counts,
+                abandoned_requests: self.tally.abandoned_requests.unwrap_or(0),
+                backpressure_drops: self.tally.backpressure_drops,
+                response_time: &|q| quantile_ns(&histograms.response_time, q),
+                service_time: &|q| quantile_ns(&histograms.service_time, q),
+                is_complete: self.error.is_none() && !self.cancelled,
+                rate_warnings: &self.rate_warnings,
+            },
+        );
+        let was_cancelled = self.cancelled.then(|| CANCELLED.to_string());
+        let agents = self.nodes.iter().map(NodeOutcome::section).collect();
+        ResultDocument {
+            error: self.error.clone().or(was_cancelled),
+            verdict: Some(verdict),
+            ..ResultDocument::of_agents(self.duration.as_secs_f64(), &self.tally, agents)
+        }
+    }
 }
 
 /// What became of a test on one agent.
@@ -165,6 +163,26 @@ pub struct NodeOutcome {
     pub target_rps: f64,
     /// From the agent's last report if it could not deliver its result.
     pub result: NodeResult,
+}
+
+impl NodeOutcome {
+    fn section(&self) -> AgentSection {
+        AgentSection {
+            id: self.id.0.clone(),
+            addr: Some(self.addr.clone()),
+            certificate: self.certificate.as_ref().map(|name| name.to_string()),
+            status: match self.status {
+                NodeStatus::Completed => "completed",
+                NodeStatus::Failed => "failed",
+                NodeStatus::Lost => "lost",
+            }
+            .into(),
+            error: self.error.clone(),
+            target_rps: self.target_rps,
+            workers: (!self.result.is_partial).then_some(self.result.workers as u64),
+            figures: Figures::of_node(&self.result, self.warnings.clone()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,13 +216,15 @@ struct Node {
     invalid: bool,
     /// See [`NodeOutcome::warnings`]. Logged already.
     warnings: Vec<String>,
+    /// The kinds of errors that the log has a message of.
+    logged_errors: Vec<FailureKind>,
     /// When the latest report arrived. No earlier than the moment from which
     /// the agent's lease can run.
     reported: Instant,
     /// `TestReport::at_ms` of that report.
     reported_at_ms: u64,
     last_seen: SystemTime,
-    report: Option<WindowReport>,
+    report: Option<Arc<WindowReport>>,
     result: Option<NodeResult>,
     stop_confirmed: bool,
     stop_now_confirmed: bool,
@@ -277,9 +297,21 @@ impl Node {
     /// `why` can be in the agent's own words.
     fn fail(&mut self, why: String) {
         if self.error.is_none() {
-            let why = printable(&why).into_owned();
+            let why = brief(&why);
             tracing::error!(node = %self.id, "{why}");
             self.error = Some(why);
+        }
+    }
+
+    /// Say why its requests fail, once for each kind of error.
+    fn log_first_errors(&mut self, window: &WindowReport) {
+        for error in window.first_errors.list() {
+            let kind = error.outcome;
+            if !self.logged_errors.contains(&kind) {
+                self.logged_errors.push(kind);
+                let kind = kind.name();
+                tracing::warn!(node = %self.id, kind, "{REQUEST_FAILED}{}", error.message);
+            }
         }
     }
 
@@ -292,7 +324,7 @@ impl Node {
 
     fn counts(&self) -> Counts {
         match (&self.result, &self.report) {
-            (Some(result), _) => result.counts,
+            (Some(result), _) => result.tally.counts,
             (None, Some(report)) => report.measured,
             (None, None) => Counts::default(),
         }
@@ -313,7 +345,7 @@ enum End {
 
 type Answers<T> = Vec<(usize, std::result::Result<T, NodeError>)>;
 
-type ProgressCallback = Box<dyn FnMut(&DistributedProgressUpdate)>;
+type ProgressCallback = Box<dyn FnMut(&LiveView)>;
 
 /// Orchestrates one load test across multiple agents.
 pub struct DistributedCoordinator<C> {
@@ -334,6 +366,9 @@ pub struct DistributedCoordinator<C> {
     /// Decides on the total rate. Has a controller from the start of load
     /// generation.
     control: ControlLoop,
+    holds: Holds,
+    /// When the load began.
+    began: Option<Instant>,
     /// Whether agents may send.
     generating: bool,
     limits: Limits,
@@ -342,7 +377,7 @@ pub struct DistributedCoordinator<C> {
     /// How much later than expected agents may stop by themselves.
     straggler_grace: Duration,
     windows: NodeWindows,
-    latest_window: MetricsSummary,
+    latest_window: Option<Window>,
     signal_source: Option<AsyncSignalSource>,
     pushed_signals: SignalStore,
     commands: (flume::Sender<LeaderCommand>, flume::Receiver<LeaderCommand>),
@@ -358,6 +393,8 @@ pub struct DistributedCoordinator<C> {
     load_ended: bool,
     on_progress: Option<ProgressCallback>,
     on_load_ended: Option<Box<dyn FnOnce()>>,
+    /// For those who watch the test, if anybody can.
+    live: Option<Live>,
 }
 
 impl<C: NodeClient + 'static> DistributedCoordinator<C> {
@@ -392,12 +429,14 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             seq: 0,
             new_controller: Some(Box::new(new_controller)),
             control: ControlLoop::default(),
+            holds: Holds::default(),
+            began: None,
             generating: false,
             limits: Limits::from_config(&config),
             incomplete_start: false,
             straggler_grace: STRAGGLER_GRACE,
             windows: NodeWindows::new(config.response_signal_headers.clone()),
-            latest_window: MetricsSummary::default(),
+            latest_window: None,
             signal_source: None,
             pushed_signals: Default::default(),
             commands: flume::unbounded(),
@@ -408,6 +447,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             load_ended: false,
             on_progress: None,
             on_load_ended: None,
+            live: None,
             config,
         }
     }
@@ -426,7 +466,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         self.signal_source = Some(Box::new(move || Box::pin(f())));
     }
 
-    pub fn on_progress(&mut self, f: impl FnMut(&DistributedProgressUpdate) + 'static) {
+    pub fn on_progress(&mut self, f: impl FnMut(&LiveView) + 'static) {
         self.on_progress = Some(Box::new(f));
     }
 
@@ -434,6 +474,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     /// to cancel the test has no effect.
     pub fn on_load_ended(&mut self, f: impl FnOnce() + 'static) {
         self.on_load_ended = Some(Box::new(f));
+    }
+
+    /// Tell everything to whoever watches the test, which has begun there.
+    pub(crate) fn set_live(&mut self, live: Live) {
+        self.live = Some(live);
     }
 
     /// If agents are still busy with one of these earlier tests of this leader, do
@@ -601,6 +646,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 error: None,
                 invalid: false,
                 warnings: Vec::new(),
+                logged_errors: Vec::new(),
                 reported: Instant::now(),
                 reported_at_ms: 0,
                 last_seen: SystemTime::now(),
@@ -674,6 +720,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             started.into_std(),
         )?;
         self.control.start(controller);
+        self.began = Some(started);
         self.generating = true;
         let (mut first_worker, total_workers) = (0, self.nodes.iter().map(|n| n.workers).sum());
         for node in &mut self.nodes {
@@ -686,6 +733,10 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         let all: Vec<_> = (0..self.nodes.len()).collect();
         self.share_out(&all);
         self.allow_requests(&all);
+        if let Some(live) = &self.live {
+            live.load_begins(started);
+        }
+        self.tell_control();
         Ok(started)
     }
 
@@ -1061,7 +1112,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         let running: Vec<&Node> = self.nodes.iter().filter(|n| n.is_running()).collect();
         let reports = running
             .iter()
-            .filter_map(|n| Some((&n.id, n.report.as_ref()?)));
+            .filter_map(|n| Some((&n.id, n.report.as_deref()?)));
         let summary = control.then(|| self.windows.advance(reports)).flatten();
 
         let previous = self.control.rate();
@@ -1076,7 +1127,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             }
             self.judge_paces();
             self.control.update(Some(&summary));
-            self.latest_window = summary;
+            self.latest_window = Some(self.window(&summary));
         } else {
             self.control.update(None);
         }
@@ -1087,11 +1138,12 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     async fn send_rates(&mut self, previous: f64) {
         let rps = self.control.rate();
         if (rps - previous).abs() > 0.01 {
+            let window = self.latest_window.as_ref();
             tracing::info!(
                 previous_rps = previous,
                 new_rps = rps,
-                error_rate = self.latest_window.error_rate,
-                latency_p99_ms = self.latest_window.latency_p99_ns.map(|ns| ns as f64 / 1e6),
+                error_ratio = window.and_then(|w| w.error_ratio),
+                latency_p99_ms = window.and_then(|w| w.latency_p99_ms),
                 "leader rate adjustment"
             );
         }
@@ -1112,6 +1164,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 tracing::warn!(node = %self.nodes[i].id, "rate not changed: {e}");
             }
         }
+        self.tell_control();
     }
 
     /// Learn what saturated agents are capable of.
@@ -1140,6 +1193,13 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         }
         for (&i, rps) in among.iter().zip(allocate(self.control.rate(), &capacities)) {
             self.nodes[i].pace.tell(rps);
+        }
+        if let Some(live) = &self.live {
+            let mut shares = vec![0.0; self.nodes.len()];
+            among
+                .iter()
+                .for_each(|&i| shares[i] = self.nodes[i].pace.rps());
+            live.share_out(self.nodes.iter().map(|node| &node.id).zip(shares));
         }
     }
 
@@ -1191,6 +1251,9 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         self.load_ended = self.is_decided && !matches!(end, End::Stop);
         if let Some(callback) = self.on_load_ended.take() {
             callback();
+        }
+        if let Some(live) = &self.live {
+            live.load_ends();
         }
     }
 
@@ -1313,7 +1376,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     let checked = outcome
                         .result
                         .as_ref()
-                        .map(|r| r.check(node.report.as_ref()));
+                        .map(|r| r.check(node.report.as_deref()));
                     match checked.unwrap_or(Ok(())) {
                         Ok(()) => Ok(outcome),
                         Err(e) => Err(NodeError::NoAnswer(format!("unusable result: {e}"))),
@@ -1359,39 +1422,32 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 result: match (&node.result, &node.report) {
                     (Some(result), _) => result.clone(),
                     (None, Some(report)) => last_known_result(report, warmup),
-                    (None, None) => NodeResult::default(),
+                    (None, None) => NodeResult {
+                        is_partial: true,
+                        ..Default::default()
+                    },
                 },
             })
             .collect();
-        let mut counts = Counts::default();
-        let mut packets = PacketCounterDeltas::default();
-        let mut histograms = LatencyHistograms::default();
-        let mut header_counts = HeaderCounts::new();
-        for node in &nodes {
-            packets += node.result.packets;
-            counts += node.result.counts;
-            histograms.merge(&node.result.histograms);
-            merge_header_counts(&mut header_counts, &node.result.header_counts);
-        }
-        let used_up = |limit| counts.requests >= limit;
+        let mut tally = Tally::default();
+        nodes.iter().for_each(|node| tally.add(&node.result.tally));
+        let used_up = |limit| tally.counts.requests >= limit;
         let sending = match self.limits.requests.is_some_and(used_up) {
             true => time_to_send_all(&nodes),
             false => nodes.iter().map(sending_secs).fold(0.0, f64::max),
         };
+        let mut rate_warnings = self.control.warnings();
+        rate_warnings.extend(self.holds.note(elapsed));
         DistributedTestResult {
             duration: match Duration::try_from_secs_f64(sending) {
                 Ok(sending) if !sending.is_zero() => sending,
                 _ => elapsed,
             },
-            counts,
-            abandoned_requests: nodes.iter().map(|n| n.result.abandoned_requests).sum(),
-            packets,
-            histograms,
-            header_counts,
+            error: self.what_is_missing(&tally.counts),
+            tally,
             nodes,
             cancelled: self.cancelled,
-            error: self.what_is_missing(&counts),
-            rate_warnings: self.control.warnings(),
+            rate_warnings,
         }
     }
 
@@ -1509,12 +1565,13 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         whom: &[usize],
     ) -> LocalBoxFuture<'static, Answers<TestReport>> {
         self.requests(limit, whom, |client, node| {
-            let (addr, test) = (node.addr.clone(), self.test.clone());
-            let heard_ms = node.reported_at_ms;
-            Box::pin(async move {
-                let request = ReportRequest { test, heard_ms };
-                client.report(&addr, &request).await
-            })
+            let addr = node.addr.clone();
+            let request = ReportRequest {
+                test: self.test.clone(),
+                heard_ms: node.reported_at_ms,
+                details: self.live.as_ref().and_then(|live| live.wants(&node.id)),
+            };
+            Box::pin(async move { client.report(&addr, &request).await })
         })
     }
 
@@ -1547,8 +1604,12 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     node.reported_at_ms = node.reported_at_ms.max(report.at_ms);
                     node.phase = node.phase.max(Some(report.phase));
                     node.workers = report.workers;
-                    if report.window.is_some() {
-                        node.report = report.window;
+                    if let Some(window) = report.window {
+                        node.log_first_errors(&window);
+                        node.report = Some(Arc::new(window));
+                    }
+                    if let (Some(live), Some(details)) = (&self.live, report.details) {
+                        live.take(&node.id, details);
                     }
                     for warning in report.warnings {
                         let warning = printable(&warning).into_owned();
@@ -1584,6 +1645,32 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         self.publish_agents();
     }
 
+    /// What all agents together did most recently.
+    fn window(&self, summary: &MetricsSummary) -> Window {
+        let running = self.nodes.iter().filter(|n| n.is_running());
+        let reports = running.filter_map(|n| Some((n, n.report.as_ref()?)));
+        let mut capacity = Some(0);
+        let mut parts = Vec::new();
+        for (node, report) in reports {
+            let info = &report.saturation;
+            // Without a limit on one, there is none for all.
+            capacity = capacity
+                .filter(|_| info.in_flight_capacity > 0)
+                .map(|sum| sum + info.in_flight_capacity);
+            let window = self.windows.of(&node.id);
+            parts.push(NodePart {
+                saturation: SaturationSection::of(info),
+                requests: window.map_or(0, |w| w.requests),
+                successful: window.map_or(0, |w| w.histograms.service_time.len()),
+                dropped: info.backpressure_drops,
+                workers: node.workers as u64,
+            });
+        }
+        let saturation = SaturationSection::of_windows(&parts);
+        let in_flight = summary.in_flight.unwrap_or(0);
+        Window::new(summary, in_flight, capacity.unwrap_or(0), saturation)
+    }
+
     fn publish_agents(&self) {
         let mut agents = self.agents.lock().unwrap();
         for (agent, node) in agents.iter_mut().zip(&self.nodes) {
@@ -1594,54 +1681,106 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             };
             agent.error = node.error.clone().filter(|_| node.lost);
             agent.last_seen = Some(node.last_seen);
+            // It can get another one while the test runs.
+            agent.certificate = self.client.certificate(&node.addr);
+        }
+        self.tell(false);
+    }
+
+    /// Tell those who watch how the agents are, with a heartbeat also what they did.
+    fn tell(&self, is_heartbeat: bool) {
+        let Some(live) = &self.live else { return };
+        let agents = self.nodes.iter().map(|node| Seen {
+            id: &node.id,
+            address: &node.addr,
+            state: match node.phase {
+                _ if node.lost => State::Lost,
+                _ if node.error.is_some() => State::Failed,
+                None | Some(TestPhase::Preparing) => State::Preparing,
+                // It has nothing to do before the others are ready, too.
+                Some(TestPhase::Ready | TestPhase::Running) => State::Running,
+                Some(TestPhase::Draining) => State::Draining,
+                Some(TestPhase::Finished) => State::Finished,
+            },
+            error: node.error.as_deref(),
+            notes: &node.warnings,
+            answered: node.reported,
+            report: node.report.as_ref(),
+        });
+        live.tell(&agents.collect::<Vec<_>>(), is_heartbeat);
+    }
+
+    fn tell_control(&self) {
+        let Some(live) = &self.live else { return };
+        if let Some(view) = self.control.view_in_brief() {
+            live.set_control(&view);
         }
     }
 
     fn report_progress(&mut self, elapsed: Duration) {
+        self.tell(self.generating);
         let Some(on_progress) = &mut self.on_progress else {
             return;
         };
-        let mut counts = Counts::default();
-        let per_node: Vec<NodeProgress> = self
-            .nodes
-            .iter()
-            .map(|node| {
-                let latest = self.windows.of(&node.id).filter(|_| node.is_running());
-                counts += node.counts();
-                NodeProgress {
-                    id: node.id.clone(),
-                    certificate_until: node.certificate.as_ref().map(|c| c.until),
-                    active: node.is_running(),
-                    counts: node.counts(),
-                    current_rps: latest.map_or(0.0, |w| w.request_rate),
-                    target_rps: if node.is_running() {
-                        node.pace.rps()
-                    } else {
-                        0.0
-                    },
-                    latency_p99_ns: latest.and_then(|w| {
-                        netanvil_metrics::histogram::quantile_ns(&w.histograms.response_time, 0.99)
-                    }),
+        let (mut totals, mut latencies) = (Tally::default(), LatencyBuckets::default());
+        let mut agents = Vec::new();
+        for node in &self.nodes {
+            let known = match (&node.result, &node.report) {
+                (Some(result), _) => {
+                    latencies.add(&LatencyBuckets::of(&result.tally.histograms.response_time));
+                    // The histograms are large, and nobody asks for them.
+                    Tally {
+                        histograms: LatencyHistograms::default(),
+                        ..result.tally.clone()
+                    }
                 }
-            })
-            .collect();
-        on_progress(&DistributedProgressUpdate {
-            elapsed,
-            remaining: self.config.duration.saturating_sub(elapsed),
+                (None, Some(report)) => {
+                    let all = LatencyBuckets::of(&report.histograms.response_time);
+                    let warmup = report.warmup.as_ref();
+                    let warmup = warmup.map(|warmup| LatencyBuckets::of(&warmup.response_time));
+                    latencies.add(&all.since(&warmup.unwrap_or_default()));
+                    reported(report)
+                }
+                (None, None) => Tally::default(),
+            };
+            totals.add(&known);
+            let is_running = node.is_running();
+            let latest = self.windows.of(&node.id).filter(|_| is_running);
+            agents.push(LiveAgent {
+                id: node.id.0.clone(),
+                active: is_running,
+                total_requests: known.counts.requests,
+                total_errors: known.counts.errors,
+                target_rps: if is_running { node.pace.rps() } else { 0.0 },
+                window: latest.map(|window| AgentWindow {
+                    request_rate_rps: window.request_rate,
+                    latency_p99_ms: quantile_ns(&window.histograms.response_time, 0.99)
+                        .map(|ns| ns as f64 / 1e6),
+                }),
+            });
+        }
+        on_progress(&LiveView {
+            elapsed_secs: elapsed.as_secs_f64(),
+            remaining_secs: self.config.duration.saturating_sub(elapsed).as_secs_f64(),
             target_rps: if self.generating {
                 self.control.rate()
             } else {
                 0.0
             },
-            counts,
-            active_nodes: per_node.iter().filter(|n| n.active).count(),
+            totals: Totals::new(
+                &totals.counts,
+                &totals.first_errors,
+                &totals.packets,
+                totals.backpressure_drops,
+                totals.abandoned_requests,
+            ),
             window: self.latest_window.clone(),
-            per_node,
+            agents: Some(agents),
+            latencies,
             controller_state: self.control.state(),
         });
     }
 
-    /// Wait for `work`, and carry out commands meanwhile.
     async fn while_obeying<T>(&mut self, work: impl Future<Output = T>) -> T {
         let commands = self.commands.1.clone();
         tokio::pin!(work);
@@ -1666,7 +1805,12 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 self.cancelled = true;
                 self.stop_now = true;
             }
-            LeaderCommand::Hold(command) => self.control.hold(command),
+            LeaderCommand::Hold(command) => {
+                self.control.hold(command);
+                let at = self.began.map_or(Duration::ZERO, |began| began.elapsed());
+                self.holds.follow(&self.control, at);
+                self.tell_control();
+            }
             LeaderCommand::Signal { name, value } => {
                 self.pushed_signals
                     .push(name, value, std::time::Instant::now());
@@ -1677,6 +1821,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 reply,
             } => {
                 let _ = reply.send(self.control.reconfigure(&action, &params));
+                self.tell_control();
             }
             LeaderCommand::DescribeController { reply } => {
                 let view = self.control.view();
@@ -1742,10 +1887,6 @@ fn time_to_send_all(nodes: &[NodeOutcome]) -> f64 {
 
 /// What is known about a node that did not deliver its result.
 fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
-    let histograms = match &report.warmup {
-        Some(warmup) => report.histograms.since(warmup).unwrap_or_default(),
-        None => report.histograms.clone(),
-    };
     let duration_secs = (report.elapsed_secs - warmup.as_secs_f64()).max(0.0);
     NodeResult {
         // Not known, and only needed for figures that are missing as well.
@@ -1753,16 +1894,31 @@ fn last_known_result(report: &WindowReport, warmup: Duration) -> NodeResult {
         duration_secs,
         // It was sending until then.
         last_sent_secs: duration_secs,
-        counts: report.measured,
-        abandoned_requests: 0,
-        packets: report.packets,
-        histograms,
-        header_counts: report.header_counts.clone(),
-        saturation: SaturationInfo {
-            assessment: report.saturation.assessment,
-            client_signals: report.saturation.client_signals.clone(),
-            ..Default::default()
+        tally: Tally {
+            histograms: match &report.warmup {
+                Some(warmup) => report.histograms.since(warmup).unwrap_or_default(),
+                None => report.histograms.clone(),
+            },
+            ..reported(report)
         },
+        saturation: report.saturation.clone(),
+        is_partial: true,
+    }
+}
+
+/// What a report says about the requests since the warmup, apart from their latencies.
+fn reported(report: &WindowReport) -> Tally {
+    Tally {
+        counts: report.measured,
+        backpressure_drops: report.backpressure_drops,
+        packets: report.packets,
+        header_counts: report.header_counts.clone(),
+        first_errors: report.first_errors.clone(),
+        // Only the result has these.
+        abandoned_requests: None,
+        latency_overflow_count: None,
+        stuck_threads: None,
+        histograms: LatencyHistograms::default(),
     }
 }
 
@@ -1812,15 +1968,17 @@ mod tests {
         report.packets.sent = 80;
         report.packets.lost = 9;
         let result = last_known_result(&report, Duration::from_secs(5));
-        assert_eq!(result.packets, report.packets);
+        assert_eq!(result.tally.packets, report.packets);
+        // So that nobody takes its last window for the whole test.
+        assert!(result.is_partial);
         assert_eq!(result.duration_secs, 7.0);
-        assert_eq!(result.counts.requests, 70);
-        assert_eq!(result.histograms.response_time.len(), 70);
-        assert!(result.histograms.response_time.min() > 4_000_000);
+        assert_eq!(result.tally.counts.requests, 70);
+        assert_eq!(result.tally.histograms.response_time.len(), 70);
+        assert!(result.tally.histograms.response_time.min() > 4_000_000);
 
         report.warmup = None;
         let result = last_known_result(&report, Duration::ZERO);
-        assert_eq!(result.histograms.response_time.len(), 100);
+        assert_eq!(result.tally.histograms.response_time.len(), 100);
     }
 
     #[test]

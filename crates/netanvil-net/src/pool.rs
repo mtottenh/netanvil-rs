@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use compio::runtime::Runtime;
-use netanvil_types::ExecutionError;
+use netanvil_types::{ConnectionUse, ExecutionError};
 
 use crate::attempt::Attempt;
 use crate::oneshot::{oneshot, Receiver, Sender};
@@ -210,6 +210,17 @@ impl<K: Key, C: Reusable> Pool<K, C> {
     /// Requests waiting for a connection.
     pub fn waiting(&self) -> usize {
         self.0.waiting.get()
+    }
+
+    /// Both numbers, and whether the limit over all targets is what lets requests
+    /// wait.
+    pub fn connection_use(&self) -> ConnectionUse {
+        ConnectionUse {
+            open: self.open() as u64,
+            waiting: self.waiting() as u64,
+            at_file_limit: self.waiting() > 0 && self.0.is_full(),
+            has_streams: false,
+        }
     }
 
     /// Get an idle connection for `key`, or permission to open one, waiting
@@ -684,6 +695,22 @@ impl<K: Key, C: Reusable> Lease<K, C> {
         &mut parts.expect("only taken apart when consumed").0
     }
 
+    /// The new connection is open, and `attempt` is about to send something on it.
+    ///
+    /// Fails if it took all of the timeout until now. Then others can have the connection
+    /// as it is, if it `may_be_reused`.
+    pub fn in_time(self, attempt: &Attempt, may_be_reused: bool) -> Result<Self, ExecutionError> {
+        match attempt.wait().may_send(Instant::now()) {
+            Ok(()) => Ok(self),
+            Err(e) => {
+                if may_be_reused {
+                    self.release();
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Return the connection for reuse. Only correct at a message boundary.
     pub fn release(self) {
         let (conn, key, mut slot) = self.take();
@@ -1046,6 +1073,26 @@ mod tests {
         lease.release();
         assert!(poll(second.as_mut()).is_ready());
         assert_eq!(pool.waiting(), 0);
+    }
+
+    /// More connections to each target only help if there can be more of them at all.
+    #[test]
+    fn it_is_known_which_limit_lets_requests_wait() {
+        for (max_connections, max_total) in [(1, 9), (9, 1), (1, 1)] {
+            let (pool, shared) = pool_with_total(max_connections, max_total);
+            let lease = open(&pool, "a", Conn::new(1, &shared));
+            let of = |waiting, at_file_limit| ConnectionUse {
+                open: 1,
+                waiting,
+                at_file_limit,
+                has_streams: false,
+            };
+            assert_eq!(pool.connection_use(), of(0, false));
+            let mut waiting = Box::pin(pool.acquire(&"a"));
+            assert!(poll(waiting.as_mut()).is_pending());
+            assert_eq!(pool.connection_use(), of(1, max_total == 1));
+            drop((waiting, lease));
+        }
     }
 
     #[test]

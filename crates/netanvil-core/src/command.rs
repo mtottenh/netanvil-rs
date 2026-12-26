@@ -35,6 +35,11 @@ pub enum WorkerCommand {
     ControllerInfo {
         response_tx: flume::Sender<ControllerView>,
     },
+    /// The same for somebody who asks again and again, without all steps of a long
+    /// schedule.
+    ControllerInBrief {
+        response_tx: flume::Sender<ControllerView>,
+    },
 }
 
 /// Commands sent from coordinator to the timer thread.

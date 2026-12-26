@@ -1,9 +1,11 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use crate::controller::{ControllerInfo, ControllerType};
+use crate::controller::{ControllerInfo, ControllerMetric, ControllerType};
 use crate::counts::Counts;
-use crate::metrics::{MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision};
+use crate::metrics::{
+    ConnectionUse, MetricsSnapshot, MetricsSummary, PacketCounterDeltas, RateDecision,
+};
 use crate::request::{ExecutionResult, HttpRequestSpec, ProtocolSpec, RequestContext};
 use crate::target::{TargetChanges, Targets};
 
@@ -197,6 +199,13 @@ pub trait RequestExecutor {
     /// dropped request.
     fn in_flight_limit_reached(&self) {}
 
+    /// How the connections are used right now. `None` if that is not known, such
+    /// as when a library lets requests wait and does not say so. Called for each
+    /// report of the worker, not for each request.
+    fn connection_use(&self) -> Option<ConnectionUse> {
+        None
+    }
+
     /// Return the packet counter source shared with this executor.
     /// Called once per I/O worker at setup time, not on the hot path.
     fn packet_counter_source(&self) -> Option<Self::PacketSource> {
@@ -388,11 +397,9 @@ pub trait RateController {
     /// stays authoritative.
     fn resume_from(&mut self, _rps: f64) {}
 
-    /// Return controller-specific state as key-value pairs for Prometheus.
-    /// The distributed coordinator includes these in progress updates so
-    /// they can be rendered as gauges (e.g., ramp ceiling, effective ceiling).
+    /// Metrics of this controller, for Prometheus.
     /// Default: empty (no custom state to export).
-    fn controller_state(&self) -> Vec<(&'static str, f64)> {
+    fn controller_state(&self) -> Vec<ControllerMetric> {
         Vec::new()
     }
 
@@ -405,6 +412,13 @@ pub trait RateController {
             editable_actions: vec![],
             params: serde_json::Value::Null,
         }
+    }
+
+    /// The same for somebody who asks again and again. A schedule can have many
+    /// thousands of steps, so this only has those near the current one. Default:
+    /// everything, for controllers that have little to say.
+    fn controller_info_in_brief(&self) -> ControllerInfo {
+        self.controller_info()
     }
 
     /// Called when the test ends. A controller that records its decisions has to

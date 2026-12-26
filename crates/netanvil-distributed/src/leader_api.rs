@@ -14,26 +14,26 @@ use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use netanvil_proto::cluster::{RevocationList, TestRef};
+use netanvil_proto::cluster::{RevocationList, TestRef, RELEASE};
 use netanvil_proto::{
-    HoldResponse, PushSignalRequest, ReleaseResponse, UpdateControllerRequest, UpdateRateRequest,
+    HoldResponse, LiveView, PushSignalRequest, ReleaseResponse, ResultDocument,
+    UpdateControllerRequest, UpdateRateRequest,
 };
 use netanvil_serve::{
-    route, timestamp, About, ApiResponse, Caller, JsonBody, Path, Permission, Query, Refused,
-    Route, Routes, Service,
+    elsewhere, json as send_json, route, timestamp, About, ApiResponse, Caller, Explain, JsonBody,
+    LargeAnswers, Look, Path, Permission, Query, Refused, Route, Routes, Service,
 };
-use netanvil_types::old_format::explain_test;
+use netanvil_types::old_format::{explain_test, IF_LARGE};
 use netanvil_types::{ControllerView, TestConfig, HIDDEN};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::agents::{AgentStatus, PastUse};
-use crate::coordinator::DistributedProgressUpdate;
 use crate::leader_server::{
     __path_get_metrics_prometheus, get_metrics_prometheus, LeaderMetricsState,
 };
-use crate::result_store::StoredTestResult;
-use crate::test_info::{TestId, TestInfo};
-use crate::test_queue::{CancelResult, EnqueueError, NotSent, TestQueue};
+use crate::live::{self, Question};
+use crate::test_info::{TestId, TestInfo, TestStatus};
+use crate::test_queue::{CancelResult, NotSent, TestQueue};
 
 /// Shared state for the leader API server.
 pub struct LeaderApiState {
@@ -68,13 +68,14 @@ fn routes() -> Routes<Arc<LeaderApiState>> {
     Routes::default()
         .health()
         .add(metrics, route!(get_metrics_prometheus))
-        .add(look, route!(list_tests))
-        .add(look, route!(get_test))
-        .add(look, route!(get_result))
+        .add_large(look, route!(list_tests))
+        .add_large(look, route!(get_test))
+        .add_large(look, route!(get_result))
         .add(look, route!(get_metrics))
-        .add(look, route!(get_controller))
+        .add(look, route!(get_live))
+        .add_large(look, route!(get_controller))
         .add(look, route!(list_agents))
-        .add(submit, route!(create_test))
+        .add_large(submit, route!(create_test))
         .add(signal, route!(put_signal))
         .add(change, route!(cancel_test))
         .add(change, route!(put_rate))
@@ -92,7 +93,7 @@ fn not_sent(state: &LeaderApiState, id: &TestId, why: NotSent) -> Refused {
         NotSent::NotAllowed(refused) => refused,
         _ if state.queue.get_info(id).is_none() => no_such_test(),
         NotSent::NotRunning => Refused::conflict("test not running"),
-        NotSent::Ending => Refused::conflict("the test is ending and sends no more requests"),
+        NotSent::Ending => Refused::conflict(why.to_string()),
     }
 }
 
@@ -107,14 +108,27 @@ fn sees_all(caller: &Caller, test: &TestInfo) -> bool {
 }
 
 /// The errors of a plugin can quote its code.
-fn hide_errors(test: &mut TestInfo, result: Option<&mut StoredTestResult>) {
-    if test.plugin_sha256.is_none() {
-        return;
+fn hide_errors(test: &mut TestInfo, result: Option<&mut ResultDocument>) {
+    let has_plugin = test.plugin_sha256.is_some();
+    if has_plugin {
+        hide(&mut test.error);
     }
-    let of_nodes = result.into_iter().flat_map(|r| &mut r.nodes);
-    let errors = of_nodes.map(|node| &mut node.error);
-    for error in errors.chain([&mut test.error]).flatten() {
-        *error = HIDDEN.into();
+    let Some(result) = result else { return };
+    if has_plugin {
+        hide(&mut result.error);
+    }
+    result.figures.totals.hide_messages();
+    for agent in result.agents.iter_mut().flatten() {
+        if has_plugin {
+            hide(&mut agent.error);
+        }
+        agent.figures.totals.hide_messages();
+    }
+}
+
+fn hide(text: &mut Option<String>) {
+    if text.is_some() {
+        *text = Some(HIDDEN.into());
     }
 }
 
@@ -129,26 +143,54 @@ struct ListTestsQuery {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct CancelQuery {
+    /// `true` ends the wait for the requests in flight or does not begin it, and `false`
+    /// never ends it. Without this, a second request does.
+    now: Option<bool>,
+}
+
 // --- Answers ----------------------------------------------------------------
 
+/// A test that was put into the queue.
 #[derive(Serialize, ToSchema)]
 struct Submitted {
     ok: bool,
     test: Option<TestInfo>,
-    /// For each certificate that would end before the test if it began now.
+    /// Why it would fail if it began now: agents that this leader could not use when it looked
+    /// last, and certificates that would end before the test.
     warnings: Vec<String>,
 }
 
+/// Tests that this leader knows, also from before it was started.
 #[derive(Serialize, ToSchema)]
 struct Tests {
     tests: Vec<TestInfo>,
 }
 
+/// A test that has ended.
+#[derive(Serialize, ToSchema)]
+struct Finished {
+    #[schema(value_type = String)]
+    id: TestId,
+    status: TestStatus,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+    /// Why it has no result, or not a complete one.
+    error: Option<String>,
+    /// Why it could not be stored, in which case it is lost when the leader ends.
+    not_stored: Option<String>,
+    result: Option<ResultDocument>,
+}
+
+/// The agents that this leader was given.
 #[derive(Serialize, ToSchema)]
 struct Agents {
     agents: Vec<Agent>,
 }
 
+/// What this leader knows about one of its agents.
 #[derive(Serialize, ToSchema)]
 struct Agent {
     /// The address if the agent has never answered.
@@ -197,26 +239,47 @@ struct Use {
         (status = 200, body = Submitted),
         (status = 400, body = ApiResponse, description = "What is wrong with the request"),
         (status = 403, body = ApiResponse, description = "It has a plugin, for which the client needs another permission"),
+        (status = 413, body = ApiResponse, description = "The test is too large"),
+        (status = 429, body = ApiResponse, description = "The client has too many tests waiting"),
         (status = 500, body = ApiResponse, description = "It could not be stored"),
+        (status = 503, body = ApiResponse, description = "There is no room for so large a test at the moment"),
     ),
     tag = "tests")]
 async fn create_test(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
+    look: Look,
     request: Request,
 ) -> Result<(Extension<About>, Json<Submitted>), Refused> {
-    let config: TestConfig = JsonBody::read(request, explain_test).await?;
-    let id = state.queue.enqueue(config, &caller).map_err(|e| match e {
-        EnqueueError::NotAllowed(refused) => refused,
-        EnqueueError::Invalid(e) => Refused::invalid(format!("invalid test: {e}")),
-        EnqueueError::Storage(_) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    let explain = Explain {
+        explain: explain_test,
+        if_large: IF_LARGE,
+    };
+    let queue = state.queue.clone();
+    let store = move |config: TestConfig| Ok(queue.store_new(config, &caller)?);
+    let stored = JsonBody::read(request, Some(explain), store).await;
+    let stored = stored.map_err(|mut refused| {
+        // It is an option of the command line.
+        if refused.error.contains("unknown field `dashboard`") {
+            refused.error = "a test cannot have a `dashboard` of its own here, where nobody \
+                             sees a terminal. To see this test on yours: netanvil-cli watch \
+                             --leader HOST:PORT"
+                .into();
+        }
+        refused
     })?;
+    // Whoever has removed the client from the list of users since then has also looked for
+    // stored tests of theirs, and may have missed this one.
+    let looked = look.again().await;
+    // Both can take a while: to accept it, and to forget a large one.
+    let accept = move || looked.and_then(|()| Ok(stored.enqueue()?));
+    let id = elsewhere(accept).await?;
     let test = state.queue.get_info(&id);
     // It may wait for hours, and nobody might look at it when it fails.
     let time = state.queue.longest(&id);
-    let too_short = time.map(|time| state.leader_metrics.too_short(time));
+    let obstacles = time.map(|time| state.leader_metrics.obstacles(time));
     let warning = |why| format!("if this test started now, it would fail: {why}");
-    let warnings = too_short.into_iter().flatten().map(warning).collect();
+    let warnings = obstacles.into_iter().flatten().map(warning).collect();
     let body = Json(Submitted {
         ok: true,
         test,
@@ -230,17 +293,26 @@ async fn create_test(
     params(ListTestsQuery),
     responses(
         (status = 200, body = Tests),
+        (status = 503, body = ApiResponse, description = "The list is long, and the client has not received another one yet"),
     ),
     tag = "tests")]
 async fn list_tests(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
+    answers: LargeAnswers,
     Query(params): Query<ListTestsQuery>,
-) -> Json<Tests> {
+) -> Result<Response, Refused> {
+    let client = caller.clone();
+    // There can be thousands.
+    let list = elsewhere(move || Ok(tests(&state, &caller, &params)));
+    answers.send(&client, list).await
+}
+
+fn tests(state: &LeaderApiState, caller: &Caller, params: &ListTestsQuery) -> Tests {
     let mut tests = state.queue.list();
 
     if let Some(ref status_filter) = params.status {
-        tests.retain(|t| format!("{}", t.status) == *status_filter);
+        tests.retain(|t| t.status.to_string() == *status_filter);
     }
     if let Some(n) = params.limit {
         tests.truncate(n);
@@ -248,12 +320,11 @@ async fn list_tests(
     for test in &mut tests {
         // A list is for an overview.
         test.changes.clear();
-        if !sees_all(&caller, test) {
+        if !sees_all(caller, test) {
             hide_errors(test, None);
         }
     }
-
-    Json(Tests { tests })
+    Tests { tests }
 }
 
 /// A test, with its `config`, and while it runs with its `progress`.
@@ -263,146 +334,164 @@ async fn list_tests(
     responses(
         (status = 200, body = TestInfo, description = "With `config` and `progress` as well"),
         (status = 404, body = ApiResponse, description = "There is no such test"),
+        (status = 503, body = ApiResponse, description = "The test is large, and the client has not received another one yet"),
     ),
     tag = "tests")]
 async fn get_test(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
+    answers: LargeAnswers,
     Path(id): Path<String>,
-) -> Answer<Value> {
+) -> Result<Response, Refused> {
     let id = TestId(id);
-    let mut info = state.queue.get_info(&id).ok_or_else(no_such_test)?;
-    let progress = state.queue.get_progress(&id);
-    let sees_all = sees_all(&caller, &info);
+    let size = state.queue.size_of_entry(&id);
+    let place = answers.wait(&caller, size).await?;
+    // The work goes on if the client hangs up, and then needs the place as well.
+    let answer = move || Ok(send_json(test_json(&state, &caller, &id)?, place));
+    elsewhere(answer).await
+}
+
+fn test_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Vec<u8>, Refused> {
+    #[derive(Serialize)]
+    struct Shown {
+        #[serde(flatten)]
+        info: TestInfo,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        progress: Option<LiveView>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        config: Option<Config>,
+    }
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Config {
+        All(Box<TestConfig>),
+        WithoutContent(Value),
+    }
+    let mut info = state.queue.get_info(id).ok_or_else(no_such_test)?;
+    let mut progress = state.queue.get_progress(id);
+    let sees_all = sees_all(caller, &info);
     if !sees_all {
         hide_errors(&mut info, None);
+        if let Some(progress) = &mut progress {
+            progress.totals.hide_messages();
+        }
     }
 
-    let mut resp = serde_json::to_value(&info).unwrap_or_default();
-    if let Some(progress) = progress {
-        let numbers = LiveMetrics::from(&progress);
-        resp["progress"] = serde_json::to_value(numbers).unwrap_or_default();
-    }
-
-    if let Some(entry) = state.queue.get_entry(&id) {
-        resp["config"] = match sees_all {
-            true => serde_json::to_value(&entry.config).unwrap_or_default(),
-            false => entry.config.without_content(),
-        };
-    }
-
-    Ok(Json(resp))
+    let config = state.queue.get_entry(id).map(|entry| match sees_all {
+        true => Config::All(entry.config.into()),
+        false => Config::WithoutContent(entry.config.without_content()),
+    });
+    to_json(&Shown {
+        info,
+        progress,
+        config,
+    })
 }
 
 /// The result of a test that has ended, also if it was cancelled or has failed.
 #[utoipa::path(get, path = "/tests/{id}/result",
     responses(
-        (status = 200, body = Object),
+        (status = 200, body = Finished),
         (status = 404, body = ApiResponse, description = "There is no such test, or it has not ended"),
     ),
     tag = "tests")]
 async fn get_result(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
+    answers: LargeAnswers,
     Path(id): Path<String>,
-) -> Answer<Value> {
+) -> Result<Response, Refused> {
     let id = TestId(id);
-    let Some((mut info, mut result)) = state.queue.get_finished(&id) else {
-        return Err(match state.queue.get_info(&id) {
+    // It has a verdict on every criterion of the test.
+    let size = state.queue.size_of_entry(&id);
+    let place = answers.wait(&caller, size).await?;
+    let answer = move || Ok(send_json(result_json(&state, &caller, &id)?, place));
+    elsewhere(answer).await
+}
+
+fn result_json(state: &LeaderApiState, caller: &Caller, id: &TestId) -> Result<Vec<u8>, Refused> {
+    let finished = state.queue.get_finished(id);
+    let Some((mut info, mut result)) = finished else {
+        return Err(match state.queue.get_info(id) {
             Some(_) => Refused::not_found("test not yet complete"),
             None => no_such_test(),
         });
     };
-    if !sees_all(&caller, &info) {
+    if !sees_all(caller, &info) {
         hide_errors(&mut info, result.as_mut());
     }
-    Ok(Json(json!({
-        "id": info.id,
-        "status": info.status,
-        "started_at": info.started_at,
-        "completed_at": info.completed_at,
-        "result": result,
-        "error": info.error,
-        "not_stored": info.not_stored,
-    })))
+    to_json(&Finished {
+        id: info.id,
+        status: info.status,
+        started_at: info.started_at,
+        completed_at: info.completed_at,
+        error: info.error,
+        not_stored: info.not_stored,
+        result,
+    })
 }
 
-/// The latest numbers of a running test. Those of requests are since the end of the
-/// warmup, rates and latencies of the latest window.
-#[derive(Serialize, ToSchema)]
-struct LiveMetrics {
-    elapsed_secs: f64,
-    remaining_secs: f64,
-    target_rps: f64,
-    /// Completed requests per second.
-    current_rps: f64,
-    total_requests: u64,
-    total_errors: u64,
-    timeouts: u64,
-    rejected: u64,
-    not_connected: u64,
-    broken: u64,
-    client_errors: u64,
-    generator_errors: u64,
-    in_flight_drops: u64,
-    /// Agents that generate load.
-    active_nodes: usize,
-    /// `null` if nothing completed in the window. So are the others.
-    latency_p50_ms: Option<f64>,
-    latency_p90_ms: Option<f64>,
-    latency_p99_ms: Option<f64>,
-    service_time_p99_ms: Option<f64>,
-    throughput_send_mbps: Option<f64>,
-    throughput_recv_mbps: Option<f64>,
-}
-
-impl From<&DistributedProgressUpdate> for LiveMetrics {
-    fn from(p: &DistributedProgressUpdate) -> Self {
-        let ms = |ns: Option<u64>| ns.map(|ns| ns as f64 / 1e6);
-        let mbps = |bytes: Option<f64>| bytes.map(|bytes| bytes * 8.0 / 1e6);
-        let w = &p.window;
-        Self {
-            elapsed_secs: p.elapsed.as_secs_f64(),
-            remaining_secs: p.remaining.as_secs_f64(),
-            target_rps: p.target_rps,
-            current_rps: w.request_rate,
-            total_requests: p.counts.requests,
-            total_errors: p.counts.errors,
-            timeouts: p.counts.timeouts,
-            rejected: p.counts.rejected,
-            not_connected: p.counts.not_connected,
-            broken: p.counts.broken(),
-            client_errors: p.counts.client_errors,
-            generator_errors: p.counts.generator_errors,
-            in_flight_drops: p.counts.in_flight_drops,
-            active_nodes: p.active_nodes,
-            latency_p50_ms: ms(w.latency_p50_ns),
-            latency_p90_ms: ms(w.latency_p90_ns),
-            latency_p99_ms: ms(w.latency_p99_ns),
-            service_time_p99_ms: ms(w.service_time_p99_ns),
-            throughput_send_mbps: mbps(w.throughput_send_bps),
-            throughput_recv_mbps: mbps(w.throughput_recv_bps),
-        }
-    }
+fn to_json(shown: &impl Serialize) -> Result<Vec<u8>, Refused> {
+    let json = serde_json::to_vec(shown);
+    json.map_err(|e| Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 /// The latest numbers of a running test.
 #[utoipa::path(get, path = "/tests/{id}/metrics",
     responses(
-        (status = 200, body = LiveMetrics),
+        (status = 200, body = LiveView),
         (status = 404, body = ApiResponse, description = "The test is not running, or there are no numbers yet"),
     ),
     tag = "tests")]
 async fn get_metrics(
     State(state): State<Arc<LeaderApiState>>,
+    caller: Caller,
     Path(id): Path<String>,
-) -> Answer<LiveMetrics> {
-    match state.queue.get_progress(&TestId(id)) {
-        Some(progress) => Ok(Json(LiveMetrics::from(&progress))),
-        None => Err(Refused::not_found(
+) -> Answer<LiveView> {
+    let id = TestId(id);
+    let Some(mut progress) = state.queue.get_progress(&id) else {
+        return Err(Refused::not_found(
             "no live metrics (test not running or wrong id)",
-        )),
+        ));
+    };
+    let test = state.queue.get_info(&id);
+    if !test.is_some_and(|test| sees_all(&caller, &test)) {
+        progress.totals.hide_messages();
     }
+    Ok(Json(progress))
+}
+
+/// What `netanvil-cli watch` shows: how the test and each of its agents are.
+///
+/// The form of the answer can change with every release.
+#[utoipa::path(get, path = "/tests/{id}/live",
+    params(Question),
+    responses(
+        (status = 200, body = Object),
+        (status = 404, body = ApiResponse, description = "There is no such test"),
+    ),
+    tag = "tests")]
+async fn get_live(
+    State(state): State<Arc<LeaderApiState>>,
+    Path(id): Path<String>,
+    caller: Caller,
+    Query(question): Query<Question>,
+) -> Answer<live::Answer> {
+    let known = state.queue.look(&TestId(id), &question);
+    let (mut info, mut news) = known.ok_or_else(no_such_test)?;
+    let may_change = sees_all(&caller, &info);
+    if !may_change {
+        news.hide_content(info.plugin_sha256.is_some());
+        hide_errors(&mut info, None);
+    }
+    // They would come again with each answer.
+    info.changes.clear();
+    Ok(Json(live::Answer {
+        release: RELEASE.into(),
+        info,
+        may_change,
+        news,
+    }))
 }
 
 /// The older name of `PUT /tests/{id}/hold`.
@@ -481,12 +570,20 @@ async fn delete_hold(
     tag = "tests")]
 async fn get_controller(
     State(state): State<Arc<LeaderApiState>>,
+    caller: Caller,
+    answers: LargeAnswers,
     Path(id): Path<String>,
-) -> Answer<ControllerView> {
+) -> Result<Response, Refused> {
     let id = TestId(id);
-    let answer = state.queue.get_controller_info(&id).await;
-    let view = answer.map_err(|e| not_sent(&state, &id, e))?;
-    view.map(Json).map_err(Refused::conflict)
+    // It can have any number of steps.
+    let view = async {
+        let answer = state.queue.get_controller_info(&id).await;
+        let view: ControllerView = answer
+            .map_err(|e| not_sent(&state, &id, e))?
+            .map_err(Refused::conflict)?;
+        Ok(view)
+    };
+    answers.send(&caller, view).await
 }
 
 /// Change the rate controller of a running test. `GET` on the same path has the actions
@@ -541,6 +638,7 @@ async fn put_signal(
 ///
 /// That one waits for its requests in flight. A second request ends the wait.
 #[utoipa::path(delete, path = "/tests/{id}",
+    params(CancelQuery),
     responses(
         (status = 200, body = Object, description = "`action` is `cancelled`, `stopping`, or `waiting` if the load had ended already"),
         (status = 404, body = ApiResponse, description = "There is no such test"),
@@ -552,9 +650,16 @@ async fn cancel_test(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
     Path(id): Path<String>,
+    Query(CancelQuery { now }): Query<CancelQuery>,
 ) -> Result<Response, Refused> {
     let action = |action| Json(json!({ "ok": true, "action": action })).into_response();
-    Ok(match state.queue.cancel(&TestId(id), &caller)? {
+    let id = TestId(id);
+    let queue = state.queue.clone();
+    let cancel = move || match now {
+        Some(now) => queue.stop(&id, now, &caller),
+        None => queue.cancel(&id, &caller),
+    };
+    Ok(match elsewhere(cancel).await? {
         CancelResult::Cancelled => action("cancelled"),
         CancelResult::NotForGood(why) => {
             let error = format!("cancelled, but that could not be stored: {why}");
@@ -563,8 +668,13 @@ async fn cancel_test(
         }
         CancelResult::Stopping => action("stopping"),
         CancelResult::OnlyWaiting => {
-            let message = "the test is over and only waits for its last requests; \
-                           to end that, send this request again";
+            let to_end = match now {
+                Some(_) => "add ?now=true to this request",
+                None => "send this request again",
+            };
+            let message = format!(
+                "the test is over and only waits for its last requests; to end that, {to_end}"
+            );
             Json(json!({ "ok": true, "action": "waiting", "message": message })).into_response()
         }
         CancelResult::AlreadyDone(status) => {
@@ -612,7 +722,7 @@ fn describe_agent(agent: &AgentStatus) -> Agent {
         error: agent.error.clone(),
         last_uses: last_uses.collect(),
         revocation_lists: agent.revocation_lists.clone(),
-        warnings: agent.warnings().cloned().collect(),
+        warnings: agent.warnings().map(String::from).collect(),
     }
 }
 
@@ -706,5 +816,22 @@ mod tests {
         });
         let shown = serde_json::to_value(describe_agent(&AgentStatus::unknown("b:1")));
         assert_eq!(shown.unwrap(), unknown);
+
+        // One that some other program has made for this address.
+        let mut plain = agent;
+        plain.certificate.as_mut().unwrap().name = None;
+        let shown = serde_json::to_value(describe_agent(&plain)).unwrap();
+        assert_eq!(shown["certificate"], json!(null));
+        assert_eq!(shown["certificate_until"], expected["certificate_until"]);
+        let warnings = shown["warnings"].as_array().unwrap();
+        assert_eq!(
+            &warnings[1..],
+            ["used by somebody else", "has another list"]
+        );
+        let about_certificate = warnings[0].as_str().unwrap();
+        assert!(
+            about_certificate.contains("netanvil-cli certs"),
+            "{about_certificate}"
+        );
     }
 }

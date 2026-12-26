@@ -31,7 +31,7 @@ is [architecture.md](../architecture.md), and what comes next is in the
 | [4.10 Testing strategy](design/section-4-10-distributed-testing-strategy.md) | In part | Tests with real agents, lost answers and stopped processes, and models of a server for rate control. No simulation of a whole cluster |
 | [5.1 External API](design/section-5-1-external-api-design.md) | In part | HTTP with JSON, OpenAPI, certificates and permissions. No gRPC, and progress is polled, not streamed |
 | [5.2 Job scheduling](design/section-5-2-job-scheduling-design.md) | In part | A queue in order of arrival that survives a restart. No priorities, start times, recurring or dependent tests, or notifications |
-| [5.3 Client SDK and CLI](design/section-5-3-client-sdk-cli-design.md) | In part | The command line is built. There are no client libraries |
+| [5.3 Client SDK and CLI](design/section-5-3-client-sdk-cli-design.md) | In part | The command line and a dashboard in the terminal are built. There are no client libraries |
 
 The [implementation plan](implementation/README.md) has its phases checked off. The documents
 in `gaps/` and `netanvil-types-status/` describe a code base that has been replaced as a

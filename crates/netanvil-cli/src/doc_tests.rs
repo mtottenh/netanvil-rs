@@ -31,19 +31,21 @@ use std::time::Duration;
 use clap::{CommandFactory, FromArgMatches};
 use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
 use netanvil_certs::testing::Machine;
-use netanvil_certs::{files, Files, Lifetime, Request};
+use netanvil_certs::{files, Files, Lifetime, Places, Request};
 use netanvil_core::controller::autotune::{MAX_EXTENSION, MIN_DELAYS, MIN_INTERVALS, MIN_LIMIT};
 use netanvil_core::controller::{STALL_PATIENCE, WRONG_WAY_PATIENCE};
 use netanvil_core::engine::SETUP_TIMEOUT;
 use netanvil_distributed::client::MAX_ANSWER_BYTES;
 use netanvil_distributed::coordinator::{ANSWER_TIMEOUT, FINISH_MARGIN, STOP_NOW_TIMEOUT};
-use netanvil_distributed::{TestInfo, LOOK_AGAIN};
+use netanvil_distributed::{TestInfo, TestQueue, LOOK_AGAIN};
+use netanvil_login::{roles, Entrance, Issuer};
 use netanvil_proto::cluster::{
     lease_for, MAX_CA_NAME_BYTES, MAX_HEARTBEAT, MAX_LEADERS, MAX_WORD_BYTES,
 };
 use netanvil_proto::AGENT_START_TIMEOUT;
 use netanvil_serve::{
-    Audit, HealthPort, Kind, Name, Permission, Port, Route, Service, MAX_BODY_BYTES,
+    Audit, HealthPort, Kind, Name, Permission, Port, Route, Service, LOGIN_PATH, MAX_BODY_BYTES,
+    MAX_COMMAND_BYTES, MAX_VALUES,
 };
 use netanvil_types::{
     InFlightCap, PluginLimits, PluginType, Protocol, RateChangeLimitsConfig, RateConfig,
@@ -52,6 +54,7 @@ use netanvil_types::{
 
 use super::{Cli, Commands};
 use crate::access::Certificates;
+use crate::commands::{self, certs};
 
 /// Examples that are expected to fail: those that are wrong on purpose, for
 /// instance to show an error, and those that are ahead of the program. Each has
@@ -497,9 +500,14 @@ fn lex(line: &str) -> Result<Vec<Vec<String>>, LexError> {
 // Checking a command
 // ---------------------------------------------------------------------------
 
+#[path = "../tests/logins/mod.rs"]
+mod logins;
+
 /// Files that stand in for those of the examples.
 struct Fixtures {
     dir: tempfile::TempDir,
+    /// For the users of the daemon that has the same directory.
+    logins: logins::Logins,
     /// Has certificates of all kinds.
     machine: Machine,
 }
@@ -510,6 +518,7 @@ impl Fixtures {
         std::fs::write(dir.path().join("text"), "text").unwrap();
         std::fs::write(dir.path().join("rate.json"), rate_config_example()).unwrap();
         Self {
+            logins: logins::Logins::at(dir.path()),
             dir,
             machine: Machine::new(),
         }
@@ -530,6 +539,7 @@ impl Fixtures {
         let certs = self.machine.dir();
         let certificate = match option {
             "--certs" => Some(certs.path().into()),
+            "--login" => Some(self.logins.dir(Kind::Viewer)),
             "--tls-ca" | "--api-tls-ca" | "--target-ca" => Some(certs.trusted()),
             "--tls-cert" | "--api-tls-cert" | "--target-cert" => Some(certs.certificate(kind)),
             "--tls-key" | "--api-tls-key" | "--target-key" => Some(certs.key(kind)),
@@ -539,6 +549,7 @@ impl Fixtures {
             return Some(path.to_str().unwrap().into());
         }
         let name = match option {
+            "--results-dir" => return Some(self.path(".")),
             "--payload-file" | "--redis-password-file" => "text".into(),
             "--rate-config" => "rate.json".into(),
             "--artifact-dir" => "artifacts".into(),
@@ -581,12 +592,21 @@ impl Fixtures {
         }
         // Without the option, the certificates are in the directory of the reader.
         let has = |option: &str| words.iter().any(|word| word == option);
-        let is_service = ["agent", "leader", "leader-server"].contains(&command)
+        let needs_some = ["agent", "leader", "leader-server"].contains(&command)
             || command == "test" && has("--api-port");
-        if is_service && !has("--certs") {
+        let mut more: Vec<String> = Vec::new();
+        if needs_some && !has("--certs") {
             let certs = self.machine.dir().path().to_str().unwrap();
-            words.extend(["--certs".into(), certs.into()]);
+            more.extend(["--certs".into(), certs.into()]);
         }
+        if command == "leader-server" && !has("--results-dir") {
+            more.extend(["--results-dir".into(), self.path(".")]);
+        }
+        if command == "watch" && !has("--login") {
+            let login = self.logins.dir(Kind::Viewer);
+            more.extend(["--login".into(), login.to_str().unwrap().into()]);
+        }
+        words.extend(more);
         words
     }
 }
@@ -597,11 +617,12 @@ fn check_command(words: &[String], fixtures: &Fixtures) -> Result<(), String> {
         w.split_once('=')
             .is_some_and(|(name, _)| name.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
     };
-    let skipped = words
-        .iter()
-        .take_while(|w| *w == "sudo" || is_setting(w))
-        .count();
-    let words = &words[skipped..];
+    let words = match words {
+        [sudo, option, _user, command @ ..] if sudo == "sudo" && option == "-u" => command,
+        [sudo, command @ ..] if sudo == "sudo" => command,
+        command => command,
+    };
+    let words = &words[words.iter().take_while(is_setting).count()..];
     let Some(program) = words.first() else {
         return Ok(());
     };
@@ -640,6 +661,8 @@ fn check_command(words: &[String], fixtures: &Fixtures) -> Result<(), String> {
         },
         "ln" if matches!(args[..], ["-s" | "-sf", _, _]) => Ok(()),
         "cp" if args.len() == 2 => Ok(()),
+        // Where a daemon looks if nobody says anything else, and for its user only.
+        "install" if args == ["-d", "-o", "netanvil", "-m", "700", Places::OF_THE_DAEMON] => Ok(()),
         "cd" if args.len() == 1 => Ok(()),
         "rustup" if args.starts_with(&["target", "add"]) => Ok(()),
         "python3" if args.starts_with(&["-m", "http.server"]) => Ok(()),
@@ -694,6 +717,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             certs,
             cpus: _,
             output: _,
+            dashboard: _,
         } => {
             let config = test.into_config(given).map_err(failed)?;
             crate::commands::test::check(config, api_port, certs).map_err(|f| failed(f.error))?;
@@ -706,6 +730,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             certs,
             files,
             metrics_port,
+            dashboard: _,
         } => {
             let config = test.into_config(given).map_err(failed)?;
             crate::commands::leader::check(config, certs, files, metrics_port)
@@ -733,10 +758,10 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             certs,
             files,
             api_files,
-            exposure,
+            exposure: _,
             listen: _,
             workers: _,
-            results_dir: _,
+            daemon,
             max_results: _,
             audit_log: _,
             metrics_port: _,
@@ -745,12 +770,23 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             external_metrics_field: _,
         } => {
             let certificates = Certificates::new(certs).map_err(failed)?;
-            certificates
-                .leader_api(api_files, exposure)
-                .map_err(failed)?;
+            let api_files = certificates.api(api_files).map_err(failed)?;
             certificates.leader(files).map_err(failed)?;
+            daemon.check().map_err(failed)?;
+            daemon
+                .entrance(&api_files, Audit::default())
+                .map_err(failed)?;
+        }
+        Commands::Watch {
+            leader,
+            login,
+            test: _,
+        } => {
+            crate::commands::watch::check(&leader, login).map_err(failed)?;
         }
         Commands::Certs(args) => args.check().map_err(failed)?,
+        // The parser knows all that can be wrong with the arguments alone.
+        Commands::Users(_) | Commands::Login(_) | Commands::Logout(_) => {}
     }
     Ok(())
 }
@@ -828,10 +864,26 @@ fn check_curl(args: &[&str]) -> Result<(), String> {
     let name = certificate.strip_suffix(".crt");
     let name = name.filter(|name| key == format!("{name}.key"));
     let name = name.ok_or("--cert and --key have to be KIND.crt and KIND.key")?;
-    let kind: Kind = name.rsplit('/').next().unwrap_or_default().parse()?;
-    services.retain(|(port, needed)| port.permissions(kind).contains(needed));
-    if services.is_empty() {
-        return Err(format!("nobody of kind {kind} may use {method} {path}"));
+    match name.rsplit('/').next().unwrap_or_default() {
+        // From a login, which can be that of anybody.
+        "client" => {
+            services.retain(|(port, _)| port.has_users());
+            if services.is_empty() {
+                return Err(format!("no service with users has {method} {path}"));
+            }
+        }
+        kind => {
+            let kind: Kind = kind.parse()?;
+            services.retain(|(port, needed)| {
+                !port.has_users() && port.permissions(kind).contains(needed)
+            });
+            if services.is_empty() {
+                return Err(format!(
+                    "nobody with a certificate of kind {kind} may use {method} {path}. For a \
+                     leader daemon, it is client.crt"
+                ));
+            }
+        }
     }
     let Some(body) = body else {
         return match method {
@@ -1146,7 +1198,8 @@ fn endpoints_in_the_documentation_exist() {
                     false => path.trim_end_matches([',', '.', ':', ';', '_']),
                 };
                 found += 1;
-                if services(method, path).is_empty() {
+                let is_login = (method, path) == ("POST", LOGIN_PATH);
+                if !is_login && services(method, path).is_empty() {
                     failures.push(format!("{file}:{}: no API has {method} {path}", i + 1));
                 }
             }
@@ -1183,13 +1236,17 @@ fn manual_pages_name_all_endpoints() {
 #[test]
 fn everybody_can_do_what_the_documentation_says() {
     let text = read("docs/architecture.md");
-    // The last cell of the row that begins with this.
-    let last_cell = |first: &str| {
+    // The row that begins with this.
+    let row = |first: &str| {
         let row = format!("| {first} |");
         let row = text.lines().find(|line| line.starts_with(&row));
         let row = row.unwrap_or_else(|| panic!("there is no row for {first}"));
-        let cells: Vec<_> = row.trim_matches(['|', ' ']).split(" | ").collect();
-        let mut kinds: Vec<_> = cells.last().unwrap().split(", ").collect();
+        row.trim_matches(['|', ' '])
+            .split(" | ")
+            .collect::<Vec<_>>()
+    };
+    let sorted = |cell: &str| {
+        let mut kinds: Vec<_> = cell.split(", ").collect();
         kinds.sort();
         kinds.join(", ")
     };
@@ -1200,15 +1257,13 @@ fn everybody_can_do_what_the_documentation_says() {
         kinds.sort();
         kinds.join(", ")
     };
-    let ports = [Port::Agent, Port::Test, Port::LeaderServer];
     let all = Kind::ALL.iter().flat_map(|kind| kind.permissions());
     for permission in all.collect::<HashSet<_>>() {
         let has = |port: Port, kind| port.permissions(kind).contains(permission);
-        assert_eq!(
-            last_cell(&format!("`{permission:?}`")),
-            kinds(&has, &ports),
-            "{permission:?}"
-        );
+        let [.., who] = row(&format!("`{permission:?}`"))[..] else {
+            panic!("{permission:?}");
+        };
+        assert_eq!(sorted(who), kinds(&has, &Port::ALL), "{permission:?}");
     }
     let counts = |port: Port, kind| !port.permissions(kind).is_empty();
     for (service, port) in [
@@ -1216,7 +1271,15 @@ fn everybody_can_do_what_the_documentation_says() {
         ("`leader-server`", Port::LeaderServer),
         ("`test --api-port`, `leader --metrics-port`", Port::Test),
     ] {
-        assert_eq!(last_cell(service), kinds(&counts, &[port]), "{service}");
+        let [_, _, who, signed_by] = row(service)[..] else {
+            panic!("{service}");
+        };
+        assert_eq!(sorted(who), kinds(&counts, &[port]), "{service}");
+        let expected = match port.has_users() {
+            true => "The CA of this leader for its users",
+            false => "The CA of the cluster",
+        };
+        assert!(signed_by.starts_with(expected), "{service}: {signed_by}");
     }
 }
 
@@ -1225,9 +1288,32 @@ const OF_ANOTHER_COMMAND: &[(&str, &str, &str)] = &[
     ("man/netanvil-cli-leader.1.scd", "--artifact-dir", "agent"),
     ("man/netanvil-cli-leader.1.scd", "--cpu-layout", "agent"),
     ("man/netanvil-cli-leader.1.scd", "--node-id", "agent"),
-    // It says who has to be reached by which address.
+    // It says who has to be reached by which address, and what needs a certificate.
     ("man/netanvil-cli-certs.1.scd", "--workers", "leader"),
+    ("man/netanvil-cli-certs.1.scd", "--metrics-port", "leader"),
+    ("man/netanvil-cli-certs.1.scd", "--api-port", "test"),
+    // What users have to do when the CA is another one.
+    ("man/netanvil-cli-certs.1.scd", "--ca-fingerprint", "login"),
+    // Its examples begin with a user.
+    ("man/netanvil-cli-leader-server.1.scd", "--as", "users"),
+    ("man/netanvil-cli-leader-server.1.scd", "--ssh-key", "users"),
+    ("man/netanvil-cli-login.1.scd", "--until", "users"),
+    ("man/netanvil-cli-login.1.scd", "--add-ssh-key", "users"),
+    ("man/netanvil-cli-login.1.scd", "--end-logins", "users"),
+    ("man/netanvil-cli-login.1.scd", "--leader", "watch"),
+    ("man/netanvil-cli-watch.1.scd", "--dashboard", "test"),
+    ("man/netanvil-cli-watch.1.scd", "--out", "login"),
+    ("man/netanvil-dashboard.7.scd", "--leader", "watch"),
 ];
+
+/// The manual page of a command, which some share.
+fn page_of(command: &str) -> String {
+    let command = match command {
+        "logout" => "login",
+        command => command,
+    };
+    format!("man/netanvil-cli-{command}.1.scd")
+}
 
 fn options(command: &clap::Command) -> BTreeSet<String> {
     let args = command.get_arguments().filter(|arg| !arg.is_hide_set());
@@ -1321,14 +1407,26 @@ fn manual_pages_name_all_options_and_no_others() {
         (
             "man/netanvil-rate-control.7.scd",
             BTreeSet::new(),
+            test_and_leader.clone(),
+        ),
+        (
+            "man/netanvil-dashboard.7.scd",
+            BTreeSet::new(),
             test_and_leader,
         ),
     ];
-    let commands = ["test", "agent", "leader", "leader-server", "certs"];
-    let names: Vec<_> = commands
-        .iter()
-        .map(|name| format!("man/netanvil-cli-{name}.1.scd"))
-        .collect();
+    let commands = [
+        "test",
+        "agent",
+        "leader",
+        "leader-server",
+        "watch",
+        "certs",
+        "users",
+        "login",
+        "logout",
+    ];
+    let names = commands.map(page_of);
     for (name, page) in commands.iter().zip(&names) {
         // --debug is in netanvil-cli(1).
         let mut required = of(name);
@@ -1338,6 +1436,9 @@ fn manual_pages_name_all_options_and_no_others() {
         // It says which fields of a test are which options.
         if *name == "leader-server" {
             allowed.extend(of("leader"));
+        }
+        for (other, _) in commands.iter().zip(&names).filter(|(_, p)| *p == page) {
+            allowed.extend(of(other));
         }
         pages.push((page.as_str(), required, allowed));
     }
@@ -1452,8 +1553,7 @@ fn manual_pages_give_the_defaults_of_the_program() {
         defaults(&netanvil_test_servers::cli::command()),
     )];
     for command in cli.get_subcommands().filter(|c| c.get_name() != "help") {
-        let page = format!("man/netanvil-cli-{}.1.scd", command.get_name());
-        pages.push((page, defaults(command)));
+        pages.push((page_of(command.get_name()), defaults(command)));
     }
     let mut failures = Vec::new();
     for (page, defaults) in &pages {
@@ -1694,6 +1794,11 @@ fn limits_of_services() -> Vec<Place> {
     );
     let unproven = Service::MAX_UNPROVEN_CONNECTIONS;
     let (head, body) = (Service::MAX_HEAD_BYTES / 1024, MAX_BODY_BYTES / 1024 / 1024);
+    let command = MAX_COMMAND_BYTES / 1024;
+    let waiting = TestQueue::MAX_WAITING_BYTES / 1024 / 1024;
+    let tests = format!("{},000 tests", TestQueue::MAX_WAITING_TESTS / 1000);
+    let targets = format!("{},000 targets", TestQueue::MAX_TARGETS / 1000);
+    let values = format!("{},000,000 values", MAX_VALUES / 1_000_000);
     let (proof, for_body) = (
         Service::PROOF_TIMEOUT.as_secs(),
         Service::BODY_TIMEOUT.as_secs(),
@@ -1711,7 +1816,10 @@ fn limits_of_services() -> Vec<Place> {
         ),
         (
             "| Body |",
-            format!("then {body} MiB within {for_body} seconds."),
+            format!(
+                "then {command} KiB, or {body} MiB [where one can be large](#limits-for-large-tests), \
+                 within {for_body} seconds."
+            ),
         ),
     ]
     .map(|(cell, limit)| (architecture, row(architecture, cell), vec![limit]))
@@ -1723,14 +1831,14 @@ fn limits_of_services() -> Vec<Place> {
         HealthPort::TIMEOUT.as_secs(),
         HealthPort::MAX_HEAD_BYTES / 1024
     );
-    let (waiting, at_once) = (Service::WAITING_CONNECTIONS, Service::ACCEPTED_AT_ONCE);
+    let (in_line, at_once) = (Service::WAITING_CONNECTIONS, Service::ACCEPTED_AT_ONCE);
     places.push((
         architecture,
         paragraph_with(architecture, "connections wait until they are accepted"),
         vec![
-            format!("At most {waiting} connections wait"),
+            format!("At most {in_line} connections wait"),
             format!("accepts {at_once} connections"),
-            format!("waits for {} steps", waiting / at_once),
+            format!("waits for {} steps", in_line / at_once),
         ],
     ));
     let kept = Service::KEPT_CONNECTIONS_PER_CERTIFICATE;
@@ -1753,13 +1861,51 @@ fn limits_of_services() -> Vec<Place> {
                 "So connections that somebody opens",
                 format!("With {unproven} places"),
             ),
-            (
-                "The bodies are the same",
-                format!("A body above {body} MiB is refused"),
-            ),
         ]
         .map(|(start, limit)| (architecture, paragraph(architecture, start), vec![limit])),
     );
+
+    let large = |start, limits: &[String]| {
+        let place = paragraph(architecture, start);
+        (architecture, place, limits.to_vec())
+    };
+    places.extend([
+        large(
+            "A test can contain a plugin, a body",
+            &[format!("can have up to {body} MiB.")],
+        ),
+        large(
+            "- Bodies of `POST /tests`",
+            &[
+                format!("can have up to {body} MiB, and all others up to {command} KiB"),
+                format!("Each endpoint has {} places", Service::LARGE_BODIES),
+                format!("within {for_body} seconds is refused"),
+                values.clone(),
+                format!("They can have up to {waiting} MiB together"),
+                format!("at most {targets}"),
+                format!("- {tests} of one person can wait"),
+            ],
+        ),
+    ]);
+    let daemon = "man/netanvil-cli-leader-server.1.scd";
+    let limits = [
+        format!("{command} KiB"),
+        format!("{body} MiB and {values}"),
+        format!("{waiting} MiB together"),
+        tests,
+        targets,
+    ];
+    places.push((
+        daemon,
+        paragraph(daemon, "A request that is refused"),
+        limits.into(),
+    ));
+    let agent = "man/netanvil-cli-agent.1.scd";
+    places.push((
+        agent,
+        paragraph(agent, "The body of a test can have"),
+        vec![format!("{body} MiB and {values}")],
+    ));
 
     // The manual page has the settings for probes that are in the example.
     let example = read("examples/kubernetes.yaml");
@@ -1769,7 +1915,6 @@ fn limits_of_services() -> Vec<Place> {
     });
     let settings: Vec<_> = settings.map(|setting| format!("_{setting}_")).collect();
     assert_eq!(settings.len(), 6, "{settings:?}");
-    let agent = "man/netanvil-cli-agent.1.scd";
     places.push((agent, section(agent, "# HEALTH OPTIONS"), settings));
     places
 }
@@ -1791,13 +1936,21 @@ fn limits_of_records() -> Vec<Place> {
     vec![
         (
             architecture,
-            paragraph(architecture, "A successful change always has a line"),
+            paragraph(
+                architecture,
+                "Only refusals and signals can come in any number.",
+            ),
             vec![at_most_one.clone(), different.clone()],
         ),
         (
             architecture,
             row(architecture, "`method`, `path`"),
             vec![format!("cut after {} characters", Audit::LONGEST_TEXT)],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "A refused login has the reason"),
+            vec![format!("cut after {} characters", Audit::LONGEST_REASON)],
         ),
         (
             architecture,
@@ -1825,8 +1978,8 @@ fn limits_of_records() -> Vec<Place> {
 fn limits_of_certificates() -> Vec<Place> {
     let page = "man/netanvil-cli-certs.1.scd";
     let longest = Lifetime::longest;
-    let of_kind = |kind: &Kind| format!("- *{kind}*: at most {}, ", longest(*kind));
-    let mut lifetimes: Vec<_> = Kind::ALL.iter().map(of_kind).collect();
+    let of_kind = |kind| format!("- *{kind}*: at most {}, ", longest(kind));
+    let mut lifetimes: Vec<_> = certs::kinds().map(of_kind).collect();
     lifetimes.extend([
         format!("are valid for {} ", Lifetime::CA),
         format!("begin {} in the past", Lifetime::HEAD_START),
@@ -1835,12 +1988,13 @@ fn limits_of_certificates() -> Vec<Place> {
     let comments = |file: &str| read(file).replace("\n# ", " ");
     let (prometheus, readme) = ("examples/prometheus.yml", "README.md");
     let kubernetes = "examples/kubernetes.yaml";
-    let architecture = "docs/architecture.md";
+    let (architecture, migration) = ("docs/architecture.md", "docs/migration.md");
     let (agent, leader, daemon) = (
         "man/netanvil-cli-agent.1.scd",
         "man/netanvil-cli-leader.1.scd",
         "man/netanvil-cli-leader-server.1.scd",
     );
+    let watch = "man/netanvil-cli-watch.1.scd";
     let again = format!("files again every {} seconds", Files::READ_AGAIN.as_secs());
     let look = format!("very {} seconds", LOOK_AGAIN.as_secs());
     let mut places: Vec<Place> = [
@@ -1849,6 +2003,7 @@ fn limits_of_certificates() -> Vec<Place> {
         (leader, "A test that would take longer", &again),
         (daemon, "The daemon reads its files again", &again),
         (page, "What runs reads its files again", &again),
+        (watch, "\tThis reads the files again", &again),
         (
             architecture,
             "Agents get the list from their leaders.",
@@ -1863,10 +2018,22 @@ fn limits_of_certificates() -> Vec<Place> {
         (
             architecture,
             paragraph(architecture, "Agents get the list from their leaders."),
+            vec![format!("up to {} MB", files::MAX_BYTES >> 20)],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "A list of a CA in between may fill"),
             vec![
-                format!("up to {} MB", files::MAX_BYTES >> 20),
                 format!("may fill {} KiB", Files::ROOM_FOR_ONE_CA / 1024),
                 format!("together {} KiB, half", Files::ROOM_FOR_CAS_BETWEEN / 1024),
+            ],
+        ),
+        (
+            page,
+            paragraph_with(page, "A list of such a CA that comes from a leader"),
+            vec![
+                format!("may have {} KiB", Files::ROOM_FOR_ONE_CA / 1024),
+                format!("fit into {} KiB", Files::ROOM_FOR_CAS_BETWEEN / 1024),
             ],
         ),
         (
@@ -1922,6 +2089,45 @@ fn limits_of_certificates() -> Vec<Place> {
         (page, section(page, "# LIFETIMES"), lifetimes),
         (
             page,
+            section(page, "# AFTER A BREAK-IN"),
+            vec![format!("which can take {},", longest(Kind::Server))],
+        ),
+        (
+            architecture,
+            row(
+                architecture,
+                "| Somebody with a copy of the key for the API",
+            ),
+            vec![format!("after {} at most", longest(Kind::Server))],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "**Making certificates.**"),
+            vec![
+                format!("The time is {} for an agent,", longest(Kind::Agent)),
+                format!("{} for a leader, both", longest(Kind::Leader)),
+                format!("{} for a leader, both", longest(Kind::Server)),
+                format!("{} for everybody who uses", longest(Kind::Operator)),
+            ],
+        ),
+        (
+            migration,
+            paragraph(migration, "- *Everything on one machine*"),
+            vec![
+                format!("that of an agent after {},", longest(Kind::Agent)),
+                format!("both of a leader after {}.", longest(Kind::Leader)),
+                format!("both of a leader after {}.", longest(Kind::Server)),
+            ],
+        ),
+        (
+            daemon,
+            paragraph(daemon, "The daemon reads its files again"),
+            [Kind::Leader, Kind::Server]
+                .map(|kind| format!("Both certificates end after {}.", longest(kind)))
+                .into(),
+        ),
+        (
+            page,
             section(page, "# RENEWAL"),
             vec![format!("at most {} before it ends", Lifetime::LAST_DAYS)],
         ),
@@ -1943,16 +2149,122 @@ fn limits_of_certificates() -> Vec<Place> {
         (
             prometheus,
             comments(prometheus),
-            vec![format!("That is {} later:", longest(Kind::Metrics))],
+            vec![format!(
+                "The next one is needed {} later:",
+                longest(Kind::Metrics)
+            )],
         ),
         (
             kubernetes,
             comments(kubernetes),
             vec![
-                format!("its agents ends after {},", longest(Kind::Leader)),
-                format!("agents and of the API after {}.", longest(Kind::Agent)),
-                format!("and of the API after {}.", longest(Kind::Server)),
+                format!(
+                    "for its agents and for its API, end after {},",
+                    longest(Kind::Leader)
+                ),
+                format!("and for its API, end after {},", longest(Kind::Server)),
+                format!("that of the agents ends after {}.", longest(Kind::Agent)),
             ],
+        ),
+    ]);
+    places
+}
+
+fn limits_of_logins() -> Vec<Place> {
+    let architecture = "docs/architecture.md";
+    let (users, login, watch, daemon) = (
+        "man/netanvil-cli-users.1.scd",
+        "man/netanvil-cli-login.1.scd",
+        "man/netanvil-cli-watch.1.scd",
+        "man/netanvil-cli-leader-server.1.scd",
+    );
+    let port = vec![format!("The port is _{}_ if", commands::login::PORT)];
+    let (readme, prometheus) = ("README.md", "examples/prometheus.yml");
+    let life = |role| Lifetime::by_login(role).unwrap();
+    let again = format!("every {} seconds", Files::READ_AGAIN.as_secs());
+    let (all, of_one) = (
+        Entrance::MAX_UNFINISHED,
+        Entrance::MAX_UNFINISHED_PER_CLIENT,
+    );
+    let patience = Issuer::MINUTES;
+    let mut places: Vec<Place> = roles()
+        .map(|role| {
+            let start = format!("| `{role}` |");
+            // The first table with this kind is that of the certificates.
+            let text = section(readme, "### Running as a daemon (server mode)");
+            let row = text.lines().find(|line| line.starts_with(&start));
+            let row = row.unwrap_or_else(|| panic!("{readme}: no row for {role}"));
+            (readme, row.into(), vec![format!("| {} |", life(role))])
+        })
+        .collect();
+    places.extend([
+        (
+            architecture,
+            row(architecture, "| Logging in |"),
+            vec![
+                format!("One message of {} KiB ", Service::MAX_LOGIN_BYTES / 1024),
+                format!("and {} seconds for all", Service::LOGIN_TIMEOUT.as_secs()),
+                format!("has {} seconds for each", Issuer::PATIENCE.as_secs()),
+            ],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "A method can need several messages"),
+            vec![format!("has {} threads of its own", Issuer::THREADS)],
+        ),
+        (
+            architecture,
+            row(architecture, "| Logins that need another message |"),
+            vec![
+                format!("| {all}, and {of_one} from one address."),
+                format!("Each ends after {patience} minutes"),
+            ],
+        ),
+        (
+            daemon,
+            paragraph(daemon, "To log in, somebody needs no certificate"),
+            vec![
+                format!("At most {all} logins can wait "),
+                format!(", {of_one} of them from one address"),
+                format!("longer than {patience} minutes"),
+            ],
+        ),
+        (
+            daemon,
+            paragraph(daemon, "The daemon reads the list again"),
+            vec![again.clone()],
+        ),
+        (
+            users,
+            paragraph(users, "The daemon does not start without a list"),
+            vec![again],
+        ),
+        (
+            users,
+            section(users, "# ROLES"),
+            roles()
+                .map(|role| format!("- _{role}_: {}", life(role)))
+                .collect(),
+        ),
+        (
+            login,
+            section(login, "# DESCRIPTION"),
+            vec![
+                format!("{} for an _operator_", life(Kind::Operator)),
+                format!("{} for a CI job (_submitter_)", life(Kind::Submitter)),
+            ],
+        ),
+        (login, paragraph(login, "_LEADER_\n"), port.clone()),
+        (watch, paragraph(watch, "*--leader* "), port),
+        (
+            login,
+            section(login, "# PROGRAMS"),
+            vec![format!("lasts {} with", life(Kind::Metrics))],
+        ),
+        (
+            prometheus,
+            read(prometheus).replace("\n# ", " "),
+            vec![format!("A login lasts {}.", life(Kind::Metrics))],
         ),
     ]);
     places
@@ -2229,6 +2541,7 @@ fn limits_in_the_documentation_are_those_of_the_program() {
     places.extend(limits_of_services());
     places.extend(limits_of_records());
     places.extend(limits_of_certificates());
+    places.extend(limits_of_logins());
     for page in [
         "man/netanvil-cli-test.1.scd",
         "man/netanvil-cli-leader.1.scd",

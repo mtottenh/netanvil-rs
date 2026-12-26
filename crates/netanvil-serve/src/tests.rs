@@ -1,11 +1,13 @@
 //! Whole services, reached over the network by clients with certificates.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::mem::MaybeUninit;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,10 +18,14 @@ use axum::http::Request;
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use axum::{Json, Router};
+use base64::Engine as _;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::server::{ClientHello, ResolvesServerCert, WantsServerCert};
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, StreamOwned};
+use rustls::version::TLS12;
+use rustls::{
+    ClientConfig, ClientConnection, ConfigBuilder, RootCertStore, ServerConfig, StreamOwned,
+};
 use serde_json::json;
 use tokio::sync::Notify;
 use tower::ServiceExt;
@@ -29,8 +35,10 @@ use crate::access::Rules;
 use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{
-    route, About, Access, ApiResponse, Audit, Caller, ClientAddress, Kind, OwnCertificate, Path,
-    Permission, Port, Query, RevocationList, Route, Routes, ServerTls, Service, MAX_BODY_BYTES,
+    connection, elsewhere, json as answer_with, route, work_on, About, Access, Answer, ApiResponse,
+    Audit, Caller, ClientAddress, Door, JsonBody, Kind, LargeAnswers, LoggedIn, Look,
+    OwnCertificate, Path, Permission, Port, Query, Refused, Route, Routes, ServerTls, Service,
+    Visit, LOGIN_PROTOCOL, MAX_BODY_BYTES, MAX_COMMAND_BYTES, MAX_VALUES,
 };
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -105,18 +113,34 @@ impl Ca {
             self.roots(),
             provider.clone(),
         );
-        let name = rcgen::SanType::DnsName("localhost".try_into().unwrap());
-        let (certificate, key) = self.sign(vec![name], rcgen::ExtendedKeyUsagePurpose::ServerAuth);
-        ServerConfig::builder_with_provider(provider)
+        let config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
-            .with_client_cert_verifier(verifier.build().unwrap())
-            .with_single_cert(vec![certificate], key.into())
+            .with_client_cert_verifier(verifier.build().unwrap());
+        self.server(config)
+    }
+
+    /// For those who log in. It would also accept older versions of TLS.
+    fn door_config(&self) -> ServerConfig {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
             .unwrap()
+            .with_no_client_auth();
+        let mut config = self.server(config);
+        config.alpn_protocols = vec![LOGIN_PROTOCOL.to_vec()];
+        config
+    }
+
+    fn server(&self, config: ConfigBuilder<ServerConfig, WantsServerCert>) -> ServerConfig {
+        let name = rcgen::SanType::DnsName("localhost".try_into().unwrap());
+        let (certificate, key) = self.sign(vec![name], rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+        let config = config.with_single_cert(vec![certificate], key.into());
+        config.unwrap()
     }
 
     /// `kind` is one of the words above, or `None` for a client that shows no
-    /// certificate.
+    /// certificate. With `kind:name`, it is somebody else than all others.
     fn client_config(&self, kind: Option<&str>) -> ClientConfig {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ClientConfig::builder_with_provider(provider)
@@ -126,7 +150,10 @@ impl Ca {
         let Some(kind) = kind else {
             return config.with_no_client_auth();
         };
-        let mark = format!("netanvil:{kind}:x");
+        let mark = match kind.contains(':') {
+            true => format!("netanvil:{kind}"),
+            false => format!("netanvil:{kind}:x"),
+        };
         let marks = [mark.as_str()];
         let (certificate, key) = self.client(match kind {
             NOBODY => &[],
@@ -144,13 +171,32 @@ static CA: LazyLock<Ca> = LazyLock::new(Ca::new);
 struct Tls {
     config: Mutex<Arc<ServerConfig>>,
     wrong: Mutex<Option<&'static str>>,
+    /// What only becomes known when somebody looks at the files.
+    unseen: Mutex<Option<&'static str>>,
+    has_disk: AtomicBool,
+    /// The ID of whoever has logged in with this certificate.
+    user: Box<UserOf>,
 }
+
+type UserOf = dyn Fn(&CertificateDer<'static>) -> Option<String> + Send + Sync;
 
 impl Tls {
     fn new() -> Arc<Self> {
+        Self::for_user(None)
+    }
+
+    /// All certificates are of this one.
+    fn for_user(user: Option<&'static str>) -> Arc<Self> {
+        Self::for_users(Box::new(move |_| user.map(String::from)))
+    }
+
+    fn for_users(user: Box<UserOf>) -> Arc<Self> {
         Arc::new(Self {
             config: Mutex::new(CA.server_config().into()),
             wrong: Mutex::new(None),
+            unseen: Mutex::new(None),
+            has_disk: AtomicBool::new(true),
+            user,
         })
     }
 }
@@ -164,29 +210,36 @@ impl ServerTls for Tls {
         self.config.lock().unwrap().clone()
     }
 
-    fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), String> {
+    fn needs_restart(&self) -> bool {
+        false
+    }
+
+    fn check(&self, certificates: &[CertificateDer<'static>]) -> Result<(), Refused> {
         assert_eq!(certificates.len(), 1);
         match *self.wrong.lock().unwrap() {
-            Some(why) => Err(why.into()),
+            Some(why) => Err(Refused::forbidden(why)),
             None => Ok(()),
         }
     }
 
+    fn look(&self) -> Pin<Box<dyn Future<Output = Result<(), Refused>> + Send + '_>> {
+        Box::pin(async {
+            if !self.has_disk.load(Ordering::Relaxed) {
+                return Err(Refused::unavailable("the disk does not answer"));
+            }
+            if let Some(why) = *self.unseen.lock().unwrap() {
+                *self.wrong.lock().unwrap() = Some(why);
+            }
+            Ok(())
+        })
+    }
+
+    fn user(&self, certificate: &CertificateDer<'static>) -> Option<String> {
+        (self.user)(certificate)
+    }
+
     fn until(&self) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(2_000_000_000)
-    }
-
-    // Only an agent asks for these.
-    fn revocation_lists(&self, _: &[CertificateDer<'static>]) -> Vec<RevocationList> {
-        unimplemented!()
-    }
-
-    fn take_lists(&self, _: &str, _: &[CertificateDer<'static>]) -> Result<(), String> {
-        unimplemented!()
-    }
-
-    fn may_run_code(&self) -> Result<(), String> {
-        unimplemented!()
     }
 }
 
@@ -243,7 +296,8 @@ struct Length(usize);
 
 #[utoipa::path(put, path = "/own", responses((status = 200)))]
 async fn name(caller: Caller) -> String {
-    caller.who().name.to_string()
+    let who = caller.who();
+    format!("{} {}", who.name, who.user.as_deref().unwrap_or("nobody"))
 }
 
 fn undocumented_routes() -> Routes {
@@ -254,7 +308,7 @@ fn undocumented_routes() -> Routes {
         .add(ReadMetrics, route!(long))
         .add(ReadTests, route!(see))
         .add(PushSignal, route!(signal))
-        .add(SubmitTest, route!(length))
+        .add_large(SubmitTest, route!(length))
         .add(SubmitPlugin, route!(plugin))
         .add(ControlOwnTests, route!(name))
         // The same path for others.
@@ -300,15 +354,15 @@ type Connection = StreamOwned<ClientConnection, TcpStream>;
 
 /// The handshake begins when something is sent.
 fn connect(addr: SocketAddr, kind: Option<&str>) -> Connection {
-    connect_with(addr, CA.client_config(kind).into())
+    connect_with(addr, CA.client_config(kind))
 }
 
-fn connect_with(addr: SocketAddr, config: Arc<ClientConfig>) -> Connection {
+fn connect_with(addr: SocketAddr, config: impl Into<Arc<ClientConfig>>) -> Connection {
     let stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
-    let connection = ClientConnection::new(config, "localhost".try_into().unwrap());
+    let connection = ClientConnection::new(config.into(), "localhost".try_into().unwrap());
     StreamOwned::new(connection.unwrap(), stream)
 }
 
@@ -425,7 +479,7 @@ fn a_route_needs_the_permission_that_it_names_and_no_other() {
 /// Which permissions that are is written down beside `Port`.
 #[test]
 fn every_kind_of_client_can_do_what_the_port_lets_it_do() {
-    for port in [Port::Agent, Port::Test, Port::LeaderServer] {
+    for port in Port::ALL {
         let addr = start(bind(port), |_| ());
         for kind in Kind::ALL {
             for route in routes().list() {
@@ -440,8 +494,13 @@ fn every_kind_of_client_can_do_what_the_port_lets_it_do() {
                     assert!(answer.starts_with("HTTP/1.1 200 "), "{what}");
                 } else {
                     assert!(answer.starts_with("HTTP/1.1 403 "), "{what}");
-                    let needed = format!("to {} you need", route.permission.what_for());
-                    assert!(answer.contains(&needed), "{what}");
+                    let is_for = route.permission.what_for();
+                    let may = |kind: &Kind| port.permissions(*kind).contains(&route.permission);
+                    let reason = match Kind::ALL.iter().any(may) {
+                        true => format!("to {is_for} you need"),
+                        false => format!("nobody can {is_for} here"),
+                    };
+                    assert!(answer.contains(&reason), "{what}");
                 }
             }
         }
@@ -450,11 +509,16 @@ fn every_kind_of_client_can_do_what_the_port_lets_it_do() {
 
 #[test]
 fn a_handler_can_ask_who_that_is() {
-    let answer = exchange(service(), SUBMITTER, "PUT /own HTTP/1.0\r\nHost: x\r\n\r\n");
-    assert!(
-        answer.contains(" 200 ") && answer.ends_with("\r\n\r\nx"),
-        "{answer}"
-    );
+    for (user, expected) in [(None, "x nobody"), (Some("u-1"), "x u-1")] {
+        let access = access_with(Tls::for_user(user));
+        let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+        let addr = start(service, |_| ());
+        let answer = exchange(addr, SUBMITTER, "PUT /own HTTP/1.0\r\nHost: x\r\n\r\n");
+        assert!(
+            answer.contains(" 200 ") && answer.ends_with(&format!("\r\n\r\n{expected}")),
+            "{answer}"
+        );
+    }
 }
 
 #[test]
@@ -925,7 +989,12 @@ fn pages_are_not_of_the_same_origin_as_the_service() {
     assert!(policy.contains(&"default-src 'none'"), "{policy:?}");
     let (_, script) = page.split_once("src=\"").unwrap();
     let (script, _) = script.split_once('"').unwrap();
-    let only_script = format!("script-src 'unsafe-inline' {script}");
+    let (_, inline) = page.split_once("<script>").unwrap();
+    let (inline, _) = inline.split_once("</script>").unwrap();
+    let hash = ring::digest::digest(&ring::digest::SHA256, inline.as_bytes());
+    let hash = base64::engine::general_purpose::STANDARD.encode(hash);
+    // Any other script would not run, nor would this one after a change.
+    let only_script = format!("script-src 'sha256-{hash}' {script}");
     assert!(policy.contains(&only_script.as_str()), "{policy:?}");
     let others = policy.iter().filter(|part| part.contains("-src "));
     let others: Vec<_> = others.filter(|part| **part != only_script).collect();
@@ -1031,6 +1100,407 @@ fn whoever_sends_too_much_gets_to_know_it() {
         assert!(answer.contains(" 413 "), "{answer}");
         assert!(answer.contains(r#""ok":false"#), "{answer}");
     }
+}
+
+/// Work on a body begins when `begun` hears of it, and ends when `go_on` does.
+#[derive(Clone)]
+struct HeldUp {
+    begun: Sender<usize>,
+    go_on: Arc<std::sync::Mutex<mpsc::Receiver<()>>>,
+}
+
+#[utoipa::path(post, path = "/work", responses((status = 200)))]
+async fn held_up(State(state): State<HeldUp>, request: Request<Body>) -> Result<String, Refused> {
+    let work = move |body: axum::body::Bytes, _: &_| {
+        state.begun.send(body.len()).unwrap();
+        state.go_on.lock().unwrap().recv().unwrap();
+        body.len().to_string()
+    };
+    work_on(request, work).await
+}
+
+/// A service with [`held_up`], what it has begun with, and what lets it go on.
+fn with_long_work(
+    limits: impl FnOnce(&mut Limits),
+) -> (SocketAddr, mpsc::Receiver<usize>, Sender<()>) {
+    let (begun, begins) = mpsc::channel();
+    let (end, go_on) = mpsc::channel();
+    let go_on = Arc::new(go_on.into());
+    let mut service = bind(Port::LeaderServer);
+    limits(&mut service.guard.limits);
+    let routes = Routes::default()
+        .health()
+        .add(Permission::PushSignal, route!(put_small))
+        .add_large(Permission::SubmitTest, route!(held_up))
+        .with_state(HeldUp { begun, go_on });
+    (serve(service, routes), begins, end)
+}
+
+/// A command, which has to be read as well.
+#[utoipa::path(put, path = "/command", responses((status = 200)))]
+async fn put_small(body: String) -> String {
+    body.len().to_string()
+}
+
+fn post(path: &str, length: usize) -> String {
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{JSON}Content-Length: \
+         {length}\r\n\r\n"
+    )
+}
+
+/// A body that needs a place.
+const BIG: usize = 300 * 1024;
+
+fn send_big(addr: SocketAddr, kind: &'static str) -> std::thread::JoinHandle<String> {
+    let request = post("/work", BIG) + &" ".repeat(BIG);
+    std::thread::spawn(move || exchange(addr, kind, &request))
+}
+
+const SOON: Duration = Duration::from_secs(20);
+const A_WHILE: Duration = Duration::from_millis(300);
+
+/// The one who controls a running test must not notice what others send.
+#[test]
+fn work_on_a_large_body_holds_nobody_up() {
+    let (addr, begins, go_on) = with_long_work(|_| ());
+    let ann = send_big(addr, "submitter:ann");
+    assert_eq!(begins.recv_timeout(SOON), Ok(BIG));
+    let others = ["submitter:bob", "submitter:carl"].map(|other| send_big(addr, other));
+    // One after the other.
+    assert!(begins.recv_timeout(A_WHILE).is_err());
+    for _ in 0..3 {
+        assert_eq!(status(addr, VIEWER, "GET /health", "", ""), 200);
+        assert_eq!(status(addr, SIGNAL, "PUT /command", JSON, "{}"), 200);
+    }
+    for i in 0..3 {
+        go_on.send(()).unwrap();
+        if i < 2 {
+            assert_eq!(begins.recv_timeout(SOON), Ok(BIG));
+        }
+    }
+    for answer in others.into_iter().chain([ann]) {
+        let answer = answer.join().unwrap();
+        assert!(answer.contains(" 200 "), "{answer}");
+    }
+}
+
+/// Otherwise there could be any number of them.
+#[test]
+fn work_keeps_its_place_when_the_client_hangs_up() {
+    let (addr, begins, go_on) = with_long_work(|limits| limits.large_bodies = 1);
+    let mut ann = connect(addr, Some("submitter:ann"));
+    ann.write_all(post("/work", BIG).as_bytes()).unwrap();
+    ann.write_all(&[b' '; BIG]).unwrap();
+    assert_eq!(begins.recv_timeout(SOON), Ok(BIG));
+    drop(ann);
+    let bob = send_big(addr, "submitter:bob");
+    assert!(begins.recv_timeout(A_WHILE).is_err());
+    go_on.send(()).unwrap();
+    assert_eq!(begins.recv_timeout(SOON), Ok(BIG));
+    go_on.send(()).unwrap();
+    assert!(bob.join().unwrap().contains(" 200 "));
+}
+
+/// Ann has begun to send, or only says so.
+#[test]
+fn slow_senders_do_not_keep_the_places_for_large_bodies() {
+    let patience = Duration::from_secs(2);
+    let (addr, _begins, go_on) = with_long_work(|limits| {
+        limits.large_bodies = 2;
+        limits.body = patience;
+    });
+    (0..10).for_each(|_| go_on.send(()).unwrap());
+    let begin = |kind| {
+        let mut stream = connect(addr, Some(kind));
+        stream.write_all(post("/work", BIG).as_bytes()).unwrap();
+        stream.flush().unwrap();
+        stream
+    };
+    let of_ann = [(); 5].map(|()| begin("submitter:ann"));
+    std::thread::sleep(A_WHILE);
+    // She only has one of the two places.
+    let started = Instant::now();
+    let answer = send_big(addr, "submitter:bob").join().unwrap();
+    assert!(answer.contains(" 200 "), "{answer}");
+    assert!(started.elapsed() < patience / 2, "{:?}", started.elapsed());
+
+    // Whoever comes when there is none waits, and small ones need none.
+    let dora = begin("submitter:dora");
+    std::thread::sleep(A_WHILE);
+    let bob = send_big(addr, "submitter:bob");
+    let small = status(addr, "submitter:carl", "POST /work", JSON, "{}");
+    assert_eq!(small, 200);
+    let answer = bob.join().unwrap();
+    assert!(answer.contains(" 200 "), "{answer}");
+    drop((of_ann, dora));
+}
+
+/// Without a place, it is not received.
+#[test]
+fn whoever_waits_too_long_for_a_place_gets_to_know_it() {
+    let (addr, begins, go_on) = with_long_work(|limits| {
+        limits.large_bodies = 1;
+        limits.body = Duration::from_secs(1);
+    });
+    let ann = send_big(addr, "submitter:ann");
+    assert_eq!(begins.recv_timeout(SOON), Ok(BIG));
+    let answer = send_big(addr, "submitter:bob").join().unwrap();
+    assert!(answer.contains(" 503 "), "{answer}");
+    assert!(answer.contains("try again later"), "{answer}");
+    // A size that is not known can be any.
+    let chunked = format!(
+        "POST /work HTTP/1.1\r\nHost: x\r\n{JSON}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    );
+    let answer = exchange(addr, "submitter:bob", &chunked);
+    assert!(answer.contains(" 503 "), "{answer}");
+    go_on.send(()).unwrap();
+    assert!(ann.join().unwrap().contains(" 200 "));
+}
+
+/// Submits something, which takes as long as [`HeldUp`] says.
+#[utoipa::path(post, path = "/work", responses((status = 200)))]
+async fn submit_slowly(
+    State(state): State<HeldUp>,
+    request: Request<Body>,
+) -> Result<&'static str, Refused> {
+    let submit = move |_: serde_json::Value| {
+        state.begun.send(0).unwrap();
+        state.go_on.lock().unwrap().recv().unwrap();
+        Ok("submitted")
+    };
+    JsonBody::read(request, None, submit).await
+}
+
+/// The work on what others have sent can take a while.
+#[test]
+fn a_client_is_checked_again_when_its_turn_comes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let tls = Tls::new();
+    let access = access_with(tls.clone());
+    let mut service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    service.set_audit(Audit::to(path.clone()).unwrap());
+    // Ann and Bob have a place, and Carl waits for one.
+    service.guard.limits.large_bodies = 2;
+    let (begun, begins) = mpsc::channel();
+    let (end, go_on) = mpsc::channel();
+    let go_on = Arc::new(go_on.into());
+    let routes = Routes::default().add_large(Permission::SubmitTest, route!(submit_slowly));
+    let addr = serve(service, routes.with_state(HeldUp { begun, go_on }));
+    let send = |kind: &'static str| {
+        let request = post("/work", BIG) + "{}" + &" ".repeat(BIG - 2);
+        std::thread::spawn(move || exchange(addr, kind, &request))
+    };
+    let ann = send("submitter:ann");
+    assert_eq!(begins.recv_timeout(SOON), Ok(0));
+    let others = ["submitter:bob", "submitter:carl"].map(send);
+    std::thread::sleep(A_WHILE);
+    *tls.wrong.lock().unwrap() = Some("it has been revoked");
+    end.send(()).unwrap();
+    // Hers was accepted before.
+    assert!(ann.join().unwrap().contains(" 200 "));
+    for other in others {
+        let answer = other.join().unwrap();
+        assert!(answer.contains(" 403 "), "{answer}");
+        assert!(answer.contains("it has been revoked"), "{answer}");
+    }
+    assert!(begins.try_recv().is_err());
+    let lines = lines(&path, 3);
+    let what = |line: &serde_json::Value| {
+        let [name, permission] = ["name", "permission"].map(|f| line[f].as_str().unwrap().into());
+        (name, line["status"].as_u64().unwrap(), permission)
+    };
+    let mut all: Vec<(String, u64, String)> = lines.iter().map(what).collect();
+    all.sort();
+    let expected = [("ann", 200), ("bob", 403), ("carl", 403)];
+    let expected = expected.map(|(name, status)| (name.into(), status, "submit_test".into()));
+    assert_eq!(all, expected);
+}
+
+/// Reading a body takes a while as well.
+#[test]
+fn a_client_is_checked_again_when_its_body_was_read() {
+    static TLS: LazyLock<Arc<Tls>> = LazyLock::new(Tls::new);
+    /// Its client is not welcome any more when it was read.
+    struct Slow;
+    impl<'de> serde::Deserialize<'de> for Slow {
+        fn deserialize<D: serde::Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+            serde::de::IgnoredAny::deserialize(json)?;
+            *TLS.wrong.lock().unwrap() = Some("it has been revoked");
+            Ok(Self)
+        }
+    }
+    #[utoipa::path(post, path = "/work", responses((status = 200)))]
+    async fn submit(request: Request<Body>) -> Result<&'static str, Refused> {
+        JsonBody::read(request, None, |_: Slow| Ok("submitted")).await
+    }
+    let access = access_with(TLS.clone());
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    let addr = serve(
+        service,
+        Routes::default().add_large(Permission::SubmitTest, route!(submit)),
+    );
+    let request = post("/work", BIG) + "{}" + &" ".repeat(BIG - 2);
+    let answer = exchange(addr, SUBMITTER, &request);
+    assert!(answer.contains(" 403 "), "{answer}");
+}
+
+/// Somebody can read an answer as slowly as they like.
+#[test]
+fn a_client_is_checked_again_when_it_can_get_another_large_answer() {
+    let made = Made::default();
+    let tls = Tls::new();
+    let access = access_with(tls.clone());
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_large));
+    let addr = serve(service, routes.with_state(made.clone()));
+    let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let mut first = connect(addr, Some(VIEWER));
+    first.write_all(request.as_bytes()).unwrap();
+    first.read_exact(&mut [0; 100]).unwrap();
+    let next = std::thread::spawn(move || exchange(addr, VIEWER, request));
+    std::thread::sleep(A_WHILE);
+    *tls.wrong.lock().unwrap() = Some("it has been revoked");
+    first.read_to_end(&mut Vec::new()).unwrap();
+    let answer = next.join().unwrap();
+    assert!(answer.starts_with("HTTP/1.1 403 "), "{:.200}", answer);
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Whoever writes a program against a service has to know when to try again.
+#[test]
+fn the_documentation_has_the_answers_about_large_bodies() {
+    let routes = Routes::<()>::default()
+        .add(Permission::ReadTests, route!(see))
+        .add(Permission::PushSignal, route!(signal))
+        .add_large(Permission::SubmitTest, route!(length));
+    let documentation = serde_json::to_value(routes.documentation()).unwrap();
+    for (method, path, expected) in [
+        ("get", "/see", [false, false]),
+        ("put", "/signal", [true, false]),
+        ("post", "/do", [true, true]),
+    ] {
+        let responses = &documentation["paths"][path][method]["responses"];
+        let there = ["413", "503"].map(|status| responses.get(status).is_some());
+        assert_eq!(there, expected, "{path}");
+    }
+}
+
+#[test]
+fn only_some_routes_accept_large_bodies() {
+    let (addr, _begins, go_on) = with_long_work(|_| ());
+    (0..2).for_each(|_| go_on.send(()).unwrap());
+    let exact = " ".repeat(MAX_COMMAND_BYTES);
+    let larger = " ".repeat(MAX_COMMAND_BYTES + 1);
+    for (request, body, expected) in [
+        ("PUT /command", &exact, 200),
+        ("PUT /command", &larger, 413),
+        ("PUT /unknown", &larger, 413),
+        ("POST /work", &larger, 200),
+    ] {
+        let status = status(addr, OPERATOR, request, JSON, body);
+        assert_eq!(status, expected, "{request}: {}", body.len());
+    }
+}
+
+#[test]
+fn a_large_body_cannot_have_any_number_of_values() {
+    let (addr, begins, go_on) = with_long_work(|_| ());
+    let most = format!("[0{}]", ",0".repeat(MAX_VALUES - 2));
+    let more = format!("[0{}]", ",0".repeat(MAX_VALUES - 1));
+    assert_eq!(status(addr, OPERATOR, "POST /work", JSON, &more), 413);
+    assert!(begins.try_recv().is_err());
+    go_on.send(()).unwrap();
+    assert_eq!(status(addr, OPERATOR, "POST /work", JSON, &most), 200);
+}
+
+/// How many large answers there are, and what makes one.
+type Made = Arc<std::sync::atomic::AtomicUsize>;
+
+#[utoipa::path(get, path = "/large", responses((status = 200)))]
+async fn get_large(
+    State(made): State<Made>,
+    caller: Caller,
+    answers: LargeAnswers,
+) -> Result<axum::response::Response, Refused> {
+    let place = answers.wait(&caller, LONG as u64).await?;
+    made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let text = elsewhere(|| vec![b' '; LONG]).await;
+    Ok(answer_with(text, place))
+}
+
+/// They would take any amount of memory, since a client can leave them unread.
+#[test]
+fn a_client_gets_one_large_answer_at_a_time() {
+    let made = Made::default();
+    let service = bind(Port::LeaderServer);
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_large));
+    let addr = serve(service, routes.with_state(made.clone()));
+    let ask = |kind| {
+        let mut stream = connect(addr, Some(kind));
+        let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.read_exact(&mut [0; 100]).unwrap();
+        stream
+    };
+    let made = || made.load(std::sync::atomic::Ordering::SeqCst);
+    let mut first = ask("viewer:ann");
+    let next = std::thread::spawn(move || {
+        let mut stream = connect(addr, Some("viewer:ann"));
+        let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        answer.len()
+    });
+    // Others are not concerned.
+    let _bob = ask("viewer:bob");
+    std::thread::sleep(A_WHILE);
+    assert_eq!(made(), 2);
+    let mut rest = Vec::new();
+    first.read_to_end(&mut rest).unwrap();
+    assert!(next.join().unwrap() > LONG);
+    assert_eq!(made(), 3);
+}
+
+/// As long as the number in its path, which nobody knows before.
+#[utoipa::path(get, path = "/any/{length}", responses((status = 200)))]
+async fn get_any(
+    State(made): State<Made>,
+    caller: Caller,
+    answers: LargeAnswers,
+    Path(length): Path<usize>,
+) -> Result<axum::response::Response, Refused> {
+    let text = async {
+        made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(" ".repeat(length))
+    };
+    answers.send(&caller, text).await
+}
+
+#[test]
+fn only_a_large_answer_keeps_its_place() {
+    let service = bind(Port::LeaderServer);
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_any));
+    let made = Made::default();
+    let addr = serve(service, routes.with_state(made.clone()));
+    let ask = move |length: usize| {
+        let mut stream = connect(addr, Some("viewer:ann"));
+        let request = format!("GET /any/{length} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.read_exact(&mut [0; 100]).unwrap();
+        stream
+    };
+    let _small = [(); 3].map(|()| ask(1000));
+    let mut large = ask(LONG);
+    let next = std::thread::spawn(move || ask(1000));
+    std::thread::sleep(A_WHILE);
+    assert!(!next.is_finished());
+    // It takes memory as soon as it is made.
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 4);
+    large.read_to_end(&mut Vec::new()).unwrap();
+    next.join().unwrap();
 }
 
 #[test]
@@ -1183,6 +1653,57 @@ fn a_client_is_checked_again_when_its_request_is_complete() {
     });
     let expected = ["submit_test", "push_signal"].map(|p| (403, "it has been revoked", p));
     assert_eq!(what.collect::<Vec<_>>(), expected);
+}
+
+/// Somebody has just been removed, and does not know it yet. What he can still do has an end
+/// in a few seconds, unless it goes on without him.
+#[test]
+fn nobody_begins_something_without_a_look_at_the_files() {
+    let tls = Tls::new();
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access_with(tls.clone()));
+    let addr = start(service.unwrap(), |_| ());
+    for (request, begins) in [
+        ("GET /see", false),
+        ("PUT /signal", false),
+        ("PUT /own", false),
+        ("PUT /metrics", false),
+        ("POST /do", true),
+        ("POST /plugin", true),
+    ] {
+        let status = |request| status(addr, OPERATOR, request, JSON, "{}");
+        *tls.wrong.lock().unwrap() = None;
+        *tls.unseen.lock().unwrap() = Some("this is nobody any more");
+        assert_eq!(status(request), if begins { 403 } else { 200 }, "{request}");
+        // By now, everybody knows.
+        assert_eq!(status("GET /see"), if begins { 403 } else { 200 });
+
+        *tls.wrong.lock().unwrap() = None;
+        *tls.unseen.lock().unwrap() = None;
+        assert_eq!(status(request), 200, "{request}");
+        tls.has_disk.store(false, Ordering::Relaxed);
+        assert_eq!(status(request), if begins { 503 } else { 200 }, "{request}");
+        tls.has_disk.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Somebody is removed while a handler stores what he has begun.
+#[test]
+fn a_handler_can_look_once_more() {
+    #[utoipa::path(post, path = "/begin", responses((status = 200)))]
+    async fn begin(State(tls): State<Arc<Tls>>, look: Look) -> Result<&'static str, Refused> {
+        look.again().await?;
+        *tls.unseen.lock().unwrap() = Some("this is nobody any more");
+        look.again().await?;
+        Ok("begun")
+    }
+    let tls = Tls::new();
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access_with(tls.clone()));
+    let routes = Routes::default().add(Permission::SubmitTest, route!(begin));
+    let addr = serve(service.unwrap(), routes.with_state(tls));
+    let request = format!("POST /begin HTTP/1.1\r\nHost: x\r\n{JSON}Content-Length: 2\r\n\r\n{{}}");
+    let answer = ask(&mut connect(addr, Some(OPERATOR)), &request).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+    assert!(answer.contains("this is nobody any more"), "{answer}");
 }
 
 #[test]
@@ -1527,6 +2048,33 @@ fn nobody_keeps_others_out_with_one_certificate() {
     assert!(ask(&mut others[1], see).is_some());
 }
 
+/// Whoever has logged in gets as many certificates as he likes.
+#[test]
+fn nobody_keeps_others_out_with_many_logins() {
+    // One is a viewer, and somebody else reads metrics.
+    let access = access_with(Tls::for_users(Box::new(|certificate| {
+        let mut parts = certificate.windows(VIEWER.len());
+        let is_viewer = parts.any(|part| part == VIEWER.as_bytes());
+        Some(if is_viewer { "u-1" } else { "u-2" }.into())
+    })));
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    let addr = start(service, |s| s.guard.limits.connections = 3);
+    let see = "GET /see HTTP/1.1\r\nHost: x\r\n\r\n";
+    // Each has its own certificate.
+    let mut all = [(); 3].map(|()| connect(addr, Some(VIEWER)));
+    for stream in &mut all {
+        assert!(ask(stream, see).unwrap().contains(" 200 "));
+    }
+    let answer = ask(&mut connect(addr, Some(VIEWER)), see).unwrap();
+    assert!(answer.contains(" 503 "), "{answer}");
+    // All three are of the same user, so one of them makes room.
+    let see_metrics = "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n";
+    let answer = ask(&mut connect(addr, Some(METRICS)), see_metrics).unwrap();
+    assert!(answer.contains(" 200 "), "{answer}");
+    let still_open = all.iter_mut().filter_map(|stream| ask(stream, see));
+    assert_eq!(still_open.count(), 2);
+}
+
 /// The same certificate may be worth a lot elsewhere.
 #[test]
 fn whoever_may_do_nothing_at_a_port_takes_no_place_there() {
@@ -1556,19 +2104,23 @@ fn whoever_may_do_nothing_at_a_port_takes_no_place_there() {
 /// It is told so before its request is complete, so that nothing has to be kept.
 #[test]
 fn a_client_without_tls_is_told_that_it_needs_it() {
-    let addr = service();
     let long = format!("GET / HTTP/1.1\r\nX: {}", "y".repeat(500_000));
-    for request in ["GET", &long, "something else"] {
-        let mut stream = TcpStream::connect(addr).unwrap();
-        stream.write_all(request.as_bytes()).unwrap();
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer).unwrap();
-        assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
-        let (_, body) = answer.split_once("\r\n\r\n").unwrap();
-        let body: serde_json::Value = serde_json::from_str(body).unwrap();
-        let error = body["error"].as_str().unwrap();
-        assert!(error.contains("only accepts TLS"), "{error}");
-        assert!(error.contains("netanvil-cli certs"), "{error}");
+    for (addr, command) in [
+        (service(), "netanvil-cli certs"),
+        (service_with_door(|_| ()), "netanvil-cli login"),
+    ] {
+        for request in ["GET", &long, "something else"] {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+            let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let error = body["error"].as_str().unwrap();
+            assert!(error.contains("only accepts TLS"), "{error}");
+            assert!(error.contains(command), "{error}");
+        }
     }
 }
 
@@ -1600,6 +2152,7 @@ fn a_request_that_nobody_has_identified_is_refused() {
         allowed_hosts: Vec::new(),
         limits: Limits::default(),
         audit: Audit::default(),
+        door: None,
     };
     let needed = (Arc::new(guard), Permission::ReadMetrics);
     let router = Router::new()
@@ -1680,4 +2233,254 @@ fn the_documentation_has_every_route_and_who_may_use_it() {
     let request = "GET /docs HTTP/1.0\r\nHost: x\r\n\r\n";
     let page = exchange(service(), VIEWER, request);
     assert!(page.contains("Says how long the body is."), "{page}");
+}
+
+/// Says what it knows about whoever comes, and how long the message was.
+struct Doorkeeper(Arc<ServerConfig>);
+
+impl Door for Doorkeeper {
+    fn config(&self) -> Arc<ServerConfig> {
+        self.0.clone()
+    }
+
+    fn answer(&self, visit: Visit) -> Pin<Box<dyn Future<Output = Answer> + Send + '_>> {
+        Box::pin(async move {
+            assert!(visit.client.ip().is_loopback());
+            match &visit.message[..] {
+                b"no" => Err(Refused::forbidden("not you")),
+                message => Ok(json!([visit.connection, message.len()]).to_string()),
+            }
+        })
+    }
+}
+
+/// A leader at which people can log in.
+fn service_with_door(change: impl FnOnce(&mut Service)) -> SocketAddr {
+    start(bind(Port::LeaderServer), |service| {
+        service.set_door(Arc::new(Doorkeeper(CA.door_config().into())));
+        change(service);
+    })
+}
+
+/// A client with these names for what it wants.
+fn wants(protocols: &[&[u8]], mut config: ClientConfig) -> ClientConfig {
+    config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+    config
+}
+
+/// Somebody who wants to log in, with or without a certificate.
+fn visitor(addr: SocketAddr, kind: Option<&str>) -> Connection {
+    connect_with(addr, wants(&[LOGIN_PROTOCOL], CA.client_config(kind)))
+}
+
+/// Everything that comes back, which is nothing if the connection fails.
+fn converse(mut stream: Connection, sent: &str) -> (String, Connection) {
+    let _ = stream.write_all(sent.as_bytes());
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    (String::from_utf8(answer).unwrap(), stream)
+}
+
+fn login(message: &str) -> String {
+    format!(
+        "POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{message}",
+        message.len()
+    )
+}
+
+#[test]
+fn whoever_logs_in_needs_no_certificate_and_gets_nothing_else() {
+    let addr = service_with_door(|_| ());
+    // Nor does it help to have one: nobody asks for it here.
+    for kind in [None, Some(OPERATOR)] {
+        let (answer, _) = converse(visitor(addr, kind), &login("hello"));
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        assert!(
+            answer.contains("content-type: application/json"),
+            "{answer}"
+        );
+        // The next message needs another connection.
+        assert!(answer.contains("connection: close"), "{answer}");
+        assert!(answer.ends_with(",5]"), "{answer}");
+        let (answer, _) = converse(visitor(addr, kind), &login("no"));
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert!(
+            answer.ends_with(r#"{"ok":false,"error":"not you"}"#),
+            "{answer}"
+        );
+
+        let routes = routes().list();
+        let others = routes.iter().map(|r| format!("{} {}", r.method, r.path));
+        let wrong = ["GET /login", "POST /login/", "POST //login", "POST /"];
+        for request in others.chain(wrong.map(Into::into)) {
+            let head = format!("{request} HTTP/1.1\r\nHost: x\r\n\r\n");
+            let (answer, _) = converse(visitor(addr, kind), &head);
+            assert!(answer.starts_with("HTTP/1.1 404 "), "{request}: {answer}");
+            assert!(
+                answer.contains("nothing here but POST /login"),
+                "{request}: {answer}"
+            );
+        }
+    }
+}
+
+#[test]
+fn nobody_gets_in_through_the_door_without_saying_so() {
+    let (with, without) = (service_with_door(|_| ()), service());
+    let see = "GET /see HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let others: [&[&[u8]]; 4] = [
+        &[],
+        &[b"http/1.1"],
+        &[b"netanvil-login/2", b"netanvil-login"],
+        &[b"NETANVIL-LOGIN/1"],
+    ];
+    for protocols in others {
+        for request in [see, &login("hello")] {
+            let config = wants(protocols, CA.client_config(None));
+            let (answer, _) = converse(connect_with(with, config), request);
+            assert_eq!(answer, "", "{protocols:?}");
+        }
+        // With a certificate, everything is as it always is.
+        let config = || wants(protocols, CA.client_config(Some(OPERATOR)));
+        let (answer, _) = converse(connect_with(with, config()), see);
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        let head = "POST /login HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let (answer, _) = converse(connect_with(with, config()), head);
+        assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+        assert!(!answer.contains("/login"), "{answer}");
+    }
+    // Where nobody can log in, it does not help to want it.
+    for request in [see, &login("hello")] {
+        assert_eq!(converse(visitor(without, None), request).0, "");
+    }
+}
+
+/// So a proof that is tied to this value is good for one connection.
+#[test]
+fn both_ends_of_a_connection_know_the_same_and_nobody_else() {
+    let addr = service_with_door(|_| ());
+    let mut seen = HashSet::new();
+    for _ in 0..3 {
+        let (answer, stream) = converse(visitor(addr, None), &login(""));
+        let known = connection(&stream.conn).unwrap();
+        let (_, answer) = answer.split_once("\r\n\r\n").unwrap();
+        assert_eq!(answer, json!([known, 0]).to_string());
+        assert!(seen.insert(known));
+    }
+
+    // With an older version, two connections could have the same value.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let old = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS12])
+        .unwrap()
+        .with_root_certificates(CA.roots())
+        .with_no_client_auth();
+    let old = connect_with(addr, wants(&[LOGIN_PROTOCOL], old));
+    let (answer, stream) = converse(old, &login("hello"));
+    assert!(!stream.conn.is_handshaking());
+    assert_eq!(answer, "");
+    assert!(connection(&stream.conn).is_err());
+}
+
+#[test]
+fn a_message_for_a_login_is_short() {
+    let addr = service_with_door(|_| ());
+    let ask = |request: &str| converse(visitor(addr, None), request).0;
+    let most = Service::MAX_LOGIN_BYTES;
+    let answer = ask(&login(&"x".repeat(most)));
+    assert!(answer.ends_with(&format!(",{most}]")), "{}", answer.len());
+    let too_large = "a message for a login has 16384 bytes at most";
+    let answer = ask(&login(&"x".repeat(most + 1)));
+    assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+    assert!(answer.contains(too_large), "{answer}");
+    // It need not come to be too large, and it need not say so.
+    let head = "POST /login HTTP/1.1\r\nHost: x\r\n";
+    let answer = ask(&format!("{head}Content-Length: 1000000000\r\n\r\n"));
+    assert!(answer.contains(too_large), "{answer}");
+    let chunk = format!("1000\r\n{}\r\n", "x".repeat(0x1000)).repeat(5);
+    let answer = ask(&format!("{head}Transfer-Encoding: chunked\r\n\r\n{chunk}"));
+    assert!(answer.contains(too_large), "{answer}");
+}
+
+/// Somebody may have to type a passphrase in between, but not for ever.
+#[test]
+fn whoever_logs_in_has_more_time() {
+    let patience = Duration::from_millis(300);
+    let addr = service_with_door(|s| s.guard.limits.unproven = patience);
+    let shake_hands = |mut stream: Connection| {
+        while stream.conn.is_handshaking() {
+            stream.conn.complete_io(&mut stream.sock).unwrap();
+        }
+        stream
+    };
+    let is_over = |mut stream: Connection| {
+        // An error if it was reset.
+        let ended = stream.read_to_end(&mut Vec::new());
+        ended.map_or_else(|e| e.kind() != std::io::ErrorKind::WouldBlock, |_| true)
+    };
+    let visitor_there = shake_hands(visitor(addr, None));
+    assert!(is_over(shake_hands(connect(addr, Some(LEADER)))));
+    std::thread::sleep(patience);
+    let (answer, _) = converse(visitor_there, &login("hello"));
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+
+    let addr = service_with_door(|s| {
+        s.guard.limits.unproven = patience;
+        s.guard.limits.login = 2 * patience;
+    });
+    // Nor does it help to begin a message that never ends.
+    let begun = "POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhell";
+    for said in ["", begun] {
+        let mut stream = shake_hands(visitor(addr, None));
+        stream.write_all(said.as_bytes()).unwrap();
+        assert!(is_over(stream), "{said:?}");
+    }
+}
+
+#[test]
+fn a_login_is_on_the_disk_before_anybody_can_use_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = dir.path().join("logs");
+    std::fs::create_dir(&place).unwrap();
+    let path = place.join("audit");
+    let audit = Audit::to(path.clone()).unwrap();
+    let certificate = CA.client(&["netanvil:operator:ann"]).0;
+    let caller = Caller::at(Port::LeaderServer, [certificate].into()).unwrap();
+    let who = caller.of_user("u-1").who().clone();
+    let login = LoggedIn {
+        who: &who,
+        kind: Kind::Operator,
+        method: "ssh-key",
+        subject: "SHA256:abc\n",
+    };
+    let client = "[::ffff:10.0.0.7]:80".parse().unwrap();
+    // The same person can do that again and again, and each time counts.
+    for _ in 0..3 {
+        audit.record_login(client, &login).unwrap();
+    }
+    for line in lines(&path, 3) {
+        let mut line = line;
+        line["time"].take();
+        let expected = json!({
+            "time": null,
+            "name": "ann",
+            "user": "u-1",
+            "kind": "operator",
+            "serial": who.serial,
+            "proof": {"method": "ssh-key", "subject": "SHA256:abc\n"},
+            "address": "10.0.0.7:80",
+            "permission": null,
+            "method": "POST",
+            "path": "/login",
+            "test": null,
+            "signal": null,
+            "status": 200,
+            "error": null,
+            "left_out": 0,
+        });
+        assert_eq!(line, expected);
+    }
+    std::fs::remove_dir_all(&place).unwrap();
+    let error = audit.record_login(client, &login).unwrap_err().to_string();
+    assert!(error.contains("cannot write to the audit log"), "{error}");
 }

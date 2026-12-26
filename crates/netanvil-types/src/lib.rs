@@ -10,6 +10,7 @@ pub mod criteria;
 pub mod distribution;
 pub mod dns_spec;
 pub mod error;
+pub mod failure;
 mod hidden;
 pub mod kinds;
 pub mod load;
@@ -42,19 +43,23 @@ pub use config::{
     TcpProtocolConfig, TestConfig, ThresholdConstraintConfig, ThresholdSource, TlsClientConfig,
     UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
-pub use controller::{ControllerInfo, ControllerType, ControllerView, HoldCommand, HoldState};
+pub use controller::{
+    BeforePause, ControllerInfo, ControllerMetric, ControllerType, ControllerView, HoldCommand,
+    HoldState,
+};
 pub use counts::{Counts, FastOpenCounts, HeaderCounts, HeaderValues, SignalValues};
 pub use criteria::{Criterion, Judgement, Measured, Verdict};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
-pub use error::{NetAnvilError, Result};
+pub use error::{NetAnvilError, Result, MORE_FILES};
+pub use failure::{FailureKind, FirstError, FirstErrors, REQUEST_FAILED};
 pub use hidden::HIDDEN;
 pub use kinds::{PluginType, Protocol};
 pub use load::PlannedLoad;
 pub use metrics::{
-    ClientSignal, ConnectionWaits, LatencyPercentiles, LossRange, MetricsSnapshot, MetricsSummary,
-    PacketCounterDeltas, RateDecision, SaturationAssessment, SaturationInfo, ServerSignal,
-    TcpHealthSnapshot, WorkerDrops,
+    ClientSignal, ConnectionUse, ConnectionWaits, LatencyPercentiles, LossRange, MetricsSnapshot,
+    MetricsSummary, PacketCounterDeltas, RateDecision, SaturationAssessment, SaturationInfo,
+    ServerSignal, TcpHealthSnapshot, WorkerDrops,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;

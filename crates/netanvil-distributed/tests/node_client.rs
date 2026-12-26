@@ -108,8 +108,8 @@ fn a_test_runs_between_a_leader_and_an_agent() {
     let leader = testing::client(Kind::Leader, Kind::Agent);
     let result = run_as(leader, &addr, &target).unwrap();
     assert_eq!(result.error, None);
-    assert_eq!(result.counts.requests, server.requests().len() as u64);
-    assert!(result.counts.requests > 50);
+    assert_eq!(result.tally.counts.requests, server.requests().len() as u64);
+    assert!(result.tally.counts.requests > 50);
 }
 
 /// Nothing of a test leaves the leader before the other side has proven that it is
@@ -229,7 +229,7 @@ fn an_agent_whose_certificate_has_no_name_can_take_part() {
     let result = run_as(leader, &agent, &format!("http://{}/", server.addr)).unwrap();
     assert_eq!(result.error, None);
     assert_eq!(result.nodes[0].certificate, None);
-    assert!(result.counts.requests > 50);
+    assert!(result.tally.counts.requests > 50);
 }
 
 /// It trusts the agent, but not the other way round.
@@ -367,7 +367,7 @@ fn an_open_connection_is_worth_no_more_than_the_certificates() {
             |pair| pair.machine.revoke(Kind::Leader),
             agent,
             [
-                "your certificate has been revoked",
+                "it says to this leader: your certificate has been revoked",
                 "the certificate of this leader has been revoked: for the next one, on its \
                  machine: netanvil-cli certs renew leader",
             ],
@@ -454,8 +454,12 @@ fn certificates_are_renewed_while_a_test_runs() {
         "{:?}",
         result.nodes[0].warnings
     );
-    assert_eq!(result.counts.requests, server.requests().len() as u64);
-    assert!(result.counts.requests > 100, "{}", result.counts.requests);
+    assert_eq!(result.tally.counts.requests, server.requests().len() as u64);
+    assert!(
+        result.tally.counts.requests > 100,
+        "{}",
+        result.tally.counts.requests
+    );
     assert!(!Arc::ptr_eq(&before, &pair.leader.config()));
     assert!(!Arc::ptr_eq(&first, &pair.agent.config()));
 }
@@ -790,6 +794,7 @@ async fn a_leader_reads_no_more_of_an_answer_than_it_needs() {
     let report = ReportRequest {
         test: test.clone(),
         heard_ms: 0,
+        details: None,
     };
     let result = TestRequest { test };
 

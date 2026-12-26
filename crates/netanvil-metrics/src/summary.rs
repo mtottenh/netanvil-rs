@@ -45,6 +45,7 @@ pub fn summarize(
         external_signals: Vec::new(),
         timeout_count: counts.timeouts,
         unanswered_count: counts.unanswered,
+        client_errors: counts.client_errors,
         not_issued_count: counts.not_issued,
         generator_errors: counts.generator_errors,
         in_flight_drops: counts.in_flight_drops,

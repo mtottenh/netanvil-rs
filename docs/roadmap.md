@@ -17,21 +17,23 @@ in the [archive](archive/README.md).
 - [x] Pass or fail criteria with exit codes
 - [x] Plugins in LuaJIT, Lua 5.4, Rhai and WASM with limits of time and memory, with tested examples
 - [x] Certificates for every service and client, with permissions for each kind of client
+- [x] A dashboard in the terminal, from the whole cluster down to a thread and its log, for
+  tests on this machine, on agents and on a leader daemon
 - [x] Many workers: cheaper merging of histograms, and workers that drop more requests than
   the others are named
 
 ## Being worked on
 
-- [ ] Certificates
+- [x] Certificates
   - [x] A record of who did what, and clients that may only change their own tests
   - [x] Warnings before a certificate ends, and taking one back
-  - [ ] Login at a leader with an SSH key, for a certificate that lasts hours
+  - [x] Login at a leader with an SSH key, for a certificate that lasts hours
 - [ ] One place for every rule and list
   - [x] Crates and their dependencies, protocols, plugin languages, control handlers, limits and defaults
   - [x] One form of a test for the command line, the leader and agents
   - [ ] HTTP options in a section of their own, like those of the other protocols
   - [x] API documentation from the routes
-- [ ] One format of results for `test` and `leader`, in JSON and Prometheus
+- [x] One format of results for `test` and `leader`, in JSON and Prometheus
 - [x] Bodies of requests that are shared, not copied
 
 ## Open
@@ -45,6 +47,8 @@ Nobody works on these. Those with a question need a decision first.
   address has ports, and for targets that treat clients by their address
 - [ ] Load tests of Rust functions. The design and prototypes are on the branch
   `claude/balter-api-design`. Open: tokio as an optional dependency, and whether it is published.
-- [ ] Login with the accounts of a company (single sign-on). The login is built for further methods.
+- [ ] Login with the accounts of a company (single sign-on). The login is built for further
+  methods. One that asks another service also needs a limit for each client: see `Method` in
+  `netanvil-login`.
 - [ ] From the older designs: simulated clients with sessions, profiling in the kernel,
-  recurring and dependent tests, client libraries, a dashboard in the terminal
+  recurring and dependent tests, client libraries

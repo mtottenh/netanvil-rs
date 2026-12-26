@@ -3,18 +3,19 @@
 mod common;
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
 use netanvil_certs::Details;
 use netanvil_login::{
-    Binding, BoxFuture, Exchange, Failure, Method, Outcome, Proof, Prover, SshKey, Start, Step,
-    Subject, Unproven,
+    Answer, Binding, BoxFuture, Exchange, Failure, Issuer, Method, Proof, Prover, SshKey, Start,
+    Step, Subject, Unproven,
 };
 use netanvil_serve::Kind;
 use rcgen::CertificateParams;
 use serde_json::{json, Value};
+use tokio::sync::{Notify, Semaphore};
 
 /// Everything in which somebody could look for a role.
 fn greedy() -> Value {
@@ -80,8 +81,8 @@ impl Prover for Generous {
         Ok(greedy())
     }
 
-    fn answer(&mut self, _: Value, _: &Binding) -> Result<Value, String> {
-        Ok(greedy())
+    fn answer(&mut self, _: Value) -> Result<Answer, String> {
+        Ok(Box::new(|_| Ok(greedy())))
     }
 }
 
@@ -111,7 +112,7 @@ async fn a_method_cannot_give_anybody_a_role() {
     let failure = log_in().await.err().unwrap();
     assert!(failure.reason().contains("nobody is registered"));
 
-    leader.change(|users| users[0].proofs = vec![proof(SOMEBODY)]);
+    leader.change(|users| users[0].proofs[0].proof = proof(SOMEBODY));
     let certificate = details(log_in().await.unwrap());
     assert_eq!(certificate.mark.to_string(), "netanvil:viewer:ann");
     assert_eq!(certificate.until, now() + DAY);
@@ -121,7 +122,7 @@ async fn a_method_cannot_give_anybody_a_role() {
         method: "ssh-key".into(),
         subject: SOMEBODY.into(),
     };
-    leader.change(|users| users[0].proofs = vec![other]);
+    leader.change(|users| users[0].proofs[0].proof = other);
     assert!(log_in().await.is_err());
 }
 
@@ -375,6 +376,222 @@ async fn a_login_ends_after_a_while() {
     }
 }
 
+/// It waits for something that never comes, for the first message or for a later one.
+#[derive(Clone)]
+struct Deaf {
+    from_the_start: bool,
+    /// When it begins to wait, and when somebody has ended that.
+    begins: Arc<Notify>,
+    ends: Arc<Notify>,
+}
+
+impl Deaf {
+    async fn wait(self) -> Result<Step, Unproven> {
+        struct Ends(Arc<Notify>);
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let _ends = Ends(self.ends);
+        self.begins.notify_one();
+        std::future::pending().await
+    }
+}
+
+impl Method for Deaf {
+    fn id(&self) -> &'static str {
+        "deaf"
+    }
+
+    fn start(&self, _: Value, _: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
+        Box::pin(async {
+            if self.from_the_start {
+                return self.clone().wait().await;
+            }
+            Ok(Step::Ask {
+                reply: Value::Null,
+                not_before: Duration::ZERO,
+                then: Box::new(self.clone()),
+            })
+        })
+    }
+}
+
+impl Exchange for Deaf {
+    fn next(self: Box<Self>, _: Value, _: Binding) -> BoxFuture<'static, Result<Step, Unproven>> {
+        Box::pin(self.wait())
+    }
+}
+
+/// The clock of the runtime only goes on when somebody wants it to.
+#[tokio::test(start_paused = true)]
+async fn nobody_waits_for_a_method_that_never_answers() {
+    for from_the_start in [true, false] {
+        let deaf = Deaf {
+            from_the_start,
+            begins: Arc::default(),
+            ends: Arc::default(),
+        };
+        let leader = Leader::with(vec![Box::new(deaf.clone())]);
+        let mut start = ann();
+        start.method = "deaf".into();
+        let begin = tokio::time::Instant::now();
+        let answer = async {
+            let failure = match leader.start(start).await {
+                Err(failure) => failure,
+                Ok(outcome) => {
+                    assert!(!from_the_start);
+                    let next = leader.next(unfinished(outcome), Value::Null, CONNECTION);
+                    next.await.err().unwrap()
+                }
+            };
+            assert_eq!(begin.elapsed(), Issuer::PATIENCE);
+            failure
+        };
+        let time = async {
+            deaf.begins.notified().await;
+            let last = Duration::from_secs(1);
+            tokio::time::advance(Issuer::PATIENCE - last).await;
+            tokio::time::advance(last).await;
+            // It does not wait any longer either.
+            deaf.ends.notified().await;
+        };
+        let (failure, ()) = tokio::join!(answer, time);
+        assert!(matches!(failure, Failure::Unavailable(_)), "{failure:?}");
+        let reason = failure.reason();
+        assert!(
+            reason.starts_with("deaf has not come to an end"),
+            "{reason}"
+        );
+        assert!(!failure.answer().contains("deaf"));
+    }
+}
+
+/// There is a mistake in its code, wherever `message` says.
+struct Faulty;
+
+impl Faulty {
+    fn fail(here: &str, message: &Value) {
+        assert_ne!(message, here, "expected");
+    }
+}
+
+impl Method for Faulty {
+    fn id(&self) -> &'static str {
+        "faulty"
+    }
+
+    fn start(&self, message: Value, _: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
+        Self::fail("at once", &message);
+        Box::pin(async move {
+            Self::fail("a little later", &message);
+            Ok(Step::Ask {
+                reply: Value::Null,
+                not_before: Duration::ZERO,
+                then: Box::new(Faulty),
+            })
+        })
+    }
+}
+
+impl Exchange for Faulty {
+    fn next(
+        self: Box<Self>,
+        message: Value,
+        _: Binding,
+    ) -> BoxFuture<'static, Result<Step, Unproven>> {
+        Self::fail("at once", &message);
+        Box::pin(async move {
+            Self::fail("a little later", &message);
+            Ok(Step::Proven(Subject("somebody".into())))
+        })
+    }
+}
+
+/// It is as if nobody could log in with it. All others can.
+/// It waits as a method should not, so that its thread can do nothing else.
+struct Blocks {
+    /// How often it has begun to wait.
+    begun: Arc<Semaphore>,
+    /// It ends when the other side of this is gone.
+    until: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Method for Blocks {
+    fn id(&self) -> &'static str {
+        "blocks"
+    }
+
+    fn start(&self, _: Value, _: Binding) -> BoxFuture<'_, Result<Step, Unproven>> {
+        Box::pin(async {
+            self.begun.add_permits(1);
+            let _ = self.until.lock().unwrap().recv();
+            Err(Unproven::Refused("too late".into()))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_method_that_has_used_up_its_threads_takes_none_from_others() {
+    let (_until, wait) = mpsc::channel();
+    let begun = Arc::new(Semaphore::new(0));
+    let blocks = Blocks {
+        begun: begun.clone(),
+        until: Mutex::new(wait),
+    };
+    let key = SshKeyPair::ed25519();
+    let leader = Leader::with(vec![Box::new(blocks), Box::new(SshKey)]);
+    leader.add("ann", Kind::Operator, key.proof());
+    let leader = Arc::new(leader);
+    for _ in 0..Issuer::THREADS {
+        let leader = leader.clone();
+        let start = Start {
+            method: "blocks".into(),
+            ..ann()
+        };
+        tokio::spawn(async move { leader.start(start).await.err() });
+    }
+    let all = begun.acquire_many(Issuer::THREADS as u32).await;
+    all.unwrap().forget();
+    leader.log_in(start("ann", &key)).await;
+}
+
+#[tokio::test]
+async fn an_error_in_a_method_ends_one_login() {
+    let key = SshKeyPair::ed25519();
+    let leader = Leader::with(vec![Box::new(Faulty), Box::new(SshKey)]);
+    leader.add("ann", Kind::Operator, key.proof());
+    for (first, second) in [
+        ("at once", ""),
+        ("a little later", ""),
+        ("", "at once"),
+        ("", "a little later"),
+    ] {
+        let message = Start {
+            method: "faulty".into(),
+            message: first.into(),
+            ..ann()
+        };
+        let failure = match leader.start(message).await {
+            Err(failure) => failure,
+            Ok(outcome) => {
+                assert_eq!(first, "");
+                let next = leader.next(unfinished(outcome), second.into(), CONNECTION);
+                next.await.err().unwrap()
+            }
+        };
+        assert!(matches!(failure, Failure::Unavailable(_)), "{failure:?}");
+        let reason = failure.reason();
+        assert!(
+            reason.starts_with("faulty: there was an error in the program"),
+            "{reason}"
+        );
+        assert!(!failure.answer().contains("faulty"));
+        leader.log_in(start("ann", &key)).await;
+    }
+}
+
 /// Then nobody should look for a mistake in his own proof.
 #[tokio::test]
 async fn a_service_that_does_not_answer_refuses_nobody() {
@@ -431,7 +648,7 @@ async fn a_subject_stays_in_its_line() {
         format!("nobody is registered with {shown}")
     );
 
-    leader.change(|users| users[0].proofs[0].subject = subject.into());
+    leader.change(|users| users[0].proofs[0].proof.subject = subject.into());
     let certificate = leader.log_in(ann()).await;
     let line = format!("operator ann {shown} {}", certificate.serial);
     assert_eq!(leader.record(), [line]);

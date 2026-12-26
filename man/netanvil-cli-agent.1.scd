@@ -159,6 +159,15 @@ CA, refuses every test with a plugin, see *AN AGENT BESIDE A LEADER* in
 	agent from the browser of somebody with a certificate for it. All others
 	are refused.
 
+# WHAT A LEADER LEARNS
+
+A leader gets what it needs for the result, and warnings. While somebody watches the
+test, see *netanvil-dashboard*(7), it also gets what the threads of the test do with their
+time, the names of other programs that use the same CPUs, never their arguments, and what
+this agent has written to its log since the test began. That can have what plugins print,
+but not who connects to the agent. The agent always keeps the last 1000 lines for this,
+which take about 1 MB at most.
+
 # HTTP API
 
 An agent has all endpoints of the control API of *netanvil-cli-test*(1). If there is no
@@ -169,13 +178,17 @@ them are but *POST /stop*. In addition, there are:
   _Completed_ or _Failed_.
 - *POST /test/start* -- start a test. The body is described in
   *netanvil-cli-leader-server*(1). The answer comes when the test runs.
-- *GET /test/result* -- the result of the last test.
+- *GET /test/result* -- the result of the last test, as in *RESULTS* of *netanvil-cli*(1).
 - *GET /docs* -- a page for the browser about all endpoints, with the fields of most
   bodies and answers.
 - *POST /cluster/prepare*, *POST /cluster/start*, *POST /cluster/rate*,
   *POST /cluster/report*, *POST /cluster/stop*, *POST /cluster/result*,
   *POST /cluster/revoked* -- the commands of a leader. They can change with every
   release.
+
+The body of a test can have up to 64 MiB and 2,000,000 values. The status is 413 if it is
+larger, and 503 if others are just sending several large ones. One without a
+_Content-Length_ counts as a large one, however small it is.
 
 # METRICS OPTIONS
 
@@ -192,9 +205,12 @@ them are but *POST /stop*. In addition, there are:
 	whether a restart would help, and nothing else. Omit to disable.
 
 	The status is 200 if the agent works, also while it is busy with a test.
-	It is 503 if threads of an earlier test do not end, so that the agent
-	refuses all others. The address has to be complete: _0.0.0.0:8081_ stands
-	for all interfaces.
+	It is 503 if the agent refuses all others until it is started again,
+	because threads of an earlier test do not end, or because an error in the
+	program keeps it from looking at its certificates. If Kubernetes starts it
+	again then, that ends a running test, but such an agent refuses its leader
+	anyway. The address has to be complete: _0.0.0.0:8081_ stands for all
+	interfaces.
 
 	The same probe is good for liveness and for readiness, because the leader
 	has to reach a busy agent. Under full load, an answer can take a while.
@@ -240,4 +256,4 @@ Under a typical systemd unit, _ExecStart_ would be:
 # SEE ALSO
 
 *netanvil-cli*(1), *netanvil-cli-leader*(1), *netanvil-cli-leader-server*(1),
-*netanvil-cli-certs*(1), *netanvil-cli-test*(1)
+*netanvil-cli-certs*(1), *netanvil-cli-test*(1), *netanvil-dashboard*(7)

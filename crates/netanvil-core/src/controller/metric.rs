@@ -256,7 +256,10 @@ fn internal(
                 100.0,
             )
         }
-        InternalMetric::TimeoutFraction => fraction(s.timeout_count as f64, total, 1.0),
+        InternalMetric::TimeoutFraction => {
+            let judged = s.requests_without_client_errors() as f64;
+            fraction(s.timeout_count as f64, judged, 1.0)
+        }
         InternalMetric::InFlightDropFraction => {
             let attempted = ctx.rate * s.window_duration.as_secs_f64();
             fraction(s.in_flight_drops as f64, attempted, 1.0)
@@ -386,6 +389,35 @@ mod tests {
     }
 
     #[test]
+    fn requests_that_fail_inside_the_client_do_not_hide_timeouts() {
+        let timeouts = |total_requests, client_errors, timeout_count, limit| {
+            let summary = MetricsSummary {
+                total_requests,
+                client_errors,
+                timeout_count,
+                ..Default::default()
+            };
+            let metric = MetricRef::Internal(InternalMetric::TimeoutFraction);
+            read(metric, summary, limit)
+        };
+        assert_eq!(timeouts(1000, 0, 10, None), Reading::Value(0.01));
+        assert_eq!(timeouts(1000, 900, 10, None), Reading::Value(0.1));
+        // Nothing is known about the target.
+        assert_eq!(timeouts(1000, 1000, 0, None), Reading::Gap);
+        let exceeds = |total, client_errors, timeout_count| {
+            let reading = timeouts(total, client_errors, timeout_count, Some(0.01));
+            matches!(reading, Reading::Value(value) if value > 0.01)
+        };
+        assert!(!exceeds(1000, 0, 10));
+        assert!(exceeds(1000, 900, 10));
+        // One timeout can be an accident, however few others there are.
+        for judged in 1..100 {
+            assert!(!exceeds(1000, 1000 - judged, 1), "{judged}");
+        }
+        assert!(exceeds(1000, 998, 2));
+    }
+
+    #[test]
     fn what_was_not_measured_is_a_gap_and_not_zero() {
         use InternalMetric::*;
         for metric in [
@@ -469,6 +501,8 @@ mod tests {
                 counts,
                 abandoned_requests: 0,
                 backpressure_drops: 0,
+                is_complete: true,
+                rate_warnings: &[],
                 response_time: &quantile,
                 service_time: &quantile,
             };

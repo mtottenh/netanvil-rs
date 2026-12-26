@@ -8,6 +8,7 @@ license.workspace = true
 description = "DNS protocol executor for netanvil-rs load testing"
 
 [dependencies]
+netanvil-clock = { workspace = true }
 netanvil-types = { workspace = true }
 netanvil-net = { workspace = true }
 compio = { workspace = true }
@@ -22,3 +23,7 @@ netanvil-core = { workspace = true }
 netanvil-metrics = { workspace = true }
 netanvil-plugin-luajit = { workspace = true }
 netanvil-plugin = { workspace = true }
+
+# Denied in the library, see clippy.toml. Tests may use the real clock.
+[lints.clippy]
+disallowed_methods = "allow"

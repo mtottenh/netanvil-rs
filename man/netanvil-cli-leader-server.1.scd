@@ -188,6 +188,10 @@ If a proxy or a tunnel runs on this machine, everybody who comes through it has 
 address, for which the daemon has no limit. So let the proxy limit how many connections one
 address can have and open. Otherwise a single stranger can keep all others from logging in.
 
+Strangers with thousands of addresses can open so many connections that others wait, mostly
+those who come from an address for the first time. A firewall that only lets through the
+networks of your users prevents that.
+
 # AUDIT LOG
 
 The daemon writes down who changes something. For each change, one line of JSON is

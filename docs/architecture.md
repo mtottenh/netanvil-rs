@@ -82,6 +82,80 @@ compio comes from a fork with linked SQE support for io_uring (see the
 `[patch.crates-io]` section in the workspace `Cargo.toml`), which
 `netanvil-test-server` uses.
 
+### The clock
+
+The threads that send requests (timer, coordinator, I/O workers) ask
+`netanvil-clock` what time it is, and for every wait: the sleeps and timeouts of
+tasks, and the waits of a whole thread for a channel or an instant. In a normal
+build these are the calls of the system, of compio and of flume, and nothing
+more.
+
+Tests build the crate with its feature `sim` and can put a thread on a simulated
+clock (`netanvil_clock::sim::Sim`). That clock stands still while the thread
+computes, and jumps to the next thing that is due when the thread waits. So a
+test of timing takes no time, runs the same way on every machine, and says
+exactly what happens when: 1000 requests a second for one second are 1000
+requests, each handed out between 750 us and 1 ms before it is due. What comes
+from outside in such a test, such as a command or whoever takes requests from a
+channel, is scheduled on the same clock. `Sim::block_on` is an event loop for
+the tasks of a worker that jumps in the same way when no task can run, after
+real I/O that is ready has been delivered.
+
+A simulation has one thread, and a test has several. So the engine starts its
+threads through `netanvil_clock::thread`. On a simulated thread that starts no
+thread of the system, but a task of the calling thread that stands for one. The
+timer and the workers then take turns while the thread of the test waits, which
+is the coordinator, and the clock moves when none of them can go on. It is the
+same `run()` as on real threads, so a test of the whole engine is exact as well:
+five minutes with a minute of overload in the middle take a few seconds, and of
+42,000 requests, each sent at its time, the target refuses 5,950. A thread that
+computes says so with a blocking sleep. Its own clock is ahead until the clock of
+the simulation is there, and the others go on meanwhile: that is a worker that is
+stuck, or a timer that is behind.
+
+The simulated clock does not wait for the kernel, so such a test has no socket.
+Its target is a model behind `RequestExecutor` (`netanvil_test_servers::model`):
+so many requests at a time, each for so long, so many that may wait, and a
+refusal for the rest. The engine cannot tell its answers from those of a server.
+
+What needs threads of the system, the kernel's own time or the time of a CPU
+keeps the real clock, in tests and in the code: the breaks of real-time threads,
+the wait for CPUs that another test still uses, ports that were closed recently,
+sockets that the kernel has yet to give back, the watchdog of plugins, the thread
+that polls `external_metrics`. A simulated test that asks for one of these is
+refused, with what to do instead. The executors of the protocols, pinning and
+real-time priority are tested on real threads with loopback sockets.
+
+A single `Instant::now()` in between would compare instants of two clocks. In
+the crates that are on the clock, clippy therefore denies it, and every other
+way to the system's time, in library code (`clippy.toml` of each crate). The
+places above say there why they are exceptions. A simulated thread never spins:
+`Spin` turns itself off, as a clock that stands still never gets there.
+
+The leader, the agents and the control API wait with the timers of tokio, whose
+clock a test can pause: it then moves like the simulated one. What these tests
+are about is rarely the load, but who is told what and when. So each of the
+three can be tested without a test that sends anything:
+
+- An agent runs its tests through a `TestRunner`. The one of a normal build
+  starts `netanvil-runner` on a thread. Tests of the agent's protocol give it
+  one that follows a script (`netanvil_agent::testing`): its tests are tasks on
+  the paused clock, and report what a load generator would measure whose
+  requests are sent when they are due and answered after a fixed time.
+- A service can be asked over connections in memory (`netanvil_serve::Local`).
+  Such a request goes through the handshake of TLS with the certificates of both
+  sides, the permissions, the limits and the routes, as one from the network.
+- The queue of a leader takes how it reaches its agents
+  (`TestQueue::run_scheduler_with`), as its coordinator takes a `NodeClient`.
+
+A leader, its agents and their scripted tests are then tasks of one thread, and
+a test says at which millisecond a lease ends or a queued test begins. The few
+parts of the engine that an agent uses outside a test read `netanvil-clock`,
+which follows the clock of tokio there (`sim::follow`). The scripted runner and
+the connections in memory are behind the feature `testing` of their crates, for
+dev-dependencies only. Tests that are about the load itself keep real agents,
+real targets and the real clock.
+
 ## Thread model
 
 A running test has three kinds of threads:
@@ -1503,12 +1577,38 @@ places with everybody else there. Such a proxy needs a limit for each of its own
 
 As long as nobody has proven who is at the other end, a connection takes turns with the
 others. A TLS handshake keeps the thread that answers everybody busy for up to a few
-milliseconds, in two steps, and thousands can begin at the same moment. So the service does
-one step of one of them, then it looks at the network and answers whoever has proven who
-that is, and only then comes the next step. The connections of one address stand in one
-line, and the lines take turns: a new client waits before each of its steps for one of each
-other address at most, however many connections that has. That includes whoever logs in, but
-nobody keeps a turn while a method looks at a proof.
+milliseconds, in two steps, and thousands can begin at the same moment. (Most of the first
+step is the key exchange with P-384. It takes several times as long as with X25519, but
+the TLS library prefers it as part of the transition to post-quantum cryptography, and
+this is left as it is.) So the service does one step of one of them, then it looks at the
+network and answers whoever has proven who that is, and only then comes the next step. For
+whoever logs in that goes on until the end of the login, but nobody keeps a turn while a
+method looks at a proof.
+
+Three kinds of connections have a turn one after the other: the new ones, those in the
+middle of a handshake, and at a leader daemon those on which somebody logs in. Each of these
+kinds is there twice, once for the addresses from which somebody has proven before who that
+is, and once for all others. So a leader that has lost its connection is back after a few
+steps, and everybody else waits for new clients only once, whatever their number and that of
+their addresses.
+
+Of the same kind, the client is next whose open connections have had the fewest turns, and
+then the newest connection. So thousands of connections from one address, or from some
+hundred, do not hold up a client from another one. But with IPv6, where all addresses in the
+same /64 count as one client, everybody with a /48 has 65,536 of them, and then each
+connection can come from a new one. If the service has no time for all, it serves as many as
+it can, and these at once. In the order in which they have come, all of them would give up
+before it is their turn. Whoever comes from a known address hardly notices any of this.
+
+The service remembers 1024 addresses, for each certificate the last 32. If there are more,
+the one goes from which nobody has proven anything for the longest time, and a service that
+starts knows none. To be known gives no rights, only an earlier turn, and there are two cases
+in which it does not help. Whoever shares the address of a leader, for example behind the same
+proxy, cannot be told apart from it before the end of a handshake. And a leader that comes
+back with a new address is as unknown as everybody else. In a flood from the same address, or
+from thousands of others, its connection then has the same chance as all new ones, which is
+the share of them for which the service has time. It tries that several times before its lease
+ends.
 
 With one certificate, somebody keeps at most 32 connections when others need a place.
 A client that has proven who it is and finds none, or none for its address, takes that
@@ -1534,15 +1634,21 @@ as often as they want.
 At most 1024 connections wait until they are accepted, or fewer if the system does not
 allow that many (`net.core.somaxconn`). If there are more, the system ignores some, and
 their clients try again after a second, which is as long as a leader waits for the answer
-of an agent. The service accepts 16 connections, then the others go on, so the last one in
-the queue waits for 64 steps of handshakes at most. A longer queue would let more clients
-in during a flood, but some of them later than that second.
+of an agent. The service accepts 64 connections, then the others go on, so the last one in
+the queue waits for 16 steps of handshakes at most. Nobody goes before others in that queue,
+so if new connections come faster than the service can accept them, a leader that has lost
+its connection gets in as rarely as everybody else. On the machine on which this was
+measured, that was not the case with 10,000 new connections per second, but with 20,000.
 
 An unproven connection costs about 5 KB. With an unfinished TLS handshake it costs up to
 70 KB, so all of them together add up to about 280 MB. Nothing is kept of a request
 without TLS: the client is told at once that it needs it.
+
 Whoever can send that much can also occupy the CPU or the network of the machine, so
-a service that strangers can reach needs a firewall.
+a service that strangers can reach needs a firewall. That of an agent should let nobody
+through but its leaders and whatever reads its metrics, and that of a leader daemon only the
+networks of its users. A limit for the new connections of each address helps against a
+single sender, but not against many.
 
 ### Limits for large tests
 
@@ -2276,6 +2382,9 @@ netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-topology       Cores and their kinds, last-level caches, NUMA domains and
                         sockets of this machine; affinity masks and pinning.
                         Facts only, no policy.
+netanvil-clock          The clock of the threads that send requests: what time it
+                        is, every wait, and how they are started. A test can
+                        replace it with a simulated one, for all of them at once.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
 netanvil-net            Connection layer shared by TCP, UDP, DNS and Redis. Its
@@ -2288,6 +2397,7 @@ netanvil-dns            DNS executor with wire-format codec.
 netanvil-redis          Redis executor (RESP protocol).
 netanvil-events         Per-request Arrow IPC event logging.
 netanvil-serve          How network services listen, and who may do what there.
+                        For tests, a way to a service that needs no socket.
 netanvil-certs          Certificates: CAs of a cluster and of a leader's users,
                         requests, lifetimes, files, and the settings of TLS.
 netanvil-login          Login at a leader: list of users, proofs of identity behind
@@ -2299,10 +2409,13 @@ netanvil-plugin         Plugin system core (WASM, Rhai, hybrid generator, limits
 netanvil-plugin-luajit  Lua per-request generator (LuaJIT by default).
 netanvil-plugin-lua54   The same with Lua 5.4, in builds without LuaJIT.
 netanvil-plugin-v8      V8 JavaScript generator (feature-gated).
-netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for testing.
+netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for testing,
+                        and a model of a target that needs no socket.
 netanvil-runner         Turns a TestConfig into a running test, and compares it with
                         the machine.
-netanvil-agent          Remotely controlled node: runs tests on request.
+netanvil-agent          Remotely controlled node: runs tests on request. For
+                        tests of its protocol, a runner whose tests follow a
+                        script and send nothing.
 netanvil-dashboard      Live view of a test in the terminal.
 netanvil-cli            CLI entry point.
 ```
@@ -2312,21 +2425,21 @@ also as an optional dependency. Dependencies of tests are exempt.
 
 | Crates (`netanvil-`) | May depend on (`netanvil-`) |
 |---|---|
-| `types`, `topology`, `serve` | nothing |
+| `types`, `topology`, `serve`, `clock` | nothing |
 | `sampling`, `metrics`, `events` | `types` |
 | `proto` | `types`, `metrics` |
 | `certs` | `serve` |
 | `login` | `certs`, `serve` |
-| `net` | `types`, `sampling` |
-| `core` | `types`, `metrics`, `topology` |
-| `http`, `tcp`, `udp`, `dns`, `redis` | `types`, `sampling`, `metrics`, `topology`, `net` |
+| `net` | `types`, `sampling`, `clock` |
+| `core` | `types`, `metrics`, `topology`, `clock` |
+| `http`, `tcp`, `udp`, `dns`, `redis` | `types`, `sampling`, `metrics`, `topology`, `clock`, `net` |
 | `plugin` | `types`, `sampling` |
 | `plugin-luajit`, `plugin-v8` | `types`, `plugin` |
 | `plugin-lua54` | `types`, `plugin`, `plugin-luajit` |
-| `test-servers` | `topology` |
+| `test-servers` | `types`, `topology`, `clock` |
 | `runner` | `types`, `topology`, `core`, `net`, `events`, `http`, `tcp`, `udp`, `dns`, `redis`, `plugin`, `plugin-luajit`, `plugin-lua54`, `plugin-v8` |
 | `api` | `types`, `topology`, `metrics`, `core`, `proto`, `serve` |
-| `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |
+| `agent` | `types`, `metrics`, `core`, `proto`, `serve`, `api`, `runner` |
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
 | `dashboard` | `types`, `proto` |
 | `cli` | `types`, `proto`, `core`, `serve`, `certs`, `login`, `api`, `runner`, `agent`, `distributed`, `dashboard` |
@@ -2337,9 +2450,9 @@ by a single crate: a second one that wants it has to add a row.
 
 | Library | Only for (`netanvil-`) |
 |---|---|
-| `compio` | `core`, `net`, `http`, `tcp`, `udp`, `dns`, `redis`, `test-servers` |
+| `compio` | `clock`, `core`, `net`, `http`, `tcp`, `udp`, `dns`, `redis`, `test-servers` |
 | `tokio` | `serve`, `login`, `api`, `agent`, `distributed`, `cli` |
-| `flume` | `core`, `http`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
+| `flume` | `clock`, `core`, `http`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
 | `axum` | `serve`, `api`, `agent`, `distributed` |
 | `hyper` | `http`, `serve`, `login`, `distributed` |
 | `hyper-util` | `serve`, `login` |
@@ -2354,13 +2467,14 @@ by a single crate: a second one that wants it has to add a row.
 | `ratatui` | `dashboard` |
 | `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `memchr`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa` | every crate |
 
-Two crates are at the bottom of everything, so these are all the libraries that they
-use:
+Three crates are at the bottom of everything, so these are all the libraries that
+they use:
 
 | Crate (`netanvil-`) | All its libraries |
 |---|---|
 | `types` | `base64`, `bytes`, `hdrhistogram`, `http`, `serde`, `serde_json`, `serde_path_to_error`, `thiserror`, `url`, `utoipa` |
 | `topology` | `libc`, `tempfile`, `thiserror` |
+| `clock` | `compio`, `flume` |
 
 A test (`crates/netanvil-cli/tests/crates.rs`) reads the list and the tables and
 compares them with the `Cargo.toml` files. A new crate or dependency fails it until
@@ -2401,6 +2515,7 @@ layer:
 | Async runtime | compio | Thread-per-core, io_uring |
 | Timer thread model | Dedicated thread that hands out requests up to 1 ms early; workers start them by their own clock | Requests are on time although both sleep in between |
 | Hot-path trait bounds | `!Send` (except scheduler) | Matches thread-per-core; `Rc`, not `Arc` |
+| Time | A clock per thread (`netanvil-clock`) that tests can simulate, with all threads of a test on one | Tests of timing are exact and take no time, also those of a whole test; a normal build calls the system directly |
 | Control plane | Synchronous main-thread loop | A tick at most once a second does not need async |
 | Rate controller dispatch | `Box<dyn RateController>` | Runtime-selected; one virtual call per tick costs nothing |
 | Metrics pipeline | Snapshot → Aggregate → Summary | Decouples histogram dependency from rate controller trait |

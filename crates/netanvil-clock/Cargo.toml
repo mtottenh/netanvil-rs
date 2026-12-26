@@ -1,0 +1,22 @@
+[package]
+name = "netanvil-clock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "The clock of the threads that send requests, which a test can replace with a simulated one"
+
+[features]
+# A clock that a test moves, and that jumps to the next timer when nothing else is
+# left to do. Enable it in dev-dependencies only: without it, every function here
+# is the call it stands for.
+sim = []
+
+[dependencies]
+compio = { workspace = true }
+flume = { workspace = true }
+
+[dev-dependencies]
+# Its own tests are about the simulated clock.
+netanvil-clock = { workspace = true, features = ["sim"] }

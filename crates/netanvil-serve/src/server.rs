@@ -1,8 +1,8 @@
 //! Accepting connections.
 
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,9 @@ use crate::{Access, Audit, Certificates, Permission, Port, Routes};
 pub struct Service {
     pub(crate) listener: std::net::TcpListener,
     pub(crate) guard: Guard,
+    /// The way in for clients in this process, and the connections that they make.
+    #[cfg(any(test, feature = "testing"))]
+    local: Option<(crate::Local, crate::local::Streams)>,
 }
 
 /// The documentation gives all of these limits, and is tested with them.
@@ -44,6 +47,10 @@ impl Service {
     /// As many with the same certificate stay open when somebody else finds no place.
     pub const KEPT_CONNECTIONS_PER_CERTIFICATE: usize = 32;
 
+    /// Addresses from which somebody has proven who that is. New connections from there do
+    /// not wait for all others, see `whose_turn`.
+    pub const KNOWN_CLIENTS: usize = 1024;
+
     /// Connections of all others, if the process may open enough files. They do not
     /// take places from those who have proven it.
     pub const MAX_UNPROVEN_CONNECTIONS: usize = 4096;
@@ -52,8 +59,10 @@ impl Service {
     pub const WAITING_CONNECTIONS: usize = 1024;
 
     /// So many of them are accepted before anybody else goes on. With one at a time, they
-    /// would wait for as many steps of handshakes.
-    pub const ACCEPTED_AT_ONCE: usize = 16;
+    /// would wait for as many steps of handshakes. And nobody can be preferred as long as
+    /// their connection is in that queue: if new ones come faster than they are accepted, a
+    /// client that is known gets in as rarely as all others.
+    pub const ACCEPTED_AT_ONCE: usize = 64;
 
     /// How long a connection lasts without a certificate that counts here, and how
     /// long the head of a request may take in any case.
@@ -107,7 +116,16 @@ impl Service {
                 audit: Audit::default(),
                 door: None,
             },
+            #[cfg(any(test, feature = "testing"))]
+            local: None,
         })
+    }
+
+    /// The way in for clients in this process, whose connections are made in
+    /// memory. They are served like all others once [`serve`](Self::serve) runs.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn local(&mut self) -> crate::Local {
+        self.local.get_or_insert_with(crate::local::local).0.clone()
     }
 
     /// Where to write down who changes something. By default, only in the log.
@@ -136,6 +154,10 @@ impl Service {
         let guard = Arc::new(self.guard);
         let router = routes.into_router(guard.clone());
         let connections = Connections::default();
+        #[cfg(any(test, feature = "testing"))]
+        if let Some((_, streams)) = self.local {
+            tokio::spawn(streams.serve(router.clone(), guard.clone(), connections.clone()));
+        }
         let mut accepted = 0;
         loop {
             let (stream, client) = clients.next().await;
@@ -202,49 +224,70 @@ async fn converse(
     guard: &Guard,
     slot: &Slot,
 ) -> Ended {
-    let logs_in = AtomicBool::new(false);
     let requests = async {
         // Nobody needs a turn to wait for this.
-        let is_tls = begins_with_tls(&stream).await?;
-        let requests = async {
-            if !is_tls {
-                // Closing the connection would leave the client guessing.
-                return ask_for_tls(stream, guard.door.is_some()).await;
-            }
-            let stream = match handshake(stream, guard).await {
-                Ok((stream, None)) => stream,
-                Ok((stream, Some(door))) => {
-                    logs_in.store(true, Ordering::Relaxed);
-                    return door::converse(stream, address, door, &guard.limits).await;
-                }
-                Err((why, stream)) => {
-                    guard.audit.record_no_connection(address, &why);
-                    // The client has been told as well.
-                    let _ = hang_up(stream).await;
-                    return Err(why.into());
-                }
-            };
-            let certificates = stream.get_ref().1.peer_certificates();
-            let certificates: Certificates = certificates.unwrap_or_default().into();
-            let user = certificates.first().and_then(|own| guard.tls.user(own));
-            let client = guard.rules.client(address, certificates).of_user(user);
-            let peer = Peer {
-                client: client.into(),
-                place: slot.place.clone(),
-                service: guard.tls.clone(),
-            };
-            // If there is none, the answer to the request says so.
-            peer.has_room(&guard.limits);
-            answer(stream, router, peer, &guard.limits).await
-        };
-        slot.in_turns(requests).await
+        if begins_with_tls(&stream).await? {
+            return over_tls(stream, address, router, guard, slot).await;
+        }
+        // Closing the connection would leave the client guessing.
+        let answer = ask_for_tls(stream, guard.door.is_some());
+        slot.in_turns(answer).await
     };
+    while_allowed(requests, guard, slot).await
+}
+
+/// Serve a connection whose client begins with a TLS handshake.
+pub(crate) async fn over_tls(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    address: SocketAddr,
+    router: Router,
+    guard: &Guard,
+    slot: &Slot,
+) -> Ended {
+    let requests = async {
+        let stream = match handshake(stream, guard).await {
+            Ok((stream, None)) => stream,
+            Ok((stream, Some(door))) => {
+                slot.place.log_in();
+                return door::converse(stream, address, door, &guard.limits).await;
+            }
+            Err((why, stream)) => {
+                guard.audit.record_no_connection(address, &why);
+                // The client has been told as well.
+                let _ = hang_up(stream).await;
+                return Err(why.into());
+            }
+        };
+        let certificates = stream.get_ref().1.peer_certificates();
+        let certificates: Certificates = certificates.unwrap_or_default().into();
+        let user = certificates.first().and_then(|own| guard.tls.user(own));
+        let client = guard.rules.client(address, certificates).of_user(user);
+        let peer = Peer {
+            client: client.into(),
+            place: slot.place.clone(),
+            service: guard.tls.clone(),
+        };
+        // If there is none, the answer to the request says so.
+        peer.has_room(&guard.limits);
+        answer(stream, router, peer, &guard.limits).await
+    };
+    slot.in_turns(requests).await
+}
+
+/// Serve a connection for as long as it may have its place: until somebody who
+/// has not proven in time who that is has to go, or a new one needs the place.
+/// Somebody who logs in has longer.
+pub(crate) async fn while_allowed(
+    requests: impl Future<Output = Ended>,
+    guard: &Guard,
+    slot: &Slot,
+) -> Ended {
     let patience = async {
         let Limits {
             unproven, login, ..
         } = guard.limits;
         tokio::time::sleep(unproven).await;
-        if logs_in.load(Ordering::Relaxed) {
+        if slot.place.logs_in() {
             tokio::time::sleep(login.saturating_sub(unproven)).await;
         } else if slot.place.is_proven() {
             std::future::pending::<()>().await;
@@ -259,10 +302,10 @@ async fn converse(
 
 /// Agree on the keys of a connection. A client that wants to log in says so with its first
 /// message, and gets no further than to the login. All others have to show a certificate.
-async fn handshake(
-    stream: TcpStream,
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
     guard: &Guard,
-) -> Result<(TlsStream<TcpStream>, Option<&dyn Door>), (io::Error, TcpStream)> {
+) -> Result<(TlsStream<S>, Option<&dyn Door>), (io::Error, S)> {
     let Some(door) = guard.door.as_deref() else {
         let tls = TlsAcceptor::from(guard.tls.config());
         let stream = tls.accept(stream).into_fallible().await?;
@@ -318,7 +361,7 @@ async fn ask_for_tls(mut stream: TcpStream, has_door: bool) -> Ended {
 
 /// Close a connection. If something was unread then, the client could lose what it
 /// was told last.
-pub(crate) async fn hang_up(mut stream: TcpStream) -> io::Result<()> {
+pub(crate) async fn hang_up(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
     const PATIENCE: Duration = Duration::from_secs(5);
     stream.shutdown().await?;
     let mut unread = vec![0; 1024];

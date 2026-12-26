@@ -1,0 +1,25 @@
+# The code of this crate runs on threads whose clock tests can simulate. So it
+# asks netanvil-clock for the time and for every wait, never the system. The
+# library denies these calls outside of its tests (see lib.rs); the same file
+# is in every crate that is on that clock.
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "use netanvil_clock::now(), the clock of this thread" },
+    { path = "std::time::Instant::elapsed", reason = "use netanvil_clock::since(), the clock of this thread" },
+    { path = "std::thread::sleep", reason = "use netanvil_clock::blocking::sleep()" },
+    { path = "std::thread::park_timeout", reason = "use a wait of netanvil_clock::blocking" },
+    { path = "std::sync::Condvar::wait_timeout", reason = "use a wait of netanvil_clock::blocking" },
+    { path = "std::sync::Condvar::wait_timeout_while", reason = "use a wait of netanvil_clock::blocking" },
+    { path = "std::sync::mpsc::Receiver::recv_timeout", reason = "use netanvil_clock::blocking::recv_timeout() with a flume channel" },
+    { path = "compio::time::sleep", reason = "use netanvil_clock::sleep()" },
+    { path = "compio::time::sleep_until", reason = "use netanvil_clock::sleep_until()" },
+    { path = "compio::time::timeout", reason = "use netanvil_clock::timeout()" },
+    { path = "compio::time::timeout_at", reason = "use netanvil_clock::timeout() or sleep_until()" },
+    { path = "compio::time::interval", reason = "use netanvil_clock::sleep_until() in a loop" },
+    { path = "compio::time::interval_at", reason = "use netanvil_clock::sleep_until() in a loop" },
+    { path = "flume::Receiver::recv_timeout", reason = "use netanvil_clock::blocking::recv_timeout()" },
+    { path = "flume::Receiver::recv_deadline", reason = "use netanvil_clock::blocking::recv_deadline()" },
+    { path = "flume::Sender::send_timeout", reason = "use try_send() and a wait of netanvil_clock::blocking" },
+    { path = "flume::Sender::send_deadline", reason = "use try_send() and a wait of netanvil_clock::blocking" },
+    { path = "flume::select::Selector::wait_timeout", reason = "use netanvil_clock::blocking::recv_either()" },
+    { path = "flume::select::Selector::wait_deadline", reason = "use netanvil_clock::blocking::recv_either()" },
+]

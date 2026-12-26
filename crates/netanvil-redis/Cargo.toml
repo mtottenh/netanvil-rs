@@ -8,6 +8,7 @@ license.workspace = true
 description = "Redis RESP protocol executor for netanvil-rs load testing"
 
 [dependencies]
+netanvil-clock = { workspace = true }
 bytes = "1"
 netanvil-types = { workspace = true }
 netanvil-net = { workspace = true }
@@ -15,3 +16,7 @@ compio = { workspace = true }
 
 [dev-dependencies]
 futures = { workspace = true }
+
+# Denied in the library, see clippy.toml. Tests may use the real clock.
+[lints.clippy]
+disallowed_methods = "allow"

@@ -2,6 +2,9 @@
 //!
 //! Provides embeddable TCP, UDP, and DNS echo servers that use the same
 //! thread-per-core, io_uring architecture as the load generator.
+//!
+//! For tests on a simulated clock, where no socket can be used, [`model`] has
+//! a target that exists only behind the executor of the engine.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -19,6 +22,7 @@ pub mod cli;
 pub mod dns;
 pub mod json;
 pub mod metrics;
+pub mod model;
 pub mod network;
 pub mod protocol;
 pub mod recording;

@@ -66,7 +66,7 @@ impl Progress {
     /// Fails if the request must not be sent, because it took all of its timeout until
     /// there was a connection.
     pub(crate) fn sending(&self, traffic: Rc<Traffic>) -> Result<(), ExecutionError> {
-        let now = Instant::now();
+        let now = netanvil_clock::now();
         self.wait.may_send(now)?;
         self.credit_traffic();
         self.traffic.replace(Some(traffic));
@@ -85,7 +85,7 @@ impl Progress {
     pub(crate) fn response_head(&self, status: u16) {
         self.head.set(Some(Head {
             status,
-            at: Instant::now(),
+            at: netanvil_clock::now(),
         }));
     }
 
@@ -113,7 +113,7 @@ impl Progress {
         context: &RequestContext,
         error: Option<ExecutionError>,
     ) -> ExecutionResult {
-        let end = Instant::now();
+        let end = netanvil_clock::now();
         self.wait.is_over(error.as_ref(), end);
         let start = self.wait.start();
         self.credit_traffic();

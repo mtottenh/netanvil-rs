@@ -1884,20 +1884,27 @@ fn limits_of_services() -> Vec<Place> {
         HealthPort::TIMEOUT.as_secs(),
         HealthPort::MAX_HEAD_BYTES / 1024
     );
-    let (connections, at_once) = (Service::WAITING_CONNECTIONS, Service::ACCEPTED_AT_ONCE);
+    let (in_line, at_once) = (Service::WAITING_CONNECTIONS, Service::ACCEPTED_AT_ONCE);
     places.push((
         architecture,
         paragraph_with(architecture, "connections wait until they are accepted"),
         vec![
-            format!("At most {connections} connections wait"),
+            format!("At most {in_line} connections wait"),
             format!("accepts {at_once} connections"),
-            format!("waits for {} steps", connections / at_once),
+            format!("waits for {} steps", in_line / at_once),
         ],
     ));
-    let kept = Service::KEPT_CONNECTIONS_PER_CERTIFICATE;
+    let (known, kept) = (
+        Service::KNOWN_CLIENTS,
+        Service::KEPT_CONNECTIONS_PER_CERTIFICATE,
+    );
     places.extend(
         [
             ("**Health.**", probes),
+            (
+                "The service remembers",
+                format!("remembers {known} addresses, for each certificate the last {kept}."),
+            ),
             (
                 "With one certificate, somebody keeps",
                 format!("at most {kept} connections"),

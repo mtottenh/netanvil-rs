@@ -1,6 +1,6 @@
 use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use netanvil_types::{read_answer, MetricsSource, MAX_SIGNAL_BYTES};
 
@@ -60,9 +60,9 @@ impl HttpSignalPoller {
 
     /// Read until the answer is complete or the server closes the connection.
     fn receive(&self, answer: &mut Answer) -> std::io::Result<()> {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = netanvil_clock::now() + self.timeout;
         let left = || {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since(netanvil_clock::now());
             match left.is_zero() {
                 true => Err(Error::from(ErrorKind::TimedOut)),
                 false => Ok(left),
@@ -228,22 +228,42 @@ fn read_head(head: &[u8]) -> Result<(u16, Framing), &'static str> {
     Ok((status, framing))
 }
 
+/// The thread that polls asks its server by the real clock, while a simulated
+/// test of an hour is over in a moment.
+///
+/// # Panics
+///
+/// On a simulated clock.
+pub(crate) fn needs_the_real_clock() {
+    assert!(
+        !netanvil_clock::is_simulated(),
+        "`external_metrics` is polled on a thread of its own, by the real clock. A test on a \
+         simulated clock gives its signals with `pushed_signal_source`, at the times at which \
+         it schedules them"
+    );
+}
+
 /// Poll the endpoint of a test on a thread of its own, so that a slow one does
 /// not delay the control loop, which also has to stop the test.
 ///
 /// Whenever the loop asks, it gets the value that came in since it last did.
 /// Polling twice per `control_interval` makes sure that there is one.
+///
+/// # Panics
+///
+/// On a simulated clock, which a thread of the system does not follow.
 pub fn make_signal_source(
     poller: HttpSignalPoller,
     control_interval: Duration,
 ) -> std::io::Result<crate::SignalSourceFn> {
+    needs_the_real_clock();
     let field = poller.field.clone();
     let (value_tx, value_rx) = flume::unbounded();
     let (stop_tx, stop_rx) = flume::bounded::<()>(0);
     std::thread::Builder::new()
         .name("netanvil-signal".into())
         .spawn(move || loop {
-            let next = Instant::now() + control_interval / 2;
+            let next = netanvil_clock::now() + control_interval / 2;
             match poller.poll() {
                 Ok(value) => {
                     tracing::debug!(field = %poller.field, value, "external signal polled");
@@ -254,7 +274,9 @@ pub fn make_signal_source(
                 }
             }
             // Ends as soon as the source is dropped.
-            if stop_rx.recv_deadline(next) == Err(flume::RecvTimeoutError::Disconnected) {
+            if netanvil_clock::blocking::recv_deadline(&stop_rx, next)
+                == Err(flume::RecvTimeoutError::Disconnected)
+            {
                 return;
             }
         })?;
@@ -270,6 +292,8 @@ pub fn make_signal_source(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
     use std::net::TcpListener;
 

@@ -439,7 +439,9 @@ mod tests {
         let controller = StepRateController::new(steps, clock.now(), clock.clone()).unwrap();
         let mut control = ControlLoop::default();
         control.start(Box::new(controller));
-        std::thread::sleep(Duration::from_millis(5));
+        // The clock of this thread says that the change is long overdue.
+        let _sim = netanvil_clock::sim::Sim::start();
+        netanvil_clock::blocking::sleep(secs(60));
         assert_eq!(control.until_next_change(), Some(secs(5)));
         clock.advance(secs(4));
         assert_eq!(control.until_next_change(), Some(secs(1)));

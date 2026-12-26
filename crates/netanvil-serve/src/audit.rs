@@ -344,7 +344,10 @@ fn about_certificate(error: &rustls::Error) -> Option<&'static str> {
         Revoked => "the certificate has been revoked",
         UnknownIssuer | BadSignature => "the certificate comes from another CA",
         InvalidPurpose | InvalidPurposeContext { .. } => "the certificate is not for a client",
-        Other(_) => "its CA is not valid now, or nobody knows whether it was revoked",
+        Other(_) => {
+            "its CA is not valid now, nobody knows whether it was revoked, or too many others came \
+             with it"
+        }
         _ => "the certificate is not valid",
     })
 }
@@ -965,7 +968,7 @@ mod tests {
     #[test]
     fn a_wrong_certificate_has_the_same_words_every_time() {
         use rustls::pki_types::UnixTime;
-        use rustls::{AlertDescription, Error};
+        use rustls::{AlertDescription, Error, OtherError};
         let at = |secs| UnixTime::since_unix_epoch(Duration::from_secs(secs));
         let ended = |secs| CertificateError::ExpiredContext {
             time: at(secs),
@@ -1004,6 +1007,13 @@ mod tests {
             (
                 vec![CertificateError::BadEncoding],
                 "the certificate is not valid",
+            ),
+            (
+                vec![CertificateError::Other(OtherError(Arc::new(
+                    std::fmt::Error,
+                )))],
+                "its CA is not valid now, nobody knows whether it was revoked, or too many others \
+                 came with it",
             ),
         ] {
             for error in errors {

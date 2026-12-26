@@ -4,7 +4,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::Router;
@@ -67,6 +67,10 @@ impl Service {
     /// service keep in memory.
     pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 
+    /// Files that are open for a moment whenever a service looks at its certificates: one
+    /// after the other, besides a lock.
+    pub const CERTIFICATE_FILES: u64 = 2;
+
     /// Listen on an address, given as `port` or `address:port`. A port alone means
     /// all interfaces.
     pub fn bind(port: Port, address: &str, access: Access) -> io::Result<Self> {
@@ -118,20 +122,12 @@ impl Service {
             Some(permission) => routes.only(permission),
             None => routes,
         };
-        let listener = TcpListener::from_std(self.listener)?;
+        let mut clients = Clients::of(self.listener)?;
         let guard = Arc::new(self.guard);
         let router = routes.into_router(guard.clone());
         let connections = Connections::default();
         loop {
-            let (stream, client) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(e) => {
-                    tracing::warn!("cannot accept a connection: {e}");
-                    // It may be out of file descriptors.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-            };
+            let (stream, client) = clients.next().await;
             let slot = connections.admit(client.ip(), &guard.limits);
             let (router, guard) = (router.clone(), guard.clone());
             tokio::spawn(async move {
@@ -142,6 +138,42 @@ impl Service {
             // Those that had to make room are closed by their own tasks. Without
             // this, new ones could come faster than the descriptors get free.
             tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// Those who connect to a port.
+pub(crate) struct Clients {
+    listener: TcpListener,
+    /// When it was last said that nobody can be accepted.
+    said: Option<Instant>,
+}
+
+impl Clients {
+    /// How often that is said while it lasts, or comes and goes.
+    const SAID_EVERY: Duration = Duration::from_secs(60);
+
+    /// Has to be called in a tokio runtime.
+    pub fn of(listener: std::net::TcpListener) -> io::Result<Self> {
+        Ok(Self {
+            listener: TcpListener::from_std(listener)?,
+            said: None,
+        })
+    }
+
+    pub async fn next(&mut self) -> (TcpStream, SocketAddr) {
+        loop {
+            let error = match self.listener.accept().await {
+                Ok(accepted) => return accepted,
+                Err(e) => e,
+            };
+            if self.said.is_none_or(|at| at.elapsed() >= Self::SAID_EVERY) {
+                let addr = self.listener.local_addr().ok();
+                tracing::warn!(?addr, "cannot accept connections, trying again: {error}");
+                self.said = Some(Instant::now());
+            }
+            // It may be out of file descriptors.
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }

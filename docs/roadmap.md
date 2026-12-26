@@ -13,6 +13,7 @@ in the [archive](archive/README.md).
 - [x] Timer thread that hands requests out early, and workers that poll before they are due
 - [x] Checks of the machine before a test: open files, ports, CPU quota
 - [x] Leader and agents: leases, exact shares of limits, a queue that survives a restart
+- [x] Waits for a connection measured on their own, not as service time of the target
 - [x] Pass or fail criteria with exit codes
 - [x] Plugins in LuaJIT, Lua 5.4, Rhai and WASM with limits of time and memory, with tested examples
 - [x] Certificates for every service and client, with permissions for each kind of client
@@ -40,6 +41,8 @@ Nobody works on these. Those with a question need a decision first.
 - [ ] Measurements on a machine with many cores, chiplets and sockets. So far, larger
   machines are only simulated.
 - [ ] One timer thread per last-level cache, if the measurements show that one is not enough
+- [ ] Requests from several source addresses, for more connections to one target than one
+  address has ports, and for targets that treat clients by their address
 - [ ] Load tests of Rust functions. The design and prototypes are on the branch
   `claude/balter-api-design`. Open: tokio as an optional dependency, and whether it is published.
 - [ ] Login with the accounts of a company (single sign-on). The login is built for further methods.

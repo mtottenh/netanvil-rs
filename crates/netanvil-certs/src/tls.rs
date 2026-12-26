@@ -128,6 +128,7 @@ impl Files {
     ) -> Result<Own, Error> {
         let certificate = Error::file(&self.certificate);
         let chain = certificates(&content.certificate).map_err(&certificate)?;
+        check_number(&chain[1..]).map_err(&certificate)?;
         let validity = check_own(&chain[0], kind, dir, now).map_err(&certificate)?;
         let mark = Mark::read(&chain[0]).map_err(&certificate)?;
         let serial = Serial::read(&chain[0]).map_err(&certificate)?;
@@ -208,6 +209,23 @@ impl Files {
     /// The same for each of these CAs, or one of them could leave no room for the others.
     /// Those that are revoked have as much together.
     pub const ROOM_FOR_ONE_CA: usize = Self::ROOM_FOR_CAS_BETWEEN / 4;
+
+    /// So many others may come with a certificate: those of the CAs between it and the trusted
+    /// one, and maybe that itself. Nobody needs more, and looking at them takes time before
+    /// anybody has proven who it is.
+    pub const MOST_OTHERS: usize = 3;
+}
+
+/// Whether as many `others` come with a certificate as there may be.
+fn check_number(others: &[CertificateDer]) -> Result<(), String> {
+    match others.len() {
+        0..=Files::MOST_OTHERS => Ok(()),
+        number => Err(format!(
+            "{number} other certificates come with it, and no more than {} are accepted. Only \
+             those of the CAs between it and the trusted one are needed",
+            Files::MOST_OTHERS
+        )),
+    }
 }
 
 /// So many characters of the name of a CA are told to others.
@@ -1019,6 +1037,8 @@ impl<V: ?Sized> Trusted<V> {
         now: UnixTime,
         verify: impl Fn(&V) -> Result<T, rustls::Error>,
     ) -> Result<(T, Way), rustls::Error> {
+        // Before anything else, as nobody has proven anything yet.
+        check_number(others).map_err(Unclear)?;
         let unknown = rustls::Error::from(CertificateError::UnknownIssuer);
         let mut refused = unknown.clone();
         let time = UNIX_EPOCH + Duration::from_secs(now.as_secs());
@@ -1054,16 +1074,11 @@ impl<V: ?Sized> Trusted<V> {
         others: &[CertificateDer],
         now: UnixTime,
     ) -> Result<Vec<CertificateDer<'static>>, rustls::Error> {
-        // More than a certificate can have, unless somebody wants to keep others busy.
-        const MAX_WAYS: usize = 8;
         let certificate = EndEntityCert::try_from(certificate).map_err(unclear)?;
         // `webpki` tries all ways if there are several, and what it says in the end can be
         // about something else.
-        let (tried, why) = (Cell::new(0), Cell::new(None));
+        let why = Cell::new(None);
         let check = |way: &VerifiedPath| {
-            if tried.replace(tried.get() + 1) >= MAX_WAYS {
-                return Err(webpki::Error::UnknownRevocationStatus);
-            }
             let checked = self.check_status(anchor, ca, way, now);
             checked.inspect_err(|e| why.set(Some(e.clone())))
         };
@@ -1165,7 +1180,7 @@ impl<V: ?Sized> Trusted<V> {
     }
 }
 
-/// Why a certificate does not count here, although a trusted CA has signed it, if it is
+/// Why a certificate does not count here, although a trusted CA may have signed it, if it is
 /// not revoked. `rustls` has no error for that, or none that helps.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]

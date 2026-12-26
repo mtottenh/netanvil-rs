@@ -94,6 +94,9 @@ pub struct StoredTestResult {
     pub latency_p50_ms: Option<f64>,
     pub latency_p90_ms: Option<f64>,
     pub latency_p99_ms: Option<f64>,
+    /// How long requests waited for a connection on average. Part of the latency.
+    #[serde(default)]
+    pub connection_wait_mean_ms: Option<f64>,
     /// Latency without the wait inside the client.
     #[serde(default)]
     pub service_time_p50_ms: Option<f64>,
@@ -118,10 +121,13 @@ pub struct StoredTestResult {
     /// Requests missing in the event logs of the agents.
     #[serde(default)]
     pub event_log_drops: Option<u64>,
-    /// The worst of all nodes.
+    /// That of all nodes together: both are saturated if one node says that of the
+    /// client and another of the server. That some waited for connections only counts
+    /// if nothing is saturated.
     #[serde(default)]
     pub saturation: Option<SaturationAssessment>,
-    /// Why the client counts as saturated, for all nodes together.
+    /// What was noticed about the clients, for all nodes together. That they had too
+    /// few connections alone does not make them count as saturated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_signals: Vec<ClientSignal>,
     pub nodes: Vec<StoredNodeResult>,
@@ -218,6 +224,7 @@ impl StoredTestResult {
             latency_p50_ms: response(0.5),
             latency_p90_ms: response(0.9),
             latency_p99_ms: response(0.99),
+            connection_wait_mean_ms: ms(r.counts.connection_wait_mean_ns()),
             service_time_p50_ms: service(0.5),
             service_time_p90_ms: service(0.9),
             service_time_p99_ms: service(0.99),
@@ -228,7 +235,10 @@ impl StoredTestResult {
             response_header_values: r.header_counts.clone(),
             md5_mismatches: Some(r.counts.md5_mismatches),
             event_log_drops: Some(r.counts.event_log_drops),
-            saturation: nodes.iter().filter_map(|n| n.saturation).reduce(worst),
+            saturation: nodes
+                .iter()
+                .filter_map(|n| n.saturation)
+                .reduce(SaturationAssessment::combined_with),
             client_signals,
             nodes,
             verdict: Some(judge(r, criteria)),
@@ -303,17 +313,6 @@ fn per_second(count: u64, secs: f64) -> f64 {
         count as f64 / secs
     } else {
         0.0
-    }
-}
-
-fn worst(a: SaturationAssessment, b: SaturationAssessment) -> SaturationAssessment {
-    use SaturationAssessment::*;
-    let has = |x| a == x || b == x || a == BothSaturated || b == BothSaturated;
-    match (has(ClientSaturated), has(ServerSaturated)) {
-        (true, true) => BothSaturated,
-        (true, false) => ClientSaturated,
-        (false, true) => ServerSaturated,
-        (false, false) => Healthy,
     }
 }
 
@@ -889,6 +888,7 @@ pub(crate) mod tests {
                 unanswered: 5,
                 in_flight_drops: 11,
                 generator_errors: 2,
+                connection_wait_ns: 97 * 1_500_000,
                 fast_open: FastOpenCounts {
                     accepted: 3,
                     lost: 1,
@@ -977,6 +977,7 @@ pub(crate) mod tests {
             (stored.in_flight_drops, stored.abandoned_requests),
             (Some(11), Some(1))
         );
+        assert_eq!(stored.connection_wait_mean_ms, Some(1.5));
         let fast_open = stored.tcp_fast_open.unwrap();
         assert_eq!((fast_open.accepted, fast_open.lost), (3, 1));
         assert_eq!(stored.unanswered, Some(5 + 11 + 1));
@@ -1523,11 +1524,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_verdict_is_the_worst_of_all_nodes() {
+    fn the_assessment_is_that_of_all_nodes_together() {
         use SaturationAssessment::*;
-        assert_eq!(worst(Healthy, Healthy), Healthy);
-        assert_eq!(worst(Healthy, ClientSaturated), ClientSaturated);
-        assert_eq!(worst(ServerSaturated, ClientSaturated), BothSaturated);
-        assert_eq!(worst(BothSaturated, Healthy), BothSaturated);
+        let waits = (WaitedForConnections, ClientSignal::TooFewConnections);
+        let busy = (ClientSaturated, ClientSignal::LateStarts);
+        let stored = |of_nodes: [(SaturationAssessment, ClientSignal); 2]| {
+            let mut result = distributed();
+            let node = result.nodes[0].clone();
+            result.nodes = of_nodes
+                .map(|(assessment, signal)| {
+                    let mut node = node.clone();
+                    node.result.saturation.assessment = assessment;
+                    node.result.saturation.client_signals = vec![signal];
+                    node
+                })
+                .into();
+            let stored = StoredTestResult::from_distributed(&result, &[]);
+            (stored.saturation.unwrap(), stored.client_signals)
+        };
+        assert_eq!(stored([waits, waits]), (waits.0, vec![waits.1]));
+        assert_eq!(stored([waits, busy]), (busy.0, vec![waits.1, busy.1]));
     }
 }

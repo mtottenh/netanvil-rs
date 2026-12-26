@@ -119,8 +119,9 @@ The following rate-mode flags are documented in full in
 	machine is at its power limit, or to save energy.
 
 *--timeout* _DURATION_
-	Per-request timeout. Default: _30s_ for HTTP, TCP and Redis, _5s_ for
-	UDP and DNS.
+	Per-request timeout. A reply that has arrived by then still counts, also if
+	this program only gets to it later. Default: _30s_ for HTTP, TCP and Redis,
+	_5s_ for UDP and DNS.
 
 *--max-in-flight* _LIMIT_
 	Maximum concurrent requests per core: _auto_, _unlimited_ or a number.
@@ -142,7 +143,9 @@ The following rate-mode flags are documented in full in
 
 	- _latency-pN_ and _service-time-pN_: any percentile, such as
 	  _latency-p99.9_, in milliseconds. The service time does not include the
-	  time that a request waited inside of the client.
+	  time that a request waited inside of the client, neither for its
+	  start nor for a connection. But requests without an answer
+	  count, even if all they did was wait, see below.
 	- _error-rate_: failed requests in percent of all that were due
 	- _rps_: completed requests per second
 	- _throughput-send_, _throughput-recv_: in Mbps

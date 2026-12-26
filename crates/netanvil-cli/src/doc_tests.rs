@@ -1993,6 +1993,21 @@ fn limits_of_certificates() -> Vec<Place> {
             paragraph(architecture, "**Keys beside plugins.**"),
             vec![format!("more than {} files", Files::MAX_SEARCHED)],
         ),
+        (
+            architecture,
+            row(architecture, "| Other certificates that come with"),
+            vec![format!("| {}: those of the CAs", Files::MOST_OTHERS)],
+        ),
+        (
+            page,
+            section(page, "# FILES"),
+            vec![format!("at most {} other", Files::MOST_OTHERS)],
+        ),
+        (
+            page,
+            section(page, "# WHEN A CONNECTION FAILS"),
+            vec![format!("more than {} others", Files::MOST_OTHERS)],
+        ),
         (page, section(page, "# LIFETIMES"), lifetimes),
         (
             page,

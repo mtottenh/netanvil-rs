@@ -1318,11 +1318,12 @@ function on_response(result)   -- called with the result of each request
 function response_config()     -- returns { headers = bool, body = bool or "bytes" }: what on_response needs
 ```
 
-**result fields** of `on_response`: `request_id`, `status` (nil without a
-response), `latency_ms`, `bytes_sent`, `response_size` (of the body for HTTP), `error` (nil or a
-message), `headers` (a table by name, with names in lower case) and `body`. The
-last two are there if `response_config` asks for them; without that function,
-the headers are. What they are depends on the [protocol](#responses-of-each-protocol).
+**result fields** of `on_response`: `request_id`, `status` (nil without a response),
+`latency_ms` (from the start of the request, with the wait for a connection),
+`bytes_sent`, `response_size` (of the body for HTTP), `error` (nil or a message),
+`headers` (a table by name, with names in lower case) and `body`. The last two are
+there if `response_config` asks for them; without that function, the headers are.
+What they are depends on the [protocol](#responses-of-each-protocol).
 
 **ctx fields:** `request_id` (u64), `core_id` (int), `is_sampled` (bool), `session_id` (int or nil).
 The last two are not used yet: they are always `false` and `nil`.
@@ -1515,7 +1516,7 @@ like any other failure of `on_response`.
   | 8      | u16    | status        | As [above](#responses-of-each-protocol); 0 also without one    |
   | 10     | u8     | flags         | Bit 0: an error, Bit 1: more data follows     |
   | 11     | [u8;5] | _pad          | Alignment padding                             |
-  | 16     | u64    | latency_ns    | Time the request took                         |
+  | 16     | u64    | latency_ns    | Time from its start, with waits for a connection |
   | 24     | u64    | bytes_sent    |                                               |
   | 32     | u64    | response_size | Of the body for HTTP                          |
 

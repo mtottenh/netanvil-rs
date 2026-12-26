@@ -10,7 +10,7 @@ use anyhow::Context;
 use netanvil_core::{Report, TestResult};
 use netanvil_distributed::result_store::{StoredNodeResult, StoredTestResult};
 use netanvil_types::text::printable;
-use netanvil_types::{ClientSignal, SaturationAssessment, Verdict, WorkerDrops};
+use netanvil_types::{ClientSignal, Verdict, WorkerDrops};
 
 use crate::stderr::Stderr;
 
@@ -294,6 +294,13 @@ impl Printable for StoredTestResult {
             latency(result.service_time_p90_ms),
             latency(result.service_time_p99_ms)
         )?;
+        if let Some(wait) = result.connection_wait_mean_ms.filter(|&ms| ms > 1.0) {
+            writeln!(
+                out,
+                "  Conn. wait:     mean {}, part of the latency",
+                latency(Some(wait))
+            )?;
+        }
         if let (Some(sent), Some(received)) =
             (result.throughput_send_mbps, result.throughput_recv_mbps)
         {
@@ -360,19 +367,71 @@ fn saturation(result: &StoredTestResult) -> String {
     let drops = |n: &&StoredNodeResult| n.client_signals.contains(&ClientSignal::Backpressure);
     let mut too_busy = result.nodes.iter().filter(drops);
     let only_some_workers = too_busy.all(|node| node.only_some_workers_behind == Some(true));
-    let client = || ClientSignal::describe_all(&result.client_signals, only_some_workers);
-    match result.saturation {
-        None => "unknown".into(),
-        Some(SaturationAssessment::Healthy) => "none".into(),
-        Some(SaturationAssessment::ClientSaturated) => format!("client ({})", client()),
-        Some(SaturationAssessment::ServerSaturated) => "server".into(),
-        Some(SaturationAssessment::BothSaturated) => format!("client ({}) and server", client()),
+    let Some(assessment) = result.saturation else {
+        return "unknown".into();
+    };
+    let client = assessment.is_client_saturated().then(|| {
+        let reasons = ClientSignal::describe_all(&result.client_signals, only_some_workers);
+        format!("client ({reasons})")
+    });
+    let server = assessment.is_server_saturated().then(|| "server".into());
+    // Which can be the fault of either.
+    let too_few = ClientSignal::TooFewConnections;
+    let waits = result.client_signals.contains(&too_few);
+    let waits = waits.then(|| format!("waits for connections ({})", too_few.describe()));
+    let parts: Vec<String> = [client, server, waits].into_iter().flatten().collect();
+    match parts.is_empty() {
+        true => "none".into(),
+        false => parts.join(", and "),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use netanvil_types::SaturationAssessment;
+
     use super::*;
+
+    #[test]
+    fn waits_for_connections_are_no_fault_of_the_client() {
+        use SaturationAssessment::*;
+        let report = |assessment, client_signals| {
+            let result = StoredTestResult {
+                saturation: Some(assessment),
+                client_signals,
+                ..Default::default()
+            };
+            saturation(&result)
+        };
+        let (waits, late) = (ClientSignal::TooFewConnections, ClientSignal::LateStarts);
+        let waited = "waits for connections (there were too few connections";
+        let client = "client (add more cores or nodes)";
+        for (assessment, signals, start) in [
+            (Healthy, vec![], "none".to_string()),
+            (WaitedForConnections, vec![waits], waited.into()),
+            (ClientSaturated, vec![late], client.into()),
+            // One agent waits, another is too busy.
+            (
+                ClientSaturated,
+                vec![waits, late],
+                format!("{client}, and {waited}"),
+            ),
+            (
+                ServerSaturated,
+                vec![waits],
+                format!("server, and {waited}"),
+            ),
+            (
+                BothSaturated,
+                vec![late, waits],
+                format!("{client}, and server, and {waited}"),
+            ),
+        ] {
+            let report = report(assessment, signals);
+            assert!(report.starts_with(&start), "{report}");
+        }
+        assert_eq!(report(ServerSaturated, vec![]), "server");
+    }
 
     #[test]
     fn a_report_names_the_agents_whose_workers_are_behind() {

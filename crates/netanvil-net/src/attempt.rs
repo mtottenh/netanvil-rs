@@ -221,6 +221,7 @@ impl Attempt {
                 time_to_first_byte: ttfb,
                 content_transfer: first_byte
                     .map_or(Duration::ZERO, |at| end.saturating_duration_since(at)),
+                connection_wait: self.wait.waited(),
                 total: end - self.wait.start(),
                 ..Default::default()
             },

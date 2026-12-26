@@ -23,7 +23,7 @@ pub use netanvil_types::Counts;
 ///
 /// That includes a new field anywhere in [`TestConfig`], as agents refuse fields
 /// that they do not know. With another version they say what is wrong.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// The release that this node belongs to. Only for people to read.
 pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -454,6 +454,7 @@ fn check_saturation(s: &SaturationInfo) -> Result<(), String> {
     let values = [
         s.backpressure_ratio,
         s.delayed_request_ratio,
+        s.connection_wait_ratio,
         s.rate_achievement,
         s.cpu_affinity_ratio,
         s.tcp_rtt_mean_ms,

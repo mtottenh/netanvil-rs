@@ -246,6 +246,7 @@ fn aggregate_merges_scheduling_delay_fields() {
         total_delay_sum_ns: 5_000_000, // 5ms total
         total_delay_max_ns: 2_000_000, // 2ms max
         total_delay_count_over_1ms: 3,
+        connection_waits: Default::default(),
         last_start: None,
         header_counts: Default::default(),
         response_size_histogram: empty_size_hist(),
@@ -291,6 +292,7 @@ fn aggregate_merges_scheduling_delay_fields() {
         total_delay_sum_ns: 10_000_000, // 10ms total
         total_delay_max_ns: 8_000_000,  // 8ms max
         total_delay_count_over_1ms: 7,
+        connection_waits: Default::default(),
         last_start: None,
         header_counts: Default::default(),
         response_size_histogram: empty_size_hist(),
@@ -347,6 +349,11 @@ fn saturation_healthy_when_no_signals() {
         scheduling_delay_mean_ns: 100_000, // 0.1ms
         scheduling_delay_max_ns: 500_000,  // 0.5ms
         delayed_request_ratio: 0.0,
+        connection_wait_mean_ns: 0,
+        connection_wait_max_ns: 0,
+        connection_wait_ratio: 0.0,
+        service_time_usual_ns: None,
+        service_time_mean_ns: None,
         rate_achievement: 1.0,
         cpu_affinity_ratio: 0.0,
         tcp_rtt_mean_ms: 0.0,
@@ -382,6 +389,11 @@ fn saturation_client_when_backpressure() {
         scheduling_delay_mean_ns: 100_000, // 0.1ms
         scheduling_delay_max_ns: 500_000,  // 0.5ms
         delayed_request_ratio: 0.0,
+        connection_wait_mean_ns: 0,
+        connection_wait_max_ns: 0,
+        connection_wait_ratio: 0.0,
+        service_time_usual_ns: None,
+        service_time_mean_ns: None,
         rate_achievement: 0.95,
         cpu_affinity_ratio: 0.0,
         tcp_rtt_mean_ms: 0.0,
@@ -416,6 +428,11 @@ fn saturation_info_serializes_to_json() {
         scheduling_delay_mean_ns: 5_000_000, // 5.0ms
         scheduling_delay_max_ns: 50_000_000, // 50.0ms
         delayed_request_ratio: 0.15,
+        connection_wait_mean_ns: 0,
+        connection_wait_max_ns: 0,
+        connection_wait_ratio: 0.0,
+        service_time_usual_ns: None,
+        service_time_mean_ns: None,
         rate_achievement: 0.88,
         cpu_affinity_ratio: 0.0,
         tcp_rtt_mean_ms: 0.0,

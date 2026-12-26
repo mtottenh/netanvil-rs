@@ -451,8 +451,8 @@ Apart from the names:
   is restarted, as those are no longer stored.
 - Tests that were waiting in a leader daemon run when the new release is started. Those
   of 0.1.36 are there as well, which forgot them whenever it was restarted, but went on
-  to list them as `queued`. Look at `GET /tests?status=queued` before the upgrade: to get
-  rid of such a test, remove its file from `--results-dir` while no daemon runs.
+  to list them as `queued`. Look for this status in `GET /tests` before the upgrade: to
+  get rid of such a test, remove its file from `--results-dir` while no daemon runs.
 - A waiting test that the new release does not accept, for example because it is beyond
   one of the limits below, does not run. It has the status `failed`, with an `error` that
   says why, and the others go on. Tests that have ended stay as they are, whatever is in

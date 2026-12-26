@@ -1563,6 +1563,9 @@ pub(crate) mod tests {
             });
             stored(dir.path(), id, &test);
         }
+        // The ID later becomes a path.
+        test["info"]["id"] = "../t-1".into();
+        stored(dir.path(), "t-4", &test);
         let before = fs::read(dir.path().join("t-1.json")).unwrap();
 
         let store = ResultStore::open(dir.path(), 9).unwrap();

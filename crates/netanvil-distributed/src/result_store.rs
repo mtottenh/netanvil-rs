@@ -11,11 +11,12 @@
 mod format1;
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use netanvil_proto::cluster::random_id;
@@ -27,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::test_info::{plugin_sha256, TestId, TestInfo, TestStatus};
+use crate::tests_by_id::TestsById;
 
 /// A complete test entry stored on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,29 +58,41 @@ const COMPLETE_SINCE: &str = "complete-since";
 const USES: &str = "last-uses";
 
 /// Filesystem-backed store for test entries.
+///
+/// This knows all tests, and [`Files`] has everything about them. A large file takes a
+/// while, so whoever shares the store should not keep it from others meanwhile.
 pub struct ResultStore {
-    dir: PathBuf,
+    files: Files,
     max_results: usize,
     /// All tests in the order of submission. Their IDs are the names of their
     /// files.
-    index: Vec<Known>,
+    index: TestsById<u64, Known>,
+    /// The place of the next test in it.
+    next_place: u64,
+    /// The finished ones in the order in which they ended.
+    finished: BTreeSet<End>,
     /// See [`ResultStore::complete_since`].
     complete_since: String,
     leader_id: String,
     unwanted: Vec<String>,
     uses: BTreeMap<String, String>,
+    /// See [`ResultStore::next_end`].
+    last_end: u64,
 }
 
 /// What is known of a stored test without reading its file, see [`StoredTestEntry`].
 struct Known {
+    /// In the list of all tests.
+    place: u64,
     number: u64,
     ended: Option<u64>,
     info: TestInfo,
 }
 
 impl Known {
-    fn new(entry: &StoredTestEntry) -> Self {
+    fn new(entry: &StoredTestEntry, place: u64) -> Self {
         Self {
+            place,
             number: entry.number,
             ended: entry.ended,
             info: entry.info.clone(),
@@ -87,9 +101,29 @@ impl Known {
 
     /// In the order of submission. Older releases did not number the tests, so the time
     /// comes first.
-    fn place(&self) -> (&str, u64, &str) {
+    fn submitted(&self) -> (&str, u64, &str) {
         (&self.info.created_at, self.number, &self.info.id.0)
     }
+
+    /// `None` as long as it has not ended.
+    fn end(&self) -> Option<End> {
+        let completed_at = self.info.completed_at.clone();
+        let is_final = self.info.status.is_final();
+        is_final.then_some((self.ended, completed_at, self.place))
+    }
+}
+
+/// When a test ended. One that has run for a day was submitted long before those that were
+/// cancelled meanwhile, but its result is the latest. Older releases only stored the time.
+type End = (Option<u64>, Option<String>, u64);
+
+/// The files of all tests.
+#[derive(Clone)]
+pub struct Files {
+    dir: Arc<Path>,
+    /// What a test does whenever something is about to be written.
+    #[cfg(test)]
+    pub before_write: Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>,
 }
 
 /// Without the list, an agent may be busy for a minute more when a test begins.
@@ -132,7 +166,7 @@ impl ResultStore {
         let mut new = fs::DirBuilder::new();
         new.recursive(true).mode(0o700).create(&dir)?;
         close_to_others(&dir)?;
-        let mut index = Vec::new();
+        let mut all = Vec::new();
         for file in fs::read_dir(&dir)? {
             let path = file?.path();
             let name = path.file_name().and_then(|name| name.to_str());
@@ -151,16 +185,18 @@ impl ResultStore {
                 Ok(mut entry) => {
                     // Releases up to 0.1.36 stored them.
                     if entry.config.withhold_secrets() {
-                        if let Err(e) = write_entry(&path, &entry) {
+                        if let Err(e) =
+                            entry_json(&entry).and_then(|json| atomic_write(&path, &json))
+                        {
                             tracing::error!("cannot remove the password from {path:?}: {e}");
                         }
                     }
-                    index.push(Known::new(&entry));
+                    all.push(Known::new(&entry, 0));
                 }
                 Err(e) => tracing::error!("cannot read the stored test {path:?}: {e}"),
             }
         }
-        index.sort_by(|a, b| a.place().cmp(&b.place()));
+        all.sort_by(|a, b| a.submitted().cmp(&b.submitted()));
         let leader_id = leader_id(&dir)?;
         let unwanted = unwanted(&dir.join(UNWANTED));
         let uses = uses(&dir.join(USES));
@@ -168,22 +204,33 @@ impl ResultStore {
             Ok(time) => time,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Older releases have only removed the oldest ones.
-                let started = index.iter().filter_map(|t| t.info.started_at.clone());
+                let started = all.iter().filter_map(|t| t.info.started_at.clone());
                 started
                     .min()
                     .unwrap_or_else(|| timestamp(SystemTime::now()))
             }
             Err(e) => return Err(e),
         };
-        Ok(Self {
+        let mut store = Self {
+            files: Files {
+                dir: dir.into(),
+                #[cfg(test)]
+                before_write: Arc::default(),
+            },
             complete_since,
-            dir,
             max_results,
-            index,
+            last_end: all.iter().filter_map(|t| t.ended).max().unwrap_or(0),
+            index: TestsById::new(),
+            next_place: 0,
+            finished: BTreeSet::new(),
             leader_id,
             unwanted,
             uses,
-        })
+        };
+        for known in all {
+            store.add(known);
+        }
+        Ok(store)
     }
 
     /// All tests that have ended after this [`timestamp`] are stored here.
@@ -203,7 +250,7 @@ impl ResultStore {
         if ids == self.unwanted {
             return;
         }
-        if let Err(e) = atomic_write(&self.dir.join(UNWANTED), ids.join("\n").as_bytes()) {
+        if let Err(e) = atomic_write(&self.files.dir.join(UNWANTED), ids.join("\n").as_bytes()) {
             tracing::warn!("cannot store which tests were cancelled twice: {e}");
         }
         self.unwanted = ids;
@@ -219,7 +266,7 @@ impl ResultStore {
         if uses == self.uses {
             return;
         }
-        let path = self.dir.join(USES);
+        let path = self.files.dir.join(USES);
         let json = serde_json::to_vec(&uses).expect("only text");
         if let Err(e) = atomic_write(&path, &json) {
             tracing::warn!("cannot store by which IDs agents know their use: {e}");
@@ -241,8 +288,7 @@ impl ResultStore {
     }
 
     pub fn info(&self, id: &TestId) -> Option<&TestInfo> {
-        let mut all = self.index.iter().map(|t| &t.info);
-        all.find(|i| i.id == *id)
+        Some(&self.index.get(id)?.info)
     }
 
     /// A number for the next test.
@@ -251,36 +297,67 @@ impl ResultStore {
     }
 
     /// A number for the next test that [ends](StoredTestEntry::ended).
-    pub fn next_end(&self) -> u64 {
-        let ended = self.index.iter().filter_map(|t| t.ended);
-        ended.max().map_or(1, |n| n + 1)
+    pub fn next_end(&mut self) -> u64 {
+        self.last_end += 1;
+        self.last_end
     }
 
     /// Save a test entry (metadata + configuration + optional result) to disk. When this
     /// returns, it survives a crash of the machine.
     pub fn save(&mut self, entry: &StoredTestEntry) -> std::io::Result<()> {
-        write_entry(&self.entry_path(&entry.info.id), entry)?;
-        let known = Known::new(entry);
-        match self.index.iter_mut().find(|t| t.info.id == entry.info.id) {
-            Some(old) => *old = known,
-            None => self.index.push(known),
+        self.files.write(entry)?;
+        self.has_written(entry);
+        Ok(())
+    }
+
+    /// For everything that takes longer than to look something up.
+    pub fn files(&self) -> &Files {
+        &self.files
+    }
+
+    /// This entry is in its [file](Self::files) now.
+    pub fn has_written(&mut self, entry: &StoredTestEntry) {
+        match self.index.get_mut(&entry.info.id) {
+            Some(known) => {
+                if let Some(before) = known.end() {
+                    self.finished.remove(&before);
+                }
+                *known = Known::new(entry, known.place);
+                self.finished.extend(known.end());
+            }
+            None => self.add(Known::new(entry, 0)),
         }
         self.prune();
-        Ok(())
+    }
+
+    /// Add a test after all others.
+    fn add(&mut self, mut known: Known) {
+        known.place = self.next_place;
+        self.next_place += 1;
+        self.finished.extend(known.end());
+        let id = known.info.id.clone();
+        self.index.insert(id, known.place, known);
+    }
+
+    fn remove(&mut self, id: &TestId) {
+        let end = self.index.remove(id).and_then(|known| known.end());
+        if let Some(end) = end {
+            self.finished.remove(&end);
+        }
     }
 
     /// Remove a test if it is stored as one that is still to be run.
     pub fn forget_queued(&mut self, id: &TestId) -> std::io::Result<()> {
-        let is_it = |t: &Known| t.info.id == *id && t.info.status == TestStatus::Queued;
-        if !self.index.iter().any(is_it) {
+        let known = self.info(id);
+        if known.is_none_or(|info| info.status != TestStatus::Queued) {
             return Ok(());
         }
-        match fs::remove_file(self.entry_path(id)) {
+        match fs::remove_file(self.files.path(id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => self.index.retain(|t| !is_it(t)),
+            _ => self.remove(id),
         }
         // Without this, the file could be back after a crash of the machine.
-        match fs::File::open(&self.dir) {
+        match fs::File::open(&self.files.dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             dir => dir?.sync_all(),
         }
@@ -290,44 +367,88 @@ impl ResultStore {
     pub fn load_entry(&self, id: &TestId) -> Option<StoredTestEntry> {
         // An ID comes from a client. Only a known one may become a path.
         self.info(id)?;
-        read_entry(&self.entry_path(id))
-            .map_err(|e| tracing::error!("cannot read the stored test {id}: {e}"))
-            .ok()
-    }
-
-    fn entry_path(&self, id: &TestId) -> PathBuf {
-        self.dir.join(format!("{}.json", id.0))
+        self.files.read(id)
     }
 
     /// Remove the finished tests in excess of the maximum.
     fn prune(&mut self) {
-        let is_final = |t: &&Known| t.info.status.is_final();
-        let mut finished: Vec<_> = self.index.iter().filter(is_final).collect();
-        // One that has run for a day was submitted long before those that were cancelled
-        // meanwhile, but its result is the latest. Older releases only stored the time.
-        finished.sort_by_cached_key(|t| (t.ended, t.info.completed_at.clone()));
-        let old = in_excess(finished.iter().map(|t| &t.info), self.max_results);
+        if self.finished.len() <= self.max_results {
+            return;
+        }
+        let finished = self.finished.iter().filter_map(|(_, _, place)| {
+            let known = self.index.at(place)?;
+            Some(&known.info)
+        });
+        let old = in_excess(finished, self.max_results);
         self.forget_until(&old);
         for id in &old {
-            if let Err(e) = fs::remove_file(self.entry_path(id)) {
+            if let Err(e) = fs::remove_file(self.files.path(id)) {
                 tracing::warn!("cannot remove the old test {id}: {e}");
             }
+            self.remove(id);
         }
-        self.index.retain(|t| !old.contains(&t.info.id));
     }
 
     /// These tests are about to be removed.
     fn forget_until(&mut self, old: &HashSet<TestId>) {
-        let old = self.index.iter().filter(|t| old.contains(&t.info.id));
-        let ends = old.filter_map(|t| t.info.completed_at.as_ref());
+        let old = old.iter().filter_map(|id| self.info(id));
+        let ends = old.filter_map(|info| info.completed_at.as_ref());
         let Some(end) = ends.max().filter(|end| **end > self.complete_since) else {
             return;
         };
         self.complete_since = end.clone();
-        let path = self.dir.join(COMPLETE_SINCE);
+        let path = self.files.dir.join(COMPLETE_SINCE);
         if let Err(e) = atomic_write(&path, self.complete_since.as_bytes()) {
             tracing::warn!("cannot store since when all tests are there: {e}");
         }
+    }
+}
+
+impl Files {
+    fn path(&self, id: &TestId) -> PathBuf {
+        self.dir.join(format!("{}.json", id.0))
+    }
+
+    /// Only the thread that changes the state of a test may write it.
+    pub fn write(&self, entry: &StoredTestEntry) -> std::io::Result<()> {
+        self.write_json(&entry.info.id, &entry_json(entry)?)
+    }
+
+    /// The same with its [`entry_json`].
+    pub(crate) fn write_json(&self, id: &TestId, json: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(before_write) = self.before_write.get() {
+            before_write();
+        }
+        atomic_write(&self.path(id), json)
+    }
+
+    /// Everything about a test that the store [knows](ResultStore::info).
+    pub fn read(&self, id: &TestId) -> Option<StoredTestEntry> {
+        read_entry(&self.path(id))
+            .map_err(|e| tracing::error!("cannot read the stored test {id}: {e}"))
+            .ok()
+    }
+
+    /// The same without its configuration, which can be large.
+    pub fn read_result(&self, id: &TestId) -> Option<ResultDocument> {
+        #[derive(Deserialize)]
+        struct OnlyResult {
+            info: TestInfo,
+            result: Option<Value>,
+        }
+        let read = fs::File::open(self.path(id)).and_then(|file| {
+            let only: OnlyResult = serde_json::from_reader(BufReader::new(file))?;
+            let result = only.result.map(|result| read_result(result, &only.info));
+            result.transpose()
+        });
+        read.map_err(|e| tracing::error!("cannot read the result of {id}: {e}"))
+            .ok()?
+    }
+
+    /// How many bytes everything about a test has.
+    pub fn size(&self, id: &TestId) -> u64 {
+        fs::metadata(self.path(id)).map_or(0, |file| file.len())
     }
 }
 
@@ -420,19 +541,33 @@ fn restrict(path: &Path, allowed: u32) {
 }
 
 fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
-    let mut entry: Value = serde_json::from_slice(&fs::read(path)?)?;
     // Releases up to 0.1.36 called it `spec`, and had another format.
-    if let Some(old) = entry.get_mut("spec").map(serde_json::Value::take) {
-        // Without the reason, which could repeat a password.
-        let config = old_format::read_test(&old)
-            .map_err(|_| std::io::Error::other("`spec` is not a test of an older release"))?;
-        entry["config"] = serde_json::to_value(config)?;
+    #[derive(Deserialize)]
+    struct OnDisk {
+        info: TestInfo,
+        config: Option<TestConfig>,
+        spec: Option<serde_json::Value>,
+        result: Option<Value>,
+        #[serde(default)]
+        number: u64,
+        ended: Option<u64>,
     }
-    let result = entry.get_mut("result").map(Value::take);
-    let mut entry: StoredTestEntry = serde_json::from_value(entry)?;
-    entry.result = match result {
-        None | Some(Value::Null) => None,
-        Some(result) => Some(read_result(result, &entry.info)?),
+    let read: OnDisk = serde_json::from_slice(&fs::read(path)?)?;
+    let config = match (read.spec, read.config) {
+        // Without the reason, which could repeat a password.
+        (Some(old), _) => old_format::read_test(&old)
+            .map_err(|_| std::io::Error::other("`spec` is not a test of an older release"))?,
+        (None, Some(config)) => config,
+        (None, None) => return Err(std::io::Error::other("there is no `config`")),
+    };
+    let result = read.result.map(|result| read_result(result, &read.info));
+    let result = result.transpose()?;
+    let mut entry = StoredTestEntry {
+        info: read.info,
+        config,
+        result,
+        number: read.number,
+        ended: read.ended,
     };
     // They did not store this one.
     if entry.info.plugin_sha256.is_none() {
@@ -467,10 +602,9 @@ fn read_result(result: Value, test: &TestInfo) -> std::io::Result<ResultDocument
     }
 }
 
-fn write_entry(path: &Path, entry: &StoredTestEntry) -> std::io::Result<()> {
-    let json = serde_json::to_string_pretty(entry)
-        .map_err(|e| std::io::Error::other(format!("serialize: {e}")))?;
-    atomic_write(path, json.as_bytes())
+/// What is in the file of a test.
+pub(crate) fn entry_json(entry: &StoredTestEntry) -> std::io::Result<Vec<u8>> {
+    serde_json::to_vec_pretty(entry).map_err(|e| std::io::Error::other(format!("serialize: {e}")))
 }
 
 /// Replace a file so that it has either the old or the new content, whatever
@@ -840,6 +974,23 @@ pub(crate) mod tests {
             assert!(entry.config.lacks_secrets());
             assert_eq!(entry.result.unwrap().figures.totals.total_requests, 5);
         }
+    }
+
+    /// Otherwise, a leader would look at more and more of them that are gone.
+    #[test]
+    fn only_those_that_are_there_count_as_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ResultStore::open(dir.path(), 2).unwrap();
+        let all = [(1, 5), (2, 6), (1, 7), (1, 7), (3, 8), (4, 9)];
+        for (number, ended) in all {
+            let mut test = entry(number, TestStatus::Completed);
+            test.ended = Some(ended);
+            store.save(&test).unwrap();
+        }
+        // Not the first one, which has ended again.
+        assert_eq!(ids(&store), ["t-3", "t-4"]);
+        let ends = store.finished.iter().map(|(ended, ..)| ended.unwrap());
+        assert_eq!(ends.collect::<Vec<_>>(), [8, 9]);
     }
 
     #[test]

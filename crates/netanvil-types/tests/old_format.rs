@@ -773,3 +773,72 @@ fn an_explanation_shows_the_same_test() {
         assert_eq!(to_json(&shown), original, "{name}");
     }
 }
+
+/// An error has a limit, and is cut there.
+#[test]
+fn an_explanation_is_never_cut_in_the_middle() {
+    let texts = |count: usize, length: usize| vec!["\\".repeat(length); count];
+    let signal = json!({"name": "a".repeat(2000)});
+    let [mut rate, _] = with_gains(json!({}), json!({"metric": signal}));
+    let constraint = rate["constraints"][0].clone();
+    rate["constraints"] = vec![constraint; 100].into();
+    for (field, value) in [
+        ("tracked_response_headers", json!(texts(100, 2000))),
+        (
+            "targets",
+            json!(vec![format!("http://{}/", "a".repeat(2000)); 100]),
+        ),
+        ("rate", rate),
+    ] {
+        let mut old = json!({
+            "targets": ["http://a"],
+            "duration": "10s",
+            "num_cores": 1,
+            "rate": {"type": "Static", "rps": 1.0},
+        });
+        old[field] = value;
+        let Some(explanation) = explain_test(&old) else {
+            panic!("{field}: {:?}", netanvil_types::old_format::read_test(&old));
+        };
+        assert!(
+            explanation.len() < 48 * 1024,
+            "{field}: {}",
+            explanation.len()
+        );
+        let (_, new) = explanation.split_once("current format: ").unwrap();
+        let new: Value = serde_json::from_str(new).unwrap();
+        // What comes after it is still there.
+        assert_eq!(new["duration"], "10s", "{field}");
+        assert_eq!(new["warmup"], Value::Null, "{field}");
+    }
+}
+
+/// The answer to a client has it, who may never read that.
+#[test]
+fn an_explanation_does_not_repeat_what_is_long() {
+    let of = |targets: usize, header: usize, steps: usize| {
+        let old = json!({
+            "targets": vec!["http://a"; targets],
+            "duration": "10s",
+            "num_cores": 1,
+            "tracked_response_headers": ["x".repeat(header)],
+            "rate": {"type": "Step", "steps": vec![json!(["1s", 1.0]); steps]},
+        });
+        let explanation = explain_test(&old).unwrap();
+        let (reason, new) = explanation.split_once(": {").unwrap();
+        let new: Value = serde_json::from_str(&format!("{{{new}")).unwrap();
+        (reason.to_string(), new)
+    };
+    let (reason, new) = of(100, 2048, 100);
+    assert!(!reason.contains("Replace"), "{reason}");
+    assert!(serde_json::from_value::<TestConfig>(new).is_ok());
+    let (reason, new) = of(100_000, 100_000, 100_000);
+    let names = "in rate.steps, targets, tracked_response_headers by the original values";
+    assert!(reason.contains(names), "{reason}");
+    let targets = new["targets"].as_array().unwrap();
+    assert_eq!((targets.len(), &targets[99]), (101, &json!("http://a")));
+    assert_eq!(targets[100], json!("[fill in]"));
+    assert!(new.to_string().len() < 10_000);
+    // It cannot be submitted like this by mistake.
+    assert!(serde_json::from_value::<TestConfig>(new).is_err());
+}

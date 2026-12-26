@@ -2303,6 +2303,14 @@ The defaults of the arguments have to be those of the configuration, and the
 manual pages have to give the same ones. Limits are constants next to the type that
 they are for, and the help is built from them.
 
+**Whoever adds something is told where it belongs.** Where an option, a kind of rate, an
+outcome or a counter needs a decision, the code takes its type apart without `..`, or
+matches it without `_`, so it does not compile until there is one. For a field of
+`TestConfig`, `prepare_on` in the runner asks which part of the program acts on it, and for
+an option of a protocol, `assemble_for_protocol` does. A list of all variants of an enum,
+for example of the metrics that `--require` knows, comes from the enum itself (`kinds!` in
+`netanvil_types`), and tests compare it with the manual pages.
+
 **Options without effect are errors.** An option that does not apply to the
 protocol, the rate mode or the connection policy of the test is refused, since
 the test would otherwise not be the one that was asked for. Arguments that only some

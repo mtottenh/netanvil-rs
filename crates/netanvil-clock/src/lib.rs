@@ -45,6 +45,21 @@ pub fn is_simulated() -> bool {
     false
 }
 
+/// Whether the caller is a task of a simulation: of a thread that was started
+/// on a simulated clock, or of the event loop of [`sim::Sim::block_on`].
+///
+/// The thread is not its own then. It cannot wait for a message like a thread
+/// ([`blocking::recv`] and the like), because nobody could send one meanwhile,
+/// and it cannot wait for threads that it has started. What does that has to
+/// run on the thread of the simulation itself.
+#[inline]
+pub fn is_simulated_task() -> bool {
+    #[cfg(feature = "sim")]
+    return sim::in_turn();
+    #[cfg(not(feature = "sim"))]
+    false
+}
+
 /// Whether the event loop of this thread hands out what the kernel has
 /// finished. Not that of a thread which a simulation only pretends to have
 /// started ([`thread::spawn_event_loop`] on a simulated clock): its tasks wait for

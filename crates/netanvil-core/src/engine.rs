@@ -264,6 +264,15 @@ where
             on_layout,
         } = self.options;
         let config = self.config;
+        // The coordinator starts threads and waits for them. Among the tasks of
+        // a simulation, only its thread can do that.
+        assert!(
+            !netanvil_clock::is_simulated_task(),
+            "a test cannot be run by a task of a simulation (in `Sim::block_on`, `sim::run`, \
+             or a thread that was started on a simulated clock): its coordinator has to be \
+             the thread of the simulation. Run it in the test itself after `Sim::start()`, \
+             and schedule what happens meanwhile with `Sim::at`"
+        );
         // Declared early, to be removed last if the test does not start.
         let new_trace;
         let keep_event_records;
@@ -289,6 +298,10 @@ where
             config.control_trace.as_deref(),
         )?;
         let signals = config.external_metrics.as_ref();
+        if signals.is_some() {
+            // Before any thread is started.
+            crate::signal::needs_the_real_clock();
+        }
         let signals = signals.map(HttpSignalPoller::new).transpose()?;
 
         // Before the pinning: this may start a thread for writing.
@@ -474,8 +487,15 @@ impl Plan {
         let control_interval = config.control_interval;
         warn_if_too_short_for_adaptive(config);
 
+        let simulated = netanvil_clock::is_simulated();
+        // The machine would decide what the test counts.
+        assert!(
+            !(simulated && config.cores == 0),
+            "`cores: 0` asks the machine how many workers to run. A test on a simulated clock \
+             has to say how many it wants, to be the same everywhere"
+        );
         let num_workers = placement::worker_count(config.cores);
-        let cpus = Arc::new(match netanvil_clock::is_simulated() {
+        let cpus = Arc::new(match simulated {
             true => CpuClaim::of_no_cpus(num_workers),
             false => CpuClaim::new(num_workers)?,
         });

@@ -793,10 +793,21 @@ impl State {
     fn wait_for_outside(&self) {
         let runtimes = self.io_runtimes();
         match runtimes.as_slice() {
-            [] => panic!(
-                "the thread would wait forever: nothing is there to wait for, nothing is \
-                 scheduled, and no task can run"
-            ),
+            [] => {
+                let event_loops = self.actors.borrow().iter().any(|a| a.event_loop().is_some());
+                // The only thing that an event loop can still be waiting for.
+                let hint = match event_loops {
+                    true => {
+                        ". A thread that was started on a simulated clock gets no I/O done: \
+                         only the event loop of `Sim::block_on` does"
+                    }
+                    false => "",
+                };
+                panic!(
+                    "the thread would wait forever: nothing is there to wait for, nothing is \
+                     scheduled, and no task can run{hint}"
+                )
+            }
             [only] => only.poll(),
             several => {
                 for runtime in several {
@@ -1014,7 +1025,17 @@ impl Sim {
 
     /// Move the clock by this much, as a blocking sleep does: what is due until
     /// then happens, each thing at its instant.
+    ///
+    /// # Panics
+    ///
+    /// In a task of the simulation, which waits with
+    /// [`sleep`](crate::sleep).
     pub fn advance(&self, by: Duration) {
+        assert!(
+            !self.state.in_turn(),
+            "`Sim::advance` is a wait of the thread of the simulation, during which its tasks \
+             run. A task waits with `netanvil_clock::sleep`"
+        );
         let end = self.now() + by;
         self.state.run_world(Some(end), || Check::<()>::Idle);
     }
@@ -1470,7 +1491,19 @@ impl ActorHandle {
     pub(crate) fn join(self) -> std::thread::Result<()> {
         if !self.is_finished() {
             let state = current().filter(|state| state.id == self.life.sim);
-            let state = state.expect("only the thread of its simulation can wait for an actor");
+            let Some(state) = state else {
+                panic!(
+                    "a thread that a simulation pretends to have only goes on while the thread \
+                     of that simulation waits, so no other thread can wait for it to end. Join \
+                     it on the thread that has started it"
+                );
+            };
+            assert!(
+                !state.in_turn(),
+                "a task of a simulation cannot wait for a thread to end: it would keep the \
+                 thread on which the other one runs. Join it in the test itself, or let its \
+                 `exited` send a message and wait for that with `owned::recv`"
+            );
             state.run_world(None, || match self.is_finished() {
                 true => Check::Done(()),
                 false => Check::Idle,
@@ -3051,5 +3084,85 @@ mod tests {
         sim.block_on(async { blocking::sleep(3 * SECOND) });
         assert_eq!(sim.elapsed(), 3 * SECOND);
         assert_eq!(log.take(), [(SECOND, "other")]);
+    }
+
+    // --- What a simulation cannot do ---
+
+    #[test]
+    #[should_panic(expected = "a task of a simulation cannot wait for a thread to end")]
+    fn a_task_cannot_wait_for_a_thread_to_end() {
+        let sim = Sim::start();
+        let sleeper = actor("sleeps", || owned::sleep_until(crate::now() + SECOND));
+        actor("joins", move || async move {
+            let _ = sleeper.join();
+        });
+        sim.advance(SECOND);
+    }
+
+    #[test]
+    fn a_task_may_ask_for_a_thread_that_has_ended() {
+        let sim = Sim::start();
+        let sleeper = actor("sleeps", || owned::sleep_until(crate::now() + SECOND));
+        let joined = Arc::new(AtomicBool::new(false));
+        let flag = joined.clone();
+        actor("joins", move || async move {
+            owned::sleep_until(crate::now() + 2 * SECOND).await;
+            flag.store(sleeper.join().is_ok(), Ordering::Release);
+        });
+        sim.advance(2 * SECOND);
+        assert!(joined.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn another_thread_cannot_wait_for_a_thread_of_a_simulation() {
+        let _sim = Sim::start();
+        let sleeper = actor("sleeps", || owned::sleep_until(crate::now() + SECOND));
+        let elsewhere = std::thread::spawn(move || sleeper.join());
+        let panic = elsewhere.join().unwrap_err();
+        let message = panic.downcast::<&str>().unwrap();
+        assert!(
+            message.contains("no other thread can wait for it to end"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "`Sim::advance` is a wait of the thread of the simulation")]
+    fn a_task_cannot_move_the_clock_like_the_thread() {
+        let sim = Sim::start();
+        sim.block_on(async { sim.advance(SECOND) });
+    }
+
+    #[test]
+    #[should_panic(expected = "an event loop cannot be started in a task of a simulation")]
+    fn an_event_loop_cannot_be_started_in_a_task() {
+        let sim = Sim::start();
+        sim.block_on(async { sim.block_on(async {}) });
+    }
+
+    /// Nobody would hand out what a thread of the pool has done.
+    #[test]
+    #[should_panic(expected = "the thread pool is needed but no worker thread is running")]
+    fn a_thread_of_a_simulation_has_no_pool_of_threads() {
+        let sim = Sim::start();
+        event_loop("blocks", || async {
+            let _ = compio::runtime::spawn_blocking(|| ()).await;
+        });
+        sim.advance(SECOND);
+    }
+
+    #[test]
+    #[should_panic(expected = "gets no I/O done: only the event loop of `Sim::block_on` does")]
+    fn io_of_a_thread_of_a_simulation_is_never_done() {
+        let _sim = Sim::start();
+        let waits = event_loop("waits for the kernel", || async {
+            let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let readable = compio::driver::op::PollOnce::new(
+                std::rc::Rc::new(reader),
+                compio::driver::op::Interest::Readable,
+            );
+            let _ = compio::runtime::submit(readable).await;
+        });
+        let _ = waits.join();
     }
 }

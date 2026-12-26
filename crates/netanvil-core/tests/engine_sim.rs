@@ -351,3 +351,62 @@ fn an_overloaded_target_refuses_what_it_cannot_serve() {
     // Nothing was added by the client.
     assert_eq!(result.service_time_max, result.latency_max);
 }
+
+// ---------------------------------------------------------------------------
+// What a simulated clock cannot do for the engine.
+// ---------------------------------------------------------------------------
+
+/// The engine itself is the coordinator, which waits for its threads.
+#[test]
+#[should_panic(expected = "a test cannot be run by a task of a simulation")]
+fn the_engine_is_not_run_by_the_event_loop_of_a_simulation() {
+    let config = one_second_at(100.0);
+    netanvil_clock::sim::run(async move {
+        let _ = run_test(config, |_| MockExecutor::instant());
+    });
+}
+
+#[test]
+#[should_panic(expected = "a test cannot be run by a task of a simulation")]
+fn the_engine_is_not_run_by_a_thread_that_was_started_on_a_simulated_clock() {
+    let sim = Sim::start();
+    let config = one_second_at(100.0);
+    let exited = |ended: thread::Outcome<()>| {
+        if let Err(panic) = ended {
+            std::panic::resume_unwind(panic);
+        }
+    };
+    let main = move || async move {
+        let _ = run_test(config, |_| MockExecutor::instant());
+    };
+    let _runs = thread::spawn_owned("runs a test".into(), main, exited).unwrap();
+    sim.advance(secs(2));
+}
+
+/// With `cores: 0` the machine says how many workers there are.
+#[test]
+#[should_panic(expected = "`cores: 0` asks the machine how many workers to run")]
+fn a_simulated_test_says_how_many_workers_it_wants() {
+    let _sim = Sim::start();
+    let config = TestConfig {
+        cores: 0,
+        ..one_second_at(100.0)
+    };
+    let _ = run_test(config, |_| MockExecutor::instant());
+}
+
+/// The thread that polls would ask a server by the real clock.
+#[test]
+#[should_panic(expected = "`external_metrics` is polled on a thread of its own")]
+fn a_simulated_test_does_not_poll_a_server_for_signals() {
+    let sim = Sim::start();
+    let config = TestConfig {
+        external_metrics: Some(netanvil_types::MetricsSource {
+            url: "http://127.0.0.1:9/stats".into(),
+            field: "load".into(),
+        }),
+        ..one_second_at(100.0)
+    };
+    let _ = run_test(config, |_| MockExecutor::instant());
+    unreachable!("the test ran until {:?}", sim.elapsed());
+}

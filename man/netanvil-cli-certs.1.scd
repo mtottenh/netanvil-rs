@@ -294,9 +294,11 @@ Revoke it, and replace the credentials for targets in the tests that this agent 
 *A leader.* Its key controls all agents, and with that for its API (_server.key_), somebody
 can pose as this leader daemon.
 
-. Revoke the certificates of the leader, and install the list on the machine of the next
-  leader, which needs another address if it is a daemon. Start that one, and it gives the
-  list to the agents. They end whatever somebody still runs with a revoked certificate.
+. Revoke all certificates of the leader. A daemon has two, and the one for its API can have
+  another name: *netanvil-cli certs list* shows both where the CA is. Install the list on the
+  machine of the next leader, which needs another address if it is a daemon. Start that one,
+  and it gives the list to the agents. They end whatever somebody still runs with a revoked
+  certificate.
 . Tell all users of the daemon the new address, and that they must neither log in nor send a
   test at the old one any more, even if it answers as before. They do not get the list, so
   whoever has the old key could answer there until its certificate ends, which can take 90

@@ -361,7 +361,7 @@ pub fn about_old_option(error: &clap::Error) -> Option<String> {
     };
     let (_, instead) = GONE.iter().find(|(gone, _)| gone == option)?;
     let is_unknown = error.kind() == ErrorKind::UnknownArgument;
-    is_unknown.then(|| format!("{option} does not exist any more: {instead}"))
+    is_unknown.then(|| format!("{option} does not exist any more, so remove it: {instead}"))
 }
 
 /// The variables of older programs with tokens for agents, APIs and metrics.
@@ -373,7 +373,9 @@ pub const METRICS_TOKEN: &str = "NETANVIL_METRICS_TOKEN";
 pub fn refuse_tokens(variables: &[&str]) -> Result<()> {
     let is_set = |name: &&&str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     match variables.iter().find(is_set) {
-        Some(name) => Err(anyhow!("{name} is set, but {INSTEAD_OF_TOKENS}")),
+        Some(name) => Err(anyhow!(
+            "{name} is set, and does not exist any more, so remove it: {INSTEAD_OF_TOKENS}"
+        )),
         None => Ok(()),
     }
 }

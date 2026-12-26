@@ -350,7 +350,9 @@ fn tokens_are_errors() {
         for name in variables {
             let variable = format!("NETANVIL_{name}_TOKEN");
             let error = failure(command(args).env(&variable, "example"));
-            let expected = format!("{variable} is set, but there are no tokens any more");
+            let expected = format!(
+                "{variable} is set, and does not exist any more, so remove it: there are no tokens"
+            );
             assert!(error.contains(&expected), "{args:?}: {error}");
             assert!(error.contains("netanvil-cli certs --help"), "{error}");
             assert!(error.contains("netanvil-cli users --help"), "{error}");
@@ -363,7 +365,8 @@ fn tokens_are_errors() {
         (&test, "--api-token-file"),
     ] {
         let error = failure(command(args).args([option, "example"]));
-        let expected = format!("{option} does not exist any more: there are no tokens any more");
+        let expected =
+            format!("{option} does not exist any more, so remove it: there are no tokens");
         assert!(error.contains(&expected), "{args:?}: {error}");
         assert!(error.contains("netanvil-cli certs --help"), "{error}");
         assert!(error.contains("netanvil-cli users --help"), "{error}");

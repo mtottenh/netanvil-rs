@@ -74,9 +74,11 @@ A cluster with a `leader-server` gets there in these steps:
    a `leader` and one as a `server`. Agents need one if they had none.
 5. On the machine of the daemon, as its user: `netanvil-cli users add` for everybody who
    uses it. This shows the command for each of them.
-6. Remove `--tls-ca`, `--tls-cert` and `--tls-key` from the service file of the daemon: they
-   name the certificate of before, which agents do not accept from a leader any more. Agents
-   that keep their files also keep these options.
+6. Remove what does not exist any more from all service files: every option and variable for
+   tokens, `--trusted-san` and `--api-trusted-san`. From that of the daemon, also remove
+   `--tls-ca`, `--tls-cert`, `--tls-key` and all `--api-tls-*`. They name the certificates of
+   before, which do not say that they are for a leader and for its API, so agents and the
+   daemon itself refuse them. Agents that keep their files also keep their `--tls-*`.
 7. Start the agents, and then the daemon. `GET /agents` there shows what each agent still
    needs, if anything.
 8. Let the users log in, and change what sends requests: `https`, the files of a login, and

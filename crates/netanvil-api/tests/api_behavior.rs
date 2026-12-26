@@ -1,26 +1,27 @@
 //! What the control API answers, and what it gives the test.
 //!
-//! Most tests call the handlers in process, on a clock that only moves when they
-//! wait. Either they hold the test side themselves, or a test that sends nothing
-//! has it (`fake_test`), whose numbers follow from its rate and the time.
+//! Most tests ask a server that is a task of their own runtime, over connections
+//! in memory and on a clock that only moves when they wait. Its routes, the
+//! certificates of both sides and the checks of each request are those of a
+//! server on the network. Either they hold the test side themselves, or a test
+//! that sends nothing has it (`fake_test`), whose numbers follow from its rate
+//! and the time.
 //!
-//! Three tests ask a server. Two of them have a real load test behind it, which
-//! proves that such a test is connected to the API. One is about an answer that
-//! only the service gives in which the API runs.
+//! Three tests ask a server on a thread of its own, over a socket, with a real
+//! load test behind it. They prove that such a test is connected to the API.
 
 mod fake_test;
 
-use axum::body::{to_bytes, Body};
+use axum::body::Body;
 use axum::http::{header, Request};
 use netanvil_certs::testing;
-use netanvil_serve::Kind;
+use netanvil_serve::{ClientTls, Kind, Local};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tower::ServiceExt;
 
 use fake_test::{Ended, FakeTest, Received};
 use netanvil_api::{ControlServer, SharedState, TestSide};
@@ -193,41 +194,56 @@ fn http_test(
     )
 }
 
-/// A server whose test is played by whoever holds the other side.
-fn server_alone() -> (String, TestSide) {
-    let (access, state) = (testing::access(Kind::Server), SharedState::new());
-    let (server, test) = ControlServer::new("127.0.0.1:0", access, state).unwrap();
-    let addr = server.local_addr().unwrap().to_string();
-    let _server_handle = server.spawn();
-    (addr, test)
+// ---------------------------------------------------------------------------
+// A server in the process of the test
+// ---------------------------------------------------------------------------
+
+/// A control server that is a task of the runtime of the test. Its clients reach
+/// it over connections in memory.
+struct Api {
+    local: Local,
+    /// Where its clients take it to be.
+    url: String,
 }
 
-// ---------------------------------------------------------------------------
-// The API without a server
-// ---------------------------------------------------------------------------
-
-/// A control API whose handlers are called in process.
-struct Api(axum::Router);
-
 impl Api {
-    /// The answer to a request: its status and its body, which is always JSON.
+    /// Serve the API of the test that shows its numbers in `state`. Has to be
+    /// called in a tokio runtime.
+    fn of(state: SharedState) -> (Self, TestSide) {
+        let access = testing::access(Kind::Server);
+        // Nobody connects to this port.
+        let (mut server, test) = ControlServer::new("127.0.0.1:0", access, state).unwrap();
+        let url = format!("https://{}", server.local_addr().unwrap());
+        let local = server.local();
+        tokio::spawn(async move { server.serve().await.unwrap() });
+        (Self { local, url }, test)
+    }
+
+    /// The answer to a request of an operator: its status and its body, which is
+    /// always JSON.
     async fn request(&self, method: &str, path: &str, body: &str) -> (u16, Value) {
-        let mut request = Request::builder().method(method).uri(path);
+        self.request_as(Kind::Operator, method, path, body).await
+    }
+
+    /// The same for a client with a certificate of this kind.
+    async fn request_as(&self, kind: Kind, method: &str, path: &str, body: &str) -> (u16, Value) {
+        let uri = format!("{}{path}", self.url);
+        let mut request = Request::builder().method(method).uri(uri);
         if !body.is_empty() {
             request = request.header(header::CONTENT_TYPE, "application/json");
         }
         let request = request.body(Body::from(body.to_owned())).unwrap();
-        let response = self.0.clone().oneshot(request).await.unwrap();
-        let status = response.status().as_u16();
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        (status, serde_json::from_slice(&body).unwrap())
+        let client = testing::client(kind, Kind::Server);
+        let answer = self.local.request(client.config(), request).await;
+        let answer = answer.unwrap();
+        let body = serde_json::from_slice(answer.body()).unwrap();
+        (answer.status().as_u16(), body)
     }
 }
 
 /// An API whose test is played by whoever holds the other side.
 fn api_alone() -> (Api, TestSide) {
-    let (handlers, test) = ControlServer::in_process(SharedState::new());
-    (Api(handlers), test)
+    Api::of(SharedState::new())
 }
 
 /// How far into a test its API is asked: the numbers of two control intervals
@@ -237,7 +253,7 @@ const INTO_THE_TEST: Duration = Duration::from_millis(2500);
 /// The API of a test that sends nothing, at the time [`INTO_THE_TEST`].
 async fn api_of_a_test(duration: Duration, rps: f64) -> (Api, FakeTest) {
     let state = SharedState::new();
-    let (handlers, test) = ControlServer::in_process(state.clone());
+    let (api, test) = Api::of(state.clone());
     let config = TestConfig {
         targets: vec!["http://target/".into()],
         duration,
@@ -247,7 +263,7 @@ async fn api_of_a_test(duration: Duration, rps: f64) -> (Api, FakeTest) {
     };
     let test = FakeTest::start(config, state, test);
     tokio::time::sleep(INTO_THE_TEST).await;
-    (Api(handlers), test)
+    (api, test)
 }
 
 /// The answer to a request that asks for nothing but success.
@@ -660,15 +676,12 @@ async fn put_headers_refuses_invalid_ones() {
     assert_eq!(ended.after, stopped);
 }
 
-/// Not the answer of a handler: the service gives it in which the API runs. So
-/// this asks a server, which needs no test for it.
-#[test]
-fn not_found_for_unknown_path() {
-    let (api_addr, _test) = server_alone();
-    let (status, body) = http_get(&api_addr, "/nonexistent");
-    assert_eq!(status, 404);
-    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(json, refused("not found"));
+/// Not the answer of a handler: the service gives it in which the API runs.
+#[tokio::test(start_paused = true)]
+async fn not_found_for_unknown_path() {
+    let (api, _test) = api_alone();
+    let answer = api.request("GET", "/nonexistent", "").await;
+    assert_eq!(answer, (404, refused("not found")));
 }
 
 #[tokio::test(start_paused = true)]
@@ -677,7 +690,14 @@ async fn put_rate_rejects_invalid_json() {
     let (status, answer) = api.request("PUT", "/rate", "not json").await;
     assert_eq!((status, &answer["ok"]), (400, &false.into()), "{answer}");
     assert!(answer["error"].as_str().unwrap().contains("invalid JSON"));
-    // The test has heard nothing of it, and has kept its rate.
+    // Nor is a rate taken from somebody who may only look at the test.
+    let rate = r#"{"rps": 200}"#;
+    let answer = api.request_as(Kind::Viewer, "PUT", "/rate", rate).await;
+    let no_permission = "to change and stop all tests and see everything in them you need a \
+                         certificate of kind operator, and yours is of kind viewer (localhost). \
+                         To ask for one: netanvil-cli certs request --as operator";
+    assert_eq!(answer, (403, refused(no_permission)));
+    // The test has heard nothing of either, and has kept its rate.
     let expected = Ended {
         after: Duration::from_secs(5),
         requests: 250,

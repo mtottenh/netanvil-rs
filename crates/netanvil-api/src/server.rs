@@ -68,19 +68,6 @@ pub struct TestSide {
     pub pushed_signals: Box<dyn FnMut() -> Vec<(String, f64)> + Send>,
 }
 
-/// The two ends of the control API of one test: what its handlers hold, and what
-/// the test has to be given.
-fn ends(shown: SharedState) -> (ControlState, TestSide) {
-    let (commands, received) = flume::unbounded();
-    let (ending, signals) = (shown.clone(), shown.clone());
-    let test = TestSide {
-        commands: received,
-        on_drain: Box::new(move || ending.set_ending()),
-        pushed_signals: Box::new(move || signals.pushed_signals()),
-    };
-    (ControlState(RunningTest { shown, commands }), test)
-}
-
 /// HTTP control server for a running load test.
 ///
 /// Runs on a background `std::thread` using a single-threaded tokio runtime
@@ -106,17 +93,26 @@ impl ControlServer {
         shared_state: SharedState,
     ) -> std::io::Result<(Self, TestSide)> {
         let service = Service::bind(Port::Test, bind_addr, access)?;
-        let (state, test) = ends(shared_state);
+        let (commands, received) = flume::unbounded();
+        let (ending, signals) = (shared_state.clone(), shared_state.clone());
+        let test = TestSide {
+            commands: received,
+            on_drain: Box::new(move || ending.set_ending()),
+            pushed_signals: Box::new(move || signals.pushed_signals()),
+        };
+        let state = ControlState(RunningTest {
+            shown: shared_state,
+            commands,
+        });
         Ok((Self { service, state }, test))
     }
 
-    /// The control API of a test without a server: the handlers that a server has
-    /// for it, with the same state, and the same test side. Tests call them in
-    /// process. [`control::handlers`] says what is missing without a service.
+    /// The way in for clients in this process, whose connections are made in
+    /// memory: for tests on a clock that they have paused. They are answered once
+    /// the server is served on their runtime, see [`serve`](Self::serve).
     #[cfg(feature = "testing")]
-    pub fn in_process(shared_state: SharedState) -> (axum::Router, TestSide) {
-        let (state, test) = ends(shared_state);
-        (control::handlers().with_state(state), test)
+    pub fn local(&mut self) -> netanvil_serve::Local {
+        self.service.local()
     }
 
     /// The address that the server listens on.
@@ -138,6 +134,14 @@ impl ControlServer {
         ControlServerHandle { _thread: thread }
     }
 
+    /// Serve on the runtime of the caller. Only returns if it cannot start.
+    /// [`spawn`](Self::spawn) does this on a thread and a runtime of its own,
+    /// whose clock no test can pause.
+    #[cfg(feature = "testing")]
+    pub async fn serve(self) -> std::io::Result<()> {
+        self.answer().await
+    }
+
     fn run(self) {
         let _responsive = netanvil_core::priority::stay_responsive();
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -145,10 +149,12 @@ impl ControlServer {
             .build()
             .expect("tokio current_thread runtime for control API");
 
-        rt.block_on(async move {
-            let served = self.service.serve(routes().with_state(self.state)).await;
-            served.expect("control API serve");
-        });
+        rt.block_on(async move { self.answer().await.expect("control API serve") });
+    }
+
+    /// Answer requests on the runtime that this is called in.
+    async fn answer(self) -> std::io::Result<()> {
+        self.service.serve(routes().with_state(self.state)).await
     }
 }
 

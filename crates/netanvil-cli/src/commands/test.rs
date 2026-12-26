@@ -2,11 +2,13 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::Context;
 
 use netanvil_api::{document, ControlServer, SharedState, TestSide};
 use netanvil_core::WorkerCommand;
+use netanvil_proto::log::Log;
 use netanvil_runner::{Hooks, Machine};
 use netanvil_serve::Access;
 use netanvil_types::{
@@ -16,6 +18,7 @@ use netanvil_types::{
 use crate::access::{self, Certificates};
 use crate::commands::signals::{Interrupts, Nth};
 use crate::cpu_args::CpuArgs;
+use crate::dashboard::{local, View};
 use crate::output::{self, note, Failure, OutputArgs, Progress};
 use crate::parsing::format_bandwidth;
 use crate::report::ProgressLine;
@@ -26,6 +29,8 @@ pub fn run(
     output: OutputArgs,
     api_port: Option<u16>,
     certs: Option<PathBuf>,
+    // Only for the dashboard, which is wanted if this is there.
+    log: Option<Arc<Log>>,
 ) -> Result<ExitCode, Failure> {
     let (config, api) = check(config, api_port, certs)?;
     cpus.apply(config.cores).map_err(Failure::usage)?;
@@ -42,6 +47,12 @@ pub fn run(
         // The script belongs to the user of this process.
         netanvil_runner::allow_js_plugins().map_err(Failure::usage)?;
     }
+    // The view needs some of it.
+    let seen = log.is_some().then(|| config.clone());
+    if seen.is_some() {
+        // Before the test looks how many connections it can have.
+        netanvil_dashboard::open_files();
+    }
     let load = config.planned_load();
     // The API only starts once there is a test.
     let machine = Machine::this().reserve_files(api.as_ref().map_or(0, |_| ControlServer::FILES));
@@ -53,34 +64,48 @@ pub fn run(
     state.set_target_changes(test.target_changes());
 
     let (hooks, commands) = match api {
-        Some((port, access)) => serve(port, access, state.clone(), &interrupts)?,
+        Some((port, access)) => serve(port, access, state.clone())?,
         None => {
             let (commands, received) = flume::unbounded();
-            let hooks = Hooks::new()
-                .stop_commands(received)
-                .on_drain(interrupts.on_drain());
+            // These are only for signals and the view.
+            let hooks = Hooks::new().commands(received).keep_in_flight_limit();
             (hooks, commands)
         }
     };
+    let mut hooks = hooks.on_drain(interrupts.on_drain());
+    let stop = commands.clone();
     interrupts.test_starts(move |nth| {
         // Nobody receives it if the test has just ended.
-        let _ = commands.send(match nth {
+        let _ = stop.send(match nth {
             Nth::First => WorkerCommand::Stop,
             Nth::Second => WorkerCommand::StopNow,
         });
         true
     });
+    let mut shown = None;
+    if let Some((config, log)) = seen.zip(log) {
+        (shown, hooks) = local::show(&config, commands, log, hooks);
+    }
+    let (view, teller) = shown.unzip();
     let progress = Rc::new(RefCell::new(Progress::new()));
     let shown = progress.clone();
     let hooks = hooks.on_progress(move |update| {
         state.update_from_progress(update);
+        if teller.as_ref().is_some_and(|teller| teller.tell(update)) {
+            return;
+        }
         let line = ProgressLine(update);
         shown.borrow_mut().show(update.elapsed, line);
     });
 
     let result = test.run(hooks);
+    let has_line = !view.as_ref().is_some_and(View::is_open);
+    // Before signals end this program again, which would leave the view on the terminal.
+    drop(view);
     let was_stopped = interrupts.end();
-    progress.borrow().end();
+    if has_line {
+        progress.borrow().end();
+    }
     let by_signal = "the test was stopped by a signal";
     let result = result.map_err(|e| match e {
         // For example an event log that cannot be created.
@@ -129,7 +154,6 @@ fn serve(
     port: u16,
     access: Access,
     state: SharedState,
-    interrupts: &Interrupts,
 ) -> Result<(Hooks, flume::Sender<WorkerCommand>), Failure> {
     let (server, test) = ControlServer::new(&port.to_string(), access, state)
         .context(format!("failed to start API server on port {port}"))?;
@@ -142,13 +166,9 @@ fn serve(
         on_drain,
         pushed_signals,
     } = test;
-    let drain = interrupts.on_drain();
     let hooks = Hooks::new()
         .commands(commands)
-        .on_drain(move || {
-            on_drain();
-            drain();
-        })
+        .on_drain(on_drain)
         .pushed_signals(pushed_signals);
     Ok((hooks, sender))
 }

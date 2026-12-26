@@ -76,7 +76,7 @@ impl LeaderMetricsState {
         let agents = self.agents.lock().unwrap();
         // It has only a name of its own if it has answered.
         let known = agents.iter().filter(|agent| agent.last_seen.is_some());
-        test + &prometheus::write_uses(known.map(|agent| (&*agent.id.0, agent.unknown_uses)))
+        test + &*prometheus::write_uses(known.map(|agent| (&*agent.id.0, agent.unknown_uses)))
     }
 }
 
@@ -118,7 +118,7 @@ pub(crate) async fn get_metrics_prometheus(
     State(state): State<LeaderMetricsState>,
     own: OwnCertificate,
 ) -> impl IntoResponse {
-    let body = state.exposition() + &own.exposition(&[(Kind::Leader, state.tls.until())]);
+    let body = state.exposition() + &*own.exposition(&[(Kind::Leader, state.tls.until())]);
     ([(header::CONTENT_TYPE, prometheus::CONTENT_TYPE)], body)
 }
 

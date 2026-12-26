@@ -2,12 +2,14 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing;
 use netanvil_proto::cluster::*;
+use netanvil_proto::log::{Level, Log};
+use netanvil_proto::watch::{Kind as Failure, Role};
 use netanvil_serve::{ClientTls, Kind};
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::{EventLogOutput, FirstErrors, Placement, RateConfig, TestConfig, HIDDEN};
@@ -31,15 +33,21 @@ struct Agent {
 }
 
 fn start_agent() -> Agent {
-    start_agent_in(None)
+    start_agent_with(|_| ())
 }
 
 fn start_agent_in(artifacts: Option<&std::path::Path>) -> Agent {
+    start_agent_with(|server| {
+        if let Some(dir) = artifacts {
+            server.set_artifact_dir(dir.into());
+        }
+    })
+}
+
+fn start_agent_with(change: impl FnOnce(&mut AgentServer)) -> Agent {
     let access = testing::access(Kind::Agent);
     let mut server = AgentServer::new("127.0.0.1:0", 1, None, access).unwrap();
-    if let Some(dir) = artifacts {
-        server.set_artifact_dir(dir.into());
-    }
+    change(&mut server);
     let url = format!("https://{}", server.local_addr().unwrap());
     let metrics = server.serve_metrics("127.0.0.1:0", testing::access(Kind::Agent));
     let metrics_url = format!("https://{}", metrics.unwrap());
@@ -144,11 +152,22 @@ impl Agent {
     /// `heard_ms`.
     fn request(&self, test: TestRef) -> ReportRequest {
         let heard_ms = self.heard.get();
-        ReportRequest { test, heard_ms }
+        ReportRequest {
+            test,
+            heard_ms,
+            details: None,
+        }
     }
 
     fn report(&self, id: &str) -> TestReport {
-        let request = self.request(test_ref(id));
+        self.report_with(id, None)
+    }
+
+    fn report_with(&self, id: &str, details: Option<DetailsRequest>) -> TestReport {
+        let request = ReportRequest {
+            details,
+            ..self.request(test_ref(id))
+        };
         let (status, body) = self.send("POST", "/cluster/report", &request);
         assert_eq!(status, 200, "{body}");
         let report: TestReport = serde_json::from_value(body).unwrap();
@@ -307,6 +326,61 @@ fn counters_only_go_up_and_agree_with_the_result() {
     ] {
         assert_eq!(total(name), expected, "{name}");
     }
+}
+
+#[test]
+fn a_leader_learns_about_threads_and_reads_the_log_if_it_asks() {
+    let _alone = alone();
+    let log = Arc::new(Log::new(100));
+    let (agent, server) = (
+        start_agent_with(|server| server.set_log(log.clone())),
+        recording::http(),
+    );
+    log.write(Level::Info, None, "an earlier test".into());
+    assert_eq!(agent.prepare("t", LONG, &config(&server, 20)), None);
+    agent.await_phase("t", TestPhase::Ready);
+    log.write(Level::Warn, Some(Role::Worker(0)), "careful".into());
+    assert_eq!(agent.report("t").details, None);
+    let question = DetailsRequest::default();
+    let details = agent.report_with("t", Some(question)).details.unwrap();
+    assert_eq!(details.threads, []);
+    let line = &details.lines[0];
+    assert_eq!((details.lines.len(), &*line.text), (1, "careful"));
+    assert_eq!(line.thread, Some(Role::Worker(0)));
+
+    assert_eq!(agent.rate("start", "t", 1, 200.0), None);
+    let question = DetailsRequest {
+        lines_after: Some(line.number),
+        closely: true,
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let ([timer, worker], window) = loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let report = agent.report_with("t", Some(question.clone()));
+        let details = report.details.unwrap();
+        assert_eq!(details.lines, []);
+        if let Ok(threads) = <[_; 2]>::try_from(details.threads) {
+            break (
+                threads,
+                report.window.expect("the window that they go with"),
+            );
+        }
+        assert!(Instant::now() < deadline, "nothing about its threads");
+    };
+    assert_eq!((timer.role, worker.role), (Role::Timer, Role::Worker(0)));
+    assert_eq!(worker.figures.asked, Some(200.0));
+    assert!(worker.figures.sent.unwrap() > 0.0);
+    assert_eq!(worker.figures.failed(Failure::Rejected).unwrap().total, 0);
+    // The kernel has been asked as well.
+    let time = worker.time.unwrap();
+    assert!(time.works > 0.0 && time.waits < 1.0, "{time:?}");
+    assert!(!worker.cpus.unwrap().is_empty());
+    assert!(worker.others.is_some());
+
+    let load = window.load.unwrap();
+    assert!((load.due - 200.0 * load.secs).abs() < 1.0, "{load:?}");
+    assert!(load.secs <= window.elapsed_secs && load.secs > window.elapsed_secs - 1.0);
+    assert_eq!(agent.about("stop", "t"), None);
 }
 
 #[test]

@@ -4,11 +4,11 @@ use netanvil_metrics::{AggregateMetrics, LatencyBuckets};
 use netanvil_types::text::printable;
 use netanvil_types::{
     Counts, FailureKind, FirstErrors, HoldCommand, MetricsSnapshot, MetricsSummary, NetAnvilError,
-    RateController, RateDecision, Result, SaturationInfo,
+    RateController, RateDecision, Result, SaturationInfo, REQUEST_FAILED,
 };
 
 use crate::command::{TimerCommand, WorkerCommand, WorkerControl};
-use crate::control_loop::{ControlLoop, Signals};
+use crate::control_loop::{ControlLoop, Holds, Signals};
 use crate::handle::{IoWorkerHandle, ThreadEvent};
 use crate::limits::{next_in_cadence, Limits};
 pub use crate::progress::ProgressUpdate;
@@ -17,6 +17,7 @@ use crate::saturation::SaturationDetector;
 use crate::scheduler::is_valid_rate;
 use crate::threads::Threads;
 use crate::timer_thread::{SendPermit, TimerThreadHandle};
+use crate::workers::{WorkersObserver, WorkersWatch};
 
 /// How often to compare the counts with the limits, if there are any. Workers tell
 /// them as often.
@@ -35,6 +36,7 @@ const NEGLIGIBLE_PART: u32 = 1000;
 /// from `IoWorkerHandle`s.
 pub struct Coordinator {
     control: ControlLoop,
+    holds: Holds,
     signals: Signals,
     limits: Limits,
     /// How many requests may be sent, if that is limited.
@@ -74,6 +76,8 @@ pub struct Coordinator {
     on_progress: Option<crate::ProgressCallback>,
     /// Receives the measurements of each tick, before `on_progress`.
     on_window: Option<crate::WindowCallback>,
+    /// Adds up what each worker does, if somebody wants to know.
+    workers_watch: Option<WorkersWatch>,
     /// Called when the wait for outstanding requests begins.
     on_drain: Option<Box<dyn FnOnce()>>,
     /// Commands from outside (API server, distributed leader), carried out each
@@ -124,6 +128,7 @@ impl Coordinator {
         saturation.set_cpus(io_workers.iter().map(|w| w.cpu.map(|cpu| cpu.0)).collect());
         Self {
             control,
+            holds: Holds::default(),
             signals: Signals::default(),
             limits: Limits::default(),
             permit: None,
@@ -146,6 +151,7 @@ impl Coordinator {
             warmup_ended: false,
             on_progress: None,
             on_window: None,
+            workers_watch: None,
             on_drain: None,
             external_command_rx: None,
             stopped: None,
@@ -193,6 +199,12 @@ impl Coordinator {
     /// measured since the end of the warmup.
     pub fn on_window(&mut self, f: impl FnMut(&AggregateMetrics, &AggregateMetrics) + 'static) {
         self.on_window = Some(Box::new(f));
+    }
+
+    /// Set an observer that is told what each worker did in each tick.
+    pub fn watch_workers(&mut self, observer: Box<dyn WorkersObserver>) {
+        let num_workers = self.io_workers.len();
+        self.workers_watch = Some(WorkersWatch::new(observer, num_workers, self.start_time));
     }
 
     /// Set a callback for the moment when no more requests are sent.
@@ -355,6 +367,8 @@ impl Coordinator {
         let last_sent = total.last_start().unwrap_or(self.measure_from);
         result.last_sent = last_sent.saturating_duration_since(self.measure_from);
         result.rate_warnings = self.control.warnings();
+        let held = self.holds.note(self.sending_time(stopped_at));
+        result.rate_warnings.extend(held);
         result.first_errors = first_errors(total, self.start_time);
         // A stuck thread has not reported everything.
         if result.generated_nothing() && stuck == 0 {
@@ -481,6 +495,9 @@ impl Coordinator {
                         self.reported_requests += outcomes(&snapshot);
                     }
                 }
+                if let Some(watch) = &mut self.workers_watch {
+                    watch.add(i, &snapshot, &self.saturation);
+                }
                 self.saturation.observe(i, &snapshot);
                 self.reported = true;
                 recycle(worker, snapshot);
@@ -516,7 +533,7 @@ impl Coordinator {
             target_rps,
         );
         self.set_rate(target_rps, now);
-        self.show(summary, saturation, target_rps);
+        self.show(now, summary, saturation, target_rps);
 
         RateDecision { target_rps }
     }
@@ -524,14 +541,15 @@ impl Coordinator {
     /// Like a tick, but the rate does not matter any more.
     fn show_end_of_sending(&mut self) {
         let summary = self.end_window();
+        let now = Instant::now();
         let saturation = self.saturation.tick(
-            Instant::now(),
+            now,
             &self.tick_aggregate,
             &self.total_aggregate,
             &self.timer_handle.stats,
             self.saturation.target,
         );
-        self.show(summary, saturation, self.control.rate());
+        self.show(now, summary, saturation, self.control.rate());
     }
 
     /// Collect what was measured since the last window ended.
@@ -557,12 +575,18 @@ impl Coordinator {
                 continue;
             }
             self.logged_errors.push(kind);
-            tracing::warn!(kind = kind.name(), "a request failed: {}", error.message);
+            tracing::warn!(kind = kind.name(), "{REQUEST_FAILED}{}", error.message);
         }
     }
 
-    /// Tell everybody about the window, and begin the next one.
-    fn show(&mut self, summary: MetricsSummary, saturation: SaturationInfo, target_rps: f64) {
+    /// Tell everybody about the window that ends `now`, and begin the next one.
+    fn show(
+        &mut self,
+        now: Instant,
+        summary: MetricsSummary,
+        saturation: SaturationInfo,
+        target_rps: f64,
+    ) {
         let current_rps = self.saturation.request_rate();
         tracing::info!(
             tick_requests = summary.total_requests,
@@ -578,6 +602,9 @@ impl Coordinator {
             callback(&self.tick_aggregate, &self.total_aggregate);
         }
         self.tick_aggregate.reset();
+        if let Some(watch) = &mut self.workers_watch {
+            watch.tick(now, &self.saturation, &self.timer_handle.stats);
+        }
 
         if let Some(callback) = &mut self.on_progress {
             let elapsed = self.start_time.elapsed();
@@ -609,6 +636,9 @@ impl Coordinator {
         let forward = match command {
             WorkerCommand::Hold(command) => {
                 self.control.hold(command);
+                // Zero before the start.
+                let at = self.start_time.elapsed();
+                self.holds.follow(&self.control, at);
                 return;
             }
             WorkerCommand::ControllerUpdate {
@@ -625,7 +655,18 @@ impl Coordinator {
                 }
                 return;
             }
-            WorkerCommand::UpdateTargets(targets) => TimerCommand::UpdateTargets(targets),
+            WorkerCommand::ControllerInBrief { response_tx } => {
+                if let Some(view) = self.control.view_in_brief() {
+                    let _ = response_tx.send(view);
+                }
+                return;
+            }
+            WorkerCommand::UpdateTargets(targets) => {
+                if let Some(watch) = &mut self.workers_watch {
+                    watch.new_targets(&targets);
+                }
+                TimerCommand::UpdateTargets(targets)
+            }
             WorkerCommand::UpdateMetadata(headers) => TimerCommand::UpdateMetadata(headers),
             WorkerCommand::Stop => {
                 let at = *self.stopped.get_or_insert_with(Instant::now);
@@ -656,6 +697,8 @@ impl Coordinator {
         let rps = self.control.update(None);
         if rps != previous {
             tracing::info!(previous_rps = previous, new_rps = rps, "rate changed");
+            // The workers have reported about the time with the old one.
+            self.collect();
             let now = Instant::now();
             self.saturation.change_target(now, rps);
             self.set_rate(rps, now);

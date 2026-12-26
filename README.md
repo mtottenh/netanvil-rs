@@ -52,6 +52,51 @@ netanvil-cli test --url https://example.com \
 
 See `netanvil-cli test --help` for the full option set.
 
+### Watching a test
+
+With `--dashboard`, `test` and `leader` show the running test on the whole terminal:
+
+```sh
+netanvil-cli test --url https://example.com --rps 1000 --duration 10m --dashboard
+```
+
+The first lines say whether the load is the one that was asked for, and if not, whether
+that is because of the target or of the machines that generate it. This is a test on twelve
+agents, and on one of them, another program uses the CPU of a worker:
+
+```text
+ checkout-soak  POST https://shop.example/che…  RUNNING  4:12 of 10:00  1 s old
+ ━━━━━━━━━━━━━━━━━━━━━━▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 8!
+ Load     ok     99,702 of 100,000 requests/s
+ Target   ok     p99 is 40 ms at the target, 0.01% fail
+ Client   LATE   lg-07 › worker 3: waits 50% of the time for CPU 5: postgres (…
+ Agents   11/12  ■■■■■■!■■■■■  1 late
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
+ 120k ┤▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁     80 ┤                              ░
+      ┤████████████████████████████████        ┤ ░░░░ ░░░ ░░  ░░ ░ ░  ░   ░░  ░
+  60k ┤████████████████████████████████     40 ┤░░░░░░░░░░░░░░░░░░░░░░░░░╌░░░░░░
+      ┤████████████████████████████████        ┤████████████████████████████████
+      ┤████████████████████████████████        ┤████████████████████████████████
+─ Problems 1 ─────────────────────────────────────────────────────────── since ─
+▶  LATE   lg-07 › worker 3  waits 50% of the time for CPU 5: postgres (pi… 2:51
+─ Agents 12 ────────── rate/s── done── late─ p99, ms─ failed─ threads───────────
+  lg-07      LATE       8,106    97%   9.8%      273   0.01% ▅▄▄!▄▄▅▄          ┃
+  lg-01      ok         8,326  99.9%  0.02%       40   0.01% ▄▄▅▅▄▄▅▄          ┃
+  lg-02      ok         8,326  99.9%  0.02%       41   0.01% ▅▅▄▄▄▄▅▄          ┃
+  lg-03      ok         8,327  99.9%  0.02%       41   0.01% ▅▅▄▅▄▄▅▄          ┃
+  lg-04      ok         8,326  99.9%  0.02%       39   0.01% ▅▅▄▄▅▅▄▄          │
+  lg-05      ok         8,327  99.9%  0.02%       39   0.01% ▅▅▄▄▄▄▅▄          │
+  lg-06      ok         8,331   100%  0.02%       39   0.01% ▅▄▄▅▄▄▅▄          │
+ ↑↓ choose  Enter open  l log  p pause  s stop  h hold  ? help  q leave
+```
+
+Enter opens what is chosen, here the worker in trouble, and says more about it. Each agent
+and each thread has its own figures and log. `p` pauses the test, `h` holds its rate, `s`
+stops it, and `?` explains all keys. `q` leaves the view, and the test goes on. The tests
+of a leader server can be [watched from anywhere](#running-as-a-daemon-server-mode). The
+manual page netanvil-dashboard(7) describes everything on the screens.
+
 ### In a CI job
 
 ```sh
@@ -208,6 +253,13 @@ curl --cacert ca.crt --cert operator.crt --key operator.key \
   -d '{"targets":["https://target.example.com"],"duration":"60s","rate":{"type":"Static","rps":5000}}'
 ```
 
+To see the running test, or the next one, on the terminal of any machine with such a
+certificate or that of a `viewer`, down to the threads and logs of each agent:
+
+```sh
+netanvil-cli watch --leader leader:8080
+```
+
 The server queues tests and runs them sequentially. While a test is running you
 can poll progress, push external signals, freeze/release the rate, or update
 controller parameters through the REST API. See `GET /tests/{id}/metrics` for
@@ -221,6 +273,7 @@ and `GET /docs` also has most of their fields):
 | `/tests` | POST | Enqueue a new test |
 | `/tests` | GET | List tests (filter by status) |
 | `/tests/{id}` | GET | Test info and live progress |
+| `/tests/{id}/live` | GET | What `netanvil-cli watch` shows: the test, its agents and their threads and logs |
 | `/tests/{id}` | DELETE | Cancel a queued or running test |
 | `/tests/{id}/result` | GET | Final aggregated result |
 | `/tests/{id}/hold` | PUT | Freeze rate at a given RPS |

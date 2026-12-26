@@ -17,7 +17,7 @@ use netanvil_net::{
 use netanvil_types::dns_spec::DnsRequestSpec;
 use netanvil_types::request::{ClientError, ExecutionError, ExecutionResult, RequestContext};
 use netanvil_types::target::Targets;
-use netanvil_types::{Protocol, RequestExecutor, UdpProtocolConfig};
+use netanvil_types::{ConnectionUse, Protocol, RequestExecutor, UdpProtocolConfig};
 
 use crate::counter::{DnsPacketSource, QueryCounter};
 use crate::wire::{self, Response, NXDOMAIN};
@@ -147,6 +147,10 @@ impl RequestExecutor for DnsExecutor {
 
     fn in_flight_limit_reached(&self) {
         self.sockets.in_flight_limit_reached();
+    }
+
+    fn connection_use(&self) -> Option<ConnectionUse> {
+        Some(self.sockets.connection_use())
     }
 
     fn update_targets(&self, targets: &Targets) {

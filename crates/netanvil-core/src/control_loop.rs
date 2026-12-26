@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use netanvil_types::{
-    ControllerMetric, ControllerView, HoldCommand, HoldState, MetricsSummary, RateController,
+    BeforePause, ControllerInfo, ControllerMetric, ControllerView, HoldCommand, HoldState,
+    MetricsSummary, RateController,
 };
 
 /// The rate controller of a test and the hold that can override it.
@@ -12,6 +13,8 @@ pub struct ControlLoop {
     /// `None` until load generation starts.
     controller: Option<Box<dyn RateController>>,
     hold: HoldState,
+    /// What a hold at 0 has replaced, so that whoever ends it can go back to that.
+    before_pause: Option<BeforePause>,
     rate: f64,
     /// Somebody has given a command that can change the rate, and that has not
     /// taken effect yet.
@@ -23,6 +26,7 @@ impl Default for ControlLoop {
         Self {
             controller: None,
             hold: HoldState::Released,
+            before_pause: None,
             rate: 0.0,
             commanded: false,
         }
@@ -34,6 +38,10 @@ impl ControlLoop {
     pub fn start(&mut self, mut controller: Box<dyn RateController>) {
         self.rate = controller.current_rate();
         if let HoldState::Held { rps } = self.hold {
+            if self.is_paused() {
+                let (rps, held) = (self.rate, false);
+                let _ = self.before_pause.get_or_insert(BeforePause { rps, held });
+            }
             controller.pause(rps);
         }
         self.controller = Some(controller);
@@ -83,9 +91,27 @@ impl ControlLoop {
         }
     }
 
+    fn is_paused(&self) -> bool {
+        matches!(self.hold, HoldState::Held { rps } if rps == 0.0)
+    }
+
+    /// The rate that is meant to apply now, even if it has not taken effect yet.
+    fn chosen(&self) -> Option<BeforePause> {
+        let (rps, held) = match self.hold {
+            HoldState::Held { rps } => (rps, true),
+            HoldState::Released => (self.controller.as_ref()?.current_rate(), false),
+        };
+        Some(BeforePause { rps, held })
+    }
+
     /// Takes effect with the next update.
     pub fn hold(&mut self, command: HoldCommand) {
         self.commanded = true;
+        let is_pause = matches!(command, HoldCommand::Hold(rps) if rps == 0.0);
+        // Another pause goes on with the first one.
+        if !(is_pause && self.is_paused()) {
+            self.before_pause = self.chosen().filter(|_| is_pause);
+        }
         match command {
             HoldCommand::Hold(rps) => {
                 tracing::info!(rps, "rate hold engaged");
@@ -138,21 +164,91 @@ impl ControlLoop {
 
     /// `None` before the start.
     pub fn view(&self) -> Option<ControllerView> {
+        let controller = self.controller.as_ref()?;
+        Some(self.view_of(controller.controller_info()))
+    }
+
+    /// The same without all steps of a long schedule.
+    pub fn view_in_brief(&self) -> Option<ControllerView> {
+        let controller = self.controller.as_ref()?;
+        Some(self.view_of(controller.controller_info_in_brief()))
+    }
+
+    fn view_of(&self, info: ControllerInfo) -> ControllerView {
         let held_rps = match self.hold {
             HoldState::Held { rps } => Some(rps),
             HoldState::Released => None,
         };
-        Some(ControllerView {
-            info: self.controller.as_ref()?.controller_info(),
+        ControllerView {
+            info,
             held: held_rps.is_some(),
             held_rps,
-        })
+            before_pause: self.before_pause,
+        }
     }
 
     /// Controller-specific values for Prometheus.
     pub fn state(&self) -> Vec<ControllerMetric> {
         let controller = self.controller.as_ref();
         controller.map_or(Vec::new(), |controller| controller.controller_state())
+    }
+}
+
+/// When somebody held the rate. The result says so, because it is not only about the rate
+/// that the test asked for then.
+///
+/// All times are from the beginning of the load, by the clock of the coordinator.
+#[derive(Debug, Default)]
+pub struct Holds {
+    /// The present rate, and since when.
+    now: Option<(f64, Duration)>,
+    /// The lowest and the highest one before.
+    rates: Option<(f64, f64)>,
+    /// How long they were held together.
+    time: Duration,
+}
+
+/// What nobody notices, such as the rate at which an adaptive test goes on after a pause.
+const SHORT_HOLD: Duration = Duration::from_millis(50);
+
+impl Holds {
+    /// Somebody has given a command to `control`.
+    pub fn follow(&mut self, control: &ControlLoop, at: Duration) {
+        self.end(at);
+        if let HoldState::Held { rps } = control.hold {
+            self.now = Some((rps, at));
+        }
+    }
+
+    fn end(&mut self, at: Duration) {
+        let Some((rate, since)) = self.now.take() else {
+            return;
+        };
+        let time = at.saturating_sub(since);
+        if time >= SHORT_HOLD {
+            let (lowest, highest) = self.rates.unwrap_or((rate, rate));
+            self.rates = Some((lowest.min(rate), highest.max(rate)));
+            self.time += time;
+        }
+    }
+
+    /// What the result has to say about it, if the load has ended `at`.
+    pub fn note(&mut self, at: Duration) -> Option<String> {
+        self.end(at);
+        let rate = |rate: f64| match rate >= 1.0 {
+            true => (rate * 10.0).round() / 10.0,
+            false => rate,
+        };
+        let (lowest, highest) = self.rates?;
+        let (lowest, highest) = (rate(lowest), rate(highest));
+        let time = self.time.as_secs_f64();
+        Some(match lowest == highest {
+            true => format!("somebody held the rate at {lowest} requests/s for {time:.1} s"),
+            false => format!(
+                "somebody held the rate at {lowest} to {highest} requests/s, for {time:.1} s in \
+                 total"
+            ),
+        })
     }
 }
 
@@ -234,6 +330,69 @@ mod tests {
         assert_eq!(control.update(None), 50.0);
         assert_eq!(control.view().unwrap().held_rps, Some(50.0));
         assert_eq!(rate(&control), -1.0, "the controller knows about it");
+    }
+
+    /// Whatever has happened since then.
+    #[test]
+    fn a_pause_knows_what_it_has_replaced() {
+        let before = |early: &[Option<f64>], commands: &[Option<f64>]| {
+            let mut control = ControlLoop::default();
+            let command = |rate: &Option<f64>| rate.map_or(HoldCommand::Release, HoldCommand::Hold);
+            early.iter().for_each(|rate| control.hold(command(rate)));
+            control.start(Box::new(Counting(100.0)));
+            commands.iter().for_each(|rate| control.hold(command(rate)));
+            let before = control.view().unwrap().before_pause;
+            before.map(|before| (before.rps, before.held))
+        };
+        let (pause, hold, release) = (Some(0.0), Some(7.0), None);
+        for commands in [&[][..], &[hold], &[pause, hold], &[hold, pause, release]] {
+            assert_eq!(before(&[], commands), None, "{commands:?}");
+        }
+        assert_eq!(before(&[], &[pause]), Some((100.0, false)));
+        // Without a tick between them, too.
+        assert_eq!(before(&[], &[hold, pause]), Some((7.0, true)));
+        assert_eq!(before(&[], &[hold, release, pause]), Some((7.0, false)));
+        assert_eq!(before(&[], &[hold, pause, pause]), Some((7.0, true)));
+        assert_eq!(before(&[], &[pause, hold, pause]), Some((7.0, true)));
+        assert_eq!(before(&[pause], &[]), Some((100.0, false)));
+        assert_eq!(before(&[hold, pause], &[pause]), Some((7.0, true)));
+    }
+
+    #[test]
+    fn a_result_says_that_somebody_held_the_rate() {
+        let secs = Duration::from_secs_f64;
+        let note = |commands: &[(f64, Option<f64>)], end| {
+            let (mut control, mut holds) = (ControlLoop::default(), Holds::default());
+            for (at, rate) in commands {
+                control.hold(rate.map_or(HoldCommand::Release, HoldCommand::Hold));
+                holds.follow(&control, secs(*at));
+            }
+            holds.note(secs(end)).unwrap_or_default()
+        };
+        assert_eq!(note(&[], 60.0), "");
+        assert_eq!(note(&[(3.0, None)], 60.0), "");
+        let paused = "somebody held the rate at 0 requests/s for 45.0 s";
+        assert_eq!(note(&[(5.0, Some(0.0)), (50.0, None)], 60.0), paused);
+        assert_eq!(note(&[(15.0, Some(0.0))], 60.0), paused, "until the end");
+        // An adaptive rate goes on from a given one after a pause.
+        let goes_on = [
+            (5.0, Some(0.0)),
+            (50.0, Some(1234.5)),
+            (50.001, None),
+            (55.0, None),
+        ];
+        assert_eq!(note(&goes_on, 60.0), paused);
+        let several = [
+            (0.0, Some(0.5)),
+            (10.0, Some(1234.56)),
+            (20.0, None),
+            (30.0, Some(200.0)),
+        ];
+        let expected = "somebody held the rate at 0.5 to 1234.6 requests/s, for 50.0 s in total";
+        assert_eq!(note(&several, 60.0), expected);
+        // The same rate again does not begin another hold.
+        let again = [(15.0, Some(0.0)), (30.0, Some(0.0))];
+        assert_eq!(note(&again, 60.0), paused);
     }
 
     /// Changes to 7 at its time.

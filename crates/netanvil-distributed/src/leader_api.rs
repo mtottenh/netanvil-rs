@@ -271,8 +271,9 @@ async fn create_test(
     // Whoever has removed the client from the list of users since then has also looked for
     // stored tests of theirs, and may have missed this one.
     let looked = look.again().await;
-    // To forget a large one takes a while, too.
-    let id = elsewhere(move || looked.map(|()| stored.enqueue())).await?;
+    // Both can take a while: to accept it, and to forget a large one.
+    let accept = move || looked.and_then(|()| Ok(stored.enqueue()?));
+    let id = elsewhere(accept).await?;
     let test = state.queue.get_info(&id);
     // It may wait for hours, and nobody might look at it when it fails.
     let time = state.queue.longest(&id);

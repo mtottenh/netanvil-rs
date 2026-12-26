@@ -1382,7 +1382,9 @@ client. A test goes on without its owner, so the leader reads the list twice mor
 one: before it stores the test, and when that is done, before the test can run. If its owner
 is not in the list any more, the test is removed again. So each test of somebody who was
 removed was stored before that, and `users remove` finds and names all of them, although it
-only sees the files of the daemon.
+only sees the files of the daemon. Until the second look, the file has a name (`.tmp`) by
+which no leader takes it for a test. So none runs whose owner got no answer because the
+leader was killed just then.
 
 Whoever logs in has no certificate, so this is the one thing that a service does for somebody
 who has none. It is kept apart from the rest. The client says in the first message of the TLS

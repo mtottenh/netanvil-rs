@@ -13,6 +13,7 @@ use netanvil_agent::AgentServer;
 use netanvil_certs::testing::{self, machine};
 use netanvil_certs::ServerFiles;
 use netanvil_distributed::leader_api::{self, LeaderApiState};
+use netanvil_distributed::result_store::unfinished;
 use netanvil_distributed::{
     Answer, CancelResult, EnqueueError, LeaderMetricsState, NotSent, QueueConfig, ResultStore,
     TestId, TestQueue, TestStatus,
@@ -824,8 +825,15 @@ impl ServerTls for Changed {
             let look = self.looks.fetch_add(1, Ordering::Relaxed) + 1;
             // From the second look on, whoever removes somebody finds the test in its file. It
             // is nowhere else, so nothing can happen to it yet.
-            assert_eq!(stored_in(&self.results), look - 1);
+            assert_eq!(unfinished(&self.results).unwrap().len(), look - 1);
             assert!(self.queue.list().is_empty());
+            // Nor would the next leader run it if this one was killed now.
+            let copy = tempfile::tempdir().unwrap();
+            for file in std::fs::read_dir(&self.results).unwrap() {
+                let file = file.unwrap();
+                std::fs::copy(file.path(), copy.path().join(file.file_name())).unwrap();
+            }
+            assert!(open(copy.path()).list().is_empty());
             if look == self.before_look {
                 self.is_removed.store(true, Ordering::Relaxed);
             }
@@ -890,8 +898,8 @@ async fn stored_tests_are_not_in_the_queue_yet() {
         assert_eq!((stored_in(dir.path()), queue.list().len()), (3, 0));
         drop(second);
         assert_eq!((stored_in(dir.path()), queue.list().len()), (2, 0));
-        let third = third.enqueue();
-        let first = first.enqueue();
+        let third = third.enqueue().unwrap();
+        let first = first.enqueue().unwrap();
         assert_eq!((stored_in(dir.path()), queue.list().len()), (2, 2));
         let (agent, _listener) = silent_agent();
         run(&queue, &agent);

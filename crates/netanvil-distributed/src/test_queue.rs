@@ -121,8 +121,8 @@ impl QueueEntry {
     }
 }
 
-/// A test that is stored, but not in the queue yet. It does not run, and nobody else sees it.
-/// If this is dropped, it is forgotten, which takes a while if it is large.
+/// A test that is stored, but not accepted yet. It does not run, and nobody else sees it. If
+/// this is dropped, it is forgotten, which takes a while if it is large.
 pub struct StoredTest {
     /// Until it is in the queue.
     entry: Option<QueueEntry>,
@@ -133,14 +133,16 @@ pub struct StoredTest {
 
 impl StoredTest {
     /// Let it run after those that were stored before it.
-    pub fn enqueue(mut self) -> TestId {
+    pub fn enqueue(mut self) -> Result<TestId, EnqueueError> {
+        // First, so that a test which the client knows of is never forgotten.
+        self.files.accept(&self.reserved.id)?;
         let entry = self.entry.take().expect("only this takes it");
         let queue = &self.reserved.queue;
         let mut inner = queue.lock();
         inner
             .store
             .has_written_new(entry.info.clone(), entry.number);
-        queue.push(&mut inner, entry)
+        Ok(queue.push(&mut inner, entry))
     }
 }
 
@@ -153,8 +155,8 @@ impl Drop for StoredTest {
         if let Err(e) = self.files.take_back(id) {
             tracing::error!(
                 test_id = %id,
-                "a test was not accepted, but its file cannot be removed. As long as that is \
-                 there, the test runs when the leader is started again: {e}"
+                "a test was not accepted, but its file cannot be removed. If that is still there \
+                 when the leader is started again, the test can run: {e}"
             );
         }
     }
@@ -380,7 +382,7 @@ impl TestQueue {
     /// without queueing anything when they may not do that, or when the test is not
     /// valid or cannot be stored.
     pub fn enqueue(&self, config: TestConfig, by: &Caller) -> Result<TestId, EnqueueError> {
-        Ok(self.store_new(config, by)?.enqueue())
+        self.store_new(config, by)?.enqueue()
     }
 
     /// The first half of that, for whoever has something else to do before the test may run.
@@ -408,8 +410,7 @@ impl TestQueue {
             inner.arriving.insert(id, Some(Arriving { of, bytes }));
             inner.store.files().clone()
         };
-        // First, so that a test which the client knows of is never forgotten.
-        files.write_json(&stored.info.id, &json)?;
+        files.write_new(&stored.info.id, &json)?;
         Ok(StoredTest {
             entry: Some(entry),
             files,
@@ -1388,6 +1389,7 @@ mod tests {
 
     use super::*;
     use crate::result_store::tests::{distributed, entry};
+    use crate::result_store::Step;
 
     fn config() -> TestConfig {
         TestConfig {
@@ -1581,21 +1583,24 @@ mod tests {
     fn whoever_writes_a_file_holds_nobody_up() {
         let dir = tempfile::tempdir().unwrap();
         let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
-        let (written, writes) = std::sync::mpsc::channel();
+        let (taken, steps) = std::sync::mpsc::channel();
         let state = Arc::downgrade(&queue.inner);
         // Nobody else uses the queue meanwhile.
-        let before_write = move || {
+        let before = move |step| {
             let is_free = state.upgrade().unwrap().try_lock().is_ok();
-            written.send(is_free).unwrap();
+            taken.send((step, is_free)).unwrap();
+            Ok(())
         };
         let files = queue.lock().store.files().clone();
-        assert!(files.before_write.set(Box::new(before_write)).is_ok());
+        assert!(files.before.set(Box::new(before)).is_ok());
         let olga = operator("olga");
+        let whole_file = [(Step::Write, true), (Step::Sync, true)];
 
         let cancelled = submit(&queue, &olga);
         queue.cancel(&cancelled, &olga).unwrap();
         submit(&queue, &olga);
-        assert_eq!(writes.try_iter().collect::<Vec<_>>(), [true; 3]);
+        let expected = [whole_file; 3].concat();
+        assert_eq!(steps.try_iter().collect::<Vec<_>>(), expected);
         // That it runs, and how it ends, as nobody is there.
         let tls = netanvil_certs::testing::client(Kind::Leader, Kind::Agent);
         let ended = queue.run_on_own_thread(QueueConfig {
@@ -1605,8 +1610,46 @@ mod tests {
             leader_metrics: LeaderMetricsState::new(tls),
         });
         let _ended = ended.unwrap();
-        for _ in 0..2 {
-            assert_eq!(writes.recv_timeout(Duration::from_secs(60)), Ok(true));
+        for expected in [whole_file; 2].concat() {
+            assert_eq!(steps.recv_timeout(Duration::from_secs(60)), Ok(expected));
+        }
+    }
+
+    /// Whoever has submitted it is told so.
+    #[test]
+    fn a_test_that_cannot_be_stored_never_runs() {
+        for failing in [Step::Write, Step::Sync] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+            let queue = open();
+            let is_broken = Arc::new(AtomicBool::new(true));
+            let files = queue.lock().store.files().clone();
+            let broken = is_broken.clone();
+            let before = move |step| match step == failing && broken.swap(false, Ordering::Relaxed)
+            {
+                true => Err(std::io::Error::other("the disk is broken")),
+                false => Ok(()),
+            };
+            assert!(files.before.set(Box::new(before)).is_ok());
+            let olga = operator("olga");
+            let error = Refused::from(queue.enqueue(config(), &olga).unwrap_err());
+            assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(
+                error.error.contains("the disk is broken"),
+                "{}",
+                error.error
+            );
+            assert!(!is_broken.load(Ordering::Relaxed));
+            assert_eq!(queue.list().len(), 0);
+            let files = std::fs::read_dir(dir.path()).unwrap();
+            let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+            let tests = names.filter(|name| name.starts_with("t-"));
+            assert_eq!(tests.count(), 0, "{failing:?}");
+            assert_eq!(queue.lock().arriving.len(), 0);
+            // The next one is fine, and the only one.
+            let id = submit(&queue, &olga);
+            let known = open().list().into_iter().map(|test| test.id);
+            assert_eq!(known.collect::<Vec<_>>(), [id]);
         }
     }
 
@@ -1691,12 +1734,13 @@ mod tests {
         // One that is being stored counts as well.
         let files = queue.lock().store.files().clone();
         let (state, who) = (Arc::downgrade(&queue.inner), ann.who().clone());
-        let has_room = move || {
+        let has_room = move |_| {
             let state = state.upgrade().unwrap();
             let has_room = state.lock().unwrap().check_room(&who, 1).is_ok();
             assert!(!has_room);
+            Ok(())
         };
-        assert!(files.before_write.set(Box::new(has_room)).is_ok());
+        assert!(files.before.set(Box::new(has_room)).is_ok());
         // So does one that is stored, but not in the queue yet.
         let stored = queue.store_new(config(), &ann).unwrap();
         assert!(queue.store_new(config(), &ann).is_err());

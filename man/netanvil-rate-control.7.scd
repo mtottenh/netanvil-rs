@@ -260,7 +260,10 @@ Error rate, timeouts and dropped requests are fractions of a number of requests.
 timeouts, that is the number of those that did not fail inside the client. Requests
 that gave up waiting for a connection are errors, but say nothing about how often the
 target answers. If every request fails inside the client, nothing is known about
-timeouts, and the rate is held.
+timeouts, and the rate is held. The timeouts do not show that there are too few
+connections, so a file needs a limit on _ErrorRate_ too, as the command line adds.
+Without one, the rate only stops growing when more than half of the requests fail
+inside the client.
 At a low rate, one failed request is a large fraction of a window but proves
 little. The controller therefore combines recent windows until the requests show
 that the limit is, or is not, exceeded, and holds the rate until then. An outage

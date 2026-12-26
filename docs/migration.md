@@ -144,6 +144,7 @@ to get the old number, which was the number of CPUs minus 2.
 - **`TimeoutFraction` no longer counts requests that failed inside the client**, for
   example because no connection became free. It is the part of the others that timed
   out. So an adaptive rate can be lower than before if there are too few connections.
+  Nor does the rate grow while more than half of the requests fail inside the client.
 - **An adaptive rate with a latency limit is also lowered when more than half of all
   requests fail**, however fast the others are.
 - **The rate in `step` mode changes at the times of the steps**, no longer at the end

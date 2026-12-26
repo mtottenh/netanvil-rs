@@ -729,13 +729,21 @@ There are two kinds of constraints:
 The error, timeout and drop fractions are judged by an exact binomial test on as
 many recent windows as it takes to be conclusive (`evidence.rs`). At a few
 requests per second a single failure is above any useful limit, and cutting the
-rate for it would make the next one look worse still.
+rate for it would make the next one look worse still. After five minutes, the fraction
+is taken as it is, conclusive or not. So with less than one request every three
+seconds, a single timeout is a violation of a limit of 1% in the end.
 
 Timeouts are a fraction of the requests that did not fail inside the client, as the
 errors are that count against the server (`Counts::requests_without_client_errors`).
 With few connections, most requests give up waiting for one if the rate is too high.
-As a fraction of all, the timeouts would become fewer the higher the rate is, and
-without a limit on errors it would grow without end.
+As a fraction of all, the timeouts of the others would become fewer the higher the
+rate is.
+
+If the others are answered in time, there are no timeouts, however many give up. A
+limit on errors keeps the rate where few do. A file can leave it out. Then the rate
+stops growing when more than half of the requests that were due fail inside the
+client, because so few of them do not show that the target can take more. That is
+still up to twice what the connections allow.
 
 If too many requests got no answer, the latency is not known, only that it is
 longer than some time, and a setpoint has no error to work with. It takes the

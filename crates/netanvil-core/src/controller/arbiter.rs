@@ -584,7 +584,8 @@ impl Arbiter {
         // ── Growth ──
         // Requires evidence that the target answers, and data for at least one
         // constraint if there are any. A few answers out of many that were due
-        // prove nothing, also if it was the client that did not get on.
+        // prove nothing, also if it was the client that did not get on, or if the
+        // others gave up in its queue for connections.
         let informed =
             self.constraints.is_empty() || warming_up || evaluations.iter().any(Option::is_some);
         let ceiling = match self.warmup {
@@ -595,7 +596,7 @@ impl Arbiter {
             tracing::info!(progress_pct = milestone, ceiling, "rate ceiling milestone");
         }
         let due = self.rate * summary.window_duration.as_secs_f64();
-        let answers = summary.total_requests as f64;
+        let answers = summary.requests_without_client_errors() as f64;
         let answering = answers > 0.0 && answers >= MIN_COMPLETED * due;
         let grown = if answering && informed && now >= self.cooldown_until {
             let limit = self.rate * (1.0 + self.limits.max_increase_pct).powf(growth_ticks(dt));

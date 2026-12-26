@@ -514,6 +514,37 @@ fn a_few_percent_of_timeouts_all_the_time_keep_the_rate_low() {
     }
 }
 
+/// A steady target with so few connections that most requests give up waiting for one if
+/// the rate is too high. The others are answered in time.
+fn highest_with_few_connections(connections: usize, constraints: Value) -> f64 {
+    let mut queue = RequestQueue::pool(1);
+    queue.connections = connections;
+    queue.timeout_s = 1.0;
+    let config = adaptive(10.0, 10_000.0, 100.0, constraints, json!({}));
+    let mut sim = Loop::with_timeout(config, 3.0, 900.0, 1.0);
+    peak(&run(&mut sim, &mut queue, 900.0))
+}
+
+/// The target answers 1000 requests with 100 connections, and about 520 with 10. Nothing
+/// times out there. Without a limit on errors, the rate still does not grow if most
+/// requests give up.
+#[test]
+fn the_rate_does_not_grow_without_end_if_requests_give_up_waiting() {
+    let limit = |id: &str, metric, limit| threshold(id, json!(metric), limit, json!({}));
+    let timeouts = limit("timeout", "TimeoutFraction", 0.01);
+    let errors = limit("error_rate", "ErrorRate", 5.0);
+    for (connections, capacity) in [(100, 1000.0), (10, 520.0)] {
+        let highest = |constraints| highest_with_few_connections(connections, constraints);
+        let with_errors = highest(json!([timeouts, errors]));
+        assert_between("limited errors", with_errors / capacity, 0.9, 1.4);
+        let limits = by_default(threshold("latency", json!("LatencyP99"), 500.0, json!({})));
+        let by_default = highest(limits["constraints"].clone());
+        assert_between("default limits", by_default / capacity, 0.9, 1.4);
+        let without = highest(json!([timeouts]));
+        assert_between("only timeouts", without / capacity, 0.9, 2.2);
+    }
+}
+
 /// Requests that take `ms`, or get no answer.
 fn some_unanswered(requests: u64, unanswered: u64, ms: f64, dt: f64) -> MetricsSummary {
     if requests == 0 {
@@ -532,8 +563,6 @@ fn some_unanswered(requests: u64, unanswered: u64, ms: f64, dt: f64) -> MetricsS
     with_p99(window, ms)
 }
 
-/// The error of a window counts once, for as long as the window. While it is not
-/// known whether the failures go on, nothing changes.
 /// With few connections, most requests give up waiting for one if the rate is too high.
 /// The fewer get to the target, the smaller is the part of all that time out there.
 #[test]
@@ -552,6 +581,8 @@ fn requests_that_give_up_waiting_do_not_hide_the_timeouts_of_the_others() {
     assert!(highest < 1500.0, "{highest}");
 }
 
+/// The error of a window counts once, for as long as the window. While it is not
+/// known whether the failures go on, nothing changes.
 #[test]
 fn the_rate_is_held_after_requests_without_an_answer() {
     // So low that nothing else limits the changes.

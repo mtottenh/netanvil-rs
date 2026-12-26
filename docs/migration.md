@@ -540,8 +540,8 @@ Apart from the names:
 - `PUT /signal` answers 400 if the name has more than 256 bytes, and 429 if a test gets
   more than 100 different ones within 9 seconds. `PUT /rate` and other changes are
   answered with 429 if a test cannot take them as fast as they come.
-- One person can make 600 changes within a minute, among them the tests that he or she
-  submits, at a leader daemon and at the control API of a `test`. The next one is answered
+- One person can make 600 changes within a minute, among them the tests that they
+  submit, at a leader daemon and at the control API of a `test`. The next one is answered
   with 429, and `Retry-After` says when there is room again. Signals do not count, and a
   test, or the hold of its rate, can always be ended.
 - One user can log in 600 times within a minute, and then gets 503.

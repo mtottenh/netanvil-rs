@@ -1268,8 +1268,8 @@ Only refusals and signals can come in any number. If one is the same as an earli
 except for `time` and `address`, there is at most one line per minute: the first one is
 written at once, and of those that follow the last one, at the end of the minute or when a
 leader daemon ends. If the process is killed before that, this last one is lost. Within a
-minute, 100 different ones of one person are told apart, however many certificates he or she
-has. Beyond that, all signals share one line per minute, and so do all refusals, with their
+minute, 100 different ones of one person are told apart, however many certificates they
+have. Beyond that, all signals share one line per minute, and so do all refusals, with their
 number in `left_out`. Reads, and requests that are not possible, are only in the log, at the
 level `debug`. So are those of a leader to an agent, which writes down instead whose test it
 prepares, and requests that change nothing because it was so already: to release a rate that

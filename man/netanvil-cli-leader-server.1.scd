@@ -128,7 +128,7 @@ SSH key that was removed, is refused from then on, also on a connection that is 
 Tests that were accepted before go on, whoever has submitted them. If the list is damaged,
 everybody is refused with the status 503, and the log says why.
 
-To log in, somebody needs no certificate and can say one thing: who he or she is, and how that
+To log in, somebody needs no certificate and can say one thing: who they are, and how that
 can be verified. At most 100 logins can wait for something else, 4 of them from one address,
 and none for longer than 15 minutes.
 

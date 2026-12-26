@@ -393,7 +393,9 @@ fn test_json_reporting_via_subcommand() {
     let mut remaining = String::new();
     reader.read_to_string(&mut remaining).ok();
 
-    let json_lines: Vec<&str> = remaining.lines().filter(|l| l.starts_with('{')).collect();
+    // The server may have been killed in the middle of a line.
+    let complete = remaining.rfind('\n').map_or("", |end| &remaining[..end]);
+    let json_lines: Vec<&str> = complete.lines().filter(|l| l.starts_with('{')).collect();
     assert!(
         !json_lines.is_empty(),
         "expected JSON report lines, got none. stderr tail: {}",

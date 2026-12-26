@@ -98,6 +98,7 @@ impl Tasks {
         // runtime may not run again, so give it the chance here.
         take_turns();
         let _ = Runtime::try_with_current(|runtime| {
+            // The kernel takes real time.
             let deadline = Instant::now() + CONFIRM_TIMEOUT;
             loop {
                 let open = self.1.close_unused();

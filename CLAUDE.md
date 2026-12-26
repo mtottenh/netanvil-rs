@@ -55,6 +55,7 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-types` — Traits, data types, `TestConfig` with its one JSON form and validation, the reader for tests of older releases (`old_format`), pass/fail criteria, the facts about protocols and plugin types (`kinds`). No async runtime or channels.
 - `netanvil-proto` — Messages between leader, agents and API clients. Depends on types and metrics.
 - `netanvil-topology` — CPUs, cores and their kinds, last-level caches, NUMA domains, sockets, affinity. Facts only, no placement policy. Depends on no other crate of the workspace.
+- `netanvil-clock` — The clock of the threads that send requests: what time it is, and every wait, of tasks and of whole threads. With the feature `sim`, for tests only, a thread can be put on a simulated clock that jumps to the next thing that is due. Depends on no other crate of the workspace, only on compio and flume.
 - `netanvil-sampling` — Samplers for value distributions.
 - `netanvil-metrics` — HDR histogram metrics collector and aggregation. Depends on types and hdrhistogram.
 - `netanvil-core` — Engine, Coordinator, timer thread, I/O workers, rate controllers. Depends on types, metrics, topology and compio.

@@ -191,7 +191,7 @@ impl SaturationDetector {
         self.workers[worker] = WorkerLoad {
             in_flight: report.in_flight_count,
             capacity: report.in_flight_capacity,
-            reported_at: Instant::now(),
+            reported_at: netanvil_clock::now(),
         };
     }
 

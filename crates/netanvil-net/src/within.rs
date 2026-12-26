@@ -13,7 +13,7 @@ use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// So many turns in a row have to bring nothing for a request before it ends. One is
 /// not enough if the reply goes through another task, which may first need more of it.
@@ -53,10 +53,10 @@ pub(crate) async fn until<F: Future>(
     limit: Duration,
     mut future: Pin<&mut F>,
 ) -> Result<F::Output, Elapsed> {
-    let Some(end) = Instant::now().checked_add(limit) else {
+    let Some(end) = netanvil_clock::now().checked_add(limit) else {
         return Ok(future.await);
     };
-    let mut timer = pin!(compio::time::sleep_until(end));
+    let mut timer = pin!(netanvil_clock::sleep_until(end));
     poll_fn(|cx| match future.as_mut().poll(cx) {
         Poll::Ready(output) => Poll::Ready(Ok(output)),
         Poll::Pending => timer.as_mut().poll(cx).map(|()| Err(Elapsed)),
@@ -142,11 +142,13 @@ pub async fn take_turn() {
         }
         // Without io_uring, it is refused before the event loop runs.
     }
-    compio::time::sleep(Duration::from_micros(10)).await;
+    netanvil_clock::sleep(Duration::from_micros(10)).await;
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use std::io::Write;
 
     use compio::io::AsyncRead;

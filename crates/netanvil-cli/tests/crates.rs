@@ -15,7 +15,7 @@ const NOT_BY_DEFAULT: &[(&str, &str)] = &[
 ];
 
 /// Crates that everything else is built on. All their libraries are documented.
-const AT_THE_BOTTOM: [&str; 2] = ["topology", "types"];
+const AT_THE_BOTTOM: [&str; 3] = ["clock", "topology", "types"];
 
 type Names = BTreeSet<String>;
 /// Each name with others.
@@ -332,34 +332,43 @@ fn claude_md_names_all_crates_and_no_others() {
     assert_none(&found, "CLAUDE.md");
 }
 
+/// Features that only tests may enable: helpers such as one that makes somebody
+/// up who has shown no certificate, and the simulated clock.
+const FOR_TESTS: [&str; 2] = ["testing", "sim"];
+
 /// Every place that builds helpers for tests into something else than tests.
 fn testing_outside_of_tests(metadata: &serde_json::Value) -> Vec<String> {
-    let is_testing = |feature: &&serde_json::Value| {
-        let feature = feature.as_str().unwrap();
-        feature.rsplit('/').next() == Some("testing")
+    let for_tests = |feature: &serde_json::Value| {
+        let feature = feature.as_str().unwrap().rsplit('/').next()?;
+        FOR_TESTS.into_iter().find(|name| *name == feature)
     };
     let mut found = Vec::new();
     for package in metadata["packages"].as_array().unwrap() {
         let of = package["name"].as_str().unwrap();
         for dependency in package["dependencies"].as_array().unwrap() {
             let mut features = dependency["features"].as_array().unwrap().iter();
-            if dependency["kind"] != "dev" && features.any(|f| is_testing(&f)) {
+            if dependency["kind"] == "dev" {
+                continue;
+            }
+            if let Some(feature) = features.find_map(for_tests) {
                 let name = dependency["name"].as_str().unwrap();
-                found.push(format!("{of} always uses `testing` of {name}"));
+                found.push(format!("{of} always uses `{feature}` of {name}"));
             }
         }
         for (name, features) in package["features"].as_object().unwrap() {
             let mut features = features.as_array().unwrap().iter();
-            if name != "testing" && features.any(|f| is_testing(&f)) {
-                found.push(format!("the feature `{name}` of {of} includes `testing`"));
+            if FOR_TESTS.contains(&name.as_str()) {
+                continue;
+            }
+            if let Some(feature) = features.find_map(for_tests) {
+                found.push(format!("the feature `{name}` of {of} includes `{feature}`"));
             }
         }
     }
     found
 }
 
-/// With the feature `testing`, a crate has helpers that nobody else may have: such as
-/// one that makes somebody up who has shown no certificate.
+/// What a crate has with a feature for tests, nobody else may have.
 #[test]
 fn only_tests_have_the_helpers_for_tests() {
     let found = testing_outside_of_tests(&metadata());
@@ -392,7 +401,26 @@ fn only_tests_have_the_helpers_for_tests() {
             workspace(null.clone(), "client", of_all("testing")),
             &by_default,
         ),
-        (workspace(null, "client", of_all("b?/testing")), &by_default),
+        (
+            workspace(null.clone(), "client", of_all("b?/testing")),
+            &by_default,
+        ),
+        (
+            workspace(null.clone(), "sim", serde_json::json!({})),
+            &["a always uses `sim` of b"],
+        ),
+        (
+            workspace(null, "client", of_all("b/sim")),
+            &["the feature `default` of a includes `sim`"],
+        ),
+        (
+            workspace(
+                "dev".into(),
+                "sim",
+                serde_json::json!({ "testing": ["b/sim"] }),
+            ),
+            &[],
+        ),
     ] {
         assert_eq!(testing_outside_of_tests(&metadata), expected);
     }

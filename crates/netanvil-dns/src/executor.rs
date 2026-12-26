@@ -4,7 +4,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use compio::buf::BufResult;
 use compio::io::AsyncWriteExt;
@@ -272,7 +272,7 @@ impl DnsExecutor {
         slot: Vacancy<SocketAddr, ExclusiveSocket>,
         attempt: &Attempt,
     ) -> Result<Response, ExecutionError> {
-        let connecting = Instant::now();
+        let connecting = netanvil_clock::now();
         let mut retry = TcpRetry {
             stream: self
                 .connect
@@ -282,7 +282,7 @@ impl DnsExecutor {
         };
         let stream = &mut retry.stream;
         connect(stream, spec.server).await.map_err(no_connection)?;
-        attempt.connected(connecting.elapsed());
+        attempt.connected(netanvil_clock::since(connecting));
 
         // Names are limited to 255 bytes, so queries are far below 64 KiB.
         let mut message = (query.len() as u16).to_be_bytes().to_vec();

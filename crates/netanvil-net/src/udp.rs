@@ -5,7 +5,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use compio::net::UdpSocket;
 use netanvil_types::{ClientError, ExecutionError};
@@ -189,7 +189,7 @@ impl UdpSockets {
             return Ok(checkout);
         }
         let limit = self.pool.exhausted_limit(&target);
-        let start = Instant::now();
+        let start = netanvil_clock::now();
         let requests = self.reclaimer.waiting(target);
         let wait = attempt.wait();
         let next = wait.begins(limit, &requests.replies);
@@ -203,7 +203,7 @@ impl UdpSockets {
         for is_last in [false, true] {
             self.reclaimer.reclaim(waiting);
             let checkout = if is_last {
-                let left = (2 * self.loss_timeout).saturating_sub(start.elapsed());
+                let left = (2 * self.loss_timeout).saturating_sub(netanvil_clock::since(start));
                 within(left, acquire.as_mut()).await
             } else {
                 until(self.loss_timeout, acquire.as_mut()).await.ok()
@@ -213,7 +213,7 @@ impl UdpSockets {
                 if wait.can_be_answered(&requests.replies) && !requests.turns_away(start) {
                     if requests
                         .replies
-                        .selects_sample(wait.timeout(), Instant::now())
+                        .selects_sample(wait.timeout(), netanvil_clock::now())
                     {
                         self.pool.serve_newest_next(&target);
                     }

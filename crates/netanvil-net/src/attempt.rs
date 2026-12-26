@@ -85,7 +85,7 @@ impl Attempt {
     /// does, there is no moment at which the request was sent and the reply had
     /// not begun, so the time to first byte is measured from here.
     pub fn write_started(&self) {
-        self.write_started_at.set(Some(Instant::now()));
+        self.write_started_at.set(Some(netanvil_clock::now()));
     }
 
     /// `bytes` were handed to the kernel. There may be more of the request.
@@ -96,14 +96,14 @@ impl Attempt {
     /// The last byte of the request was handed to the kernel.
     pub fn sent(&self) {
         if self.sent_at.get().is_none() {
-            self.sent_at.set(Some(Instant::now()));
+            self.sent_at.set(Some(netanvil_clock::now()));
         }
     }
 
     /// The first byte of the response arrived. Later calls have no effect.
     pub fn first_byte(&self) {
         if self.first_byte_at.get().is_none() {
-            self.first_byte_at.set(Some(Instant::now()));
+            self.first_byte_at.set(Some(netanvil_clock::now()));
         }
     }
 
@@ -112,7 +112,7 @@ impl Attempt {
     pub fn received(&self, bytes: u64) {
         if bytes > 0 {
             self.bytes_received.set(self.bytes_received.get() + bytes);
-            self.last_byte_at.set(Some(Instant::now()));
+            self.last_byte_at.set(Some(netanvil_clock::now()));
         }
     }
 
@@ -138,7 +138,7 @@ impl Attempt {
     pub fn stalled_for(&self, duration: Duration) -> bool {
         self.last_byte_at
             .get()
-            .is_some_and(|at| at.elapsed() >= duration)
+            .is_some_and(|at| netanvil_clock::since(at) >= duration)
     }
 
     /// Protocol-level status of the response.
@@ -200,7 +200,7 @@ impl Attempt {
     }
 
     fn finish(&self, context: &RequestContext, error: Option<ExecutionError>) -> ExecutionResult {
-        let end = Instant::now();
+        let end = netanvil_clock::now();
         self.wait.is_over(error.as_ref(), end);
         let first_byte = self.first_byte_at.get();
         let ttfb = first_byte.map_or(Duration::ZERO, |at| {

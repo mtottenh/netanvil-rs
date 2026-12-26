@@ -342,7 +342,7 @@ impl<K: Key, C: Reusable> Pool<K, C> {
         target.retired.set(false);
         while let Some(idle) = target.pop_idle(key) {
             let limit = self.0.config.idle_timeout;
-            let expired = limit.is_some_and(|limit| idle.since.elapsed() > limit);
+            let expired = limit.is_some_and(|limit| netanvil_clock::since(idle.since) > limit);
             let lease = self.lease(idle, target);
             if !expired && lease.is_reusable() {
                 return Some(Checkout::Reused(lease));
@@ -707,7 +707,7 @@ impl<K: Key, C: Reusable> Lease<K, C> {
             owner.target.idle.borrow_mut().push_back(Idle {
                 key,
                 conn,
-                since: Instant::now(),
+                since: netanvil_clock::now(),
             });
             return;
         };

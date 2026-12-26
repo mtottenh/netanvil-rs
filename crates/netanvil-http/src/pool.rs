@@ -209,7 +209,7 @@ impl Conn {
             users: Rc::new(Users(shared)),
             is_last: false,
             is_busy: Cell::new(false),
-            idle_since: Cell::new(Instant::now()),
+            idle_since: Cell::new(netanvil_clock::now()),
         })
     }
 
@@ -250,7 +250,9 @@ impl Conn {
             return false;
         }
         match &self.sender {
-            Sender::H1(_) if self.idle_since.get().elapsed() >= IDLE_TIMEOUT => return false,
+            Sender::H1(_) if netanvil_clock::since(self.idle_since.get()) >= IDLE_TIMEOUT => {
+                return false
+            }
             // Others use it, so its end is about to be noticed anyway.
             Sender::H2(_) if Rc::strong_count(&self.users) > 1 => return true,
             _ => {}
@@ -342,7 +344,7 @@ impl Conn {
     /// The response has arrived completely.
     fn complete(&self) {
         self.is_busy.set(false);
-        self.idle_since.set(Instant::now());
+        self.idle_since.set(netanvil_clock::now());
     }
 
     /// Counts the bytes of HTTP on this connection.
@@ -685,7 +687,7 @@ impl Origin {
             let Sender::H1(sender) = &mut conn.sender else {
                 return;
             };
-            match compio::time::timeout(CLOSE_TIMEOUT, sender.ready()).await {
+            match netanvil_clock::timeout(CLOSE_TIMEOUT, sender.ready()).await {
                 Ok(Ok(())) => origin.release(conn),
                 Ok(Err(_closed)) => {}
                 Err(_elapsed) => conn.users.0.lifetime.abort(),

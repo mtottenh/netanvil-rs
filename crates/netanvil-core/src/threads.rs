@@ -3,6 +3,7 @@
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use netanvil_clock::blocking::{self, Either};
 use netanvil_types::{NetAnvilError, Result};
 
 use crate::handle::{ThreadEvent, ThreadExit};
@@ -73,38 +74,23 @@ impl Threads {
     }
 
     fn wait<T>(&mut self, deadline: Instant, commands: Option<&flume::Receiver<T>>) -> Wake<T> {
-        enum Message<T> {
-            Event(std::result::Result<ThreadEvent, flume::RecvError>),
-            Command(std::result::Result<T, flume::RecvError>),
-        }
         loop {
-            if self.events.is_none() && commands.is_none() {
-                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-                return Wake::Timeout;
-            }
-            let mut selector = flume::Selector::new();
-            if let Some(events) = &self.events {
-                selector = selector.recv(events, Message::Event);
-            }
-            if let Some(commands) = commands {
-                selector = selector.recv(commands, Message::Command);
-            }
-            match selector.wait_deadline(deadline) {
-                Ok(Message::Command(command)) => return Wake::Command(command),
-                Ok(Message::Event(Ok(ThreadEvent::Ready))) => {}
-                Ok(Message::Event(Ok(ThreadEvent::Exited(exit)))) => {
+            match blocking::recv_either(self.events.as_ref(), commands, deadline) {
+                Some(Either::Second(command)) => return Wake::Command(command),
+                Some(Either::First(Ok(ThreadEvent::Ready))) => {}
+                Some(Either::First(Ok(ThreadEvent::Exited(exit)))) => {
                     self.running = self.running.saturating_sub(1);
                     return Wake::Exited(exit);
                 }
-                Ok(Message::Event(Err(_))) => self.events = None,
-                Err(flume::select::SelectError::Timeout) => return Wake::Timeout,
+                Some(Either::First(Err(_))) => self.events = None,
+                None => return Wake::Timeout,
             }
         }
     }
 
     /// The threads were told to end, which can take them `drain_timeout`.
     pub fn expect_end(&mut self, drain_timeout: Duration) {
-        self.give_up_at = Some(Instant::now() + drain_timeout + self.exit_grace);
+        self.give_up_at = Some(netanvil_clock::now() + drain_timeout + self.exit_grace);
     }
 
     /// After [`expect_end`](Self::expect_end), wait until all threads have ended,
@@ -119,24 +105,25 @@ impl Threads {
         mut is_abort: impl FnMut(T) -> bool,
     ) -> Result<()> {
         while self.running > 0 {
-            let give_up_at = self.give_up_at.unwrap_or_else(Instant::now);
+            let give_up_at = self.give_up_at.unwrap_or_else(netanvil_clock::now);
             let times = [self.notice_at, pause];
             let until = times.into_iter().flatten().fold(give_up_at, Instant::min);
             match self.wait(until, commands) {
                 Wake::Exited(exit) => exit_result(&exit)?,
                 Wake::Command(Ok(command)) => {
                     if is_abort(command) {
-                        self.give_up_at = Some(give_up_at.min(Instant::now() + self.exit_grace));
+                        self.give_up_at =
+                            Some(give_up_at.min(netanvil_clock::now() + self.exit_grace));
                         // Say so if threads do not abort soon. Nobody else tells
                         // the user why the test goes on.
-                        self.notice_at = Some(Instant::now() + Duration::from_secs(1));
+                        self.notice_at = Some(netanvil_clock::now() + Duration::from_secs(1));
                     }
                 }
                 Wake::Command(Err(_)) => commands = None,
                 Wake::Timeout if until == give_up_at || Some(until) == pause => break,
                 Wake::Timeout => {
                     self.notice_at = None;
-                    let left = give_up_at.saturating_duration_since(Instant::now());
+                    let left = give_up_at.saturating_duration_since(netanvil_clock::now());
                     tracing::warn!(
                         count = self.running,
                         "threads have not stopped yet, probably because of a plugin; \
@@ -154,7 +141,7 @@ impl Threads {
     pub fn await_abort(&mut self) {
         let deadline = self
             .give_up_at
-            .unwrap_or_else(|| Instant::now() + self.exit_grace);
+            .unwrap_or_else(|| netanvil_clock::now() + self.exit_grace);
         let commands = None::<&flume::Receiver<()>>;
         while self.running > 0 && matches!(self.wait(deadline, commands), Wake::Exited(_)) {}
     }

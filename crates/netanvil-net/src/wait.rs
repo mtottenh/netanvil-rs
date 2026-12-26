@@ -73,7 +73,7 @@ impl ConnectionWait {
     /// For a request that starts now and may take as long as `timeout`.
     pub fn new(timeout: Duration) -> Self {
         Self {
-            start: Instant::now(),
+            start: netanvil_clock::now(),
             timeout: Cell::new(timeout),
             queue: Cell::new(None),
             replies: RefCell::default(),
@@ -100,7 +100,7 @@ impl ConnectionWait {
     /// [`Next::Newest`] applies to the queue with this request.
     pub fn begins(&self, limit: usize, replies: &Rc<ReplyTimes>) -> Next {
         self.is_for(replies);
-        let now = Instant::now();
+        let now = netanvil_clock::now();
         self.queue.set(Some(Queue {
             limit,
             since: now,
@@ -120,7 +120,7 @@ impl ConnectionWait {
     /// that waited longest would have had the highest latency. So a target must
     /// not look fast because they are missing, after it was slow for a moment.
     pub fn ends(&self, replies: &Rc<ReplyTimes>) -> Result<Next, ExecutionError> {
-        let now = Instant::now();
+        let now = netanvil_clock::now();
         self.left_at(now);
         let timeout = self.timeout.get();
         let waited = now - self.start;
@@ -138,7 +138,7 @@ impl ConnectionWait {
 
     /// The wait is over.
     pub(crate) fn left(&self) {
-        self.left_at(Instant::now());
+        self.left_at(netanvil_clock::now());
     }
 
     fn left_at(&self, now: Instant) {
@@ -169,7 +169,7 @@ impl ConnectionWait {
         let timeout = self.timeout.get();
         let needed = replies.time_to_reply(timeout);
         self.had_enough_time.set(!needed.is_zero());
-        self.start.elapsed() + needed <= timeout
+        netanvil_clock::since(self.start) + needed <= timeout
     }
 
     /// The request uses a connection from now on, or opens one. Others can
@@ -213,7 +213,7 @@ impl ConnectionWait {
     /// How long the request has waited for a connection, in total.
     pub fn waited(&self) -> Duration {
         self.queue.get().map_or(Duration::ZERO, |queue| {
-            queue.before + (queue.left.unwrap_or_else(Instant::now) - queue.since)
+            queue.before + (queue.left.unwrap_or_else(netanvil_clock::now) - queue.since)
         })
     }
 
@@ -230,7 +230,7 @@ impl ConnectionWait {
         let Some(queue) = self.queue.get() else {
             return false;
         };
-        let (timeout, now) = (self.timeout.get(), Instant::now());
+        let (timeout, now) = (self.timeout.get(), netanvil_clock::now());
         let replies = self.replies.borrow();
         // It has kept all connections busy, so the wait is its fault too.
         if replies.as_ref().is_some_and(|r| r.is_dead(timeout, now)) {

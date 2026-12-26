@@ -296,7 +296,7 @@ impl HttpExecutor {
                     };
                     // Other requests may use the connection meanwhile.
                     drop(conn);
-                    compio::time::sleep(*delay).await;
+                    netanvil_clock::sleep(*delay).await;
                     self.build_request(spec)?
                 }
                 Retry::Unsent | Retry::No => return Err(error),

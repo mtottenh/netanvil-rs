@@ -230,7 +230,7 @@ impl Reclaimer {
 
     /// A request was sent. Others may have to give up because of it.
     pub fn sent<'a>(&'a self, waiting: &'a Rc<Waiting>) -> GiveUp<'a> {
-        self.sent_at(waiting, Instant::now())
+        self.sent_at(waiting, netanvil_clock::now())
     }
 
     fn sent_at<'a>(&'a self, waiting: &'a Rc<Waiting>, since: Instant) -> GiveUp<'a> {
@@ -259,7 +259,7 @@ impl Reclaimer {
     /// and whenever a reply arrives while others wait.
     pub fn reclaim(&self, needed: usize) {
         if needed > self.giving_up.get() {
-            self.reclaim_at(needed, Instant::now());
+            self.reclaim_at(needed, netanvil_clock::now());
         }
     }
 
@@ -569,7 +569,7 @@ impl GiveUp<'_> {
 
     /// The reply arrived.
     pub fn answered(self) {
-        self.answered_at(Instant::now());
+        self.answered_at(netanvil_clock::now());
     }
 
     fn answered_at(mut self, now: Instant) {
@@ -586,7 +586,9 @@ impl Future for GiveUp<'_> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Duration> {
         let since = self.since;
-        Pin::new(&mut self.told).poll(cx).map(|_| since.elapsed())
+        Pin::new(&mut self.told)
+            .poll(cx)
+            .map(|_| netanvil_clock::since(since))
     }
 }
 

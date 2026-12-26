@@ -65,7 +65,7 @@ impl Progress {
     pub(crate) fn sending(&self, traffic: Rc<Traffic>) {
         self.credit_traffic();
         self.traffic.replace(Some(traffic));
-        self.sent_at.set(Some(Instant::now()));
+        self.sent_at.set(Some(netanvil_clock::now()));
     }
 
     fn credit_traffic(&self) {
@@ -79,7 +79,7 @@ impl Progress {
     pub(crate) fn response_head(&self, status: u16) {
         self.head.set(Some(Head {
             status,
-            at: Instant::now(),
+            at: netanvil_clock::now(),
         }));
     }
 
@@ -107,7 +107,7 @@ impl Progress {
         context: &RequestContext,
         error: Option<ExecutionError>,
     ) -> ExecutionResult {
-        let end = Instant::now();
+        let end = netanvil_clock::now();
         self.wait.is_over(error.as_ref(), end);
         let start = self.wait.start();
         self.credit_traffic();

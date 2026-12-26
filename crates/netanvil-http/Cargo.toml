@@ -8,6 +8,7 @@ description = "HTTP executor for load testing using compio and hyper"
 
 [dependencies]
 netanvil-types = { workspace = true }
+netanvil-clock = { workspace = true }
 netanvil-metrics = { workspace = true }
 netanvil-net = { workspace = true }
 netanvil-topology = { workspace = true }

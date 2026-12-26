@@ -78,7 +78,7 @@ impl Lifetime {
         if let Some(result) = end.await? {
             return Some(result);
         }
-        let mut deadline = pin!(compio::time::sleep(CLOSE_TIMEOUT));
+        let mut deadline = pin!(netanvil_clock::sleep(CLOSE_TIMEOUT));
         poll_fn(|cx| {
             if self.phase.get() == Phase::Aborted {
                 return Poll::Ready(None);

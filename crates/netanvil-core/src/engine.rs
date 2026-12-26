@@ -380,7 +380,7 @@ where
             keep();
         }
 
-        let start_time = Instant::now() + START_LEAD;
+        let start_time = netanvil_clock::now() + START_LEAD;
         clock.start(start_time);
         if let Some(permit) = &permit {
             permit.count_from(start_time + plan.warmup);
@@ -527,7 +527,7 @@ fn planned_warmup(config: &TestConfig) -> Result<Duration> {
             config.duration
         )));
     }
-    if Instant::now()
+    if netanvil_clock::now()
         .checked_add(warmup.saturating_mul(2))
         .is_none()
     {
@@ -616,7 +616,7 @@ struct ScheduleClock {
 impl ScheduleClock {
     fn new() -> Self {
         Self {
-            epoch: Instant::now(),
+            epoch: netanvil_clock::now(),
             started: OnceLock::new(),
         }
     }
@@ -629,7 +629,7 @@ impl ScheduleClock {
 impl Clock for ScheduleClock {
     fn now(&self) -> Instant {
         self.started.get().map_or(self.epoch, |start| {
-            self.epoch + Instant::now().saturating_duration_since(*start)
+            self.epoch + netanvil_clock::now().saturating_duration_since(*start)
         })
     }
 }
@@ -919,7 +919,7 @@ fn await_start(
     commands: &mut Vec<WorkerCommand>,
 ) -> Result<Placement> {
     loop {
-        let go = gate.recv_timeout(SETUP_POLL_INTERVAL);
+        let go = netanvil_clock::blocking::recv_timeout(gate, SETUP_POLL_INTERVAL);
         for event in events_rx.try_iter() {
             if let ThreadEvent::Exited(exit) = event {
                 return Err(NetAnvilError::Engine(exit.describe()));
@@ -956,13 +956,13 @@ fn await_threads(
         if ready == num_threads {
             return Ok(commands);
         }
-        let failure = match events_rx.recv_timeout(SETUP_POLL_INTERVAL) {
+        let failure = match netanvil_clock::blocking::recv_timeout(events_rx, SETUP_POLL_INTERVAL) {
             Ok(ThreadEvent::Ready) => {
                 ready += 1;
                 continue;
             }
             Ok(ThreadEvent::Exited(exit)) => exit.describe(),
-            Err(flume::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+            Err(flume::RecvTimeoutError::Timeout) if netanvil_clock::now() < deadline => continue,
             Err(flume::RecvTimeoutError::Timeout) => format!(
                 "{} of {num_threads} threads did not get ready in time",
                 num_threads - ready
@@ -990,7 +990,7 @@ fn complete_setup(
 )> {
     let num_threads = links.len() + 1;
     let (timer, start_timer) = spawn_timer(links, prepare_timer, events_tx, permit)?;
-    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let deadline = netanvil_clock::now() + SETUP_TIMEOUT;
     let early_commands = await_threads(num_threads, events_rx, commands_rx, deadline)?;
     Ok((timer, start_timer, early_commands))
 }

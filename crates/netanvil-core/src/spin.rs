@@ -56,6 +56,8 @@ impl Spin {
     /// For the calling thread. Without a way to tell whether CPUs are short, it
     /// does not spin even if that is `allowed`.
     pub fn new(allowed: bool, now: Instant) -> Self {
+        // A simulated clock does not move while the thread polls for it.
+        let allowed = allowed && !netanvil_clock::is_simulated();
         let waiting = allowed.then(CpuWait::of_this_thread).flatten();
         if allowed && waiting.is_none() {
             tracing::debug!(
@@ -94,7 +96,7 @@ impl Spin {
         let mut now;
         if too_close {
             loop {
-                now = Instant::now();
+                now = netanvil_clock::now();
                 if now >= due {
                     break;
                 }
@@ -102,7 +104,7 @@ impl Spin {
             }
         } else {
             poll.await;
-            now = Instant::now();
+            now = netanvil_clock::now();
             // Handling responses takes longer, but says nothing about the next time.
             let turn = (now - start).min(MOST_BLOCKING);
             self.turn = (self.turn * 7 + turn) / 8;

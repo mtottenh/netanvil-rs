@@ -8,6 +8,7 @@ license.workspace = true
 description = "TCP request-response executor for netanvil-rs load testing"
 
 [dependencies]
+netanvil-clock = { workspace = true }
 bytes = "1"
 netanvil-types = { workspace = true }
 netanvil-sampling = { workspace = true }

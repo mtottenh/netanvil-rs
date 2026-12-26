@@ -1,6 +1,6 @@
 use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use netanvil_types::{read_answer, MetricsSource, MAX_SIGNAL_BYTES};
 
@@ -60,9 +60,9 @@ impl HttpSignalPoller {
 
     /// Read until the answer is complete or the server closes the connection.
     fn receive(&self, answer: &mut Answer) -> std::io::Result<()> {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = netanvil_clock::now() + self.timeout;
         let left = || {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since(netanvil_clock::now());
             match left.is_zero() {
                 true => Err(Error::from(ErrorKind::TimedOut)),
                 false => Ok(left),
@@ -243,7 +243,7 @@ pub fn make_signal_source(
     std::thread::Builder::new()
         .name("netanvil-signal".into())
         .spawn(move || loop {
-            let next = Instant::now() + control_interval / 2;
+            let next = netanvil_clock::now() + control_interval / 2;
             match poller.poll() {
                 Ok(value) => {
                     tracing::debug!(field = %poller.field, value, "external signal polled");
@@ -254,7 +254,9 @@ pub fn make_signal_source(
                 }
             }
             // Ends as soon as the source is dropped.
-            if stop_rx.recv_deadline(next) == Err(flume::RecvTimeoutError::Disconnected) {
+            if netanvil_clock::blocking::recv_deadline(&stop_rx, next)
+                == Err(flume::RecvTimeoutError::Disconnected)
+            {
                 return;
             }
         })?;
@@ -270,6 +272,8 @@ pub fn make_signal_source(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
     use std::net::TcpListener;
 

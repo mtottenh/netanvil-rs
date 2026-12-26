@@ -1792,6 +1792,9 @@ netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-topology       Cores and their kinds, last-level caches, NUMA domains and
                         sockets of this machine; affinity masks and pinning.
                         Facts only, no policy.
+netanvil-clock          The clock of the threads that send requests: what time it
+                        is, and every wait. A test can replace it with a
+                        simulated one.
 netanvil-core           Engine, coordinator, timer thread, I/O workers, rate controllers.
 netanvil-http           HTTP executor (compio + hyper + rustls), generator, transformers.
 netanvil-net            Connection layer shared by TCP, UDP, DNS and Redis. Its
@@ -1826,14 +1829,14 @@ also as an optional dependency. Dependencies of tests are exempt.
 
 | Crates (`netanvil-`) | May depend on (`netanvil-`) |
 |---|---|
-| `types`, `topology`, `serve` | nothing |
+| `types`, `topology`, `serve`, `clock` | nothing |
 | `sampling`, `metrics`, `events` | `types` |
 | `proto` | `types`, `metrics` |
 | `certs` | `serve` |
 | `login` | `certs`, `serve` |
-| `net` | `types`, `sampling` |
-| `core` | `types`, `metrics`, `topology` |
-| `http`, `tcp`, `udp`, `dns`, `redis` | `types`, `sampling`, `metrics`, `topology`, `net` |
+| `net` | `types`, `sampling`, `clock` |
+| `core` | `types`, `metrics`, `topology`, `clock` |
+| `http`, `tcp`, `udp`, `dns`, `redis` | `types`, `sampling`, `metrics`, `topology`, `clock`, `net` |
 | `plugin` | `types`, `sampling` |
 | `plugin-luajit`, `plugin-v8` | `types`, `plugin` |
 | `plugin-lua54` | `types`, `plugin`, `plugin-luajit` |
@@ -1850,9 +1853,9 @@ by a single crate: a second one that wants it has to add a row.
 
 | Library | Only for (`netanvil-`) |
 |---|---|
-| `compio` | `core`, `net`, `http`, `tcp`, `udp`, `dns`, `redis`, `test-servers` |
+| `compio` | `clock`, `core`, `net`, `http`, `tcp`, `udp`, `dns`, `redis`, `test-servers` |
 | `tokio` | `serve`, `api`, `agent`, `distributed`, `cli` |
-| `flume` | `core`, `http`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
+| `flume` | `clock`, `core`, `http`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
 | `axum` | `serve`, `api`, `agent`, `distributed` |
 | `hyper` | `http`, `serve`, `distributed` |
 | `h2` | `http` |
@@ -1864,13 +1867,14 @@ by a single crate: a second one that wants it has to add a row.
 | `tokio-rustls` | `serve` |
 | `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `memchr`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa` | every crate |
 
-Two crates are at the bottom of everything, so these are all the libraries that they
-use:
+Three crates are at the bottom of everything, so these are all the libraries that
+they use:
 
 | Crate (`netanvil-`) | All its libraries |
 |---|---|
 | `types` | `base64`, `bytes`, `hdrhistogram`, `http`, `serde`, `serde_json`, `thiserror`, `url`, `utoipa` |
 | `topology` | `libc`, `tempfile`, `thiserror` |
+| `clock` | `compio`, `flume` |
 
 A test (`crates/netanvil-cli/tests/crates.rs`) reads the list and the tables and
 compares them with the `Cargo.toml` files. A new crate or dependency fails it until

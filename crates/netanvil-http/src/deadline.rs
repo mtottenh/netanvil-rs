@@ -50,7 +50,7 @@ impl Deadlines {
         tasks: &Rc<Tasks>,
         mut future: Pin<&mut F>,
     ) -> Result<F::Output, Elapsed> {
-        let Some(deadline) = Instant::now().checked_add(self.limit) else {
+        let Some(deadline) = netanvil_clock::now().checked_add(self.limit) else {
             return Ok(future.await);
         };
         let entry = Entry {
@@ -74,9 +74,9 @@ impl Deadlines {
             let Some(next) = self.queue.borrow().first_deadline() else {
                 break;
             };
-            compio::time::sleep_until(next).await;
+            netanvil_clock::sleep_until(next).await;
             // By now, that request is usually done and another one the oldest.
-            let now = Instant::now();
+            let now = netanvil_clock::now();
             // The task of a connection may not have got to a reply that is there.
             for _ in 0..MAX_TURNS {
                 if !self.queue.borrow_mut().has_overdue(now) {

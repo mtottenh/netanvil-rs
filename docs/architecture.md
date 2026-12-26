@@ -1691,7 +1691,9 @@ large tests must not get in its way:
   person should ask for one after the other. Once it is somebody's turn, there is no limit
   for how long it takes until an answer is made.
 - An answer of `GET /tests/{id}/live` has no more than about 512 KiB, the rest follows
-  with the next one. What is new since the last second is so small that whoever watches a
+  with the next one. Only what the threads of one agent did in one moment is never divided:
+  that is up to about 2 MB with 2,048 threads that are all in trouble, and about 5 MB if
+  somebody has taken over the agent. What is new since the last second is so small that whoever watches a
   test never waits for other answers. It repeats 2,000 characters of an error of an agent,
   and 1,000 bytes of a line of a log.
 - 1,000 tests of one person can wait. They can take up to 128 MiB of memory together,

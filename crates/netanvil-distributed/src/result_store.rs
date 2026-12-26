@@ -750,7 +750,9 @@ fn without_settings(path: &Path) -> Option<Known> {
             None => "the settings".into(),
         };
         info.status = TestStatus::Failed;
-        info.completed_at = Some(timestamp(SystemTime::now()));
+        // The last time that anything was known of it, which is the same after each start.
+        let stored = fs::metadata(path).and_then(|file| file.modified());
+        info.completed_at = Some(stored.map_or(info.created_at.clone(), timestamp));
         info.error = Some(format!(
             "this release cannot use {what} of this test, which another release has stored: \
              submit it again with settings that this one accepts"
@@ -1869,13 +1871,20 @@ pub(crate) mod tests {
         test["info"]["id"] = "../t-1".into();
         stored(dir.path(), "t-4", &test);
         let before = fs::read(dir.path().join("t-1.json")).unwrap();
+        let day = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        for id in ["t-1", "t-2", "t-3"] {
+            let path = dir.path().join(format!("{id}.json"));
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(day).unwrap();
+        }
 
         let store = ResultStore::open(dir.path(), 9).unwrap();
         assert_eq!(ids(&store), ["t-1", "t-2", "t-3", "t-7"]);
         for id in ["t-1", "t-2", "t-3"] {
             let test = store.info(&TestId(id.into())).unwrap();
             assert_eq!(test.status, TestStatus::Failed, "{id}");
-            assert!(test.completed_at.is_some());
+            // Not when this leader was started.
+            assert_eq!(test.completed_at, Some(timestamp(day)));
             assert_eq!(test.plugin_sha256.is_some(), id == "t-3");
             let error = test.error.as_ref().unwrap();
             assert!(error.contains("the `protocol` of this test"), "{error}");

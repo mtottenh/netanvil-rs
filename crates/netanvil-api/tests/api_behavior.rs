@@ -5,7 +5,7 @@
 
 use netanvil_certs::testing;
 use netanvil_serve::Kind;
-use netanvil_test_servers::recording;
+use netanvil_test_servers::{json, recording};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -191,7 +191,7 @@ fn get_status_returns_running() {
         let (status, body) = http_get(api_addr, "/status");
         assert_eq!(status, 200);
 
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let json: serde_json::Value = json::read(&body).unwrap();
         assert_eq!(json["state"], "running");
         assert!(json["elapsed_secs"].as_f64().unwrap() > 0.0);
         assert!(json["total_requests"].as_u64().unwrap() > 0);
@@ -205,7 +205,7 @@ fn get_metrics_returns_latency_data() {
         let (status, body) = http_get(api_addr, "/metrics");
         assert_eq!(status, 200);
 
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let json: serde_json::Value = json::read(&body).unwrap();
         assert!(json["window"]["request_rate_rps"].as_f64().is_some());
         assert!(json["total_requests"].as_u64().is_some());
         assert!(json["window"]["latency_p99_ms"].as_f64().is_some());
@@ -220,7 +220,7 @@ fn put_rate_changes_target_rps() {
         // Update rate
         let (status, body) = http_put(api_addr, "/rate", r#"{"rps": 200.0}"#);
         assert_eq!(status, 200);
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let json: serde_json::Value = json::read(&body).unwrap();
         assert_eq!(json["ok"], true);
 
         // The coordinator takes up the change at its next control interval and
@@ -231,7 +231,7 @@ fn put_rate_changes_target_rps() {
         let mut outdated = std::collections::BTreeSet::new();
         loop {
             let (_, body) = http_get(api_addr, "/status");
-            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let json: serde_json::Value = json::read(&body).unwrap();
             let target_rps = json["target_rps"].as_f64().unwrap();
             if target_rps > 100.0 {
                 break;
@@ -291,7 +291,7 @@ fn request(addr: &str, method: &str, path: &str, body: &str) -> (u16, serde_json
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     let (status, body) = parse_http_response(&response);
-    (status, serde_json::from_str(&body).unwrap())
+    (status, json::read(&body).unwrap())
 }
 
 /// They can tell what the target answers, and quote a plugin.
@@ -537,7 +537,7 @@ fn put_targets_accepted() {
             r#"{"targets": ["http://new-target/"]}"#,
         );
         assert_eq!(status, 200);
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let json: serde_json::Value = json::read(&body).unwrap();
         assert_eq!(json["ok"], true);
     });
 }
@@ -552,7 +552,7 @@ fn put_headers_accepted() {
             r#"{"headers": [["X-Custom", "value"]]}"#,
         );
         assert_eq!(status, 200);
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let json: serde_json::Value = json::read(&body).unwrap();
         assert_eq!(json["ok"], true);
     });
 }
@@ -622,7 +622,7 @@ fn not_found_for_unknown_path() {
     with_api_test(target, Duration::from_secs(5), 50.0, |api_addr| {
         let (status, body) = http_get(api_addr, "/nonexistent");
         assert_eq!(status, 404);
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let json: serde_json::Value = json::read(&body).unwrap();
         assert_eq!(json["ok"], false);
     });
 }
@@ -633,7 +633,7 @@ fn put_rate_rejects_invalid_json() {
     with_api_test(target, Duration::from_secs(5), 50.0, |api_addr| {
         let (status, body) = http_put(api_addr, "/rate", "not json");
         assert_eq!(status, 400);
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let json: serde_json::Value = json::read(&body).unwrap();
         assert_eq!(json["ok"], false);
         assert!(json["error"].as_str().unwrap().contains("invalid JSON"));
     });

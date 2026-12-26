@@ -25,7 +25,7 @@ use netanvil_certs::{Clock, Files, Fingerprint, LeaderCa, Visitor};
 use netanvil_login::roles;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION};
 use netanvil_serve::{unix_seconds, Kind, Usage};
-use netanvil_test_servers::recording;
+use netanvil_test_servers::{json, recording};
 use netanvil_types::config::TlsClientConfig;
 use netanvil_types::{EventLogOutput, HttpProtocolConfig, ProtocolConfig, TestConfig};
 use reqwest::blocking::Client;
@@ -72,7 +72,10 @@ fn get(client: &Client, addr: &str, path: &str) -> u16 {
 
 fn post(client: &Client, addr: &str, path: &str, body: &impl serde::Serialize) -> (u16, Value) {
     let answer = client.post(url(addr, path)).json(body).send().unwrap();
-    (answer.status().as_u16(), answer.json().unwrap())
+    (
+        answer.status().as_u16(),
+        json::read(answer.text().unwrap()).unwrap(),
+    )
 }
 
 fn file(dir: &Path, name: &str, content: &str) -> String {
@@ -968,7 +971,7 @@ fn a_service_describes_all_that_it_has() {
             for wrong in wrong.iter().filter(|wrong| wrong != path) {
                 let (status, text) = ask(&client, addr, method, wrong);
                 assert_eq!(status, 400, "{method} {wrong}: {text}");
-                let answer: Value = serde_json::from_str(&text).expect(&text);
+                let answer: Value = json::read(&text).expect(&text);
                 assert_eq!(answer["ok"], false, "{method} {wrong}: {text}");
                 assert!(operation["responses"]["400"].is_object(), "{what}");
             }
@@ -1419,7 +1422,7 @@ fn an_agent_uses_the_certificates_in_a_test() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let result = leader.get(url(&addr, "/test/result")).send();
-    let result: Value = result.unwrap().json().unwrap();
+    let result: Value = json::read(result.unwrap().text().unwrap()).unwrap();
     assert_eq!(result["total_errors"], 0, "{result}");
     assert!(result["total_requests"].as_u64().unwrap() > 30, "{result}");
     assert!(answers.load(Ordering::SeqCst) > 30);

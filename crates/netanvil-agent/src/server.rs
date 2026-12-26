@@ -20,8 +20,6 @@ use axum::Json;
 use netanvil_types::old_format::{explain_test, IF_LARGE};
 use netanvil_types::text::printable;
 use netanvil_types::{NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig};
-use serde::Serialize;
-use utoipa::ToSchema;
 
 use netanvil_api::control::{self, Controls, Needed, Purpose, RunningTest};
 use netanvil_api::{document, SharedState};
@@ -342,34 +340,19 @@ fn rejected(error: StartError) -> Refused {
     refused
 }
 
-/// A result without a verdict, whose notes would say this.
-#[derive(Serialize, ToSchema)]
-struct OwnResult {
-    #[serde(flatten)]
-    document: ResultDocument,
-    /// What went wrong with the control of the rate, and whether somebody held it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    notes: Vec<String>,
-}
-
 /// The result of the last test, of a leader as well.
 #[utoipa::path(get, path = "/test/result",
     responses(
-        (status = 200, body = OwnResult),
+        (status = 200, body = ResultDocument),
         (status = 404, body = ApiResponse, description = "There is none, or the test has failed"),
     ),
     tag = "agent")]
-async fn get_test_result(State(state): State<Agent>) -> Result<Json<OwnResult>, Refused> {
+async fn get_test_result(State(state): State<Agent>) -> Result<Json<ResultDocument>, Refused> {
     let node = state.lock();
     let outcome = node.test.as_ref().and_then(|t| t.outcome.as_ref());
     let Outcome { result, error, .. } =
         outcome.ok_or_else(|| Refused::not_found("no test result available"))?;
-    let own = |result| {
-        Ok(Json(OwnResult {
-            document: document(result, None, None),
-            notes: result.rate_warnings.clone(),
-        }))
-    };
+    let own = |result| Ok(Json(document(result, None, None)));
     match (result, error) {
         // The test failed, but what is known of it may still help. It says what is missing.
         (Some(r), Some(_)) if r.stuck_threads > 0 => own(r),

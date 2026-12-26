@@ -16,6 +16,7 @@ use logins::Logins;
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing::machine;
 use netanvil_serve::Kind;
+use netanvil_test_servers::json;
 use netanvil_test_servers::recording::{self, Recording};
 use serde_json::Value;
 
@@ -79,7 +80,7 @@ impl Ended {
 
     /// The one document that has to be on stdout.
     fn json(&self) -> Value {
-        serde_json::from_str(&self.stdout).unwrap_or_else(|e| panic!("{e}: {:?}", self.stdout))
+        json::read(&self.stdout).unwrap_or_else(|e| panic!("{e}: {:?}", self.stdout))
     }
 }
 

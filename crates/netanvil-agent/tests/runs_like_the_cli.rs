@@ -8,6 +8,7 @@ use netanvil_certs::testing;
 use netanvil_proto::cluster::{PrepareRequest, TestRef, PROTOCOL_VERSION, RELEASE};
 use netanvil_runner::Hooks;
 use netanvil_serve::{ClientTls, Kind};
+use netanvil_test_servers::json;
 use netanvil_test_servers::recording::{self, Recording};
 use netanvil_types::config::FloorPolicyConfig;
 use netanvil_types::{
@@ -55,7 +56,7 @@ impl Agent {
 
     fn get(&self, path: &str) -> Value {
         let reply = self.client.get(format!("{}{path}", self.url)).send();
-        reply.unwrap().json().unwrap()
+        json::read(reply.unwrap().text().unwrap()).unwrap()
     }
 
     /// The status and the error message, if any.
@@ -67,7 +68,7 @@ impl Agent {
             .send()
             .unwrap();
         let status = reply.status().as_u16();
-        let body: Value = reply.json().unwrap();
+        let body: Value = json::read(reply.text().unwrap()).unwrap();
         (status, body["error"].as_str().unwrap_or("").into())
     }
 

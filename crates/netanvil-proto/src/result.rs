@@ -40,8 +40,9 @@ pub struct ResultDocument {
     /// the criteria.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
-    /// What went wrong with the control of the rate, for people to read. Only without a
-    /// verdict, whose notes would say it, and missing if nothing did.
+    /// What went wrong with the control of the rate, and whether somebody held it, for
+    /// people to read. Only without a verdict, whose notes would say it, and missing if
+    /// there is nothing to say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }

@@ -16,7 +16,7 @@ use netanvil_distributed::{
 use netanvil_proto::log::Log;
 use netanvil_proto::watch::{Phase, State};
 use netanvil_serve::{Access, ClientTls, Kind, Port, Service};
-use netanvil_test_servers::recording;
+use netanvil_test_servers::{json, recording};
 
 /// A leader that accepts tests but does not run them.
 fn start_server() -> (String, Arc<LeaderApiState>) {
@@ -136,19 +136,19 @@ fn http_request(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u1
 
 fn get(addr: &str, path: &str) -> (u16, serde_json::Value) {
     let (status, body) = http_request(addr, "GET", path, None);
-    let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let json: serde_json::Value = json::read(&body).unwrap_or_default();
     (status, json)
 }
 
 fn post(addr: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
     let (status, resp) = http_request(addr, "POST", path, Some(body));
-    let json: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
+    let json: serde_json::Value = json::read(&resp).unwrap_or_default();
     (status, json)
 }
 
 fn delete(addr: &str, path: &str) -> (u16, serde_json::Value) {
     let (status, body) = http_request(addr, "DELETE", path, None);
-    let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let json: serde_json::Value = json::read(&body).unwrap_or_default();
     (status, json)
 }
 
@@ -635,7 +635,7 @@ fn put_rate_on_non_running_test_returns_409() {
         &format!("/tests/{test_id}/rate"),
         Some(r#"{"rps": 500}"#),
     );
-    let resp: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
+    let resp: serde_json::Value = json::read(&resp).unwrap_or_default();
     assert_eq!(status, 409);
     assert_eq!(resp["ok"], false);
 }
@@ -694,7 +694,7 @@ fn put_signal_on_non_running_test_returns_409() {
         &format!("/tests/{test_id}/signal"),
         Some(r#"{"name": "load", "value": 42.0}"#),
     );
-    let resp: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
+    let resp: serde_json::Value = json::read(&resp).unwrap_or_default();
     assert_eq!(status, 409);
     assert_eq!(resp["ok"], false);
 }

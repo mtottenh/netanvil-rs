@@ -427,7 +427,8 @@ Each tick, and once for the whole test, the load is assessed:
   time out and answers look slow because of the worker. For the whole test, only
   what was also seen at other times is held against the server.
 - **Server**: errors (as part of the requests that did not fail inside the client,
-  since the server may never have got those), a high service time, drops at the
+  since the server may never have got those; if most did, at least 3 errors), a high
+  service time, drops at the
   in-flight limit, no answers for much longer than usual while requests pile up, or
   (for the whole test) more than 5% of the requests unfinished at the end.
   `server_signals` tells which. More client capacity does not help.

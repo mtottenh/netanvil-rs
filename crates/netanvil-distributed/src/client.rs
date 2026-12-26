@@ -423,7 +423,8 @@ fn meaning(error: &rustls::Error, until: SystemTime, now: SystemTime) -> Option<
             timestamp(until),
             Kind::Leader
         ),
-        // Agents only say so in these two cases.
+        // Agents only say so in these two cases, as no leader starts with a certificate that
+        // brings too many others along.
         AlertReceived(AlertDescription::CertificateUnknown) => {
             "it knows the CA of the certificate of this leader, but does not accept the \
              certificate: this CA has ended by the ca.crt there, or the crl.pem there does not \

@@ -117,6 +117,32 @@ impl fmt::Display for Report<'_> {
         )?;
         not_included(f)?;
 
+        let s = &r.saturation;
+        let many_waited = s.connection_wait_ratio > 0.01 && s.connection_wait_max_ns > 1_000_000;
+        if s.connection_wait_mean_ns > 1_000_000 || many_waited {
+            writeln!(f)?;
+            writeln!(f, "  Wait for a connection (part of the latency):")?;
+            writeln!(
+                f,
+                "    Per request:   {:>10} mean, {} max",
+                format_ns(s.connection_wait_mean_ns),
+                format_ns(s.connection_wait_max_ns)
+            )?;
+            writeln!(
+                f,
+                "    Mostly waiting:{:>10.1}% of requests",
+                s.connection_wait_ratio * 100.0
+            )?;
+            if let (Some(usual), Some(mean)) = (s.service_time_usual_ns, s.service_time_mean_ns) {
+                writeln!(
+                    f,
+                    "    Service time:  {:>10} usual, {} mean",
+                    format_ns(usual),
+                    format_ns(mean)
+                )?;
+            }
+        }
+
         let in_flight_drops = r.saturation.in_flight_drops;
         if in_flight_drops > 0 || r.abandoned_requests > 0 {
             writeln!(f)?;
@@ -304,14 +330,8 @@ impl fmt::Display for ProgressLine<'_> {
         }
 
         // Show saturation warning inline when detected
-        match u.saturation.assessment {
-            SaturationAssessment::ClientSaturated => write!(f, "  [CLIENT SATURATED]")?,
-            SaturationAssessment::ServerSaturated if u.saturation.only_in_flight_limit() => {
-                write!(f, "  [IN-FLIGHT LIMIT]")?
-            }
-            SaturationAssessment::ServerSaturated => write!(f, "  [SERVER SATURATED]")?,
-            SaturationAssessment::BothSaturated => write!(f, "  [CLIENT+SERVER SATURATED]")?,
-            SaturationAssessment::Healthy => {}
+        for label in short_labels(&u.saturation) {
+            write!(f, "  [{label}]")?;
         }
         // Even if the drops do not matter for the test as a whole.
         let worst = &u.saturation.worst_workers;
@@ -324,26 +344,46 @@ impl fmt::Display for ProgressLine<'_> {
     }
 }
 
+/// For the progress line: who is saturated, and whether requests wait.
+fn short_labels(s: &SaturationInfo) -> Vec<&'static str> {
+    let saturated = match s.assessment {
+        SaturationAssessment::ClientSaturated => Some("CLIENT SATURATED"),
+        SaturationAssessment::ServerSaturated if s.only_in_flight_limit() => {
+            Some("IN-FLIGHT LIMIT")
+        }
+        SaturationAssessment::ServerSaturated => Some("SERVER SATURATED"),
+        SaturationAssessment::BothSaturated => Some("CLIENT+SERVER SATURATED"),
+        SaturationAssessment::WaitedForConnections | SaturationAssessment::Healthy => None,
+    };
+    let waits = s
+        .has_too_few_connections()
+        .then_some("WAITS FOR CONNECTIONS");
+    saturated.into_iter().chain(waits).collect()
+}
+
 /// `None` if there is nothing to complain about.
 fn describe_assessment(s: &SaturationInfo) -> Option<String> {
-    let client = format!(
-        "CLIENT SATURATED — {}",
-        ClientSignal::describe_all(&s.client_signals, s.only_some_workers_behind)
-    );
-    let server = if s.only_in_flight_limit() {
-        "IN-FLIGHT LIMIT REACHED — requests were not sent because too many others \
-         were unanswered; if the server is just slow, raise --max-in-flight"
-            .to_string()
-    } else {
-        let signals: Vec<_> = s.server_signals.iter().map(describe_signal).collect();
-        format!("SERVER SATURATED — {}", signals.join(", "))
-    };
-    match s.assessment {
-        SaturationAssessment::Healthy => None,
-        SaturationAssessment::ClientSaturated => Some(client),
-        SaturationAssessment::ServerSaturated => Some(server),
-        SaturationAssessment::BothSaturated => Some(format!("{client}\n{:19}{server}", "")),
-    }
+    let client = s.assessment.is_client_saturated().then(|| {
+        let reasons = ClientSignal::describe_all(&s.client_signals, s.only_some_workers_behind);
+        format!("CLIENT SATURATED — {reasons}")
+    });
+    let server = s.assessment.is_server_saturated().then(|| {
+        if s.only_in_flight_limit() {
+            "IN-FLIGHT LIMIT REACHED — requests were not sent because too many others \
+             were unanswered; if the server is just slow, raise --max-in-flight"
+                .to_string()
+        } else {
+            let signals: Vec<_> = s.server_signals.iter().map(describe_signal).collect();
+            format!("SERVER SATURATED — {}", signals.join(", "))
+        }
+    });
+    // Says nothing about who is saturated.
+    let waits = s.has_too_few_connections().then(|| {
+        let reason = ClientSignal::TooFewConnections.describe();
+        format!("WAITS FOR CONNECTIONS — {reason}")
+    });
+    let lines: Vec<_> = [client, server, waits].into_iter().flatten().collect();
+    (!lines.is_empty()).then(|| lines.join(&format!("\n{:19}", "")))
 }
 
 fn describe_signal(signal: &ServerSignal) -> &'static str {
@@ -375,5 +415,61 @@ fn format_duration_short(d: Duration) -> String {
         format!("{}m{:02}s", secs / 60, secs % 60)
     } else {
         format!("{secs}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Saturated" always comes with its own reason, never with that of the waits.
+    #[test]
+    fn waits_for_connections_have_a_line_of_their_own() {
+        let info = |client: &[ClientSignal], server: &[ServerSignal]| SaturationInfo {
+            assessment: SaturationAssessment::from_signals(client, server),
+            client_signals: client.into(),
+            server_signals: server.into(),
+            ..Default::default()
+        };
+        let (waits, late) = (ClientSignal::TooFewConnections, ClientSignal::LateStarts);
+        let errors = [ServerSignal::Errors];
+        let waited = (
+            "WAITS FOR CONNECTIONS",
+            "WAITS FOR CONNECTIONS — there were too few",
+        );
+        let client = (
+            "CLIENT SATURATED",
+            "CLIENT SATURATED — add more cores or nodes",
+        );
+        let server = ("SERVER SATURATED", "SERVER SATURATED — it fails requests");
+        let both = "CLIENT+SERVER SATURATED";
+        for (info, labels, lines) in [
+            (info(&[], &[]), vec![], vec![]),
+            (info(&[waits], &[]), vec![waited.0], vec![waited.1]),
+            (info(&[late], &[]), vec![client.0], vec![client.1]),
+            (
+                info(&[late, waits], &[]),
+                vec![client.0, waited.0],
+                vec![client.1, waited.1],
+            ),
+            (
+                info(&[waits], &errors),
+                vec![server.0, waited.0],
+                vec![server.1, waited.1],
+            ),
+            (
+                info(&[late, waits], &errors),
+                vec![both, waited.0],
+                vec![client.1, server.1, waited.1],
+            ),
+        ] {
+            assert_eq!(short_labels(&info), labels);
+            let text = describe_assessment(&info).unwrap_or_default();
+            let found: Vec<_> = text.lines().map(str::trim).collect();
+            assert_eq!(found.len(), lines.len(), "{text}");
+            for (found, start) in found.iter().zip(lines) {
+                assert!(found.starts_with(start), "{text}");
+            }
+        }
     }
 }

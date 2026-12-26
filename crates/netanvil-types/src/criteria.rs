@@ -446,8 +446,13 @@ impl std::fmt::Display for Judgement {
             (None, None) => f.write_str("no value"),
         }?;
         match self.unanswered {
-            Some(n) => write!(f, ", with {n} unanswered requests counted as slower"),
-            None => Ok(()),
+            Some(n) => write!(f, ", with {n} unanswered requests counted as slower")?,
+            None => return Ok(()),
+        }
+        // Nobody knows how long the service would have taken.
+        match self.criterion.metric {
+            ResultMetric::ServiceTime(_) => f.write_str(", even if they waited for a connection"),
+            _ => Ok(()),
         }
     }
 }
@@ -676,6 +681,12 @@ mod tests {
         assert_eq!(
             verdict.criteria[1].to_string(),
             "latency-p95 < 95: 100, with 50 unanswered requests counted as slower"
+        );
+        let verdict = judge(&["service-time-p95 < 95"], lost(50, 0, 0), 0);
+        let text = verdict.criteria[1].to_string();
+        assert!(
+            text.ends_with("counted as slower, even if they waited for a connection"),
+            "{text}"
         );
     }
 

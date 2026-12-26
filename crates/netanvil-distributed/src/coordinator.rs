@@ -29,8 +29,8 @@ use netanvil_types::counts::merge_header_counts;
 use netanvil_types::text::printable;
 use netanvil_types::{
     ControllerView, HeaderCounts, HoldCommand, MetricsSummary, NetAnvilError, NodeId, NodeState,
-    PacketCounterDeltas, Placement, RateConfig, RateController, Result, SaturationAssessment,
-    SaturationInfo, SignalStore, TestConfig, MIN_RPS,
+    PacketCounterDeltas, Placement, RateConfig, RateController, Result, SaturationInfo,
+    SignalStore, TestConfig,
 };
 
 use tokio::time::Instant;
@@ -41,7 +41,8 @@ use crate::agents::{
 };
 use crate::allocation::{allocate, divide, Capacity};
 use crate::client::{brief, AgentCertificate, NodeClient, NodeError};
-use crate::node_window::NodeWindows;
+use crate::node_window::{NodeWindow, NodeWindows};
+use crate::pace::Pace;
 
 /// Length of the agents' measurement windows.
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -61,8 +62,6 @@ pub const STOP_NOW_TIMEOUT: Duration = Duration::from_secs(4);
 const STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 /// Added to the time that an agent needs to finish.
 pub const FINISH_MARGIN: Duration = Duration::from_secs(5);
-/// How fast the limit of an agent that was saturated is raised, per window.
-const LIMIT_GROWTH: f64 = 1.1;
 /// Bytes of an agent's warnings that are kept. It has a few sentences at most,
 /// unless somebody has taken it over and wants to fill the leader's memory and log.
 const MAX_WARNINGS: usize = 16 * 1024;
@@ -209,9 +208,8 @@ struct Node {
     result: Option<NodeResult>,
     stop_confirmed: bool,
     stop_now_confirmed: bool,
-    rps: f64,
-    /// See [`Capacity::limit`].
-    limit: Option<f64>,
+    /// The rate that it was told, and what it can do.
+    pace: Pace,
     /// Requests that it may send in total, if they are limited.
     allowed: u64,
 }
@@ -610,8 +608,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 result: None,
                 stop_confirmed: false,
                 stop_now_confirmed: false,
-                rps: 0.0,
-                limit: None,
+                pace: Pace::default(),
                 allowed: 0,
             });
         }
@@ -1077,7 +1074,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             if !summary.external_signals.is_empty() {
                 tracing::info!(signals = ?summary.external_signals, "external signals for rate controller");
             }
-            self.update_limits();
+            self.judge_paces();
             self.control.update(Some(&summary));
             self.latest_window = summary;
         } else {
@@ -1118,20 +1115,16 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
     }
 
     /// Learn what saturated agents are capable of.
-    fn update_limits(&mut self) {
+    fn judge_paces(&mut self) {
         for node in self.nodes.iter_mut().filter(|n| n.is_running()) {
             let (Some(report), Some(window)) = (&node.report, self.windows.of(&node.id)) else {
                 continue;
             };
-            node.limit = match report.saturation.assessment {
-                SaturationAssessment::ClientSaturated | SaturationAssessment::BothSaturated => {
-                    // Never so low that it could not show an improvement.
-                    let achieved = window.request_rate.max(node.rps / 10.0).max(MIN_RPS);
-                    Some(node.limit.unwrap_or(f64::MAX).min(achieved))
-                }
-                // Until it does not matter any more or the agent falls behind.
-                _ => node.limit.map(|limit| limit * LIMIT_GROWTH),
-            };
+            let is_saturated = is_overloaded(&report.saturation);
+            let NodeWindow {
+                seq, secs, started, ..
+            } = *window;
+            node.pace.judge(seq, started, secs, is_saturated);
         }
     }
 
@@ -1142,15 +1135,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             let node = &self.nodes[i];
             capacities.push(Capacity {
                 workers: node.workers,
-                limit: node.limit,
+                limit: node.pace.limit(),
             });
         }
         for (&i, rps) in among.iter().zip(allocate(self.control.rate(), &capacities)) {
-            let node = &mut self.nodes[i];
-            node.rps = rps;
-            if node.limit.is_some_and(|limit| limit > rps) {
-                node.limit = None;
-            }
+            self.nodes[i].pace.tell(rps);
         }
     }
 
@@ -1180,7 +1169,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         let mut wanted = Vec::with_capacity(among.len());
         for &i in among {
             let node = &self.nodes[i];
-            let needed = node.used() + (node.rps * ahead.as_secs_f64()).ceil() as u64;
+            let needed = node.used() + (node.pace.rps() * ahead.as_secs_f64()).ceil() as u64;
             wanted.push(needed.saturating_sub(node.allowed));
         }
         for (&i, more) in among.iter().zip(divide(available, &wanted)) {
@@ -1366,7 +1355,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 },
                 error: node.error.clone(),
                 warnings: node.warnings.clone(),
-                target_rps: node.rps,
+                target_rps: node.pace.rps(),
                 result: match (&node.result, &node.report) {
                     (Some(result), _) => result.clone(),
                     (None, Some(report)) => last_known_result(report, warmup),
@@ -1470,7 +1459,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         RateRequest {
             test: self.test.clone(),
             seq,
-            rps: node.rps,
+            rps: node.pace.rps(),
             max_requests: self.limits.requests.map(|_| node.allowed),
             heard_ms: node.reported_at_ms,
         }
@@ -1625,7 +1614,11 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     active: node.is_running(),
                     counts: node.counts(),
                     current_rps: latest.map_or(0.0, |w| w.request_rate),
-                    target_rps: if node.is_running() { node.rps } else { 0.0 },
+                    target_rps: if node.is_running() {
+                        node.pace.rps()
+                    } else {
+                        0.0
+                    },
                     latency_p99_ns: latest.and_then(|w| {
                         netanvil_metrics::histogram::quantile_ns(&w.histograms.response_time, 0.99)
                     }),
@@ -1691,6 +1684,16 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             }
         }
     }
+}
+
+/// Whether an agent shows signs that it cannot send as much as it should, so that
+/// others can do better.
+///
+/// A lack of connections alone is none, even if requests are given up. The others
+/// have as many per worker and would not do better, and the result should not depend
+/// on how far each agent is from the target.
+fn is_overloaded(saturation: &SaturationInfo) -> bool {
+    saturation.assessment.is_client_saturated()
 }
 
 /// How long all agents together can be busy with a test, and a bit more: until then, nobody

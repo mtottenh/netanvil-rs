@@ -4,11 +4,16 @@
 mod common;
 
 use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
 use common::*;
-use netanvil_http::{HttpConfig, HttpExecutor, HttpExecutorFactory};
+use netanvil_http::{build_tls_config, HttpConfig, HttpExecutor, HttpExecutorFactory};
 use netanvil_types::{ExecutionError, ExecutionResult, HttpVersion, TlsClientConfig};
+use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+use rustls::crypto::SupportedKxGroup;
+use rustls::server::Acceptor;
+use rustls::{ClientConnection, HandshakeKind, NamedGroup};
 
 fn config(tls: TlsClientConfig, http_version: HttpVersion) -> HttpConfig {
     HttpConfig {
@@ -193,5 +198,110 @@ fn sessions_are_resumed_unless_disabled() {
         };
         let again = !disable_session_resumption;
         assert_eq!(resumed, [false, again, again]);
+    }
+}
+
+/// What a client offered for the key exchange, and what was agreed on.
+#[derive(Debug)]
+struct KeyExchange {
+    offered: Vec<NamedGroup>,
+    group: NamedGroup,
+    /// Retried if the server had to ask for another key.
+    kind: HandshakeKind,
+}
+
+/// Make one handshake, set up as for a target, with a server that knows only
+/// `groups`.
+fn key_exchange(
+    groups: &[&'static dyn SupportedKxGroup],
+    version: &'static rustls::SupportedProtocolVersion,
+    cipher_list: Option<&str>,
+) -> KeyExchange {
+    let certs = Certs::new();
+    #[allow(deprecated, reason = "no post-quantum key exchange is needed here")]
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = groups.to_vec();
+    let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[version])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(certs.server(&[]).cert_resolver);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut acceptor = Acceptor::default();
+        let accepted = loop {
+            acceptor.read_tls(&mut stream).unwrap();
+            if let Some(accepted) = acceptor.accept().map_err(|(e, _)| e).unwrap() {
+                break accepted;
+            }
+        };
+        let offered = accepted.client_hello().named_groups().unwrap().to_vec();
+        let mut connection = accepted
+            .into_connection(Arc::new(server))
+            .map_err(|(e, _)| e)
+            .unwrap();
+        while connection.is_handshaking() {
+            connection.complete_io(&mut stream).unwrap();
+        }
+        // Until the client has read everything and hangs up.
+        let _ = stream.read(&mut [0; 1]);
+        offered
+    });
+
+    let tls = TlsClientConfig {
+        cipher_list: cipher_list.map(String::from),
+        ..certs.client()
+    };
+    let client = build_tls_config(&tls, HttpVersion::Http1).unwrap();
+    let name = "localhost".try_into().unwrap();
+    let mut connection = ClientConnection::new(Arc::new(client), name).unwrap();
+    let mut stream = TcpStream::connect(address).unwrap();
+    while connection.is_handshaking() {
+        connection.complete_io(&mut stream).unwrap();
+    }
+    let group = connection.negotiated_key_exchange_group().unwrap().name();
+    let kind = connection.handshake_kind().unwrap();
+    drop(stream);
+    KeyExchange {
+        offered: server.join().unwrap(),
+        group,
+        kind,
+    }
+}
+
+#[test]
+fn targets_are_offered_x25519_first_for_the_key_exchange() {
+    use HandshakeKind::{Full, FullWithHelloRetryRequest as Retried};
+    use NamedGroup::{secp256r1, secp384r1, X25519 as X};
+    // Both versions of TLS, and with a cipher list, which is set up apart.
+    let (tls13, tls12) = (&rustls::version::TLS13, &rustls::version::TLS12);
+    for (version, cipher_list) in [
+        (tls13, None),
+        (tls13, Some("TLS_AES_128_GCM_SHA256")),
+        (tls12, None),
+        (tls12, Some("ECDHE-ECDSA-AES128-GCM-SHA256")),
+    ] {
+        // Only TLS 1.3 has a key in the first message, so only there can a
+        // server have to ask for another.
+        let other_key = if version.version == rustls::ProtocolVersion::TLSv1_3 {
+            Retried
+        } else {
+            Full
+        };
+        for (server, group, kind) in [
+            // A server built on rustls takes P-384 whenever it is offered.
+            (&[SECP384R1, SECP256R1, X25519][..], secp384r1, other_key),
+            // This one has no preference of its own between the two.
+            (&[SECP256R1, X25519][..], X, Full),
+            (&[SECP256R1][..], secp256r1, other_key),
+            (&[SECP384R1][..], secp384r1, other_key),
+        ] {
+            let found = key_exchange(server, version, cipher_list);
+            let case = format!("{:?} {cipher_list:?} {server:?}", version.version);
+            assert_eq!(found.offered, [X, secp256r1, secp384r1], "{case}");
+            assert_eq!((found.group, found.kind), (group, kind), "{case}");
+        }
     }
 }

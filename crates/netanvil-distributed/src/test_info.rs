@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// Unique identifier for a test run.
 ///
 /// Format: `t-YYYYMMDD-HHMMSS-XXXXXXXX` where the end is 8 random hex
-/// characters.
+/// characters. Releases up to 0.1.36 had 4 of them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TestId(pub String);
 
@@ -26,6 +26,18 @@ impl TestId {
         let now = now.replace(['-', ':', 'Z'], "").replace('T', "-");
         let random = netanvil_proto::cluster::random_id();
         Self(format!("t-{now}-{}", &random[..8]))
+    }
+
+    /// Whether a leader could have made this one.
+    pub(crate) fn has_the_form(id: &str) -> bool {
+        let parts: Vec<_> = id.split('-').collect();
+        let ["t", day, time, random] = parts[..] else {
+            return false;
+        };
+        let is_random = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        matches!((day.len(), time.len(), random.len()), (8, 6, 4 | 8))
+            && [day, time].concat().bytes().all(|b| b.is_ascii_digit())
+            && random.bytes().all(is_random)
     }
 }
 
@@ -218,5 +230,29 @@ mod tests {
             ("t-00000000-000000-", 26),
             "{id}"
         );
+        assert!(TestId::has_the_form(&id));
+    }
+
+    #[test]
+    fn not_everything_with_a_t_is_an_id() {
+        for (id, expected) in [
+            ("t-20261226-104146-d4173887", true),
+            ("t-20261130-093000-9f3c", true),
+            ("T-20261226-104146-d4173887", false),
+            ("t-20261226-104146-D4173887", false),
+            ("t-20261226-104146-d417388", false),
+            ("t-20261226-104146-d41738870", false),
+            ("t-20261226-104146-d417388g", false),
+            ("t-20261226-10414a-d4173887", false),
+            ("t-2026122-1041460-d4173887", false),
+            ("t-20261226-104146", false),
+            ("t-20261226-104146-d4173887-1", false),
+            ("x-20261226-104146-d4173887", false),
+            ("t-1", false),
+            ("t-shirts", false),
+            ("", false),
+        ] {
+            assert_eq!(TestId::has_the_form(id), expected, "{id:?}");
+        }
     }
 }

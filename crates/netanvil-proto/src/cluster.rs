@@ -455,6 +455,7 @@ fn check_saturation(s: &SaturationInfo) -> Result<(), String> {
     let values = [
         s.backpressure_ratio,
         s.delayed_request_ratio,
+        s.connection_wait_ratio,
         s.rate_achievement,
         s.spin_ratio,
     ];

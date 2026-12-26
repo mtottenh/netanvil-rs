@@ -230,6 +230,7 @@ mod tests {
             first_errors: Default::default(),
             backpressure_drops: 70,
             saturation: SaturationInfo {
+                connection_wait_mean_ns: 1_500_000,
                 workers_behind: Some(2),
                 in_flight_count: 6,
                 in_flight_capacity: 8,

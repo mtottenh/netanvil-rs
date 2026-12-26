@@ -1,14 +1,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::prelude::{Engine, BASE64_STANDARD as BASE64};
 use hdrhistogram::Histogram;
 use netanvil_types::config::ResponseSignalConfig;
 use netanvil_types::{
-    Counts, ExecutionResult, FailureKind, FirstErrors, GenerateError, HeaderCounts,
-    MetricsCollector, MetricsSnapshot, NoopPacketSource, Outcome, PacketCounterSource,
-    SignalValues,
+    ConnectionWaits, Counts, ExecutionResult, FailureKind, FirstErrors, GenerateError,
+    HeaderCounts, MetricsCollector, MetricsSnapshot, NoopPacketSource, Outcome,
+    PacketCounterSource, SignalValues, TimingBreakdown,
 };
 
 use crate::histogram::{new_latency_histogram, new_size_histogram, MAX_LATENCY_NS};
@@ -73,6 +73,7 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
     total_delay_sum_ns: Cell<u64>,
     total_delay_max_ns: Cell<u64>,
     total_delay_count_over_1ms: Cell<u64>,
+    connection_waits: Cell<ConnectionWaits>,
     /// Response header names to track value distributions for.
     tracked_headers: Vec<String>,
     header_counts: RefCell<HeaderCounts>,
@@ -147,6 +148,7 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
             total_delay_sum_ns: Cell::new(0),
             total_delay_max_ns: Cell::new(0),
             total_delay_count_over_1ms: Cell::new(0),
+            connection_waits: Cell::default(),
             known_header_values: RefCell::new(vec![HashSet::new(); tracked_headers.len()]),
             tracked_headers,
             header_counts: RefCell::default(),
@@ -232,12 +234,21 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
         self.counts.set(counts);
     }
 
+    /// Returns the wait in nanoseconds.
+    fn record_connection_wait(&self, timing: &TimingBreakdown) -> u64 {
+        let wait_ns = saturating_ns(timing.connection_wait);
+        let mut waits = self.connection_waits.get();
+        waits.add(wait_ns, saturating_ns(timing.service_time()));
+        self.connection_waits.set(waits);
+        wait_ns
+    }
+
     /// One sample in each histogram. The response time starts at the intended
     /// send time, so a request that had to wait in the client counts with that
-    /// wait, exactly once.
+    /// wait, exactly once. The service time contains none of its waits.
     fn record_latency(&self, result: &ExecutionResult, total_delay_ns: u64) {
-        let service_ns = result.timing.total.as_nanos().min(u64::MAX as u128) as u64;
-        let response_ns = total_delay_ns.saturating_add(service_ns);
+        let service_ns = saturating_ns(result.timing.service_time());
+        let response_ns = total_delay_ns.saturating_add(saturating_ns(result.timing.total));
         if response_ns > MAX_LATENCY_NS {
             self.latency_overflow_count
                 .set(self.latency_overflow_count.get() + 1);
@@ -312,6 +323,10 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
     }
 }
 
+fn saturating_ns(time: Duration) -> u64 {
+    time.as_nanos().try_into().unwrap_or(u64::MAX)
+}
+
 fn truncate(value: &str, max: usize) -> &str {
     if value.len() <= max {
         return value;
@@ -337,9 +352,11 @@ fn md5_matches(headers: &[(String, String)], body: &[u8]) -> bool {
 impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
     fn record(&self, result: &ExecutionResult) {
         let total_delay_ns = self.record_scheduling_delay(result);
+        let connection_wait_ns = self.record_connection_wait(&result.timing);
         let outcome = result.outcome(self.error_threshold);
         self.update_counts(|counts| {
             counts.add_outcome(outcome);
+            counts.connection_wait_ns += connection_wait_ns;
             // Traffic counts whatever came of the request, e.g. the part of a
             // response that arrived before a timeout.
             counts.bytes_sent += result.bytes_sent;
@@ -450,6 +467,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             total_delay_sum_ns: self.total_delay_sum_ns.get(),
             total_delay_max_ns: self.total_delay_max_ns.get(),
             total_delay_count_over_1ms: self.total_delay_count_over_1ms.get(),
+            connection_waits: self.connection_waits.take(),
             last_start: None,
             header_counts: self.header_counts.take(),
             response_size_histogram: window.size,
@@ -792,6 +810,50 @@ mod tests {
         assert_eq!(truncate("abc", 3), "abc");
         assert_eq!(truncate("abcd", 3), "abc");
         assert_eq!(truncate("ab\u{e9}", 3), "ab");
+    }
+
+    #[test]
+    fn the_wait_for_a_connection_is_latency_but_not_service_time() {
+        let ms = Duration::from_millis;
+        let collector = HdrMetricsCollector::new(0, vec![], false);
+        let record = |wait, total, error| {
+            let mut result = delayed(ms(50), ms(total));
+            result.timing.connection_wait = ms(wait);
+            result.error = error;
+            collector.record(&result);
+        };
+        record(900, 1000, None);
+        record(0, 100, None);
+        // Given up after it had only waited.
+        let gave_up = ClientError::PoolExhausted { limit: 1 };
+        record(2000, 2000, Some(gave_up.into()));
+
+        let snapshot = collector.snapshot();
+        let max_ms = |h: &Histogram<u64>| (h.max() as f64 / 1e6).round() as i64;
+        assert!((1050..=1060).contains(&max_ms(&snapshot.latency_histogram)));
+        assert!((100..=101).contains(&max_ms(&snapshot.service_time_histogram)));
+        assert_eq!(snapshot.service_time_histogram.len(), 2);
+        assert_eq!(snapshot.counts.connection_wait_ns, 2_900_000_000);
+        let expected = ConnectionWaits {
+            max_ns: 2_000_000_000,
+            longer_than_service: 2,
+            service_sum_ns: 200_000_000,
+        };
+        assert_eq!(snapshot.connection_waits, expected);
+
+        // The next window starts from zero, and windows can be merged.
+        record(5, 6, None);
+        let next = collector.snapshot();
+        assert_eq!(next.connection_waits.max_ns, 5_000_000);
+        let mut total = crate::AggregateMetrics::new();
+        total.merge(&next);
+        total.merge(&snapshot);
+        let waits = total.connection_waits();
+        assert_eq!(
+            (waits.max_ns, waits.longer_than_service),
+            (2_000_000_000, 3)
+        );
+        assert_eq!(waits.service_sum_ns, 201_000_000);
     }
 
     #[test]

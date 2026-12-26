@@ -861,6 +861,44 @@ mod tests {
         assert_eq!(pool.open(), 0);
     }
 
+    /// Everything that is there already is looked at before a request times out, but it
+    /// must not begin something new then. Nobody would wait for the reply.
+    #[compio::test]
+    async fn a_request_whose_time_is_over_does_not_take_a_connection() {
+        const TIMEOUT: Duration = Duration::from_millis(5);
+        let (pool, shared) = pool(1);
+        let mut used = open(&pool, "a", Conn::new(1, &shared));
+        let now = std::time::Instant::now();
+        let context = netanvil_types::RequestContext {
+            request_id: 1,
+            intended_time: now,
+            sent_time: now,
+            actual_time: now,
+            dispatch_time: now,
+            core_id: 0,
+            is_sampled: false,
+            session_id: None,
+        };
+        let attempt = Attempt::start();
+        let is_sent = Cell::new(false);
+        let mut request = pin!(attempt.run(&context, TIMEOUT, async {
+            let _checkout = pool.acquire_for(&"a", &attempt).await?;
+            is_sent.set(true);
+            std::future::pending().await
+        }));
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        std::thread::sleep(2 * TIMEOUT);
+        used.conn().id = 7;
+        used.release();
+        let result = request.await;
+        assert!(!is_sent.get());
+        let error = result.error.unwrap().to_string();
+        assert!(error.contains("pool exhausted"), "{error}");
+        assert!(result.timing.connection_wait >= TIMEOUT);
+        // The next one can use it.
+        assert!(matches!(self::now(&pool, "a"), Checkout::Reused(_)));
+    }
+
     #[test]
     fn stale_idle_connection_is_replaced() {
         let (pool, shared) = pool(1);

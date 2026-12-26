@@ -628,6 +628,7 @@ pub(crate) mod tests {
                 unanswered: 5,
                 in_flight_drops: 11,
                 generator_errors: 2,
+                connection_wait_ns: 97 * 1_500_000,
                 fast_open: FastOpenCounts {
                     accepted: 3,
                     lost: 1,

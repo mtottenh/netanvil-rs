@@ -274,7 +274,7 @@ impl fmt::Display for ProgressLine<'_> {
             }
             SaturationAssessment::ServerSaturated => write!(f, "  [SERVER SATURATED]")?,
             SaturationAssessment::BothSaturated => write!(f, "  [CLIENT+SERVER SATURATED]")?,
-            SaturationAssessment::Healthy => {}
+            SaturationAssessment::WaitedForConnections | SaturationAssessment::Healthy => {}
         }
         // Even if the drops do not matter for the test as a whole.
         let worst = &u.saturation.worst_workers;
@@ -306,7 +306,7 @@ fn describe_assessment(s: &SaturationSection) -> Option<String> {
         format!("SERVER SATURATED — {}", signals.join(", "))
     };
     match s.assessment? {
-        SaturationAssessment::Healthy => None,
+        SaturationAssessment::WaitedForConnections | SaturationAssessment::Healthy => None,
         SaturationAssessment::ClientSaturated => Some(client),
         SaturationAssessment::ServerSaturated => Some(server),
         SaturationAssessment::BothSaturated => Some(format!("{client}\n{:19}{server}", "")),

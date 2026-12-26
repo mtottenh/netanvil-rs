@@ -18,8 +18,9 @@ pub struct MetricsSnapshot {
     /// Includes all client-side delay, so it is free of coordinated omission.
     /// One sample per successful request; failures are only counted.
     pub latency_histogram: Histogram<u64>,
-    /// Service times in nanoseconds: from the start of execution to completion.
-    /// Same requests as `latency_histogram`, without the client-side delay.
+    /// Service times in nanoseconds: from the start of execution to completion,
+    /// without the wait for a connection. Same requests as `latency_histogram`,
+    /// without what they waited inside the client.
     pub service_time_histogram: Histogram<u64>,
     /// Response times beyond the histogram range. They are recorded as the
     /// largest trackable value, so percentiles that reach it are lower bounds.
@@ -45,6 +46,9 @@ pub struct MetricsSnapshot {
     pub total_delay_max_ns: u64,
     /// Number of requests with total scheduling delay > 1ms.
     pub total_delay_count_over_1ms: u64,
+    /// How long requests waited for a connection, apart from the sum, which is
+    /// one of the `counts`.
+    pub connection_waits: ConnectionWaits,
     /// How long before they were due the requests were handed to the worker.
     pub handout_lead_sum_ns: u64,
     /// How long the worker polled while it waited for a due time.
@@ -115,6 +119,33 @@ impl MetricsSnapshot {
                 histogram.reset();
             }
         }
+    }
+}
+
+/// The waits for a connection compared to what the target took. Contains all
+/// requests, also those that failed or were given up while they waited.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnectionWaits {
+    pub max_ns: u64,
+    /// Requests that waited for longer than the target then took.
+    pub longer_than_service: u64,
+    /// What the target took for all requests together.
+    pub service_sum_ns: u64,
+}
+
+impl ConnectionWaits {
+    pub fn add(&mut self, wait_ns: u64, service_ns: u64) {
+        self.merge(&Self {
+            max_ns: wait_ns,
+            longer_than_service: u64::from(wait_ns > service_ns),
+            service_sum_ns: service_ns,
+        });
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.max_ns = self.max_ns.max(other.max_ns);
+        self.longer_than_service += other.longer_than_service;
+        self.service_sum_ns = self.service_sum_ns.saturating_add(other.service_sum_ns);
     }
 }
 
@@ -354,6 +385,26 @@ pub struct SaturationInfo {
     pub scheduling_delay_max_ns: u64,
     /// Fraction of requests with total scheduling delay > 1ms.
     pub delayed_request_ratio: f64,
+    /// Mean time in nanoseconds that requests waited because all connections or
+    /// sockets were in use. Part of the latency, but not of the service time.
+    /// Includes requests that were given up while they waited.
+    #[serde(default)]
+    pub connection_wait_mean_ns: u64,
+    /// Longest wait for a connection in nanoseconds.
+    #[serde(default)]
+    pub connection_wait_max_ns: u64,
+    /// Fraction of requests (0.0-1.0) that waited for a connection for longer
+    /// than the server then took.
+    #[serde(default)]
+    pub connection_wait_ratio: f64,
+    /// How long the server usually takes for a successful request, in nanoseconds:
+    /// the lowest median service time of any 100 successive ones. If the mean is much
+    /// higher, it was slower at times, or takes very long for some requests.
+    #[serde(default)]
+    pub service_time_usual_ns: Option<u64>,
+    /// Mean service time in nanoseconds of the successful requests.
+    #[serde(default)]
+    pub service_time_mean_ns: Option<u64>,
     /// Mean time in nanoseconds that requests were handed to the worker before they
     /// were due. That is not a delay but the reserve of the timer thread. Normally
     /// close to a millisecond. `None` without requests.
@@ -396,7 +447,8 @@ pub struct SaturationInfo {
     /// Why the server counts as saturated. Empty if it does not.
     #[serde(default)]
     pub server_signals: Vec<ServerSignal>,
-    /// Why the client counts as saturated. Empty if it does not.
+    /// What was noticed about the client. It counts as saturated if there is more than
+    /// [`ClientSignal::TooFewConnections`].
     #[serde(default)]
     pub client_signals: Vec<ClientSignal>,
 }
@@ -448,6 +500,13 @@ impl SaturationInfo {
         WorkerDrops::describe_worst(&self.worst_workers, self.workers_behind.unwrap_or(0))
     }
 
+    /// Whether requests waited for connections, or gave up, and mattered. This is no
+    /// reason to call the client saturated, but may come along with others.
+    pub fn has_too_few_connections(&self) -> bool {
+        self.client_signals
+            .contains(&ClientSignal::TooFewConnections)
+    }
+
     /// Whether the in-flight limit is all that speaks against the server. It may
     /// then just be slow, and the limit too low for the rate.
     pub fn only_in_flight_limit(&self) -> bool {
@@ -455,7 +514,7 @@ impl SaturationInfo {
     }
 }
 
-/// An observation that the client does not keep up.
+/// An observation that the client does not keep up, or has too few connections.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ClientSignal {
@@ -471,7 +530,12 @@ pub enum ClientSignal {
     /// the target.
     Errors,
     /// More than 5% of the requests got no connection or socket, or lost it to
-    /// another request, because too many others were waiting for an answer.
+    /// another request, because too many others were waiting for an answer. Or
+    /// at least 10% waited for one for longer than the server then took, and so
+    /// did all requests together, by more than a millisecond on average.
+    ///
+    /// This does not say whose fault it was. More connections would have ended the
+    /// waits, but so would a faster server.
     TooFewConnections,
     /// A worker did not report for a while. Most likely a plugin call did not
     /// return.
@@ -487,6 +551,11 @@ impl ClientSignal {
         )
     }
 
+    /// Whether this blames nobody.
+    fn is_wait(self) -> bool {
+        self == Self::TooFewConnections
+    }
+
     pub fn describe(self) -> &'static str {
         match self {
             Self::TooFewRequests => "too few requests were dispatched",
@@ -494,8 +563,11 @@ impl ClientSignal {
             Self::LateStarts => "requests started late",
             Self::Errors => "requests failed inside the client",
             Self::TooFewConnections => {
-                "too few connections for the number of unanswered requests: the server is slow or \
-                 does not answer, or the limit is too low for the rate"
+                "there were too few connections for so many unanswered requests. This does not \
+                 tell whether the server is at fault: more connections (--max-connections, for \
+                 UDP --udp-max-sockets) or a faster server would have ended the waits. If the \
+                 mean service time is much higher than the usual one, look for pauses and slow \
+                 requests of the server first, as more connections only hide them"
             }
             Self::UnresponsiveWorker => {
                 "a worker did not respond for a while, probably because a plugin call took too long"
@@ -506,11 +578,14 @@ impl ClientSignal {
     /// Say why the client is saturated, and what helps if that is known. More CPUs
     /// do not help [if only some workers are
     /// behind](SaturationInfo::only_some_workers_behind).
+    ///
+    /// Too few connections are not among the reasons, as they do not saturate the
+    /// client. Tell them apart from these, with [`describe`](Self::describe).
     pub fn describe_all(signals: &[Self], only_some_workers: bool) -> String {
         // Lateness and drops follow from the other reasons.
         let other: Vec<_> = signals
             .iter()
-            .filter(|signal| !signal.is_lack_of_capacity())
+            .filter(|signal| !signal.is_lack_of_capacity() && !signal.is_wait())
             .map(|signal| signal.describe())
             .collect();
         match other.is_empty() {
@@ -527,8 +602,8 @@ impl ClientSignal {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ServerSignal {
-    /// More than 5% of the requests failed, not counting those that failed
-    /// inside the client.
+    /// More than 5% of the requests failed, leaving out those that failed inside the
+    /// client.
     Errors,
     /// The p99 service time exceeds 5 seconds.
     SlowResponses,
@@ -552,15 +627,106 @@ pub enum SaturationAssessment {
     Healthy,
     /// Client can't generate fast enough, see [`ClientSignal`].
     ClientSaturated,
-    /// Server can't handle the load — latency/errors rising.
+    /// Server can't handle the load — latency/errors rising. If requests also waited
+    /// for connections, the client signals say so.
     ServerSaturated,
     /// Both client and server are struggling.
     BothSaturated,
+    /// Requests waited for connections, and that is all that was noticed. It can be
+    /// the fault of either side, see [`ClientSignal::TooFewConnections`].
+    WaitedForConnections,
+}
+
+impl SaturationAssessment {
+    /// The assessment if these are at fault, and if requests had to wait for
+    /// connections. The waits only count if nobody is, as they blame nobody.
+    fn of(client: bool, server: bool, waits: bool) -> Self {
+        match (client, server) {
+            (true, true) => Self::BothSaturated,
+            (true, false) => Self::ClientSaturated,
+            (false, true) => Self::ServerSaturated,
+            (false, false) if waits => Self::WaitedForConnections,
+            (false, false) => Self::Healthy,
+        }
+    }
+
+    /// The conclusion from what was noticed.
+    pub fn from_signals(client: &[ClientSignal], server: &[ServerSignal]) -> Self {
+        Self::of(
+            !client.iter().all(|signal| signal.is_wait()),
+            !server.is_empty(),
+            client.iter().any(|signal| signal.is_wait()),
+        )
+    }
+
+    /// Whether the client is at fault, alone or not.
+    pub fn is_client_saturated(self) -> bool {
+        matches!(self, Self::ClientSaturated | Self::BothSaturated)
+    }
+
+    /// Whether the server is at fault, alone or not.
+    pub fn is_server_saturated(self) -> bool {
+        matches!(self, Self::ServerSaturated | Self::BothSaturated)
+    }
+
+    /// The assessment of two nodes together.
+    pub fn combined_with(self, other: Self) -> Self {
+        Self::of(
+            self.is_client_saturated() || other.is_client_saturated(),
+            self.is_server_saturated() || other.is_server_saturated(),
+            [self, other].contains(&Self::WaitedForConnections),
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_for_connections_blame_nobody() {
+        use ClientSignal::{LateStarts, TooFewConnections};
+        use SaturationAssessment::*;
+        let of = SaturationAssessment::from_signals;
+        let server = [ServerSignal::Errors];
+        assert_eq!(of(&[], &[]), Healthy);
+        assert_eq!(of(&[TooFewConnections], &[]), WaitedForConnections);
+        assert_eq!(of(&[TooFewConnections], &server), ServerSaturated);
+        assert_eq!(of(&[TooFewConnections, LateStarts], &[]), ClientSaturated);
+        assert_eq!(of(&[LateStarts], &server), BothSaturated);
+    }
+
+    /// Otherwise, "saturated" would come with a text that says that this is not known,
+    /// and without what helps.
+    #[test]
+    fn waits_for_connections_are_no_reason_of_a_saturated_client() {
+        use ClientSignal::*;
+        let describe = |signals: &[ClientSignal]| ClientSignal::describe_all(signals, false);
+        let more_cores = "add more cores or nodes";
+        assert_eq!(describe(&[LateStarts]), more_cores);
+        assert_eq!(describe(&[LateStarts, TooFewConnections]), more_cores);
+        let errors = "requests failed inside the client";
+        assert_eq!(describe(&[LateStarts, Errors, TooFewConnections]), errors);
+        let some = ClientSignal::describe_all(&[Backpressure, TooFewConnections], true);
+        assert!(some.starts_with("only some workers"), "{some}");
+    }
+
+    #[test]
+    fn nodes_together_have_the_faults_of_all() {
+        use SaturationAssessment::*;
+        for (a, b, both) in [
+            (Healthy, Healthy, Healthy),
+            (Healthy, WaitedForConnections, WaitedForConnections),
+            (Healthy, ClientSaturated, ClientSaturated),
+            (Healthy, BothSaturated, BothSaturated),
+            (WaitedForConnections, ClientSaturated, ClientSaturated),
+            (WaitedForConnections, ServerSaturated, ServerSaturated),
+            (ServerSaturated, ClientSaturated, BothSaturated),
+        ] {
+            assert_eq!(a.combined_with(b), both, "{a:?} {b:?}");
+            assert_eq!(b.combined_with(a), both, "{b:?} {a:?}");
+        }
+    }
 
     #[test]
     fn packet_loss_is_a_range_if_requests_were_given_up() {

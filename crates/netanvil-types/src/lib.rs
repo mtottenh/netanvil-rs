@@ -56,7 +56,7 @@ pub use hidden::HIDDEN;
 pub use kinds::{PluginType, Protocol};
 pub use load::PlannedLoad;
 pub use metrics::{
-    ClientSignal, LatencyPercentiles, LossRange, MetricsSnapshot, MetricsSummary,
+    ClientSignal, ConnectionWaits, LatencyPercentiles, LossRange, MetricsSnapshot, MetricsSummary,
     PacketCounterDeltas, RateDecision, SaturationAssessment, SaturationInfo, ServerSignal,
     TcpHealthSnapshot, WorkerDrops,
 };

@@ -475,86 +475,6 @@ pub enum TestPhase {
     Finished,
 }
 
-/// More I/O workers than any machine has.
-const MAX_WORKERS: usize = 1 << 16;
-
-fn check_time(name: &str, secs: f64) -> Result<(), String> {
-    match Duration::try_from_secs_f64(secs) {
-        Ok(_) => Ok(()),
-        Err(_) => Err(format!("{name} is not a time: {secs}")),
-    }
-}
-
-/// For rates and ratios.
-fn check_rates(name: &str, values: &[f64]) -> Result<(), String> {
-    match values.iter().find(|v| !v.is_finite() || **v < 0.0) {
-        None => Ok(()),
-        Some(value) => Err(format!("{name} cannot be {value}")),
-    }
-}
-
-fn check_saturation(s: &SaturationInfo) -> Result<(), String> {
-    let values = [
-        s.backpressure_ratio,
-        s.delayed_request_ratio,
-        s.connection_wait_ratio,
-        s.rate_achievement,
-        s.spin_ratio,
-    ];
-    check_rates("saturation", &values)?;
-    let sampled = [
-        s.cpu_affinity_ratio,
-        s.tcp_rtt_mean_ms,
-        s.tcp_rtt_max_ms,
-        s.tcp_retransmit_ratio,
-    ];
-    let sampled: Vec<_> = sampled.into_iter().flatten().collect();
-    check_rates("saturation", &sampled)
-}
-
-fn check_first_errors(errors: &FirstErrors<f64>) -> Result<(), String> {
-    let mut times = errors.iter().map(|(_, at, _)| at);
-    times.try_for_each(|at| check_time("the time of an error", at))
-}
-
-impl TestReport {
-    /// Whether the leader can calculate with this.
-    pub fn check(&self) -> Result<(), String> {
-        if self.workers > MAX_WORKERS {
-            return Err(format!("no agent has {} workers", self.workers));
-        }
-        let Some(window) = &self.window else {
-            return Ok(());
-        };
-        check_time("elapsed_secs", window.elapsed_secs)?;
-        check_rates("target_rps", &[window.target_rps])?;
-        check_first_errors(&window.first_errors)?;
-        for signal in window.signals.values() {
-            check_time("last_at", signal.last_at)?;
-        }
-        check_saturation(&window.saturation)
-    }
-}
-
-impl NodeResult {
-    /// Whether the leader can calculate with this, and it is not less than what
-    /// the agent has `reported` before.
-    pub fn check(&self, reported: Option<&WindowReport>) -> Result<(), String> {
-        check_time("duration_secs", self.duration_secs)?;
-        check_time("last_sent_secs", self.last_sent_secs)?;
-        check_first_errors(&self.tally.first_errors)?;
-        check_saturation(&self.saturation)?;
-        match reported {
-            Some(report) if self.tally.counts.since(report.measured).is_none() => Err(format!(
-                "it is less than what was reported during the test, for example {} instead of \
-                 {} requests",
-                self.tally.counts.requests, report.measured.requests
-            )),
-            _ => Ok(()),
-        }
-    }
-}
-
 /// Answer to `report`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestReport {
@@ -806,37 +726,6 @@ mod tests {
         assert_eq!(counted, [Some(3); 6]);
         assert_eq!(sum.histograms.response_time.len(), 2);
         assert_eq!(sum.first_errors.list()[0].message, "earlier");
-    }
-
-    /// The leader calculates with it.
-    #[test]
-    fn the_time_of_an_error_has_to_be_one() {
-        for (at, is_usable) in [(1.0, true), (-1.0, false), (f64::NAN, false)] {
-            let mut errors = FirstErrors::default();
-            errors.add(FailureKind::Broken, at, "reset");
-            let window = WindowReport {
-                first_errors: errors.clone(),
-                ..Default::default()
-            };
-            let report = TestReport {
-                test: TestRef {
-                    test_id: "t".into(),
-                    leader_id: "l".into(),
-                },
-                at_ms: 0,
-                phase: TestPhase::Running,
-                error: None,
-                invalid: false,
-                warnings: Vec::new(),
-                workers: 1,
-                window: Some(window),
-                details: None,
-            };
-            assert_eq!(report.check().is_ok(), is_usable, "{at}");
-            let mut result = NodeResult::default();
-            result.tally.first_errors = errors;
-            assert_eq!(result.check(None).is_ok(), is_usable, "{at}");
-        }
     }
 
     #[test]

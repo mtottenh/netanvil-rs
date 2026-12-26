@@ -61,6 +61,11 @@ impl Question {
             *after = last.number;
         }
     }
+
+    /// Whether this thread is a part of the answer.
+    fn shows(&self, node: &Node, thread: &Thread) -> bool {
+        self.agent.as_ref() == Some(&node.name) || thread.cause.is_some()
+    }
 }
 
 /// What a leader answers.
@@ -150,8 +155,6 @@ const DETAILS_INTERVAL: Duration = Duration::from_millis(700);
 /// leader does nothing else for a few milliseconds at most.
 const SNAPSHOT_BYTES: usize = 384 * 1024;
 const LINE_BYTES: usize = 128 * 1024;
-/// More threads than any agent has, unless somebody wants to fill the memory.
-const MOST_THREADS: usize = 2_048;
 /// Characters of an error of an agent. They are in every snapshot.
 const LONGEST_ERROR: usize = 2_000;
 
@@ -368,7 +371,7 @@ impl Live {
     }
 
     /// What an agent has answered to that.
-    pub(crate) fn take(&self, id: &NodeId, mut details: Details) {
+    pub(crate) fn take(&self, id: &NodeId, details: Details) {
         self.with_test(|test, log| {
             let agent = test.agents.entry(id.0.clone()).or_default();
             if let Some(first) = details.lines.first() {
@@ -377,8 +380,6 @@ impl Live {
                 agent.line = Some(log.write_from(&id.0, after, details.lines));
             }
             if !details.threads.is_empty() {
-                details.threads.truncate(MOST_THREADS);
-                details.threads.iter_mut().for_each(Thread::make_harmless);
                 (agent.threads, agent.threads_age) = (details.threads, 0);
             }
         });
@@ -424,6 +425,15 @@ impl Live {
         let mut known = inner.test.iter_mut().chain(&mut inner.earlier);
         let test = known.find(|test| test.id == *id);
         test.map_or(News::default(), |test| test.look(&inner.log, question))
+    }
+
+    /// About how large the answer to this question is. It is small for somebody who asks
+    /// all the time.
+    pub(crate) fn bytes_of_news(&self, id: &TestId, question: &Question) -> usize {
+        let inner = &*self.lock();
+        let mut known = inner.test.iter().chain(&inner.earlier);
+        let test = known.find(|test| test.id == *id);
+        test.map_or(0, |test| test.bytes_of_news(&inner.log, question))
     }
 }
 
@@ -679,6 +689,18 @@ impl Test {
         };
     }
 
+    /// See [`Live::bytes_of_news`].
+    fn bytes_of_news(&self, log: &Log, question: &Question) -> usize {
+        let first = self.history.partition_point(|s| s.number <= question.after);
+        let new = self.history.range(first..);
+        let snapshots = new.map(|snapshot| bytes(snapshot, |n, t| question.shows(n, t)));
+        let snapshots: usize = snapshots.sum();
+        let snapshots = snapshots.min(SNAPSHOT_BYTES);
+        let lines = question.lines_after;
+        let lines = lines.map(|after| log.bytes_after_begin(self.before, after, LINE_BYTES));
+        snapshots + lines.unwrap_or(0)
+    }
+
     fn look(&mut self, log: &Log, question: &Question) -> News {
         let now = Instant::now();
         self.asked = Some(now);
@@ -691,23 +713,16 @@ impl Test {
         let new = self.history.range(first..);
         let (count, mut room) = (new.len(), SNAPSHOT_BYTES);
         let snapshots = new.take_while(|snapshot| {
-            let threads = |node: &Node| node.threads.len();
-            let parts: usize = snapshot.nodes.iter().map(|node| 1 + threads(node)).sum();
-            let control = snapshot.control.as_ref();
-            let limits = control.map_or(0, |control| control.limits.len());
-            let plan = control.and_then(|control| control.plan.as_ref());
-            let steps = plan.map_or(0, |plan| plan.near.len());
             let fits = room > 0;
-            // About that many each, as JSON.
-            room = room.saturating_sub(500 * (1 + parts + limits) + 25 * steps);
+            room = room.saturating_sub(bytes(snapshot, |_, _| true));
             fits
         });
         let snapshots = snapshots.map(|snapshot| {
             let mut snapshot = snapshot.clone();
             for node in &mut snapshot.nodes {
-                if question.agent.as_ref() != Some(&node.name) {
-                    node.threads.retain(|thread| thread.cause.is_some());
-                }
+                let mut threads = std::mem::take(&mut node.threads);
+                threads.retain(|thread| question.shows(node, thread));
+                node.threads = threads;
             }
             snapshot
         });
@@ -737,6 +752,31 @@ impl Test {
             lines,
         }
     }
+}
+
+/// About how many a snapshot takes as JSON with these threads of each agent.
+fn bytes(snapshot: &Snapshot, is_shown: impl Fn(&Node, &Thread) -> bool) -> usize {
+    let of_node = |node: &Node| {
+        let shown = node.threads.iter().filter(|thread| is_shown(node, thread));
+        let threads: usize = shown.map(|thread| 500 + bytes_of_texts(thread)).sum();
+        500 + node.error.as_ref().map_or(0, String::len) + threads
+    };
+    let nodes: usize = snapshot.nodes.iter().map(of_node).sum();
+    let control = snapshot.control.as_ref();
+    let limits = control.map_or(0, |control| control.limits.len());
+    let plan = control.and_then(|control| control.plan.as_ref());
+    let steps = plan.map_or(0, |plan| plan.near.len());
+    nodes + 500 * (1 + limits) + 25 * steps
+}
+
+/// An agent can put anything into these.
+fn bytes_of_texts(thread: &Thread) -> usize {
+    let others = thread.others.as_ref();
+    let users = others.map_or(&[][..], |others| &others.users);
+    let sibling = others.and_then(|others| others.sibling.as_ref());
+    let users: usize = users.iter().map(|user| 30 + user.name.len()).sum();
+    let cpus = thread.cpus.as_ref().map_or(0, String::len);
+    cpus + users + sibling.map_or(0, |sibling| sibling.cpus.len())
 }
 
 /// An error can quote what a plugin or a server has said. All of it is in the result.
@@ -864,15 +904,20 @@ mod tests {
     use netanvil_proto::cluster::NodeResult;
     use netanvil_proto::cluster::Tally;
     use netanvil_proto::log::Level;
-    use netanvil_proto::watch::{Cause, Kind, Time};
+    use netanvil_proto::watch::{Cause, Kind, Time, User};
     use netanvil_types::{ClientSignal, ConnectionUse, SaturationInfo};
 
     fn id() -> TestId {
         TestId("t-1".into())
     }
 
+    /// With the clock of these tests.
+    fn new_log() -> Arc<Log> {
+        Log::with_clock(100, || Instant::now().into_std()).into()
+    }
+
     fn live() -> Live {
-        let live = Live::new(Arc::new(Log::new(100)));
+        let live = Live::new(new_log());
         begin(&live, "t-1");
         live
     }
@@ -1071,7 +1116,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn requests_without_a_connection_are_not_the_targets() {
-        let live = Live::new(Arc::new(Log::new(100)));
+        let live = Live::new(new_log());
         let config = TestConfig {
             targets: vec!["http://target/".into()],
             ..Default::default()
@@ -1113,7 +1158,7 @@ mod tests {
     /// Another test can begin in the same moment, before anybody has asked again.
     #[tokio::test(start_paused = true)]
     async fn whoever_watches_a_test_sees_its_end() {
-        let live = Live::new(Arc::new(Log::new(100)));
+        let live = Live::new(new_log());
         let say = |text: &str| live.lock().log.write(Level::Info, None, text.into());
         let look = |id: &str, after| {
             let question = Question {
@@ -1546,6 +1591,83 @@ mod tests {
         assert_eq!(age(3), 700, "also if there is nothing new");
     }
 
+    /// Whoever asks for a lot has to wait until others have got theirs. Whoever watches a
+    /// test must not do that every second.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_is_as_large_as_was_thought() {
+        let live = live();
+        let mut agents = Agents::new(State::Running);
+        live.load_begins(Instant::now());
+        let mut question = Question {
+            agent: Some("one".into()),
+            lines_after: Some(0),
+            ..Default::default()
+        };
+        let mut sizes = Vec::new();
+        let thread = serde_json::json!({
+            "role": { "worker": 1 },
+            "cpus": "1",
+            "time": { "works": 0.123456, "waits": 0.0 },
+            "others": { "programs": 0.123456, "interrupts": 0.0, "stolen": 0.0 },
+            "figures": {
+                "asked": 1000.12, "sent": 1000.12, "done": 1000.12, "late": 0.0,
+                "response": { "p50": 1.23456, "p90": 1.23456, "p99": 1.23456 },
+                "service": { "p50": 1.23456, "p90": 1.23456, "p99": 1.23456 },
+                "in_flight": 10,
+            },
+        });
+        let thread: Thread = serde_json::from_value(thread).unwrap();
+        // With all that an agent can put into it.
+        let mut longest = thread.clone();
+        let name = "\u{1f600}".repeat(1_000);
+        longest.cpus = Some(name.clone());
+        longest.others.as_mut().unwrap().users = vec![User { name, part: 1.0 }; 100];
+        longest.make_harmless();
+        for (thread, threads, lines) in [
+            (&thread, 1_000, 100),
+            (&thread, 10, 3),
+            (&thread, 10, 0),
+            (&longest, 100, 0),
+        ] {
+            agents.report(0, 100, 10);
+            let line = |number| Line {
+                number,
+                age_ms: 0,
+                level: Level::Info,
+                node: None,
+                thread: None,
+                text: "x".repeat(900),
+            };
+            let details = Details {
+                threads: vec![thread.clone(); threads],
+                lines: (1..=lines).map(line).collect(),
+            };
+            live.take(&NodeId("one".into()), details);
+            agents.heartbeat(&live);
+            let expected = live.bytes_of_news(&id(), &question);
+            let news = live.look(&id(), &question);
+            question.advance(&news);
+            let size = serde_json::to_string(&news).unwrap().len();
+            assert!(
+                expected < 3 * size && size < 2 * expected,
+                "{size}: {expected}"
+            );
+            sizes.push(expected);
+        }
+        assert!(sizes[0] > 256 << 10 && sizes[2] < 10 << 10, "{sizes:?}");
+        assert!(sizes[3] < 200 << 10, "{sizes:?}");
+        let lines = Question {
+            lines_after: Some(0),
+            ..Default::default()
+        };
+        let of_lines = live.bytes_of_news(&id(), &lines);
+        assert!(of_lines > 90 << 10, "{of_lines}");
+        // Nobody gets the threads of an agent that he does not look at.
+        let of_nobody = live.bytes_of_news(&id(), &Question::default());
+        assert!(of_nobody < 10 << 10, "{of_nobody}");
+        assert_eq!(live.bytes_of_news(&TestId("t-2".into()), &question), 0);
+    }
+
     /// Each part has the age of its own last snapshot, not of the latest one.
     #[tokio::test(start_paused = true)]
     async fn an_earlier_part_is_older() {
@@ -1589,7 +1711,7 @@ mod tests {
     /// The ID of a test that nobody has submitted says nothing to anybody.
     #[test]
     fn a_test_without_a_name_is_called_like_its_target() {
-        let live = Live::new(Arc::new(Log::new(100)));
+        let live = Live::new(new_log());
         let config = TestConfig {
             targets: vec!["http://shop.test/".into()],
             ..Default::default()

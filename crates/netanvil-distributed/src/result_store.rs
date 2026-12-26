@@ -22,10 +22,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use netanvil_proto::cluster::random_id;
+use netanvil_proto::cluster::{random_id, MAX_AGENT_ERROR_BYTES};
 use netanvil_proto::result::FORMAT_VERSION;
 use netanvil_proto::ResultDocument;
-use netanvil_serve::{timestamp, Who};
+use netanvil_serve::{shortened, shortened_to, timestamp, Who};
 use netanvil_types::{old_format, TestConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,6 +53,10 @@ pub(crate) const CANCELLED: &str = "the test was cancelled";
 
 /// The file with the IDs of [`ResultStore::unwanted`], one in each line.
 const UNWANTED: &str = "unwanted";
+
+/// How many of them are known. An agent does not wait long for the last requests of a test,
+/// so only the latest ones matter.
+const MAX_UNWANTED: usize = 100;
 
 /// The file with [`ResultStore::complete_since`]. It is there once a test has been removed.
 const COMPLETE_SINCE: &str = "complete-since";
@@ -144,11 +148,16 @@ pub(crate) enum Step {
     Sync,
 }
 
+fn latest_unwanted(mut ids: Vec<String>) -> Vec<String> {
+    ids.drain(..ids.len().saturating_sub(MAX_UNWANTED));
+    ids
+}
+
 /// Without the list, an agent may be busy for a minute more when a test begins.
 /// That is no reason not to start.
 fn unwanted(path: &Path) -> Vec<String> {
     match fs::read_to_string(path) {
-        Ok(ids) => ids.lines().map(String::from).collect(),
+        Ok(ids) => latest_unwanted(ids.lines().map(String::from).collect()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
             tracing::warn!(
@@ -243,7 +252,8 @@ fn remove_leftovers(dir: &Path) -> std::io::Result<()> {
 
 impl ResultStore {
     /// Open or create a result store at the given directory. A file in it that
-    /// cannot be read is reported and left alone.
+    /// cannot be read is reported and left alone. If only the settings of a test cannot be
+    /// read, the rest is there, and the test has [ended](without_settings).
     pub fn open(dir: impl Into<PathBuf>, max_results: usize) -> std::io::Result<Self> {
         let dir = dir.into();
         let mut new = fs::DirBuilder::new();
@@ -264,7 +274,10 @@ impl ResultStore {
                     }
                     all.push(Known::new(&entry, 0));
                 }
-                Err(e) => tracing::error!("cannot read the stored test {path:?}: {e}"),
+                Err(e) => {
+                    tracing::error!("cannot read the stored test {path:?}: {e}");
+                    all.extend(without_settings(&path));
+                }
             }
         }
         all.sort_by(|a, b| a.submitted().cmp(&b.submitted()));
@@ -311,13 +324,14 @@ impl ResultStore {
 
     /// IDs of tests that somebody has cancelled twice. An agent that could not be
     /// told may still wait for the last requests of one, whatever has become of
-    /// this leader meanwhile.
+    /// this leader meanwhile. These are the latest ones.
     pub fn unwanted(&self) -> &[String] {
         &self.unwanted
     }
 
     /// If they cannot be stored, they are forgotten when the leader ends.
     pub fn set_unwanted(&mut self, ids: Vec<String>) {
+        let ids = latest_unwanted(ids);
         if ids == self.unwanted {
             return;
         }
@@ -355,7 +369,11 @@ impl ResultStore {
 
     /// All stored tests in the order of submission.
     pub fn list(&self) -> Vec<TestInfo> {
-        self.index.iter().map(|t| t.info.clone()).collect()
+        self.infos().cloned().collect()
+    }
+
+    pub(crate) fn infos(&self) -> impl Iterator<Item = &TestInfo> {
+        self.index.iter().map(|t| &t.info)
     }
 
     pub fn info(&self, id: &TestId) -> Option<&TestInfo> {
@@ -698,6 +716,7 @@ fn read_entry(path: &Path) -> std::io::Result<StoredTestEntry> {
         number: read.number,
         ended: read.ended,
     };
+    entry.info.error = entry.info.error.map(shortened);
     // They did not store this one.
     if entry.info.plugin_sha256.is_none() {
         entry.info.plugin_sha256 = plugin_sha256(&entry.config);
@@ -720,8 +739,68 @@ fn read_between_releases(text: &[u8]) -> Option<OnDisk<TestConfig>> {
     })
 }
 
-/// Only the first format had no number.
+/// Settings under the name of today, in either format that these had.
+fn read_config(config: &Value) -> netanvil_types::Result<TestConfig> {
+    TestConfig::deserialize(config).or_else(|_| old_format::read_between_releases(config))
+}
+
+/// What is known of a test whose settings this release cannot read. Older ones accepted
+/// more, for example any text as the mode of TCP. Its result stays there, but if it has not
+/// run, then it cannot do so any more. The file is left alone. `None` if anything else in it
+/// cannot be read either.
+fn without_settings(path: &Path) -> Option<Known> {
+    let read: OnDisk<Value> = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let mut info = read.info;
+    let result = read.result.map(|result| read_result(result, &info));
+    let is_its_name = path.file_stem().is_some_and(|name| name == &*info.id.0);
+    if !is_its_name || result.is_some_and(|result| result.is_err()) {
+        return None;
+    }
+    info.error = info.error.map(shortened);
+    let read_settings: fn(&Value) -> _ = match read.spec {
+        Some(_) => old_format::read_test,
+        None => read_config,
+    };
+    let settings = read.spec.or(read.config).unwrap_or_default();
+    if info.plugin_sha256.is_none() && !settings["plugin"].is_null() {
+        // Whoever may not see the plugin may not see its errors.
+        info.plugin_sha256 = Some("unknown".into());
+    }
+    if !info.status.is_final() {
+        let what = match old_format::unreadable_field(&settings, read_settings) {
+            Some(field) => format!("the `{field}`"),
+            None => "the settings".into(),
+        };
+        info.status = TestStatus::Failed;
+        // The last time that anything was known of it, which is the same after each start.
+        let stored = fs::metadata(path).and_then(|file| file.modified());
+        info.completed_at = Some(stored.map_or(info.created_at.clone(), timestamp));
+        info.error = Some(format!(
+            "this release cannot use {what} of this test, which another release has stored: \
+             submit it again with settings that this one accepts"
+        ));
+    }
+    Some(Known {
+        place: 0,
+        number: read.number,
+        ended: read.ended,
+        info,
+    })
+}
+
 fn read_result(result: Value, test: &TestInfo) -> std::io::Result<ResultDocument> {
+    let mut result = read_format(result, test)?;
+    // Older releases have stored them however long they were.
+    result.error = result.error.map(shortened);
+    for agent in result.agents.iter_mut().flatten() {
+        let error = agent.error.take();
+        agent.error = error.map(|error| shortened_to(MAX_AGENT_ERROR_BYTES, error));
+    }
+    Ok(result)
+}
+
+/// Only the first format had no number.
+fn read_format(result: Value, test: &TestInfo) -> std::io::Result<ResultDocument> {
     const KNOWN: u64 = FORMAT_VERSION as u64;
     let version = match result.get("format_version") {
         None => {
@@ -1479,6 +1558,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_the_latest_unwanted_tests_are_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids: Vec<_> = (0..1_000).map(|i| format!("t-{i}")).collect();
+        let latest = &ids[1_000 - MAX_UNWANTED..];
+        let mut store = ResultStore::open(dir.path(), 10).unwrap();
+        store.set_unwanted(ids.clone());
+        assert_eq!(store.unwanted(), latest);
+        let open = || ResultStore::open(dir.path(), 10).unwrap();
+        assert_eq!(open().unwanted(), latest);
+        // Another release may have stored more.
+        std::fs::write(dir.path().join(UNWANTED), ids.join("\n")).unwrap();
+        assert_eq!(open().unwanted(), latest);
+    }
+
+    #[test]
     fn a_damaged_list_of_unwanted_tests_does_not_hide_the_others() {
         let dir = tempfile::tempdir().unwrap();
         let open = || ResultStore::open(dir.path(), 10).unwrap();
@@ -1534,6 +1628,42 @@ pub(crate) mod tests {
 
     fn stored(dir: &Path, id: &str, content: &Value) {
         fs::write(dir.join(format!("{id}.json")), content.to_string()).unwrap();
+    }
+
+    /// Each list of tests has all of them, and a result repeats that of its test.
+    #[test]
+    fn long_errors_of_older_releases_are_shortened() {
+        let mut first: Value = serde_json::from_str(FORMAT_1).unwrap();
+        let mut second = {
+            let dir = tempfile::tempdir().unwrap();
+            stored(dir.path(), "t-7", &first);
+            let store = ResultStore::open(dir.path(), 9).unwrap();
+            serde_json::to_value(store.load_entry(&TestId("t-7".into())).unwrap()).unwrap()
+        };
+        let long = Value::from("x".repeat(1 << 20));
+        first["info"]["error"] = long.clone();
+        first["result"]["nodes"][0]["error"] = long.clone();
+        for part in ["info", "result"] {
+            second[part]["error"] = long.clone();
+        }
+        second["result"]["agents"][0]["error"] = long;
+        for test in [first, second] {
+            let dir = tempfile::tempdir().unwrap();
+            stored(dir.path(), "t-7", &test);
+            let store = ResultStore::open(dir.path(), 9).unwrap();
+            let id = TestId("t-7".into());
+            let length = |error: Option<String>| error.unwrap().len();
+            let known = store.info(&id).unwrap().error.clone();
+            assert_eq!(length(known), 64 * 1024);
+            let entry = store.load_entry(&id).unwrap();
+            assert_eq!(length(entry.info.error), 64 * 1024);
+            for result in [entry.result, store.files().read_result(&id)] {
+                let result = result.unwrap();
+                assert_eq!(length(result.error), 64 * 1024);
+                let agent = result.agents.unwrap().remove(0);
+                assert_eq!(length(agent.error), 4096);
+            }
+        }
     }
 
     /// What has another name or unit now has the same value.
@@ -1750,6 +1880,133 @@ pub(crate) mod tests {
         fs::write(&path, stored.to_string()).unwrap();
         let error = read_entry(&path).unwrap_err().to_string();
         assert!(!error.contains("c2VjcmV0"), "{error}");
+    }
+
+    /// Releases up to 0.1.36 did not look at them when a test was submitted.
+    #[test]
+    fn a_test_with_settings_that_cannot_be_read_is_there_without_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let tcp = serde_json::json!({
+            "type": "Tcp", "mode": "c2VjcmV0", "payload_hex": "", "framing": "raw",
+            "request_size": {"type": "Fixed", "params": 0},
+            "response_size": {"type": "Fixed", "params": 0},
+        });
+        let mut old = serde_json::json!({
+            "targets": ["tcp://a:1"], "duration": "5s", "rate": {"type": "Static", "rps": 1.0},
+            "protocol": tcp,
+        });
+        let mut test: Value = serde_json::from_str(FORMAT_1).unwrap();
+        test.as_object_mut().unwrap().remove("config");
+        test["spec"] = old.clone();
+        stored(dir.path(), "t-7", &test);
+        let result = test["result"].take();
+        for (id, status) in [("t-1", "queued"), ("t-2", "running"), ("t-3", "queued")] {
+            if id == "t-3" {
+                old["plugin"] = serde_json::json!({"plugin_type": "Lua", "source": [45]});
+            }
+            test["spec"] = old.clone();
+            test["info"] = serde_json::json!({
+                "id": id, "status": status, "created_at": "2026-01-01T00:00:00Z",
+                "config_summary": "",
+            });
+            stored(dir.path(), id, &test);
+        }
+        // The ID later becomes a path.
+        test["info"]["id"] = "../t-1".into();
+        stored(dir.path(), "t-4", &test);
+        let before = fs::read(dir.path().join("t-1.json")).unwrap();
+        let day = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        for id in ["t-1", "t-2", "t-3"] {
+            let path = dir.path().join(format!("{id}.json"));
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(day).unwrap();
+        }
+
+        let store = ResultStore::open(dir.path(), 9).unwrap();
+        assert_eq!(ids(&store), ["t-1", "t-2", "t-3", "t-7"]);
+        for id in ["t-1", "t-2", "t-3"] {
+            let test = store.info(&TestId(id.into())).unwrap();
+            assert_eq!(test.status, TestStatus::Failed, "{id}");
+            // Not when this leader was started.
+            assert_eq!(test.completed_at, Some(timestamp(day)));
+            assert_eq!(test.plugin_sha256.is_some(), id == "t-3");
+            let error = test.error.as_ref().unwrap();
+            assert!(error.contains("the `protocol` of this test"), "{error}");
+            assert!(!error.contains("c2VjcmV0"), "{error}");
+        }
+        let finished = TestId("t-7".into());
+        let known = store.info(&finished).unwrap();
+        assert_eq!(
+            known.error,
+            store.files().read_result(&finished).unwrap().error
+        );
+        let shown = store.files().read_result(&finished).unwrap();
+        assert_eq!(
+            shown.figures.totals.total_requests,
+            result["total_requests"]
+        );
+        assert_eq!(fs::read(dir.path().join("t-1.json")).unwrap(), before);
+
+        // It counts as one of the finished tests.
+        let mut store = ResultStore::open(dir.path(), 1).unwrap();
+        let mut last = entry(9, TestStatus::Completed);
+        last.ended = Some(store.next_end());
+        store.save(&last).unwrap();
+        assert_eq!(ids(&store), ["t-9"]);
+    }
+
+    /// The settings of versions between two releases, and those of today.
+    #[test]
+    fn settings_under_the_name_of_today_can_be_unreadable_as_well() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |own: Value| {
+            let mut config = serde_json::json!({
+                "targets": ["http://a/"], "duration": "5s", "rate": {"type": "Static", "rps": 1.0},
+                "plugin": {"plugin_type": "Lua", "source": "LQ=="},
+            });
+            let fields = config.as_object_mut().unwrap();
+            fields.extend(own.as_object().unwrap().clone());
+            config
+        };
+        let cases = [
+            (
+                config(serde_json::json!({"max_errors": 5, "check_md5": "c2VjcmV0"})),
+                "check_md5",
+            ),
+            (
+                config(
+                    serde_json::json!({"max_errors": 5, "connections": {"max_connections": 1},
+                    "warmup": "c2VjcmV0"}),
+                ),
+                "warmup",
+            ),
+            (
+                config(serde_json::json!({
+                    "protocol": {"type": "Http", "http_version": "c2VjcmV0"},
+                })),
+                "protocol",
+            ),
+            (config(serde_json::json!({"spin": "c2VjcmV0"})), "spin"),
+        ];
+        for (number, (config, field)) in cases.iter().enumerate() {
+            let id = format!("t-{number}");
+            let info = serde_json::json!({
+                "id": id, "status": "queued", "created_at": "2026-01-01T00:00:00Z",
+                "config_summary": "",
+            });
+            let test = serde_json::json!({"info": info, "config": config});
+            stored(dir.path(), &id, &test);
+            let store = ResultStore::open(dir.path(), 9).unwrap();
+            let test = store.info(&TestId(id)).expect(field);
+            assert_eq!(test.status, TestStatus::Failed, "{field}");
+            assert_eq!(test.plugin_sha256.as_deref(), Some("unknown"), "{field}");
+            let error = test.error.as_ref().unwrap();
+            assert!(
+                error.contains(&format!("the `{field}` of this test")),
+                "{error}"
+            );
+            assert!(!error.contains("c2VjcmV0"), "{error}");
+        }
     }
 
     /// Those of development versions had the units of today, but not the names.

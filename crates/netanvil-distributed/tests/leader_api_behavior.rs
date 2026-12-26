@@ -11,12 +11,13 @@ use netanvil_agent::AgentServer;
 use netanvil_certs::testing::{self, Machine};
 use netanvil_distributed::leader_api::{self, LeaderApiState};
 use netanvil_distributed::{
-    Answer, LeaderMetricsState, QueueConfig, ResultStore, TestQueue, TestStatus,
+    Answer, LeaderMetricsState, QueueConfig, ResultStore, TestId, TestQueue, TestStatus,
 };
 use netanvil_proto::log::Log;
 use netanvil_proto::watch::{Phase, State};
 use netanvil_serve::{Access, ClientTls, Kind, Port, Service};
 use netanvil_test_servers::{json, recording};
+use serde_json::{json, Value};
 
 /// A leader that accepts tests but does not run them.
 fn start_server() -> (String, Arc<LeaderApiState>) {
@@ -63,7 +64,7 @@ fn serve_as(
     agent: Option<String>,
     leader: Arc<dyn ClientTls>,
 ) -> (String, Arc<LeaderApiState>) {
-    let store = ResultStore::open(dir, 100).unwrap();
+    let store = ResultStore::open(dir, 1000).unwrap();
     let queue = TestQueue::new(store).for_watchers(Arc::new(Log::new(100)));
 
     let state = Arc::new(LeaderApiState {
@@ -523,7 +524,7 @@ fn get_result_before_completion_returns_404() {
     assert_eq!(resp["ok"], false);
 }
 
-/// A test can have as many criteria as it has room for.
+/// Many agents make a result long, and many tests make a list long.
 #[test]
 fn a_client_gets_one_large_result_and_one_long_list_at_a_time() {
     let dir = tempfile::tempdir().unwrap();
@@ -541,32 +542,42 @@ fn a_client_gets_one_large_result_and_one_long_list_at_a_time() {
             }],
         },
     });
-    // More than the socket has room for.
-    let long = serde_json::Value::from("x".repeat(20_000_000));
-    test["result"]["nodes"][0]["error"] = long.clone();
-    test["info"]["error"] = long;
-    std::fs::write(dir.path().join("t-1.json"), test.to_string()).unwrap();
+    // More than the sockets have room for.
+    let error = "x".repeat(64 * 1024);
+    let mut agent = test["result"]["nodes"][0].clone();
+    agent["error"] = error[..4096].into();
+    test["info"]["error"] = error.into();
+    for i in 0..30 {
+        let id = format!("t-{i}");
+        test["info"]["id"] = id.as_str().into();
+        let agents = if i == 1 { 500 } else { 1 };
+        test["result"]["nodes"] = vec![agent.clone(); agents].into();
+        std::fs::write(dir.path().join(format!("{id}.json")), test.to_string()).unwrap();
+    }
     let (addr, _state) = serve_in(dir.path(), None);
 
     for path in ["/tests/t-1/result", "/tests"] {
-        let addr = addr.clone();
-        let ask = move || {
+        let ask = || {
             let client = testing::client(Kind::Operator, Kind::Server);
-            let mut stream = testing::connect(&addr, &*client, Duration::from_secs(60));
+            let mut stream = testing::connect(&addr, &*client, Duration::from_secs(600));
             let request =
                 format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
             let begins = testing::ask(&mut stream, &request);
             assert!(begins.starts_with("HTTP/1.1 200 "), "{begins:.100}");
             stream
         };
-        let begun = std::time::Instant::now();
-        let mut first = ask();
-        let usual = begun.elapsed();
-        let next = std::thread::spawn(ask);
-        std::thread::sleep(Duration::from_millis(200) + 5 * usual);
-        assert!(!next.is_finished(), "{path}");
-        first.read_to_end(&mut Vec::new()).unwrap();
-        next.join().unwrap();
+        // How much of an answer comes until the end of the connection.
+        fn rest(mut stream: impl Read) -> usize {
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+            rest.len()
+        }
+        let first = ask();
+        // Nobody reads the first one, so this one takes its place, and it is cut off.
+        let all = rest(ask());
+        assert!(all > 1 << 20, "{path}: {all}");
+        let received = rest(first);
+        assert!(received < all / 2, "{path}: {received} of {all}");
     }
 }
 
@@ -1150,5 +1161,80 @@ fn a_result_that_cannot_be_stored_is_still_available() {
             body["result"]["total_requests"],
             server.requests().len() as u64
         );
+    }
+}
+
+/// Of an older version, which had no limits and another format of tests: what is over stays as it was, and a waiting
+/// test says what is wrong with it and does not keep the next one from running.
+#[test]
+fn a_leader_with_new_limits_continues_in_an_old_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = |id: &str, test: &Value| {
+        std::fs::write(dir.path().join(format!("{id}.json")), test.to_string()).unwrap();
+    };
+    let long = "x".repeat(300);
+    let mut first: Value =
+        serde_json::from_str(include_str!("../src/result_store/format1.json")).unwrap();
+    // With all options, as each leader stores it.
+    let mut config = first["config"].take();
+    config["criteria"] = vec!["error-rate < 1"; 1500].into();
+    config["tracked_response_headers"] = vec![long.as_str(); 1500].into();
+    config["response_signal_headers"] =
+        vec![json!({"header": "x", "signal_name": long}); 1500].into();
+
+    first["config"] = config.clone();
+    let criterion = first["result"]["verdict"]["criteria"][0].clone();
+    first["result"]["verdict"]["criteria"] = vec![criterion; 1500].into();
+    let values: serde_json::Map<_, _> = (0..100)
+        .map(|i| (format!("{i:03}{}", "y".repeat(253)), json!(1)))
+        .collect();
+    let header = json!({"values": values, "other": 0});
+    let headers = (0..40).map(|i| (format!("{i}{long}"), header.clone()));
+    first["result"]["response_header_values"] = Value::Object(headers.collect());
+    store("t-7", &first);
+    // The same in the format of today.
+    let mut results = ResultStore::open(dir.path(), 9).unwrap();
+    let mut entry = results.load_entry(&TestId("t-7".into())).unwrap();
+    entry.info.id = TestId("t-8".into());
+    results.save(&entry).unwrap();
+
+    let server = recording::http();
+    let allowed = json!({
+        "targets": [format!("http://{}/", server.addr)],
+        "duration": "1s", "cores": 1, "rate": {"type": "Static", "rps": 20.0},
+    });
+    for (id, created_at, config) in [
+        ("t-1", "2026-02-01", &config),
+        ("t-2", "2026-02-02", &allowed),
+    ] {
+        let created_at = format!("{created_at}T00:00:00Z");
+        let info = json!({
+            "id": id, "status": "queued", "created_at": created_at, "config_summary": "",
+        });
+        store(id, &json!({"info": info, "config": config, "result": null}));
+    }
+
+    let (addr, _state) = serve_in(dir.path(), Some(start_agent(testing::access(Kind::Agent))));
+    wait_for_status(&addr, "t-2", "completed");
+    let refused = wait_for_status(&addr, "t-1", "failed");
+    let error = refused["error"].as_str().unwrap();
+    assert!(error.contains("no more than 1000 are supported"), "{error}");
+    let (_, list) = get(&addr, "/tests");
+    assert_eq!(list["tests"].as_array().unwrap().len(), 4);
+    for id in ["t-7", "t-8"] {
+        let (status, test) = get(&addr, &format!("/tests/{id}"));
+        assert_eq!(status, 200, "{id}");
+        assert_eq!(test["config"]["criteria"], config["criteria"], "{id}");
+        let signals = test["config"]["protocol"]["response_signal_headers"].as_array();
+        assert_eq!(signals.unwrap().len(), 1500, "{id}");
+        let (status, answer) = get(&addr, &format!("/tests/{id}/result"));
+        assert_eq!(status, 200, "{id}");
+        for part in ["/response_header_values", "/verdict/criteria"] {
+            let (old, now) = (
+                first["result"].pointer(part),
+                answer["result"].pointer(part),
+            );
+            assert!(old.is_some() && old == now, "{id}: {part}");
+        }
     }
 }

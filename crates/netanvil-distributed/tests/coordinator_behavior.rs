@@ -20,10 +20,11 @@ use netanvil_proto::cluster::*;
 use netanvil_proto::LiveView;
 use netanvil_serve::Name;
 use netanvil_types::{
-    ClientSignal, ControllerInfo, ControllerType, HoldCommand, HttpProtocolConfig, MetricsSummary,
-    NetAnvilError, NodeId, NodeInfo, NodeState, PacketCounterDeltas, Placement, PluginConfig,
-    PluginLimits, PluginType, ProtocolConfig, RateConfig, RateController, RateDecision,
-    ResponseSignalConfig, SaturationAssessment, TestConfig,
+    ClientSignal, ControllerInfo, ControllerType, FirstErrors, HeaderCounts, HeaderValues,
+    HoldCommand, HttpProtocolConfig, MetricsSummary, NetAnvilError, NodeId, NodeInfo, NodeState,
+    PacketCounterDeltas, Placement, PluginConfig, PluginLimits, PluginType, ProtocolConfig,
+    RateConfig, RateController, RateDecision, ResponseSignalConfig, SaturationAssessment,
+    SaturationInfo, TestConfig, WorkerDrops,
 };
 use recorder::build_rate_controller;
 use serde_json::json;
@@ -89,6 +90,8 @@ struct Fake {
     last_words: &'static str,
     /// Changes what it reports, and the counts of its result.
     lies: Option<fn(&mut WindowReport)>,
+    /// Sends more of everything than there can be.
+    is_flooding: bool,
     /// Time until a request completes, for the reports during the test.
     latency: f64,
     /// From then on, it answers as if it had another test.
@@ -158,6 +161,7 @@ fn agent(id: &str) -> Fake {
         unlogged: 0,
         last_words: "out of memory",
         lies: None,
+        is_flooding: false,
         latency: 0.0,
         confused_at: None,
         warns: |_| Vec::new(),
@@ -310,16 +314,17 @@ impl Fake {
         };
         let histogram = &mut window.histograms.response_time;
         histogram.record_n(10_000_000, totals.requests).unwrap();
-        window.signals.insert(
-            "load".into(),
-            SignalReport {
-                sum: totals.requests as f64 * 5.0,
-                count: totals.requests,
-                max: 9.0,
-                last: 5.0,
-                last_at: window.elapsed_secs,
-            },
-        );
+        let load = SignalReport {
+            sum: totals.requests as f64 * 5.0,
+            count: totals.requests,
+            max: 9.0,
+            last: 5.0,
+            last_at: window.elapsed_secs,
+        };
+        let http = self.config.as_ref()?.config.protocol.http()?;
+        for signal in &http.response_signal_headers {
+            window.signals.insert(signal.signal_name().into(), load);
+        }
         if target_rps > self.capacity_at(Instant::now()) {
             window.saturation.assessment = SaturationAssessment::ClientSaturated;
         }
@@ -327,6 +332,38 @@ impl Fake {
             lie(&mut window);
         }
         (seq > 0).then_some(window)
+    }
+}
+
+fn too_many_headers() -> HeaderCounts {
+    let values = |n| HeaderValues {
+        values: (0..n).map(|i| (format!("{i:0100}"), 1)).collect(),
+        other: 0,
+    };
+    let mut headers: HeaderCounts = (0..10_000)
+        .map(|i| (format!("invented-{i}"), values(1)))
+        .collect();
+    headers.insert("x-cache".into(), values(10_000));
+    headers
+}
+
+fn too_long_errors() -> FirstErrors<f64> {
+    // `add` would shorten it.
+    let error = json!({"broken": [1.0, "x".repeat(1_000_000)]});
+    serde_json::from_value(error).unwrap()
+}
+
+fn too_many_reasons() -> SaturationInfo {
+    let worst = WorkerDrops {
+        worker: 1,
+        cpu: None,
+        requests_due: 9,
+        backpressure_drops: 1,
+    };
+    SaturationInfo {
+        client_signals: vec![ClientSignal::LateStarts; 10_000],
+        worst_workers: vec![worst; 10_000],
+        ..Default::default()
     }
 }
 
@@ -572,7 +609,7 @@ impl NodeClient for Cluster {
                 leader_id: "x".into(),
             };
             let is_confused = a.confused_at.is_some_and(|at| a.elapsed() >= at);
-            Ok(TestReport {
+            let mut report = TestReport {
                 test: match &a.confuses {
                     _ if is_confused => other,
                     Some(test) => test.clone(),
@@ -590,7 +627,24 @@ impl NodeClient for Cluster {
                 workers: a.workers,
                 window: a.window(),
                 details: None,
-            })
+            };
+            if a.is_flooding {
+                report.warnings = (0..10_000).map(|i| format!("{i}")).collect();
+                report.details = Some(too_many_details());
+                if let Some(window) = &mut report.window {
+                    let value = window.signals["load"];
+                    let more = (0..10_000).map(|i| (format!("invented {i}"), value));
+                    window.signals.extend(more);
+                    window.header_counts = too_many_headers();
+                    window.first_errors = too_long_errors();
+                    window.saturation = too_many_reasons();
+                    window.load = Some(Load {
+                        longest_delays_ns: vec![1; 10_000],
+                        ..Default::default()
+                    });
+                }
+            }
+            Ok(report)
         })
         .await
     }
@@ -659,6 +713,11 @@ impl NodeClient for Cluster {
                 },
                 ..Default::default()
             };
+            if a.is_flooding {
+                result.tally.header_counts = too_many_headers();
+                result.tally.first_errors = too_long_errors();
+                result.saturation = too_many_reasons();
+            }
             let histogram = &mut result.tally.histograms.response_time;
             histogram.record_n(10_000_000, counts.requests).unwrap();
             Ok(TestOutcome {
@@ -668,6 +727,13 @@ impl NodeClient for Cluster {
         })
         .await
     }
+}
+
+fn too_many_details() -> Details {
+    let thread = json!({ "role": "timer", "figures": {} });
+    let line = json!({ "number": 1, "age_ms": 0, "level": "info", "text": "x".repeat(1_000) });
+    let details = json!({ "threads": vec![thread; 5_000], "lines": vec![line; 5_000] });
+    serde_json::from_value(details).unwrap()
 }
 
 fn config(duration: u64) -> TestConfig {
@@ -2287,8 +2353,9 @@ async fn the_controller_sees_windows_of_the_live_agents() {
     });
     let commands = leader.commands();
     let signal = LeaderCommand::Signal {
-        name: "pushed".into(),
+        name: "pushed".to_string().try_into().unwrap(),
         value: 80.0,
+        at: std::time::Instant::now(),
     };
     commands.send(signal).unwrap();
     let mut ticks = 0;
@@ -2703,13 +2770,86 @@ async fn an_agent_cannot_fill_the_leader_with_warnings() {
     warns.warns = |time| vec!["y".repeat(100_000), format!("{time} {}", "x".repeat(1_000))];
     let cluster = Cluster::of(&[warns]);
     let seen = run(&cluster, coordinator(&cluster, config(100))).await;
-    let warnings = &seen.result().nodes[0].warnings;
+    let (last, warnings) = seen.result().nodes[0].warnings.split_last().unwrap();
     assert!(
         warnings.len() > 10 && warnings.len() <= 16,
         "{}",
         warnings.len()
     );
     assert!(warnings.iter().all(|w| w.ends_with('x')));
+    // That there were others.
+    assert!(last.contains("was left out: warnings"), "{last}");
+
+    // Each report is small.
+    let mut warns = agent("a");
+    warns.warns = |time| (0..60).map(|i| format!("{time} {i}")).collect();
+    let cluster = Cluster::of(&[warns]);
+    let seen = run(&cluster, coordinator(&cluster, config(10))).await;
+    let (last, warnings) = seen.result().nodes[0].warnings.split_last().unwrap();
+    assert_eq!(warnings.len(), 100);
+    assert!(last.contains("was left out: warnings"), "{last}");
+}
+
+/// Somebody may have taken it over. The leader keeps, stores and shows what it says.
+#[tokio::test(start_paused = true)]
+async fn an_agent_cannot_make_a_result_larger_than_the_test_allows() {
+    let floods = |id| Fake {
+        is_flooding: true,
+        ..agent(id)
+    };
+    let cluster = Cluster::of(&[agent("a"), floods("b"), floods("c")]);
+    let mut config = config(10);
+    config.protocol = ProtocolConfig::Http(HttpProtocolConfig {
+        tracked_response_headers: vec!["x-cache".into()],
+        response_signal_headers: serde_json::from_value(json!([{"header": "load"}])).unwrap(),
+        ..Default::default()
+    });
+    let largest = Rc::new(RefCell::new(0));
+    let mut leader = coordinator(&cluster, config);
+    let seen = largest.clone();
+    leader.on_progress(move |view| {
+        let size = serde_json::to_string(view).unwrap().len();
+        let mut largest = seen.borrow_mut();
+        *largest = size.max(*largest);
+    });
+    let result = leader.run().await.unwrap();
+    // All others go on, and so do its requests.
+    assert_eq!(result.error, None);
+    let document = serde_json::to_value(result.document(&[])).unwrap();
+    let agents = document["agents"].as_array().unwrap();
+    assert_eq!(agents[0].get("warnings"), None);
+    for agent in &agents[1..] {
+        let warnings = agent["warnings"].as_array().unwrap();
+        let about = |w: &&serde_json::Value| w.as_str().unwrap().contains("has sent more than");
+        let [warning] = &warnings.iter().filter(about).collect::<Vec<_>>()[..] else {
+            panic!("not one warning about it")
+        };
+        for what in [
+            "headers that the test does not track",
+            "values of headers",
+            "signals that the test does not have",
+            "messages of errors",
+            "reasons for a bottleneck",
+            "workers that are behind",
+            "delays of earlier windows",
+            "threads",
+            "lines of its log",
+            "warnings",
+        ] {
+            assert!(
+                warning.as_str().unwrap().contains(what),
+                "{warning}: {what}"
+            );
+        }
+        assert!(warnings.len() <= 101, "{}", warnings.len());
+        let size = agent.to_string().len();
+        assert!((100_000..400_000).contains(&size), "{size}");
+    }
+    // Both agents, and their sum.
+    let size = document.to_string().len();
+    assert!(size < 1_000_000, "{size}");
+    let largest = *largest.borrow();
+    assert!(largest > 0 && largest < 1_000_000, "{largest}");
 }
 
 #[tokio::test(start_paused = true)]

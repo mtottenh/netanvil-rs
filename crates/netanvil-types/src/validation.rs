@@ -20,6 +20,7 @@ use crate::hidden::HIDDEN;
 use crate::kinds::{is_encrypted, Protocol};
 use crate::old_format::PLACEHOLDER;
 use crate::secret::Secret;
+use crate::signal::SignalName;
 use crate::target::{check_target, quoted};
 use crate::tcp_spec::{TcpFraming, TcpTestMode};
 
@@ -156,17 +157,18 @@ impl TestConfig {
             // In functions of their own.
             targets: _,
             protocol: _,
+            criteria: _,
             // With the default of the protocol, see `request_timeout`.
             timeout: _,
             // Whatever can be read is allowed.
             scheduler: _,
             max_in_flight: _,
             spin: _,
-            criteria: _,
         } = self;
         let protocol = self.protocol.kind();
         self.validate_targets(protocol)?;
         self.validate_rates()?;
+        self.validate_lists()?;
         rate.validate()?;
         if control_trace.is_some() && !matches!(rate, RateConfig::Adaptive { .. }) {
             return fail(
@@ -399,6 +401,72 @@ impl TestConfig {
                 MetricRef::Internal(_) => None,
             })
             .collect()
+    }
+
+    /// What there is one of in every result, report or look at a test cannot be there any
+    /// number of times, and its names cannot be long.
+    fn validate_lists(&self) -> Result<()> {
+        let constraints = match &self.rate {
+            RateConfig::Adaptive { constraints, .. } => constraints.len(),
+            RateConfig::Static { .. } | RateConfig::Step { .. } => 0,
+        };
+        let http = self.protocol.http();
+        let tracked = http.map_or(&[][..], |http| &http.tracked_response_headers);
+        let of_responses = http.map_or(&[][..], |http| &http.response_signal_headers);
+        for (what, number, most) in [
+            (
+                "tracked_response_headers (--track-header)",
+                tracked.len(),
+                MAX_HEADERS,
+            ),
+            (
+                "response_signal_headers (--response-signal)",
+                of_responses.len(),
+                MAX_HEADERS,
+            ),
+            ("rate.constraints", constraints, MAX_CONSTRAINTS),
+            ("criteria (--require)", self.criteria.len(), MAX_CRITERIA),
+        ] {
+            if number > most {
+                return fail(format!(
+                    "{what}: there are {number}, but no more than {most} are supported"
+                ));
+            }
+        }
+        let signals = self.measured_signals().into_iter();
+        for (what, name) in signals
+            .chain(self.used_signals())
+            .map(|name| ("the name of a signal", name))
+            .chain(
+                self.constraint_ids()
+                    .map(|id| ("the id of a constraint", id)),
+            )
+            .chain(
+                tracked
+                    .iter()
+                    .map(|name| ("the name of a tracked header", name.as_str())),
+            )
+        {
+            if name.len() > SignalName::MAX_BYTES {
+                return fail(format!(
+                    "{what} has {} bytes, but no more than {} are possible",
+                    name.len(),
+                    SignalName::MAX_BYTES
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn constraint_ids(&self) -> impl Iterator<Item = &str> {
+        let constraints = match &self.rate {
+            RateConfig::Adaptive { constraints, .. } => constraints.as_slice(),
+            RateConfig::Static { .. } | RateConfig::Step { .. } => &[],
+        };
+        constraints.iter().map(|constraint| match constraint {
+            ConstraintConfig::Threshold(c) => c.id.as_str(),
+            ConstraintConfig::Setpoint(c) => c.id.as_str(),
+        })
     }
 
     /// The limits on every rate in the configuration. Whether they make sense
@@ -649,6 +717,13 @@ fn check_connections(connections: &ConnectionConfig) -> Result<()> {
 /// The most headers that can be configured. A request holds a few more at most,
 /// far below what the client can store.
 pub const MAX_HEADERS: usize = 1000;
+
+/// The most pass/fail criteria. A result has a verdict on each of them.
+pub const MAX_CRITERIA: usize = 1000;
+
+/// The most constraints of an adaptive rate. Each has its own metrics, and all of them are
+/// looked at in each control interval.
+pub const MAX_CONSTRAINTS: usize = 100;
 
 /// Check headers to be added to every request of a test, whether it is about to
 /// start or already running. `body_length` is that of every request, or `None`
@@ -932,6 +1007,77 @@ mod tests {
             c.targets = vec!["tcp://127.0.0.1:9".into()];
             c.protocol = ProtocolConfig::Tcp(options);
         })
+    }
+
+    #[test]
+    fn a_test_has_only_so_many_parts_with_short_names() {
+        let list = |item: &dyn Fn(usize) -> serde_json::Value, number: usize| {
+            (0..number).map(item).collect::<serde_json::Value>()
+        };
+        let check = |field: &str, value: serde_json::Value| {
+            let mut config = serde_json::json!({
+                "targets": ["http://a"],
+                "duration": "10s",
+                "rate": {"type": "Static", "rps": 1.0},
+            });
+            match field {
+                "constraints" => {
+                    config["rate"] = serde_json::json!({
+                        "type": "Adaptive", "initial_rps": 1.0, "constraints": value,
+                        "bounds": {"min_rps": 1.0, "max_rps": 9.0},
+                    });
+                }
+                "criteria" => config[field] = value,
+                _ => config["protocol"] = serde_json::json!({"type": "Http", field: value}),
+            }
+            let config: TestConfig = serde_json::from_value(config).unwrap();
+            config.validate().map_err(|e| e.to_string())
+        };
+        let signal = |i| serde_json::json!({ "header": format!("x-{i}") });
+        let constraint = |id: String, signal: String| {
+            serde_json::json!({
+                "type": "Threshold", "id": id, "threshold": 1.0,
+                "metric": {"name": signal, "direction": "HigherIsWorse"},
+            })
+        };
+        let latency = |i: usize| constraint(i.to_string(), "x".into());
+        for (field, item, most) in [
+            (
+                "tracked_response_headers",
+                &|i: usize| serde_json::Value::String(format!("x-{i}")),
+                1000,
+            ),
+            ("response_signal_headers", &signal, 1000),
+            ("criteria", &|_| "error-rate < 1".into(), 1000),
+            ("constraints", &latency, 100),
+        ]
+            as [(&str, &dyn Fn(usize) -> serde_json::Value, usize); 4]
+        {
+            check(field, list(item, most)).unwrap_or_else(|e| panic!("{field}: {e}"));
+            let error = check(field, list(item, most + 1)).unwrap_err();
+            assert!(error.contains(&format!("no more than {most}")), "{error}");
+        }
+        let long = |bytes| "x".repeat(bytes);
+        for (bytes, is_possible) in [(256, true), (257, false)] {
+            for (field, value) in [
+                (
+                    "response_signal_headers",
+                    serde_json::json!([{"header": "x", "signal_name": long(bytes)}]),
+                ),
+                ("tracked_response_headers", serde_json::json!([long(bytes)])),
+                (
+                    "constraints",
+                    serde_json::json!([constraint(long(bytes), "x".into())]),
+                ),
+                (
+                    "constraints",
+                    serde_json::json!([constraint("x".into(), long(bytes))]),
+                ),
+            ] {
+                let result = check(field, value);
+                assert_eq!(result.is_ok(), is_possible, "{field}: {result:?}");
+            }
+        }
     }
 
     #[test]

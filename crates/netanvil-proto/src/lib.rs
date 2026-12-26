@@ -22,6 +22,7 @@ pub mod history;
 pub mod live;
 pub mod log;
 pub mod messages;
+pub mod possible;
 pub mod prometheus;
 pub mod result;
 pub mod watch;
@@ -31,4 +32,5 @@ pub use messages::{
     HoldResponse, PushSignalRequest, ReleaseResponse, TestStatus, UpdateControllerRequest,
     UpdateMetadataRequest, UpdateRateRequest, UpdateTargetsRequest,
 };
+pub use possible::Possible;
 pub use result::ResultDocument;

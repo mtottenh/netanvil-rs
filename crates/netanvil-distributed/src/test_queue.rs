@@ -19,7 +19,8 @@ use netanvil_serve::{
 };
 use netanvil_types::text::printable;
 use netanvil_types::{
-    ControllerView, HoldCommand, MetricsSource, NetAnvilError, SubmissionPolicy, TestConfig,
+    ControllerView, HoldCommand, MetricsSource, NetAnvilError, SignalName, SignalStore,
+    SubmissionPolicy, TestConfig,
 };
 use tokio::sync::oneshot::Receiver;
 
@@ -77,10 +78,10 @@ struct QueueInner {
 /// their order, and then all others by their number.
 type Turn = (u64, usize);
 
-/// Whose test is being stored, and how large it is.
+/// Whose test is being stored, and how much memory it takes.
 struct Arriving {
     of: Who,
-    bytes: u64,
+    memory: u64,
 }
 
 /// An ID that no other test gets while this is there.
@@ -103,6 +104,8 @@ struct QueueEntry {
     config: Arc<TestConfig>,
     /// How large it is on the disk. `None` for a test that is not stored.
     bytes: Option<u64>,
+    /// About how much memory it takes. 0 for a test that is not stored.
+    memory: u64,
     number: u64,
 }
 
@@ -178,10 +181,14 @@ struct RunningTest {
     /// Live progress from the coordinator.
     progress: Arc<Mutex<Option<LiveView>>>,
     commands: flume::Sender<LeaderCommand>,
+    /// What its coordinator knows of them, or will know when it gets the commands.
+    signals: SignalStore,
     /// It generates no more load, or was cancelled. Changes come too late.
     is_ending: Arc<AtomicBool>,
     /// A client has cancelled it, before the end of its load or after.
     was_cancelled: bool,
+    /// Its rate is held, or will be when it gets the commands.
+    is_held: bool,
 }
 
 /// Why a command was not passed on.
@@ -191,14 +198,14 @@ pub enum NotSent {
     NotRunning,
     #[error("the test is ending and sends no more requests")]
     Ending,
-    /// Not for this client.
+    /// Not for this client, or not now.
     #[error("{}", .0.error)]
-    NotAllowed(Refused),
+    Refused(Refused),
 }
 
 impl From<Refused> for NotSent {
     fn from(refused: Refused) -> Self {
-        Self::NotAllowed(refused)
+        Self::Refused(refused)
     }
 }
 
@@ -281,13 +288,20 @@ fn check_size(test: &JsonSize, targets: usize) -> Result<(), String> {
     })
 }
 
+/// About how much memory a test takes that has this size as JSON.
+fn memory(test: &JsonSize) -> u64 {
+    // For a list of short texts, which takes the most.
+    const OF_A_VALUE: usize = 60;
+    (test.bytes + OF_A_VALUE * test.values()) as u64
+}
+
 /// How a test ended.
 type Outcome = Result<DistributedTestResult, NetAnvilError>;
 
 impl TestQueue {
-    /// How many bytes the waiting tests of one person can have together. One test can
+    /// How much memory the waiting tests of one person can take together. One test can
     /// always wait. The documentation gives this, and is tested with it.
-    pub const MAX_WAITING_BYTES: u64 = 128 * 1024 * 1024;
+    pub const MAX_WAITING_MEMORY: u64 = 128 * 1024 * 1024;
 
     /// How many targets a test can have. An agent looks at each of them before it is ready,
     /// for which there is a limit. With so many, it has several times as long as it needs.
@@ -313,12 +327,13 @@ impl TestQueue {
                 continue;
             };
             let error = if entry.info.status == TestStatus::Queued {
-                match checked(entry.config.clone(), &policy) {
-                    Ok(config) => {
+                match can_still_run(entry.config.clone(), &policy) {
+                    Ok((config, size)) => {
                         tracing::info!(test_id = %info.id, "the test is still queued");
                         let id = info.id.clone();
                         let entry = QueueEntry {
                             config: config.into(),
+                            memory: memory(&size),
                             bytes: Some(store.files().size(&id)),
                             info,
                             number: entry.number,
@@ -399,15 +414,16 @@ impl TestQueue {
         entry.info.plugin_sha256 = plugin_sha256(&entry.config);
         let stored = entry.to_store(None);
         let json = entry_json(&stored)?;
-        let bytes = json.len() as u64;
-        entry.bytes = Some(bytes);
+        entry.bytes = Some(json.len() as u64);
+        entry.memory = memory(&size);
         let files = {
             let mut inner = self.lock();
-            inner.check_room(by.who(), bytes)?;
+            inner.check_room(by.who(), entry.memory)?;
             // Until it is in the queue, others must not take the same room.
             let of = by.who().clone();
             let id = reserved.id.clone();
-            inner.arriving.insert(id, Some(Arriving { of, bytes }));
+            let memory = entry.memory;
+            inner.arriving.insert(id, Some(Arriving { of, memory }));
             inner.store.files().clone()
         };
         files.write_new(&stored.info.id, &json)?;
@@ -454,6 +470,7 @@ impl TestQueue {
             info: TestInfo::queued(id.clone(), summary),
             config: config.into(),
             bytes: None,
+            memory: 0,
             number,
         };
         let queue = self.clone();
@@ -519,6 +536,15 @@ impl TestQueue {
         })
     }
 
+    /// About how much [`list`](Self::list) returns, in bytes.
+    pub fn size_of_list(&self) -> u64 {
+        // Usual for a test that has not failed.
+        const USUAL: usize = 512;
+        let inner = self.lock();
+        let size = |test: &TestInfo| USUAL + test.error.as_ref().map_or(0, String::len);
+        inner.infos().map(|test| size(test) as u64).sum()
+    }
+
     /// How much [`get_entry`](Self::get_entry) has to read, in bytes.
     pub fn size_of_entry(&self, id: &TestId) -> u64 {
         let inner = self.lock();
@@ -556,47 +582,55 @@ impl TestQueue {
         Some((info, news.unwrap_or_default()))
     }
 
-    /// Pass a change to the running test, for somebody who may control it.
-    fn change(
-        &self,
-        id: &TestId,
-        by: &Caller,
-        command: LeaderCommand,
-        what: &str,
-    ) -> Result<(), NotSent> {
+    /// About how large the answer to this question is.
+    pub fn bytes_of_news(&self, id: &TestId, question: &Question) -> u64 {
+        let live = self.live.as_ref();
+        live.map_or(0, |live| live.bytes_of_news(id, question) as u64)
+    }
+
+    /// Hold the rate of the running test, for somebody who may control it.
+    pub fn send_hold(&self, id: &TestId, rps: f64, by: &Caller) -> Result<(), NotSent> {
         let mut inner = self.lock();
         inner.check_control(id, by)?;
-        inner.send(id, command)?.changed(by.who(), what);
+        let test = inner.send(id, LeaderCommand::Hold(HoldCommand::Hold(rps)))?;
+        let what = format!("hold at {rps} requests/s");
+        test.changed(by.who(), &what);
         Ok(())
     }
 
-    /// Send a hold command to the currently running test.
-    pub fn send_hold(&self, id: &TestId, rps: f64, by: &Caller) -> Result<(), NotSent> {
-        let command = LeaderCommand::Hold(HoldCommand::Hold(rps));
-        self.change(id, by, command, &format!("hold at {rps} requests/s"))
-    }
-
-    /// Send a release command to the currently running test.
-    pub fn send_release(&self, id: &TestId, by: &Caller) -> Result<(), NotSent> {
-        let command = LeaderCommand::Hold(HoldCommand::Release);
-        self.change(id, by, command, "release")
+    /// The same to end that. Returns whether the rate was held.
+    pub fn send_release(&self, id: &TestId, by: &Caller) -> Result<bool, NotSent> {
+        let mut inner = self.lock();
+        inner.check_control(id, by)?;
+        let was_held = inner.running(id).is_some_and(|test| test.is_held);
+        let test = inner.send(id, LeaderCommand::Hold(HoldCommand::Release))?;
+        if was_held {
+            test.changed(by.who(), "release");
+        }
+        Ok(was_held)
     }
 
     /// Push an external signal to the currently running test, whosever that is.
     pub fn send_signal(
         &self,
         id: &TestId,
-        name: String,
+        name: SignalName,
         value: f64,
         by: &Caller,
     ) -> Result<(), NotSent> {
         by.require(Permission::PushSignal)?;
+        let at = tokio::time::Instant::now().into_std();
+        let mut inner = self.lock();
+        if let Some(running) = inner.running_mut(id) {
+            let pushed = running.signals.push(name.clone(), value, at);
+            pushed.map_err(|e| Refused::new(StatusCode::TOO_MANY_REQUESTS, e.to_string()))?;
+        }
         let command = LeaderCommand::Signal {
             name: name.clone(),
             value,
+            at,
         };
-        let mut inner = self.lock();
-        inner.send(id, command)?.got_signal(by.who(), &name);
+        inner.send(id, command)?.got_signal(by.who(), name.as_str());
         Ok(())
     }
 
@@ -649,24 +683,31 @@ impl TestQueue {
     /// has ended by itself is not cancelled by the first call, as the client could not
     /// know that. The second call ends the wait for requests in flight.
     pub fn cancel(&self, id: &TestId, by: &Caller) -> Result<CancelResult, Refused> {
-        self.end(id, None, by)
+        self.end(id, None, by).map(|(result, _)| result)
     }
 
     /// The same for somebody who knows whether the test still sends requests: `now`
     /// says whether to wait for those in flight. Calling it again changes nothing.
     pub fn stop(&self, id: &TestId, now: bool, by: &Caller) -> Result<CancelResult, Refused> {
-        self.end(id, Some(now), by)
+        self.end(id, Some(now), by).map(|(result, _)| result)
     }
 
-    fn end(&self, id: &TestId, now: Option<bool>, by: &Caller) -> Result<CancelResult, Refused> {
-        let (result, to_store) = {
+    /// [`stop`](Self::stop), or [`cancel`](Self::cancel) if there is no `now`. Also returns
+    /// whether that has changed anything.
+    pub fn end(
+        &self,
+        id: &TestId,
+        now: Option<bool>,
+        by: &Caller,
+    ) -> Result<(CancelResult, bool), Refused> {
+        let (ended, to_store) = {
             let mut inner = self.lock();
             inner.check_control(id, by)?;
             inner.cancel(id, now, Some(by.who()))
         };
         Ok(match self.store(to_store) {
-            Err(e) if e.can_run_again => CancelResult::NotForGood(e.why),
-            _ => result,
+            Err(e) if e.can_run_again => (CancelResult::NotForGood(e.why), true),
+            _ => ended,
         })
     }
 
@@ -706,7 +747,7 @@ impl TestQueue {
         let mut inner = self.lock();
         match inner.is_own(id) {
             // Such a test is not stored.
-            true => inner.cancel(id, now, None).0,
+            true => inner.cancel(id, now, None).0 .0,
             false => CancelResult::NotFound,
         }
     }
@@ -896,8 +937,10 @@ impl TestQueue {
                 entry: entry.clone(),
                 progress,
                 commands: coordinator.commands(),
+                signals: SignalStore::default(),
                 is_ending,
                 was_cancelled: false,
+                is_held: false,
             });
             let shown = entry.config.clone();
             (entry.bytes.map(|_| (entry, files)), shown)
@@ -1028,21 +1071,26 @@ impl QueueInner {
     /// The configuration of such a test is only kept if it is not larger than this.
     const LARGEST_UNSTORED: u64 = 1024 * 1024;
 
-    /// Whether another test of somebody can wait, which has so many bytes. All that wait
-    /// are in memory.
-    fn check_room(&self, who: &Who, bytes: u64) -> Result<(), EnqueueError> {
+    /// Whether another test of somebody can wait, which takes so much memory. All that wait
+    /// are there.
+    fn check_room(&self, who: &Who, memory: u64) -> Result<(), EnqueueError> {
         // Small ones take some memory, too.
-        const LEAST: u64 = 4 * 1024;
+        const LEAST: u64 = 8 * 1024;
         let is_own = |e: &&QueueEntry| e.info.submitted_by.as_ref().is_some_and(|o| o.is(who));
-        let own = self.pending.iter().filter(is_own).filter_map(|e| e.bytes);
+        let own = self
+            .pending
+            .iter()
+            .filter(is_own)
+            .filter(|e| e.bytes.is_some());
+        let own = own.map(|e| e.memory);
         let arriving = self.arriving.values().flatten();
         let arriving = arriving
             .filter(|test| test.of.is(who))
-            .map(|test| test.bytes);
+            .map(|test| test.memory);
         let (mut tests, mut waiting) = (0, 0);
-        for bytes in own.chain(arriving) {
+        for memory in own.chain(arriving) {
             tests += 1;
-            waiting += bytes.max(LEAST);
+            waiting += memory.max(LEAST);
         }
         if tests >= TestQueue::MAX_WAITING_TESTS {
             return Err(EnqueueError::TooMuch(format!(
@@ -1051,17 +1099,17 @@ impl QueueInner {
                 TestQueue::MAX_WAITING_TESTS
             )));
         }
-        if waiting == 0 || waiting + bytes.max(LEAST) <= TestQueue::MAX_WAITING_BYTES {
+        if waiting == 0 || waiting + memory.max(LEAST) <= TestQueue::MAX_WAITING_MEMORY {
             return Ok(());
         }
         let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);
         Err(EnqueueError::TooMuch(format!(
-            "your tests that are waiting have {:.1} MiB together, and this one has {:.1} MiB, but \
-             no more than {:.0} MiB can wait: submit it again when others have run, or make its \
-             plugin or body smaller",
+            "your tests that are waiting take {:.1} MiB of memory together, and this one takes \
+             {:.1} MiB, but no more than {:.0} MiB are possible: submit it again when others have \
+             run, or make its plugin, body or lists smaller",
             mib(waiting),
-            mib(bytes),
-            mib(TestQueue::MAX_WAITING_BYTES)
+            mib(memory),
+            mib(TestQueue::MAX_WAITING_MEMORY)
         )))
     }
 
@@ -1138,75 +1186,105 @@ impl QueueInner {
         })
     }
 
+    /// How many commands can wait for the coordinator. It takes them at once, except for a
+    /// second or two when an agent does not answer.
+    const MOST_COMMANDS: usize = 1000;
+
     /// Pass something to the running test.
     fn send(&mut self, id: &TestId, command: LeaderCommand) -> Result<&mut TestInfo, NotSent> {
         let test = self.running_mut(id).ok_or(NotSent::NotRunning)?;
         if test.is_ending.load(Ordering::Relaxed) {
             return Err(NotSent::Ending);
         }
+        if test.commands.len() >= Self::MOST_COMMANDS {
+            let why = "too many changes wait for the test to take them: try again later";
+            return Err(Refused::new(StatusCode::TOO_MANY_REQUESTS, why).into());
+        }
+        let holds = match &command {
+            LeaderCommand::Hold(command) => matches!(command, HoldCommand::Hold(_)),
+            _ => test.is_held,
+        };
         let sent = test.commands.send(command);
         sent.map_err(|_| NotSent::Ending)?;
+        test.is_held = holds;
         Ok(&mut test.entry.info)
     }
 
-    /// See [`TestQueue::cancel`] and, if `now` is given, [`TestQueue::stop`]. If the test
-    /// has ended with this, that has to be stored.
+    /// See [`TestQueue::end`]. If the test has ended with this, that has to be stored.
     fn cancel(
         &mut self,
         id: &TestId,
         now: Option<bool>,
         by: Option<&Who>,
-    ) -> (CancelResult, Option<ToStore>) {
+    ) -> ((CancelResult, bool), Option<ToStore>) {
         if let Some(mut entry) = self.pending.remove(id) {
             entry.info.stopped_by = by.cloned();
             let to_store = self.end(entry, TestStatus::Cancelled, None, None);
-            return (CancelResult::Cancelled, to_store);
+            return ((CancelResult::Cancelled, true), to_store);
         }
         (self.cancel_running(id, now, by), None)
     }
 
-    fn cancel_running(&mut self, id: &TestId, now: Option<bool>, by: Option<&Who>) -> CancelResult {
+    fn cancel_running(
+        &mut self,
+        id: &TestId,
+        now: Option<bool>,
+        by: Option<&Who>,
+    ) -> (CancelResult, bool) {
         let running = self.running.as_mut();
         if let Some(running) = running.filter(|test| test.entry.info.id == *id) {
             let is_second = std::mem::replace(&mut running.was_cancelled, true);
             let now = now.unwrap_or(is_second);
-            if now && !self.store.unwanted().contains(&id.0) {
+            let ends_wait = now && !self.store.unwanted().contains(&id.0);
+            if ends_wait {
                 let mut ids = self.store.unwanted().to_vec();
                 ids.push(id.0.clone());
                 self.store.set_unwanted(ids);
             }
             let was_ending = running.is_ending.swap(true, Ordering::Relaxed);
+            // Even if others have to wait.
             let _ = running.commands.send(match now {
                 true => LeaderCommand::CancelNow,
                 false => LeaderCommand::Cancel,
             });
+            // The first one decides what the next one does.
+            let has_changed = !was_ending || !is_second || ends_wait;
             if was_ending && !now {
-                return CancelResult::OnlyWaiting;
+                return (CancelResult::OnlyWaiting, has_changed);
             }
             let stopped_by = &mut running.entry.info.stopped_by;
             *stopped_by = stopped_by.take().or(by.cloned());
-            return CancelResult::Stopping;
+            return (CancelResult::Stopping, has_changed);
         }
-        match self.info(id) {
+        let result = match self.info(id) {
             Some(info) => CancelResult::AlreadyDone(info.status),
             None => CancelResult::NotFound,
-        }
+        };
+        (result, false)
     }
 
     fn unstored(&self, id: &TestId) -> Option<&Finished> {
         self.unstored.iter().find(|t| t.info.id == *id)
     }
 
-    fn list(&self) -> Vec<TestInfo> {
-        // The state in memory is newer than the stored one.
+    /// The state in memory, which is newer than the stored one.
+    fn in_memory(&self) -> impl Iterator<Item = &TestInfo> {
         let running = self.running.iter().map(|r| &r.entry.info);
-        let in_memory = running
+        running
             .chain(self.pending.iter().map(|e| &e.info))
-            .chain(self.unstored.iter().map(|t| &t.info));
+            .chain(self.unstored.iter().map(|t| &t.info))
+    }
+
+    /// All that is known of all tests, of some of them twice.
+    fn infos(&self) -> impl Iterator<Item = &TestInfo> {
+        self.store.infos().chain(self.in_memory())
+    }
+
+    fn list(&self) -> Vec<TestInfo> {
         let mut all = self.store.list();
         let places = all.iter().enumerate();
         let places: HashMap<_, _> = places.map(|(at, test)| (test.id.clone(), at)).collect();
-        for test in in_memory {
+        for test in self.in_memory() {
             match places.get(&test.id) {
                 Some(at) => all[*at] = test.clone(),
                 None => all.push(test.clone()),
@@ -1371,6 +1449,18 @@ fn checked(mut config: TestConfig, policy: &SubmissionPolicy) -> Result<TestConf
     Ok(config)
 }
 
+/// The same for a test that waits since before the leader was started. That may have been
+/// one with other limits.
+fn can_still_run(
+    config: TestConfig,
+    policy: &SubmissionPolicy,
+) -> Result<(TestConfig, JsonSize), String> {
+    let config = checked(config, policy)?;
+    let size = JsonSize::of(&config).map_err(|e| e.to_string())?;
+    check_size(&size, config.targets.len())?;
+    Ok((config, size))
+}
+
 /// Result of attempting to cancel a test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelResult {
@@ -1404,7 +1494,10 @@ mod tests {
     use netanvil_certs::testing::machine;
     use netanvil_proto::cluster::{PrepareRequest, MAX_WORD_BYTES};
     use netanvil_serve::{Kind, Port};
-    use netanvil_types::{PlannedLoad, RequestBody};
+    use netanvil_types::{
+        HttpProtocolConfig, PlannedLoad, ProtocolConfig, RateConfig, RequestBody,
+    };
+    use serde_json::json;
 
     use super::*;
     use crate::result_store::tests::{distributed, entry};
@@ -1552,8 +1645,10 @@ mod tests {
             entry: inner.take_first(&id).unwrap(),
             progress: Arc::default(),
             commands: flume::unbounded().0,
+            signals: SignalStore::default(),
             is_ending: Arc::new(is_ending.into()),
             was_cancelled: false,
+            is_held: false,
         });
         drop(inner);
         (queue, id)
@@ -1680,7 +1775,7 @@ mod tests {
         let olga = operator("olga");
         let id = submit(&queue, &olga);
         let (result, to_store) = queue.lock().cancel(&id, None, Some(olga.who()));
-        assert_eq!(result, CancelResult::Cancelled);
+        assert_eq!(result, (CancelResult::Cancelled, true));
         let shown = || {
             let of_list = queue.list().into_iter().map(|test| test.status);
             let of_list: Vec<_> = of_list.collect();
@@ -1786,6 +1881,7 @@ mod tests {
                 info: test.info,
                 config,
                 bytes: Some(1),
+                memory: 1,
                 number,
             };
             inner.pending.insert(id, (number, 0), entry);
@@ -1867,10 +1963,115 @@ mod tests {
         }
     }
 
+    /// Only what is different afterwards counts as a change, which has a line in the audit log.
+    #[test]
+    fn whoever_repeats_an_end_changes_nothing() {
+        let [ann, bob] = ["ann", "bob"].map(operator);
+        let (cancel, wait, now) = (None, Some(false), Some(true));
+        for (is_ending, ends) in [
+            (
+                false,
+                &[(cancel, true), (cancel, true), (cancel, false)][..],
+            ),
+            (
+                false,
+                &[(wait, true), (wait, false), (now, true), (now, false)],
+            ),
+            (false, &[(now, true), (wait, false), (cancel, false)]),
+            (false, &[(wait, true), (cancel, true), (wait, false)]),
+            // After the first one, the next one is the second.
+            (true, &[(cancel, true), (cancel, true), (cancel, false)]),
+            (true, &[(wait, true), (wait, false)]),
+        ] {
+            let (queue, id) = with_running(is_ending);
+            for (i, &(now, expected)) in ends.iter().enumerate() {
+                let by = [&ann, &bob][i % 2];
+                let has_changed = queue.end(&id, now, by).unwrap().1;
+                assert_eq!(has_changed, expected, "{is_ending} {ends:?}: {i}");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let id = submit(&queue, &ann);
+        let done = CancelResult::AlreadyDone(TestStatus::Cancelled);
+        for expected in [(CancelResult::Cancelled, true), (done, false)] {
+            assert_eq!(queue.end(&id, None, &bob), Ok(expected));
+        }
+
+        let (queue, id) = with_running(false);
+        let (commands, _received) = flume::unbounded();
+        queue.lock().running.as_mut().unwrap().commands = commands;
+        let changes = || queue.get_info(&id).unwrap().changes.len();
+        assert_eq!(queue.send_release(&id, &ann), Ok(false));
+        assert_eq!(changes(), 0);
+        for _ in 0..2 {
+            queue.send_hold(&id, 5.0, &ann).unwrap();
+        }
+        assert_eq!(queue.send_release(&id, &bob), Ok(true));
+        assert_eq!(queue.send_release(&id, &bob), Ok(false));
+        assert_eq!(changes(), 3);
+        // Something else in between makes no difference.
+        queue.send_hold(&id, 5.0, &ann).unwrap();
+        queue
+            .send_signal(&id, "load".to_string().try_into().unwrap(), 1.0, &ann)
+            .unwrap();
+        assert_eq!(queue.send_release(&id, &bob), Ok(true));
+    }
+
+    /// A coordinator that does not listen for a while.
+    #[test]
+    fn only_so_many_changes_wait_but_a_test_can_always_be_cancelled() {
+        let olga = operator("olga");
+        let (queue, id) = with_running(false);
+        let (commands, received) = flume::unbounded();
+        queue.lock().running.as_mut().unwrap().commands = commands;
+        for _ in 0..QueueInner::MOST_COMMANDS {
+            queue.send_hold(&id, 1.0, &olga).unwrap();
+        }
+        let Err(NotSent::Refused(refused)) = queue.send_hold(&id, 1.0, &olga) else {
+            panic!("it was not refused");
+        };
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        received.recv().unwrap();
+        queue.send_hold(&id, 1.0, &olga).unwrap();
+        assert_eq!(queue.cancel(&id, &olga), Ok(CancelResult::Stopping));
+        let last = received.drain().last();
+        assert!(matches!(last, Some(LeaderCommand::Cancel)));
+    }
+
+    /// Small values take more memory than their text.
+    #[test]
+    fn a_waiting_test_counts_with_the_memory_that_it_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let headers = (0..1000).map(|i| (format!("a{i}"), "b".into())).collect();
+        let test = TestConfig {
+            protocol: ProtocolConfig::Http(HttpProtocolConfig {
+                headers,
+                ..Default::default()
+            }),
+            ..config()
+        };
+        let queue = open();
+        let id = queue.enqueue(test, &operator("ann")).unwrap();
+        let of = |queue: &TestQueue| {
+            let mut inner = queue.lock();
+            let test = inner.pending.get_mut(&id).unwrap();
+            (test.bytes.unwrap(), test.memory)
+        };
+        let (bytes, memory) = of(&queue);
+        assert!(bytes < 60_000 && memory > 180_000, "{bytes} {memory}");
+        drop(queue);
+        // Also after a restart, and with the same result.
+        let (_, after) = of(&open());
+        assert!(after.abs_diff(memory) < 1000, "{after} {memory}");
+    }
+
     /// As if the test had this size. Really large ones would make this slow.
     fn resize(queue: &TestQueue, id: &TestId, bytes: u64) {
         let mut inner = queue.lock();
-        inner.pending.get_mut(id).unwrap().bytes = Some(bytes);
+        let test = inner.pending.get_mut(id).unwrap();
+        (test.bytes, test.memory) = (Some(bytes), bytes);
     }
 
     #[test]
@@ -1881,9 +2082,9 @@ mod tests {
         let [ann, bob] = ["ann", "bob"].map(operator);
         let first = queue.enqueue(config(), &ann).unwrap();
         for (bytes, has_room) in [
-            // Each test counts as 4 KiB at least.
-            (TestQueue::MAX_WAITING_BYTES - 4096, true),
-            (TestQueue::MAX_WAITING_BYTES - 4095, false),
+            // Each test counts as 8 KiB at least.
+            (TestQueue::MAX_WAITING_MEMORY - 8192, true),
+            (TestQueue::MAX_WAITING_MEMORY - 8191, false),
             // Others may be larger than all together.
             (u64::MAX / 2, false),
         ] {
@@ -1899,7 +2100,7 @@ mod tests {
                     // Unlike with a wrong test, it is worth to submit it again.
                     assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
                     let why = refused.error;
-                    assert!(why.contains("no more than 128 MiB can wait"), "{why}");
+                    assert!(why.contains("no more than 128 MiB are possible"), "{why}");
                 }
             }
             queue.enqueue(config(), &bob).unwrap();
@@ -1986,6 +2187,119 @@ mod tests {
         let file = std::fs::metadata(dir.path().join(format!("{id}.json"))).unwrap();
         assert_eq!(sizes(&queue), [Some(file.len())]);
         assert_eq!(sizes(&open()), [Some(file.len())]);
+    }
+
+    /// Older releases accepted them. Each has an error that says what is wrong with it,
+    /// and the others go on.
+    #[test]
+    fn waiting_tests_beyond_the_limits_fail_when_the_leader_is_started() {
+        let long = "x".repeat(257);
+        let constraint = |id: &str, metric: serde_json::Value| json!({"type": "Setpoint", "id": id, "metric": metric, "target": 50.0});
+        let adaptive = |constraints: Vec<serde_json::Value>| {
+            let bounds = json!({"min_rps": 1.0, "max_rps": 9.0});
+            json!({"type": "Adaptive", "bounds": bounds, "constraints": constraints})
+        };
+        let internal = json!("LatencyP99");
+        let external = |name: &str| json!({"name": name});
+        let constraints = (0..101).map(|i| constraint(&format!("c{i}"), internal.clone()));
+        let headers: Vec<_> = (0..1001).map(|i| format!("x-{i}")).collect();
+        let signals = headers.iter().map(|name| json!({"header": name}));
+        let source = json!({"url": "http://127.0.0.1:1/", "field": long});
+        let cases = [
+            ("criteria", json!(vec!["error-rate < 1"; 1001]), "criteria"),
+            ("tracked_response_headers", json!(headers), "there are 1001"),
+            ("tracked_response_headers", json!([long]), "257 bytes"),
+            (
+                "response_signal_headers",
+                signals.collect(),
+                "there are 1001",
+            ),
+            (
+                "response_signal_headers",
+                json!([{"header": "x", "signal_name": long}]),
+                "257 bytes",
+            ),
+            ("external_metrics", source, "257 bytes"),
+            ("rate", adaptive(constraints.collect()), "there are 101"),
+            (
+                "rate",
+                adaptive(vec![constraint(&long, internal.clone())]),
+                "257 bytes",
+            ),
+            (
+                "rate",
+                adaptive(vec![constraint("c", external(&long))]),
+                "257 bytes",
+            ),
+            (
+                "targets",
+                json!(vec!["http://a"; TestQueue::MAX_TARGETS + 1]),
+                "500001 targets",
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (number, (field, value, _)) in (1..).zip(&cases) {
+            let mut test = json!(entry(number, TestStatus::Queued));
+            let place = match test["config"].get(field) {
+                Some(_) => &mut test["config"],
+                None => &mut test["config"]["protocol"],
+            };
+            place[field] = value.clone();
+            // Otherwise, the test would be about something else.
+            serde_json::from_value::<TestConfig>(test["config"].clone()).unwrap();
+            std::fs::write(
+                dir.path().join(format!("t-{number}.json")),
+                test.to_string(),
+            )
+            .unwrap();
+        }
+        let last = cases.len() as u64 + 1;
+        let allowed = entry_json(&entry(last, TestStatus::Queued)).unwrap();
+        std::fs::write(dir.path().join(format!("t-{last}.json")), allowed).unwrap();
+
+        // The second time, it reads what it has stored the first time.
+        for _ in 0..2 {
+            let queue = TestQueue::new(ResultStore::open(dir.path(), 100).unwrap());
+            assert_eq!(queue.list().len(), cases.len() + 1);
+            for (number, (field, _, expected)) in (1..).zip(&cases) {
+                let id = TestId(format!("t-{number}"));
+                let (test, _) = queue.get_finished(&id).expect(field);
+                assert_eq!(test.status, TestStatus::Failed, "{field}");
+                assert!(test.completed_at.is_some() && test.not_stored.is_none());
+                let error = test.error.unwrap();
+                assert!(error.contains(expected), "{field}: {error}");
+                assert!(!error.contains(&long) && error.len() < 300, "{error}");
+            }
+            let first = queue.lock().pending.first().map(|e| e.info.id.0.clone());
+            assert_eq!(first, Some(format!("t-{last}")));
+        }
+    }
+
+    /// Only new ones have to wait until there is room.
+    #[test]
+    fn waiting_tests_that_take_too_much_memory_together_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let ann = operator("ann");
+        // A step is three values.
+        let steps = (0..400_000).map(|at| (Duration::from_secs(at), 1.0));
+        let rate = RateConfig::Step {
+            steps: steps.collect(),
+        };
+        for number in 1..=2 {
+            let mut test = entry(number, TestStatus::Queued);
+            test.info.submitted_by = Some(ann.who().clone());
+            test.config.rate = rate.clone();
+            let json = entry_json(&test).unwrap();
+            std::fs::write(dir.path().join(format!("t-{number}.json")), json).unwrap();
+        }
+        let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let waits = |test: &TestInfo| test.status == TestStatus::Queued;
+        assert_eq!(queue.list().iter().filter(|t| waits(t)).count(), 2);
+        let refused = Refused::from(queue.enqueue(config(), &ann).unwrap_err());
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        let first = TestId("t-1".into());
+        assert_eq!(queue.cancel(&first, &ann), Ok(CancelResult::Cancelled));
+        queue.enqueue(config(), &ann).unwrap();
     }
 
     /// To store one that is large takes longer than to store the next one.
@@ -2084,8 +2398,10 @@ mod tests {
             entry,
             progress: Arc::default(),
             commands: flume::unbounded().0,
+            signals: SignalStore::default(),
             is_ending: Arc::default(),
             was_cancelled: false,
+            is_held: false,
         });
         let to_store = inner.record_outcome(Ok(distributed()));
         // To copy a large one would hold up everybody who needs the queue.

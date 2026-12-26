@@ -529,6 +529,15 @@ Apart from the names:
   releases have stored.
 - Queued tests that contain a password or a private key fail if the leader daemon
   is restarted, as those are no longer stored.
+- Tests that were waiting in a leader daemon run when the new release is started. Those
+  of 0.1.36 are there as well, which forgot them whenever it was restarted, but went on
+  to list them as `queued`. Look for this status in `GET /tests` before the upgrade: to
+  get rid of such a test, remove its file from `--results-dir` while no daemon runs.
+- A waiting test that the new release does not accept, for example because it is beyond
+  one of the limits below, does not run. It has the status `failed`, with an `error` that
+  says why, and the others go on. Tests that have ended stay as they are, whatever is in
+  them. If a setting cannot even be read, such as a `mode` of TCP that does not exist,
+  then `GET /tests/{id}` has no `config`, and the file is not changed.
 - Headers that would fail every request are refused, at the start of a test and by
   `PUT /headers`, which answers 400:
   - an invalid name or value, and any header for a protocol other than HTTP;
@@ -544,14 +553,29 @@ Apart from the names:
 - A test can still have up to 64 MiB, but no more than 2,000,000 values. This concerns
   a plugin above 2 MB as an array of numbers: write it as base64 text.
 - A test for agents can have at most 500,000 targets.
-- Up to 1,000 tests of one person can wait, with 128 MiB together. `POST /tests` answers
-  429 if there are more, and 503 if others are just submitting several large ones. Such
-  a test can be submitted again later. Those that are waiting during the upgrade stay. See
-  [the limits](architecture.md#limits-for-large-tests).
+- Up to 1,000 tests of one person can wait, which take up to 128 MiB of memory together.
+  `POST /tests` answers 429 if there are more, and 503 if others are just submitting
+  several large ones. Such a test can be submitted again later. Those that are waiting
+  during the upgrade stay, however many they are. See [the limits](architecture.md#limits-for-large-tests).
 - A program that submits tests, however small, should send their `Content-Length`. The
   service cannot know how large a body with `Transfer-Encoding: chunked` will be, so it
   counts as a large one: one person can only submit one at a time, and may have to wait
   for others.
+- A test can have at most 1,000 `criteria`, 1,000 `tracked_response_headers`, 1,000
+  `response_signal_headers` and 100 `constraints`. The names of signals and of tracked
+  headers and the `id` of a constraint can have up to 256 bytes.
+- `PUT /signal` answers 400 if the name has more than 256 bytes, and 429 if a test gets
+  more than 100 different ones within 9 seconds. `PUT /rate` and other changes are
+  answered with 429 if a test cannot take them as fast as they come.
+- One person can make 600 changes within a minute, among them the tests that they
+  submit, at a leader daemon and at the control API of a `test`. The next one is answered
+  with 429, and `Retry-After` says when there is room again. Signals do not count, and a
+  test, or the hold of its rate, can always be ended.
+- One user can log in 600 times within a minute, and then gets 503.
+- The values of all tracked headers of a node can have 256 KiB together. Beyond that they
+  are counted as other values, as they already are beyond 100 values of a header.
+- A line of the log is cut after 8 KiB. If the same place in the program writes more
+  than 1,000 lines within a minute, the rest of them is left out, which the log says.
 - The ID of a test ends with 8 random characters instead of 4.
 
 #### Gains of a setpoint

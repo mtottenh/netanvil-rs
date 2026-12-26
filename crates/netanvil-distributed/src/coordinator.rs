@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 use futures::future::{join, join_all, LocalBoxFuture};
 use futures::stream::{FuturesUnordered, StreamExt};
 use netanvil_core::clock::Clock;
-use netanvil_core::control_loop::{override_signals, ControlLoop, Holds};
+use netanvil_core::control_loop::{log_signals, override_signals, ControlLoop, Holds};
 use netanvil_core::Limits;
 use netanvil_core::TraceFile;
 use netanvil_metrics::histogram::quantile_ns;
@@ -25,6 +25,7 @@ use netanvil_proto::cluster::{
     TestReport, TestRequest, WindowReport, PROTOCOL_VERSION, RELEASE,
 };
 use netanvil_proto::live::{AgentWindow, LiveAgent, NodePart, Window};
+use netanvil_proto::possible::{LeftOut, Possible, MAX_WARNINGS, MAX_WARNING_BYTES, WARNINGS};
 use netanvil_proto::result::{AgentSection, Figures, SaturationSection, Totals};
 use netanvil_proto::watch::State;
 use netanvil_proto::{LiveView, ResultDocument, LEADER_START_TIMEOUT};
@@ -32,8 +33,8 @@ use netanvil_serve::Name;
 use netanvil_types::text::printable;
 use netanvil_types::{
     ControllerView, Criterion, FailureKind, HoldCommand, Measured, MetricsSummary, NetAnvilError,
-    NodeId, NodeState, Placement, RateConfig, RateController, Result, SaturationInfo, SignalStore,
-    TestConfig, Verdict, REQUEST_FAILED,
+    NodeId, NodeState, Placement, RateConfig, RateController, Result, SaturationInfo, SignalName,
+    SignalStore, TestConfig, Verdict, REQUEST_FAILED,
 };
 
 use tokio::time::Instant;
@@ -67,9 +68,6 @@ pub const STOP_NOW_TIMEOUT: Duration = Duration::from_secs(4);
 const STRAGGLER_GRACE: Duration = Duration::from_secs(2);
 /// Added to the time that an agent needs to finish.
 pub const FINISH_MARGIN: Duration = Duration::from_secs(5);
-/// Bytes of an agent's warnings that are kept. It has a few sentences at most,
-/// unless somebody has taken it over and wants to fill the leader's memory and log.
-const MAX_WARNINGS: usize = 16 * 1024;
 
 /// Async signal source: called each tick to get external signals.
 pub type AsyncSignalSource =
@@ -89,8 +87,10 @@ pub enum LeaderCommand {
     CancelNow,
     Hold(HoldCommand),
     Signal {
-        name: String,
+        name: SignalName,
         value: f64,
+        /// When it has arrived. This can wait for a while.
+        at: std::time::Instant,
     },
     UpdateController {
         action: String,
@@ -216,6 +216,8 @@ struct Node {
     invalid: bool,
     /// See [`NodeOutcome::warnings`]. Logged already.
     warnings: Vec<String>,
+    /// See [`Possible`].
+    left_out: LeftOut,
     /// The kinds of errors that the log has a message of.
     logged_errors: Vec<FailureKind>,
     /// When the latest report arrived. No earlier than the moment from which
@@ -303,6 +305,36 @@ impl Node {
         }
     }
 
+    /// What it said was too much, or about something that is not there. The log has a line
+    /// for the first time.
+    fn leave_out(&mut self, more: LeftOut) {
+        if self.left_out.is_empty() && !more.is_empty() {
+            self.left_out = more;
+            tracing::warn!("{} ({}): {}", self.id, self.addr, self.about_left_out());
+        } else {
+            self.left_out.extend(more);
+        }
+    }
+
+    fn about_left_out(&self) -> String {
+        let what: Vec<_> = self.left_out.iter().copied().collect();
+        format!(
+            "this agent has sent more than there can be in this test, and that was left out: {}. \
+             No agent of this release does that, so do not trust its other numbers either, and \
+             look at its machine",
+            what.join("; ")
+        )
+    }
+
+    /// See [`NodeOutcome::warnings`].
+    fn all_warnings(&self) -> Vec<String> {
+        let mut all = self.warnings.clone();
+        if !self.left_out.is_empty() {
+            all.push(self.about_left_out());
+        }
+        all
+    }
+
     /// Say why its requests fail, once for each kind of error.
     fn log_first_errors(&mut self, window: &WindowReport) {
         for error in window.first_errors.list() {
@@ -354,6 +386,7 @@ pub struct DistributedCoordinator<C> {
     config: TestConfig,
     test: TestRef,
     lease: Duration,
+    possible: Possible,
     nodes: Vec<Node>,
     /// What is known about each of them. In the same order while the test runs.
     agents: Arc<Mutex<Vec<AgentStatus>>>,
@@ -424,6 +457,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             addrs,
             test,
             lease: lease_for(config.control_interval),
+            possible: Possible::of(&config),
             nodes: Vec::new(),
             agents: Arc::default(),
             memory: Rc::new(NoMemory),
@@ -648,6 +682,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 error: None,
                 invalid: false,
                 warnings: Vec::new(),
+                left_out: LeftOut::new(),
                 logged_errors: Vec::new(),
                 reported: Instant::now(),
                 reported_at_ms: 0,
@@ -1154,14 +1189,12 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
 
         let previous = self.control.rate();
         if let Some(mut summary) = summary {
-            let pushed = self.pushed_signals.current(std::time::Instant::now());
+            let pushed = self.pushed_signals.current(Instant::now().into_std());
             override_signals(
                 &mut summary.external_signals,
                 polled.into_iter().chain(pushed),
             );
-            if !summary.external_signals.is_empty() {
-                tracing::info!(signals = ?summary.external_signals, "external signals for rate controller");
-            }
+            log_signals(&summary.external_signals);
             self.judge_paces();
             self.control.update(Some(&summary));
             self.latest_window = Some(self.window(&summary));
@@ -1409,13 +1442,15 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
             let mut again = false;
             for (i, answer) in answers {
                 let node = &mut self.nodes[i];
-                let answer = answer.and_then(|outcome| {
-                    let checked = outcome
-                        .result
-                        .as_ref()
-                        .map(|r| r.check(node.report.as_deref()));
-                    match checked.unwrap_or(Ok(())) {
-                        Ok(()) => Ok(outcome),
+                let answer = answer.and_then(|mut outcome| {
+                    let possible = self
+                        .possible
+                        .in_outcome(&mut outcome, node.report.as_deref());
+                    match possible {
+                        Ok(left_out) => {
+                            node.leave_out(left_out);
+                            Ok(outcome)
+                        }
                         Err(e) => Err(NodeError::NoAnswer(format!("unusable result: {e}"))),
                     }
                 });
@@ -1454,7 +1489,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     (None, false) => NodeStatus::Completed,
                 },
                 error: node.error.clone(),
-                warnings: node.warnings.clone(),
+                warnings: node.all_warnings(),
                 target_rps: node.pace.rps(),
                 result: match (&node.result, &node.report) {
                     (Some(result), _) => result.clone(),
@@ -1622,13 +1657,16 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
         for (i, answer) in answers {
             let node = &mut self.nodes[i];
             // An agent that only sends nonsense is as good as lost.
-            let answer = answer.and_then(|report| {
+            let answer = answer.and_then(|mut report| {
                 let usable = match report.test == self.test {
-                    true => report.check(),
+                    true => self.possible.in_report(&mut report),
                     false => Err(format!("it is about {}", report.test)),
                 };
                 match usable {
-                    Ok(()) => Ok(report),
+                    Ok(left_out) => {
+                        node.leave_out(left_out);
+                        Ok(report)
+                    }
                     Err(e) => Err(NodeError::NoAnswer(format!("unusable report: {e}"))),
                 }
             });
@@ -1651,12 +1689,18 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                     for warning in report.warnings {
                         let warning = printable(&warning).into_owned();
                         let known: usize = node.warnings.iter().map(String::len).sum();
-                        let fits = known + warning.len() <= MAX_WARNINGS;
-                        if fits && !node.warnings.contains(&warning) {
-                            // They are long, and this is what one has to know first.
-                            tracing::warn!("{} ({}): {warning}", node.id, node.addr);
-                            node.warnings.push(warning);
+                        let fits = known + warning.len() <= MAX_WARNING_BYTES
+                            && node.warnings.len() < MAX_WARNINGS;
+                        if node.warnings.contains(&warning) {
+                            continue;
                         }
+                        if !fits {
+                            node.leave_out([WARNINGS].into());
+                            continue;
+                        }
+                        // They are long, and this is what one has to know first.
+                        tracing::warn!("{} ({}): {warning}", node.id, node.addr);
+                        node.warnings.push(warning);
                     }
                     if let Some(e) = report.error {
                         node.invalid |= report.invalid && node.error.is_none();
@@ -1848,9 +1892,10 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
                 self.holds.follow(&self.control, at);
                 self.tell_control();
             }
-            LeaderCommand::Signal { name, value } => {
-                self.pushed_signals
-                    .push(name, value, std::time::Instant::now());
+            LeaderCommand::Signal { name, value, at } => {
+                if let Err(e) = self.pushed_signals.push(name, value, at) {
+                    tracing::warn!("{e}");
+                }
             }
             LeaderCommand::UpdateController {
                 action,

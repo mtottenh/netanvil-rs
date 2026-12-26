@@ -217,7 +217,7 @@ fn differing<'a>(
 
 impl AgentStatus {
     /// Before an agent has answered for the first time.
-    pub(crate) fn unknown(addr: &str) -> Self {
+    pub fn unknown(addr: &str) -> Self {
         Self {
             id: NodeId(addr.into()),
             addr: addr.into(),

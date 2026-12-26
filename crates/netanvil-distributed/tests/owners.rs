@@ -23,7 +23,7 @@ use netanvil_serve::{
     Access, Audit, Caller, ClientTls, Kind, Permission, Port, Refused, ServerTls, Service, Who,
 };
 use netanvil_test_servers::{json, recording};
-use netanvil_types::{PluginConfig, PluginType, TestConfig, HIDDEN};
+use netanvil_types::{PluginConfig, PluginType, SignalName, TestConfig, HIDDEN};
 use rustls::pki_types::CertificateDer;
 use serde_json::{json, Value};
 use tokio::task::{spawn_blocking, spawn_local, LocalSet};
@@ -53,6 +53,10 @@ fn lua(source: &str) -> Option<PluginConfig> {
 
 fn open(dir: &Path) -> TestQueue {
     TestQueue::new(ResultStore::open(dir, 100).unwrap())
+}
+
+fn signal(name: &str) -> SignalName {
+    name.to_string().try_into().unwrap()
 }
 
 fn caller(kind: Kind, name: &str) -> Caller {
@@ -155,7 +159,7 @@ async fn a_change_needs_the_owner_or_an_operator() {
         until(&queue, &running, |s| s == TestStatus::Running).await;
 
         let refused = |answer: Result<(), NotSent>| match answer {
-            Err(NotSent::NotAllowed(refused)) => refused.error,
+            Err(NotSent::Refused(refused)) => refused.error,
             other => panic!("{other:?}"),
         };
         async fn update(queue: &TestQueue, id: &TestId, by: &Caller) -> Result<(), NotSent> {
@@ -175,7 +179,7 @@ async fn a_change_needs_the_owner_or_an_operator() {
                 let other = caller(kind, name);
                 let answers = [
                     refused(queue.send_hold(id, 5.0, &other)),
-                    refused(queue.send_release(id, &other)),
+                    refused(queue.send_release(id, &other).map(drop)),
                     refused(update(&queue, id, &other).await),
                     queue.cancel(id, &other).unwrap_err().error,
                 ];
@@ -195,7 +199,7 @@ async fn a_change_needs_the_owner_or_an_operator() {
         assert_ne!(owner.who(), ann.who());
         for by in [&owner, &caller(Kind::Operator, "olga")] {
             assert_eq!(queue.send_hold(&running, 5.0, by), Ok(()));
-            assert_eq!(queue.send_release(&running, by), Ok(()));
+            assert_eq!(queue.send_release(&running, by), Ok(true));
             assert_eq!(update(&queue, &running, by).await, Ok(()));
             assert_eq!(queue.send_hold(&waiting, 5.0, by), Err(NotSent::NotRunning));
         }
@@ -218,12 +222,12 @@ async fn a_signal_is_for_any_test_but_not_from_anybody() {
         let (agent, _listener) = silent_agent();
         run(&queue, &agent);
         until(&queue, &id, |s| s == TestStatus::Running).await;
-        let push = |by: &Caller| queue.send_signal(&id, "load".into(), 1.0, by);
+        let push = |by: &Caller| queue.send_signal(&id, signal("load"), 1.0, by);
         for kind in [Kind::Signal, Kind::Operator] {
             assert_eq!(push(&caller(kind, "monitoring")), Ok(()));
         }
         for by in [ann, caller(Kind::Viewer, "v"), caller(Kind::Metrics, "m")] {
-            assert!(matches!(push(&by), Err(NotSent::NotAllowed(_))));
+            assert!(matches!(push(&by), Err(NotSent::Refused(_))));
         }
     };
     LocalSet::new().run_until(test).await;
@@ -246,11 +250,11 @@ async fn a_test_remembers_who_has_done_what() {
         for value in 0..500 {
             // It never stops.
             queue
-                .send_signal(&id, "load".into(), value.into(), &program)
+                .send_signal(&id, signal("load"), value.into(), &program)
                 .unwrap();
         }
         queue
-            .send_signal(&id, "memory".into(), 1.0, &program)
+            .send_signal(&id, signal("memory"), 1.0, &program)
             .unwrap();
         queue.send_release(&id, &olga).unwrap();
         for by in [&olga, &ann] {
@@ -309,7 +313,7 @@ async fn a_test_remembers_only_so_many_changes() {
         run(&queue, &agent);
         until(&queue, &id, |s| s == TestStatus::Running).await;
         let program = caller(Kind::Signal, "s");
-        let push = |name: &str| queue.send_signal(&id, name.into(), 1.0, &program);
+        let push = |name: &str| queue.send_signal(&id, signal(name), 1.0, &program);
         let changes = || {
             let info = queue.get_info(&id).unwrap();
             let last = info.changes.last().unwrap();
@@ -320,27 +324,34 @@ async fn a_test_remembers_only_so_many_changes() {
             queue.send_hold(&id, rps.into(), &ann).unwrap();
         }
         // Of a program with that many, only some are kept, so that people are seen.
-        for i in 0..120 {
+        for i in 0..100 {
             push(&format!("load{i}")).unwrap();
         }
-        assert_eq!(changes(), (25, 100, "s: signal load19".into()));
+        let refused = push("load100").unwrap_err();
+        let NotSent::Refused(refused) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(refused.status.as_u16(), 429);
+        assert_eq!(changes(), (25, 80, "s: signal load19".into()));
         push("load0").unwrap();
         let olga = caller(Kind::Operator, "olga");
         queue.send_hold(&id, 1.0, &olga).unwrap();
-        assert_eq!(changes(), (26, 100, "olga: hold at 1 requests/s".into()));
+        assert_eq!(changes(), (26, 80, "olga: hold at 1 requests/s".into()));
         for rps in 6..=130 {
             queue.send_hold(&id, rps.into(), &ann).unwrap();
         }
-        assert_eq!(changes(), (100, 151, "ann: hold at 79 requests/s".into()));
-        for name in ["load0", "unknown"] {
+        assert_eq!(changes(), (100, 131, "ann: hold at 79 requests/s".into()));
+        for name in ["load0", "load99"] {
             push(name).unwrap();
         }
-        assert_eq!(changes().1, 152);
+        assert_eq!(changes().1, 132);
         let another = queue.enqueue(endless(), &ann).unwrap();
         queue.cancel(&id, &ann).unwrap();
         until(&queue, &another, |s| s == TestStatus::Running).await;
-        let long = "x".repeat(100_000);
-        queue.send_signal(&another, long, 1.0, &program).unwrap();
+        let long = "x".repeat(SignalName::MAX_BYTES);
+        queue
+            .send_signal(&another, signal(&long), 1.0, &program)
+            .unwrap();
         let what = queue.get_info(&another).unwrap().changes.remove(0).what;
         assert_eq!(what.len(), 200);
     };
@@ -955,6 +966,116 @@ async fn stored_tests_are_not_in_the_queue_yet() {
         run(&queue, &agent);
         until(&queue, &first, |s| s == TestStatus::Running).await;
         assert_eq!(queue.get_info(&third).unwrap().status, TestStatus::Queued);
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+/// Whatever somebody has sent before, and however he has written it.
+#[tokio::test]
+async fn nobody_can_hide_a_change_from_the_audit_log() {
+    /// The same with every character escaped for which there is a bit in `which`.
+    fn escaped(id: &TestId, which: usize) -> String {
+        let escape = |(i, c): (usize, char)| match which >> i & 1 {
+            1 => format!("%{:02X}", c as u32),
+            _ => c.to_string(),
+        };
+        id.0.chars().enumerate().map(escape).collect()
+    }
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(&dir.path().join("results"));
+        let log = dir.path().join("audit");
+        let addr = serve(&queue, Audit::to(log.clone()).unwrap());
+        run(&queue, &agent());
+        let lines = || -> Vec<Value> {
+            let text = std::fs::read_to_string(&log).unwrap();
+            let lines = text.lines().map(serde_json::from_str);
+            lines.map(Result::unwrap).collect()
+        };
+        let [ann, olga] = [(Kind::Submitter, "ann"), (Kind::Operator, "olga")]
+            .map(|(kind, name)| Client::new(kind, name));
+        let running = ann.submit(&addr, json!(endless())).await;
+        let waiting = ann.submit(&addr, json!(endless())).await;
+        until(&queue, &running, |s| s == TestStatus::Running).await;
+        let mut routes = leader_api::route_list();
+        routes.retain(|route| route.method != "GET");
+
+        // More different ones of each kind than there can be lines, none of which changes
+        // anything.
+        let nobody = TestId("t-00000000-000000-0000".into());
+        for i in 0..Service::MAX_CHANGES + 100 {
+            let path = format!("/tests/{}/hold", escaped(&running, i));
+            let (status, answer) = olga.ask(&addr, "DELETE", &path, json!(null)).await;
+            assert_eq!(status, 200, "{answer}");
+            if i > Audit::DIFFERENT + 10 {
+                continue;
+            }
+            for route in &routes {
+                let path = route.path.replace("{id}", &escaped(&nobody, i));
+                let (status, answer) = olga
+                    .ask(&addr, route.method.as_str(), &path, json!({}))
+                    .await;
+                assert!((400..500).contains(&status), "{route:?}: {status} {answer}");
+            }
+            let path = format!("/tests/{}/signal", escaped(&running, i));
+            let signal = json!({ "name": "load", "value": 1 });
+            assert_eq!(olga.ask(&addr, "PUT", &path, signal).await.0, 200);
+        }
+
+        let ends = lines()
+            .into_iter()
+            .filter(|line| line["method"] == "DELETE");
+        assert_eq!(ends.collect::<Vec<_>>(), Vec::<Value>::new());
+
+        routes.retain(|route| route.permission != Permission::PushSignal);
+        assert!(routes.len() > 5, "{routes:?}");
+        for (i, route) in routes.iter().enumerate() {
+            let method = route.method.as_str();
+            let request = format!("{method} {}", route.path);
+            let rate = json!({ "rps": 5 });
+            let (test, body) = match request.as_str() {
+                "POST /tests" => (None, json!(endless())),
+                "DELETE /tests/{id}" => (Some(&waiting), json!(null)),
+                "PUT /tests/{id}/rate" | "PUT /tests/{id}/hold" => (Some(&running), rate),
+                "PUT /tests/{id}/controller" => {
+                    (Some(&running), json!({ "action": "set_rate", "rps": 5 }))
+                }
+                "DELETE /tests/{id}/hold" => {
+                    let path = format!("/tests/{running}/hold");
+                    assert_eq!(olga.ask(&addr, "PUT", &path, rate).await.0, 200);
+                    (Some(&running), json!(null))
+                }
+                _ => panic!("what does {request} change?"),
+            };
+            // Like one of those before.
+            let id = test.map_or(String::new(), |id| escaped(id, i));
+            let path = route.path.replace("{id}", &id);
+            let before = lines().len();
+            let (status, answer) = olga.ask(&addr, method, &path, body).await;
+            assert_eq!(status, 200, "{request}: {answer}");
+            let lines = lines();
+            let [line] = &lines[before..] else {
+                panic!("{request} has {} lines", lines.len() - before);
+            };
+            let answer: Value = serde_json::from_str(&answer).unwrap();
+            let test = test.map_or(answer["test"]["id"].clone(), |id| json!(id));
+            let expected = json!([olga.who.name, olga.who.serial, method, path, test, 200, 0]);
+            let names = [
+                "name", "serial", "method", "path", "test", "status", "left_out",
+            ];
+            assert_eq!(json!(names.map(|name| &line[name])), expected);
+            assert!(line["time"].is_string(), "{line}");
+        }
+        // The running test, twice. After that, nothing is left to be ended.
+        let before = lines().len();
+        for path in ["?now=false", "?now=true", "?now=true"] {
+            let path = format!("/tests/{running}{path}");
+            let (status, _) = olga.ask(&addr, "DELETE", &path, json!(null)).await;
+            assert!(status == 200 || status == 409, "{status}");
+        }
+        let ended = &lines()[before..];
+        assert!((1..=2).contains(&ended.len()), "{ended:?}");
+        assert!(ended.iter().all(|line| line["test"] == json!(running)));
     };
     LocalSet::new().run_until(test).await;
 }

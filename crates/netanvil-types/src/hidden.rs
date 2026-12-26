@@ -1,5 +1,10 @@
 //! A test for those who may know of it, but not what it sends.
 
+use std::collections::BTreeMap;
+
+use serde::ser::Error;
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::value::{to_raw_value, RawValue};
 use serde_json::Value;
 
 use crate::config::TestConfig;
@@ -257,53 +262,116 @@ const RATE: Rule = Rule::Parts({
     ]
 });
 
-impl TestConfig {
-    /// The test as JSON for those who may know of it, but not what it sends. Values
-    /// of headers, bodies, payloads, arguments, keys and the code of a plugin are
-    /// [`HIDDEN`], and so is what URLs ask for after a `?`.
-    pub fn without_content(&self) -> Value {
-        let mut test = serde_json::to_value(self).unwrap_or_default();
-        TEST.apply(&mut test);
-        test
+/// A test as JSON for those who may know of it, but not what it sends. Values of
+/// headers, bodies, payloads, arguments, keys and the code of a plugin are [`HIDDEN`],
+/// and so is what URLs ask for after a `?`.
+pub struct WithoutContent(pub TestConfig);
+
+impl Serialize for WithoutContent {
+    /// This works on the text of the JSON. As a [`serde_json::Value`], a test with many
+    /// small parts would take a hundred times as much memory.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let all = to_raw_value(&self.0).map_err(S::Error::custom)?;
+        let mut shown = String::with_capacity(all.get().len());
+        TEST.write(&all, &mut shown);
+        drop(all);
+        let shown = RawValue::from_string(shown).map_err(S::Error::custom)?;
+        shown.serialize(serializer)
     }
 }
 
 impl Rule {
-    fn apply(self, value: &mut Value) {
-        match (self, value) {
-            (Self::Parts(rules), Value::Object(parts)) => {
-                for (name, value) in parts {
-                    let rule = rules.iter().find(|(known, _)| known == name);
-                    rule.map_or(Self::Hidden, |(_, rule)| *rule).apply(value);
-                }
+    /// Append the part of this JSON that can be seen.
+    fn write(self, json: &RawValue, out: &mut String) {
+        let text = json.get();
+        match (self, text.as_bytes().first()) {
+            (Self::Parts(rules), Some(b'{')) => {
+                let parts: BTreeMap<String, &RawValue> = read(text);
+                let write = |(name, value): (String, _), out: &mut String| {
+                    let rule = rules.iter().find(|(known, _)| *known == name);
+                    out.push_str(&Value::from(name).to_string());
+                    out.push(':');
+                    rule.map_or(Self::Hidden, |(_, rule)| *rule)
+                        .write(value, out);
+                };
+                write_all(parts, ['{', '}'], write, out);
             }
-            (Self::Open | Self::Parts(_) | Self::UntilQuery, Value::Array(items)) => {
-                items.iter_mut().for_each(|item| self.apply(item));
+            (Self::Open | Self::Parts(_) | Self::UntilQuery, Some(b'[')) => {
+                write_all(
+                    items(text),
+                    ['[', ']'],
+                    |item, out| self.write(item, out),
+                    out,
+                );
             }
-            (Self::OnlyNames, Value::Array(pairs)) => {
-                for pair in pairs {
-                    match pair.as_array_mut().map(Vec::as_mut_slice) {
-                        Some([_name, value]) => hide(value),
-                        _ => hide(pair),
+            (Self::OnlyNames, Some(b'[')) => {
+                let write = |pair: &RawValue, out: &mut String| {
+                    let parts = match pair.get().starts_with('[') {
+                        true => items(pair.get()),
+                        false => Vec::new(),
+                    };
+                    let [name, value] = parts[..] else {
+                        return hide(pair, out);
+                    };
+                    out.push('[');
+                    out.push_str(name.get());
+                    out.push(',');
+                    hide(value, out);
+                    out.push(']');
+                };
+                write_all(items(text), ['[', ']'], write, out);
+            }
+            (Self::UntilQuery, Some(b'"')) => {
+                let url: String = read(text);
+                match url.split_once('?') {
+                    Some((open, _)) => {
+                        let shown = format!("{open}?{HIDDEN}");
+                        out.push_str(&Value::from(shown).to_string());
                     }
+                    None => out.push_str(text),
                 }
             }
-            (Self::UntilQuery, Value::String(url)) => {
-                if let Some((open, _)) = url.split_once('?') {
-                    *url = format!("{open}?{HIDDEN}");
-                }
-            }
-            (Self::Open, value @ Value::Object(_)) => hide(value),
-            (Self::Open | Self::Parts(_), _) => {}
-            (Self::Hidden | Self::OnlyNames | Self::UntilQuery, value) => hide(value),
+            (Self::Open, Some(b'{')) => hide(json, out),
+            (Self::Open | Self::Parts(_), _) => out.push_str(text),
+            (Self::Hidden | Self::OnlyNames | Self::UntilQuery, _) => hide(json, out),
         }
     }
 }
 
+/// A part of JSON that was written just before.
+fn read<'a, T: Deserialize<'a>>(json: &'a str) -> T {
+    serde_json::from_str(json).expect("it is what its first byte says")
+}
+
+fn items(json: &str) -> Vec<&RawValue> {
+    read(json)
+}
+
+fn write_all<T>(
+    items: impl IntoIterator<Item = T>,
+    [open, close]: [char; 2],
+    write: impl Fn(T, &mut String),
+    out: &mut String,
+) {
+    out.push(open);
+    for (i, item) in items.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write(item, out);
+    }
+    out.push(close);
+}
+
 /// That there is nothing can be seen.
-fn hide(value: &mut Value) {
-    if !value.is_null() {
-        *value = HIDDEN.into();
+fn hide(json: &RawValue, out: &mut String) {
+    match json.get() {
+        "null" => out.push_str("null"),
+        _ => {
+            out.push('"');
+            out.push_str(HIDDEN);
+            out.push('"');
+        }
     }
 }
 
@@ -393,7 +461,8 @@ mod tests {
             *test.pointer_mut(&at).unwrap() = value;
             *expected.pointer_mut(&at).unwrap() = shown;
             let test: TestConfig = serde_json::from_value(test).unwrap();
-            assert_eq!(test.without_content(), expected, "{option}");
+            let hidden = serde_json::to_value(WithoutContent(test)).unwrap();
+            assert_eq!(hidden, expected, "{option}");
         }
     }
 
@@ -633,13 +702,41 @@ mod tests {
                 for secret in [json!("secret"), json!(["secret"]), json!({"a": "secret"})] {
                     let mut test = sample.clone();
                     test.pointer_mut(&path).unwrap()["xyz"] = secret;
-                    TEST.apply(&mut test);
+                    let test = shown(TEST, &test);
                     assert!(!test.to_string().contains("secret"), "{path}: {test}");
                 }
             }
         }
-        let mut open = json!([1, {"a": "secret"}]);
-        Rule::Open.apply(&mut open);
-        assert_eq!(open, json!([1, HIDDEN]));
+        let open = json!([1, {"a": "secret"}]);
+        assert_eq!(shown(Rule::Open, &open), json!([1, HIDDEN]));
+    }
+
+    fn shown(rule: Rule, value: &Value) -> Value {
+        let mut shown = String::new();
+        rule.write(&to_raw_value(value).unwrap(), &mut shown);
+        serde_json::from_str(&shown).unwrap()
+    }
+
+    #[test]
+    fn whatever_is_no_pair_of_a_name_and_a_value_is_hidden() {
+        let odd = json!([["a", "secret"], ["a", null], "secret", ["secret"], {"a": 1}, null]);
+        let expected = json!([["a", HIDDEN], ["a", null], HIDDEN, HIDDEN, HIDDEN, null]);
+        assert_eq!(shown(Rule::OnlyNames, &odd), expected);
+        for rule in [Rule::OnlyNames, Rule::UntilQuery, Rule::Hidden] {
+            assert_eq!(shown(rule, &json!({"a": 1})), HIDDEN);
+        }
+    }
+
+    /// Nothing is lost or changed on the way.
+    #[test]
+    fn open_values_stay_as_they_are() {
+        let odd = json!([1e300, -0.1, u64::MAX, "\"?\\\n\u{1f600}", [], {}, true]);
+        let open = shown(Rule::Open, &odd);
+        for i in [0, 1, 2, 3, 4, 6] {
+            assert_eq!(open[i], odd[i]);
+        }
+        let url = json!(["http://a/\"ü?key=\"secret", "http://a/\"ü"]);
+        let expected = json!([format!("http://a/\"ü?{HIDDEN}"), "http://a/\"ü"]);
+        assert_eq!(shown(Rule::UntilQuery, &url), expected);
     }
 }

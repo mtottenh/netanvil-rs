@@ -308,14 +308,34 @@ pub struct Who {
     pub serial: Serial,
 }
 
+/// Whom a limit for one person is about. That has to count for all their certificates.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Person {
+    /// By the ID in the list of users.
+    User(String),
+    /// Without such a list.
+    Named(Name),
+}
+
+impl Person {
+    /// With the ID of the user, if there is a list of them.
+    pub fn new(user: Option<&String>, name: &Name) -> Self {
+        match user {
+            Some(id) => Self::User(id.clone()),
+            None => Self::Named(name.clone()),
+        }
+    }
+}
+
 impl Who {
+    pub(crate) fn person(&self) -> Person {
+        Person::new(self.user.as_ref(), &self.name)
+    }
+
     /// Whether that is the same person or program, maybe with a newer certificate. The
     /// name says that only as long as there is no list of users.
     pub fn is(&self, other: &Self) -> bool {
-        match (&self.user, &other.user) {
-            (None, None) => self.name == other.name,
-            (one, other) => one == other,
-        }
+        self.person() == other.person()
     }
 }
 

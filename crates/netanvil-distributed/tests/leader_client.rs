@@ -218,7 +218,19 @@ fn whoever_is_no_such_leader_is_recognised() {
             true,
             "its certificate is from another CA than at your login",
         ),
-        (access(Kind::Server), false, "it closed the connection"),
+        (
+            access(Kind::Server),
+            false,
+            "it closed the connection before all of its answer was there",
+        ),
+        (
+            peer(
+                testing::access(Kind::Server),
+                Some("HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n{".into()),
+            ),
+            false,
+            "did not move for 3 s, another request with your login may have taken its place",
+        ),
         ("127.0.0.1:1".into(), true, "Connection refused"),
     ] {
         let error = error_at(operator(&addr));

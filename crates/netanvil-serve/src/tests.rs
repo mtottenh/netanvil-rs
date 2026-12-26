@@ -33,13 +33,14 @@ use tower::ServiceExt;
 use utoipa::openapi::{Info, OpenApi, Paths};
 
 use crate::access::Rules;
-use crate::guard::{require, Guard, Peer};
+use crate::changes::Changes;
+use crate::guard::{require, Guard, Peer, Purpose};
 use crate::limits::{Connections, Limits};
 use crate::{
-    connection, elsewhere, json as answer_with, route, work_on, About, Access, Answer, ApiResponse,
-    Audit, Caller, ClientAddress, Door, JsonBody, Kind, LargeAnswers, LoggedIn, Look,
-    OwnCertificate, Path, Permission, Port, Query, Refused, Route, Routes, ServerTls, Service,
-    Visit, LOGIN_PROTOCOL, MAX_BODY_BYTES, MAX_COMMAND_BYTES, MAX_VALUES,
+    connection, route, work_on, About, Access, Answer, ApiResponse, Audit, Caller, ClientAddress,
+    Door, JsonBody, Kind, LargeAnswers, LoggedIn, Look, OwnCertificate, Path, Permission, Port,
+    Query, Refused, Route, Routes, ServerTls, Service, Visit, LOGIN_PROTOCOL, MAX_BODY_BYTES,
+    MAX_COMMAND_BYTES, MAX_VALUES,
 };
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -255,8 +256,9 @@ fn access_with(tls: Arc<Tls>) -> Access {
     }
 }
 
-/// More than the buffers of a connection can hold.
-const LONG: usize = 64 << 20;
+/// More than the buffers of a connection can hold: up to 4 MB where it is sent, and what
+/// [`connect_with`] leaves to the other side.
+const LONG: usize = 8 << 20;
 
 /// Handlers that say `ok`.
 macro_rules! ok {
@@ -306,7 +308,7 @@ fn undocumented_routes() -> Routes {
     Routes::default()
         .health()
         .add(ReadMetrics, route!(get_metrics))
-        .add(ReadMetrics, route!(long))
+        .add_large(ReadMetrics, route!(long))
         .add(ReadTests, route!(see))
         .add(PushSignal, route!(signal))
         .add_large(SubmitTest, route!(length))
@@ -339,7 +341,10 @@ fn serve(service: Service, routes: Routes) -> SocketAddr {
 }
 
 fn bind(port: Port) -> Service {
-    Service::bind(port, "127.0.0.1:0", access()).unwrap()
+    let mut service = Service::bind(port, "127.0.0.1:0", access()).unwrap();
+    // This machine can have a lot to do. Tests about this set it.
+    service.guard.limits.stuck = Duration::from_secs(3600);
+    service
 }
 
 fn service() -> SocketAddr {
@@ -363,6 +368,9 @@ fn connect_with(addr: SocketAddr, config: impl Into<Arc<ClientConfig>>) -> Conne
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
+    // It could grow to many megabytes.
+    let socket = socket2::SockRef::from(&stream);
+    socket.set_recv_buffer_size(128 << 10).unwrap();
     let connection = ClientConnection::new(config.into(), "localhost".try_into().unwrap());
     StreamOwned::new(connection.unwrap(), stream)
 }
@@ -774,6 +782,95 @@ fn changes_and_refusals_are_recorded() {
         lines,
         expected.map(|(who, what, status)| (who.into(), what.into(), status))
     );
+}
+
+/// Each change has a line in the audit log, so there have to be limits for those. A test can
+/// be ended whatever else somebody has done, and programs send signals all the time.
+#[test]
+fn a_person_can_only_make_so_many_changes_within_a_minute() {
+    #[utoipa::path(put, path = "/conflict", responses((status = 200)))]
+    async fn conflict() -> Refused {
+        Refused::conflict("not now")
+    }
+    #[utoipa::path(delete, path = "/hold", responses((status = 200)))]
+    async fn already_done() -> impl axum::response::IntoResponse {
+        (About::nothing_unless(false), "ok")
+    }
+    let routes = || {
+        use Permission::*;
+        Routes::default()
+            .add(ReadTests, route!(see))
+            .add(PushSignal, route!(signal))
+            .add_large(SubmitTest, route!(length))
+            .add(ControlOwnTests, route!(name))
+            .add(ControlOwnTests, route!(conflict))
+            .add_end(ControlOwnTests, route!(stop))
+            .add_end(ControlOwnTests, route!(already_done))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // Without a login, the name says who somebody is, and with one it is the ID.
+    let users: [(Box<UserOf>, _); 2] = [
+        (Box::new(|_| None), ["operator:ann"; 2]),
+        (
+            Box::new(|_| Some("1".into())),
+            ["operator:ann", "operator:amy"],
+        ),
+    ];
+    for (n, (users, [ann, again])) in users.into_iter().enumerate() {
+        let access = access_with(Tls::for_users(users));
+        let mut service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+        let path = dir.path().join(n.to_string());
+        service.set_audit(Audit::to(path.clone()).unwrap());
+        service.guard.limits.changes = 3;
+        let addr = serve(service, routes());
+        let status = |kind, request| status(addr, kind, request, "", "");
+        // They change nothing.
+        for _ in 0..5 {
+            assert_eq!(status(ann, "PUT /conflict"), 409);
+        }
+        assert_eq!(status(ann, "PUT /own"), 200);
+        assert_eq!(status(again, "POST /do"), 200);
+        assert_eq!(status(ann, "PUT /own"), 200);
+        // It does not help to come with another certificate.
+        for kind in [ann, again] {
+            for request in ["PUT /own", "POST /do", "PUT /conflict"] {
+                assert_eq!(status(kind, request), 429, "{kind} {request}");
+            }
+        }
+        let request = "PUT /own HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let refused = exchange(addr, ann, request).to_lowercase();
+        let (_, wait) = refused.split_once("retry-after: ").unwrap();
+        let (wait, _) = wait.split_once("\r\n").unwrap();
+        assert!((30..=60).contains(&wait.parse::<u32>().unwrap()), "{wait}");
+        assert!(
+            refused.contains(&format!("try again in {wait} s")),
+            "{refused}"
+        );
+
+        // Always with the same certificate.
+        let config = Arc::new(CA.client_config(Some(ann)));
+        let send = |request: &&str| {
+            let mut stream = connect_with(addr, config.clone());
+            let head = format!("{request} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            stream.write_all(head.as_bytes()).unwrap();
+            let mut answer = String::new();
+            let _ = stream.read_to_string(&mut answer);
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{request}: {answer}");
+        };
+        for _ in 0..5 {
+            ["PUT /signal", "DELETE /hold", "POST /stop", "GET /see"]
+                .iter()
+                .for_each(&send);
+        }
+        if n == 0 {
+            assert_eq!(status("operator:bob", "PUT /own"), 200);
+        }
+        // Also beyond the limit, each stop has a line of its own. That of the signals comes
+        // later.
+        let lines = lines(&path, 3 + 5 + 1 + usize::from(n == 0));
+        let of = |path: &str| lines.iter().filter(|line| line["path"] == path).count();
+        assert_eq!((of("/stop"), of("/hold"), of("/signal")), (5, 0, 1));
+    }
 }
 
 /// Not even the same connection is lost, and the record says what somebody has tried.
@@ -1542,13 +1639,13 @@ type Made = Arc<std::sync::atomic::AtomicUsize>;
 #[utoipa::path(get, path = "/large", responses((status = 200)))]
 async fn get_large(
     State(made): State<Made>,
-    caller: Caller,
     answers: LargeAnswers,
 ) -> Result<axum::response::Response, Refused> {
-    let place = answers.wait(&caller, LONG as u64).await?;
-    made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let text = elsewhere(|| vec![b' '; LONG]).await;
-    Ok(answer_with(text, place))
+    let text = move || {
+        made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(" ".repeat(LONG))
+    };
+    answers.make(Some(LONG as u64), text).await
 }
 
 /// They would take any amount of memory, since a client can leave them unread.
@@ -1558,21 +1655,24 @@ fn a_client_gets_one_large_answer_at_a_time() {
     let service = bind(Port::LeaderServer);
     let routes = Routes::default().add_large(Permission::ReadTests, route!(get_large));
     let addr = serve(service, routes.with_state(made.clone()));
-    let ask = |kind| {
+    let begin = move |kind| {
         let mut stream = connect(addr, Some(kind));
+        // How long each one waits depends on the others and on this machine.
+        stream.sock.set_read_timeout(None).unwrap();
         let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
         stream.write_all(request.as_bytes()).unwrap();
+        stream
+    };
+    let ask = |kind| {
+        let mut stream = begin(kind);
         stream.read_exact(&mut [0; 100]).unwrap();
         stream
     };
     let made = || made.load(std::sync::atomic::Ordering::SeqCst);
     let mut first = ask("viewer:ann");
     let next = std::thread::spawn(move || {
-        let mut stream = connect(addr, Some("viewer:ann"));
-        let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
-        stream.write_all(request.as_bytes()).unwrap();
         let mut answer = Vec::new();
-        stream.read_to_end(&mut answer).unwrap();
+        begin("viewer:ann").read_to_end(&mut answer).unwrap();
         answer.len()
     });
     // Others are not concerned.
@@ -1585,11 +1685,94 @@ fn a_client_gets_one_large_answer_at_a_time() {
     assert_eq!(made(), 3);
 }
 
+/// Asks for a large answer, of which nothing more is read yet.
+fn ask_for_large(addr: SocketAddr) -> Connection {
+    let mut stream = connect(addr, Some("viewer:ann"));
+    let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.read_exact(&mut [0; 100]).unwrap();
+    stream
+}
+
+fn with_large_answers(stuck: Duration) -> SocketAddr {
+    let mut service = bind(Port::LeaderServer);
+    service.guard.limits.stuck = stuck;
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_large));
+    serve(service, routes.with_state(Made::default()))
+}
+
+/// How much comes until the end, and whether that is all.
+fn rest(stream: &mut Connection) -> (usize, bool) {
+    let mut rest = Vec::new();
+    let end = stream.read_to_end(&mut rest);
+    (rest.len(), end.is_ok() && rest.len() > LONG - 100)
+}
+
+/// The network of the first client is gone. The system would only notice after a quarter of
+/// an hour, and until then, the client could not even see its test with a new connection.
+#[test]
+fn an_answer_that_does_not_move_makes_room_for_the_next_one() {
+    let addr = with_large_answers(Duration::from_secs(1));
+    let mut gone = ask_for_large(addr);
+    for _ in 0..2 {
+        assert!(rest(&mut ask_for_large(addr)).1);
+    }
+    let (received, is_all) = rest(&mut gone);
+    assert!(!is_all && received < LONG / 2, "{received}");
+}
+
+/// The one after it waits for as long as it moves at all.
+#[test]
+fn a_slow_client_gets_all_of_its_answer() {
+    let stuck = Duration::from_secs(3);
+    let addr = with_large_answers(stuck);
+    let mut slow = ask_for_large(addr);
+    let next = std::thread::spawn(move || rest(&mut ask_for_large(addr)).1);
+    let begin = Instant::now();
+    let mut part = vec![0; LONG / 50];
+    for _ in 0..45 {
+        slow.read_exact(&mut part).unwrap();
+        std::thread::sleep(stuck / 20);
+    }
+    assert!(begin.elapsed() > 2 * stuck);
+    assert!(!next.is_finished());
+    let (received, _) = rest(&mut slow);
+    assert!(received > LONG / 50 * 5 - 100, "{received}");
+    assert!(next.join().unwrap());
+}
+
+/// It is only in the way of others if there are any.
+#[test]
+fn a_client_can_pause_for_as_long_as_it_wants() {
+    let stuck = Duration::from_millis(100);
+    let mut patient = ask_for_large(with_large_answers(stuck));
+    std::thread::sleep(10 * stuck);
+    assert!(rest(&mut patient).1);
+}
+
+/// However many of them there are.
+#[test]
+fn others_who_do_not_read_their_large_answers_keep_nobody_out() {
+    let service = bind(Port::LeaderServer);
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_large));
+    let addr = serve(service, routes.with_state(Made::default()));
+    let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let slow = (0..10).map(|i| {
+        let mut stream = connect(addr, Some(&format!("viewer:slow{i}")));
+        stream.write_all(request.as_bytes()).unwrap();
+        // The rest of it stays there.
+        stream.read_exact(&mut [0; 100]).unwrap();
+        stream
+    });
+    let _slow: Vec<_> = slow.collect();
+    let answer = exchange(addr, "viewer:ann", request);
+    assert!(answer.starts_with("HTTP/1.1 200 ") && answer.len() > LONG);
+}
+
 /// As long as the number in its path, which nobody knows before.
 #[utoipa::path(get, path = "/any/{length}", responses((status = 200)))]
 async fn get_any(
     State(made): State<Made>,
-    caller: Caller,
     answers: LargeAnswers,
     Path(length): Path<usize>,
 ) -> Result<axum::response::Response, Refused> {
@@ -1597,7 +1780,139 @@ async fn get_any(
         made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(" ".repeat(length))
     };
-    answers.send(&caller, text).await
+    answers.send(text).await
+}
+
+/// Works for a while on each one that is large, and says how many it has worked on at the
+/// same time.
+#[utoipa::path(get, path = "/slow/{bytes}", responses((status = 200)))]
+async fn get_slow(
+    State(making): State<Made>,
+    answers: LargeAnswers,
+    Path(bytes): Path<u64>,
+) -> Result<axum::response::Response, Refused> {
+    let text = move || {
+        let others = making.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(A_WHILE);
+        making.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(others)
+    };
+    answers.make(Some(bytes), text).await
+}
+
+/// Each takes several times its size in memory until it is made.
+#[test]
+fn one_large_answer_is_made_at_a_time() {
+    let at_a_time = |bytes: usize| {
+        let service = bind(Port::LeaderServer);
+        let routes = Routes::default().add_large(Permission::ReadTests, route!(get_slow));
+        let addr = serve(service, routes.with_state(Made::default()));
+        let ask = |kind| {
+            let request =
+                format!("GET /slow/{bytes} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            std::thread::spawn(move || exchange(addr, kind, &request))
+        };
+        let all = ["viewer:ann", "viewer:bob", "viewer:carl"].map(ask);
+        let others = all.map(|answer| {
+            let answer = answer.join().unwrap();
+            let (_, others) = answer.split_once("\r\n\r\n").unwrap();
+            others.parse::<usize>().unwrap()
+        });
+        others.into_iter().max().unwrap() + 1
+    };
+    assert_eq!(at_a_time(LONG), 1);
+    // Nobody waits for others with a small one.
+    assert_eq!(at_a_time(1), 3);
+}
+
+/// This text is ready, so that it takes no time to send it.
+static GROWN: std::sync::LazyLock<Box<serde_json::value::RawValue>> =
+    std::sync::LazyLock::new(|| {
+        let text = format!("\"{}\"", " ".repeat(LONG));
+        serde_json::value::RawValue::from_string(text).unwrap()
+    });
+
+/// Takes itself for small.
+#[utoipa::path(get, path = "/grown", responses((status = 200)))]
+async fn get_grown(
+    State(made): State<Made>,
+    answers: LargeAnswers,
+) -> Result<axum::response::Response, Refused> {
+    let text = move || {
+        made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(&*GROWN)
+    };
+    answers.make(Some(1), text).await
+}
+
+#[test]
+fn an_answer_that_is_larger_than_expected_needs_a_place() {
+    std::sync::LazyLock::force(&GROWN);
+    let made = Made::default();
+    let service = bind(Port::LeaderServer);
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_grown));
+    let addr = serve(service, routes.with_state(made.clone()));
+    let ask = move || {
+        let mut stream = connect(addr, Some("viewer:ann"));
+        let request = "GET /grown HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.read_exact(&mut [0; 100]).unwrap();
+        stream
+    };
+    let mut first = ask();
+    let next = std::thread::spawn(ask);
+    while made.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(A_WHILE);
+    assert!(!next.is_finished());
+    first.read_to_end(&mut Vec::new()).unwrap();
+    next.join().unwrap();
+}
+
+/// Whether there is a place is only asked when it is ready.
+#[test]
+fn a_client_is_checked_again_if_an_answer_is_larger_than_expected() {
+    std::sync::LazyLock::force(&GROWN);
+    let made = Made::default();
+    let tls = Tls::new();
+    let mut service =
+        Service::bind(Port::LeaderServer, "127.0.0.1:0", access_with(tls.clone())).unwrap();
+    service.guard.limits.stuck = Duration::from_secs(3600);
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_grown));
+    let addr = serve(service, routes.with_state(made.clone()));
+    let request = "GET /grown HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let mut first = connect(addr, Some(VIEWER));
+    first.write_all(request.as_bytes()).unwrap();
+    first.read_exact(&mut [0; 100]).unwrap();
+    let next = std::thread::spawn(move || exchange(addr, VIEWER, request));
+    while made.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(A_WHILE);
+    *tls.wrong.lock().unwrap() = Some("it has been revoked");
+    first.read_to_end(&mut Vec::new()).unwrap();
+    let answer = next.join().unwrap();
+    assert!(answer.starts_with("HTTP/1.1 403 "), "{answer:.200}");
+}
+
+/// Forgets that there can be many.
+#[utoipa::path(get, path = "/list", responses((status = 200)))]
+async fn get_list() -> String {
+    " ".repeat(LONG)
+}
+
+#[test]
+fn a_large_answer_without_a_place_is_noticed_in_tests() {
+    let service = bind(Port::LeaderServer);
+    let routes = Routes::default().add(Permission::ReadTests, route!(get_list));
+    let addr = serve(service, routes);
+    let request = "GET /list HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let mut stream = connect(addr, Some("viewer:ann"));
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    assert!(answer.is_empty(), "{} bytes", answer.len());
 }
 
 #[test]
@@ -2366,8 +2681,13 @@ fn a_request_that_nobody_has_identified_is_refused() {
         limits: Limits::default(),
         audit: Audit::default(),
         door: None,
+        changes: Changes::default(),
     };
-    let needed = (Arc::new(guard), Permission::ReadMetrics);
+    let purpose = Purpose {
+        needed: Permission::ReadMetrics,
+        ends: false,
+    };
+    let needed = (Arc::new(guard), purpose);
     let router = Router::new()
         .route("/metrics", get(|| async { "ok" }))
         .route_layer(from_fn_with_state(needed, require));

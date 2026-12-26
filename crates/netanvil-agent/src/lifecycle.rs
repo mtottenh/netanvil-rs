@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-use netanvil_api::SharedState;
+use netanvil_api::{Commands, SharedState};
 use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
 use netanvil_proto::cluster::{
     random_id, LastUse, TestPhase, TestRef, MAX_AGENT_ERROR_BYTES, MAX_LEADERS,
@@ -136,7 +136,7 @@ pub(crate) struct Test {
     /// Kept after the test was ended while it was loading.
     thread: Option<LoadingThread>,
     pub workers: usize,
-    pub commands: flume::Sender<WorkerCommand>,
+    pub commands: Commands,
     /// Lets the ready test begin. `None` if it begins by itself.
     gate: Option<flume::Sender<Placement>>,
     /// Sequence number of the last rate command.
@@ -356,10 +356,14 @@ impl Test {
     ///
     /// The first time has no effect on a test that is ending already: whoever
     /// asked could not know that, and does not want to spoil its result.
-    pub fn stop_locally(&mut self) {
+    ///
+    /// Returns whether that has changed anything.
+    pub fn stop_locally(&mut self) -> bool {
+        let was_stopping_now = self.stopping_now;
         let is_second = std::mem::replace(&mut self.asked_to_stop, true);
         if self.is_ending() && !is_second {
-            return;
+            // What the next one does.
+            return true;
         }
         match self.owner {
             Some(_) => self.abandon("stopped through the agent's own API"),
@@ -368,6 +372,7 @@ impl Test {
         if is_second {
             self.stop_now();
         }
+        !was_stopping_now
     }
 
     /// What to report if the test was stopped before it started. A leader knows
@@ -713,7 +718,7 @@ impl Agent {
                 loading: true,
                 thread: None,
                 workers: config.cores,
-                commands: command_tx,
+                commands: Commands::new(command_tx),
                 gate: gate_tx,
                 last_seq: 0,
                 progress: progress.clone(),

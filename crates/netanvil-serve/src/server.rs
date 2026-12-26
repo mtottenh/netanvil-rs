@@ -12,6 +12,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::server::Acceptor;
+use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::server::TlsStream;
@@ -20,6 +21,7 @@ use tower::ServiceExt;
 
 use crate::access::{listen, Rules};
 use crate::answer::ApiResponse;
+use crate::changes::Changes;
 use crate::door::{self, Door, LOGIN_PROTOCOL};
 use crate::guard::{Guard, Peer};
 use crate::limits::{Connections, Limits, Slot};
@@ -76,6 +78,20 @@ impl Service {
     /// key and a proof.
     pub const MAX_LOGIN_BYTES: usize = 16 * 1024;
 
+    /// How many changes one person can make within [`Self::CHANGES_PERIOD`]. Each has a line in
+    /// the audit log. Signals, and whatever ends a test or the hold of its rate, have
+    /// no such limit.
+    pub const MAX_CHANGES: usize = 600;
+
+    pub const CHANGES_PERIOD: Duration = Duration::from_secs(60);
+
+    /// The same for logins, which have a line each as well.
+    pub const MAX_LOGINS: usize = 600;
+
+    /// If a large answer has not moved for so long, the next one of the same client gets its
+    /// place. Clients of ours wait 5 seconds for an answer.
+    pub const STUCK: Duration = Duration::from_secs(3);
+
     /// How long the body of a request may take.
     pub const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -115,6 +131,7 @@ impl Service {
                 limits: Limits::default(),
                 audit: Audit::default(),
                 door: None,
+                changes: Changes::default(),
             },
             #[cfg(any(test, feature = "testing"))]
             local: None,
@@ -162,6 +179,8 @@ impl Service {
         loop {
             let (stream, client) = clients.next().await;
             let slot = connections.admit(client.ip(), &guard.limits);
+            // If this fails, a slow client only seems to be stuck earlier.
+            let _ = SockRef::from(&stream).set_tcp_notsent_lowat(UNSENT);
             let (router, guard) = (router.clone(), guard.clone());
             tokio::spawn(async move {
                 if let Err(e) = converse(stream, client, router, &guard, &slot).await {
@@ -177,6 +196,10 @@ impl Service {
         }
     }
 }
+
+/// How much of an answer waits in the system, and as much again as TLS. With megabytes, it
+/// would not show for many seconds whether a slow client receives anything.
+const UNSENT: u32 = 16 * 1024;
 
 /// Those who connect to a port.
 pub(crate) struct Clients {
@@ -371,7 +394,7 @@ pub(crate) async fn hang_up(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> 
 }
 
 async fn answer(
-    stream: impl AsyncRead + AsyncWrite + Unpin,
+    mut stream: TlsStream<impl AsyncRead + AsyncWrite + Unpin>,
     router: Router,
     peer: Peer,
     limits: &Limits,
@@ -381,6 +404,7 @@ async fn answer(
         request.extensions_mut().insert(peer.clone());
         router.clone().oneshot(request)
     });
+    stream.get_mut().1.set_buffer_limit(Some(UNSENT as usize));
     http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(limits.unproven)

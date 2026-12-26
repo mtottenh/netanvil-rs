@@ -6,7 +6,7 @@ use std::time::Instant;
 use netanvil_core::{ProgressUpdate, TestResult};
 use netanvil_proto::{prometheus, LiveView, TestStatus};
 use netanvil_types::target::TargetChanges;
-use netanvil_types::{Protocol, TestConfig};
+use netanvil_types::{Protocol, SignalName, SignalStore, TestConfig, TooManySignals};
 
 use crate::result::{end, live_view};
 
@@ -22,7 +22,7 @@ struct SharedStateInner {
     pub status: TestStatus,
     pub metrics: Option<LiveView>,
     /// Signals pushed via PUT /signal. Read by the coordinator each tick.
-    pub pushed_signals: netanvil_types::SignalStore,
+    pub pushed_signals: SignalStore,
     /// Node identifier, included as a label in Prometheus metrics.
     pub node_id: Option<String>,
     /// Protocol of the running test, which decides what a target looks like.
@@ -33,8 +33,8 @@ struct SharedStateInner {
     pub target_changes: Option<TargetChanges>,
     /// It sends no more requests, or has been told to stop.
     pub is_ending: bool,
-    /// Somebody has asked it to stop, before its end or after.
-    pub was_asked_to_stop: bool,
+    /// How often somebody has asked it to stop, before its end or after.
+    pub asked_to_stop: u64,
 }
 
 impl Default for SharedState {
@@ -89,11 +89,13 @@ impl SharedState {
         self.inner.lock().unwrap().is_ending = true;
     }
 
-    /// Somebody asks the test to stop. Returns whether that is the first time.
-    pub(crate) fn ask_to_stop(&self) -> bool {
+    /// Somebody asks the test to stop. Returns how often that was before.
+    pub(crate) fn ask_to_stop(&self) -> u64 {
         let mut inner = self.inner.lock().unwrap();
         inner.is_ending = true;
-        !std::mem::replace(&mut inner.was_asked_to_stop, true)
+        let before = inner.asked_to_stop;
+        inner.asked_to_stop += 1;
+        before
     }
 
     pub fn is_ending(&self) -> bool {
@@ -169,9 +171,9 @@ impl SharedState {
 
     /// Push an external signal (e.g., from PUT /signal).
     /// Overwrites any existing signal with the same name.
-    pub fn push_signal(&self, name: String, value: f64) {
+    pub fn push_signal(&self, name: SignalName, value: f64) -> Result<(), TooManySignals> {
         let mut inner = self.inner.lock().unwrap();
-        inner.pushed_signals.push(name, value, Instant::now());
+        inner.pushed_signals.push(name, value, Instant::now())
     }
 
     /// The pushed signals that are still current. A value lasts for
@@ -361,7 +363,8 @@ mod tests {
     #[test]
     fn pushed_signal_stays_until_the_test_ends_or_it_expires() {
         let state = SharedState::new();
-        state.push_signal("load".into(), 80.0);
+        let name = "load".to_string().try_into().unwrap();
+        state.push_signal(name, 80.0).unwrap();
         // The controller runs more often than the source pushes.
         for _ in 0..3 {
             assert_eq!(state.pushed_signals(), vec![("load".to_string(), 80.0)]);

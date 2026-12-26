@@ -110,14 +110,58 @@ pub fn read_answer(status: u16, body: &[u8], field: &str) -> std::result::Result
     value.ok_or_else(|| "the answer has no such number".into())
 }
 
+/// The name of a signal that somebody pushes. Anybody with a certificate for that chooses
+/// it, and it is kept, shown and logged. So it cannot be long.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
+pub struct SignalName(String);
+
+impl SignalName {
+    /// The documentation gives this, and is tested with it.
+    pub const MAX_BYTES: usize = 256;
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for SignalName {
+    type Error = String;
+
+    fn try_from(name: String) -> std::result::Result<Self, String> {
+        match name.len() > Self::MAX_BYTES {
+            false => Ok(Self(name)),
+            true => Err(format!(
+                "the name of the signal has {} bytes, but no more than {} are possible",
+                name.len(),
+                Self::MAX_BYTES
+            )),
+        }
+    }
+}
+
+/// There are too many signals with other names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{MAX_SIGNALS} signals with other names were pushed to this test within the last {} seconds, \
+     and there cannot be more",
+    SIGNAL_LIFETIME.as_secs()
+)]
+pub struct TooManySignals;
+
 #[derive(Debug, Clone)]
 struct Entry {
-    name: String,
+    name: SignalName,
     value: f64,
     pushed_at: Instant,
     /// Whether [`SignalStore::current`] has returned this value yet.
     read: bool,
 }
+
+/// How many different signals of a test can be current. Its rate depends on a few of them
+/// at most. The documentation gives this, and is tested with it.
+pub const MAX_SIGNALS: usize = 100;
 
 /// Latest value of each pushed signal, until it expires.
 ///
@@ -130,14 +174,29 @@ pub struct SignalStore {
 
 impl SignalStore {
     /// Record a new value, replacing the previous one of the same name.
-    pub fn push(&mut self, name: String, value: f64, now: Instant) {
+    pub fn push(
+        &mut self,
+        name: SignalName,
+        value: f64,
+        now: Instant,
+    ) -> std::result::Result<(), TooManySignals> {
+        let is_current = |e: &Entry| now.saturating_duration_since(e.pushed_at) < SIGNAL_LIFETIME;
+        let others = self.entries.iter().filter(|e| e.name != name);
+        if others.filter(|e| is_current(e)).count() >= MAX_SIGNALS {
+            return Err(TooManySignals);
+        }
         self.entries.retain(|e| e.name != name);
+        if self.entries.len() >= MAX_SIGNALS {
+            // Nobody has asked for the old ones in all this time.
+            self.entries.retain(is_current);
+        }
         self.entries.push(Entry {
             name,
             value,
             pushed_at: now,
             read: false,
         });
+        Ok(())
     }
 
     /// The signals that are current at `now`. Drops the expired ones.
@@ -151,7 +210,7 @@ impl SignalStore {
             .iter_mut()
             .map(|e| {
                 e.read = true;
-                (e.name.clone(), e.value)
+                (e.name.0.clone(), e.value)
             })
             .collect()
     }
@@ -166,18 +225,50 @@ impl SignalStore {
 mod tests {
     use super::*;
 
+    fn name(name: &str) -> SignalName {
+        name.to_string().try_into().unwrap()
+    }
+
+    /// Whoever may do nothing but push signals must not fill the memory with them.
+    #[test]
+    fn there_are_only_so_many_signals() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut store = SignalStore::default();
+        for i in 0..MAX_SIGNALS {
+            store.push(name(&i.to_string()), 1.0, at(0)).unwrap();
+        }
+        assert_eq!(store.push(name("x"), 1.0, at(8)), Err(TooManySignals));
+        // One that is known can still change.
+        store.push(name("0"), 2.0, at(8)).unwrap();
+        // Also if nobody has read the old ones.
+        store.push(name("x"), 1.0, at(9)).unwrap();
+        let current = store.current(at(9));
+        assert_eq!(current, [("0".into(), 2.0), ("x".into(), 1.0)]);
+    }
+
+    #[test]
+    fn the_name_of_a_signal_is_short() {
+        let read = |length| {
+            let json = format!("\"{}\"", "x".repeat(length));
+            serde_json::from_str::<SignalName>(&json).map_err(|e| e.to_string())
+        };
+        assert_eq!(read(256).unwrap().as_str(), "x".repeat(256));
+        assert!(read(257).unwrap_err().contains("257 bytes"));
+    }
+
     #[test]
     fn value_stays_current_between_pushes_then_expires() {
         let t0 = Instant::now();
         let at = |s| t0 + Duration::from_secs(s);
         let mut store = SignalStore::default();
-        store.push("load".into(), 80.0, at(0));
+        store.push(name("load"), 80.0, at(0)).unwrap();
         assert_eq!(store.current(at(1)), vec![("load".into(), 80.0)]);
         assert_eq!(store.current(at(8)), vec![("load".into(), 80.0)]);
         assert!(store.current(at(9)).is_empty());
 
-        store.push("load".into(), 70.0, at(10));
-        store.push("load".into(), 60.0, at(11));
+        store.push(name("load"), 70.0, at(10)).unwrap();
+        store.push(name("load"), 60.0, at(11)).unwrap();
         assert_eq!(store.current(at(12)), vec![("load".into(), 60.0)]);
     }
 
@@ -237,7 +328,7 @@ mod tests {
     fn slow_reader_sees_each_push_once() {
         let t0 = Instant::now();
         let mut store = SignalStore::default();
-        store.push("load".into(), 80.0, t0);
+        store.push(name("load"), 80.0, t0).unwrap();
         assert_eq!(store.current(t0 + Duration::from_secs(30)).len(), 1);
         assert!(store.current(t0 + Duration::from_secs(31)).is_empty());
     }

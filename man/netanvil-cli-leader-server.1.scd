@@ -232,18 +232,18 @@ any time, without a signal to the daemon: it then begins a new one, which only i
 read. For example, with this configuration logrotate(8) keeps the last 90 days, if the
 daemon runs as _netanvil_:
 
-```
-/var/lib/netanvil/results/audit.jsonl {
-	daily
-	rotate 90
-	missingok
-	notifempty
-	nocreate
-	compress
-	delaycompress
-	su netanvil netanvil
-}
-```
+	```
+	/var/lib/netanvil/results/audit.jsonl {
+		daily
+		rotate 90
+		missingok
+		notifempty
+		nocreate
+		compress
+		delaycompress
+		su netanvil netanvil
+	}
+	```
 
 With _copytruncate_, lines that are written between the copy and the end of the old file
 are lost.

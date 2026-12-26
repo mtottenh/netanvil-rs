@@ -132,6 +132,30 @@ way to the system's time, in library code (`clippy.toml` of each crate). The
 places above say there why they are exceptions. A simulated thread never spins:
 `Spin` turns itself off, as a clock that stands still never gets there.
 
+The leader, the agents and the control API wait with the timers of tokio, whose
+clock a test can pause: it then moves like the simulated one. What these tests
+are about is rarely the load, but who is told what and when. So each of the
+three can be tested without a test that sends anything:
+
+- An agent runs its tests through a `TestRunner`. The one of a normal build
+  starts `netanvil-runner` on a thread. Tests of the agent's protocol give it
+  one that follows a script (`netanvil_agent::testing`): its tests are tasks on
+  the paused clock, and report what a load generator would measure whose
+  requests are sent when they are due and answered after a fixed time.
+- A service can be asked over connections in memory (`netanvil_serve::Local`).
+  Such a request goes through the handshake of TLS with the certificates of both
+  sides, the permissions, the limits and the routes, as one from the network.
+- The queue of a leader takes how it reaches its agents
+  (`TestQueue::run_scheduler_with`), as its coordinator takes a `NodeClient`.
+
+A leader, its agents and their scripted tests are then tasks of one thread, and
+a test says at which millisecond a lease ends or a queued test begins. The few
+parts of the engine that an agent uses outside a test read `netanvil-clock`,
+which follows the clock of tokio there (`sim::follow`). The scripted runner and
+the connections in memory are behind the feature `testing` of their crates, for
+dev-dependencies only. Tests that are about the load itself keep real agents,
+real targets and the real clock.
+
 ## Thread model
 
 A running test has three kinds of threads:
@@ -1915,6 +1939,7 @@ netanvil-dns            DNS executor with wire-format codec.
 netanvil-redis          Redis executor (RESP protocol).
 netanvil-events         Per-request Arrow IPC event logging.
 netanvil-serve          How network services listen, and who may do what there.
+                        For tests, a way to a service that needs no socket.
 netanvil-certs          Certificates: CAs of a cluster and of a leader's users,
                         requests, lifetimes, files, and the settings of TLS.
 netanvil-login          Login at a leader: list of users, proofs of identity behind
@@ -1929,7 +1954,9 @@ netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for
                         and a model of a target that needs no socket.
 netanvil-runner         Turns a TestConfig into a running test, and compares it with
                         the machine.
-netanvil-agent          Remotely controlled node: runs tests on request.
+netanvil-agent          Remotely controlled node: runs tests on request. For
+                        tests of its protocol, a runner whose tests follow a
+                        script and send nothing.
 netanvil-cli            CLI entry point.
 ```
 

@@ -65,12 +65,12 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-net` — Connection layer shared by TCP, UDP, DNS and Redis. Its connection pool is used by TCP and Redis; HTTP uses its error classification and its rule for reusing connections. Depends on compio.
 - `netanvil-tcp`, `netanvil-udp`, `netanvil-dns`, `netanvil-redis` — One protocol each.
 - `netanvil-events` — Per-request event log (Arrow IPC).
-- `netanvil-serve` — How the network services listen, authenticate and limit their clients, and the form of their answers (axum, rustls). Makes `GET /docs` from the routes of a service. Depends on no other crate of the workspace. Every service has to be run by it.
+- `netanvil-serve` — How the network services listen, authenticate and limit their clients, and the form of their answers (axum, rustls). Makes `GET /docs` from the routes of a service. Depends on no other crate of the workspace. Every service has to be run by it. With the feature `testing`, a service can be asked over connections in memory (`Local`).
 - `netanvil-certs` — Certificates of a cluster: CA, requests, lifetimes, files that only their owner can read (rcgen, rustls, x509-parser). Depends on serve.
 - `netanvil-login` — Login at a leader: list of users, proofs of identity behind a trait (SSH keys), issuer of short-lived certificates. Depends on certs and serve.
 - `netanvil-api` — What a running test answers to, for `test --api-port` and the agent (axum). Converts results into the form of proto. Depends on types, metrics, core, proto and serve.
 - `netanvil-runner` — The only crate that turns a `TestConfig` into a running test. Depends on core, protocols and plugins.
-- `netanvil-agent` — Remotely controlled node. Depends on runner, api, proto and serve.
+- `netanvil-agent` — Remotely controlled node. Runs its tests through a `TestRunner`: the real one, or with the feature `testing` one whose tests follow a script. Depends on runner, api, proto and serve.
 - `netanvil-distributed` — Leader (HTTP-based multi-node). Depends on core, metrics, proto and serve; must not depend on the runner, protocol or plugin crates.
 - `netanvil-plugin` — Plugin system: WASM, Rhai, the generator of hybrid plugins, limits of all plugins. Depends on wasmtime and rhai.
 - `netanvil-plugin-luajit` — Lua plugins, per-request and hybrid, with LuaJIT. Depends on mlua.
@@ -112,6 +112,7 @@ Every advanced feature is a new trait implementation or a decorator:
 
 - Unit tests colocated with implementation
 - Async tests of hot-path code use `#[compio::test]`; those of the leader and the control APIs use tokio
+- Tests of what a leader, an agent or the control API does and when pause the clock of tokio (`#[tokio::test(start_paused = true)]`, or the `World` of `crates/netanvil-agent/tests/paused/agent.rs`) and assert exact times: the agent runs scripted tests that send nothing (`netanvil_agent::testing::FakeRunner`), requests go over connections in memory (`netanvil_serve::Local`), the leader's queue reaches its agents with `TestQueue::run_scheduler_with`. They are in `tests/paused/` of agent and distributed and in `api_behavior.rs`. Tests about the load itself keep real agents and targets
 - Tests of timing do not sleep: they put their thread on a simulated clock (`netanvil_clock::sim`, feature `sim` in dev-dependencies only) and assert exact times and counts. `Sim::start()` for a synchronous loop (timer, coordinator), with what comes from outside scheduled by `Sim::at`/`every`; `sim::run(async { ... })` for tasks of a worker
 - A whole test runs on a simulated clock too: `Sim::start()`, then `GenericTestBuilder::run()` on the thread of the test, with `cores` given and executors that need no socket, such as the target of `netanvil_test_servers::model`. A thread that is to be slow sleeps with `blocking::sleep`
 - Only tests that need threads of the system, real sockets, the kernel or CPU time use the real clock

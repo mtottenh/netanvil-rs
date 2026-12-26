@@ -1,6 +1,6 @@
 //! `netanvil-cli certs`: the certificates that every service and its clients need.
 
-use std::fmt::Write as _;
+use std::fmt::{Display, Write as _};
 use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -393,7 +393,7 @@ fn init(dir: &Dir, old: Option<&Path>, now: SystemTime, directory: &str) -> Resu
              For each person who uses these APIs:\n  netanvil-cli certs request --as operator\n\
              Here, with a copy of the file that this makes, named after its owner:\n";
     for kind in FOR_A_TRY_OUT {
-        let command = command_to_sign(kind, "NAME", Some("NAME"));
+        let command = command_to_sign(kind, &name_of_copy("NAME", kind), Some("NAME"));
         writeln!(said, "  {command}{directory}")?;
     }
     writeln!(
@@ -402,9 +402,15 @@ fn init(dir: &Dir, old: Option<&Path>, now: SystemTime, directory: &str) -> Resu
          This shows the fingerprint of the CA before that machine trusts it.",
         dir.trusted().display(),
         dir.revoked().display(),
-        command_to_install("NAME", ""),
+        command_to_install(&name_of_copy("NAME", "KIND"), ""),
     )?;
     Ok(said)
+}
+
+/// What a request is called where the CA is, without its ending. An agent and a server can
+/// have the same name, as they can be on one machine.
+fn name_of_copy(name: &str, kind: impl Display) -> String {
+    format!("{name}-{kind}")
 }
 
 /// `copy` is the name of the copy of the request.
@@ -433,10 +439,10 @@ fn next_steps(unsigned: &Unsigned, now: SystemTime, directory: &str) -> String {
     let name = owner.or(usual.as_ref()).map(Name::as_str);
     let (word, hint) = match name {
         Some(name) => (name, String::new()),
-        None => ("NAME", format!(", with a name for this {kind},")),
+        None => ("NAME", ", with a name for its owner,".into()),
     };
     let is_usual = name.is_some() && name == usual.as_ref().map(Name::as_str);
-    let mut copy = word.to_owned();
+    let mut copy = name_of_copy(word, kind);
     if unsigned.is_next {
         // That machine can still have the files of the last time.
         copy += &format!("-{}", utc(now).split(' ').next().unwrap_or_default());

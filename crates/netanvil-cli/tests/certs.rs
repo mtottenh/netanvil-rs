@@ -197,15 +197,19 @@ fn a_cluster_comes_about_as_the_readme_says() {
         let machine = User::new();
         run(&machine, &request.replace("10.0.0.2", name));
         let request = machine.path(&format!(".config/netanvil/{kind}.csr"));
-        fs::copy(request, admin.path(&format!("{name}.csr"))).unwrap();
+        let copy = format!("{name}-{kind}");
+        fs::copy(request, admin.path(&format!("{copy}.csr"))).unwrap();
         run(&admin, &(with(sign, &[(shown, name)]) + " --yes"));
-        let certificate = format!("{name}.crt");
+        let certificate = format!("{copy}.crt");
         fs::copy(admin.path(&certificate), machine.path(&certificate)).unwrap();
         for name in ["ca.crt", "crl.pem"] {
             let from = admin.path(".config/netanvil").join(name);
             fs::copy(from, machine.path(name)).unwrap();
         }
-        run(&machine, &(with(install, &[("10.0.0.2", name)]) + " --yes"));
+        run(
+            &machine,
+            &(with(install, &[("10.0.0.2-agent", &copy)]) + " --yes"),
+        );
         machine
     });
 
@@ -252,11 +256,11 @@ fn a_cluster_works_with_signed_requests() {
          netanvil-cli certs request --as leader\n\
          netanvil-cli certs request --as server ADDRESS...\n\
          netanvil-cli certs request --as operator\n\
-         netanvil-cli certs sign NAME.csr --as agent --name NAME --certs cluster\n\
-         netanvil-cli certs sign NAME.csr --as server --name NAME --certs cluster\n\
-         netanvil-cli certs sign NAME.csr --as leader --name NAME --certs cluster\n\
-         netanvil-cli certs sign NAME.csr --as operator --name NAME --certs cluster\n\
-         netanvil-cli certs install NAME.crt ca.crt crl.pem"
+         netanvil-cli certs sign NAME-agent.csr --as agent --name NAME --certs cluster\n\
+         netanvil-cli certs sign NAME-server.csr --as server --name NAME --certs cluster\n\
+         netanvil-cli certs sign NAME-leader.csr --as leader --name NAME --certs cluster\n\
+         netanvil-cli certs sign NAME-operator.csr --as operator --name NAME --certs cluster\n\
+         netanvil-cli certs install NAME-KIND.crt ca.crt crl.pem"
     );
     let ca = said.lines().find(|line| line.contains("sha256:"));
     let ca = ca.unwrap().trim();
@@ -266,14 +270,14 @@ fn a_cluster_works_with_signed_requests() {
             "request agent.example localhost",
             "agent",
             "agent.example",
-            "netanvil-cli certs sign agent.example.csr --as agent",
+            "netanvil-cli certs sign agent.example-agent.csr --as agent",
         ),
         (
             &leader_machine,
             "request --as leader",
             "leader",
             "leader1",
-            "netanvil-cli certs sign NAME.csr --as leader --name NAME",
+            "netanvil-cli certs sign NAME-leader.csr --as leader --name NAME",
         ),
     ] {
         let said = machine.succeed(&format!("{request} --certs certs"));
@@ -284,7 +288,7 @@ fn a_cluster_works_with_signed_requests() {
         assert_eq!(shown, sign);
         carry(
             machine.path(&format!("certs/{kind}.csr")),
-            admin.path(&format!("{name}.csr")),
+            admin.path(&format!("{name}-{kind}.csr")),
         );
         let sign = sign.replace("NAME", name) + " --yes --certs cluster";
         let (code, stdout, stderr) = finish(&mut admin.shell(&sign));
@@ -294,10 +298,8 @@ fn a_cluster_works_with_signed_requests() {
         let install = install.replace("NAME", name);
         assert_eq!(format!("{} --certs certs", commands(&stdout)[0]), install);
 
-        carry(
-            admin.path(&format!("{name}.crt")),
-            machine.path(&format!("{name}.crt")),
-        );
+        let certificate = format!("{name}-{kind}.crt");
+        carry(admin.path(&certificate), machine.path(&certificate));
         for name in ["ca.crt", "crl.pem"] {
             carry(admin.path("cluster").join(name), machine.path(name));
         }
@@ -346,7 +348,7 @@ fn a_cluster_works_with_signed_requests() {
         };
         // That machine still has the files of the last time.
         let copy = sign.split_whitespace().nth(3).unwrap();
-        assert!(copy.starts_with(&format!("{name}-20")), "{sign}");
+        assert!(copy.starts_with(&format!("{name}-{kind}-20")), "{sign}");
         carry(
             machine.path(&format!("certs/{kind}.new.csr")),
             admin.path(copy),
@@ -1039,7 +1041,7 @@ fn certificates_of_two_clusters_do_not_go_unnoticed() {
     assert!(list.contains(about_leader), "{list}");
     assert_eq!(command_in(&list, "netanvil-cli"), renew);
     // The same certificate again changes nothing, and still says so.
-    let (code, said, stderr) = machine.certs("install localhost.crt --certs certs");
+    let (code, said, stderr) = machine.certs("install localhost-agent.crt --certs certs");
     assert_eq!(code, 0, "{stderr}");
     assert!(stderr.contains(about_leader), "{stderr}");
     // No key was replaced, so none has to be deleted.
@@ -1998,9 +2000,9 @@ fn an_agent_whose_address_is_no_name_gets_one() {
     for address in ["fd00::1", "*.agents.example"] {
         let dir = address.replace(['*', ':'], "x");
         let said = user.succeed(&format!("request {address} agent.example --certs {dir}"));
-        let sign = "netanvil-cli certs sign NAME.csr --as agent --name NAME";
+        let sign = "netanvil-cli certs sign NAME-agent.csr --as agent --name NAME";
         assert_eq!(commands(&said)[0], sign, "{said}");
-        assert!(said.contains("with a name for this agent"), "{said}");
+        assert!(said.contains("with a name for its owner"), "{said}");
     }
 }
 

@@ -117,13 +117,13 @@ netanvil-cli certs request 10.0.0.2
 netanvil-cli certs request --as leader
 ```
 
-Copy each request to the machine with the CA, under the name of its owner, and sign
-it there. This shows what the certificate will be good for, and asks first:
+Each command shows under which name to copy the request to the machine with the CA, and
+how to sign it there. This shows what the certificate will be good for, and asks first:
 
 ```sh
-netanvil-cli certs sign 10.0.0.2.csr --as agent
-netanvil-cli certs sign 10.0.0.3.csr --as agent
-netanvil-cli certs sign leader1.csr --as leader --name leader1
+netanvil-cli certs sign 10.0.0.2-agent.csr --as agent
+netanvil-cli certs sign 10.0.0.3-agent.csr --as agent
+netanvil-cli certs sign leader1-leader.csr --as leader --name leader1
 ```
 
 Copy each result back to the machine with its key, together with `ca.crt` and
@@ -131,7 +131,7 @@ Copy each result back to the machine with its key, together with `ca.crt` and
 the one that `certs init` has shown, and asks before the machine trusts it:
 
 ```sh
-netanvil-cli certs install 10.0.0.2.crt ca.crt crl.pem
+netanvil-cli certs install 10.0.0.2-agent.crt ca.crt crl.pem
 ```
 
 The output of each command says how to go on. A certificate ends after a while, for

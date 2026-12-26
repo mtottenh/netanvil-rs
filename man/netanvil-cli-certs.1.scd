@@ -87,7 +87,7 @@ comes or leaves.
 	addresses come from the request. What else it asks for is left out. The
 	certificate is written beside the request, with _.crt_ at the end of its
 	name. The requests of all agents are called the same, so give each copy the
-	name of its agent.
+	name that *request* shows.
 	Compare the key with the one that *request* has shown on the other machine.
 	If they are the same, nobody has exchanged the request on its way. If
 	somebody with this kind and name already has a certificate, it is shown as
@@ -202,9 +202,9 @@ There is then a new key and a request for it beside the present ones, which stay
 use. As for the first certificate, copy the request to the machine with the CA, and
 the result back. The command shows how, for example:
 
-	netanvil-cli certs sign leader1-2027-03-01.csr --as leader --name leader1
+	netanvil-cli certs sign leader1-leader-2027-03-01.csr --as leader --name leader1
 
-	netanvil-cli certs install leader1-2027-03-01.crt ca.crt crl.pem
+	netanvil-cli certs install leader1-leader-2027-03-01.crt ca.crt crl.pem
 
 After a try-out with *init* alone, the CA is on the same machine. Then this is all:
 
@@ -566,24 +566,24 @@ For Prometheus, which reads the metrics of the agents, on its machine:
 
 Copy the requests to the machine with the CA, and sign them there:
 
-	netanvil-cli certs sign agent1.csr --as agent --name agent1
+	netanvil-cli certs sign agent1-agent.csr --as agent --name agent1
 
-	netanvil-cli certs sign leader1.csr --as leader --name leader1
+	netanvil-cli certs sign leader1-leader.csr --as leader --name leader1
 
-	netanvil-cli certs sign leader1-api.csr --as server --name leader1
+	netanvil-cli certs sign leader1-server.csr --as server --name leader1
 
-	netanvil-cli certs sign prometheus.csr --as metrics --name prometheus
+	netanvil-cli certs sign prometheus-metrics.csr --as metrics --name prometheus
 
 Copy each certificate back to the machine with its key, together with _ca.crt_ and
 _crl.pem_, and put them in their places. That of the agent:
 
-	netanvil-cli certs install agent1.crt ca.crt crl.pem
+	netanvil-cli certs install agent1-agent.crt ca.crt crl.pem
 
 Both that of the leader and that of its API:
 
-	netanvil-cli certs install leader1.crt ca.crt crl.pem
+	netanvil-cli certs install leader1-leader.crt ca.crt crl.pem
 
-	netanvil-cli certs install leader1-api.crt
+	netanvil-cli certs install leader1-server.crt
 
 Then the services find what they need:
 
@@ -593,7 +593,7 @@ Then the services find what they need:
 
 A certificate for a leader that is only needed today:
 
-	netanvil-cli certs sign bob.csr --as leader --name bob --for 12h
+	netanvil-cli certs sign bob-leader.csr --as leader --name bob --for 12h
 
 Three weeks before the certificate of an agent ends, on this agent:
 

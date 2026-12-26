@@ -107,7 +107,7 @@ pub fn show(
         config: config.clone(),
         output,
         threads: Threads::new(needs, move || machine.quota_used_up()),
-        snapshots: Snapshots::new(config.warmup, needs),
+        snapshots: Snapshots::new(config),
     };
     let view = match View::show(about(config), CtrlC::Interrupt, &ENDS, is_open, source) {
         Ok(view) => view,
@@ -228,6 +228,7 @@ impl Local {
                 }
                 News::Targets(targets) => {
                     self.config.targets = targets;
+                    self.snapshots.has_new_targets = true;
                     app.model.describe(about(&self.config));
                 }
                 News::Draining(at) => {
@@ -309,6 +310,11 @@ struct Snapshots {
     began: Option<Instant>,
     is_draining: bool,
     in_flight: Option<InFlight>,
+    /// Requests to earlier targets have ended by then.
+    others_until: Option<Duration>,
+    /// Since the last figures.
+    has_new_targets: bool,
+    request_timeout: Duration,
     /// What the controller has said last. It answers a little later than there are new
     /// figures, and until then, this is the best that is known.
     control: Option<Control>,
@@ -316,15 +322,20 @@ struct Snapshots {
 }
 
 impl Snapshots {
-    fn new(warmup: Option<Duration>, needs: Needs) -> Self {
+    fn new(config: &TestConfig) -> Self {
+        let request_timeout = config.request_timeout();
+        let needs = Needs::of(config);
         Self {
-            warmup: warmup.unwrap_or_default(),
+            warmup: config.warmup.unwrap_or_default(),
             needs,
             count: 0,
             began: None,
             is_draining: false,
             // Nothing was sent before the beginning.
             in_flight: Some(InFlight::default()),
+            others_until: None,
+            has_new_targets: false,
+            request_timeout,
             control: None,
             held: None,
         }
@@ -368,7 +379,7 @@ impl Snapshots {
         // Not before all workers have reported.
         let has_reported = tick.window.in_flight.is_some();
         let in_flight = has_reported.then(|| InFlight::of(&tick.saturation));
-        let figures = Figures::new(&Measured {
+        let mut figures = Figures::new(&Measured {
             length: covered,
             due: Some(interval.reported.rate() * covered.as_secs_f64()),
             needs: self.needs,
@@ -380,6 +391,13 @@ impl Snapshots {
             window: &tick.window,
             saturation: &tick.saturation,
         });
+        if std::mem::take(&mut self.has_new_targets) {
+            self.others_until = Some(tick.elapsed.saturating_add(self.request_timeout));
+        }
+        if self.others_until.is_some_and(|until| tick.elapsed <= until) {
+            // Some connections still go to other targets, and say nothing about these.
+            figures.busy_connections = None;
+        }
         if self.is_draining {
             // What the workers did until a limit was reached, and had not told before.
             // Nothing is sent any more, so only the totals are news.
@@ -425,7 +443,7 @@ mod tests {
     fn run(config: TestConfig) -> (Vec<Snapshot>, netanvil_core::TestResult) {
         let interval: Rc<RefCell<_>> = Rc::default();
         let told = Rc::new(RefCell::new(Vec::new()));
-        let snapshots = Snapshots::new(config.warmup, Needs::of(&config));
+        let snapshots = Snapshots::new(&config);
         let snapshots = Rc::new(RefCell::new(snapshots));
         told.borrow_mut().push(snapshots.borrow_mut().first());
         let (also_told, also_snapshots) = (told.clone(), snapshots.clone());
@@ -479,7 +497,7 @@ mod tests {
             controller: None,
             output: Output::new(Arc::new(log)),
             threads: Threads::new(Needs::of(&config), || None),
-            snapshots: Snapshots::new(None, Needs::of(&config)),
+            snapshots: Snapshots::new(&config),
             config,
         };
         is_ready.send(()).unwrap();
@@ -599,6 +617,39 @@ mod tests {
         onlooker.new_targets(&Targets::from(targets.to_vec()));
         view.update(&mut app);
         assert_eq!(app.model.about.name, "http://two and 1 more");
+    }
+
+    /// Requests to the earlier targets keep their connections until they end.
+    #[test]
+    fn connections_to_earlier_targets_say_nothing_about_the_present_ones() {
+        let (mut view, mut app, news, _commands) = began(TestConfig {
+            timeout: Some(Duration::from_secs(3)),
+            ..Default::default()
+        });
+        let mut second = 0;
+        let mut busy = || {
+            second += 1;
+            let all = ConnectionUse {
+                open: 30,
+                waiting: 20,
+                ..Default::default()
+            };
+            let News::Tick(mut tick) = tick_with(200, 50, Some(all)) else {
+                unreachable!()
+            };
+            tick.elapsed = Duration::from_secs(second);
+            news.send(News::Tick(tick));
+            view.update(&mut app);
+            app.latest().unwrap().figures.busy_connections
+        };
+        assert_eq!([busy(), busy()], [None, Some(30)]);
+        let mut onlooker = Onlooker {
+            news: news.clone(),
+            interval: Rc::default(),
+        };
+        onlooker.new_targets(&Targets::from(vec!["http://two/".to_string()]));
+        let after = [0; 5].map(|_| busy());
+        assert_eq!(after, [None, None, None, None, Some(30)]);
     }
 
     /// Those that wait at the end of an interval are sent in one of the next.

@@ -15,6 +15,7 @@ netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
 netanvil-proto = { workspace = true }
 netanvil-api = { workspace = true }
+netanvil-dashboard = { workspace = true }
 netanvil-serve = { workspace = true }
 netanvil-certs = { workspace = true }
 netanvil-distributed = { workspace = true }
@@ -49,12 +50,14 @@ required-features = ["wasm-examples"]
 
 [dev-dependencies]
 netanvil-certs = { workspace = true, features = ["testing"] }
+netanvil-dashboard = { workspace = true, features = ["testing"] }
 netanvil-plugin = { workspace = true }
 netanvil-test-servers = { workspace = true }
 netanvil-topology = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 ring = "0.17"
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 
 [package.metadata.deb]
 maintainer = "NetAnvil-RS Contributors"
@@ -77,6 +80,8 @@ assets = [
     ["../../man/generated/netanvil-cli-leader.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-cli-leader-server.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-cli-test.1", "usr/share/man/man1/", "644"],
+    ["../../man/generated/netanvil-cli-watch.1", "usr/share/man/man1/", "644"],
     ["../../man/generated/netanvil-protocols.7", "usr/share/man/man7/", "644"],
     ["../../man/generated/netanvil-rate-control.7", "usr/share/man/man7/", "644"],
+    ["../../man/generated/netanvil-dashboard.7", "usr/share/man/man7/", "644"],
 ]

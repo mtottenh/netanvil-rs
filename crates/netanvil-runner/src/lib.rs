@@ -33,8 +33,10 @@ mod watch;
 #[cfg(not(any(feature = "luajit", feature = "lua54")))]
 compile_error!("one of the features `luajit` and `lua54` is needed");
 
+use netanvil_core::placement::CoreLayout;
 use netanvil_core::{
     AggregateMetrics, EventRecorderFactory, ProgressUpdate, SendPermit, TestResult, WorkerCommand,
+    WorkersObserver,
 };
 pub use netanvil_net::{raise_descriptor_limit, MAX_SOCKETS};
 use netanvil_types::{Placement, Result, TestConfig};
@@ -51,13 +53,15 @@ pub use prepare::{prepare, prepare_on, PreparedTest};
 pub struct Hooks {
     on_progress: Option<netanvil_core::ProgressCallback>,
     commands: Option<flume::Receiver<WorkerCommand>>,
-    only_stops: bool,
+    keep_in_flight_limit: bool,
     pushed_signals: Option<netanvil_core::SignalSourceFn>,
     ready: Option<flume::Sender<()>>,
     start_gate: Option<flume::Receiver<Placement>>,
     send_permit: Option<SendPermit>,
     on_window: Option<netanvil_core::WindowCallback>,
-    on_drain: Option<Box<dyn FnOnce()>>,
+    on_drain: Vec<Box<dyn FnOnce()>>,
+    on_layout: Option<netanvil_core::LayoutCallback>,
+    workers_observer: Option<Box<dyn WorkersObserver>>,
     event_recorder: Option<EventRecorderFactory>,
 }
 
@@ -78,11 +82,13 @@ impl Hooks {
         self
     }
 
-    /// Like [`commands`](Self::commands), for those that only end the test. The
-    /// limit of requests in flight then still follows from the configured rate.
-    pub fn stop_commands(mut self, rx: flume::Receiver<WorkerCommand>) -> Self {
-        self.only_stops = true;
-        self.commands(rx)
+    /// The commands only end the test, or are for somebody who looks at it. That is no
+    /// reason to raise the automatic limit of requests in flight, which would change
+    /// slow tests. A rate that is held above the highest of the configuration can then
+    /// reach the limit.
+    pub fn keep_in_flight_limit(mut self) -> Self {
+        self.keep_in_flight_limit = true;
+        self
     }
 
     /// Polled on every tick for signals pushed by an external system.
@@ -123,9 +129,23 @@ impl Hooks {
     }
 
     /// Called when no more requests are sent and the wait for outstanding ones
-    /// begins.
+    /// begins. There can be several.
     pub fn on_drain(mut self, callback: impl FnOnce() + 'static) -> Self {
-        self.on_drain = Some(Box::new(callback));
+        self.on_drain.push(Box::new(callback));
+        self
+    }
+
+    /// Called before the threads of the test are started, with the CPUs that they
+    /// are going to get.
+    pub fn on_layout(mut self, callback: impl FnOnce(&CoreLayout) + 'static) -> Self {
+        self.on_layout = Some(Box::new(callback));
+        self
+    }
+
+    /// Told on every coordinator tick what each worker did, between `on_window` and
+    /// `on_progress`.
+    pub fn watch_workers(mut self, observer: impl WorkersObserver + 'static) -> Self {
+        self.workers_observer = Some(Box::new(observer));
         self
     }
 

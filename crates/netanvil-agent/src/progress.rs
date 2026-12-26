@@ -4,8 +4,8 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use netanvil_core::{AggregateMetrics, LatencyHistograms, ProgressUpdate};
-use netanvil_proto::cluster::{Counts, SignalReport, WindowReport};
+use netanvil_core::{AggregateMetrics, LatencyHistograms, ProgressUpdate, Stretch, WorkersUpdate};
+use netanvil_proto::cluster::{Counts, Load, SignalReport, WindowReport};
 use netanvil_types::{HeaderCounts, PacketCounterDeltas, SignalValues};
 
 /// Written on the test's thread, read by the server.
@@ -27,7 +27,7 @@ impl Progress {
     }
 }
 
-/// Puts together what the engine tells about a window in two callbacks, so that
+/// Puts together what the engine tells about a window in several callbacks, so that
 /// a report never shows half a window.
 pub(crate) struct Recorder {
     published: Progress,
@@ -39,8 +39,12 @@ struct Window {
     counts: Counts,
     histograms: LatencyHistograms,
     signals: Vec<(String, SignalValues<Instant>)>,
+    /// When the last worker has reported.
     ended: Option<Instant>,
     measured: Measured,
+    /// What the workers have told of, and what is added to the load before.
+    reported: Stretch,
+    load: Load,
 }
 
 /// Everything since the end of the warmup.
@@ -66,7 +70,23 @@ impl Recorder {
                 header_counts: measured.header_counts().clone(),
                 packets: measured.packet_counters(),
             },
+            load: Load {
+                delayed: metrics.total_delay_count_over_1ms(),
+                timer_delay_ns: metrics.timer_delay_sum_ns(),
+                worker_delay_ns: metrics.worker_delay_sum_ns(),
+                task_delay_ns: metrics.task_delay_sum_ns(),
+                longest_delays_ns: vec![metrics.total_delay_max_ns()],
+                ..Default::default()
+            },
+            reported: Stretch::default(),
         };
+    }
+
+    /// Called after `on_window`.
+    pub fn on_workers(&self, update: &WorkersUpdate) {
+        let window = &mut *self.window.borrow_mut();
+        window.reported = update.reported;
+        window.load.dropped = update.dropped;
     }
 
     pub fn on_progress(&self, update: &ProgressUpdate) {
@@ -106,12 +126,38 @@ impl Recorder {
         report.first_errors = update.first_errors.clone();
         report.in_flight = update.saturation.in_flight_count;
         report.saturation = update.saturation.clone();
+        let load = report.load.get_or_insert_default();
+        add_load(load, window.load);
+        load.secs += window.reported.length.as_secs_f64();
+        load.due += window.reported.due;
+        load.dropped_measured = update.backpressure_drops;
     }
 }
 
+/// Add what happened in another window.
+fn add_load(sum: &mut Load, window: Load) {
+    sum.dropped += window.dropped;
+    sum.delayed += window.delayed;
+    for (sum, new) in [
+        (&mut sum.timer_delay_ns, window.timer_delay_ns),
+        (&mut sum.worker_delay_ns, window.worker_delay_ns),
+        (&mut sum.task_delay_ns, window.task_delay_ns),
+    ] {
+        *sum = sum.saturating_add(new);
+    }
+    let longest = &mut sum.longest_delays_ns;
+    longest.splice(..0, window.longest_delays_ns);
+    longest.truncate(LATEST);
+}
+
+/// So many windows can pass until the leader gets the next report, if it has to ask
+/// again.
+const LATEST: usize = 8;
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use netanvil_core::WorkerWindow;
     use netanvil_metrics::HdrMetricsCollector;
     use netanvil_types::{ExecutionResult, MetricsCollector, MetricsSummary, ResponseSignalConfig};
     use std::time::Duration;
@@ -151,7 +197,11 @@ mod tests {
         secs: u64,
     ) {
         recorder.on_window(metrics, measured);
-        recorder.on_progress(&ProgressUpdate {
+        recorder.on_progress(&update(secs));
+    }
+
+    pub fn update(secs: u64) -> ProgressUpdate {
+        ProgressUpdate {
             elapsed: Duration::from_secs(secs),
             measured: Duration::from_secs(secs),
             remaining: Duration::ZERO,
@@ -165,7 +215,7 @@ mod tests {
             saturation: Default::default(),
             packets: Default::default(),
             controller_state: Vec::new(),
-        });
+        }
     }
 
     /// The leader's rate controller has to see the warmup, like a local one.
@@ -180,6 +230,52 @@ mod tests {
         assert_eq!((report.seq, report.elapsed_secs), (2, 2.0));
         assert_eq!(report.totals.requests, 15);
         assert_eq!(report.measured.requests, 0);
+    }
+
+    /// The leader takes the difference between any two reports.
+    #[test]
+    fn the_load_is_about_the_time_that_the_workers_tell_of() {
+        let progress = Progress::default();
+        let recorder = progress.recorder();
+        let window = |secs, ms, late: u64| {
+            let mut snapshot = HdrMetricsCollector::new(0, vec![], false).snapshot();
+            snapshot.counts.requests = 100;
+            snapshot.total_delay_count_over_1ms = late;
+            snapshot.worker_delay_sum_ns = late * 2_000_000;
+            snapshot.total_delay_max_ns = late * 1_000_000;
+            let mut metrics = AggregateMetrics::new();
+            metrics.merge(&snapshot);
+            recorder.on_window(&metrics, &AggregateMetrics::new());
+            let due = |ms| Stretch {
+                length: Duration::from_millis(ms),
+                due: ms as f64 / 10.0,
+            };
+            let workers = WorkersUpdate {
+                is_first: secs == 1,
+                time: due(1_000),
+                reported: due(ms),
+                handed_out: 100 - late,
+                dropped: late,
+                workers: &[] as &[WorkerWindow],
+                silent: &[],
+            };
+            recorder.on_workers(&workers);
+            recorder.on_progress(&update(secs));
+            progress.latest().unwrap().load.unwrap()
+        };
+        let first = window(1, 750, 0);
+        assert_eq!((first.secs, first.due), (0.75, 75.0));
+        let second = window(2, 1_000, 3);
+        assert_eq!((second.secs, second.due), (1.75, 175.0));
+        assert_eq!((second.dropped, second.delayed), (3, 3));
+        window(3, 1_250, 0);
+        let load = window(4, 0, 1);
+        assert_eq!((load.secs, load.due), (3.0, 300.0));
+        assert_eq!(load.worker_delay_ns, 8_000_000);
+        assert_eq!(load.longest_delays_ns, [1_000_000, 0, 3_000_000, 0]);
+        (5..20).for_each(|secs| drop(window(secs, 1_000, secs)));
+        let longest = window(20, 1_000, 20).longest_delays_ns;
+        assert_eq!((longest.len(), longest[0]), (LATEST, 20_000_000));
     }
 
     /// Sum and count add up; the maximum and the last value are those of the

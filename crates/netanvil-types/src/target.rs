@@ -157,14 +157,18 @@ fn invalid(target: &str, protocol: Protocol, why: impl std::fmt::Display) -> Net
     NetAnvilError::Config(format!("invalid {protocol} target{target}: {why}"))
 }
 
-/// A target for messages, in quotes and after a space: only the host, since the rest
-/// can have a password or a key. Empty if it is not certain where the host is.
+/// A target for messages, in quotes and after a space, see [`without_secrets`].
 pub(crate) fn quoted(target: &str) -> String {
-    match public_part(target) {
-        Some((all, true)) => format!(" '{all}'"),
-        Some((host, false)) => format!(" '{host}/...'"),
-        None => String::new(),
-    }
+    without_secrets(target).map_or(String::new(), |target| format!(" '{target}'"))
+}
+
+/// As much of a target as everybody may see: only the host, since the rest can have a
+/// password or a key. `None` if it is not certain where the host is.
+pub fn without_secrets(target: &str) -> Option<String> {
+    Some(match public_part(target)? {
+        (all, true) => all.into(),
+        (host, false) => format!("{host}/..."),
+    })
 }
 
 /// Whether there is something between the scheme and the host that may be a

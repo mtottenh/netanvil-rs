@@ -14,7 +14,7 @@ use netanvil_types::Verdict;
 use serde::Serialize;
 
 use crate::report::Report;
-use crate::stderr::Stderr;
+use crate::stderr;
 
 /// The arguments or the configuration are wrong. The same as clap's.
 pub const USAGE: u8 = 2;
@@ -168,6 +168,14 @@ fn print_json(document: &impl Serialize) -> anyhow::Result<()> {
 
 /// Unlike `print!`, this does not panic if nobody reads it.
 pub fn print(text: &str) -> anyhow::Result<()> {
+    if stderr::is_stdout() {
+        // What was said before belongs above it.
+        stderr::get().flush();
+    }
+    if std::io::stdout().is_terminal() {
+        // A view would take it along when it goes.
+        stderr::get().wait_for_terminal();
+    }
     let mut stdout = std::io::stdout().lock();
     let written = stdout.write_all(text.as_bytes());
     written
@@ -178,8 +186,12 @@ pub fn print(text: &str) -> anyhow::Result<()> {
 /// Print to stderr. Unlike `eprint!`, this does not panic if stderr is closed or
 /// full: that must not cost anybody the result. After a signal, it does not wait.
 pub fn note(text: std::fmt::Arguments) {
-    let _ = Stderr.write_all(text.to_string().as_bytes());
+    stderr::get().write(text.to_string().as_bytes());
 }
+
+/// Nothing but the progress goes to the log from here.
+#[cfg(test)]
+pub const MODULE: &str = module_path!();
 
 /// Shows on stderr how a test is going: in one line on a terminal, and otherwise
 /// in the log.
@@ -199,7 +211,10 @@ impl Progress {
     pub fn show(&mut self, elapsed: Duration, line: impl std::fmt::Display) {
         const LOG_INTERVAL: Duration = Duration::from_secs(1);
         if self.is_terminal {
-            note(format_args!("\r{line}"));
+            // The next one is better than one that comes too late.
+            if !stderr::get().is_behind() {
+                note(format_args!("\r{line}"));
+            }
         } else if elapsed.saturating_sub(self.last_logged) >= LOG_INTERVAL {
             self.last_logged = elapsed;
             tracing::info!("{}", line.to_string().trim());

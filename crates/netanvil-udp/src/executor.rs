@@ -17,8 +17,8 @@ use netanvil_net::{
 };
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ClientError, ExecutionError, ExecutionResult, Protocol, RequestContext, RequestExecutor,
-    UdpMatching, UdpProtocolConfig,
+    ClientError, ConnectionUse, ExecutionError, ExecutionResult, Protocol, RequestContext,
+    RequestExecutor, UdpMatching, UdpProtocolConfig,
 };
 
 use crate::channel::{Channel, Reply};
@@ -258,6 +258,10 @@ impl RequestExecutor for UdpExecutor {
 
     fn in_flight_limit_reached(&self) {
         self.exclusive.in_flight_limit_reached();
+    }
+
+    fn connection_use(&self) -> Option<ConnectionUse> {
+        Some(self.exclusive.connection_use())
     }
 
     fn update_targets(&self, targets: &Targets) {

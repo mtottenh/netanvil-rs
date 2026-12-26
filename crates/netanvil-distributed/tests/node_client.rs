@@ -794,6 +794,7 @@ async fn a_leader_reads_no_more_of_an_answer_than_it_needs() {
     let report = ReportRequest {
         test: test.clone(),
         heard_ms: 0,
+        details: None,
     };
     let result = TestRequest { test };
 

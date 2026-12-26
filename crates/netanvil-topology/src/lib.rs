@@ -43,6 +43,11 @@
 //! what matters, for example a common cache, and do not conclude it from something
 //! else.
 //!
+//! # What happens now
+//!
+//! [`usage`] tells what the CPUs and threads do: how long a thread had to wait for a
+//! CPU, and which programs use it.
+//!
 //! # What is not known
 //!
 //! Firmware, hypervisors and containers do not always tell everything, and other
@@ -63,6 +68,7 @@ mod sysfs;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod topology;
+pub mod usage;
 
 pub use affinity::{affinity, current_cpu, pin_current_thread, set_affinity, Thread};
 pub use cpu_set::{format_cpu_list, parse_cpu_list, CpuSet, ParseCpuListError};

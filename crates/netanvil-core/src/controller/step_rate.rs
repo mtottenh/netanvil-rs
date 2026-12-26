@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,11 +14,14 @@ use super::clock::Clock;
 /// The first step also applies before its offset.
 pub struct StepRateController {
     steps: Vec<(Duration, f64)>,
+    /// The highest rate of all steps.
+    highest_rps: f64,
     current_rps: f64,
     /// Index of the step that `current_rps` is from.
     applied: usize,
     /// Somebody has changed the rate since the coordinator last asked for it.
     was_edited: bool,
+    began: Instant,
     /// Moment and schedule position from which elapsed time is counted.
     reference: (Instant, Duration),
     clock: Arc<dyn Clock>,
@@ -37,10 +41,12 @@ impl StepRateController {
             unreachable!("constructed as Step above");
         };
         Ok(Self {
+            highest_rps: highest(&steps),
             current_rps: steps[0].1,
             applied: 0,
             was_edited: false,
             steps,
+            began: start_time,
             reference: (start_time, Duration::ZERO),
             clock,
         })
@@ -83,6 +89,44 @@ impl StepRateController {
             .partition_point(|(offset, _)| *offset <= position)
             .saturating_sub(1)
     }
+
+    /// When a step begins or has begun, in seconds since the start. `None` if somebody has
+    /// jumped to a later one: then it was at another time, or never.
+    fn begins(&self, index: usize) -> Option<f64> {
+        let (at, position) = self.reference;
+        let later = self.steps[index].0.checked_sub(position)?;
+        Some((at.saturating_duration_since(self.began) + later).as_secs_f64())
+    }
+
+    /// What there is to know, with these steps.
+    fn info(&self, steps: Range<usize>) -> ControllerInfo {
+        let steps_json: Vec<serde_json::Value> = self.steps[steps]
+            .iter()
+            .map(|(offset, rps)| {
+                serde_json::json!({
+                    "offset_secs": offset.as_secs_f64(),
+                    "rps": rps,
+                })
+            })
+            .collect();
+
+        ControllerInfo {
+            controller_type: ControllerType::Step,
+            current_rps: self.current_rps,
+            editable_actions: vec!["jump_to_step".into(), "set_step_rps".into()],
+            params: serde_json::json!({
+                "current_step_index": self.current_step_index(),
+                "steps": steps_json,
+            }),
+        }
+    }
+}
+
+/// Of a longer schedule, somebody who asks in brief gets so many steps.
+const NEAR: usize = 100;
+
+fn highest(steps: &[(Duration, f64)]) -> f64 {
+    steps.iter().map(|(_, rps)| *rps).fold(0.0, f64::max)
 }
 
 /// Read the `step_index` parameter, if present.
@@ -133,26 +177,21 @@ impl RateController for StepRateController {
     }
 
     fn controller_info(&self) -> ControllerInfo {
-        let steps_json: Vec<serde_json::Value> = self
-            .steps
-            .iter()
-            .map(|(offset, rps)| {
-                serde_json::json!({
-                    "offset_secs": offset.as_secs_f64(),
-                    "rps": rps,
-                })
-            })
-            .collect();
+        self.info(0..self.steps.len())
+    }
 
-        ControllerInfo {
-            controller_type: ControllerType::Step,
-            current_rps: self.current_rps,
-            editable_actions: vec!["jump_to_step".into(), "set_step_rps".into()],
-            params: serde_json::json!({
-                "current_step_index": self.current_step_index(),
-                "steps": steps_json,
-            }),
-        }
+    /// The steps around the current one, and what is needed to tell that there are more.
+    fn controller_info_in_brief(&self) -> ControllerInfo {
+        let count = self.steps.len();
+        let first = self.current_step_index().saturating_sub(NEAR / 2);
+        let first = first.min(count.saturating_sub(NEAR));
+        let near = first..count.min(first + NEAR);
+        let mut info = self.info(near.clone());
+        info.params["begins_secs"] = near.map(|index| self.begins(index)).collect();
+        info.params["first_step_index"] = first.into();
+        info.params["step_count"] = count.into();
+        info.params["highest_rps"] = self.highest_rps.into();
+        info
     }
 
     fn apply_update(
@@ -176,6 +215,7 @@ impl RateController for StepRateController {
                 let index = step_index(params)?.unwrap_or_else(|| self.current_step_index());
                 self.check_index(index)?;
                 let previous = std::mem::replace(&mut self.steps[index].1, rps);
+                self.highest_rps = highest(&self.steps);
                 self.apply(self.current_step_index());
                 self.was_edited = true;
                 Ok(serde_json::json!({

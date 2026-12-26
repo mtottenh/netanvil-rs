@@ -128,6 +128,9 @@ const SIZE: (usize, usize) = (100, 30);
 /// With "l", it is the log of whoever is in trouble, and on a busy machine somebody is late.
 const WHOLE_LOG: &str = "6";
 
+/// For the list of agents or threads, in which whoever is in trouble comes first otherwise.
+const BY_NAME: &str = "o";
+
 /// What the log says about the first signal, and about the second one.
 const STOPPING: &str = "stopping the test, waiting for its last requests";
 const NOT_WAITING: &str = "not waiting for the last requests any longer";
@@ -247,6 +250,7 @@ fn requests_that_wait_for_a_connection_are_not_the_fault_of_the_target() {
     // The page of the worker says so, too.
     terminal.send("2");
     terminal.wait_for_text("worker 0");
+    terminal.send(BY_NAME);
     terminal.send("\x1b[B\r");
     terminal.wait_for_text("of these, wait for a connection");
     terminal.signal(libc::SIGTERM);
@@ -851,6 +855,7 @@ fn a_leader_shows_its_agents_and_what_their_threads_do() {
         let text = screen.text();
         text.contains("lg-one") && text.contains("lg-two")
     });
+    terminal.send(BY_NAME);
     terminal.send("\x1b[B\r");
     terminal.wait_for_text("› lg-two");
     terminal.send("2");
@@ -1030,6 +1035,7 @@ fn a_test_can_be_watched_from_elsewhere() {
         let text = screen.text();
         text.contains("lg-one") && text.contains("lg-two")
     });
+    terminal.send(BY_NAME);
     terminal.send("\x1b[B\r");
     terminal.wait_for_text("› lg-two");
     terminal.send("2");

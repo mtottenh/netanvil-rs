@@ -27,6 +27,7 @@ use rustls::{
     ClientConfig, ClientConnection, ConfigBuilder, RootCertStore, ServerConfig, StreamOwned,
 };
 use serde_json::json;
+use tokio::net::TcpSocket;
 use tokio::sync::Notify;
 use tower::ServiceExt;
 use utoipa::openapi::{Info, OpenApi, Paths};
@@ -1856,91 +1857,183 @@ fn waiting(listener: &TcpListener) -> usize {
     unsafe { info.assume_init() }.tcpi_unacked as usize
 }
 
-/// Knows how many handshakes a service has answered: each asks for its certificate once.
+/// Knows for which names clients have asked, in the order in which the service has answered
+/// them: each handshake asks for its certificate once.
 #[derive(Debug)]
-struct Counted {
+struct Listed {
     certificate: Arc<dyn ResolvesServerCert>,
-    handshakes: Arc<AtomicUsize>,
+    names: Arc<Mutex<Vec<String>>>,
 }
 
-impl ResolvesServerCert for Counted {
+impl ResolvesServerCert for Listed {
     fn resolve(&self, hello: ClientHello) -> Option<Arc<CertifiedKey>> {
-        self.handshakes.fetch_add(1, Ordering::Relaxed);
+        let name = hello.server_name().unwrap_or_default();
+        self.names.lock().unwrap().push(name.into());
         self.certificate.resolve(hello)
     }
+}
+
+/// A service that does nothing at all while somebody keeps it busy.
+struct Busy {
+    addr: SocketAddr,
+    names: Arc<Mutex<Vec<String>>>,
+    begun: Receiver<()>,
+    go_on: Sender<()>,
+}
+
+impl Busy {
+    fn start() -> Self {
+        #[derive(Clone)]
+        struct Shared {
+            listener: Arc<TcpListener>,
+            names: Arc<Mutex<Vec<String>>>,
+            begin: Sender<()>,
+            wait: Arc<Mutex<Receiver<()>>>,
+        }
+        /// How many handshakes have been answered, and how many connections not accepted.
+        #[utoipa::path(get, path = "/state", responses((status = 200)))]
+        async fn state(State(shared): State<Shared>) -> Json<[usize; 2]> {
+            let handshakes = shared.names.lock().unwrap().len();
+            Json([handshakes, waiting(&shared.listener)])
+        }
+        #[utoipa::path(get, path = "/busy", responses((status = 200)))]
+        async fn busy(State(shared): State<Shared>) {
+            shared.begin.send(()).unwrap();
+            shared.wait.lock().unwrap().recv().unwrap();
+        }
+        let tls = Tls::new();
+        let names = Arc::<Mutex<Vec<String>>>::default();
+        let listed = |mut config: ServerConfig| {
+            config.cert_resolver = Arc::new(Listed {
+                certificate: config.cert_resolver,
+                names: names.clone(),
+            });
+            Arc::new(config)
+        };
+        let config = listed(ServerConfig::clone(&tls.config()));
+        *tls.config.lock().unwrap() = config;
+        let door = Doorkeeper(listed(CA.door_config()));
+        let (begin, begun) = mpsc::channel();
+        let (go_on, wait) = mpsc::channel();
+        let access = access_with(tls);
+        let mut service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+        service.set_door(Arc::new(door));
+        let routes = Routes::default()
+            .add(Permission::ReadTests, route!(state))
+            .add(Permission::ReadTests, route!(busy))
+            .with_state(Shared {
+                listener: service.listener.try_clone().unwrap().into(),
+                names: names.clone(),
+                begin,
+                wait: Mutex::new(wait).into(),
+            });
+        Self {
+            addr: serve(service, routes),
+            names,
+            begun,
+            go_on,
+        }
+    }
+
+    /// Until the test lets it go on.
+    fn keep(&self, stream: &mut Connection) {
+        stream.write_all(request("/busy").as_bytes()).unwrap();
+        self.begun.recv().unwrap();
+    }
+}
+
+fn request(path: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n")
+}
+
+/// Send the first message of a handshake, and nothing else.
+fn begin(stream: &mut Connection) {
+    stream.conn.write_tls(&mut stream.sock).unwrap();
+    has_arrived(&stream.sock);
 }
 
 /// Of those that begin at the same moment, a request on an open connection waits for one
 /// at most. It also waits for some new connections, but not for all of them.
 #[test]
 fn many_handshakes_do_not_hold_up_whoever_has_a_connection() {
-    let tls = Tls::new();
-    let handshakes = Arc::<AtomicUsize>::default();
-    let mut config = ServerConfig::clone(&tls.config());
-    config.cert_resolver = Arc::new(Counted {
-        certificate: config.cert_resolver,
-        handshakes: handshakes.clone(),
-    });
-    *tls.config.lock().unwrap() = config.into();
-    #[derive(Clone)]
-    struct Shared {
-        listener: Arc<TcpListener>,
-        handshakes: Arc<AtomicUsize>,
-        begin: Sender<()>,
-        wait: Arc<Mutex<Receiver<()>>>,
-    }
-    #[utoipa::path(get, path = "/state", responses((status = 200)))]
-    async fn state(State(shared): State<Shared>) -> Json<[usize; 2]> {
-        let handshakes = shared.handshakes.load(Ordering::Relaxed);
-        Json([handshakes, waiting(&shared.listener)])
-    }
-    // Nothing else goes on meanwhile.
-    #[utoipa::path(get, path = "/busy", responses((status = 200)))]
-    async fn busy(State(shared): State<Shared>) {
-        shared.begin.send(()).unwrap();
-        shared.wait.lock().unwrap().recv().unwrap();
-    }
-    let (begin, begun) = mpsc::channel();
-    let (go_on, wait) = mpsc::channel();
-    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access_with(tls)).unwrap();
-    let routes = Routes::default()
-        .add(Permission::ReadTests, route!(state))
-        .add(Permission::ReadTests, route!(busy))
-        .with_state(Shared {
-            listener: service.listener.try_clone().unwrap().into(),
-            handshakes,
-            begin,
-            wait: Mutex::new(wait).into(),
-        });
-    let addr = serve(service, routes);
+    many_begin(|addr| connect(addr, None));
+}
 
-    let mut others: Vec<_> = (0..100).map(|_| connect(addr, None)).collect();
-    let request = |path| format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n");
-    let mut open = [(); 2].map(|()| connect(addr, Some(OPERATOR)));
+/// The same goes for those who have no certificate yet.
+#[test]
+fn many_logins_do_not_hold_up_whoever_has_a_connection() {
+    many_begin(|addr| visitor(addr, None));
+}
+
+fn many_begin(new_client: impl Fn(SocketAddr) -> Connection) {
+    let service = Busy::start();
+    let mut others: Vec<_> = (0..100).map(|_| new_client(service.addr)).collect();
+    let mut open = [(); 2].map(|()| connect(service.addr, Some(OPERATOR)));
     for stream in &mut open {
         // When it is answered, all before it wait for a handshake.
         ask(stream, &request("/state")).unwrap();
     }
     let [first, second] = &mut open;
-    first.write_all(request("/busy").as_bytes()).unwrap();
-    begun.recv().unwrap();
-    let new: Vec<_> = (0..100)
-        .map(|_| TcpStream::connect(addr).unwrap())
+    service.keep(first);
+    let new: Vec<_> = (0..300)
+        .map(|_| TcpStream::connect(service.addr).unwrap())
         .collect();
-    for stream in &mut others {
-        stream.conn.write_tls(&mut stream.sock).unwrap();
-        has_arrived(&stream.sock);
-    }
+    others.iter_mut().for_each(begin);
     second.write_all(request("/state").as_bytes()).unwrap();
     has_arrived(&second.sock);
-    go_on.send(()).unwrap();
+    service.go_on.send(()).unwrap();
     let answer = ask(second, "").unwrap();
     let state = answer.rsplit('\n').next().unwrap();
     let [handshakes, waiting]: [usize; 2] = serde_json::from_str(state).unwrap();
     // Two are those of the open connections.
     assert!((2..=3).contains(&handshakes), "{state}");
-    let (accepted, at_once) = (new.len() - waiting, Service::ACCEPTED_AT_ONCE);
-    assert!((at_once..=4 * at_once).contains(&accepted), "{state}");
+    let accepted = new.len() - waiting;
+    // If one was accepted for each step of a handshake, the last one would wait for 300 steps.
+    assert!((50..=100).contains(&accepted), "{state}");
+}
+
+/// Most of the new clients have come before it, and each of them from its own address.
+#[test]
+fn whoever_comes_back_goes_before_new_clients() {
+    let service = Busy::start();
+    let mut first = connect(service.addr, Some(OPERATOR));
+    ask(&mut first, &request("/state")).unwrap();
+    service.keep(&mut first);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    let config = Arc::new(CA.client_config(None));
+    let connect_from = |ip: [u8; 4], name: &'static str| {
+        let connect = async {
+            let socket = TcpSocket::new_v4()?;
+            socket.bind((ip, 0).into())?;
+            socket.connect(service.addr).await?.into_std()
+        };
+        let stream = runtime.block_on(connect).unwrap();
+        stream.set_nonblocking(false).unwrap();
+        let client = ClientConnection::new(config.clone(), name.try_into().unwrap());
+        let mut stream = StreamOwned::new(client.unwrap(), stream);
+        begin(&mut stream);
+        stream
+    };
+    let mut all = Vec::new();
+    for i in 1..=200 {
+        all.push(connect_from([127, 1, 0, i], "new.test"));
+        if i == 150 {
+            all.push(connect_from([127, 0, 0, 1], "back.test"));
+        }
+    }
+    service.go_on.send(()).unwrap();
+    for stream in &mut all {
+        // An answer of any kind.
+        stream.sock.read_exact(&mut [0]).unwrap();
+    }
+    let names = service.names.lock().unwrap();
+    assert_eq!(names.len(), 1 + all.len());
+    let place = names.iter().position(|name| name == "back.test").unwrap();
+    // It is accepted with the third 64, and until then somebody else has a turn each time.
+    assert!(place < 16, "{place}");
 }
 
 #[test]

@@ -1841,10 +1841,17 @@ fn limits_of_services() -> Vec<Place> {
             format!("waits for {} steps", in_line / at_once),
         ],
     ));
-    let kept = Service::KEPT_CONNECTIONS_PER_CERTIFICATE;
+    let (known, kept) = (
+        Service::KNOWN_CLIENTS,
+        Service::KEPT_CONNECTIONS_PER_CERTIFICATE,
+    );
     places.extend(
         [
             ("**Health.**", probes),
+            (
+                "Of the same kind, the client is next",
+                format!("remembers {known} addresses, for each certificate the last {kept}."),
+            ),
             (
                 "With one certificate, somebody keeps",
                 format!("at most {kept} connections"),

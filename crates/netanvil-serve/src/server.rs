@@ -2,7 +2,6 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,6 +43,10 @@ impl Service {
     /// As many with the same certificate stay open when somebody else finds no place.
     pub const KEPT_CONNECTIONS_PER_CERTIFICATE: usize = 32;
 
+    /// Addresses from which somebody has proven who that is. New connections from there do
+    /// not wait for all others, see `whose_turn`.
+    pub const KNOWN_CLIENTS: usize = 1024;
+
     /// Connections of all others, if the process may open enough files. They do not
     /// take places from those who have proven it.
     pub const MAX_UNPROVEN_CONNECTIONS: usize = 4096;
@@ -52,8 +55,10 @@ impl Service {
     pub const WAITING_CONNECTIONS: usize = 1024;
 
     /// So many of them are accepted before anybody else goes on. With one at a time, they
-    /// would wait for as many steps of handshakes.
-    pub const ACCEPTED_AT_ONCE: usize = 16;
+    /// would wait for as many steps of handshakes. And nobody can be preferred as long as
+    /// their connection is in that queue: if new ones come faster than they are accepted, a
+    /// client that is known gets in as rarely as all others.
+    pub const ACCEPTED_AT_ONCE: usize = 64;
 
     /// How long a connection lasts without a certificate that counts here, and how
     /// long the head of a request may take in any case.
@@ -202,7 +207,6 @@ async fn converse(
     guard: &Guard,
     slot: &Slot,
 ) -> Ended {
-    let logs_in = AtomicBool::new(false);
     let requests = async {
         // Nobody needs a turn to wait for this.
         let is_tls = begins_with_tls(&stream).await?;
@@ -214,7 +218,7 @@ async fn converse(
             let stream = match handshake(stream, guard).await {
                 Ok((stream, None)) => stream,
                 Ok((stream, Some(door))) => {
-                    logs_in.store(true, Ordering::Relaxed);
+                    slot.place.log_in();
                     return door::converse(stream, address, door, &guard.limits).await;
                 }
                 Err((why, stream)) => {
@@ -244,7 +248,7 @@ async fn converse(
             unproven, login, ..
         } = guard.limits;
         tokio::time::sleep(unproven).await;
-        if logs_in.load(Ordering::Relaxed) {
+        if slot.place.logs_in() {
             tokio::time::sleep(login.saturating_sub(unproven)).await;
         } else if slot.place.is_proven() {
             std::future::pending::<()>().await;

@@ -1499,11 +1499,29 @@ places with everybody else there. Such a proxy needs a limit for each of its own
 
 As long as nobody has proven who is at the other end, a connection takes turns with the
 others. A TLS handshake keeps the thread that answers everybody busy for up to a few
-milliseconds, in two steps, and thousands can begin at the same moment. So the service does
-one step of one of them, then it looks at the network and answers whoever has proven who
-that is, and only then comes the next step. The connections of one address stand in one
-line, and the lines take turns: a new client waits before each of its steps for one of each
-other address at most, however many connections that has.
+milliseconds, in two steps, and thousands can begin at the same moment. (Most of the first
+step is the key exchange with P-384. It takes several times as long as with X25519, but
+the TLS library prefers it as part of the transition to post-quantum cryptography, and
+this is left as it is.) So the service does one step of one of them, then it looks at the
+network and answers whoever has proven who that is, and only then comes the next step. For
+whoever logs in that goes on until the end of the login, but nobody keeps a turn while a
+method looks at a proof.
+
+Three kinds of connections have a turn one after the other: the new ones, those in the
+middle of a handshake, and at a leader daemon those on which somebody logs in. Each of these
+kinds is there twice, once for the addresses from which somebody has proven before who that
+is, and once for all others. So a leader that has lost its connection is back after a few
+steps, and everybody else waits for new clients only once, whatever their number and that of
+their addresses.
+
+Of the same kind, the client is next whose open connections have had the fewest turns, and
+then the newest connection. So thousands of connections from one address, or from some
+hundred, do not hold up a client from another one. But with IPv6, where all addresses in the
+same /64 count as one client, everybody with a /48 has 65,536 of them, and then each
+connection can come from a new one. If the service has no time for all, it serves as many as
+it can, and these at once. In the order in which they have come, all of them would give up
+before it is their turn. Whoever comes from a known address hardly notices any of this. The
+service remembers 1024 addresses, for each certificate the last 32.
 
 With one certificate, somebody keeps at most 32 connections when others need a place.
 A client that has proven who it is and finds none, or none for its address, takes that
@@ -1529,9 +1547,10 @@ as often as they want.
 At most 1024 connections wait until they are accepted, or fewer if the system does not
 allow that many (`net.core.somaxconn`). If there are more, the system ignores some, and
 their clients try again after a second, which is as long as a leader waits for the answer
-of an agent. The service accepts 16 connections, then the others go on, so the last one in
-the queue waits for 64 steps of handshakes at most. A longer queue would let more clients
-in during a flood, but some of them later than that second.
+of an agent. The service accepts 64 connections, then the others go on, so the last one in
+the queue waits for 16 steps of handshakes at most. Nobody goes before others in that queue,
+so if new connections come faster than the service can accept them, a leader that has lost
+its connection gets in as rarely as everybody else.
 
 An unproven connection costs about 5 KB. With an unfinished TLS handshake it costs up to
 70 KB, so all of them together add up to about 280 MB. Nothing is kept of a request

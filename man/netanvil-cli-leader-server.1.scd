@@ -269,7 +269,8 @@ is too large, which can have up to 64 KiB, and up to 64 MiB and 2,000,000 values
 a test, which can also have at most 500,000 targets. A program should submit its test again later if the status is 429, as only 1,000
 tests of the same person can wait, with up to 128 MiB together, or 503, as only some large
 ones are received at a time. A test without a _Content-Length_ counts as a large one,
-however small it is.
+however small it is. Whoever does not read a long answer, such as that of *GET /tests*, gets the
+next one only after it, or 503 after 60 seconds.
 
 # FIELDS OF A TEST
 

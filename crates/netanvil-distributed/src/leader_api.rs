@@ -68,7 +68,7 @@ fn routes() -> Routes<Arc<LeaderApiState>> {
     Routes::default()
         .health()
         .add(metrics, route!(get_metrics_prometheus))
-        .add(look, route!(list_tests))
+        .add_large(look, route!(list_tests))
         .add_large(look, route!(get_test))
         .add_large(look, route!(get_result))
         .add(look, route!(get_metrics))
@@ -234,23 +234,22 @@ async fn create_test(
     params(ListTestsQuery),
     responses(
         (status = 200, body = Tests),
+        (status = 503, body = ApiResponse, description = "The list is long, and the client has not received another one yet"),
     ),
     tag = "tests")]
 async fn list_tests(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
+    answers: LargeAnswers,
     Query(params): Query<ListTestsQuery>,
 ) -> Result<Response, Refused> {
+    let client = caller.clone();
     // There can be thousands.
-    let answer = move || Ok(send_json(tests_json(&state, &caller, &params)?, None));
-    elsewhere(answer).await
+    let list = elsewhere(move || Ok(tests(&state, &caller, &params)));
+    answers.send(&client, list).await
 }
 
-fn tests_json(
-    state: &LeaderApiState,
-    caller: &Caller,
-    params: &ListTestsQuery,
-) -> Result<Vec<u8>, Refused> {
+fn tests(state: &LeaderApiState, caller: &Caller, params: &ListTestsQuery) -> Tests {
     let mut tests = state.queue.list();
 
     if let Some(ref status_filter) = params.status {
@@ -266,7 +265,7 @@ fn tests_json(
             hide_errors(test, None);
         }
     }
-    to_json(&Tests { tests })
+    Tests { tests }
 }
 
 /// A test, with its `config`, and while it runs with its `progress`.

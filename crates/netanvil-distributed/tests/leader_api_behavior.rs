@@ -500,7 +500,7 @@ fn get_result_before_completion_returns_404() {
 
 /// A test can have as many criteria as it has room for.
 #[test]
-fn a_client_gets_one_large_result_at_a_time() {
+fn a_client_gets_one_large_result_and_one_long_list_at_a_time() {
     let dir = tempfile::tempdir().unwrap();
     let mut test = serde_json::json!({
         "info": {
@@ -517,27 +517,32 @@ fn a_client_gets_one_large_result_at_a_time() {
         },
     });
     // More than the socket has room for.
-    test["result"]["nodes"][0]["error"] = "x".repeat(20_000_000).into();
+    let long = serde_json::Value::from("x".repeat(20_000_000));
+    test["result"]["nodes"][0]["error"] = long.clone();
+    test["info"]["error"] = long;
     std::fs::write(dir.path().join("t-1.json"), test.to_string()).unwrap();
     let (addr, _state) = serve_in(dir.path(), None);
 
-    let ask = move || {
-        let client = testing::client(Kind::Operator, Kind::Server);
-        let mut stream = testing::connect(&addr, &*client, Duration::from_secs(60));
-        let request =
-            "GET /tests/t-1/result HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-        let begins = testing::ask(&mut stream, request);
-        assert!(begins.starts_with("HTTP/1.1 200 "), "{begins:.100}");
-        stream
-    };
-    let begun = std::time::Instant::now();
-    let mut first = ask();
-    let usual = begun.elapsed();
-    let next = std::thread::spawn(ask);
-    std::thread::sleep(Duration::from_millis(200) + 5 * usual);
-    assert!(!next.is_finished());
-    first.read_to_end(&mut Vec::new()).unwrap();
-    next.join().unwrap();
+    for path in ["/tests/t-1/result", "/tests"] {
+        let addr = addr.clone();
+        let ask = move || {
+            let client = testing::client(Kind::Operator, Kind::Server);
+            let mut stream = testing::connect(&addr, &*client, Duration::from_secs(60));
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let begins = testing::ask(&mut stream, &request);
+            assert!(begins.starts_with("HTTP/1.1 200 "), "{begins:.100}");
+            stream
+        };
+        let begun = std::time::Instant::now();
+        let mut first = ask();
+        let usual = begun.elapsed();
+        let next = std::thread::spawn(ask);
+        std::thread::sleep(Duration::from_millis(200) + 5 * usual);
+        assert!(!next.is_finished(), "{path}");
+        first.read_to_end(&mut Vec::new()).unwrap();
+        next.join().unwrap();
+    }
 }
 
 #[test]

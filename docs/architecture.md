@@ -1642,15 +1642,27 @@ on one node. The same goes for an agent that goes on after the end of the durati
 ### Sharing the load
 
 An agent's weight is the number of I/O workers it runs. An agent that reports itself
-saturated gets what it has shown it can do, which is the rate at which it starts
-requests, and the others take the rest as long as they are not saturated themselves.
-The rate at which requests complete says less: it is lower while a queue grows at the
-server or for connections, and an agent that gets less because of that would get less
-and less. An agent whose requests only wait for connections keeps its share, even if
-some are given up: the others have as many per worker, and the results would depend
-on the way to the target if they took over. An agent that fails requests itself, for
-example without local ports, gets the rate of those that it did send. A share that is
-too small to schedule is a rate of 0.
+saturated and starts fewer requests than it was told to gets what it has shown it can
+do, which is the part that it started, and the others take the rest as long as they are
+not limited themselves. The rate at which requests complete says less: it is lower
+while a queue grows at the server or for connections, and an agent that gets less
+because of that would get less and less. For the same reason, requests that were
+withheld because too many are in flight count as started. An agent whose requests only
+wait for connections keeps its share, even if some are given up: the others have as
+many per worker, and the results would depend on the way to the target if they took
+over. An agent that fails requests itself, for example without local ports, gets the
+rate of those that it did send. A share that is too small to schedule is a rate of 0.
+
+An agent that starts everything still starts fewer requests than were due in every
+second window, by chance or because its report was made a little earlier. So an agent
+only counts as too weak if it started less than 95% of what was due and chance does not
+explain this. One window can be enough at a high rate; at a low one, the last windows
+are judged together. Around a change of the rate, only what was due in any case counts.
+The limit goes away once the share is below it. Until then it rises with every report,
+by 10% if the agent is not saturated any more, and by 2% if it still says so but
+starts everything, for example because it is always a little late. So an agent that was
+busy with something else for a few seconds has its share back after some minutes, and
+one that is too weak is asked for a little more than it can do from time to time.
 
 `start` tells an agent which place its workers have among those of all agents. So
 as long as the shares follow the number of workers, a cluster sends the same

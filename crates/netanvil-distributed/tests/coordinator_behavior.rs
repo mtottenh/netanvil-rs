@@ -1610,6 +1610,45 @@ async fn an_agent_with_a_growing_queue_is_not_limited_to_what_completes() {
     assert!(rates[2..].iter().all(|(_, rps)| limited(rps)), "{rates:?}");
 }
 
+/// Some of its requests always start a bit late, also when there are hardly any. But
+/// it starts them all, or would if so many were not outstanding.
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_is_always_a_bit_late_keeps_its_share() {
+    let late: fn(&mut WindowReport) = |w| {
+        w.saturation.assessment = SaturationAssessment::ClientSaturated;
+        w.saturation.client_signals = vec![ClientSignal::LateStarts];
+    };
+    let at_in_flight_limit: fn(&mut WindowReport) = |w| {
+        w.saturation.assessment = SaturationAssessment::BothSaturated;
+        w.saturation.client_signals = vec![ClientSignal::LateStarts];
+        w.totals.in_flight_drops = w.totals.requests / 2;
+        w.totals.requests -= w.totals.in_flight_drops;
+    };
+    let steps = [(0.0, 2000.0), (20.0, 20.0), (40.0, 2000.0)];
+    for lies in [late, at_in_flight_limit] {
+        let late = Fake {
+            lies: Some(lies),
+            ..agent("b")
+        };
+        let config = TestConfig {
+            rate: RateConfig::Step {
+                steps: steps.map(|(at, rps)| (secs(at), rps)).to_vec(),
+            },
+            ..config(60)
+        };
+        let cluster = Cluster::of(&[agent("a"), late]);
+        run(&cluster, scheduled(&cluster, config)).await;
+        let rates = |id| cluster.get(id).rates.into_iter().map(|(_, rps)| rps);
+        assert!(rates("a").eq(rates("b")), "{:?}", cluster.get("b").rates);
+        assert!(
+            rates("b").any(|rps| rps == 10.0),
+            "{:?}",
+            cluster.get("b").rates
+        );
+        assert_eq!(rates("b").last(), Some(1000.0));
+    }
+}
+
 /// It has no local ports for half of its requests. They count as completed, but it
 /// did not send them.
 #[tokio::test(start_paused = true)]

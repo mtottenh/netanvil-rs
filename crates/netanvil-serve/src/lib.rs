@@ -57,6 +57,8 @@ pub use answer::{
     MAX_ERROR_BYTES,
 };
 pub use audit::{timestamp, About, Audit, LoggedIn, AUDIT_TARGET};
+#[cfg(any(test, feature = "testing"))]
+pub use bodies::MEMORY_GIVEN_BACK;
 pub use bodies::{
     elsewhere, work_on, JsonSize, LargeAnswers, Measurement, StillGood, MAX_BODY_BYTES,
     MAX_COMMAND_BYTES, MAX_VALUES,

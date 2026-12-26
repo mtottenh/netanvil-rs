@@ -142,8 +142,8 @@ fn whoever_is_not_an_agent_gets_to_know_nothing() {
 #[tokio::test]
 async fn an_answer_with_any_number_of_values_is_not_read() {
     for (values, expected) in [
-        (90_000, "cannot understand the answer"),
-        (110_000, "more than 100000 values"),
+        (240_000, "cannot understand the answer"),
+        (260_000, "more than 250000 values"),
     ] {
         let agent = agent_like(move |mut connection| {
             let _ = connection.read(&mut [0; 4096]);

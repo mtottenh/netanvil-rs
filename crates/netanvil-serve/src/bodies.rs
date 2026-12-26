@@ -221,7 +221,14 @@ fn give_back_memory() {
     MEMORY.give_back(trim);
 }
 
+/// How often this process has given back memory. What the allocator would keep otherwise is
+/// not the same each time.
+#[cfg(any(test, feature = "testing"))]
+pub static MEMORY_GIVEN_BACK: AtomicUsize = AtomicUsize::new(0);
+
 fn trim() {
+    #[cfg(any(test, feature = "testing"))]
+    MEMORY_GIVEN_BACK.fetch_add(1, SeqCst);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: it can be called at any time, by any thread.
     unsafe {
@@ -585,6 +592,31 @@ mod tests {
     use super::*;
 
     const STUCK: Duration = Service::STUCK;
+
+    /// The memory of this process, in bytes.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn resident() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|line| line.starts_with("RssAnon:"));
+        let kb = line.unwrap().split_whitespace().nth(1).unwrap();
+        kb.parse::<usize>().unwrap() * 1024
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn what_is_freed_is_given_back() {
+        const BYTES: usize = 256 << 20;
+        let mut parts: Vec<_> = (0..BYTES / 1024).map(|_| vec![1_u8; 1024]).collect();
+        // The allocator gives back by itself what nothing comes after.
+        let last = parts.pop();
+        drop(parts);
+        let before = resident();
+        trim();
+        let after = resident();
+        drop(last);
+        // Other tests need some, too.
+        assert!(after + BYTES / 2 < before, "{before} {after}");
+    }
 
     fn name(name: &str) -> Person {
         Person::Named(name.parse().unwrap())

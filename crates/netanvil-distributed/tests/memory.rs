@@ -13,7 +13,7 @@ use netanvil_certs::testing;
 use netanvil_distributed::leader_api::{self, LeaderApiState};
 use netanvil_distributed::{AgentStatus, LeaderMetricsState, ResultStore, TestQueue};
 use netanvil_proto::live::{LiveAgent, LiveView};
-use netanvil_serve::{Access, ClientTls, Kind, Port, Service};
+use netanvil_serve::{Access, ClientTls, Kind, Port, Service, MEMORY_GIVEN_BACK};
 
 static HELD: AtomicUsize = AtomicUsize::new(0);
 static MOST: AtomicUsize = AtomicUsize::new(0);
@@ -116,6 +116,9 @@ const VALUES: usize = 200_000;
 /// Beside the body itself: a value takes up to 150 bytes until it is a part of a test.
 const LIMIT: usize = 200 * VALUES;
 
+/// What the largest of them really takes.
+const OF_ONE: usize = 90 * VALUES;
+
 fn begin() -> usize {
     let held = HELD.load(Relaxed);
     MOST.store(held, Relaxed);
@@ -125,6 +128,20 @@ fn begin() -> usize {
 /// How much more there was since then.
 fn most(begun: usize) -> usize {
     MOST.load(Relaxed).saturating_sub(begun)
+}
+
+/// Whatever these requests take, the system gets it back. Now and then, the allocator does not
+/// give back what one of them had, although nobody uses it any more. That may stay, but not as
+/// much for each thread that has worked on one.
+fn gives_back(count: usize, requests: impl FnOnce()) {
+    let (before, begun) = (resident(), begin());
+    let times = MEMORY_GIVEN_BACK.load(Relaxed);
+    requests();
+    let times = MEMORY_GIVEN_BACK.load(Relaxed) - times;
+    assert_eq!(times, count);
+    let kept = resident().saturating_sub(before);
+    assert!(most(begun) < LIMIT, "{} MB", most(begun) >> 20);
+    assert!(kept < OF_ONE, "{} MB are kept", kept >> 20);
 }
 
 /// Until the leader has done all that it can. If it only seems so, too little is measured.
@@ -206,38 +223,34 @@ fn nothing_that_clients_do_takes_more_memory_than_there_is_for_it() {
     }
 
     // They are worked on by several threads, but one after the other.
-    let (begun, before) = (begin(), resident());
     let clients = ["ann", "bob", "carl", "dora"].map(client);
-    std::thread::scope(|scope| {
-        for client in &clients {
-            let submit = || submit(&addr, &**client, &small_objects);
-            scope.spawn(move || assert_eq!(&submit()[9..12], "400"));
-        }
+    gives_back(clients.len(), || {
+        std::thread::scope(|scope| {
+            for client in &clients {
+                let submit = || submit(&addr, &**client, &small_objects);
+                scope.spawn(move || assert_eq!(&submit()[9..12], "400"));
+            }
+        });
     });
-    let kept = resident().saturating_sub(before);
-    assert!(most(begun) < LIMIT, "{} MB", most(begun) >> 20);
-    assert!(kept < LIMIT / 3, "{} MB", kept >> 20);
 
     // The same for those who look at a test with many parts, whatever they may see of it.
     let path = format!("/tests/{}", accepted[0]);
     let viewers = ["eve", "fred", "gina", "hans"].map(|name| of_kind(Kind::Viewer, name));
     for clients in [&clients, &viewers] {
-        let (begun, before) = (begin(), resident());
-        std::thread::scope(|scope| {
-            for client in clients {
-                scope.spawn(|| {
-                    let mut answer = ask(&addr, &**client, &path);
-                    let mut begin = [0; 13];
-                    answer.read_exact(&mut begin).unwrap();
-                    assert_eq!(&begin, b"HTTP/1.1 200 ");
-                    // It takes no memory here.
-                    std::io::copy(&mut answer, &mut std::io::sink()).unwrap();
-                });
-            }
+        gives_back(clients.len(), || {
+            std::thread::scope(|scope| {
+                for client in clients {
+                    scope.spawn(|| {
+                        let mut answer = ask(&addr, &**client, &path);
+                        let mut begin = [0; 13];
+                        answer.read_exact(&mut begin).unwrap();
+                        assert_eq!(&begin, b"HTTP/1.1 200 ");
+                        // It takes no memory here.
+                        std::io::copy(&mut answer, &mut std::io::sink()).unwrap();
+                    });
+                }
+            });
         });
-        let kept = resident().saturating_sub(before);
-        assert!(most(begun) < LIMIT, "{} MB", most(begun) >> 20);
-        assert!(kept < LIMIT / 3, "{} MB", kept >> 20);
     }
 
     // Whatever there is to look at, and whoever leaves it unread. The system takes up to

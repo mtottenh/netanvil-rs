@@ -819,14 +819,17 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netanvil_clock::{blocking, sim};
 
-    /// Takes as long to drop as a socket does on a busy machine.
+    /// What it takes to drop a socket on a busy machine.
+    const DROP: Duration = Duration::from_micros(50);
+
+    /// Takes as long to drop as a socket.
     struct Slow(#[allow(dead_code)] Rc<()>);
 
     impl Drop for Slow {
         fn drop(&mut self) {
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_micros(50) {}
+            blocking::sleep(DROP);
         }
     }
 
@@ -838,18 +841,23 @@ mod tests {
         })
     }
 
-    #[compio::test]
-    async fn waits_for_every_cancelled_task_to_be_dropped() {
-        let alive = Rc::new(());
-        let slow = || Slow(alive.clone());
-        let tasks: Vec<_> = (0..2000).map(|_| waiting(slow())).collect();
-        // One that ends another when it ends.
-        let nested = waiting(waiting(slow()));
-        compio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(Rc::strong_count(&alive), 2002);
+    #[test]
+    fn waits_for_every_cancelled_task_to_be_dropped() {
+        sim::run(async {
+            let alive = Rc::new(());
+            let slow = || Slow(alive.clone());
+            let tasks: Vec<_> = (0..2000).map(|_| waiting(slow())).collect();
+            // One that ends another when it ends.
+            let nested = waiting(waiting(slow()));
+            sim::settled().await;
+            assert_eq!(Rc::strong_count(&alive), 2002);
 
-        drop((tasks, nested));
-        end_background_tasks().await;
-        assert_eq!(Rc::strong_count(&alive), 1);
+            drop((tasks, nested));
+            end_background_tasks().await;
+            assert_eq!(Rc::strong_count(&alive), 1);
+            // The first turn takes as long as the 2000 tasks take to be dropped.
+            // The one that another task ended is dropped in the wait after it.
+            assert_eq!(sim::elapsed(), 2000 * DROP + CLOSE_TURNS * CLOSE_TURN);
+        });
     }
 }

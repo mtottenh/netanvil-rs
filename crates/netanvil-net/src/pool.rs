@@ -684,6 +684,22 @@ impl<K: Key, C: Reusable> Lease<K, C> {
         &mut parts.expect("only taken apart when consumed").0
     }
 
+    /// The new connection is open, and `attempt` is about to send something on it.
+    ///
+    /// Fails if it took all of the timeout until now. Then others can have the connection
+    /// as it is, if it `may_be_reused`.
+    pub fn in_time(self, attempt: &Attempt, may_be_reused: bool) -> Result<Self, ExecutionError> {
+        match attempt.wait().may_send(netanvil_clock::now()) {
+            Ok(()) => Ok(self),
+            Err(e) => {
+                if may_be_reused {
+                    self.release();
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Return the connection for reuse. Only correct at a message boundary.
     pub fn release(self) {
         let (conn, key, mut slot) = self.take();
@@ -860,6 +876,44 @@ mod tests {
         assert_eq!((pool.open(), pool.idle(), shared.alive.get()), (0, 0, 0));
         drop(now(&pool, "a")); // an unused vacancy frees its slot as well
         assert_eq!(pool.open(), 0);
+    }
+
+    /// Everything that is there already is looked at before a request times out, but it
+    /// must not begin something new then. Nobody would wait for the reply.
+    #[compio::test]
+    async fn a_request_whose_time_is_over_does_not_take_a_connection() {
+        const TIMEOUT: Duration = Duration::from_millis(5);
+        let (pool, shared) = pool(1);
+        let mut used = open(&pool, "a", Conn::new(1, &shared));
+        let now = std::time::Instant::now();
+        let context = netanvil_types::RequestContext {
+            request_id: 1,
+            intended_time: now,
+            sent_time: now,
+            actual_time: now,
+            dispatch_time: now,
+            core_id: 0,
+            is_sampled: false,
+            session_id: None,
+        };
+        let attempt = Attempt::start();
+        let is_sent = Cell::new(false);
+        let mut request = pin!(attempt.run(&context, TIMEOUT, async {
+            let _checkout = pool.acquire_for(&"a", &attempt).await?;
+            is_sent.set(true);
+            std::future::pending().await
+        }));
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        std::thread::sleep(2 * TIMEOUT);
+        used.conn().id = 7;
+        used.release();
+        let result = request.await;
+        assert!(!is_sent.get());
+        let error = result.error.unwrap().to_string();
+        assert!(error.contains("pool exhausted"), "{error}");
+        assert!(result.timing.connection_wait >= TIMEOUT);
+        // The next one can use it.
+        assert!(matches!(self::now(&pool, "a"), Checkout::Reused(_)));
     }
 
     #[test]

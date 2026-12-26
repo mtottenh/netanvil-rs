@@ -62,10 +62,16 @@ impl Progress {
     ///
     /// Requests that share a connection may be credited with each other's
     /// bytes, but every byte counts for exactly one of them.
-    pub(crate) fn sending(&self, traffic: Rc<Traffic>) {
+    ///
+    /// Fails if the request must not be sent, because it took all of its timeout until
+    /// there was a connection.
+    pub(crate) fn sending(&self, traffic: Rc<Traffic>) -> Result<(), ExecutionError> {
+        let now = netanvil_clock::now();
+        self.wait.may_send(now)?;
         self.credit_traffic();
         self.traffic.replace(Some(traffic));
-        self.sent_at.set(Some(netanvil_clock::now()));
+        self.sent_at.set(Some(now));
+        Ok(())
     }
 
     fn credit_traffic(&self) {
@@ -126,6 +132,7 @@ impl Progress {
                 tls_handshake: self.tls.get(),
                 time_to_first_byte: head.map_or(Duration::ZERO, first_byte),
                 content_transfer: head.map_or(Duration::ZERO, |head| end - head.at),
+                connection_wait: self.wait.waited(),
                 total: end - start,
             },
             status: head.map(|head| head.status),

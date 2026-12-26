@@ -449,17 +449,38 @@ Each tick, and once for the whole test, the load is assessed:
 - **Client**: requests are not dispatched at the target rate, are dropped before
   a worker takes them or still wait for one at the end, start late (more than just
   a few), or fail inside the client, for example because a plugin fails. Or there are too
-  few connections for all requests that wait for an answer, which can also be the
-  fault of a server that does not answer. Or a worker does not report any more,
+  few connections for all requests that wait for an answer: more than 5% of the
+  requests are given up, or 10% wait for longer than the server then takes, and so
+  do all together, by a millisecond or more on average. That can also be the fault of
+  a server that is slow or does not answer. Or a worker does not report any more,
   because a plugin call does not return. `client_signals` tells which. Except for
   the last three, more CPUs or nodes help. While a worker
   does not report, and for two ticks after, the server is not judged: requests
   time out and answers look slow because of the worker. For the whole test, only
   what was also seen at other times is held against the server.
-- **Server**: errors, a high service time, drops at the in-flight limit, no
-  answers for much longer than usual while requests pile up, or (for the whole
-  test) more than 5% of the requests unfinished at the end. `server_signals`
-  tells which. More client capacity does not help.
+- **Server**: errors (as part of the requests that did not fail inside the client,
+  since the server may never have got those; if most did, at least 3 errors), a high
+  service time, drops at the
+  in-flight limit, no answers for much longer than usual while requests pile up, or
+  (for the whole test) more than 5% of the requests unfinished at the end.
+  `server_signals` tells which. More client capacity does not help.
+
+Waits for connections do not say whose fault they are: more connections would have
+ended them, but so would a faster server. No figure of the client tells the two
+apart. A server that paused looks like one with service times that vary a lot, as
+those of a cache do, and one that was slow from the start looks like one that needs
+more connections. So `client_signals` has `TooFewConnections`, which is the only
+signal that does not make the client count as saturated: without others, the
+assessment is `WaitedForConnections`. If the client or the server also has a real
+signal, the assessment is about that alone, and the report has a line for the waits.
+The same goes for the agents of a leader taken together. The text names both
+remedies, and nothing is held against the server just because of the waits. That
+includes requests that are dropped at the in-flight limit or unfinished at the end,
+as most of them were in the queue, unless the server was silent until the end. The
+report shows how long requests waited, and the usual and the mean service time: the
+usual one is the lowest median of any 100 successive requests or more, so it does not
+change when a server stays slow. A mean that is much higher is a reason to look at
+the server.
 
 If a few workers drop much more of their requests than the others (more than 1%,
 at least 30 requests, and more than twice as large a part as the median worker), `workers_behind` says how many, and `worst_workers` names up to three
@@ -685,9 +706,16 @@ The two histograms answer different questions:
 - **Response time** runs from the intended send time to completion. This is what
   is reported as "latency". It includes delays inside the client, so it is free
   of coordinated omission.
-- **Service time** runs from the start of execution to completion. It shows the
-  target alone. A large gap between the two means that the client is the
-  bottleneck.
+- **Service time** runs from the start of execution to completion, without the wait
+  for a connection. It shows the target alone, including DNS lookup, connect and TLS
+  handshake. A large gap between the two means that requests start late, or that they
+  wait because all connections are in use.
+
+`connection_wait_*` in the results tells the second case from the first: the mean and
+the maximum over all requests, also those that failed or were given up while they
+waited, and the part of them that waited for longer than the target then took. The
+mean latency is the sum of the mean `scheduling_delay`, `connection_wait` and service
+time of the same requests.
 
 Rate controllers use the response time. If the client cannot keep up, a further
 increase would not reach the target, so backing off is the safe reaction; the
@@ -780,14 +808,13 @@ the notes of the verdict.
 ## Saturation detection
 
 Each coordinator tick, the system classifies the test state as `Healthy`,
-`ClientSaturated`, `ServerSaturated`, or `BothSaturated`. Client saturation is
-detected from backpressure drops (fire channel full), scheduling delay
-(from the intended time to the start of execution), too few dispatched
+`ClientSaturated`, `ServerSaturated`, `BothSaturated`, or `WaitedForConnections`.
+Client saturation is detected from backpressure drops (fire channel full), scheduling
+delay (from the intended time to the start of execution), too few dispatched
 requests, failures inside the client, and workers that do not report. Server
 saturation is detected from failed, slow, withheld and unanswered requests, see
 [Saturation](#saturation). The timer thread's drops are known for each worker, so
-that a single one that is behind can be named, by the leader together with its
-agent.
+that a single one that is behind can be named, by the leader together with its agent.
 
 ## Protocols
 
@@ -1377,6 +1404,7 @@ the service only sees its certificate, and all its users can do the same.
 | Other connections | In addition: a quarter of the file descriptors that the process may have, but at most 4096, and a quarter of these from one address other than loopback. Beyond that, a random one of them has to make room for the new one |
 | Head of a request | 16 KiB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
+| Other certificates that come with that of a client or a service | 3: those of the CAs between it and the one in `ca.crt`, and maybe that itself. Nobody needs more, and looking at them takes time |
 | Body | Not read before authentication; then 64 MiB within 60 seconds. Never read from clients that can only read something |
 
 So connections that somebody opens and leaves open keep nobody out. Opening new ones
@@ -1647,10 +1675,28 @@ on one node. The same goes for an agent that goes on after the end of the durati
 
 ### Sharing the load
 
-An agent's weight is the number of I/O workers it runs. An agent that reports
-itself saturated gets what it has shown it can do, and the others take the rest
-as long as they are not saturated themselves. A share that is too small to
-schedule is a rate of 0.
+An agent's weight is the number of I/O workers it runs. An agent that reports itself
+saturated and starts fewer requests than it was told to gets what it has shown it can
+do, which is the part that it started, and the others take the rest as long as they are
+not limited themselves. The rate at which requests complete says less: it is lower
+while a queue grows at the server or for connections, and an agent that gets less
+because of that would get less and less. For the same reason, requests that were
+withheld because too many are in flight count as started. An agent whose requests only
+wait for connections keeps its share, even if some are given up: the others have as
+many per worker, and the results would depend on the way to the target if they took
+over. An agent that fails requests itself, for example without local ports, gets the
+rate of those that it did send. A share that is too small to schedule is a rate of 0.
+
+An agent that starts everything still starts fewer requests than were due in every
+second window, by chance or because its report was made a little earlier. So an agent
+only counts as too weak if it started less than 95% of what was due and chance does not
+explain this. One window can be enough at a high rate; at a low one, the last windows
+are judged together. Around a change of the rate, only what was due in any case counts.
+The limit goes away once the share is below it. Until then it rises with every report,
+by 10% if the agent is not saturated any more, and by 2% if it still says so but
+starts everything, for example because it is always a little late. So an agent that was
+busy with something else for a few seconds has its share back after some minutes, and
+one that is too weak is asked for a little more than it can do from time to time.
 
 `start` tells an agent which place its workers have among those of all agents. So
 as long as the shares follow the number of workers, a cluster sends the same

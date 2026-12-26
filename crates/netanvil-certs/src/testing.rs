@@ -16,6 +16,7 @@ use rcgen::{
 };
 use rustls::{ClientConnection, StreamOwned};
 
+use crate::beside::Elsewhere;
 use crate::{files, Ca, ClientFiles, Clock, Dir, Files, Id, Lifetime, Scope, ServerFiles};
 
 /// A CA of which a test has the key.
@@ -110,8 +111,11 @@ impl Machine {
     /// The same if there are other certificates in these directories.
     pub fn server_beside(&self, kind: Kind, others: &[&Dir]) -> Arc<ServerFiles> {
         let files = self.dir.files(kind);
-        let others = others.iter().copied().cloned().collect();
-        files.server_beside(kind, self.clock(), others).unwrap()
+        let elsewhere = Elsewhere {
+            dirs: others.iter().copied().cloned().collect(),
+            users: None,
+        };
+        files.server_beside(kind, self.clock(), elsewhere).unwrap()
     }
 
     /// Let the CA of this machine take back the certificate of this kind. Whoever uses

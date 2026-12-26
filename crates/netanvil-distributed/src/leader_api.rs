@@ -14,14 +14,14 @@ use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use netanvil_proto::cluster::{RevocationList, TestRef};
+use netanvil_proto::cluster::{RevocationList, TestRef, RELEASE};
 use netanvil_proto::{
     HoldResponse, LiveView, PushSignalRequest, ReleaseResponse, ResultDocument,
     UpdateControllerRequest, UpdateRateRequest,
 };
 use netanvil_serve::{
-    elsewhere, route, timestamp, About, ApiResponse, Caller, Explain, JsonBody, LargeAnswers, Path,
-    Permission, Query, Refused, Route, Routes, Service,
+    elsewhere, route, timestamp, About, ApiResponse, Caller, Explain, JsonBody, LargeAnswers, Look,
+    Path, Permission, Query, Refused, Route, Routes, Service,
 };
 use netanvil_types::old_format::{explain_test, IF_LARGE};
 use netanvil_types::{ControllerView, TestConfig, WithoutContent, HIDDEN};
@@ -31,6 +31,7 @@ use crate::agents::{AgentStatus, PastUse};
 use crate::leader_server::{
     __path_get_metrics_prometheus, get_metrics_prometheus, LeaderMetricsState,
 };
+use crate::live::{self, Question};
 use crate::test_info::{TestId, TestInfo, TestStatus};
 use crate::test_queue::{CancelResult, NotSent, TestQueue};
 
@@ -71,6 +72,7 @@ fn routes() -> Routes<Arc<LeaderApiState>> {
         .add_large(look, route!(get_test))
         .add_large(look, route!(get_result))
         .add_large(look, route!(get_metrics))
+        .add_large(look, route!(get_live))
         .add_large(look, route!(get_controller))
         .add_large(look, route!(list_agents))
         .add_large(submit, route!(create_test))
@@ -91,7 +93,7 @@ fn not_sent(state: &LeaderApiState, id: &TestId, why: NotSent) -> Refused {
         NotSent::Refused(refused) => refused,
         _ if state.queue.get_info(id).is_none() => no_such_test(),
         NotSent::NotRunning => Refused::conflict("test not running"),
-        NotSent::Ending => Refused::conflict("the test is ending and sends no more requests"),
+        NotSent::Ending => Refused::conflict(why.to_string()),
     }
 }
 
@@ -141,6 +143,14 @@ struct ListTestsQuery {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct CancelQuery {
+    /// `true` ends the wait for the requests in flight or does not begin it, and `false`
+    /// never ends it. Without this, a second request does.
+    now: Option<bool>,
+}
+
 // --- Answers ----------------------------------------------------------------
 
 /// A test that was put into the queue.
@@ -148,7 +158,8 @@ struct ListTestsQuery {
 struct Submitted {
     ok: bool,
     test: Option<TestInfo>,
-    /// For each certificate that would end before the test if it began now.
+    /// Why it would fail if it began now: agents that this leader could not use when it looked
+    /// last, and certificates that would end before the test.
     warnings: Vec<String>,
 }
 
@@ -237,6 +248,7 @@ struct Use {
 async fn create_test(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
+    look: Look,
     request: Request,
 ) -> Result<(Extension<About>, Json<Submitted>), Refused> {
     let explain = Explain {
@@ -244,14 +256,30 @@ async fn create_test(
         if_large: IF_LARGE,
     };
     let queue = state.queue.clone();
-    let enqueue = move |config: TestConfig| Ok(queue.enqueue(config, &caller)?);
-    let id = JsonBody::read(request, Some(explain), enqueue).await?;
+    let store = move |config: TestConfig| Ok(queue.store_new(config, &caller)?);
+    let stored = JsonBody::read(request, Some(explain), store).await;
+    let stored = stored.map_err(|mut refused| {
+        // It is an option of the command line.
+        if refused.error.contains("unknown field `dashboard`") {
+            refused.error = "a test cannot have a `dashboard` of its own here, where nobody \
+                             sees a terminal. To see this test on yours: netanvil-cli watch \
+                             --leader HOST:PORT"
+                .into();
+        }
+        refused
+    })?;
+    // Whoever has removed the client from the list of users since then has also looked for
+    // stored tests of theirs, and may have missed this one.
+    let looked = look.again().await;
+    // Both can take a while: to accept it, and to forget a large one.
+    let accept = move || looked.and_then(|()| Ok(stored.enqueue()?));
+    let id = elsewhere(accept).await?;
     let test = state.queue.get_info(&id);
     // It may wait for hours, and nobody might look at it when it fails.
     let time = state.queue.longest(&id);
-    let too_short = time.map(|time| state.leader_metrics.too_short(time));
+    let obstacles = time.map(|time| state.leader_metrics.obstacles(time));
     let warning = |why| format!("if this test started now, it would fail: {why}");
-    let warnings = too_short.into_iter().flatten().map(warning).collect();
+    let warnings = obstacles.into_iter().flatten().map(warning).collect();
     let body = Json(Submitted {
         ok: true,
         test,
@@ -430,6 +458,54 @@ async fn get_metrics(
     answers.make(None, || Ok(progress)).await
 }
 
+/// What `netanvil-cli watch` shows: how the test and each of its agents are.
+///
+/// The form of the answer can change with every release.
+#[utoipa::path(get, path = "/tests/{id}/live",
+    params(Question),
+    responses(
+        (status = 200, body = Object),
+        (status = 404, body = ApiResponse, description = "There is no such test"),
+        (status = 503, body = ApiResponse, description = "Much is new, and the client has not received another such answer yet"),
+    ),
+    tag = "tests")]
+async fn get_live(
+    State(state): State<Arc<LeaderApiState>>,
+    Path(id): Path<String>,
+    caller: Caller,
+    answers: LargeAnswers,
+    Query(question): Query<Question>,
+) -> Result<Response, Refused> {
+    let id = TestId(id);
+    // What is new since the last second is small, and waits for nobody.
+    let size = state.queue.bytes_of_news(&id, &question);
+    let news = move || news(&state, &caller, &id, &question);
+    answers.make(Some(size), news).await
+}
+
+fn news(
+    state: &LeaderApiState,
+    caller: &Caller,
+    id: &TestId,
+    question: &Question,
+) -> Result<live::Answer, Refused> {
+    let known = state.queue.look(id, question);
+    let (mut info, mut news) = known.ok_or_else(no_such_test)?;
+    let may_change = sees_all(caller, &info);
+    if !may_change {
+        news.hide_content(info.plugin_sha256.is_some());
+        hide_errors(&mut info, None);
+    }
+    // They would come again with each answer.
+    info.changes.clear();
+    Ok(live::Answer {
+        release: RELEASE.into(),
+        info,
+        may_change,
+        news,
+    })
+}
+
 /// The older name of `PUT /tests/{id}/hold`.
 #[utoipa::path(put, path = "/tests/{id}/rate",
     request_body = UpdateRateRequest,
@@ -579,6 +655,7 @@ async fn put_signal(
 ///
 /// That one waits for its requests in flight. A second request ends the wait.
 #[utoipa::path(delete, path = "/tests/{id}",
+    params(CancelQuery),
     responses(
         (status = 200, body = Object, description = "`action` is `cancelled`, `stopping`, or `waiting` if the load had ended already"),
         (status = 404, body = ApiResponse, description = "There is no such test"),
@@ -590,29 +667,38 @@ async fn cancel_test(
     State(state): State<Arc<LeaderApiState>>,
     caller: Caller,
     Path(id): Path<String>,
+    Query(CancelQuery { now }): Query<CancelQuery>,
 ) -> Result<Response, Refused> {
     let action = |action| Json(json!({ "ok": true, "action": action })).into_response();
+    let id = TestId(id);
     let queue = state.queue.clone();
-    Ok(
-        match elsewhere(move || queue.cancel(&TestId(id), &caller)).await? {
-            CancelResult::Cancelled => action("cancelled"),
-            CancelResult::NotForGood(why) => {
-                let error = format!("cancelled, but that could not be stored: {why}");
-                let body = json!({ "ok": false, "action": "cancelled", "error": error });
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
-            }
-            CancelResult::Stopping => action("stopping"),
-            CancelResult::OnlyWaiting => {
-                let message = "the test is over and only waits for its last requests; \
-                           to end that, send this request again";
-                Json(json!({ "ok": true, "action": "waiting", "message": message })).into_response()
-            }
-            CancelResult::AlreadyDone(status) => {
-                return Err(Refused::conflict(format!("test already {status}")))
-            }
-            CancelResult::NotFound => return Err(no_such_test()),
-        },
-    )
+    let cancel = move || match now {
+        Some(now) => queue.stop(&id, now, &caller),
+        None => queue.cancel(&id, &caller),
+    };
+    Ok(match elsewhere(cancel).await? {
+        CancelResult::Cancelled => action("cancelled"),
+        CancelResult::NotForGood(why) => {
+            let error = format!("cancelled, but that could not be stored: {why}");
+            let body = json!({ "ok": false, "action": "cancelled", "error": error });
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
+        }
+        CancelResult::Stopping => action("stopping"),
+        CancelResult::OnlyWaiting => {
+            let to_end = match now {
+                Some(_) => "add ?now=true to this request",
+                None => "send this request again",
+            };
+            let message = format!(
+                "the test is over and only waits for its last requests; to end that, {to_end}"
+            );
+            Json(json!({ "ok": true, "action": "waiting", "message": message })).into_response()
+        }
+        CancelResult::AlreadyDone(status) => {
+            return Err(Refused::conflict(format!("test already {status}")))
+        }
+        CancelResult::NotFound => return Err(no_such_test()),
+    })
 }
 
 /// The agents as last seen.
@@ -658,7 +744,7 @@ fn describe_agent(agent: &AgentStatus) -> Agent {
         error: agent.error.clone(),
         last_uses: last_uses.collect(),
         revocation_lists: agent.revocation_lists.clone(),
-        warnings: agent.warnings().cloned().collect(),
+        warnings: agent.warnings().map(String::from).collect(),
     }
 }
 
@@ -752,5 +838,22 @@ mod tests {
         });
         let shown = serde_json::to_value(describe_agent(&AgentStatus::unknown("b:1")));
         assert_eq!(shown.unwrap(), unknown);
+
+        // One that some other program has made for this address.
+        let mut plain = agent;
+        plain.certificate.as_mut().unwrap().name = None;
+        let shown = serde_json::to_value(describe_agent(&plain)).unwrap();
+        assert_eq!(shown["certificate"], json!(null));
+        assert_eq!(shown["certificate_until"], expected["certificate_until"]);
+        let warnings = shown["warnings"].as_array().unwrap();
+        assert_eq!(
+            &warnings[1..],
+            ["used by somebody else", "has another list"]
+        );
+        let about_certificate = warnings[0].as_str().unwrap();
+        assert!(
+            about_certificate.contains("netanvil-cli certs"),
+            "{about_certificate}"
+        );
     }
 }

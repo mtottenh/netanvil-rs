@@ -212,6 +212,14 @@ fn a_window_with_few_of_the_requests_that_were_due_does_not_allow_growth() {
             m
         });
         assert_eq!(sim.rate() > before, grows, "{part} of the requests");
+        // The same if the others fail inside the client.
+        let before = sim.rate();
+        sim.run(3.0, |_, rate, dt| {
+            let mut m = with_load(rate, dt, 10.0);
+            m.client_errors = (m.total_requests as f64 * (1.0 - part)) as u64;
+            m
+        });
+        assert_eq!(sim.rate() > before, grows, "all but {part} fail");
     }
 }
 

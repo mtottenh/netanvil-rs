@@ -37,7 +37,7 @@ use crate::certificate::{
 };
 use crate::files::{self, Rule};
 use crate::keys::{has_passphrase, to_pem};
-use crate::{Address, Details, Error, Fingerprint, List, Number, Scope};
+use crate::{Address, Details, Error, Fingerprint, Lifetime, List, Number, Scope, UserCa};
 
 /// The name of the file with the lists of revoked certificates.
 pub(crate) const LISTS: &str = "crl.pem";
@@ -96,11 +96,7 @@ impl Files {
     /// Whom to believe, if this is in the files. The paths are for errors.
     pub(crate) fn trust(&self, content: &TrustContent) -> Result<Trust, Error> {
         let cas = certificates(&content.cas)
-            .and_then(|all| {
-                all.into_iter()
-                    .map(TrustedCa::read)
-                    .collect::<Result<Vec<_>, _>>()
-            })
+            .and_then(TrustedCa::all_of_a_cluster)
             .map_err(Error::file(&self.trusted))?;
         let lists = match &content.lists {
             Some(pem) => List::all(pem),
@@ -161,6 +157,7 @@ impl Files {
             })
         })?;
         Ok(Own {
+            is_login: is_login(&certificate.cert[0]),
             certificate: Arc::new(certificate),
             mark,
             validity,
@@ -192,6 +189,9 @@ pub(crate) struct Own {
     pub mark: Option<Mark>,
     pub validity: Validity,
     pub serial: Serial,
+    /// Whether it comes from a login. Then the other side knows its CA, and nobody else has
+    /// to.
+    pub is_login: bool,
 }
 
 /// Whom one side of a connection believes.
@@ -211,6 +211,7 @@ impl Files {
     pub const ROOM_FOR_CAS_BETWEEN: usize = files::MAX_BYTES as usize / 2;
 
     /// The same for each of these CAs, or one of them could leave no room for the others.
+    /// Those that are revoked have as much together.
     pub const ROOM_FOR_ONE_CA: usize = Self::ROOM_FOR_CAS_BETWEEN / 4;
 
     /// So many others may come with a certificate: those of the CAs between it and the trusted
@@ -220,12 +221,13 @@ impl Files {
 }
 
 /// Whether as many `others` come with a certificate as there may be.
-fn check_number(others: &[CertificateDer]) -> Result<(), String> {
+pub(crate) fn check_number(others: &[CertificateDer]) -> Result<(), String> {
     match others.len() {
         0..=Files::MOST_OTHERS => Ok(()),
         number => Err(format!(
             "{number} other certificates come with it, and no more than {} are accepted. Only \
-             those of the CAs between it and the trusted one are needed",
+             those of the CAs between it and the trusted one are needed: leave out the trusted \
+             one itself, and older ones of a CA that has been renewed",
             Files::MOST_OTHERS
         )),
     }
@@ -241,8 +243,8 @@ pub(crate) enum Taken {
     Yes,
     /// It is not newer, or none of these CAs has signed it.
     No,
-    /// It would count, but there is no room for it.
-    NoRoom(String),
+    /// It would only count if somebody put it into the file, for this reason.
+    OnlyByHand(String),
 }
 
 impl Trust {
@@ -317,6 +319,30 @@ impl Trust {
         }
     }
 
+    /// What to write into the file, which can only be so large. Lists of revoked CAs belong
+    /// there, too, as such a CA can have another certificate with the same key. But after a
+    /// start, nobody knows any more that they are of revoked CAs. So they must not take much
+    /// room from others.
+    pub fn lists_for_file(&self) -> Vec<&List> {
+        let size = |lists: &[&List]| List::to_pem(lists.iter().copied()).len();
+        let is_of_revoked =
+            |list: &&List| self.others.contains(list) && self.is_of_revoked_ca(list);
+        let (mut revoked, mut lists): (Vec<_>, Vec<_>) = self.lists().partition(is_of_revoked);
+        let rest = (files::MAX_BYTES as usize).saturating_sub(size(&lists));
+        // Without the largest ones, the most of them stay. If two have the same size, it is
+        // always the same one that stays, in whatever order they are here.
+        revoked.sort_by_cached_key(|list| (list.pem().len(), list.id()));
+        while size(&revoked) > rest.min(Files::ROOM_FOR_ONE_CA) {
+            revoked.pop();
+        }
+        lists.append(&mut revoked);
+        lists
+    }
+
+    fn is_of_revoked_ca(&self, list: &List) -> bool {
+        list.signer().is_some_and(|ca| self.has_revoked(ca))
+    }
+
     /// Whether one of these CAs has revoked this one. Its key may still be in another
     /// certificate.
     fn has_revoked(&self, ca: &CertificateDer) -> bool {
@@ -339,46 +365,61 @@ impl Trust {
     /// brought it. Only the owner of a trusted CA can make more of these, but whoever has
     /// the key of one of them can make as many others below it as he likes.
     pub fn take(&mut self, list: &List, between: &[CertificateDer]) -> Result<Taken, String> {
-        let (mut is_known, mut is_new) = (false, false);
+        let only_for_some = "it is only for some of the certificates of this CA, and nobody could \
+                             come with another one then";
+        let (mut is_known, mut taken) = (false, Taken::No);
         for ca in &mut self.cas {
             // Two CAs can have the same name, but no file can have the lists of both then.
             is_known |= list.names(&parse(&ca.der)?);
-            if list.is_signed_by(&ca.der)? && list.may_replace(ca.list()) {
-                ca.list = Some(list.clone());
-                is_new = true;
+            if !list.is_signed_by(&ca.der)? || !list.replaces(ca.list()) {
+                continue;
             }
+            taken = match list.leaves_some_out(ca.list()) {
+                true => Taken::OnlyByHand(only_for_some.into()),
+                false => {
+                    ca.list = Some(list.clone());
+                    Taken::Yes
+                }
+            };
         }
-        if is_new {
-            return Ok(Taken::Yes);
-        }
-        let Some(ca) = between.last().filter(|_| !is_known) else {
-            return Ok(Taken::No);
+        let Some((ca, below)) = between.split_last().filter(|_| !is_known) else {
+            return Ok(taken);
         };
+        if !list.is_signed_by(ca)? {
+            // One that cannot be checked is not known as theirs, and that is all.
+            let signer = |ca: &&CertificateDer| list.is_signed_by(ca).unwrap_or(false);
+            let present = below.iter().find(signer).map(|ca| self.list_of(ca));
+            return Ok(match present {
+                Some(Ok(present)) if list.replaces(present) => {
+                    Taken::OnlyByHand("none of the trusted CAs has signed this CA itself".into())
+                }
+                _ => Taken::No,
+            });
+        }
         // `webpki` accepts nothing of a CA with a list that it may not sign.
         let signer = parse(ca)?;
         let usage = signer.key_usage().ok().flatten();
         let may_sign = usage.is_none_or(|usage| usage.value.crl_sign());
-        let is_genuine = may_sign && list.is_signed_by(ca)?;
-        if !is_genuine || !list.may_replace(self.list_of(ca)?) {
+        let present = self.list_of(ca)?;
+        if !may_sign || !list.replaces(present) {
             return Ok(Taken::No);
+        }
+        if list.leaves_some_out(present) {
+            return Ok(Taken::OnlyByHand(only_for_some.into()));
         }
         let (for_one, for_all) = (Files::ROOM_FOR_ONE_CA, Files::ROOM_FOR_CAS_BETWEEN);
         let size = list.pem().len();
         if size > for_one {
-            return Ok(Taken::NoRoom(format!(
+            return Ok(Taken::OnlyByHand(format!(
                 "it has {size} bytes, and there is only room for {for_one}"
             )));
         }
         let others = self.others.iter().filter(|other| !other.has_same_ca(list));
         let others: Vec<_> = others.chain([list]).cloned().collect();
-        // Those of revoked CAs stay, as a CA can have another certificate with the same key.
-        // But they take no room from others.
-        let counted = others.iter().filter(|other| {
-            let signer = other.signer();
-            !signer.is_some_and(|ca| self.has_revoked(ca))
-        });
+        // Those of revoked CAs take no room from others.
+        let counted = others.iter().filter(|list| !self.is_of_revoked_ca(list));
         match List::to_pem(counted).len() {
-            size if size > for_all => Ok(Taken::NoRoom(format!(
+            size if size > for_all => Ok(Taken::OnlyByHand(format!(
                 "all lists of such CAs together would have {size} bytes, and there is only room \
                  for {for_all}"
             ))),
@@ -485,6 +526,17 @@ impl Trust {
         }
         Ok(kept)
     }
+
+    /// The one of these CAs that has signed the certificate of somebody of this kind.
+    pub fn signer(&self, chain: &[CertificateDer], kind: Kind) -> Option<&TrustedCa> {
+        self.cas.iter().find(|ca| {
+            let only = Self {
+                cas: vec![TrustedCa::clone(ca)],
+                others: Vec::new(),
+            };
+            !is_of_another_ca(&only, chain, kind)
+        })
+    }
 }
 
 /// A list in use that is newer than the one in the files.
@@ -546,6 +598,21 @@ impl TrustedCa {
 
     pub(crate) fn pem(&self) -> String {
         to_pem("CERTIFICATE", &self.der)
+    }
+
+    /// All that somebody in a cluster is to trust. A [`UserCa`] is not one of them: its key
+    /// is on a machine that many can reach.
+    pub(crate) fn all_of_a_cluster(cas: Vec<CertificateDer<'static>>) -> Result<Vec<Self>, String> {
+        let cas = cas.into_iter().map(Self::read);
+        let cas: Vec<_> = cas.collect::<Result<_, _>>()?;
+        match cas.iter().any(|ca| UserCa::is(&ca.der)) {
+            true => Err(
+                "there is a CA in it that is only for the users of a leader. Nobody but the API of \
+                 that leader may trust it"
+                    .into(),
+            ),
+            false => Ok(cas),
+        }
     }
 
     /// With the key of anything else, its owner could sign for others.
@@ -741,8 +808,12 @@ fn check_own(
     now: SystemTime,
 ) -> Result<Validity, String> {
     let ask = |wrong| format!("{wrong}. To ask for one: {}", how_to_request(kind, dir));
+    let is_login = is_login(certificate);
     if let Some(mark) = Mark::read(certificate)? {
-        check_kind(&mark, kind).map_err(ask)?;
+        // Whoever logs in again can have got another role.
+        if !(is_login && Lifetime::by_login(kind).is_some()) {
+            check_kind(&mark, kind).map_err(ask)?;
+        }
     }
     match kind.usage() {
         Usage::Client => drop(Mark::of_client(certificate).map_err(ask)?),
@@ -755,11 +826,16 @@ fn check_own(
     }
     let validity = Validity::of(certificate)?;
     let remedy = match dir {
+        _ if is_login => "log in again".into(),
         Some(_) => format!("for the next one: {}", how_to_renew(kind, dir)),
         None => "replace it by the next one".into(),
     };
     validity.check("this certificate", now, &remedy)?;
     Ok(validity)
+}
+
+fn is_login(certificate: &CertificateDer) -> bool {
+    Details::read(certificate).is_ok_and(|details| details.login.is_some())
 }
 
 /// Who a server is that should be one of this kind. `None` is an agent whose
@@ -881,9 +957,9 @@ impl Validity {
         };
         Err(format!(
             "{what} is valid from {} until {}, but here it is {}: {advice}",
-            utc(self.from),
-            utc(self.until),
-            utc(now)
+            timestamp(self.from),
+            timestamp(self.until),
+            timestamp(now)
         ))
     }
 }
@@ -1137,7 +1213,7 @@ fn about_dates(
     now: SystemTime,
 ) -> rustls::Error {
     use CertificateError::{ExpiredContext, NotValidYetContext};
-    let date = |time: &UnixTime| utc(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
+    let date = |time: &UnixTime| timestamp(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
     let of_ca = match &error {
         rustls::Error::InvalidCertificate(ExpiredContext { not_after, .. }) => {
             format!("was valid until {}", date(not_after))
@@ -1150,7 +1226,7 @@ fn about_dates(
     match Validity::of(certificate) {
         Ok(own) if (own.from..own.until).contains(&now) => Unclear(format!(
             "a CA between it and the trusted one {of_ca}, and here it is {}",
-            utc(now)
+            timestamp(now)
         ))
         .into(),
         _ => error,
@@ -1362,7 +1438,7 @@ impl fmt::Debug for Servers {
 /// For what `rustls` has no error, or none that helps.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-struct WrongServer(String);
+pub(crate) struct WrongServer(pub String);
 
 impl From<WrongServer> for rustls::Error {
     fn from(why: WrongServer) -> Self {

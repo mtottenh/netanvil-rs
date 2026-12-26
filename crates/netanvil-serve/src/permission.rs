@@ -56,6 +56,21 @@ impl Permission {
         }
     }
 
+    /// Whether it lets somebody begin what goes on without him. Whoever has lost it a moment
+    /// ago must not do that.
+    pub(crate) const fn begins_something(self) -> bool {
+        match self {
+            Self::SubmitTest | Self::SubmitPlugin => true,
+            Self::ReadMetrics
+            | Self::ReadTests
+            | Self::PushSignal
+            | Self::ControlOwnTests
+            | Self::ControlAnyTest
+            // An agent ends a test when it hears that its leader is not one any more.
+            | Self::DriveAgent => false,
+        }
+    }
+
     /// Whether it is for everything that happens at a service. Whoever has it must
     /// always be able to stop a test.
     pub(crate) const fn controls_everything(self) -> bool {

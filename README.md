@@ -52,6 +52,51 @@ netanvil-cli test --url https://example.com \
 
 See `netanvil-cli test --help` for the full option set.
 
+### Watching a test
+
+With `--dashboard`, `test` and `leader` show the running test on the whole terminal:
+
+```sh
+netanvil-cli test --url https://example.com --rps 1000 --duration 10m --dashboard
+```
+
+The first lines say whether the load is the one that was asked for, and if not, whether
+that is because of the target or of the machines that generate it. This is a test on twelve
+agents, and on one of them, another program uses the CPU of a worker:
+
+```text
+ checkout-soak  POST https://shop.example/che…  RUNNING  4:12 of 10:00  1 s old
+ ━━━━━━━━━━━━━━━━━━━━━━▄▄▄▄▄▄▄▄▄▄▄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log 8!
+ Load     ok     99,702 of 100,000 requests/s
+ Target   ok     p99 is 40 ms at the target, 0.01% fail
+ Client   LATE   lg-07 › worker 3: waits 50% of the time for CPU 5: postgres (…
+ Agents   11/12  ■■■■■■!■■■■■  1 late
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
+ 120k ┤▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁     80 ┤                              ░
+      ┤████████████████████████████████        ┤ ░░░░ ░░░ ░░  ░░ ░ ░  ░   ░░  ░
+  60k ┤████████████████████████████████     40 ┤░░░░░░░░░░░░░░░░░░░░░░░░░╌░░░░░░
+      ┤████████████████████████████████        ┤████████████████████████████████
+      ┤████████████████████████████████        ┤████████████████████████████████
+─ Problems 1 ─────────────────────────────────────────────────────────── since ─
+▶  LATE   lg-07 › worker 3  waits 50% of the time for CPU 5: postgres (pi… 2:51
+─ Agents 12 ────────── rate/s── done── late─ p99, ms─ failed─ threads───────────
+  lg-07      LATE       8,106    97%   9.8%      273   0.01% ▅▄▄!▄▄▅▄          ┃
+  lg-01      ok         8,326  99.9%  0.02%       40   0.01% ▄▄▅▅▄▄▅▄          ┃
+  lg-02      ok         8,326  99.9%  0.02%       41   0.01% ▅▅▄▄▄▄▅▄          ┃
+  lg-03      ok         8,327  99.9%  0.02%       41   0.01% ▅▅▄▅▄▄▅▄          ┃
+  lg-04      ok         8,326  99.9%  0.02%       39   0.01% ▅▅▄▄▅▅▄▄          │
+  lg-05      ok         8,327  99.9%  0.02%       39   0.01% ▅▅▄▄▄▄▅▄          │
+  lg-06      ok         8,331   100%  0.02%       39   0.01% ▅▄▄▅▄▄▅▄          │
+ ↑↓ choose  Enter open  l log  p pause  s stop  h hold  ? help  q leave
+```
+
+Enter opens what is chosen, here the worker in trouble, and says more about it. Each agent
+and each thread has its own figures and log. `p` pauses the test, `h` holds its rate, `s`
+stops it, and `?` explains all keys. `q` leaves the view, and the test goes on. The tests
+of a leader server can be [watched from anywhere](#running-as-a-daemon-server-mode). The
+manual page netanvil-dashboard(7) describes everything on the screens.
+
 ### In a CI job
 
 ```sh
@@ -117,13 +162,13 @@ netanvil-cli certs request 10.0.0.2
 netanvil-cli certs request --as leader
 ```
 
-Copy each request to the machine with the CA, under the name of its owner, and sign
-it there. This shows what the certificate will be good for, and asks first:
+Each command shows under which name to copy the request to the machine with the CA, and
+how to sign it there. This shows what the certificate will be good for, and asks first:
 
 ```sh
-netanvil-cli certs sign 10.0.0.2.csr --as agent
-netanvil-cli certs sign 10.0.0.3.csr --as agent
-netanvil-cli certs sign leader1.csr --as leader --name leader1
+netanvil-cli certs sign 10.0.0.2-agent.csr --as agent
+netanvil-cli certs sign 10.0.0.3-agent.csr --as agent
+netanvil-cli certs sign leader1-leader.csr --as leader --name leader1
 ```
 
 Copy each result back to the machine with its key, together with `ca.crt` and
@@ -131,7 +176,7 @@ Copy each result back to the machine with its key, together with `ca.crt` and
 the one that `certs init` has shown, and asks before the machine trusts it:
 
 ```sh
-netanvil-cli certs install 10.0.0.2.crt ca.crt crl.pem
+netanvil-cli certs install 10.0.0.2-agent.crt ca.crt crl.pem
 ```
 
 The output of each command says how to go on. A certificate ends after a while, for
@@ -148,11 +193,12 @@ not necessary, because its keys are of no use for other machines.
 |---|---|---|
 | `agent`, `server` | An agent, and the API of a leader or a test | Clients know that they talk to the right machine |
 | `leader` | The leader | Everything on every agent |
-| `operator` | People who look after a leader | Everything at the API of a leader or a test |
-| `submitter` | People and CI jobs that submit tests | Tests without plugins, and control over their own |
-| `viewer` | People and dashboards that only look | Seeing all tests and results |
-| `signal` | A program that measures something | Sending signals to a running test |
-| `metrics` | Prometheus | Reading metrics |
+| `metrics` | Prometheus | Reading the metrics of agents, and of `test` and `leader` |
+| `operator` | Whoever controls a `test` with `--api-port` while it runs | Everything there |
+| `viewer`, `signal` | A dashboard, and a program that measures something | Looking at such a test, or sending signals to it |
+
+The users of a leader daemon need no certificate from this CA. They log in, see
+[below](#running-as-a-daemon-server-mode).
 
 Two files show how others use these certificates:
 [examples/prometheus.yml](examples/prometheus.yml) and
@@ -188,24 +234,56 @@ runs the controller and distributes the resulting rate across agents each tick.
 
 ### Running as a daemon (server mode)
 
-For repeated or API-driven tests, run the leader as a long-lived server:
+For repeated or API-driven tests, run the leader as a long-lived server. Its API needs a
+certificate, too: `netanvil-cli certs request --as server ADDRESS...`, which is signed like
+the others.
+
+Whoever uses this API logs in with an SSH key. The server has a list of these users, and
+does not start without one. This adds Ann, whose public key is in `ann.pub`:
 
 ```sh
+netanvil-cli users add ann --as operator --ssh-key ann.pub --results-dir results
 netanvil-cli leader-server --workers 10.0.0.2:9090,10.0.0.3:9090 --results-dir results
 ```
 
-Its API needs a certificate, too: `netanvil-cli certs request --as server ADDRESS...`.
-Whoever submits tests gets one with `netanvil-cli certs request --as submitter`, or
-`--as operator` for plugins and for the tests of others. The server writes down who has
-done what in `results/audit.jsonl`.
-
-Submit tests via the HTTP API:
+`users add` shows the command for Ann, who runs it on her own machine. It needs `ssh-keygen`,
+which is a part of OpenSSH (8.2 or newer). The fingerprint makes sure that this is the right
+server:
 
 ```sh
-curl --cacert ca.crt --cert operator.crt --key operator.key \
-  -X POST https://leader:8080/tests \
+netanvil-cli login leader.example.com --name ann --ssh-key ~/.ssh/id_ed25519 \
+  --ca-fingerprint sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+```
+
+She gets a certificate for a short time. From then on, `netanvil-cli login` is all that she
+needs for the next one.
+
+| Role | Who has it | What it is good for | A login lasts |
+|---|---|---|---|
+| `operator` | People who look after the server | Everything | 1 day |
+| `submitter` | People and CI jobs that submit tests | Tests without plugins, and control over their own | 8 hours |
+| `viewer` | People and dashboards that only look | Seeing all tests and results | 1 day |
+| `signal` | A program that measures something | Sending signals to a running test | 30 days |
+| `metrics` | Prometheus | Reading metrics | 30 days |
+
+`netanvil-cli users remove ann` takes all this away within seconds, certificates included. The
+server writes down who has done what in `results/audit.jsonl`. netanvil-cli-users(1) and
+netanvil-cli-login(1) have the details.
+
+Submit tests via the HTTP API. `login` shows where these files are:
+
+```sh
+curl --cacert ca.crt --cert client.crt --key client.key \
+  -X POST https://leader.example.com:8080/tests \
   -H 'Content-Type: application/json' \
   -d '{"targets":["https://target.example.com"],"duration":"60s","rate":{"type":"Static","rps":5000}}'
+```
+
+Whoever has logged in can also see the running test, or the next one, on the terminal, down
+to the threads and logs of each agent:
+
+```sh
+netanvil-cli watch --leader leader.example.com
 ```
 
 The server queues tests and runs them sequentially. While a test is running you
@@ -221,6 +299,7 @@ and `GET /docs` also has most of their fields):
 | `/tests` | POST | Enqueue a new test |
 | `/tests` | GET | List tests (filter by status) |
 | `/tests/{id}` | GET | Test info and live progress |
+| `/tests/{id}/live` | GET | What `netanvil-cli watch` shows: the test, its agents and their threads and logs |
 | `/tests/{id}` | DELETE | Cancel a queued or running test |
 | `/tests/{id}/result` | GET | Final aggregated result |
 | `/tests/{id}/hold` | PUT | Freeze rate at a given RPS |

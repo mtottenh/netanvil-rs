@@ -234,8 +234,13 @@ impl AgentStatus {
     }
 
     /// What people have to know about it, beside why it cannot be used.
-    pub fn warnings(&self) -> impl Iterator<Item = &String> {
-        self.about_use().into_iter().chain(&self.about_lists)
+    pub fn warnings(&self) -> impl Iterator<Item = &str> {
+        let has_no_mark = self.certificate.as_ref().is_some_and(|c| c.name.is_none());
+        let about_certificate = has_no_mark.then_some(ONLY_AN_ADDRESS);
+        let others = self.about_use().into_iter().chain(&self.about_lists);
+        about_certificate
+            .into_iter()
+            .chain(others.map(String::as_str))
     }
 
     /// Whether somebody else seems to use the name of this leader there.
@@ -333,6 +338,9 @@ impl std::fmt::Display for AgentStatus {
         write!(f, "agent {} ({})", self.id, self.addr)
     }
 }
+
+const ONLY_AN_ADDRESS: &str = "its certificate only says that it is for this address, and not \
+                               that it is for an agent. One from 'netanvil-cli certs' says both";
 
 const IF_THAT_IS_WRONG: &str = "If nobody has done that on purpose, somebody else has a copy of \
                                 the key of this leader: see REVOKING in netanvil-cli-certs(1)";

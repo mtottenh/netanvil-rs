@@ -12,14 +12,15 @@ use std::time::Duration;
 
 use netanvil_metrics::LatencyHistograms;
 use netanvil_types::{
-    header_value_bytes, merge_header_counts, FastOpenCounts, FirstErrors, HeaderCounts,
-    PacketCounterDeltas, SaturationInfo, SignalValues, TestConfig, WorkerDrops, MAX_DURATION,
-    MAX_HEADER_VALUE_BYTES, MAX_WORST_WORKERS,
+    header_value_bytes, merge_header_counts, ConnectionUse, FastOpenCounts, FirstErrors,
+    HeaderCounts, PacketCounterDeltas, SaturationInfo, SignalValues, TestConfig, WorkerDrops,
+    MAX_DURATION, MAX_HEADER_VALUE_BYTES, MAX_WORST_WORKERS,
 };
 
 use crate::cluster::{
-    Counts, NodeResult, SignalReport, Tally, TestOutcome, TestReport, WindowReport,
+    Counts, Details, Load, NodeResult, SignalReport, Tally, TestOutcome, TestReport, WindowReport,
 };
+use crate::watch::Thread;
 
 /// More I/O workers than any machine has.
 const MAX_WORKERS: usize = 1 << 16;
@@ -39,6 +40,15 @@ const MAX_SIGNAL_SUM: f64 = 1e300;
 /// An agent has a few sentences about its machine at most.
 pub const MAX_WARNINGS: usize = 100;
 pub const MAX_WARNING_BYTES: usize = 16 * 1024;
+
+/// More threads of a test than any agent has.
+const MAX_THREADS: usize = 2_048;
+
+/// An agent sends half as much of its log at a time, and the rest later.
+const MAX_LINE_BYTES: usize = 128 * 1024;
+
+/// An agent repeats fewer.
+const MAX_LONGEST_DELAYS: usize = 100;
 
 /// In [`LeftOut`].
 pub const WARNINGS: &str = "warnings";
@@ -75,12 +85,16 @@ impl Possible {
             warnings,
             workers,
             window,
+            details,
         } = report;
         let mut left_out = LeftOut::new();
         limit_warnings(warnings, &mut left_out);
         check_workers(*workers)?;
         if let Some(window) = window {
             self.in_window(window, &mut left_out)?;
+        }
+        if let Some(details) = details {
+            limit_details(details, &mut left_out);
         }
         Ok(left_out)
     }
@@ -102,6 +116,7 @@ impl Possible {
             target_rps,
             in_flight,
             saturation,
+            load,
         } = window;
         check_time("elapsed_secs", *elapsed_secs)?;
         check_counts(totals)?;
@@ -120,6 +135,8 @@ impl Possible {
         limit_errors(first_errors, left_out)?;
         check_figures("target_rps", &[*target_rps])?;
         check_count("in_flight", *in_flight)?;
+        load.as_mut()
+            .map_or(Ok(()), |load| limit_load(load, left_out))?;
         limit_saturation(saturation, left_out)
     }
 
@@ -371,6 +388,54 @@ fn limit_warnings(warnings: &mut Vec<String>, left_out: &mut LeftOut) {
     }
 }
 
+fn limit_load(load: &mut Load, left_out: &mut LeftOut) -> Result<(), String> {
+    let Load {
+        secs,
+        due,
+        dropped,
+        dropped_measured,
+        delayed,
+        // Those of all requests together can be any time. Only differences and their means
+        // are shown.
+        timer_delay_ns: _,
+        worker_delay_ns: _,
+        task_delay_ns: _,
+        longest_delays_ns,
+    } = load;
+    check_time("load.secs", *secs)?;
+    check_figures("load.due", &[*due])?;
+    for count in [dropped, dropped_measured, delayed] {
+        check_count("a number of requests", *count)?;
+    }
+    if longest_delays_ns.len() > MAX_LONGEST_DELAYS {
+        longest_delays_ns.truncate(MAX_LONGEST_DELAYS);
+        left_out.insert("delays of earlier windows");
+    }
+    longest_delays_ns
+        .iter()
+        .try_for_each(|ns| check_nanos("a delay", *ns))
+}
+
+/// All of this is only shown, so nothing in it is a reason to refuse the rest.
+fn limit_details(details: &mut Details, left_out: &mut LeftOut) {
+    let Details { threads, lines } = details;
+    if threads.len() > MAX_THREADS {
+        threads.truncate(MAX_THREADS);
+        left_out.insert("threads");
+    }
+    threads.iter_mut().for_each(Thread::make_harmless);
+    let mut room = MAX_LINE_BYTES;
+    let before = lines.len();
+    lines.retain(|line| {
+        let fits = line.bytes() <= room;
+        room = if fits { room - line.bytes() } else { 0 };
+        fits
+    });
+    if lines.len() < before {
+        left_out.insert("lines of its log");
+    }
+}
+
 /// Each reason is there once.
 fn limit_reasons<T: PartialEq + Copy>(reasons: &mut Vec<T>, left_out: &mut LeftOut) {
     let mut different = Vec::new();
@@ -417,6 +482,7 @@ fn limit_saturation(info: &mut SaturationInfo, left_out: &mut LeftOut) -> Result
         in_flight_drops,
         in_flight_count,
         in_flight_capacity,
+        connections,
         server_signals,
         client_signals,
     } = info;
@@ -453,6 +519,16 @@ fn limit_saturation(info: &mut SaturationInfo, left_out: &mut LeftOut) -> Result
     }
     for count in [*backpressure_drops, *in_flight_drops, *in_flight_count] {
         check_count("a number of requests", count)?;
+    }
+    if let Some(ConnectionUse {
+        open,
+        waiting,
+        at_file_limit: _,
+        has_streams: _,
+    }) = connections
+    {
+        check_count("a number of connections", *open)?;
+        check_count("a number of requests", *waiting)?;
     }
     check_count("workers_behind", workers_behind.unwrap_or(0))?;
     // Somebody may have asked for any limit.
@@ -505,6 +581,57 @@ mod tests {
         outcome: TestOutcome,
     }
 
+    fn details() -> Value {
+        let part = 0.5;
+        let quantiles = json!({ "p50": part, "p90": part, "p99": part });
+        json!({
+            "threads": [{
+                "role": { "worker": 1 },
+                "cpus": "1",
+                "time": { "works": part, "waits": part },
+                "others": {
+                    "programs": part,
+                    "interrupts": part,
+                    "stolen": part,
+                    "users": [{ "name": "x", "part": part }],
+                    "sibling": { "cpus": "2", "busy": part },
+                },
+                "silent": part,
+                "figures": {
+                    "asked": part,
+                    "sent": part,
+                    "done": part,
+                    "response": quantiles,
+                    "service": quantiles,
+                    "unanswered": part,
+                    "late": part,
+                    "delays": {
+                        "timer": part,
+                        "worker": part,
+                        "tasks": part,
+                        "connection": part,
+                        "longest": part,
+                    },
+                    "in_flight": 1,
+                    "waiting": 1,
+                    "busy_connections": 1,
+                    "too_few_files": true,
+                    "in_flight_limit": 1,
+                    "failed": { "broken": { "per_sec": part, "total": 1 } },
+                },
+                "cause": "silent",
+            }],
+            "lines": [{
+                "number": 1,
+                "age_ms": 1,
+                "level": "info",
+                "node": "x",
+                "thread": "timer",
+                "text": "started",
+            }],
+        })
+    }
+
     /// Nothing is missing or empty in it.
     fn said() -> Value {
         let counts = Counts {
@@ -539,6 +666,12 @@ mod tests {
             in_flight_capacity: 9,
             server_signals: vec![ServerSignal::Errors],
             client_signals: vec![ClientSignal::Errors],
+            connections: Some(ConnectionUse {
+                open: 9,
+                waiting: 1,
+                at_file_limit: true,
+                has_streams: true,
+            }),
             ..Default::default()
         };
         let window = WindowReport {
@@ -556,6 +689,12 @@ mod tests {
             target_rps: 9.0,
             in_flight: 1,
             saturation: saturation.clone(),
+            load: Some(Load {
+                secs: 1.0,
+                due: 9.0,
+                longest_delays_ns: vec![1],
+                ..Default::default()
+            }),
         };
         let result = NodeResult {
             duration_secs: 1.0,
@@ -588,6 +727,7 @@ mod tests {
                 warnings: vec!["few ports".into()],
                 workers: 1,
                 window: Some(window),
+                details: Some(serde_json::from_value(details()).unwrap()),
             },
             outcome: TestOutcome {
                 error: Some("why".into()),
@@ -647,6 +787,9 @@ mod tests {
     fn no_number_is_beyond_what_can_be_added_up() {
         // They are not added up, or their sum has a limit.
         let any = [
+            "timer_delay_ns",
+            "worker_delay_ns",
+            "task_delay_ns",
             "at_ms",
             "seq",
             "worker",
@@ -659,7 +802,8 @@ mod tests {
         // The signal is left out as a whole.
         let is_value = |path: &str| path.contains("/signals/load/") && !path.ends_with("count");
         let mut numbers = 0;
-        for path in all_paths(&said()) {
+        let is_detail = |path: &String| path.starts_with("/report/details/");
+        for path in all_paths(&said()).into_iter().filter(|p| !is_detail(p)) {
             let mut said = said();
             let number = said.pointer_mut(&path).unwrap();
             let wrong = match number {
@@ -670,8 +814,13 @@ mod tests {
             numbers += 1;
             for wrong in wrong {
                 let is_negative = wrong.to_string().starts_with('-');
+                // As from another release.
+                let is_unknown = is_negative && wrong.is_i64() && path.contains("/load/");
                 *said.pointer_mut(&path).unwrap() = wrong.clone();
                 match heard(&said) {
+                    Ok((kept, _)) if is_unknown && path.starts_with("/report/window/load/") => {
+                        assert_eq!(kept.report.window.unwrap().load, None, "{path}");
+                    }
                     Err(_) => assert!(is_negative || !is_any(&path), "{path}: {wrong}"),
                     Ok(_) if is_any(&path) => assert!(!is_negative, "{path}"),
                     Ok((kept, left_out)) if is_value(&path) && !path.ends_with("last_at") => {
@@ -689,6 +838,40 @@ mod tests {
             }
         }
         assert!(numbers > 100, "{numbers}");
+    }
+
+    fn largest(value: &Value) -> f64 {
+        let all: Vec<_> = match value {
+            Value::Object(fields) => fields.values().map(largest).collect(),
+            Value::Array(items) => items.iter().map(largest).collect(),
+            value => vec![value.as_f64().unwrap_or(0.0)],
+        };
+        all.into_iter().fold(0.0, f64::max)
+    }
+
+    /// They are not worth more than what else it says.
+    #[test]
+    fn nothing_in_the_details_makes_a_report_unusable() {
+        let paths = all_paths(&said()).into_iter();
+        for path in paths.filter(|path| path.starts_with("/report/details/")) {
+            for wrong in [
+                json!(-1.0),
+                json!(1e301),
+                json!(u64::MAX),
+                json!("x"),
+                json!(null),
+            ] {
+                let mut said = said();
+                *said.pointer_mut(&path).unwrap() = wrong.clone();
+                let (kept, left_out) = heard(&said).unwrap_or_else(|e| panic!("{path}: {e}"));
+                assert!(left_out.is_empty(), "{path}");
+                let threads = kept.report.details.unwrap_or_default().threads;
+                let largest = largest(&serde_json::to_value(threads).unwrap());
+                let whole = ["in_flight", "waiting", "limit", "connections", "total"];
+                let is_whole = whole.iter().any(|name| path.ends_with(name));
+                assert!(is_whole || largest < 1e16, "{path}: {wrong}");
+            }
+        }
     }
 
     /// Whatever is made longer, in any place.
@@ -716,11 +899,17 @@ mod tests {
                 continue;
             };
             let size = serde_json::to_string(&kept).unwrap().len();
-            assert!(size < 400 << 10, "{path}: {size}");
+            // A thread has many figures, but its last ones replace the others.
+            let most = if path.ends_with("/threads") {
+                1500
+            } else {
+                400
+            };
+            assert!(size < most << 10, "{path}: {size}");
             limited.extend(left_out);
         }
         // Everything that can be too much was so in one of them.
-        assert_eq!(limited.len(), 7, "{limited:?}");
+        assert_eq!(limited.len(), 10, "{limited:?}");
     }
 
     #[test]

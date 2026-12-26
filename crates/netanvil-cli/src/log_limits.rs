@@ -1,8 +1,7 @@
-//! The log. Whatever others make the program say, it must not fill the disk: neither with
-//! long lines nor with many of them.
+//! What limits the log. Whatever others make the program say, it must not fill the disk:
+//! neither with long lines nor with many of them.
 
 use std::collections::HashMap;
-use std::io::{IsTerminal, Write};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -10,11 +9,10 @@ use tracing::callsite::Identifier;
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::fmt::format;
 use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
-use tracing_subscriber::layer::{Context, SubscriberExt};
-use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{EnvFilter, Layer};
+use tracing_subscriber::layer::Context;
+use tracing_subscriber::Layer;
 
-use crate::stderr::Stderr;
+use crate::stderr;
 
 /// The longest line. Errors can be longer. Then the API has the rest.
 pub const LONGEST_LINE: usize = 8 * 1024;
@@ -24,45 +22,8 @@ pub const MOST_LINES: u32 = 1000;
 
 pub const PERIOD: Duration = Duration::from_secs(60);
 
-/// To stderr, since stdout is for the result.
-pub fn start(debug: bool) {
-    let env_filter = match EnvFilter::try_from_default_env() {
-        Ok(filter) => filter,
-        Err(_) => {
-            let level = if debug { "debug" } else { "info" };
-            EnvFilter::new(level)
-        }
-    };
-    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-    tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_writer(|| Lines(Stderr))
-        // It would panic if stderr cannot be written.
-        .log_internal_errors(false)
-        .with_ansi(std::io::stderr().is_terminal() && !no_color)
-        .finish()
-        .with(Limited::default())
-        .init();
-}
-
-/// Gets one line at a time, and cuts long ones.
-struct Lines<W>(W);
-
-impl<W: Write> Write for Lines<W> {
-    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
-        match shortened(line) {
-            Some(short) => self.0.write_all(&short)?,
-            None => self.0.write_all(line)?,
-        }
-        Ok(line.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
-    }
-}
-
-fn shortened(line: &[u8]) -> Option<Vec<u8>> {
+/// A line as it is written, if it is too long.
+pub fn shortened(line: &[u8]) -> Option<Vec<u8>> {
     if line.len() <= LONGEST_LINE {
         return None;
     }
@@ -77,7 +38,7 @@ fn shortened(line: &[u8]) -> Option<Vec<u8>> {
 
 /// Leaves out what the same place in the program says too often.
 #[derive(Default)]
-struct Limited(Mutex<HashMap<Identifier, Said>>);
+pub struct Limited(Mutex<HashMap<Identifier, Said>>);
 
 /// What a place in the program has said.
 struct Said {
@@ -129,7 +90,7 @@ impl<S: Subscriber> Layer<S> for Limited {
                 .next(now)
         };
         if next == Next::LeaveOut {
-            let _ = Stderr.write_all(leaves_out(metadata).as_bytes());
+            stderr::get().say(true, leaves_out(metadata).as_bytes());
         }
         next == Next::Write
     }
@@ -150,25 +111,23 @@ fn leaves_out(about: &tracing::Metadata<'_>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use tracing_subscriber::layer::SubscriberExt;
+
     use super::*;
 
     #[test]
     fn a_long_line_is_cut() {
-        let mut written = Vec::new();
         for text in ["x", "\u{fc}", "\u{1f600}"] {
-            written.clear();
             let line = text.repeat(1 << 20) + "\n";
-            let taken = Lines(&mut written).write(line.as_bytes()).unwrap();
-            assert_eq!(taken, line.len());
-            assert!(written.len() < LONGEST_LINE + 40);
-            let written = std::str::from_utf8(&written).unwrap();
-            assert!(written.ends_with(" more bytes)\n"));
+            let short = shortened(line.as_bytes()).unwrap();
+            assert!(short.len() < LONGEST_LINE + 40);
+            let short = std::str::from_utf8(&short).unwrap();
+            assert!(short.ends_with(" more bytes)\n"));
         }
         for length in [1, LONGEST_LINE] {
-            written.clear();
-            let line = vec![b'x'; length];
-            Lines(&mut written).write_all(&line).unwrap();
-            assert_eq!(written, line);
+            assert_eq!(shortened(&vec![b'x'; length]), None);
         }
     }
 

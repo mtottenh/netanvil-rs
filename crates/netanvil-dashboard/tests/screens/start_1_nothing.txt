@@ -1,0 +1,24 @@
+ checkout-soak  POST https://shop.example/checkout                     STARTING
+ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+  1 Overview   2 Agents   3 Latency   4 Failures   5 Control   6 Log
+ Load     ?      the test has not started yet
+ Target   ?      the test has not started yet
+ Client   ?      the test has not started yet
+
+─ Rate/s  █ done ░ not done ───────────  ─ p99, ms  █ target ░ late ────────────
+      ┤                                        ┤
+      ┤                                        ┤
+      ┤           no figures                   ┤           no figures
+      ┤                                        ┤
+      ┤                                        ┤
+─ Problems ─────────────────────────────────────────────────────────────────────
+   –
+─ Agents ───────────────────────────────────────────────────────────────────────
+
+
+
+
+
+
+
+ l log  s stop  o order  z zoom out  ? help  q leave

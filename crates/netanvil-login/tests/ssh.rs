@@ -72,11 +72,11 @@ async fn signatures_of_openssh_are_a_proof() {
             "SHA256:ZIQ74I1aXfh8Hi7+BhV1yFIleMGEP6dBOjbOj8srk8M",
         ),
     ] {
-        let Subject(owner) = SshKey::owner(public).unwrap();
+        let proof = SshKey::proof(public).unwrap();
         // As `ssh-keygen -l` shows it.
-        assert_eq!(owner, fingerprint);
+        assert_eq!(proof.subject, fingerprint);
         let message = json!({ "signature": signature });
-        assert_eq!(proven(message.clone(), RECORDED).await, Ok(owner));
+        assert_eq!(proven(message.clone(), RECORDED).await, Ok(proof.subject));
 
         let mut others = [RECORDED; 2];
         others[0].connection[31] ^= 1;
@@ -105,7 +105,7 @@ async fn other_types_of_keys_are_refused() {
     ] {
         let message = json!({ "signature": signature });
         for refused in [
-            SshKey::owner(public).unwrap_err(),
+            SshKey::proof(public).unwrap_err(),
             proven(message, RECORDED).await.unwrap_err(),
         ] {
             assert!(refused.contains(name), "{refused}");
@@ -113,18 +113,18 @@ async fn other_types_of_keys_are_refused() {
         }
     }
     for no_key in ["", "ssh-ed25519", "-----BEGIN OPENSSH PRIVATE KEY-----"] {
-        assert!(SshKey::owner(no_key).is_err());
+        assert!(SshKey::proof(no_key).is_err());
     }
 }
 
 #[tokio::test]
 async fn whoever_can_sign_with_a_key_is_its_owner() {
     for key in all_kinds() {
-        let Subject(owner) = SshKey::owner(&key.public_file()).unwrap();
-        assert_eq!(owner, key.proof().subject);
+        let proof = SshKey::proof(&key.public_file()).unwrap();
+        assert_eq!(proof, key.proof());
         for hash in ["sha512", "sha256"] {
             let signed = signed(&key, &with(|parts| parts.hash = hash)).await;
-            assert_eq!(signed.as_ref(), Ok(&owner));
+            assert_eq!(signed.as_ref(), Ok(&proof.subject));
         }
     }
 }
@@ -243,7 +243,7 @@ async fn a_refusal_stays_in_its_line() {
     for refused in [
         signed(&key, &with(|p| p.hash = "a\nb")).await,
         signed(&key, &with(|p| p.public = Some(other_type.clone()))).await,
-        SshKey::owner(&file).map(|Subject(owner)| owner),
+        SshKey::proof(&file).map(|proof| proof.subject),
     ] {
         let refused = refused.unwrap_err();
         assert!(refused.contains(r"a\nb"), "{refused}");
@@ -320,14 +320,28 @@ async fn ssh_keygen_signs_for_the_client() {
     for kind in ["ed25519", "ecdsa"] {
         let key = new_key(kind);
         let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
-        let Subject(owner) = SshKey::owner(&public).unwrap();
+        let proof = SshKey::proof(&public).unwrap();
         let mut client = SshKeygen::new(key);
         assert_eq!(client.id(), SshKey.id());
         let message = client.first(&RECORDED).unwrap();
-        assert_eq!(proven(message, RECORDED).await, Ok(owner));
+        assert_eq!(proven(message, RECORDED).await, Ok(proof.subject));
     }
     let error = SshKeygen::new(new_key("rsa")).first(&RECORDED).unwrap_err();
     assert!(error.contains("ssh-rsa"), "{error}");
+
+    // A certificate of a CA of the company is no key.
+    let mut program = Command::new("ssh-keygen");
+    program.args(["-q", "-I", "ann", "-n", "ann", "-s"]);
+    program.args(["ecdsa", "ed25519.pub"].map(|file| dir.path().join(file)));
+    assert!(program.status().unwrap().success());
+    let certificate = dir.path().join("ed25519-cert.pub");
+    let content = std::fs::read_to_string(&certificate).unwrap();
+    for refused in [
+        SshKey::proof(&content).unwrap_err(),
+        SshKeygen::new(certificate).first(&RECORDED).unwrap_err(),
+    ] {
+        assert!(refused.contains("SSH certificates"), "{refused}");
+    }
     let mut client = SshKeygen::new(dir.path().join("missing"));
     let error = client.first(&RECORDED).unwrap_err();
     assert!(error.contains("missing"), "{error}");

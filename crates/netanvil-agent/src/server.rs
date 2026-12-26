@@ -11,6 +11,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Request, State};
@@ -20,10 +21,13 @@ use axum::Json;
 use netanvil_types::old_format::{explain_test, IF_LARGE};
 use netanvil_types::text::printable;
 use netanvil_types::{NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig};
+use serde::Serialize;
+use utoipa::ToSchema;
 
 use netanvil_api::control::{self, Controls, Needed, Purpose, RunningTest};
 use netanvil_api::{document, SharedState};
 use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELEASE};
+use netanvil_proto::log::Log;
 use netanvil_proto::*;
 use netanvil_serve::{
     route, Access, ApiResponse, Caller, ClientAddress, Explain, HealthPort, JsonBody, LargeAnswers,
@@ -93,13 +97,20 @@ impl AgentServer {
     }
 
     /// Also tell everybody who can reach this address whether a restart would help:
-    /// that is so if threads of an earlier test are in the way of every other one.
-    /// An agent that is busy with a test is healthy. Returns the address.
+    /// that is so if threads of an earlier test are in the way of every other one, or if
+    /// nobody looks at the certificates any more. An agent that is busy with a test is
+    /// healthy. Returns the address.
     pub fn serve_health(&mut self, addr: SocketAddr) -> std::io::Result<SocketAddr> {
         let port = HealthPort::bind(addr)?;
         let addr = port.local_addr()?;
         self.health = Some(port);
         Ok(addr)
+    }
+
+    /// What this process says, for leaders whose users want to see that. It has
+    /// everything that is written to `log`, not only what is about a test.
+    pub fn set_log(&mut self, log: Arc<Log>) {
+        self.agent.log = Some(log);
     }
 
     /// Let tests create files in this directory.
@@ -148,7 +159,7 @@ impl AgentServer {
             let metrics = metrics.map(|service| service.serve(routes().with_state(agent.clone())));
             let health = health.map(|port| {
                 let agent = agent.clone();
-                port.serve(move || !agent.lock().is_blocked())
+                port.serve(move || !agent.needs_restart())
             });
             let watching = agent.clone().watch_certificates();
             tokio::select! {
@@ -332,10 +343,20 @@ fn rejected(error: StartError) -> Refused {
     refused
 }
 
+/// A result without a verdict, whose notes would say this.
+#[derive(Serialize, ToSchema)]
+struct OwnResult {
+    #[serde(flatten)]
+    document: ResultDocument,
+    /// What went wrong with the control of the rate, and whether somebody held it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+}
+
 /// The result of the last test, of a leader as well.
 #[utoipa::path(get, path = "/test/result",
     responses(
-        (status = 200, body = ResultDocument),
+        (status = 200, body = OwnResult),
         (status = 404, body = ApiResponse, description = "There is none, or the test has failed"),
     ),
     tag = "agent")]
@@ -346,16 +367,22 @@ async fn get_test_result(
     answers.make(None, move || test_result(&state)).await
 }
 
-fn test_result(state: &Agent) -> Result<ResultDocument, Refused> {
+fn test_result(state: &Agent) -> Result<OwnResult, Refused> {
     let node = state.lock();
     let outcome = node.test.as_ref().and_then(|t| t.outcome.as_ref());
     let Outcome { result, error, .. } =
         outcome.ok_or_else(|| Refused::not_found("no test result available"))?;
+    let own = |result| {
+        Ok(OwnResult {
+            document: document(result, None, None),
+            notes: result.rate_warnings.clone(),
+        })
+    };
     match (result, error) {
         // The test failed, but what is known of it may still help. It says what is missing.
-        (Some(r), Some(_)) if r.stuck_threads > 0 => Ok(document(r, None, None)),
+        (Some(r), Some(_)) if r.stuck_threads > 0 => own(r),
         (_, Some(e)) => Err(Refused::not_found(format!("the last test failed: {e}"))),
-        (Some(r), None) => Ok(document(r, None, None)),
+        (Some(r), None) => own(r),
         (None, None) => Err(Refused::not_found("no test result available")),
     }
 }

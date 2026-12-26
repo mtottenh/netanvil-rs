@@ -74,6 +74,7 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-plugin-lua54` — The same with Lua 5.4, built from netanvil-plugin-luajit with the feature `lua54`. Not in default-members (link conflict with LuaJIT).
 - `netanvil-plugin-v8` — JavaScript per-request generator. Not in default-members; enabled with `--features v8`.
 - `netanvil-test-servers` — Loopback servers for tests, including ones that record what they receive.
+- `netanvil-dashboard` — Live view of a test in the terminal: model, screens, keys and the terminal itself (ratatui without a backend). Depends on types and proto; must not depend on the engine or the network.
 - `netanvil-cli` — CLI entry point. Depends on clap.
 
 ### Core Traits (in netanvil-types)

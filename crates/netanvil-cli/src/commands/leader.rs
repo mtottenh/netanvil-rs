@@ -6,14 +6,21 @@ use std::time::Duration;
 use anyhow::{anyhow, Context};
 
 use netanvil_distributed::{
-    CancelResult, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue, TestStatus,
+    LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue, TestStatus,
 };
+use netanvil_proto::log::Log;
+use netanvil_proto::watch::About;
 use netanvil_serve::{Access, ClientTls, Port};
 use netanvil_types::TestConfig;
 
 use crate::access::{self, Certificates, ClusterFiles};
 use crate::commands::signals::{Interrupts, Nth};
+use crate::dashboard::remote::{self, Here};
+use crate::dashboard::View;
 use crate::output::{self, Failure, OutputArgs, Progress};
+
+/// How often to look for something new.
+const POLL: Duration = Duration::from_millis(250);
 
 pub fn run(
     workers: Vec<String>,
@@ -22,6 +29,8 @@ pub fn run(
     certs: Option<PathBuf>,
     files: ClusterFiles,
     metrics_port: Option<u16>,
+    // Only for the dashboard, which is wanted if this is there.
+    log: Option<Arc<Log>>,
 ) -> Result<ExitCode, Failure> {
     let summary = config.summary();
     let Checked {
@@ -64,7 +73,11 @@ pub fn run(
         .context("failed to create temp dir for results")?;
     let store = ResultStore::open(tmp_dir.path(), 1).context("failed to open temp result store")?;
 
-    let queue = TestQueue::new(store);
+    let mut queue = TestQueue::new(store);
+    if let Some(log) = &log {
+        queue = queue.for_watchers(log.clone());
+    }
+    let about = About::new(&config, None, true);
     let test_id = queue.enqueue_own(config).map_err(anyhow::Error::from)?;
 
     let scheduler_queue = queue.clone();
@@ -76,19 +89,21 @@ pub fn run(
         leader_metrics: leader_metrics.clone(),
     };
 
-    let (cancelled_queue, cancelled_id) = (queue.clone(), test_id.clone());
-    interrupts.test_starts(move |_: Nth| {
-        // It counts itself how often it is called.
-        !matches!(
-            cancelled_queue.cancel_own(&cancelled_id),
-            CancelResult::OnlyWaiting
-        )
+    let (stopped_queue, stopped_id) = (queue.clone(), test_id.clone());
+    interrupts.test_starts(move |nth| {
+        let stopped = stopped_queue.stop_own(&stopped_id, nth == Nth::Second);
+        stopped.cuts_off()
     });
 
     // Clone for use after the async block.
     let result_queue = queue.clone();
     let result_test_id = test_id.clone();
 
+    let shown = log.and_then(|log| remote::show(about, log));
+    let (view, teller) = shown.unzip();
+    let is_covered = || view.as_ref().is_some_and(View::is_open);
+
+    let mut line = Progress::new();
     rt.block_on(async {
         let scheduler = scheduler_queue.run_scheduler(queue_config);
         tokio::pin!(scheduler);
@@ -104,17 +119,16 @@ pub fn run(
         tokio::pin!(metrics_future);
 
         // Progress polling loop.
-        let mut shown = Progress::new();
         let progress_poll = async {
             loop {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(POLL).await;
 
                 let info = queue.get_info(&test_id);
                 let status = info.as_ref().map(|i| i.status);
 
-                if let Some(progress) = queue.get_progress(&test_id) {
+                if let Some(progress) = queue.get_progress(&test_id).filter(|_| !is_covered()) {
                     let agents = progress.agents.iter().flatten();
-                    let line = format!(
+                    let text = format!(
                         "  [{:.1}s] {:.0} RPS target | {} requests | {} errors | {} agents",
                         progress.elapsed_secs,
                         progress.target_rps,
@@ -122,7 +136,7 @@ pub fn run(
                         progress.totals.total_errors,
                         agents.filter(|agent| agent.active).count(),
                     );
-                    shown.show(Duration::from_secs_f64(progress.elapsed_secs), line);
+                    line.show(Duration::from_secs_f64(progress.elapsed_secs), text);
                 }
 
                 if status.is_some_and(|s| s.is_final()) {
@@ -131,14 +145,30 @@ pub fn run(
             }
         };
 
+        let watched = async {
+            let leader = Here {
+                queue: queue.clone(),
+                id: test_id.clone(),
+            };
+            match teller {
+                Some(teller) => teller.serve(&leader, POLL).await,
+                None => std::future::pending().await,
+            }
+        };
+
         // Run all concurrently; progress_poll completes when test finishes.
         tokio::select! {
             _ = &mut scheduler => {},
             _ = &mut metrics_future => {},
             _ = progress_poll => {},
+            _ = watched => {},
         }
-        shown.end();
     });
+    let has_line = !is_covered();
+    drop(view);
+    if has_line {
+        line.end();
+    }
     let info = result_queue.get_info(&result_test_id);
     let result = result_queue.get_result(&result_test_id);
     if let Err(e) = tmp_dir.close() {
@@ -151,9 +181,11 @@ pub fn run(
     let error = match error {
         // Whoever stopped the test needs to know what else went wrong.
         Some(error) if was_stopped => Some(anyhow!("the test was stopped by a signal; {error}")),
-        None if info.status == TestStatus::Cancelled => {
-            Some(anyhow!("the test was stopped by a signal"))
-        }
+        None if info.status == TestStatus::Cancelled => Some(match was_stopped {
+            true => anyhow!("the test was stopped by a signal"),
+            // By somebody who pressed a key in the view.
+            false => anyhow!("the test was stopped before its end"),
+        }),
         error => error,
     };
     let error = match error {

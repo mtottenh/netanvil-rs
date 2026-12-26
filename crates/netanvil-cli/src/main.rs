@@ -2,16 +2,20 @@ use std::ffi::OsString;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
+use clap::builder::NonEmptyStringValueParser;
 use clap::{CommandFactory, FromArgMatches, Parser};
 
 mod access;
 mod commands;
 mod cpu_args;
+mod dashboard;
 #[cfg(test)]
 mod doc_tests;
-mod log;
+mod log_limits;
+mod logging;
 mod output;
 mod parsing;
 mod rate_args;
@@ -20,7 +24,10 @@ mod stderr;
 mod target_args;
 mod test_args;
 
+use logging::{Keep, Program};
 use netanvil_agent::{MAX_PLUGIN_CALL_TIMEOUT, MAX_PLUGIN_LOAD_TIMEOUT};
+use netanvil_login::Leader;
+use netanvil_proto::log::Log;
 use netanvil_types::parse::format_duration;
 use netanvil_types::text::printable;
 use netanvil_types::{MetricsSource, PluginLimits};
@@ -69,6 +76,11 @@ enum Commands {
 
         #[arg(long, value_name = "DIR", requires = "api_port", help = access::help_on_places())]
         certs: Option<PathBuf>,
+
+        /// Show the test on the whole terminal while it runs: what is wrong, which
+        /// thread has the trouble, and its log. The usual output comes afterwards.
+        #[arg(long)]
+        dashboard: bool,
     },
 
     /// Run as a remotely controllable agent node
@@ -158,6 +170,12 @@ enum Commands {
         /// scraping, to clients with a certificate.
         #[arg(long)]
         metrics_port: Option<u16>,
+
+        /// Show the test on the whole terminal while it runs: what is wrong, which
+        /// agent and which of its threads has the trouble, and their logs. The usual
+        /// output comes afterwards.
+        #[arg(long)]
+        dashboard: bool,
     },
 
     /// Run as a persistent leader daemon with HTTP API and test queue
@@ -171,9 +189,8 @@ enum Commands {
         #[arg(long, required = true, value_delimiter = ',', value_parser = agent_address)]
         workers: Vec<String>,
 
-        /// Directory for storing test results
-        #[arg(long, default_value = "/opt/netanvil-rs/results")]
-        results_dir: String,
+        #[command(flatten)]
+        daemon: access::DaemonFiles,
 
         /// How many tests to keep after their end. Beyond that, whoever has the most
         /// loses the oldest one
@@ -217,8 +234,35 @@ enum Commands {
         external_metrics_field: Option<String>,
     },
 
+    /// Show a test of a leader-server on the whole terminal, from any machine
+    Watch {
+        #[arg(long, value_name = "HOST:PORT", value_parser = commands::login::parse_leader,
+            help = commands::login::help_on_leader())]
+        leader: Leader,
+
+        /// ID of the test [default: the one that runs, or else the next one]
+        #[arg(long, value_name = "ID", value_parser = NonEmptyStringValueParser::new())]
+        test: Option<String>,
+
+        #[arg(long, value_name = "DIR", help = commands::login::help_on_login())]
+        login: Option<PathBuf>,
+    },
+
     /// Make the certificates that every service and its clients need
     Certs(commands::certs::Args),
+
+    /// Say who can log in at the leader daemon of this machine, and as what
+    Users(commands::users::Args),
+
+    /// Get a certificate for the API of a leader daemon
+    ///
+    /// The leader has to know the public part of an SSH key of yours, see 'netanvil-cli
+    /// users add'. ssh-keygen proves that you have the key, and may ask for its passphrase.
+    /// The same command gets the next certificate, and needs nothing else then.
+    Login(commands::login::LoginArgs),
+
+    /// Delete the certificate of a login and its key
+    Logout(commands::login::LogoutArgs),
 }
 
 // A limit outside of what a test may ask for would refuse every plugin, or never
@@ -277,8 +321,17 @@ fn agent_address(text: &str) -> Result<String, String> {
     if text.is_empty() {
         return Err(format!("there is a comma too many: each agent {EXPECTED}"));
     }
-    let wrong = || format!("each agent {EXPECTED}");
-    let (host, port) = text.rsplit_once(':').ok_or_else(wrong)?;
+    match is_address(text) {
+        true => Ok(text.into()),
+        false => Err(format!("each agent {EXPECTED}")),
+    }
+}
+
+/// Whether that is a host and a port.
+fn is_address(text: &str) -> bool {
+    let Some((host, port)) = text.rsplit_once(':') else {
+        return false;
+    };
     let is_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_');
     let is_host = match host.strip_prefix('[') {
         Some(ip) => ip
@@ -288,10 +341,7 @@ fn agent_address(text: &str) -> Result<String, String> {
     };
     let is_port =
         port.chars().all(|c| c.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0);
-    match is_host && is_port {
-        true => Ok(text.into()),
-        false => Err(wrong()),
-    }
+    is_host && is_port
 }
 
 fn node_id(text: &str) -> Result<String, String> {
@@ -315,7 +365,8 @@ fn main() -> ExitCode {
     let (cli, matches) = match parsed {
         Ok(parsed) => parsed,
         Err(e) => {
-            let mut e = match access::about_old_option(&e) {
+            let advice = access::about_old_option(&e).or_else(|| dashboard::about_option(&e));
+            let mut e = match advice {
                 Some(text) => Cli::command().error(e.kind(), text),
                 None => e,
             };
@@ -334,14 +385,14 @@ fn main() -> ExitCode {
             return USAGE.into();
         }
     };
-    log::start(cli.debug);
+    let log = logging::start(cli.debug, cli.command.log_to_keep());
     // Connections are limited to what this allows, so go on with less.
     if let Err(e) = netanvil_runner::raise_descriptor_limit() {
         tracing::debug!("cannot raise the limit on open files: {e}");
     }
     let (_, given) = matches.subcommand().expect("required");
     let is_test = matches!(cli.command, Commands::Test { .. } | Commands::Leader { .. });
-    let code = match run(cli.command, given) {
+    let code = match run(cli.command, given, log) {
         Ok(code) => code,
         Err(mut failure) => {
             // Tests are checked for this, but the program needs some files to get there.
@@ -357,6 +408,9 @@ fn main() -> ExitCode {
             failure.code.into()
         }
     };
+    // If the terminal takes nothing at the moment, whoever comes back to it finds it as
+    // it was, with everything that was said.
+    stderr::get().flush();
     if is_test {
         commands::signals::end_if_interrupted();
     }
@@ -364,9 +418,10 @@ fn main() -> ExitCode {
 }
 
 /// Options whose value can have a password or a key in it.
-const SECRET_OPTIONS: [&str; 8] = [
+const SECRET_OPTIONS: [&str; 9] = [
     "--header",
     "--workers",
+    "--leader",
     "--url",
     "--external-metrics-url",
     "--payload",
@@ -463,7 +518,33 @@ fn is_option_name(argument: &str, is_similar: bool) -> bool {
         && (name.chars().all(is_in_names) || is_similar && name.chars().all(is_usual))
 }
 
-fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure> {
+impl Commands {
+    /// How much of the log somebody may want to see who does not see this terminal.
+    fn log_to_keep(&self) -> Option<Keep> {
+        let (lines, by) = match self {
+            Self::Test { dashboard, .. } if *dashboard => (dashboard::LINES, Program::WithView),
+            // Also of the agents.
+            Self::Leader { dashboard, .. } if *dashboard => {
+                (5 * dashboard::LINES, Program::WithView)
+            }
+            Self::Watch { .. } => (dashboard::LINES, Program::WithView),
+            // For whoever watches a test, whenever that is.
+            Self::LeaderServer { .. } => (5 * dashboard::LINES, Program::LeaderServer),
+            // For their leader, whenever somebody asks it.
+            Self::Agent { .. } => (dashboard::LINES, Program::Agent),
+            Self::Test { .. } | Self::Leader { .. } => return None,
+            Self::Certs(_) | Self::Users(_) | Self::Login(_) | Self::Logout(_) => return None,
+        };
+        Some(Keep { lines, by })
+    }
+}
+
+/// `log` is there if [`Commands::log_to_keep`] asks for it.
+fn run(
+    command: Commands,
+    given: &clap::ArgMatches,
+    log: Option<Arc<Log>>,
+) -> Result<ExitCode, Failure> {
     match command {
         Commands::Test {
             test,
@@ -471,12 +552,14 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             output,
             api_port,
             certs,
+            dashboard: _,
         } => commands::test::run(
             test.into_config(given).map_err(Failure::usage)?,
             cpus,
             output,
             api_port,
             certs,
+            log,
         ),
 
         Commands::Agent {
@@ -510,6 +593,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
                 max_plugin_memory,
                 max_plugin_load_timeout,
                 max_plugin_call_timeout,
+                log,
             )?;
             Ok(ExitCode::SUCCESS)
         }
@@ -522,6 +606,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             certs,
             files,
             metrics_port,
+            dashboard: _,
         } => commands::leader::run(
             workers,
             test.into_config(given).map_err(Failure::usage)?,
@@ -529,12 +614,13 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             certs,
             files,
             metrics_port,
+            log,
         ),
 
         Commands::LeaderServer {
             listen,
             workers,
-            results_dir,
+            daemon,
             max_results,
             audit_log,
             metrics_port,
@@ -553,7 +639,7 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
             commands::leader_server::run(
                 listen,
                 workers,
-                results_dir,
+                daemon,
                 max_results,
                 audit_log,
                 metrics_port,
@@ -563,11 +649,24 @@ fn run(command: Commands, given: &clap::ArgMatches) -> Result<ExitCode, Failure>
                 exposure,
                 no_submitted_metrics_url,
                 external_metrics,
+                log,
             )?;
             Ok(ExitCode::SUCCESS)
         }
 
+        Commands::Watch {
+            leader,
+            test,
+            login,
+        } => {
+            let log = log.expect("it is kept for this command");
+            commands::watch::run(&leader, test, login, log)
+        }
+
         Commands::Certs(args) => commands::certs::run(args),
+        Commands::Users(args) => commands::users::run(args),
+        Commands::Login(args) => commands::login::log_in(args),
+        Commands::Logout(args) => commands::login::log_out(args),
     }
 }
 
@@ -638,12 +737,12 @@ mod tests {
         for (name, own) in [
             ("test", &["output"][..]),
             ("test", &["api_port", "certs"]),
-            ("test", &["cpu_layout"]),
+            ("test", &["cpu_layout", "dashboard"]),
             // Only to say where it belongs.
             ("leader", &["cpu_layout"]),
             ("leader", &["output"]),
             ("leader", &["workers", "tls_ca", "tls_cert", "tls_key"]),
-            ("leader", &["metrics_port", "certs"]),
+            ("leader", &["metrics_port", "certs", "dashboard"]),
         ] {
             let command = cli.find_subcommand(name).unwrap();
             let all = options(command);
@@ -655,7 +754,7 @@ mod tests {
         let count = |name| options(cli.find_subcommand(name).unwrap()).len() - shared.len();
         assert_eq!(
             (count("test"), count("leader")),
-            (4, 8),
+            (5, 9),
             "a new option of its own?"
         );
     }
@@ -708,6 +807,38 @@ mod tests {
         }
         assert!(parse("test T --api-port 1 --certs x").is_ok());
         assert!(parse("test T --certs x").is_err(), "it has no effect");
+    }
+
+    #[test]
+    fn whoever_wants_to_see_a_test_is_told_which_command_shows_it() {
+        for command in ["test T", "leader W T"] {
+            assert!(parse(&format!("{command} --dashboard")).is_ok());
+        }
+        for command in ["agent", "leader-server W", "watch --leader a:1"] {
+            let error = parse(&format!("{command} --dashboard")).unwrap_err();
+            let said = dashboard::about_option(&error).unwrap();
+            assert!(said.contains("netanvil-cli watch --leader"), "{said}");
+        }
+        for other in ["agent --dash", "agent --listen", "watch"] {
+            let error = parse(other).unwrap_err();
+            assert_eq!(dashboard::about_option(&error), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_address_of_a_leader_is_a_host_and_maybe_a_port() {
+        for address in ["leader", "leader.example:9000", "[::1]:8080"] {
+            for command in ["watch --leader", "login"] {
+                assert!(parse(&format!("{command} {address}")).is_ok(), "{address}");
+            }
+        }
+        for address in ["https://leader:8080", "me:c2VjcmV0@leader:8080"] {
+            let mut error = parse(&format!("watch --leader {address}")).unwrap_err();
+            hide_secret(&mut error, &[]);
+            let said = error.to_string();
+            assert!(said.contains("as in leader.example:8080"), "{said}");
+            assert!(!said.contains("c2VjcmV0"), "{said}");
+        }
     }
 
     /// Errors end up in logs, and clap repeats what it does not understand.

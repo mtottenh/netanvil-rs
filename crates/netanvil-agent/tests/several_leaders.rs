@@ -114,8 +114,12 @@ impl Leader {
     }
 
     fn report(&self, id: &str, heard_ms: u64) -> Result<TestReport, String> {
-        let test = test(id);
-        self.send("/cluster/report", &ReportRequest { test, heard_ms })
+        let request = ReportRequest {
+            test: test(id),
+            heard_ms,
+            details: None,
+        };
+        self.send("/cluster/report", &request)
     }
 
     fn start(&self, id: &str) {
@@ -131,6 +135,7 @@ impl Leader {
         let request = ReportRequest {
             test: test(id),
             heard_ms: 0,
+            details: None,
         };
         self.send::<Value>("/cluster/stop", &request).unwrap();
         until("the agent is free", || self.is_free());
@@ -408,6 +413,7 @@ fn no_test_outlasts_the_certificate_of_its_leader() {
             let stop = ReportRequest {
                 test: test("t"),
                 heard_ms: 0,
+                details: None,
             };
             thief.send::<Value>("/cluster/stop", &stop).unwrap();
             assert!(!other.is_free());

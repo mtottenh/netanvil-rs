@@ -1189,6 +1189,40 @@ fn overdue_requests_are_not_sent_without_permission() {
     }
 }
 
+/// Somebody has to find out whether a worker is too slow, or the timer thread itself.
+#[test]
+fn a_worker_is_not_blamed_for_what_the_timer_thread_did_not_get_to() {
+    let second = Duration::from_secs(1);
+    let start = Instant::now() - second;
+    for (command, dropped, by_worker) in [
+        (stop_now(), [0, 90], [0, 90]),
+        (TimerCommand::Abort, [100, 100], [0, 0]),
+    ] {
+        let mut schedulers: Vec<Box<dyn RequestScheduler>> = Vec::new();
+        let (mut links, mut channels) = (Vec::new(), Vec::new());
+        for capacity in [1000, 10] {
+            schedulers.push(Box::new(ConstantRateScheduler::new(
+                100.0,
+                start,
+                Some(second),
+            )));
+            let (fire_tx, fire_rx) = flume::bounded(capacity);
+            let (control_tx, control_rx) = flume::unbounded();
+            links.push(WorkerLink {
+                fire_tx,
+                control_tx,
+            });
+            channels.push((fire_rx, control_rx));
+        }
+        let (cmd_tx, cmd_rx) = flume::unbounded();
+        cmd_tx.send(command).unwrap();
+        let stats = TimerStats::new(2);
+        timer_thread::timer_loop(schedulers, links, cmd_rx, stats.clone());
+        assert!(stats.per_worker().map(|w| w.dropped).eq(dropped));
+        assert!(stats.dropped_by_worker().eq(by_worker), "{stats:?}");
+    }
+}
+
 /// Both when each is dropped by itself and when all are skipped at once.
 #[test]
 fn dropped_requests_of_the_warmup_are_told_apart() {

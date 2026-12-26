@@ -731,7 +731,21 @@ There are two kinds of constraints:
 The error, timeout and drop fractions are judged by an exact binomial test on as
 many recent windows as it takes to be conclusive (`evidence.rs`). At a few
 requests per second a single failure is above any useful limit, and cutting the
-rate for it would make the next one look worse still.
+rate for it would make the next one look worse still. After five minutes, the fraction
+is taken as it is, conclusive or not. So with less than one request every three
+seconds, a single timeout is a violation of a limit of 1% in the end.
+
+Timeouts are a fraction of the requests that did not fail inside the client, as the
+errors are that count against the server (`Counts::requests_without_client_errors`).
+With few connections, most requests give up waiting for one if the rate is too high.
+As a fraction of all, the timeouts of the others would become fewer the higher the
+rate is.
+
+If the others are answered in time, there are no timeouts, however many give up. A
+limit on errors keeps the rate where few do. A file can leave it out. Then the rate
+stops growing when more than half of the requests that were due fail inside the
+client, because so few of them do not show that the target can take more. That is
+still up to twice what the connections allow.
 
 If too many requests got no answer, the latency is not known, only that it is
 longer than some time, and a setpoint has no error to work with. It takes the
@@ -773,7 +787,8 @@ unless its constraint says otherwise, and one that comes less often than there a
 control ticks is judged by its own pace (`presence.rs`). A signal that moves away
 from its goal while the rate goes to a bound leads to a warning, as its direction
 may be wrong (`wrong_way.rs`). `RateController::warnings` brings such warnings into
-the notes of the verdict.
+the notes of the verdict. If somebody held the rate, there is a note about that, too
+(`Holds` in `control_loop.rs`).
 
 ## Saturation detection
 
@@ -927,7 +942,8 @@ have not stopped after another 5 seconds. In the latter case `/info` reports the
 state `Failed` and `/status` the state `stuck`. A test that is not running after 30 seconds, or whose client goes away before that, is
 abandoned: it generates no load and the node is free for the next one. A panic
 ends the test, not the agent. After a failure `GET /test/result` returns 404 with
-the reason.
+the reason. An agent gives no verdict, so the `notes` of one, such as that somebody
+held the rate, are part of the result there.
 
 **Leader daemon** (`netanvil-distributed`) — started with `netanvil-cli leader-server`.
 Queues tests, runs them on agents and stores the results. Its API is about many
@@ -1030,7 +1046,11 @@ build without it.
 | Somebody on the network without a certificate | Connect to every open port | There is no answer without one, except from a health port, which only says whether a restart would help. Limits apply before that |
 | Somebody with a certificate for something else from the same CA | Get through the TLS handshake | Services look for a mark in the certificate that says what kind of client it is, and refuse all others |
 | Somebody whose certificate has ended or was revoked | Keep a connection open from before | Each request is checked again. A machine only knows what was revoked if it has the new list, which leaders give to their agents |
+| Somebody who is not a user of a leader daemon any more | Use the certificate of the last login | Each request is compared with the list of users, which is read every 10 seconds, and twice for each new test |
+| Somebody who wants to be a user | Try to log in, any number of times | A login needs a proof that only this connection can use, and a place among few |
 | Somebody with a copy of a leader's key | Everything on every agent, until that certificate is revoked | Agents tell each leader who has used them last with its name. A leader daemon knows what it has done itself, and warns about the rest |
+| Somebody with a copy of the key for the API of a leader daemon | Pose as this daemon at its address, and get the tests that are sent there | Only the end of that certificate, after 90 days at most, as users do not know what was revoked. So they are told another address |
+| Somebody with a copy of the CA for users | Pose as each user of this one leader whose entry in the list they know | `users reset-ca` ends all certificates from it. Agents and other leaders do not trust it |
 | A web site that somebody visits with a certificate in the browser | Make the browser send requests, to which it adds the certificate | `Origin` and content type are checked. No CORS headers are sent |
 | Somebody who may read metrics or send signals | Hold a certificate for that | It is not accepted for anything else |
 | Somebody who may only look at tests (`viewer`) | See who tests what, and the results | What a test sends is hidden from them, and they can change nothing |
@@ -1039,7 +1059,7 @@ build without it.
 | Somebody who listens on the network | Read and repeat what is sent | Everything is encrypted, and each connection proves anew who is there |
 | An agent that was taken over | Answer the leader with anything, use the credentials for the target in the tests that it gets | Size limits, no redirects. Its certificate is of no use as a client, so it can control nobody, and it cannot report in the name of another agent |
 | A plugin that got out of its limits | What the agent can do | An agent runs no plugins if it finds a private key beside its own that is good for other machines |
-| Another user of the leader's machine | Read files | Stored tests, which can contain credentials for the target, are only for the user who runs the leader. A key that others can read is refused |
+| Another user of the leader's machine | Read files | Stored tests, which can contain credentials for the target, are only for the user who runs the leader, and so are the list of users and their CA. A key that others can read is refused |
 
 Not covered: what other programs of the same user do, as they can read its keys. What
 a plugin may do within an agent is described in [plugins.md](plugins.md). Somebody
@@ -1054,28 +1074,28 @@ permission that a client needs for it:
 
 | Permission | For | Who has it |
 |------------|-----|------------|
-| `ReadMetrics` | `GET /metrics`, `/metrics/prometheus` and `/health` of every service. The messages of failed requests are only shown to those who may change the test, as a target or a plugin has written them | `operator`, `submitter`, `viewer`, `metrics` |
+| `ReadMetrics` | `GET /metrics/prometheus` of every service, `/metrics` of an agent or a test, and `/health` of a leader daemon. The messages of failed requests are only shown to those who may change the test, as a target or a plugin has written them | `operator`, `submitter`, `viewer`, `metrics` |
 | `ReadTests` | Everything else that can be read in the API of a leader or a test | `operator`, `submitter`, `viewer` |
 | `PushSignal` | `PUT .../signal` there | `operator`, `signal` |
 | `SubmitTest` | `POST /tests` | `operator`, `submitter` |
 | `SubmitPlugin` | The same, if the test has a plugin | `operator` |
-| `ControlOwnTests` | All other changes of a test in the list of a leader, up to cancelling it, if the same name has submitted it | `operator`, `submitter` |
+| `ControlOwnTests` | All other changes of a test in the list of a leader, up to cancelling it, if the same user has submitted it | `operator`, `submitter` |
 | `ControlAnyTest` | The same for all other tests, and all changes of `test --api-port` | `operator` |
 | `DriveAgent` | Everything on an agent except its metrics | `leader` |
 
 The last column has the kinds of certificates. On top of that, each service only
 knows some of them, and refuses the others even if the same CA has signed them:
 
-| Service | Its own certificate | Its clients |
-|---------|---------------------|-------------|
-| `agent` | `agent.crt` | `leader`, `metrics` |
-| `leader-server` | `server.crt` | `operator`, `submitter`, `viewer`, `signal`, `metrics` |
-| `test --api-port`, `leader --metrics-port` | `server.crt` | `operator`, `viewer`, `signal`, `metrics` |
+| Service | Its own certificate | Its clients | Signed by |
+|---------|---------------------|-------------|-----------|
+| `agent` | `agent.crt` | `leader`, `metrics` | The CA of the cluster |
+| `leader-server` | `server.crt` | `operator`, `submitter`, `viewer`, `signal`, `metrics` | The CA of this leader for its users, at each login |
+| `test --api-port`, `leader --metrics-port` | `server.crt` | `operator`, `viewer`, `signal`, `metrics` | The CA of the cluster |
 
 So an operator cannot use agents directly, where nothing would record it, and the
 certificate of a leader is no use at the API of a leader. `Kind::permissions` in
-`netanvil-serve` has the only list of who may do what, and no other code asks who a
-client is. Each service can list its routes. Tests compare all this with
+`netanvil-serve` has the only list of who may do what, `Port` says who counts where, and
+no other code asks who a client is. Each service can list its routes. Tests compare all this with
 tables that are written by hand, and try every route of every port with every kind of
 certificate. On a path that does not exist, or with a method that it does not have,
 whoever may do nothing is refused like everywhere else, and all others are told so.
@@ -1089,14 +1109,15 @@ not state that it is for a client. A name has only small letters, digits, `.`, `
 is only for people.
 
 **Whose test it is.** A leader daemon keeps with each test who has submitted it: the
-name in the certificate and its serial number. The test belongs to the name, so a new
-certificate for the same person makes no difference. What somebody can do with their
-own tests still depends on the kind of their certificate. A route only knows what is
-needed at least. So `TestQueue` takes the `Caller` for everything that changes a test,
+ID in the list of users, the name, and the serial number of the certificate. The test
+belongs to the ID. So another login, another SSH key or another name makes no difference,
+and whoever gets the name of somebody who was removed does not get their tests. What
+somebody can do with their own tests still depends on their role. A route only knows what
+is needed at least. So `TestQueue` takes the `Caller` for everything that changes a test,
 and asks for what this test needs. The same goes for a plugin. No handler can forget
-that. Tests that older releases have stored belong to nobody, which means that they
-need `ControlAnyTest`. Signals are for every test, because the program that watches a
-target does not know whose test that is.
+that. Tests that older releases have stored have no such ID and belong to nobody, which
+means that they need `ControlAnyTest`. Signals are for every test, because the program
+that watches a target does not know whose test that is.
 
 **What is hidden.** Whoever cannot control a test sees that it is there, how it goes and
 how it has ended. What it sends is `[hidden]`: the values of headers, bodies, payloads
@@ -1106,7 +1127,10 @@ stays hidden until somebody adds it to the list of those that are open, `OPEN` i
 `netanvil-types/src/hidden.rs`. The messages of failed requests are hidden, too, because
 they can quote what was sent, and so are all errors of a test with a plugin, which can
 quote its code. For all others there is `plugin_sha256`, which only says whether two tests
-have the same one.
+have the same one. `GET /tests/{id}/live` also has the logs of the leader and the agents
+since the test began. With a plugin, which can print anything, all of their lines are
+hidden. Without one, only the messages of failed requests are, and what is below the level
+`info`, where libraries say what they do.
 
 **Audit log.** `Audit` in `netanvil-serve` writes one line of JSON for each change, with
 the certificate of the client, and for clients that are refused. That happens in the
@@ -1121,22 +1145,30 @@ and does not start without it.
 | `address` | Where the connection comes from |
 | `name`, `kind` | What the certificate says about the client, or `null` if it has no clear mark |
 | `serial` | The serial number of the certificate, as in `certs list` |
+| `user` | At a leader daemon, the ID in the list of users, as in `users list` |
 | `permission` | What was needed, such as `submit_plugin`. For a path that does not exist, `null` |
 | `method`, `path` | The request. What a client has written is cut after 200 characters |
 | `test`, `signal` | The ID of the test and the name of the signal that it is about, or `null` |
 | `status`, `error` | The answer, and what was wrong if it is not a success |
+| `proof` | For a login: with what somebody has proven who they are, for example `ssh-key` and the fingerprint of the key |
 | `left_out` | How many of the same there were between the last line about them and this one |
 
 A successful change always has a line, also if the client hangs up before it gets the
-answer. Only refusals and signals can come in any number. If one is the same as an
-earlier one, except for `time` and `address`, there is at most one line per minute: the
-first one is written at once, and of those that follow the last one, at the end of the
-minute or when a leader daemon ends. If the process is killed before that, this last
-one is lost. Within a minute, 100 different ones of one certificate are told apart.
-Beyond that, each signal has a line of its own, and all refusals, which change nothing,
-share one. Reads, and requests that are not possible, are only in the log, at the level
-`debug`. So are those of a leader to an agent, which writes down instead whose test it
-prepares.
+answer. So has a login, which is on the disk before the certificate leaves the leader: if
+that is impossible, there is no certificate.
+
+Only refusals and signals can come in any number. If one is the same as an earlier one,
+except for `time` and `address`, there is at most one line per minute: the first one is
+written at once, and of those that follow the last one, at the end of the minute or when a
+leader daemon ends. If the process is killed before that, this last one is lost. Within a
+minute, 100 different ones of one certificate are told apart. Beyond that, each signal has
+a line of its own, and all refusals, which change nothing, share one. Reads, and requests
+that are not possible, are only in the log, at the level `debug`. So are those of a leader
+to an agent, which writes down instead whose test it prepares.
+
+A refused login has the reason, of which the client is only told that it was refused. It can
+repeat what the client has sent, so it is cut after 500 characters. As everybody can send one,
+all of them from one network count as the same, whatever they say.
 
 A client whose certificate has ended, comes from another CA or is not there at all gets
 no connection. Such a line only has `time`, `address`, `error` and `left_out`, because
@@ -1187,7 +1219,8 @@ traits (`ServerTls`, `ClientTls`) that always give what counts now:
   sees the new one with each request.
 - A leader makes a new HTTP client whenever something has changed, or when the
   certificate of an agent has ended that it has accepted. With the old one, all
-  connections are gone, so every agent has to show its certificate again.
+  connections are gone, so every agent has to show its certificate again. `watch` does
+  the same with the leader that it asks, and goes on with the files of the next login.
 - Whom to trust (`ca.crt` with `crl.pem`) and the own certificate (with its key) are two
   parts. If the files of one do not fit together, what was read before stays in use, and
   the log says why as long as it is so. The first time, it says nothing, as somebody could
@@ -1204,6 +1237,11 @@ traits (`ServerTls`, `ClientTls`) that always give what counts now:
   A leader goes on with its running test, but the API of a daemon refuses everybody as well,
   so nobody can cancel the test there: only on each agent, with `POST /stop` and the
   certificate of a leader.
+
+A leader daemon reads the CA for its users and their list in the same way. Without a proper
+list nobody is a user, so everybody gets status 503 until somebody repairs it. It never
+goes on with what it has read before, as that could have somebody in it who was removed.
+Tests that are waiting or running go on.
 
 A test does not begin if the certificate of the leader or of an agent ends before it does,
 unless no certificate lasts that long. Then there is a warning with the date. A daemon does
@@ -1239,13 +1277,20 @@ another leader uses the agent. The agent takes only what is newer, up to 1 MB, w
 it, and only lists of these CAs and of those that one of them has signed itself. So a thief
 with a leader's key can neither undo a list nor make one up. Whoever has the key of a CA in
 between can make as many others below it as he likes, so the lists of CAs further below have
-to be put into the file by hand. A list of a CA in between may fill 128 KiB, and all of them
-together 512 KiB, half of the file, so there is room for the one that revokes such a CA.
-Lists of CAs that a trusted one has revoked do not count there, but stay, as a CA can have
-another certificate with the same key. A list for which there is no room is named in the log
-once a day. A list that is only for some of the certificates of its CA has no answer about
-the others and would lock them out, so it does not come from a leader, unless it replaces one
-of the same kind.
+to be put into the file by hand. So has a list that is only for some of the certificates of
+its CA, unless it replaces one of the same kind: it has no answer about the others, and would
+lock them out. If a leader brings one of either kind, the log of the agent says so, once a
+day.
+
+A list of a CA in between may fill 128 KiB, and all of them together 512 KiB, half of the
+file, so there is room for the one that revokes such a CA. Those that somebody has put into
+the file count there as well. The log names a list for which there is no room. Lists of CAs
+that a trusted one has revoked do not count, and stay, as a CA can have another certificate
+with the same key. But whenever the agent writes the file, all of these together get only as
+much room as a single other one, and only what the others leave. The largest ones are left
+out first. They count until the next start, and the log names them once a day. After a start,
+an agent only knows that a CA has been revoked once somebody comes with a certificate of this
+CA. Until then, its list counts like any other.
 
 The agent goes by a new list at once, also for the test that it is running, and then writes
 it into its file, unless that is impossible. If somebody puts an older one there, or takes it
@@ -1280,14 +1325,16 @@ its agents. So names, numbers and IDs in it have at most 128 bytes, the name of 
 that says more.
 
 **Keys beside plugins.** The sandbox of plugins limits what they can do, but it is one line of
-defence. A key that is good for every machine should not be behind it alone. So before a
+defence. A key that is good for other machines should not be behind it alone. So before a
 test with a plugin, the agent looks for private keys in the directories of its own files, in
-all usual ones, and below them (`ServerTls::may_run_code`), and refuses the plugin if it can
-read one that is not its own. It does not ask who owns a key or what it is for: whether it
-can read it is all that counts, and a certificate may be anywhere. So an agent that runs as
-root is always refused there. If all CAs beside a key can only vouch for this machine, which
-their name constraints say, then the key is no use elsewhere, and a try-out can run
-everything as one user. A search in more than 1000 files ends with a refusal as well.
+all usual ones, in that of the logins, and below them (`ServerTls::may_run_code`), and
+refuses the plugin if it can read one that is not its own. It does not ask who owns a key or
+what it is for: whether it can read it is all that counts, and a certificate may be anywhere.
+So an agent that runs as root is always refused there. If all CAs beside a key can only
+vouch for this machine, which their name constraints say, then the key is no use elsewhere,
+and a try-out can run everything as one user. The CA for the users of a leader daemon does
+not say where its leader belongs, so its key counts if any CA on this machine can vouch for
+others. A search in more than 1000 files ends with a refusal as well.
 
 **Making certificates.** `netanvil-cli certs` (crate `netanvil-certs`) keeps a CA on
 one machine. Every other machine makes its own key and sends a request, so that no
@@ -1295,7 +1342,9 @@ key has to be copied. Only the public key and the addresses come from the reques
 and whoever signs it is shown both, and what the owner will be able to do. That
 follows from the kind, which has to be given then, and so does the time for which the
 certificate is valid. It can be shortened but not extended, because a lost key is not
-always noticed. The CA of a try-out can only vouch for servers on its own
+always noticed. The time is 365 days for an agent, whose key gives no rights, 90 days for a
+leader, both at its agents and for its own API, and 30 days for everybody who uses a leader
+or a test. The CA of a try-out can only vouch for servers on its own
 machine: its certificate has name constraints, and as they are critical, a client
 that does not know them has to refuse it. New files are for their owner only. The key
 of a CA is refused if others can read it.
@@ -1326,17 +1375,61 @@ and the same command repairs that: `certs renew` goes on with a key or a request
 there already. Others wait for a lock in the meantime. If somebody has changed the key
 or the CAs since this was confirmed, nothing is done.
 
-**Login.** With the crate `netanvil-login`, people and programs prove who they are
-and get a certificate for a short time. No service uses it yet. A `Method` only
-finds out who somebody is, such as the owner of an SSH key, and its types have no
-words for what they may do. The `Issuer` does the rest in the same way for all
-methods: it looks for the proof in the list of users and takes name, role and end
-date from there. If a login cannot be recorded, there is no certificate. A method can
-need several messages, but every login ends after 15 minutes. The CA for these
-certificates is not that of the cluster, and agents do not trust it. So its key can be
-on a machine that many people reach.
+**Login.** At a leader daemon, people and programs prove who they are and get a
+certificate for a short time (crate `netanvil-login`). A `Method` only finds out who
+somebody is, such as the owner of an SSH key, and its types have no words for what they
+may do. The `Issuer` does the rest in the same way for all methods: it looks for the proof
+in the list of users and takes name, role and end date from there. That list is a file which
+only `netanvil-cli users` changes, on the machine of the leader. No request can change it.
 
-**Metrics.** Prometheus gets a certificate that is good for nothing else.
+The CA for these certificates is made by the leader daemon itself, and is not that of the
+cluster. No agent, no other leader and no test trusts it, so its key can be on a machine that
+many people reach. The other way round, the API of a leader daemon trusts nobody else: with
+two ways in, taking somebody out of the list would only close one of them. A certificate says
+whose entry in the list it is for, and with which proof it was given. For each request, all of
+that is compared with the list. So somebody who was removed and added again needs a new login,
+and a lost SSH key ends the certificates that it has led to and no others. What has ended stays
+so: each proof in the list has a random number, which is another one after a change that ends
+its certificates, and the certificates contain a hash of that. So nobody comes back with an old
+certificate because a role, a key or a last day is again as it was before. If somebody could
+have a copy of a certificate and its key, but nothing else has to change,
+`users set --end-logins` draws new numbers as well.
+
+The leader reads the list every 10 seconds, which is soon enough for whatever ends with its
+client. A test goes on without its owner, so the leader reads the list twice more for each new
+one: before it stores the test, and when that is done, before the test can run. If its owner
+is not in the list any more, the test is removed again. So each test of somebody who was
+removed was stored before that, and `users remove` finds and names all of them, although it
+only sees the files of the daemon. Until the second look, the file has a name (`.tmp`) by
+which no leader takes it for a test. So none runs whose owner got no answer because the
+leader was killed just then.
+
+Whoever logs in has no certificate, so this is the one thing that a service does for somebody
+who has none. It is kept apart from the rest. The client says in the first message of the TLS
+handshake (ALPN) that it wants to log in, and gets another configuration of TLS and another
+piece of code, `Door`, for the whole connection. That has one route, `POST /login`, and takes
+one message. All others need a certificate before the handshake is over, and find no such
+route. Only TLS 1.3 will do. From there comes a value that only the two ends of this
+connection know, and the SSH key signs it together with the request. So nobody can use a proof
+again or pass it on to another leader.
+
+The client has to know the leader before it says anything: by its CA or the fingerprint of
+that, which the administrator has given to the user. It is never asked to believe what it sees
+the first time. The leader shows its CA together with its certificate, so a fingerprint is
+enough. But the client has no list of revoked certificates, and nobody that it could believe
+says so. A leader daemon whose key was stolen therefore needs another address, see *AFTER A
+BREAK-IN* in netanvil-cli-certs(1).
+
+A method can need several messages, for example to wait until somebody has confirmed something
+elsewhere. Each has a connection of its own, and `Desk` keeps what has been said so far. The
+thread that serves everybody runs no code of a method: a method has 100 threads of its own for
+that (`Threads`). If it waits for something without an end, or there is an error in it, only
+this login fails, with the status 503 and a line in the audit log. Once it is clear who
+somebody is, another such thread reads the list and the CA and writes the line of the audit log,
+so nobody else waits until that is on the disk.
+
+**Metrics.** Prometheus gets certificates that are good for nothing else: one from the CA of
+the cluster for agents, and one from each leader daemon, where it logs in.
 `--metrics-port` serves metrics alone, for networks in which it should not reach the
 API at all. What it shows are numbers and the IDs of agents, which contain their host
 names unless `--node-id` is used. It accepts only `GET` and `HEAD`, and reads no bodies.
@@ -1353,8 +1446,13 @@ anything to it: it answers `GET /health` with 200 or 503, and everything else wi
 404. It has limits of its own: 16 connections, of which a random one is closed for a
 new one, with 2 seconds and 4 KiB each. The answer is no if only a restart would help.
 That is the case for an agent with threads of earlier tests that do not end, as it
-takes no other test. It is not the case for an agent that is busy, nor for a leader
-as long as that can answer.
+takes no other test. It is also the case for both services if an error in the program has
+ended the thread that looks at their files, as they refuse everybody then, or start no
+test. Kubernetes starts them again after that, which ends a test that is running. Nothing is
+lost with it on an agent, as such an agent refuses its leader anyway. It is not the case for
+an agent that is busy, nor for a leader that cannot reach its agents, nor if the disk with
+the files does not answer: everybody is refused then as well, but a restart does not repair
+the disk. A service that hangs does not answer.
 
 ### Where services listen
 
@@ -1390,6 +1488,8 @@ the service only sees its certificate, and all its users can do the same.
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
 | Other certificates that come with that of a client or a service | 3: those of the CAs between it and the one in `ca.crt`, and maybe that itself. Nobody needs more, and looking at them takes time |
 | Body | Not read before authentication; then 64 KiB, or 64 MiB [where one can be large](#limits-for-large-tests), within 60 seconds. Never read from clients that can only read something |
+| Logging in | One message of 16 KiB for each connection, and 120 seconds for all of it, in which somebody may have to type a passphrase. A method has 10 seconds for each message |
+| Logins that need another message | 100, and 4 from one address. For a new one, the oldest from the same address has to make room, or else a random one. Each ends after 15 minutes |
 
 So connections that somebody opens and leaves open keep nobody out. Opening new ones
 all the time still can, if it is fast enough: with *n* places, *r* new connections per
@@ -1397,7 +1497,9 @@ second and a client that needs the time *t* to prove who it is, that client gets
 through with a probability of about e^(-r·t/n). A TLS handshake takes several round
 trips. With 4096 places and *t* = 100 ms, that is 98% at 1000 connections per second,
 30% at 50,000. A client behind the same address as the attacker has only a quarter of
-the places. Connections that are already proven stay open.
+the places. Connections that are already proven stay open. There is no limit for loopback
+addresses, so everybody who comes through a proxy or a tunnel on the same machine shares all
+places with everybody else there. Such a proxy needs a limit for each of its own clients.
 
 With one certificate, somebody keeps at most 32 connections when others need a place.
 A client that has proven who it is and finds none, or none for its address, takes that
@@ -1414,7 +1516,11 @@ If none of them is there, one of the connections of the same certificate makes r
 address with the most of them, if it has at least two more there than the address of the new
 client, so that no place goes back and forth. So nobody can keep all others out with one
 certificate, nobody can keep out the owner of a certificate with a copy of it from elsewhere,
-and clients that only look at something never keep out those who control it.
+and clients that only look at something never keep out those who control it. But with a copy
+and many addresses, somebody can end open connections of the owner, until there are no more of
+them than from each of these addresses. Only revoking the certificate ends that. At a leader
+daemon, all certificates of one user count as a single one here, because everybody can log in
+as often as they want.
 
 At most 128 connections wait until they are accepted. More would let more clients in
 during a flood, but later: each would wait for as long as the service needs for all
@@ -1468,6 +1574,9 @@ large tests must not get in its way:
   people together: one for each of them stays in memory if none of them reads it, up to
   64 MiB for a very large test. A limit would let a few who do not read keep out all
   others.
+- An answer of `GET /tests/{id}/live` has no more than about 512 KiB, the rest follows
+  with the next one. It repeats 2,000 characters of an error of an agent, and 1,000 bytes
+  of a line of a log.
 - 1,000 tests of one person can wait. They can take up to 128 MiB of memory together,
   but one test can always wait. A test counts with its size as JSON and 60 bytes for
   each value in it, but with 8 KiB at least. Beyond that, `POST /tests` answers 429.
@@ -1577,7 +1686,7 @@ The messages are defined in `netanvil_proto::cluster`. Each is a `POST` to
 | `prepare` | protocol version, `TestConfig`, lease, planned load | Load everything the test needs. Answers at once; progress shows in reports |
 | `start` | the same as `rate`, and which of all workers are the agent's | Generate load. Only accepted when ready |
 | `rate` | sequence number, rps, time of the last report received | Change this agent's rate |
-| `report` | time of the last report received | Return phase, warnings about the machine, latest window and running totals |
+| `report` | time of the last report received, and whether somebody looks at the test | Return phase, warnings about the machine, latest window and running totals, and [more](#with-agents) if somebody looks |
 | `stop` | whether to wait for outstanding requests | Stop sending, and end after that wait or at once. Can be repeated |
 | `result` | | Return the outcome. Only accepted when finished |
 | `revoked` | lists of revoked certificates, and a test only if the leader has one there | Go by those that are newer. Possible at any time, for every leader |
@@ -1741,9 +1850,19 @@ rate of those that it did send. A share that is too small to schedule is a rate 
 An agent that starts everything still starts fewer requests than were due in every
 second window, by chance or because its report was made a little earlier. So an agent
 only counts as too weak if it started less than 95% of what was due and chance does not
-explain this. One window can be enough at a high rate; at a low one, the last windows
-are judged together. Around a change of the rate, only what was due in any case counts.
-The limit goes away once the share is below it. Until then it rises with every report,
+explain this, nor that the counts in a report are up to 0.1 s old. One window can be
+enough at a high rate; at a low one, or if little is missing, the last windows are
+judged together. Around a change of the rate, only what was due in any case counts. So
+an agent that is too weak only for bursts of up to two control intervals, 6 s by
+default, is not noticed: each window then also counts as one of the lower rate.
+
+If all agents are limited, each gets its limit, and what is left is divided in proportion
+to the limits, so that none is much further behind than the others. For that, no agent
+counts as weaker than a quarter of what it would get by its workers. So one that has
+stalled gets something to do, and shows when it is well again: the rate that it has just
+kept up with is the least that it can do.
+
+A limit goes away once the share is below it. Until then it rises with every report,
 by 10% if the agent is not saturated any more, and by 2% if it still says so but
 starts everything, for example because it is always a little late. So an agent that was
 busy with something else for a few seconds has its share back after some minutes, and
@@ -1784,6 +1903,12 @@ the next test. Every test is one file in
 the results directory. The list of tests is read from these files at the start,
 so there is no index that could disagree with them.
 
+A daemon has this directory for itself. It locks `daemon.lock` there before it touches
+anything else, and the kernel frees that when the process has ended, however that happens. A
+second one would run the same tests again, and end those of the first on the agents, because
+both would have the same ID. Commands like `netanvil-cli users` can work there all the time,
+as they only change files that they replace as a whole.
+
 If the disk is full, a test whose start cannot be stored fails without being
 started. A test that ended keeps its final state in memory. If the disk still says
 that it is queued, its file is removed, which needs no space: nobody expects a test
@@ -1806,6 +1931,239 @@ does not return gets another 5 seconds and the time limits of the plugin; then t
 ends without it, and the agent takes no new one until the thread is gone. The API of `netanvil-cli
 test` does the same. A leader may repeat a stop only because it got no answer, so it
 has to say if the agent is not to wait.
+
+## Dashboard
+
+`test --dashboard` and `leader --dashboard` show the running test on the whole
+terminal, and `watch` does so for a test of a leader daemon, from anywhere. The
+screens, the keys and the words for what is wrong are described in
+`netanvil-dashboard(7)`. This is about how the figures get there, and why that does
+not change the test.
+
+### From the test to the view
+
+The view knows one form of a test, whatever runs it: a `Snapshot` for each interval,
+with the figures of the test, its nodes and their threads, and the lines of the log.
+The types are in `netanvil-proto` (`watch.rs`, `log.rs`), because they also travel
+between agents, leader and viewer. `watch.rs` is the only place that makes them from
+what the engine measures, so a change of names there ends in it. What can be unknown
+is an `Option`, and is shown as `–`, never as 0. Text from others loses its control
+characters when it comes in (`make_harmless`), not where it is drawn.
+
+| | Who makes the snapshots | How commands get to the test |
+|-|-------------------------|------------------------------|
+| `test` | The view's thread, from what the coordinator tells with each tick | The channel that the control API uses, too |
+| `leader` | The leader, with each round of reports (`Live`) | Calls of the queue in the same process |
+| `watch` | The same, elsewhere: `GET /tests/{id}/live`, once a second | `PUT /tests/{id}/hold` and the others |
+
+Workers report a little before a tick, and the rate can change at any time. So the
+engine says which time their latest reports are about and what was due in exactly that
+time (`WorkersUpdate::reported`). Compared with what was due until the tick, less would
+seem to be sent than was asked for whenever the rate changes.
+
+`netanvil-dashboard` has the rules that say what is wrong (`findings.rs`), the
+screens, the keys and the terminal. It depends neither on the engine nor on the
+network, so its tests draw every screen of made-up tests into a buffer. The CLI
+connects it with the three uses (`trait Source`).
+
+What counts as trouble is decided as in [saturation detection](#saturation-detection),
+but for each node and thread. Three rules are only here: a rate is low below 99%, a
+target that answers less than 90% of what it gets is slow, also if nothing has failed
+yet, and requests that wait for a [connection](#too-few-connections) count while they
+still wait. Trouble that most workers of a node have in common is one problem of that
+node, and trouble of most nodes is one of the test: if all of them get rejected requests, that is the target, and if one
+of them gets no connections, that is this node. The first lines of the view show the
+worst that there is to say about the load, the target and the client.
+
+Whether too little is answered is hard to tell from chance at a low rate, because the
+number of requests in flight goes up and down by itself. So the rule (`answers_only`)
+looks at the latest 3 intervals, at the latest 4, and so on up to 60, and compares what
+was answered in them with what was sent as long before as answers take. The target
+falls behind if less than 90% was answered in one of these times, and more is missing
+than chance explains. It copes again as soon as a shorter one shows that. What it did
+at quite another rate does not count, unless the rate has changed all the time.
+
+### Why a thread is late
+
+Linux counts for each thread how long it ran, and how long it was ready but had to
+wait for a CPU (`/proc/self/task/ID/schedstat`). For each CPU it counts the time of
+interrupts and of the hypervisor (`/proc/stat`). The engine knows what became of the
+requests of each worker. The coordinator merges that and forgets whose it was, but a
+`WorkersObserver` gets a few sums and the p99 of each worker. All of this can be read
+without the thread that it is about. `observe.rs` in `netanvil-api` puts it together
+and names the first reason that applies:
+
+1. The worker does not report. Most likely, a call of a plugin does not return.
+2. The process has used up its CPU quota.
+3. The thread has no time left, and what others took from it is less than a third of
+   what it lacks. It could not do its part without them either.
+4. It waited for its CPU for more than 5% of the time. Whoever used that most is to
+   blame: programs, interrupts or the hypervisor.
+5. Its requests wait for each other in the worker, although it has time left. Most
+   likely, a plugin is slow.
+
+Otherwise the view says that the reason is not known. To name the programs on a CPU,
+the files of all processes have to be read. That is only done if programs take more
+than 2% of the CPU of a thread that is late, or while somebody looks at a thread.
+
+### Too few connections
+
+A request that waits for a free connection is in flight, although the target does not know
+of it yet. The result tells how long requests have waited, but only of those that are done.
+If the target hangs, that is too late: nothing is done until the first requests time out. So each executor also says how many connections it has
+and how many requests wait for one at this moment (`RequestExecutor::connection_use`). A
+worker asks once for each of its reports. The numbers are kept up to date by whoever joins
+or leaves the queue, so a request that finds a free connection costs nothing more.
+`SaturationInfo::connections` has their sum, also in the reports of agents.
+
+The view divides the time of a request into three parts: at the target (`█`), waiting for
+a connection (`▒`), and started late (`░`). The first is measured for each percentile, and
+so is the whole. How the rest is made up is only known on average, so it is divided in
+that proportion. Waits belong to the line about the load and not to the target or the
+client, for the same reason as in the result: nobody can tell whether there are too few
+connections or the target is too slow for them.
+
+Some of it stays unknown:
+
+- With several targets, nobody knows for which of them the requests wait. One of them may
+  hang while the others are fast, so the view does not say how many connections would be
+  enough.
+- With one target, that follows from how many requests all connections take while none
+  is free. A target can answer many at once and then none for a while, so the view waits
+  until each connection was used five times on average.
+- A request that timed out may have had a connection or not. If some do while others
+  wait, the view says how many were sent at most. The same is true for one that was
+  given up while it waited for a socket.
+- With HTTP/2, the server says how many requests share a connection, and hyper does not
+  tell how many wait for such a stream (`has_streams`). This time is a part of that of the
+  target. A wait for the connection itself is measured, which happens if each has a limited
+  number of requests.
+
+What helps depends on what a request occupies (`Needs`). That, whether the test waits
+for answers and whether requests are due at random times are in the description of the
+test (`About`), so whoever watches it says the same as whoever runs it.
+
+### Out of the way of the test
+
+The coordinator, the workers and the timer thread never wait for the view, and the
+view never waits for the terminal.
+
+- **One thread** (`netanvil-view`) takes in what is new, draws and reads the keys. It
+  gives up any priority that it inherits, takes nice 19, and runs on the CPU of the
+  coordinator, or else on any that belongs to no worker and not to the timer thread. It
+  draws at most four times a second, unless somebody presses keys.
+- **Handing over** is a `try_send` into a channel with 64 places. If the view gets no
+  CPU for so long, it says how many intervals are missing. No lock is shared that the
+  test would have to wait for.
+- **The terminal** is opened a second time, non-blocking, which neither the shell nor
+  stderr notices. While it takes nothing, nothing new is drawn. This layer is our own,
+  because crossterm waits when it writes, and spins if the terminal is gone while
+  SIGHUP is ignored.
+- **What belongs on stderr** is kept while the view covers it, and written afterwards:
+  warnings, errors and the last 1,000 other lines (`stderr.rs` in the CLI). If stderr
+  is a file, it goes there at once.
+- **Whatever ends the view** restores the terminal: the end of the test, a panic in
+  any thread, a signal, Ctrl-Z. `terminal::restore` also works in a signal handler. If
+  the terminal takes nothing just then, it gets the rest as soon as it does, but a
+  program that a signal ends waits only 0.1 seconds for that.
+- **Ctrl-C** is only a key as long as the view reads it, so the view sends the signal
+  itself. What stops a test is the same with and without the view (`Interrupts` in the
+  CLI), and only tells the view (`netanvil_dashboard::received`). The terminal would
+  send the signal to all programs in front of it, but the others only get it when this
+  one ends. A script needs it to end as well, but some would not wait for the test:
+  Python's `subprocess.run` kills it after 0.25 seconds, with the view on the screen.
+- **A channel for commands** usually makes the engine allow more requests in flight,
+  because somebody can raise the rate. For the view it does not, nor for signals, which
+  only stop a test (`TestOptions::keep_in_flight_limit`). Otherwise some tests would
+  change just because somebody looks.
+
+Without the option, two things remain, because the usual output must not hold up the
+coordinator either when the terminal takes nothing, as after Ctrl-S: stderr is opened
+a second time, and a sleeping thread writes later what had to wait. The program ends when
+all of it is written. But after a signal it does not wait for a reader who takes nothing.
+
+### With agents
+
+The leader makes the snapshots from the reports that it gets anyway. While somebody
+looks, and for 10 seconds after that, its questions have the field `details`. Then the
+agent adds what its threads did and what is new in its log. A helper thread with nice
+19 looks at the threads, and the answer waits for it for 20 ms at most: what comes
+later is part of the next one. The fields for this (`details` in the question and in
+the answer, `load` in the window) are optional and only for people to look at. Who
+does not know them, or what is in them, ignores them, so they do not need a new
+version of the protocol.
+
+An agent that does not answer is not lost before its lease is over, but nobody knows
+what it does meanwhile. So it is `silent` in the snapshots from the first question
+without an answer, and also if its answers have had nothing new for 2.5 seconds. Then
+it has no figures but the rate that it was asked for, which the leader knows better
+than the agent does. Without that, the figures of the whole test would look complete:
+200 of 200 requests per second, and not 200 of 300. The same holds for the seconds
+before every agent has told something, when only the totals of the whole test are
+there.
+
+`GET /tests/{id}/live` has what is new since the last answer: snapshots, lines of the
+log, the description of the test if it has changed, how old all of this is, and
+whether whoever asks may change the test, so that `watch` offers no key that would be
+refused. Only the agent that somebody looks at has all of its threads in there, the
+others those in trouble. An answer has at most about half a megabyte, or one snapshot
+if that is larger, and the rest comes with the next one. Whoever may read tests may
+read this, too, except for [what is hidden](#services-and-permissions) from them.
+Of the log, only the lines of some modules are in there: those that generate the load, and
+that say how a test and its machines are doing (`ABOUT_A_TEST` in the CLI). Any other line
+could be about those who use a service, about their certificates or about other tests, so
+only whoever runs a daemon or an agent finds it, in its own log. None of them is from
+before the test. A test that is over can be looked at until the next one begins. Whoever
+looks at it then sees the rest of it: it goes when they have not asked for 10 seconds.
+
+`watch` asks once a second over one connection. A stream would make the figures at
+most a second younger, and need more on both sides: what to leave out for a slow
+viewer, how to notice that a silent connection is gone, and how to go on after that.
+With questions, the next one does all of this.
+
+Two things are also there if nobody looks, so that whoever begins to watch because
+something went wrong sees how it began. An agent keeps the last 1,000 lines of its
+log. A leader daemon keeps the last 5,000 lines, and 300 snapshots of the test. Of the
+older ones it keeps fewer, those with the most trouble, and of their threads only
+those in trouble, if they are at most 64. With more, it is not about single threads
+any more.
+
+So whatever is in a snapshot has a largest size, also what somebody writes into a
+test. A schedule with a step for each second of a day has 86,400 of them: only the 100
+around the current one are in there (`controller_info_in_brief`), and at most 100
+limits of an adaptive test and 2,000 characters of the error of an agent.
+
+### What it costs
+
+Measured with an optimized build on a virtual machine with 4 CPUs: 20,000 requests per
+second for 11 s, with the timer thread, one worker and the target each alone on a CPU,
+and the view on that of the coordinator. There were 23 runs of each kind, in turns.
+Numbers are medians, and in brackets the lowest and the highest run.
+
+| | Without | `--dashboard` | The same, and nobody reads the terminal |
+|-|---------|---------------|-----------------------------------------|
+| Requests per second | 20,000.0 in all runs | 20,000.0 in all runs | 20,000.0 in all runs |
+| Requests not sent | 0 in all runs | 0 in all runs | 0 in all runs |
+| Started more than 1 ms late | 0.000% (0 to 0.096) | 0.000% (0 to 0.053) | 0.003% (0 to 0.164) |
+| p50 of the response time | 28.5 µs (26.2 to 36.4) | 28.8 µs (26.0 to 33.2) | 27.4 µs (25.8 to 38.6) |
+| p99 of the response time | 0.06 ms (0.04 to 0.76) | 0.06 ms (0.04 to 0.08) | 0.06 ms (0.04 to 0.09) |
+| p99 of the service time | 0.06 ms (0.04 to 0.44) | 0.06 ms (0.04 to 0.07) | 0.05 ms (0.04 to 0.08) |
+| CPU time of the view | | 0.26% of one CPU | 0.26% of one CPU |
+
+None of these differences is larger than what chance explains (sign test over the 23
+rounds, p > 0.2). The high values of single runs come from the machine, whose hypervisor
+takes the CPUs away now and then. The coordinator uses 0.03% of a CPU instead of 0.02%,
+because it also adds up what each worker does.
+
+With an earlier build, it was the same with an agent whose leader shows one of its
+threads, compared with a leader without the view (16 runs each): 20,000.0 requests per
+second in all runs, and a p99 of 0.08 ms (0.06 to 0.8) instead of 0.09 ms (0.05 to 0.6).
+The helper thread of the agent takes 0.17% of a CPU, the view of the leader 0.23%, and
+the rest of the leader 0.07% more than without.
+
+A leader daemon keeps its snapshots also if nobody watches. That takes about 0.3 ms
+per agent and heartbeat, and 3 MB with 24 agents, or at most 12 MB if some of their
+threads are always in trouble. `leader` without the view does none of this.
 
 ## Test options
 
@@ -1937,8 +2295,9 @@ netanvil-serve          How network services listen, and who may do what there.
 netanvil-certs          Certificates: CAs of a cluster and of a leader's users,
                         requests, lifetimes, files, and the settings of TLS.
 netanvil-login          Login at a leader: list of users, proofs of identity behind
-                        a trait, certificates for a short time. Not used yet.
-netanvil-api            Control API of a running test (axum).
+                        a trait, certificates for a short time.
+netanvil-api            Control API of a running test (axum), and a look at what its
+                        threads do.
 netanvil-distributed    Distributed coordinator (HTTP-based multi-node).
 netanvil-plugin         Plugin system core (WASM, Rhai, hybrid generator, limits).
 netanvil-plugin-luajit  Lua per-request generator (LuaJIT by default).
@@ -1948,6 +2307,7 @@ netanvil-test-servers   Embeddable TCP/UDP/DNS servers and request recorders for
 netanvil-runner         Turns a TestConfig into a running test, and compares it with
                         the machine.
 netanvil-agent          Remotely controlled node: runs tests on request.
+netanvil-dashboard      Live view of a test in the terminal.
 netanvil-cli            CLI entry point.
 ```
 
@@ -1969,10 +2329,11 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `plugin-lua54` | `types`, `plugin`, `plugin-luajit` |
 | `test-servers` | `topology` |
 | `runner` | `types`, `topology`, `core`, `net`, `events`, `http`, `tcp`, `udp`, `dns`, `redis`, `plugin`, `plugin-luajit`, `plugin-lua54`, `plugin-v8` |
-| `api` | `types`, `metrics`, `core`, `proto`, `serve` |
+| `api` | `types`, `topology`, `metrics`, `core`, `proto`, `serve` |
 | `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
-| `cli` | `types`, `core`, `proto`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |
+| `dashboard` | `types`, `proto` |
+| `cli` | `types`, `proto`, `core`, `serve`, `certs`, `login`, `api`, `runner`, `agent`, `distributed`, `dashboard` |
 
 Async runtimes, channels and what the network needs are only for some crates. The
 last row has the libraries that need no such rule. One that is not here may be used
@@ -1981,17 +2342,20 @@ by a single crate: a second one that wants it has to add a row.
 | Library | Only for (`netanvil-`) |
 |---|---|
 | `compio` | `core`, `net`, `http`, `tcp`, `udp`, `dns`, `redis`, `test-servers` |
-| `tokio` | `serve`, `api`, `agent`, `distributed`, `cli` |
+| `tokio` | `serve`, `login`, `api`, `agent`, `distributed`, `cli` |
 | `flume` | `core`, `http`, `events`, `runner`, `api`, `agent`, `distributed`, `cli`, `test-servers` |
 | `axum` | `serve`, `api`, `agent`, `distributed` |
-| `hyper` | `http`, `serve`, `distributed` |
+| `hyper` | `http`, `serve`, `login`, `distributed` |
+| `hyper-util` | `serve`, `login` |
+| `http-body-util` | `http`, `login` |
 | `h2` | `http` |
 | `reqwest` | `distributed` |
-| `rustls` | `http`, `serve`, `certs`, `distributed`, `cli` |
+| `rustls` | `http`, `serve`, `certs`, `login`, `distributed`, `cli` |
 | `x509-parser` | `serve`, `certs` |
 | `ring` | `certs`, `login`, `distributed` |
 | `time` | `serve`, `certs`, `login` |
-| `tokio-rustls` | `serve` |
+| `tokio-rustls` | `serve`, `login` |
+| `ratatui` | `dashboard` |
 | `base64`, `bytes`, `clap`, `futures`, `hdrhistogram`, `hostname`, `http`, `libc`, `memchr`, `mlua`, `rand`, `rand_distr`, `rustls-pemfile`, `serde`, `serde_json`, `slab`, `socket2`, `tempfile`, `thiserror`, `tracing`, `tracing-subscriber`, `url`, `utoipa` | every crate |
 
 Two crates are at the bottom of everything, so these are all the libraries that they

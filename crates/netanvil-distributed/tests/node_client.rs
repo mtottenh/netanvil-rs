@@ -159,7 +159,11 @@ async fn an_answer_with_any_number_of_values_is_not_read() {
             test_id: "test".into(),
             leader_id: "leader".into(),
         };
-        let request = ReportRequest { test, heard_ms: 0 };
+        let request = ReportRequest {
+            test,
+            heard_ms: 0,
+            details: None,
+        };
         match client.report(&agent, &request).await {
             Err(NodeError::NoAnswer(why)) => assert!(why.contains(expected), "{why}"),
             other => panic!("{other:?}"),
@@ -396,7 +400,7 @@ fn an_open_connection_is_worth_no_more_than_the_certificates() {
             |pair| pair.machine.revoke(Kind::Leader),
             agent,
             [
-                "your certificate has been revoked",
+                "it says to this leader: your certificate has been revoked",
                 "the certificate of this leader has been revoked: for the next one, on its \
                  machine: netanvil-cli certs renew leader",
             ],
@@ -823,6 +827,7 @@ async fn a_leader_reads_no_more_of_an_answer_than_it_needs() {
     let report = ReportRequest {
         test: test.clone(),
         heard_ms: 0,
+        details: None,
     };
     let result = TestRequest { test };
 

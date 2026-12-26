@@ -44,7 +44,8 @@ pub use config::{
     UdpMatching, UdpProtocolConfig, WarmupConfig, POLICY_TICK,
 };
 pub use controller::{
-    ControllerInfo, ControllerMetric, ControllerType, ControllerView, HoldCommand, HoldState,
+    BeforePause, ControllerInfo, ControllerMetric, ControllerType, ControllerView, HoldCommand,
+    HoldState,
 };
 pub use counts::{
     header_value_bytes, merge_header_counts, Counts, FastOpenCounts, HeaderCounts, HeaderValues,
@@ -54,14 +55,14 @@ pub use criteria::{Criterion, Judgement, Measured, Verdict};
 pub use distribution::{CountDistribution, ValueDistribution, WeightedValue};
 pub use dns_spec::{DnsQueryType, DnsRequestSpec};
 pub use error::{NetAnvilError, Result, MORE_FILES};
-pub use failure::{FailureKind, FirstError, FirstErrors};
+pub use failure::{FailureKind, FirstError, FirstErrors, REQUEST_FAILED};
 pub use hidden::{WithoutContent, HIDDEN};
 pub use kinds::{PluginType, Protocol};
 pub use load::PlannedLoad;
 pub use metrics::{
-    ClientSignal, ConnectionWaits, LatencyPercentiles, LossRange, MetricsSnapshot, MetricsSummary,
-    PacketCounterDeltas, RateDecision, SaturationAssessment, SaturationInfo, ServerSignal,
-    TcpHealthSnapshot, WorkerDrops, MAX_WORST_WORKERS,
+    ClientSignal, ConnectionUse, ConnectionWaits, LatencyPercentiles, LossRange, MetricsSnapshot,
+    MetricsSummary, PacketCounterDeltas, RateDecision, SaturationAssessment, SaturationInfo,
+    ServerSignal, TcpHealthSnapshot, WorkerDrops, MAX_WORST_WORKERS,
 };
 pub use node::{NodeId, NodeInfo, NodeState};
 pub use parse::ParseError;

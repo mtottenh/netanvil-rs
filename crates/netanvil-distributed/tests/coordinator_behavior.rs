@@ -33,6 +33,7 @@ struct Fake {
     id: String,
     /// The name in its certificate.
     certificate: &'static str,
+    certificate_until: SystemTime,
     instance: String,
     version: u32,
     workers: usize,
@@ -125,6 +126,7 @@ fn agent(id: &str) -> Fake {
     Fake {
         id: id.into(),
         certificate: "agent",
+        certificate_until: SystemTime::UNIX_EPOCH,
         instance: format!("process {id}"),
         version: PROTOCOL_VERSION,
         workers: 1,
@@ -464,9 +466,10 @@ impl Cluster {
 impl NodeClient for Cluster {
     fn certificate(&self, addr: &str) -> Option<AgentCertificate> {
         let agents = self.0.borrow();
+        let agent = agents.get(addr)?;
         Some(AgentCertificate {
-            name: Some(agents.get(addr)?.certificate.parse().unwrap()),
-            until: SystemTime::UNIX_EPOCH,
+            name: Some(agent.certificate.parse().unwrap()),
+            until: agent.certificate_until,
             der: Vec::new(),
         })
     }
@@ -618,9 +621,11 @@ impl NodeClient for Cluster {
                 warnings: (a.warns)(a.elapsed()),
                 workers: a.workers,
                 window: a.window(),
+                details: None,
             };
             if a.is_flooding {
                 report.warnings = (0..10_000).map(|i| format!("{i}")).collect();
+                report.details = Some(too_many_details());
                 if let Some(window) = &mut report.window {
                     let value = window.signals["load"];
                     let more = (0..10_000).map(|i| (format!("invented {i}"), value));
@@ -628,6 +633,10 @@ impl NodeClient for Cluster {
                     window.header_counts = too_many_headers();
                     window.first_errors = too_long_errors();
                     window.saturation = too_many_reasons();
+                    window.load = Some(Load {
+                        longest_delays_ns: vec![1; 10_000],
+                        ..Default::default()
+                    });
                 }
             }
             Ok(report)
@@ -713,6 +722,13 @@ impl NodeClient for Cluster {
         })
         .await
     }
+}
+
+fn too_many_details() -> Details {
+    let thread = json!({ "role": "timer", "figures": {} });
+    let line = json!({ "number": 1, "age_ms": 0, "level": "info", "text": "x".repeat(1_000) });
+    let details = json!({ "threads": vec![thread; 5_000], "lines": vec![line; 5_000] });
+    serde_json::from_value(details).unwrap()
 }
 
 fn config(duration: u64) -> TestConfig {
@@ -2315,7 +2331,9 @@ async fn the_controller_sees_windows_of_the_live_agents() {
             _ => {}
         }
     });
-    leader.run().await.unwrap();
+    let result = leader.run().await.unwrap();
+    let held = "somebody held the rate at 700 requests/s for 3.0 s";
+    assert_eq!(result.rate_warnings, [held]);
 
     let recorded = recorded.lock().unwrap();
     assert_eq!(recorded.resumed_from, [700.0]);
@@ -2770,6 +2788,9 @@ async fn an_agent_cannot_make_a_result_larger_than_the_test_allows() {
             "messages of errors",
             "reasons for a bottleneck",
             "workers that are behind",
+            "delays of earlier windows",
+            "threads",
+            "lines of its log",
             "warnings",
         ] {
             assert!(
@@ -2810,6 +2831,8 @@ async fn a_rate_that_is_held_early_applies_from_the_start() {
     leader.commands().send(hold).unwrap();
     let seen = run(&cluster, leader).await;
     assert_eq!(seen.result().tally.counts.requests, 150);
+    let held = "somebody held the rate at 30 requests/s for 5.0 s";
+    assert_eq!(seen.result().rate_warnings, [held]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2976,7 +2999,7 @@ async fn agents_get_the_lists_of_their_leader() {
         let agents = agents.lock().unwrap();
         let agent = agents.iter().find(|a| a.id.0 == id).unwrap().clone();
         assert_eq!(agent.revocation_lists, cluster.get(id).lists);
-        let warnings: Vec<_> = agent.warnings().cloned().collect();
+        let warnings: Vec<_> = agent.warnings().map(String::from).collect();
         (agent.revocation_lists, warnings)
     };
     let meanwhile = async {
@@ -3036,6 +3059,32 @@ async fn agents_get_the_lists_of_their_leader() {
         let before = given(&["a", "b", "same", "newer"]);
         tokio::time::sleep(secs(65.0)).await;
         assert_eq!(given(&["a", "b", "same", "newer"]), before);
+    };
+    let (seen, ()) = tokio::join!(run(&cluster, leader), meanwhile);
+    assert_eq!(seen.result().error, None);
+}
+
+/// A test can take longer than the certificate of an agent, which is renewed meanwhile.
+#[tokio::test(start_paused = true)]
+async fn everybody_can_see_when_the_present_certificate_of_an_agent_ends() {
+    let cluster = Cluster::of(&[agent("a")]);
+    let agents: Arc<Mutex<Vec<AgentStatus>>> = Arc::default();
+    let mut leader = coordinator(&cluster, config(60));
+    leader.set_agents(agents.clone());
+    let until = || {
+        let agents = agents.lock().unwrap();
+        agents[0].certificate.as_ref().map(|c| c.until)
+    };
+    let meanwhile = async {
+        tokio::time::sleep(secs(10.0)).await;
+        assert_eq!(until(), Some(SystemTime::UNIX_EPOCH));
+        let new = SystemTime::UNIX_EPOCH + secs(1000.0);
+        let renew = |agents: &mut BTreeMap<String, Fake>| {
+            agents.get_mut("a:1").unwrap().certificate_until = new;
+        };
+        renew(&mut cluster.0.borrow_mut());
+        tokio::time::sleep(secs(10.0)).await;
+        assert_eq!(until(), Some(new));
     };
     let (seen, ()) = tokio::join!(run(&cluster, leader), meanwhile);
     assert_eq!(seen.result().error, None);

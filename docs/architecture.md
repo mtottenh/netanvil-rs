@@ -1464,7 +1464,10 @@ large tests must not get in its way:
   endpoint makes one at a time, and one person gets one at a time from it. That concerns
   tests, their lists and results, the state of the controller, the list of agents, and
   metrics. An answer below that never waits for a client. So nobody can keep much memory
-  by not reading answers, or by asking again and again.
+  by not reading answers, or by asking again and again. There is no such limit for all
+  people together: one for each of them stays in memory if none of them reads it, up to
+  64 MiB for a very large test. A limit would let a few who do not read keep out all
+  others.
 - 1,000 tests of one person can wait. They can take up to 128 MiB of memory together,
   but one test can always wait. A test counts with its size as JSON and 60 bytes for
   each value in it, but with 8 KiB at least. Beyond that, `POST /tests` answers 429.

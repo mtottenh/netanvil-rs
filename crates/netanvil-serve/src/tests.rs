@@ -1401,6 +1401,25 @@ fn a_client_gets_one_large_answer_at_a_time() {
     assert_eq!(made(), 3);
 }
 
+/// However many of them there are.
+#[test]
+fn others_who_do_not_read_their_large_answers_keep_nobody_out() {
+    let service = bind(Port::LeaderServer);
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_large));
+    let addr = serve(service, routes.with_state(Made::default()));
+    let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let slow = (0..10).map(|i| {
+        let mut stream = connect(addr, Some(&format!("viewer:slow{i}")));
+        stream.write_all(request.as_bytes()).unwrap();
+        // The rest of it stays there.
+        stream.read_exact(&mut [0; 100]).unwrap();
+        stream
+    });
+    let _slow: Vec<_> = slow.collect();
+    let answer = exchange(addr, "viewer:ann", request);
+    assert!(answer.starts_with("HTTP/1.1 200 ") && answer.len() > LONG);
+}
+
 /// As long as the number in its path, which nobody knows before.
 #[utoipa::path(get, path = "/any/{length}", responses((status = 200)))]
 async fn get_any(
@@ -1500,6 +1519,31 @@ fn an_answer_that_is_larger_than_expected_needs_a_place() {
     assert!(!next.is_finished());
     first.read_to_end(&mut Vec::new()).unwrap();
     next.join().unwrap();
+}
+
+/// Whether there is a place is only asked when it is ready.
+#[test]
+fn a_client_is_checked_again_if_an_answer_is_larger_than_expected() {
+    std::sync::LazyLock::force(&GROWN);
+    let made = Made::default();
+    let tls = Tls::new();
+    let service =
+        Service::bind(Port::LeaderServer, "127.0.0.1:0", access_with(tls.clone())).unwrap();
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_grown));
+    let addr = serve(service, routes.with_state(made.clone()));
+    let request = "GET /grown HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let mut first = connect(addr, Some(VIEWER));
+    first.write_all(request.as_bytes()).unwrap();
+    first.read_exact(&mut [0; 100]).unwrap();
+    let next = std::thread::spawn(move || exchange(addr, VIEWER, request));
+    while made.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(A_WHILE);
+    *tls.wrong.lock().unwrap() = Some("it has been revoked");
+    first.read_to_end(&mut Vec::new()).unwrap();
+    let answer = next.join().unwrap();
+    assert!(answer.starts_with("HTTP/1.1 403 "), "{answer:.200}");
 }
 
 /// Forgets that there can be many.

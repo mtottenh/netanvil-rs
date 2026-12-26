@@ -361,7 +361,12 @@ impl LargeAnswers {
         let place = match place {
             // Whoever does not read a small one takes no memory that matters.
             _ if !is_large(Some(text.len() as u64)) => None,
-            None => Some(self.place().await?),
+            None => {
+                let place = self.place().await?;
+                // As after any other wait.
+                self.peer.check()?;
+                Some(place)
+            }
             place => place,
         };
         Ok(answer(content_type, text, place))

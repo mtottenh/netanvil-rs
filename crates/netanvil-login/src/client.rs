@@ -221,6 +221,10 @@ fn meaning(error: &io::Error) -> String {
             | AlertDescription::CertificateRequired,
         )) => NO_LOGIN.into(),
         Some(e) => e.to_string(),
+        None if error.kind() == io::ErrorKind::ConnectionRefused => format!(
+            "nothing listens there ({error}). Does the leader daemon run, and is this its port? If \
+             it has another one, use HOST:PORT"
+        ),
         None => error.to_string(),
     }
 }

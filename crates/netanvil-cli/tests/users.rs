@@ -458,7 +458,7 @@ fn a_mistake_in_a_command_about_users_changes_nothing() {
         ),
         (
             "add bob --as viewer --ssh-key a.pub",
-            "is in the list twice",
+            "cannot belong to both ann and bob",
         ),
         (
             "add bob --as viewer --ssh-key a",
@@ -670,7 +670,10 @@ fn whoever_cannot_log_in_is_told_why() {
             format!("localhost:{port} {name} --ca ca.crt"),
             "it does not use TLS",
         ),
-        (format!("localhost:1 {name} --ca ca.crt"), "refused"),
+        (
+            format!("localhost:1 {name} --ca ca.crt"),
+            "Does the leader daemon run, and is this its port?",
+        ),
     ] {
         let error = ann.refused(&format!("netanvil-cli login {line}"));
         assert!(error.contains(reason), "{line}: {error}");
@@ -940,6 +943,7 @@ fn an_ssh_agent_can_have_the_key() {
     assert_eq!(daemon.get(&of_ann, "/tests").0, 200);
     let error = ann.refused("netanvil-cli login");
     assert!(error.contains("ssh-keygen could not sign"), "{error}");
+    assert!(error.contains("Add it there with ssh-add"), "{error}");
 }
 
 /// What was there before the daemon had users, with a release that knew its clients by

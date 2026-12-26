@@ -157,8 +157,14 @@ fn a_damaged_list_is_an_error() {
             with("/users/0/proofs/0/id", known_id.clone()),
             &*of_bob(&known_id),
         ),
-        (with("/users/0/proofs/0/proof", proof), "ssh-key \"b\""),
-        (with("/users/1/proofs", twice), "ssh-key \"b\""),
+        (
+            with("/users/0/proofs/0/proof", proof),
+            "ssh-key \"b\" cannot belong to both ann and bob",
+        ),
+        (
+            with("/users/1/proofs", twice),
+            "ssh-key \"b\" of bob is in the list twice",
+        ),
         (with("/users/0/proofs", json!([])), "nothing to log in with"),
     ] {
         std::fs::write(leader.list(), list.to_string()).unwrap();

@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use base64::prelude::{Engine, BASE64_STANDARD};
+use netanvil_certs::files;
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED, ED25519};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -297,12 +298,26 @@ impl SshKeygen {
             .status()
             .map_err(|e| format!("cannot run {program}, which is a part of OpenSSH: {e}"))?;
         if !ended.success() {
-            // It has said why.
-            let key = self.key.display();
-            return Err(format!("{program} could not sign with {key}"));
+            // It has said why, but not what helps here.
+            let (key, hint) = (self.key.display(), self.how_to_sign());
+            return Err(format!("{program} could not sign with {key}. {hint}"));
         }
         std::fs::read_to_string(file.with_extension("sig"))
             .map_err(|e| format!("{program} wrote no signature: {e}"))
+    }
+
+    /// This goes by the name of the file alone, as nobody but `ssh-keygen` opens it.
+    fn how_to_sign(&self) -> String {
+        if self.key.extension().is_some_and(|end| end == "pub") {
+            return "This is the public part, so an SSH agent has to have the key itself. Add it \
+                    there with ssh-add, or use --ssh-key with the file of the key"
+                .into();
+        }
+        format!(
+            "If the key has a passphrase, somebody has to type it in a terminal, either now or \
+             before that for an SSH agent: ssh-add {}",
+            files::quoted(&self.key)
+        )
     }
 }
 
@@ -395,7 +410,12 @@ mod tests {
             let error = run(&script.replace("RECORDED", recorded)).unwrap_err();
             assert!(error.contains(reason), "{error}");
         }
-        let _ = run;
+        let error = run("exit 1").unwrap_err();
+        let command = format!("ssh-add '{}'", key.display());
+        assert!(error.ends_with(&command), "{error}");
+        client.key = path("my key.pub");
+        let error = client.first(&TO).unwrap_err();
+        assert!(error.contains("This is the public part"), "{error}");
         client.program = path("missing").into();
         let error = client.first(&TO).unwrap_err();
         assert!(error.contains("missing"), "{error}");

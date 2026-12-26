@@ -791,5 +791,5 @@ async fn a_client_hears_why_it_cannot_log_in() {
     assert!(error.contains("does not use TLS"), "{error}");
     plain.join().unwrap();
     let error = log_in(&leader, &daemon.visitor()).await;
-    assert!(error.contains("refused"), "{error}");
+    assert!(error.contains("nothing listens there"), "{error}");
 }

@@ -3,7 +3,7 @@
 //! It is a file on the leader's machine that only its user can change. Nothing
 //! that comes over the network changes it, so nobody can give himself more.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
@@ -146,7 +146,8 @@ impl Users {
     /// The only place for these rules: for what a file says, and for what is
     /// written into one.
     fn check(&self) -> Result<(), String> {
-        let (mut ids, mut names, mut proofs) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let (mut ids, mut names) = (HashSet::new(), HashSet::new());
+        let mut owners: HashMap<&Proof, &Name> = HashMap::new();
         for user in &self.users {
             let User { name, role, .. } = user;
             if Lifetime::by_login(*role).is_none() {
@@ -169,8 +170,14 @@ impl Users {
             }
             // One proof with two entries would be two people.
             for Registered { proof, .. } in &user.proofs {
-                if !proofs.insert(proof) {
-                    return Err(format!("{proof} of {name} is in the list twice"));
+                match owners.insert(proof, name) {
+                    Some(owner) if owner == name => {
+                        return Err(format!("{proof} of {name} is in the list twice"));
+                    }
+                    Some(owner) => {
+                        return Err(format!("{proof} cannot belong to both {owner} and {name}"));
+                    }
+                    None => {}
                 }
             }
         }

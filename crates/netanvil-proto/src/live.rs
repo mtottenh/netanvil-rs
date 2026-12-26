@@ -12,6 +12,7 @@ use utoipa::ToSchema;
 
 use crate::result::{ms, Part, SaturationSection, Totals};
 
+/// How a test is going, or how it went if it is over.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct LiveView {
     pub elapsed_secs: f64,
@@ -33,6 +34,7 @@ pub struct LiveView {
     pub controller_state: Vec<ControllerMetric>,
 }
 
+/// What happened between two looks at the workers, a control interval apart.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct Window {
     /// Completed requests per second.

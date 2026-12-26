@@ -143,6 +143,7 @@ struct ListTestsQuery {
 
 // --- Answers ----------------------------------------------------------------
 
+/// A test that was put into the queue.
 #[derive(Serialize, ToSchema)]
 struct Submitted {
     ok: bool,
@@ -151,6 +152,7 @@ struct Submitted {
     warnings: Vec<String>,
 }
 
+/// Tests that this leader knows, also from before it was started.
 #[derive(Serialize, ToSchema)]
 struct Tests {
     tests: Vec<TestInfo>,
@@ -171,11 +173,13 @@ struct Finished {
     result: Option<ResultDocument>,
 }
 
+/// The agents that this leader was given.
 #[derive(Serialize, ToSchema)]
 struct Agents {
     agents: Vec<Agent>,
 }
 
+/// What this leader knows about one of its agents.
 #[derive(Serialize, ToSchema)]
 struct Agent {
     /// The address if the agent has never answered.

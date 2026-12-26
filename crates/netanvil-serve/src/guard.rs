@@ -12,13 +12,15 @@ use axum::http::uri::Authority;
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use tokio::time::Instant;
 
-use crate::access::{Client, Rules};
+use crate::access::{Client, Person, Rules};
 use crate::answer::Refused;
-use crate::audit::{is_recorded, Asked};
+use crate::audit::{has_changed, is_change, is_recorded, Asked};
 use crate::bodies::{is_large, Places, MAX_BODY_BYTES, MAX_COMMAND_BYTES};
+use crate::changes::{Changes, TooMany};
 use crate::limits::{Limits, Place};
-use crate::{Audit, Door, Permission, ServerTls};
+use crate::{Audit, Door, Permission, ServerTls, Service};
 
 /// How much is received of a larger body, only to say that it is too large.
 const MAX_DISCARDED_BYTES: usize = 2 * MAX_BODY_BYTES;
@@ -74,6 +76,14 @@ pub(crate) struct Guard {
     pub audit: Audit,
     /// For those who have no certificate yet.
     pub door: Option<Arc<dyn Door>>,
+    pub changes: Changes,
+}
+
+/// What a route is for.
+#[derive(Clone, Copy)]
+pub(crate) struct Purpose {
+    pub needed: Permission,
+    pub ends: bool,
 }
 
 impl Guard {
@@ -115,10 +125,56 @@ impl Guard {
         self.refuse(asked, Refused::new(StatusCode::FORBIDDEN, why))
     }
 
+    /// Count a change, or say why it cannot be made now.
+    fn begin_change(&self, asked: &Asked, change: &Change) -> Result<(), Response> {
+        let most = self.limits.changes;
+        let Err(TooMany { wait, is_news }) = self.changes.begin(&change.person, most, change.at)
+        else {
+            return Ok(());
+        };
+        let period = Service::CHANGES_PERIOD.as_secs();
+        let who = asked.client.caller.as_ref().map(|caller| caller.who());
+        let who = who.map_or("?".into(), |who| who.name.to_string());
+        if is_news {
+            tracing::warn!(
+                "{who} has made more than {most} changes in {period} seconds: others are refused"
+            );
+        }
+        // Not a moment too early.
+        let wait = wait.as_secs() + 1;
+        let error = format!(
+            "you have made {most} changes within {period} seconds, and there cannot be more: try \
+             again in {wait} s"
+        );
+        let mut response = Refused::new(StatusCode::TOO_MANY_REQUESTS, error).into_response();
+        let headers = response.headers_mut();
+        headers.insert(header::RETRY_AFTER, wait.into());
+        Err(response)
+    }
+
     fn refuse(&self, asked: &Asked, why: Refused) -> Response {
         let response = refuse(why);
         self.audit.record(asked, &response);
         response
+    }
+}
+
+/// A change that somebody wants to make, and that counts.
+struct Change {
+    person: Person,
+    at: Instant,
+}
+
+impl Change {
+    /// Whoever ends something is never refused. Each of those has a line as well, but there
+    /// cannot be more of them than there were tests and holds.
+    fn new(client: &Client, purpose: Purpose) -> Option<Self> {
+        let counts = is_change(purpose.needed) && !purpose.ends;
+        let caller = client.caller.as_ref().ok().filter(|_| counts)?;
+        Some(Self {
+            person: caller.who().person(),
+            at: Instant::now(),
+        })
     }
 }
 
@@ -199,7 +255,7 @@ fn client(request: &Request) -> Result<Arc<Client>, Refused> {
 
 /// Let only those pass who have the permission.
 pub(crate) async fn require(
-    State((guard, needed)): State<(Arc<Guard>, Permission)>,
+    State((guard, purpose)): State<(Arc<Guard>, Purpose)>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -207,11 +263,17 @@ pub(crate) async fn require(
         Ok(client) => client,
         Err(e) => return refuse(e),
     };
+    let needed = purpose.needed;
     let asked = Asked::new(client, Some(needed), &mut request).await;
     if !asked.client.may(needed) {
         return guard.deny(&asked);
     }
-    if !is_read_only(request.method()) {
+    let reads = is_read_only(request.method());
+    let next = Handler {
+        next,
+        must_be_small: reads && request.extensions().get::<Places>().is_none(),
+    };
+    if !reads {
         request = match read_body(request, &guard.limits).await {
             Ok(request) => request,
             Err(e) => return refuse(e),
@@ -232,6 +294,12 @@ pub(crate) async fn require(
         guard.audit.record(&asked, &response);
         return response;
     }
+    let change = Change::new(&asked.client, purpose);
+    if let Some(change) = &change {
+        if let Err(response) = guard.begin_change(&asked, change) {
+            return response;
+        }
+    }
     // Goes on if the client hangs up, or if the handler panics, so that no change is
     // left without a record.
     let recorded = tokio::spawn(async move {
@@ -241,9 +309,33 @@ pub(crate) async fn require(
             Refused::new(StatusCode::INTERNAL_SERVER_ERROR, error).into_response()
         });
         guard.audit.record(&asked, &response);
+        if let Some(Change { person, at }) = change {
+            if !has_changed(needed, &response) {
+                guard.changes.undo(&person, at);
+            }
+        }
         response
     });
     recorded.await.expect("nothing in it panics")
+}
+
+/// What answers a request that has got through.
+struct Handler {
+    next: Next,
+    /// A client can ask for it any number of times and leave the answers unread.
+    must_be_small: bool,
+}
+
+impl Handler {
+    async fn run(self, request: Request) -> Response {
+        let response = self.next.run(request).await;
+        // No client can do anything about that. It is for those who add a route.
+        debug_assert!(
+            !self.must_be_small || !is_large(HttpBody::size_hint(response.body()).upper()),
+            "this route needs `add_large`, and `LargeAnswers` for its answers"
+        );
+        response
+    }
 }
 
 /// Say that something is not there. Whoever may do nothing is refused as anywhere
@@ -288,8 +380,9 @@ async fn read_body(request: Request, limits: &Limits) -> Result<Request, Refused
         Some(places) if is_large(HttpBody::size_hint(&body).upper()) => {
             let peer = parts.extensions.get::<Peer>();
             let caller = peer.and_then(|peer| peer.client.caller.as_ref().ok());
-            let name = &caller.ok_or_else(Refused::unknown_client)?.who().name;
-            places.wait_for(name, limits.body).await.map(Some)
+            let caller = caller.ok_or_else(Refused::unknown_client)?;
+            let person = caller.who().person();
+            places.wait_for(&person, limits.body).await.map(Some)
         }
         _ => Ok(None),
     };

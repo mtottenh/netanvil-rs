@@ -510,6 +510,9 @@ pub struct SaturationInfo {
     pub client_signals: Vec<ClientSignal>,
 }
 
+/// How many [`worst_workers`](SaturationInfo::worst_workers) there are at most.
+pub const MAX_WORST_WORKERS: usize = 3;
+
 /// Requests that a worker did not take in time. Counted by the timer thread, so
 /// also while the worker is stuck.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

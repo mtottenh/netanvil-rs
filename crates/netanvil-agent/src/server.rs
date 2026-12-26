@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
+use axum::response::Response;
 use axum::Json;
 use netanvil_types::old_format::{explain_test, IF_LARGE};
 use netanvil_types::text::printable;
@@ -29,8 +30,8 @@ use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELE
 use netanvil_proto::log::Log;
 use netanvil_proto::*;
 use netanvil_serve::{
-    route, Access, ApiResponse, Caller, ClientAddress, Explain, HealthPort, JsonBody, Permission,
-    Port, Refused, Route, Routes, Service,
+    route, Access, ApiResponse, Caller, ClientAddress, Explain, HealthPort, JsonBody, LargeAnswers,
+    Permission, Port, Refused, Route, Routes, Service,
 };
 
 use crate::cluster;
@@ -207,7 +208,7 @@ fn routes() -> Routes<Agent> {
     let drive = Permission::DriveAgent;
     let routes = control::routes()
         .add_large(drive, route!(post_test_start))
-        .add(drive, route!(get_test_result))
+        .add_large(drive, route!(get_test_result))
         .add(drive, route!(get_info));
     cluster::add_to(routes).docs(drive, "NetAnvil: agent")
 }
@@ -259,11 +260,10 @@ impl Controls for Agent {
         status
     }
 
-    fn stop(&self) -> Result<(), Refused> {
+    fn stop(&self) -> Result<bool, Refused> {
         let mut node = self.lock();
         let test = node.test.as_mut().filter(|test| !test.is_finished());
-        test.ok_or_else(no_test)?.stop_locally();
-        Ok(())
+        Ok(test.ok_or_else(no_test)?.stop_locally())
     }
 }
 
@@ -377,16 +377,23 @@ struct OwnResult {
         (status = 404, body = ApiResponse, description = "There is none, or the test has failed"),
     ),
     tag = "agent")]
-async fn get_test_result(State(state): State<Agent>) -> Result<Json<OwnResult>, Refused> {
+async fn get_test_result(
+    State(state): State<Agent>,
+    answers: LargeAnswers,
+) -> Result<Response, Refused> {
+    answers.make(None, move || test_result(&state)).await
+}
+
+fn test_result(state: &Agent) -> Result<OwnResult, Refused> {
     let node = state.lock();
     let outcome = node.test.as_ref().and_then(|t| t.outcome.as_ref());
     let Outcome { result, error, .. } =
         outcome.ok_or_else(|| Refused::not_found("no test result available"))?;
     let own = |result| {
-        Ok(Json(OwnResult {
+        Ok(OwnResult {
             document: document(result, None, None),
             notes: result.rate_warnings.clone(),
-        }))
+        })
     };
     match (result, error) {
         // The test failed, but what is known of it may still help. It says what is missing.

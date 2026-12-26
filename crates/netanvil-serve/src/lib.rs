@@ -33,6 +33,7 @@ mod access;
 mod answer;
 mod audit;
 mod bodies;
+mod changes;
 mod door;
 mod ends;
 mod guard;
@@ -55,9 +56,11 @@ pub use answer::{
     shortened, shortened_to, without_values, ApiResponse, Explain, JsonBody, Path, Query, Refused,
     MAX_ERROR_BYTES,
 };
-pub use audit::{timestamp, About, Audit, LoggedIn};
+pub use audit::{timestamp, About, Audit, LoggedIn, AUDIT_TARGET};
+#[cfg(any(test, feature = "testing"))]
+pub use bodies::MEMORY_GIVEN_BACK;
 pub use bodies::{
-    elsewhere, json, work_on, JsonSize, LargeAnswers, Place, StillGood, MAX_BODY_BYTES,
+    elsewhere, work_on, JsonSize, LargeAnswers, Measurement, StillGood, MAX_BODY_BYTES,
     MAX_COMMAND_BYTES, MAX_VALUES,
 };
 pub use door::{connection, Answer, Door, Visit, LOGIN_PATH, LOGIN_PROTOCOL};

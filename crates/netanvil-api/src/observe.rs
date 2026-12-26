@@ -310,7 +310,7 @@ impl Threads {
         // time that it has spent elsewhere.
         let sum: f64 = there.iter().map(|u| part(u)).sum();
         let here = if sum > most { most / sum } else { 1.0 };
-        let users = there.into_iter().take(4).map(|u| User {
+        let users = there.into_iter().take(Others::MOST_USERS).map(|u| User {
             name: self.name(u),
             part: rounded(part(u) * here),
         });

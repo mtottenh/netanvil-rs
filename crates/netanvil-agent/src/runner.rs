@@ -16,6 +16,7 @@ use netanvil_api::SharedState;
 use netanvil_core::{SendPermit, TestResult, WorkerCommand};
 use netanvil_proto::cluster::TestPhase;
 use netanvil_runner::{Hooks, Machine, PreparedTest};
+use netanvil_serve::Measurement;
 use netanvil_types::target::TargetChanges;
 use netanvil_types::{Artifacts, NetAnvilError, Placement, PlannedLoad, TestConfig};
 
@@ -247,7 +248,10 @@ fn run_unless_abandoned(
 ) -> Option<netanvil_types::Result<TestResult>> {
     let run = || match netanvil_runner::prepare_on(machine, config, load) {
         Err(e) => Some(Err(e)),
-        Ok(test) => begin_run(&test).then(|| test.run(hooks)),
+        Ok(test) => begin_run(&test).then(|| {
+            let _measurement = Measurement::begin();
+            test.run(hooks)
+        }),
     };
     // Unwind safety: the closure and its hooks share the node and the live
     // metrics with the server. Both are behind mutexes that are only held to
@@ -285,5 +289,25 @@ mod tests {
         assert!(error.to_string().contains("boom 1"), "{error}");
 
         assert!(run(|_| false).is_none());
+    }
+
+    /// Memory that a leader makes it use is given back later: that would delay requests.
+    #[test]
+    fn a_test_is_a_measurement() {
+        let config = TestConfig {
+            targets: vec!["http://127.0.0.1:9".into()],
+            duration: std::time::Duration::from_millis(100),
+            cores: 1,
+            ..Default::default()
+        };
+        let load = config.planned_load();
+        let (sender, seen) = std::sync::mpsc::channel();
+        let hooks = Hooks::new().on_drain(move || {
+            sender.send(Measurement::is_there()).unwrap();
+        });
+        let machine = Machine::this();
+        run_unless_abandoned(&machine, config, load, hooks, |_| !Measurement::is_there());
+        assert_eq!(seen.recv(), Ok(true));
+        assert!(!Measurement::is_there());
     }
 }

@@ -7,9 +7,9 @@ use hdrhistogram::Histogram;
 use netanvil_types::config::ResponseSignalConfig;
 use netanvil_types::text::printable;
 use netanvil_types::{
-    ConnectionWaits, Counts, ExecutionResult, FailureKind, FirstErrors, GenerateError,
-    HeaderCounts, MetricsCollector, MetricsSnapshot, NoopPacketSource, Outcome,
-    PacketCounterSource, SignalValues, TimingBreakdown,
+    header_value_bytes, ConnectionWaits, Counts, ExecutionResult, FailureKind, FirstErrors,
+    GenerateError, HeaderCounts, MetricsCollector, MetricsSnapshot, NoopPacketSource, Outcome,
+    PacketCounterSource, SignalValues, TimingBreakdown, MAX_HEADER_VALUE_BYTES, MAX_SIGNAL_VALUE,
 };
 
 use crate::histogram::{new_latency_histogram, new_size_histogram, MAX_LATENCY_NS};
@@ -84,6 +84,8 @@ pub struct HdrMetricsCollector<P: PacketCounterSource = NoopPacketSource> {
     /// They stay the same in all windows, so that a result cannot get too
     /// large either.
     known_header_values: RefCell<Vec<HashSet<String>>>,
+    /// See [`MAX_HEADER_VALUE_BYTES`].
+    header_value_bytes: Cell<usize>,
     /// Whether MD5 body checking is enabled.
     check_md5: bool,
     /// Response signal extraction configs.
@@ -154,6 +156,7 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
             total_delay_count_over_1ms: Cell::new(0),
             connection_waits: Cell::default(),
             known_header_values: RefCell::new(vec![HashSet::new(); tracked_headers.len()]),
+            header_value_bytes: Cell::new(0),
             tracked_headers,
             header_counts: RefCell::default(),
             check_md5,
@@ -302,7 +305,7 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
                     *count += 1;
                 } else if known.contains(value) {
                     seen.values.insert(value.to_string(), 1);
-                } else if known.len() < MAX_HEADER_VALUES {
+                } else if known.len() < MAX_HEADER_VALUES && self.has_room_for(value) {
                     known.insert(value.to_string());
                     seen.values.insert(value.to_string(), 1);
                 } else {
@@ -310,6 +313,16 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
                 }
             }
         }
+    }
+
+    /// Whether another value of a header can be known. If so, that counts.
+    fn has_room_for(&self, value: &str) -> bool {
+        let bytes = self.header_value_bytes.get() + header_value_bytes(value);
+        let has_room = bytes <= MAX_HEADER_VALUE_BYTES;
+        if has_room {
+            self.header_value_bytes.set(bytes);
+        }
+        has_room
     }
 
     fn extract_signals(&self, headers: &[(String, String)], received: Instant) {
@@ -320,7 +333,8 @@ impl<P: PacketCounterSource> HdrMetricsCollector<P> {
                     continue;
                 }
                 // "NaN" and "inf" are numbers to the parser.
-                let Some(value) = value.parse::<f64>().ok().filter(|v| v.is_finite()) else {
+                let is_usable = |value: &f64| value.abs() <= MAX_SIGNAL_VALUE;
+                let Some(value) = value.parse::<f64>().ok().filter(is_usable) else {
                     continue;
                 };
                 let new = SignalValues::new(value, received);
@@ -784,7 +798,7 @@ mod tests {
             aggregation: Default::default(),
         };
         let collector = HdrMetricsCollector::with_signal_configs(0, vec![], false, vec![signal]);
-        for load in ["-3", "NaN", "inf", "-5"] {
+        for load in ["-3", "NaN", "inf", "1e300", "-1e300", "-5"] {
             collector.record(&ExecutionResult {
                 response_headers: Some(vec![("X-Load".into(), load.into())]),
                 ..make_result(Duration::from_millis(1), None)
@@ -794,6 +808,41 @@ mod tests {
         let load = signals["x-load"];
         assert_eq!((load.sum, load.count), (-8.0, 2));
         assert_eq!((load.max, load.last), (-3.0, -5.0));
+    }
+
+    /// With the hundred of each header, a target could fill many megabytes.
+    #[test]
+    fn the_values_of_all_headers_have_a_limited_size() {
+        let names: Vec<_> = (0..20).map(|i| format!("x-{i}")).collect();
+        let nodes = [0, 1].map(|node| {
+            let collector = HdrMetricsCollector::new(0, names.clone(), false);
+            for i in 0..MAX_HEADER_VALUES {
+                let value = format!("{node}-{i}-{}", "x".repeat(MAX_HEADER_VALUE_LEN));
+                let headers = names.iter().map(|name| (name.clone(), value.clone()));
+                collector.record(&ExecutionResult {
+                    response_headers: Some(headers.collect()),
+                    ..make_result(Duration::from_millis(1), None)
+                });
+            }
+            collector.snapshot().header_counts
+        });
+        let size = |counts: &HeaderCounts| {
+            let values = counts.values().flat_map(|header| header.values.keys());
+            values.map(String::len).sum::<usize>()
+        };
+        let mut sum = nodes[0].clone();
+        netanvil_types::merge_header_counts(&mut sum, &nodes[1]);
+        for counts in [&nodes[0], &sum] {
+            let size = size(counts);
+            assert!((200_000..=256 * 1024).contains(&size), "{size}");
+        }
+        // The others are not lost.
+        let responses = |header: &netanvil_types::HeaderValues| {
+            header.values.values().sum::<u64>() + header.other
+        };
+        for header in sum.values() {
+            assert_eq!(responses(header), 2 * MAX_HEADER_VALUES as u64);
+        }
     }
 
     #[test]

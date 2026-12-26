@@ -396,7 +396,8 @@ pub struct Others {
     /// Given to other machines by the hypervisor.
     pub stolen: f64,
     /// The programs that used most of it, if that was looked at. Others may not be
-    /// visible from where the test runs, as in a container.
+    /// visible from where the test runs, as in a container. No more than
+    /// [`Self::MOST_USERS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<User>,
     /// What shares a core with its CPU, and slows it down when it is busy.
@@ -1094,7 +1095,7 @@ impl Snapshot {
 const MOST: f64 = 1e15;
 /// Seconds: more than 100 years.
 const LONGEST: f64 = 4e9;
-/// Longer names do not help anybody.
+/// Bytes of a name. Longer ones do not help anybody.
 const MAX_NAME: usize = 200;
 /// What is in every snapshot has to be small: a test can have any number of rules and of
 /// steps. Nobody writes more rules than that, and no screen has more lines.
@@ -1120,7 +1121,10 @@ fn clean(text: &mut String) {
         *text = changed;
     }
     if text.len() > MAX_NAME {
-        *text = text.chars().take(MAX_NAME).chain(['…']).collect();
+        let ends = text.char_indices().map(|(at, _)| at);
+        let end = ends.take_while(|end| *end <= MAX_NAME).last();
+        text.truncate(end.unwrap_or(0));
+        text.push('…');
     }
 }
 
@@ -1139,55 +1143,100 @@ impl Node {
     }
 }
 
+/// Taken apart without `..`, like all that comes from an agent: whoever adds a field has to
+/// decide what can be in it.
 impl Thread {
     pub fn make_harmless(&mut self) {
-        self.cpus.iter_mut().for_each(clean);
-        bound_if_known(&mut self.silent, LONGEST);
-        self.figures.make_harmless();
-        if let Some(time) = &mut self.time {
-            bound(&mut time.works, 1.0);
-            bound(&mut time.waits, 1.0);
+        let Self {
+            role: _,
+            cpus,
+            time,
+            others,
+            silent,
+            figures,
+            cause: _,
+        } = self;
+        cpus.iter_mut().for_each(clean);
+        bound_if_known(silent, LONGEST);
+        figures.make_harmless();
+        if let Some(Time { works, waits }) = time {
+            bound(works, 1.0);
+            bound(waits, 1.0);
         }
-        if let Some(others) = &mut self.others {
-            bound(&mut others.programs, 1.0);
-            bound(&mut others.interrupts, 1.0);
-            bound(&mut others.stolen, 1.0);
-            others.users.truncate(20);
-            for user in &mut others.users {
-                clean(&mut user.name);
-                bound(&mut user.part, 1.0);
-            }
-            if let Some(sibling) = &mut others.sibling {
-                clean(&mut sibling.cpus);
-                bound(&mut sibling.busy, 1.0);
-            }
+        if let Some(others) = others {
+            others.make_harmless();
+        }
+    }
+}
+
+impl Others {
+    pub const MOST_USERS: usize = 4;
+
+    fn make_harmless(&mut self) {
+        let Self {
+            programs,
+            interrupts,
+            stolen,
+            users,
+            sibling,
+        } = self;
+        for part in [programs, interrupts, stolen] {
+            bound(part, 1.0);
+        }
+        users.truncate(Self::MOST_USERS);
+        for User { name, part } in users {
+            clean(name);
+            bound(part, 1.0);
+        }
+        if let Some(Sibling { cpus, busy }) = sibling {
+            clean(cpus);
+            bound(busy, 1.0);
         }
     }
 }
 
 impl Figures {
     fn make_harmless(&mut self) {
-        let rates = [
-            &mut self.asked,
-            &mut self.sent,
-            &mut self.done,
-            &mut self.unanswered,
-        ];
-        let quantiles = [&mut self.response, &mut self.service];
-        let quantiles = quantiles.into_iter();
-        let latencies = quantiles.flat_map(|q| [&mut q.p50, &mut q.p90, &mut q.p99]);
-        for value in rates.into_iter().chain(latencies) {
+        let Self {
+            asked,
+            sent,
+            done,
+            response,
+            service,
+            unanswered,
+            late,
+            delays,
+            // Whole numbers are only shown.
+            in_flight: _,
+            waiting: _,
+            busy_connections: _,
+            too_few_files: _,
+            in_flight_limit: _,
+            failed,
+        } = self;
+        let latencies = [response, service].into_iter();
+        let latencies = latencies.flat_map(|Quantiles { p50, p90, p99 }| [p50, p90, p99]);
+        for value in [asked, sent, done, unanswered].into_iter().chain(latencies) {
             bound_if_known(value, MOST);
         }
-        bound_if_known(&mut self.late, 1.0);
-        if let Some(d) = &mut self.delays {
-            for delay in [&mut d.timer, &mut d.worker, &mut d.tasks, &mut d.longest] {
+        bound_if_known(late, 1.0);
+        if let Some(delays) = delays {
+            let Delays {
+                timer,
+                worker,
+                tasks,
+                connection,
+                longest,
+            } = delays;
+            for delay in [timer, worker, tasks, longest] {
                 bound(delay, MOST);
             }
-            bound_if_known(&mut d.connection, MOST);
+            bound_if_known(connection, MOST);
         }
-        for (_, failed) in self.failed.iter_mut().flat_map(|failed| &mut failed.0) {
-            bound(&mut failed.per_sec, MOST);
+        // There is one of each kind at most.
+        for (_, failed) in failed.iter_mut().flat_map(|failed| &mut failed.0) {
+            let Failed { per_sec, total: _ } = failed;
+            bound(per_sec, MOST);
         }
     }
 }
@@ -2288,8 +2337,8 @@ mod tests {
         let time = node.threads[0].time.unwrap();
         assert_eq!((time.works, time.waits), (1.0, 0.0));
         let users = &node.threads[0].others.as_ref().unwrap().users;
-        assert_eq!((users.len(), users[0].part), (20, 1.0));
-        assert_eq!(users[0].name.chars().count(), 201);
+        assert_eq!((users.len(), users[0].part), (4, 1.0));
+        assert_eq!(users[0].name, "ä".repeat(100) + "…");
     }
 
     #[test]

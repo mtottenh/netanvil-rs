@@ -1,7 +1,7 @@
 //! JSON bodies of the HTTP APIs for people and scripts: of a test, an agent and a
 //! leader daemon.
 
-use netanvil_types::{check_rps, Result};
+use netanvil_types::{check_rps, Result, SignalName};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -95,6 +95,6 @@ pub struct UpdateMetadataRequest {
 /// Body of `PUT /signal`.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct PushSignalRequest {
-    pub name: String,
+    pub name: SignalName,
     pub value: f64,
 }

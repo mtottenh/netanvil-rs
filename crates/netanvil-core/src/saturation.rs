@@ -8,7 +8,7 @@ use netanvil_metrics::histogram::new_latency_histogram;
 use netanvil_metrics::AggregateMetrics;
 use netanvil_types::{
     ClientSignal, ConnectionUse, MetricsSnapshot, SaturationAssessment, SaturationInfo,
-    ServerSignal, WorkerDrops,
+    ServerSignal, WorkerDrops, MAX_WORST_WORKERS,
 };
 
 use crate::timer_thread::{HandoutCounts, TimerStats};
@@ -628,8 +628,6 @@ const MAX_DROPPED: f64 = 0.01;
 /// workers, one that is stuck half of the time costs less than 1% of all
 /// requests.
 fn name_workers(info: &mut SaturationInfo, per_worker: &[HandoutCounts], cpus: &[Option<usize>]) {
-    /// Longer lists do not help to find out what is wrong.
-    const MAX_LISTED: usize = 3;
     /// With fewer, one of several workers with random drops often has twice as many
     /// as another.
     const MIN_DROPS: u64 = 30;
@@ -654,7 +652,7 @@ fn name_workers(info: &mut SaturationInfo, per_worker: &[HandoutCounts], cpus: &
     let others: HandoutCounts = others.into_iter().map(|(_, counts)| *counts).sum();
     info.workers_behind = Some(behind.len() as u64);
     info.only_some_workers_behind = !behind.is_empty() && part(&others) <= MAX_DROPPED;
-    let worst = behind.into_iter().take(MAX_LISTED);
+    let worst = behind.into_iter().take(MAX_WORST_WORKERS);
     info.worst_workers = worst
         .map(|(worker, counts)| WorkerDrops {
             worker,

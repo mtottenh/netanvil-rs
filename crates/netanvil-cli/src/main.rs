@@ -14,6 +14,7 @@ mod cpu_args;
 mod dashboard;
 #[cfg(test)]
 mod doc_tests;
+mod log_limits;
 mod logging;
 mod output;
 mod parsing;

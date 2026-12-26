@@ -323,7 +323,7 @@ fn a_test_in_the_format_of_an_older_release_is_refused_with_the_new_one() {
     assert_eq!(status, 400);
     let error = answer["error"].as_str().unwrap();
     assert!(error.contains("current format: "), "{error}");
-    assert!(error.contains("in headers, targets by"), "{error}");
+    assert!(error.contains("in protocol.headers, targets by"), "{error}");
     assert!(error.len() < 10_000, "{}", error.len());
     long["targets"] = vec!["http://localhost:9999/a"; 20_000].into();
     let (status, answer) = post(&addr, "/tests", &long.to_string());

@@ -1741,14 +1741,14 @@ fn limits_of_services() -> Vec<Place> {
         HealthPort::TIMEOUT.as_secs(),
         HealthPort::MAX_HEAD_BYTES / 1024
     );
-    let (waiting, at_once) = (Service::WAITING_CONNECTIONS, Service::ACCEPTED_AT_ONCE);
+    let (connections, at_once) = (Service::WAITING_CONNECTIONS, Service::ACCEPTED_AT_ONCE);
     places.push((
         architecture,
         paragraph_with(architecture, "connections wait until they are accepted"),
         vec![
-            format!("At most {waiting} connections wait"),
+            format!("At most {connections} connections wait"),
             format!("accepts {at_once} connections"),
-            format!("waits for {} steps", waiting / at_once),
+            format!("waits for {} steps", connections / at_once),
         ],
     ));
     let kept = Service::KEPT_CONNECTIONS_PER_CERTIFICATE;

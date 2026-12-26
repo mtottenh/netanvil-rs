@@ -65,7 +65,7 @@ I/O Worker (per-core, compio runtime, !Send)
 - `netanvil-serve` — How the network services listen, authenticate and limit their clients, and the form of their answers (axum, rustls). Makes `GET /docs` from the routes of a service. Depends on no other crate of the workspace. Every service has to be run by it.
 - `netanvil-certs` — Certificates of a cluster: CA, requests, lifetimes, files that only their owner can read (rcgen, rustls, x509-parser). Depends on serve.
 - `netanvil-login` — Login at a leader: list of users, proofs of identity behind a trait (SSH keys), issuer of short-lived certificates. Depends on certs and serve.
-- `netanvil-api` — What a running test answers to, for `test --api-port` and the agent (axum). Converts results into the form of proto. Depends on types, metrics, core, proto and serve.
+- `netanvil-api` — What a running test answers to, for `test --api-port` and the agent (axum). Converts results into the form of proto. Depends on types, topology, metrics, core, proto and serve.
 - `netanvil-runner` — The only crate that turns a `TestConfig` into a running test. Depends on core, protocols and plugins.
 - `netanvil-agent` — Remotely controlled node. Depends on runner, api, proto and serve.
 - `netanvil-distributed` — Leader (HTTP-based multi-node). Depends on core, metrics, proto and serve; must not depend on the runner, protocol or plugin crates.

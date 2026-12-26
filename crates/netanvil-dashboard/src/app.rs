@@ -491,8 +491,8 @@ impl App {
                 && (filter.is_empty() || matches(&whole(line), filter))
         });
         let rows = Rc::new(match self.unfolded {
-            true => lines.map(Row::new).collect(),
-            false => fold(lines),
+            true => lines.map(|line| Row::new(line, &[])).collect(),
+            false => fold(lines, &self.model.names()),
         });
         *self.rows.borrow_mut() = Some((of, rows.clone()));
         rows
@@ -955,6 +955,8 @@ pub struct Row {
     /// The agents and threads that say it, as far as they are known.
     pub nodes: Vec<String>,
     pub threads: Vec<Role>,
+    /// The agents that the leader says it about. Their names are in front of its lines.
+    pub about: Vec<String>,
     is_watch: bool,
     level: Level,
     noticed: Option<Word>,
@@ -963,10 +965,14 @@ pub struct Row {
 }
 
 impl Row {
-    fn new(line: &Entry) -> Self {
+    /// `names` are those of the agents.
+    fn new(line: &Entry, names: &[&str]) -> Self {
+        let about = line.text.split_once(": ");
+        let about = about.filter(|(name, _)| line.node.is_none() && names.contains(name));
+        let text = about.map_or(&*line.text, |(_, text)| text);
         // Numbers make no difference.
-        let mut says = String::with_capacity(line.text.len());
-        for c in line.text.chars() {
+        let mut says = String::with_capacity(text.len());
+        for c in text.chars() {
             match c {
                 '0'..='9' if says.ends_with('#') => {}
                 '0'..='9' => says.push('#'),
@@ -978,6 +984,7 @@ impl Row {
             lines: 1,
             nodes: line.node.iter().cloned().collect(),
             threads: line.thread.into_iter().collect(),
+            about: about.iter().map(|(name, _)| name.to_string()).collect(),
             is_watch: line.is_watch,
             level: line.level,
             noticed: line.noticed,
@@ -987,7 +994,10 @@ impl Row {
     }
 
     fn is_like(&self, other: &Self) -> bool {
-        let of = |row: &Self| (row.is_watch, row.level, row.noticed);
+        let of = |row: &Self| {
+            let is_about_one = !row.about.is_empty();
+            (row.is_watch, row.level, row.noticed, is_about_one)
+        };
         of(self) == of(other) && self.says == other.says
     }
 }
@@ -995,10 +1005,11 @@ impl Row {
 /// Seconds between lines that belong together.
 const TOGETHER: Secs = 2.0;
 
-pub fn fold<'a>(lines: impl Iterator<Item = &'a Entry>) -> Vec<Row> {
+/// `names` are those of the agents.
+pub fn fold<'a>(lines: impl Iterator<Item = &'a Entry>, names: &[&str]) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     for line in lines {
-        let new = Row::new(line);
+        let new = Row::new(line, names);
         let mut latest = rows.iter_mut().rev().take(40);
         let same = latest.find(|row| row.last + TOGETHER >= line.at && row.is_like(&new));
         let Some(row) = same else {
@@ -1010,6 +1021,11 @@ pub fn fold<'a>(lines: impl Iterator<Item = &'a Entry>) -> Vec<Row> {
         for node in new.nodes {
             if !row.nodes.contains(&node) {
                 row.nodes.push(node);
+            }
+        }
+        for name in new.about {
+            if !row.about.contains(&name) {
+                row.about.push(name);
             }
         }
         for thread in new.threads {

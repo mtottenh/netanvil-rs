@@ -53,7 +53,9 @@ request can report how long its name resolution, TCP connect and TLS handshake
 took and which of them failed, and connection limits and policies are exact. TLS
 is rustls, which supports TLS 1.2 and 1.3 with ECDHE and AEAD cipher suites, but
 nothing older (no TLS 1.0 or 1.1, CBC suites, or RSA and DHE key exchange);
-certificates and trusted roots are loaded once, when the test is prepared.
+certificates and trusted roots are loaded once, when the test is prepared. To
+targets it offers X25519 first, then P-256, then P-384, the order of common
+clients apart from their post-quantum hybrid.
 Requests that need the same host name at the same time share one lookup, which
 runs on a thread of the executor's own and reports back through a `flume`
 channel. HTTP/1.1 connections carry one request at a time and are reused most

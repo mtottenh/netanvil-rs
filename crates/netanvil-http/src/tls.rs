@@ -5,13 +5,23 @@ use std::fmt;
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::ring::kx_group;
+use rustls::crypto::SupportedKxGroup;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 
 use netanvil_types::config::{HttpVersion, TlsClientConfig};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The key exchange groups for targets, in the order in which they are
+/// preferred. The client sends its key for the first one right away, and a
+/// server that wants another one has to ask for it, which takes a round trip.
+///
+/// This is the order of common clients, without their post-quantum hybrid. The
+/// library's own order begins with P-384, which costs the target and us more.
+static KX_GROUPS: &[&dyn SupportedKxGroup] =
+    &[kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
 
 /// Everything about TLS that can be set up before connecting: trusted roots,
 /// client certificate, cipher suites and the protocols offered through ALPN.
@@ -26,13 +36,16 @@ pub fn build_tls_config(
     http_version: HttpVersion,
 ) -> Result<ClientConfig, BoxError> {
     // --- Crypto provider (with optional cipher filtering) ---
-    let provider = if let Some(ref cipher_str) = config.cipher_list {
-        let mut provider = default_provider();
+    #[allow(
+        deprecated,
+        reason = "it lacks post-quantum key exchange, which targets are not offered"
+    )]
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = KX_GROUPS.to_vec();
+    if let Some(ref cipher_str) = config.cipher_list {
         provider.cipher_suites = filter_cipher_suites(&provider.cipher_suites, cipher_str)?;
-        Arc::new(provider)
-    } else {
-        Arc::new(default_provider())
-    };
+    }
+    let provider = Arc::new(provider);
 
     // --- ClientConfig with verification ---
     let builder =

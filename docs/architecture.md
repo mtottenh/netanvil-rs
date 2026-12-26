@@ -1560,7 +1560,8 @@ large tests must not get in its way:
 - A body can have at most 2,000,000 values, with all lists and objects: a number of two
   bytes in a list takes more than ten times as much memory, and lists in lists up to
   sixty times. So a body takes up to 300 MB while it is read, and the service gives this
-  back to the system afterwards. A plugin in base64 is one value, but as an array of
+  back to the system afterwards. An agent, and a `test` with `--api-port`, only does so
+  when its test is over: it takes tens of milliseconds, and could delay the requests. A plugin in base64 is one value, but as an array of
   numbers it has one for each byte. `POST /tests` also refuses a test if it would be too
   large for the agents with all its defaults.
 - A test for agents can have at most 500,000 targets, whether a daemon or

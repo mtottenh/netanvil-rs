@@ -10,7 +10,7 @@ use netanvil_api::{document, ControlServer, SharedState, TestSide};
 use netanvil_core::WorkerCommand;
 use netanvil_proto::log::Log;
 use netanvil_runner::{Hooks, Machine};
-use netanvil_serve::Access;
+use netanvil_serve::{Access, Measurement};
 use netanvil_types::{
     MetricsSource, NetAnvilError, PluginType, ProtocolConfig, RateConfig, TestConfig,
 };
@@ -98,7 +98,10 @@ pub fn run(
         shown.borrow_mut().show(update.elapsed, line);
     });
 
-    let result = test.run(hooks);
+    let result = {
+        let _measurement = Measurement::begin();
+        test.run(hooks)
+    };
     let has_line = !view.as_ref().is_some_and(View::is_open);
     // Before signals end this program again, which would leave the view on the terminal.
     drop(view);

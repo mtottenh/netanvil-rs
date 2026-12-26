@@ -53,8 +53,8 @@ pub use answer::{
 };
 pub use audit::{timestamp, About, Audit, LoggedIn, AUDIT_TARGET};
 pub use bodies::{
-    elsewhere, work_on, JsonSize, LargeAnswers, StillGood, MAX_BODY_BYTES, MAX_COMMAND_BYTES,
-    MAX_VALUES,
+    elsewhere, work_on, JsonSize, LargeAnswers, Measurement, StillGood, MAX_BODY_BYTES,
+    MAX_COMMAND_BYTES, MAX_VALUES,
 };
 pub use door::{connection, Answer, Door, Visit, LOGIN_PATH, LOGIN_PROTOCOL};
 pub use ends::{unix_seconds, OwnCertificate};

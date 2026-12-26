@@ -17,7 +17,7 @@ use netanvil_proto::cluster::{
 };
 use netanvil_proto::log::Log;
 use netanvil_runner::{Hooks, Machine, PreparedTest};
-use netanvil_serve::{shortened_to, Caller, Refused, ServerTls, Service, Who};
+use netanvil_serve::{shortened_to, Caller, Measurement, Refused, ServerTls, Service, Who};
 use netanvil_types::text::printable;
 use netanvil_types::{
     NetAnvilError, NodeId, NodeState, Placement, PlannedLoad, PluginLimits, SubmissionPolicy,
@@ -897,7 +897,10 @@ fn run_unless_abandoned(
 ) -> Option<netanvil_types::Result<TestResult>> {
     let run = || match netanvil_runner::prepare_on(machine, config, load) {
         Err(e) => Some(Err(e)),
-        Ok(test) => begin_run(&test).then(|| test.run(hooks)),
+        Ok(test) => begin_run(&test).then(|| {
+            let _measurement = Measurement::begin();
+            test.run(hooks)
+        }),
     };
     // Unwind safety: the closure and its hooks share the node and the live
     // metrics with the server. Both are behind mutexes that are only held to

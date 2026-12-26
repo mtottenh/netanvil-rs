@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::panic::resume_unwind;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -179,10 +180,61 @@ pub async fn work_on<R: Send + 'static>(
 /// worked on by another one, so there would be the memory for as many of them as there are
 /// threads.
 fn give_back_memory() {
+    MEMORY.give_back(trim);
+}
+
+fn trim() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: it can be called at any time, by any thread.
     unsafe {
         libc::malloc_trim(0);
+    }
+}
+
+static MEMORY: Memory = Memory {
+    measurements: AtomicUsize::new(0),
+    is_kept: AtomicBool::new(false),
+};
+
+struct Memory {
+    measurements: AtomicUsize,
+    /// It is to be given back when nothing is measured any more.
+    is_kept: AtomicBool,
+}
+
+impl Memory {
+    fn give_back(&self, trim: impl FnOnce()) {
+        if self.measurements.load(SeqCst) > 0 {
+            self.is_kept.store(true, SeqCst);
+            return;
+        }
+        trim();
+    }
+
+    fn end_measurement(&self, trim: impl FnOnce()) {
+        let is_last = self.measurements.fetch_sub(1, SeqCst) == 1;
+        if is_last && self.is_kept.swap(false, SeqCst) {
+            trim();
+        }
+    }
+}
+
+/// As long as there is one, this process measures times. To give back memory takes tens of
+/// milliseconds, in which other threads may have to wait for theirs. So what large bodies and
+/// answers have taken stays with this process until then.
+#[must_use = "it ends when this is dropped"]
+pub struct Measurement(());
+
+impl Measurement {
+    pub fn begin() -> Self {
+        MEMORY.measurements.fetch_add(1, SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for Measurement {
+    fn drop(&mut self) {
+        MEMORY.end_measurement(trim);
     }
 }
 
@@ -396,6 +448,28 @@ mod tests {
 
     fn name(name: &str) -> Name {
         name.parse().unwrap()
+    }
+
+    #[test]
+    fn memory_is_given_back_when_nothing_is_measured() {
+        let memory = Memory {
+            measurements: AtomicUsize::new(2),
+            is_kept: AtomicBool::new(false),
+        };
+        let trimmed = std::cell::Cell::new(0);
+        let trim = || trimmed.set(trimmed.get() + 1);
+        memory.give_back(trim);
+        memory.end_measurement(trim);
+        memory.give_back(trim);
+        assert_eq!(trimmed.get(), 0);
+        memory.end_measurement(trim);
+        assert_eq!(trimmed.get(), 1);
+        memory.give_back(trim);
+        assert_eq!(trimmed.get(), 2);
+        // Nobody has asked for anything large.
+        memory.measurements.store(1, SeqCst);
+        memory.end_measurement(trim);
+        assert_eq!(trimmed.get(), 2);
     }
 
     #[test]

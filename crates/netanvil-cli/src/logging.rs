@@ -43,23 +43,33 @@ pub fn start(debug: bool, keep: Option<Keep>) -> Option<Arc<Log>> {
     };
     let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
     stderr::get().start_helper();
-    let lines = tracing_subscriber::fmt::layer()
-        .with_writer(ToStderr(stderr::get()))
-        // It would panic if stderr cannot be written.
-        .log_internal_errors(false)
-        .with_ansi(io::stderr().is_terminal() && !no_color);
     let capture = keep.map(|keep| Capture {
         log: Arc::new(Log::new(keep.lines)),
         by: keep.by,
     });
     let log = capture.as_ref().map(|capture| capture.log.clone());
+    let ansi = io::stderr().is_terminal() && !no_color;
+    writes_to(ToStderr(stderr::get()), ansi, env_filter, capture).init();
+    log
+}
+
+/// Everything that takes part in it, with the limits for all of them.
+fn writes_to(
+    lines: impl for<'a> MakeWriter<'a> + Send + Sync + 'static,
+    ansi: bool,
+    filter: EnvFilter,
+    capture: Option<Capture>,
+) -> impl Subscriber + Send + Sync {
+    let lines = tracing_subscriber::fmt::layer()
+        .with_writer(lines)
+        // It would panic if stderr cannot be written.
+        .log_internal_errors(false)
+        .with_ansi(ansi);
     tracing_subscriber::registry()
-        .with(env_filter)
+        .with(filter)
         .with(lines)
         .with(capture)
         .with(Limited::default())
-        .init();
-    log
 }
 
 struct ToStderr(&'static Stderr);
@@ -262,6 +272,38 @@ mod tests {
         );
     }
 
+    /// Whoever makes a program say the same again and again fills neither the disk nor what
+    /// others can see of it.
+    #[test]
+    fn both_logs_have_the_same_limit() {
+        let (sender, written) = std::sync::mpsc::channel();
+        struct Sent(std::sync::mpsc::Sender<usize>);
+        impl io::Write for Sent {
+            fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+                self.0.send(line.len()).unwrap();
+                Ok(line.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Arc::new(Log::new(5_000));
+        let capture = Capture {
+            log: log.clone(),
+            by: Program::WithView,
+        };
+        let lines = move || Sent(sender.clone());
+        let all = writes_to(lines, false, EnvFilter::new("info"), Some(capture));
+        tracing::subscriber::with_default(all, || {
+            for _ in 0..3_000 {
+                tracing::warn!("the same again");
+                tracing::debug!("nobody wants to know this");
+            }
+        });
+        assert_eq!(written.into_iter().count(), 1_000);
+        assert_eq!(log.after(0, usize::MAX).len(), 1_000);
+    }
+
     /// Where a leader says how its test is going.
     const LEADER: &str = "netanvil_distributed::coordinator";
 
@@ -424,9 +466,9 @@ mod ",
         for (code, line) in [
             (core, "tick_requests = "),
             (core, "new_rps = rps, \"rate changed\""),
-            (control, "signals = ?"),
+            (control, "tracing::info!(%signals, "),
             (control, "rps, \"rate hold engaged\""),
-            (leader, "signals = ?"),
+            (leader, "log_signals(&"),
             (leader, "latency_p99_ms = "),
         ] {
             assert!(code.contains(line), "{line}");

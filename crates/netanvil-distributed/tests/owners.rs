@@ -1,23 +1,30 @@
 //! Whose test it is: who may submit it, change it and see what it sends, and what a
 //! leader keeps about that.
 
+use std::future::Future;
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use netanvil_agent::AgentServer;
 use netanvil_certs::testing::{self, machine};
 use netanvil_certs::ServerFiles;
 use netanvil_distributed::leader_api::{self, LeaderApiState};
+use netanvil_distributed::result_store::unfinished;
 use netanvil_distributed::{
     Answer, CancelResult, EnqueueError, LeaderMetricsState, NotSent, QueueConfig, ResultStore,
     TestId, TestQueue, TestStatus,
 };
 use netanvil_proto::log::{Level, Log};
-use netanvil_serve::{Access, Audit, Caller, ClientTls, Kind, Permission, Port, Service, Who};
+use netanvil_serve::{
+    Access, Audit, Caller, ClientTls, Kind, Permission, Port, Refused, ServerTls, Service, Who,
+};
 use netanvil_test_servers::recording;
 use netanvil_types::{PluginConfig, PluginType, TestConfig, HIDDEN};
+use rustls::pki_types::CertificateDer;
 use serde_json::{json, Value};
 use tokio::task::{spawn_blocking, spawn_local, LocalSet};
 use tokio::time::{sleep, timeout};
@@ -400,6 +407,37 @@ fn a_test_without_an_owner_is_for_operators() {
     assert_eq!(cancelled, Ok(CancelResult::Cancelled));
 }
 
+/// Once there is a list of users, a name can be free again and belong to somebody else.
+#[test]
+fn the_id_of_a_user_says_whose_test_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let ann = |user: Option<&str>| {
+        let ann = caller(Kind::Submitter, "ann");
+        match user {
+            Some(id) => ann.of_user(id),
+            None => ann,
+        }
+    };
+    for owner in [None, Some("1"), Some("2")] {
+        let id = open(dir.path()).enqueue(endless(), &ann(owner)).unwrap();
+        // The same after a restart.
+        let queue = open(dir.path());
+        for other in [None, Some("1"), Some("2")] {
+            let other = ann(other);
+            let is_owner = other.who().user.as_deref() == owner;
+            let needed = queue.get_info(&id).unwrap().needs(other.who());
+            assert_eq!(needed == Permission::ControlOwnTests, is_owner);
+            if !is_owner {
+                let error = queue.cancel(&id, &other).unwrap_err().error;
+                let start = "an earlier user called ann has submitted this test: to change and \
+                             stop all tests";
+                assert!(error.starts_with(start), "{error}");
+            }
+        }
+        assert_eq!(queue.cancel(&id, &ann(owner)), Ok(CancelResult::Cancelled));
+    }
+}
+
 #[test]
 fn a_restarted_leader_knows_whose_tests_are_waiting() {
     let dir = tempfile::tempdir().unwrap();
@@ -454,7 +492,7 @@ fn serve(queue: &TestQueue, audit: Audit) -> String {
     serve_with(queue, audit, machine().server(Kind::Server))
 }
 
-fn serve_with(queue: &TestQueue, audit: Audit, tls: Arc<ServerFiles>) -> String {
+fn serve_with(queue: &TestQueue, audit: Audit, tls: Arc<dyn ServerTls>) -> String {
     let access = Access {
         tls,
         allowed_hosts: Vec::new(),
@@ -658,6 +696,53 @@ async fn whoever_watches_a_test_sees_only_what_they_may() {
     LocalSet::new().run_until(test).await;
 }
 
+/// `watch` offers to change a test to those who can do that, and to nobody else.
+#[tokio::test]
+async fn whoever_watches_a_test_knows_whether_they_may_change_it() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(dir.path()).for_watchers(Arc::new(Log::new(100)));
+        run(&queue, &agent());
+        let addr = serve(&queue, Audit::default());
+        let ann = caller(Kind::Submitter, "ann");
+        let earlier = caller(Kind::Submitter, "ann").of_user("somebody else");
+        for (owner, is_of_ann) in [(&ann, true), (&earlier, false)] {
+            for (kind, name, may_change) in [
+                (Kind::Viewer, "ann", false),
+                (Kind::Submitter, "bob", false),
+                (Kind::Submitter, "ann", is_of_ann),
+                (Kind::Operator, "olga", true),
+            ] {
+                let id = queue.enqueue(endless(), owner).unwrap();
+                until(&queue, &id, |s| s == TestStatus::Running).await;
+                let client = Client::new(kind, name);
+                let ask = async |method: &str, path: &str, body: Value| {
+                    let path = format!("/tests/{id}{path}");
+                    client.ask(&addr, method, &path, body).await
+                };
+                let (status, answer) = ask("GET", "/live", json!(null)).await;
+                assert_eq!(status, 200, "{answer}");
+                let answer: Answer = serde_json::from_str(&answer).unwrap();
+                assert_eq!(answer.may_change, may_change, "{kind} {name}");
+                let expected = if may_change { 200 } else { 403 };
+                for (method, path, body) in [
+                    ("PUT", "/hold", json!({ "rps": 5 })),
+                    ("DELETE", "/hold", json!(null)),
+                    ("DELETE", "", json!(null)),
+                ] {
+                    let (status, answer) = ask(method, path, body).await;
+                    assert_eq!(status, expected, "{kind} {name} {method} {path}: {answer}");
+                }
+                if !may_change {
+                    queue.cancel(&id, owner).unwrap();
+                }
+                until(&queue, &id, TestStatus::is_final).await;
+            }
+        }
+    };
+    LocalSet::new().run_until(test).await;
+}
+
 /// An agent can quote the plugin in what it says about its part of the test.
 #[tokio::test]
 async fn an_error_in_a_result_is_only_for_whoever_sees_the_plugin() {
@@ -740,6 +825,133 @@ async fn no_test_comes_from_a_certificate_that_has_been_revoked() {
         assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
         assert!(answer.contains("has been revoked"), "{answer}");
         assert_eq!(queue.list().len(), 1);
+    };
+    LocalSet::new().run_until(test).await;
+}
+
+/// How many tests are stored in this directory.
+fn stored_in(dir: &Path) -> usize {
+    let files = std::fs::read_dir(dir).unwrap();
+    let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+    names.filter(|name| name.starts_with("t-")).count()
+}
+
+/// The access to a daemon from whose list of users somebody is removed while they submit a test.
+struct Changed {
+    files: Arc<ServerFiles>,
+    /// Just before the look at the list with this number.
+    before_look: usize,
+    looks: AtomicUsize,
+    is_removed: AtomicBool,
+    queue: TestQueue,
+    results: PathBuf,
+}
+
+impl ServerTls for Changed {
+    fn kind(&self) -> Kind {
+        self.files.kind()
+    }
+
+    fn config(&self) -> Arc<rustls::ServerConfig> {
+        self.files.config()
+    }
+
+    fn needs_restart(&self) -> bool {
+        false
+    }
+
+    fn check(&self, _: &[CertificateDer<'static>]) -> Result<(), Refused> {
+        match self.is_removed.load(Ordering::Relaxed) {
+            true => Err(Refused::forbidden("ann was removed")),
+            false => Ok(()),
+        }
+    }
+
+    fn look(&self) -> Pin<Box<dyn Future<Output = Result<(), Refused>> + Send + '_>> {
+        Box::pin(async {
+            let look = self.looks.fetch_add(1, Ordering::Relaxed) + 1;
+            // From the second look on, whoever removes somebody finds the test in its file. It
+            // is nowhere else, so nothing can happen to it yet.
+            assert_eq!(unfinished(&self.results).unwrap().len(), look - 1);
+            assert!(self.queue.list().is_empty());
+            // Nor would the next leader run it if this one was killed now.
+            let copy = tempfile::tempdir().unwrap();
+            for file in std::fs::read_dir(&self.results).unwrap() {
+                let file = file.unwrap();
+                std::fs::copy(file.path(), copy.path().join(file.file_name())).unwrap();
+            }
+            assert!(open(copy.path()).list().is_empty());
+            if look == self.before_look {
+                self.is_removed.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+    }
+
+    fn user(&self, _: &CertificateDer<'static>) -> Option<String> {
+        None
+    }
+
+    fn until(&self) -> SystemTime {
+        self.files.until()
+    }
+}
+
+/// Each test of somebody who is removed was there before that, or never runs. So whoever has
+/// removed them and looks then finds all.
+#[tokio::test]
+async fn no_test_appears_after_its_owner_was_removed() {
+    for (before_look, status) in [(1, 403), (2, 403), (3, 200)] {
+        let test = async {
+            let dir = tempfile::tempdir().unwrap();
+            let results = dir.path().join("results");
+            let queue = open(&results);
+            let log = dir.path().join("audit");
+            let tls = Arc::new(Changed {
+                files: machine().server(Kind::Server),
+                before_look,
+                looks: AtomicUsize::new(0),
+                is_removed: AtomicBool::new(false),
+                queue: queue.clone(),
+                results: results.clone(),
+            });
+            let addr = serve_with(&queue, Audit::to(log.clone()).unwrap(), tls);
+            let ann = Client::new(Kind::Submitter, "ann");
+            let (answer, text) = ann.ask(&addr, "POST", "/tests", json!(endless())).await;
+            assert_eq!(answer, status, "{before_look}: {text}");
+            let is_there = usize::from(status == 200);
+            assert_eq!(text.contains("ann was removed"), is_there == 0, "{text}");
+            assert_eq!(queue.list().len(), is_there);
+            assert_eq!(stored_in(&results), is_there);
+            // Nor does the next leader find it.
+            assert_eq!(open(&results).list().len(), is_there);
+            let log = std::fs::read_to_string(log).unwrap();
+            let line: Value = serde_json::from_str(&log).unwrap();
+            assert_eq!(line["status"], status, "{line}");
+            assert_eq!(line["test"].is_string(), is_there == 1, "{line}");
+        };
+        LocalSet::new().run_until(test).await;
+    }
+}
+
+/// They run in the order in which they were stored, whichever is the first one there.
+#[tokio::test]
+async fn stored_tests_are_not_in_the_queue_yet() {
+    let test = async {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = open(dir.path());
+        let ann = caller(Kind::Submitter, "ann");
+        let [first, second, third] = [(); 3].map(|()| queue.store_new(endless(), &ann).unwrap());
+        assert_eq!((stored_in(dir.path()), queue.list().len()), (3, 0));
+        drop(second);
+        assert_eq!((stored_in(dir.path()), queue.list().len()), (2, 0));
+        let third = third.enqueue().unwrap();
+        let first = first.enqueue().unwrap();
+        assert_eq!((stored_in(dir.path()), queue.list().len()), (2, 2));
+        let (agent, _listener) = silent_agent();
+        run(&queue, &agent);
+        until(&queue, &first, |s| s == TestStatus::Running).await;
+        assert_eq!(queue.get_info(&third).unwrap().status, TestStatus::Queued);
     };
     LocalSet::new().run_until(test).await;
 }

@@ -14,14 +14,15 @@ use netanvil_types::MIN_RPS;
 /// changing the shares.
 const ENOUGH: f64 = 0.95;
 /// How far the number of requests at random times can be from the expected one, in
-/// standard deviations. More than this is rare, and as the limit rises again, it does
-/// little harm.
-const DEVIATIONS: f64 = 3.5;
+/// standard deviations. This is asked with every window, and a limit that is wrong takes
+/// minutes to rise, longer if the rate has grown since. So the answer has to be safe.
+const DEVIATIONS: f64 = 4.0;
 /// How many requests have to be due to say what an agent can do. With fewer, that is
 /// far off if it is wrong.
 const NEEDED: f64 = 50.0;
-/// With so many, chance makes less than 2% of them. Older windows add nothing then.
-const CONCLUSIVE: f64 = 30_000.0;
+/// How many seconds the requests of a report can be older than its time. In a short
+/// window that is a large part, but it does not add up over several.
+const SKEW: f64 = 0.1;
 /// If these are not enough, the rate is so low that the shares do not matter.
 const MOST_WINDOWS: usize = 100;
 
@@ -36,6 +37,7 @@ const CAREFUL_GROWTH: f64 = 1.02;
 /// The requests of one window.
 #[derive(Debug, Clone, Copy)]
 struct Window {
+    secs: f64,
     due: f64,
     started: f64,
 }
@@ -91,14 +93,14 @@ impl Pace {
         let before = self.lowest_before.replace(since_last);
         let lowest = before.map_or(since_last, |before| before.min(since_last));
         let (due, started) = (lowest * secs, started as f64);
-        self.windows.push_front(Window { due, started });
+        self.windows.push_front(Window { secs, due, started });
         self.windows.truncate(MOST_WINDOWS);
 
         let keeps_up = started >= ENOUGH * due;
         let growth = match (is_saturated, self.behind()) {
-            (true, Some(part)) => {
-                // Never so low that it could not show an improvement.
-                let can_do = (part * lowest).max(self.rps / 10.0).max(MIN_RPS);
+            (true, Some(started_rate)) => {
+                // Never so low that it takes very long until it has its share again.
+                let can_do = started_rate.max(self.rps / 10.0).max(MIN_RPS);
                 self.limit = Some(can_do);
                 // They were about a higher rate.
                 self.windows.clear();
@@ -109,22 +111,23 @@ impl Pace {
             (true, None) => return,
             (false, _) => GROWTH,
         };
-        self.limit = self.limit.map(|limit| limit * growth);
+        // It may have been told more than its limit, if the others have one as well. Then
+        // it has just shown what it can do.
+        let shown = if keeps_up { lowest } else { 0.0 };
+        self.limit = self.limit.map(|limit| (limit * growth).max(shown));
     }
 
-    /// The part of the requests that were due that the agent has started, by the shortest
-    /// time until now that proves that these are too few.
-    fn behind(&mut self) -> Option<f64> {
-        let (mut due, mut started) = (0.0, 0.0);
-        for (i, window) in self.windows.iter().enumerate() {
+    /// The rate at which the agent has started requests in the shortest time until now
+    /// that proves that these are too few.
+    fn behind(&self) -> Option<f64> {
+        let (mut secs, mut due, mut started) = (0.0, 0.0, 0.0);
+        for window in &self.windows {
+            secs += window.secs;
             due += window.due;
             started += window.started;
-            if due >= NEEDED && started + DEVIATIONS * f64::sqrt(due) < ENOUGH * due {
-                return Some(started / due);
-            }
-            if due >= CONCLUSIVE {
-                self.windows.truncate(i + 1);
-                break;
+            let unexplained = started + DEVIATIONS * f64::sqrt(due) + SKEW * due / secs;
+            if due >= NEEDED && unexplained < ENOUGH * due {
+                return Some(started / secs);
             }
         }
         None
@@ -381,6 +384,168 @@ mod tests {
             assert!((0.38..0.7).contains(&weak), "{scale} rps: {weak}");
             assert!(started > 0.38, "{scale} rps: {started}");
         }
+    }
+
+    /// The first time at which the agent has less than this part of its share.
+    fn first_below(part: f64, shares: &[(f64, f64)]) -> f64 {
+        let below = shares.iter().find(|s| s.1 < part);
+        below.map_or(f64::INFINITY, |s| s.0)
+    }
+
+    #[test]
+    fn a_weak_agent_is_noticed_soon() {
+        for (scale, most) in [(20.0, 20.0), (50.0, 12.0), (1000.0, 6.0)] {
+            let of_seed = |seed| {
+                first_below(
+                    0.85,
+                    &run(Test {
+                        scale,
+                        seed,
+                        capacity: |_| 0.7,
+                        ..Default::default()
+                    }),
+                )
+            };
+            let all: Vec<_> = schedules().map(of_seed).collect();
+            let secs = mean(all.into_iter());
+            assert!(secs <= most, "{scale} rps: {secs}");
+        }
+    }
+
+    /// It has no local ports for a while, for example.
+    #[test]
+    fn an_agent_that_started_nothing_gets_its_share_back() {
+        let result = run(Test {
+            capacity: |time| match time {
+                60.0..66.0 => 0.0,
+                _ => 2.0,
+            },
+            is_late: false,
+            ..Default::default()
+        });
+        assert!(lowest(&result) < 0.2);
+        assert_eq!(lowest(&result[result.len() - 100..]), 1.0);
+    }
+
+    /// Together they can do everything, but none can do it for the other. With and without
+    /// starting late ever after.
+    #[test]
+    fn a_stalled_agent_gets_its_share_back_if_the_others_are_limited_too() {
+        const STALL: std::ops::Range<u64> = 10..30;
+        for is_late in [false, true] {
+            let mut paces = [Pace::default(), Pace::default()];
+            let mut enough_since = None;
+            for seq in 1..=60 {
+                let limits = paces.each_ref().map(|pace| Capacity {
+                    workers: 1,
+                    limit: pace.limit(),
+                });
+                for (pace, rps) in paces.iter_mut().zip(allocate(1000.0, &limits)) {
+                    pace.tell(rps);
+                }
+                let mut all = 0.0;
+                for (i, pace) in paces.iter_mut().enumerate() {
+                    let capacity = if i == 0 && STALL.contains(&seq) {
+                        0.0
+                    } else {
+                        600.0
+                    };
+                    let is_saturated = is_late || pace.rps() > capacity;
+                    let started = pace.rps().min(capacity);
+                    pace.judge(seq, (3.0 * started) as u64, 3.0, is_saturated);
+                    all += started;
+                }
+                if all < 950.0 {
+                    enough_since = None;
+                } else {
+                    enough_since.get_or_insert(seq);
+                }
+            }
+            let windows = enough_since.expect("all is well again") - STALL.end;
+            assert!(windows <= 15, "{windows} windows, late: {is_late}");
+        }
+    }
+
+    #[test]
+    fn only_a_rate_that_was_kept_up_with_is_the_least_that_it_can_do() {
+        for (started, expected) in [(800, 800.0), (600, 440.0)] {
+            let mut pace = Pace::default();
+            pace.tell(1000.0);
+            pace.judge(1, 400, 1.0, true);
+            pace.tell(800.0);
+            // This one may have begun before the new rate.
+            pace.judge(2, 0, 0.0, true);
+            pace.limit = Some(400.0);
+            pace.judge(3, started, 1.0, false);
+            let limit = pace.limit().unwrap();
+            assert!((limit - expected).abs() < 1e-6, "{started}: {limit}");
+        }
+    }
+
+    /// The rate has just risen. That everything was started says nothing about the new one.
+    #[test]
+    fn a_new_rate_is_not_one_that_it_has_kept_up_with() {
+        let mut pace = Pace::default();
+        pace.tell(1000.0);
+        pace.judge(1, 400, 1.0, true);
+        pace.tell(400.0);
+        pace.judge(2, 400, 1.0, true);
+        pace.tell(400.0);
+        // During this window.
+        pace.tell(800.0);
+        pace.limit = Some(300.0);
+        pace.judge(3, 800, 1.0, true);
+        assert_eq!(pace.limit(), Some(400.0));
+    }
+
+    /// The limit was about another rate.
+    #[test]
+    fn a_limit_that_is_not_reached_is_forgotten() {
+        let result = run(Test {
+            share: |time| match time {
+                80.0..100.0 => 0.1,
+                _ => 1.0,
+            },
+            capacity: |time| match time {
+                60.0..69.0 => 0.3,
+                _ => 2.0,
+            },
+            ..Default::default()
+        });
+        assert!(first_below(0.7, &result) < 80.0);
+        let after = result.iter().position(|s| s.0 > 101.0).unwrap();
+        assert_eq!(lowest(&result[after..]), 1.0);
+    }
+
+    /// The requests of a report can be a bit older than its time.
+    #[test]
+    fn counts_that_are_a_bit_old_do_not_matter() {
+        let judge = |parts: [f64; 2]| {
+            let mut pace = Pace::default();
+            for seq in 1..=100 {
+                pace.tell(20_000.0);
+                let part = parts[seq as usize % 2];
+                pace.judge(seq, (20_000.0 * part) as u64, 1.0, true);
+            }
+            pace.limit()
+        };
+        assert_eq!(judge([0.9, 1.1]), None);
+        assert!(judge([0.85, 0.85]).is_some());
+    }
+
+    /// Too few were started at the old rate, but it takes one more window to be sure.
+    #[test]
+    fn the_limit_is_not_a_part_of_a_rate_that_has_just_fallen() {
+        let mut pace = Pace::default();
+        pace.tell(100.0);
+        pace.judge(1, 206, 3.0, true);
+        assert_eq!(pace.limit(), None);
+        pace.tell(2.0);
+        pace.judge(2, 18, 9.0, true);
+        assert_eq!(pace.limit(), Some(224.0 / 12.0));
+        // It can do that anyway.
+        pace.tell(2.0);
+        assert_eq!(pace.limit(), None);
     }
 
     /// The agent has not sent another since.

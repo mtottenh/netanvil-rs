@@ -87,6 +87,16 @@ impl Refused {
         Self::new(StatusCode::CONFLICT, error)
     }
 
+    /// The client may not do that.
+    pub fn forbidden(error: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, error)
+    }
+
+    /// Nobody can do that at the moment.
+    pub fn unavailable(error: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, error)
+    }
+
     /// A request that did not come through a service. There is none in practice, but
     /// nobody gets anything by default.
     pub(crate) fn unknown_client() -> Self {

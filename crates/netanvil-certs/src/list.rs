@@ -281,12 +281,11 @@ impl List {
         present.is_none_or(|present| self.is_newer_than(present))
     }
 
-    /// The same if nobody has chosen it for this machine. With a list that is only for some
-    /// certificates, all others of the CA would count no more. So one of these has to be
-    /// there already.
-    pub(crate) fn may_replace(&self, present: Option<&Self>) -> bool {
-        let scope = present.and_then(Self::scope);
-        (self.scope().is_none() || self.scope() == scope) && self.replaces(present)
+    /// Whether it is only for some certificates, and the `present` one is not for the same
+    /// ones. Then all others of the CA would count no more, so somebody has to choose such a
+    /// list for this machine.
+    pub(crate) fn leaves_some_out(&self, present: Option<&Self>) -> bool {
+        self.scope().is_some() && self.scope() != present.and_then(Self::scope)
     }
 
     /// The newest one of each CA. As long as nobody has shown the CA of a list, no other one

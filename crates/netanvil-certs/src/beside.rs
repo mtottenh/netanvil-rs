@@ -8,7 +8,7 @@ use netanvil_serve::Kind;
 
 use crate::dir::are_for_this_machine;
 use crate::files::{self, if_open};
-use crate::{Ca, Dir, Error, Files};
+use crate::{Ca, Dir, Error, Files, LoginDir, Places, UserCa};
 
 impl Files {
     /// The most files and directories that a search for other keys looks at. The
@@ -16,47 +16,88 @@ impl Files {
     pub const MAX_SEARCHED: usize = 1000;
 }
 
-/// A private key that this process can read, except that of an agent. It is searched for in
-/// the directories of the agent's own files, in these others, and in all below them.
-///
-/// Those from a try-out do not count, as they are of no use for other machines. This goes by
-/// what the CAs beside a key can sign.
-pub(crate) fn key_to_other_machines(own: &Files, others: &[Dir]) -> Result<Option<PathBuf>, Error> {
-    let dirs = [&own.trusted, &own.certificate, &own.key];
-    let mut dirs: Vec<_> = dirs.map(|path| Dir::at(files::above(path).into())).into();
-    dirs.extend_from_slice(others);
-    // Under these names, one is found even if the directory does not say what is in it.
-    for dir in &dirs {
-        let kinds = Kind::ALL.iter().filter(|kind| **kind != Kind::Agent);
-        let [ca, key_of_ca] = Ca::files(&dir.of_ca());
-        for (cas, keys) in [
-            (
-                dir.trusted(),
-                kinds.flat_map(|kind| dir.keys(*kind)).collect(),
-            ),
-            (ca, vec![key_of_ca]),
-        ] {
-            if are_for_this_machine(&cas) {
-                continue;
-            }
-            for key in keys {
-                if files::is_open_to_us(&key)? {
-                    return Ok(Some(key));
+/// Where a machine can have keys besides those that a service of it has been told.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Elsewhere {
+    /// Directories with certificates.
+    pub dirs: Vec<Dir>,
+    /// The CA for the users of a leader daemon.
+    pub users: Option<PathBuf>,
+}
+
+impl Elsewhere {
+    /// The usual places, whichever of them is used.
+    pub fn usual() -> Self {
+        let logins = LoginDir::usual_place().map(Dir::at);
+        Self {
+            dirs: Places::usual().into_iter().chain(logins).collect(),
+            users: Some(PathBuf::from(Places::OF_THE_DAEMON).join(UserCa::DIR)),
+        }
+    }
+
+    /// A private key that this process can read, except that of an agent. It is searched for
+    /// in the directories of the agent's own files, in these others, and in all below them.
+    ///
+    /// Those from a try-out do not count, as they are of no use for other machines. This goes
+    /// by what the CAs beside a key can sign.
+    pub fn key_to_other_machines(&self, own: &Files) -> Result<Option<PathBuf>, Error> {
+        let dirs = [&own.trusted, &own.certificate, &own.key];
+        let mut dirs: Vec<_> = dirs.map(|path| Dir::at(files::above(path).into())).into();
+        dirs.extend_from_slice(&self.dirs);
+        // Under these names, one is found even if the directory does not say what is in it.
+        for dir in &dirs {
+            let kinds = Kind::ALL.iter().filter(|kind| **kind != Kind::Agent);
+            let [ca, key_of_ca] = Ca::files(&dir.of_ca());
+            for (cas, keys) in [
+                (
+                    dir.trusted(),
+                    kinds.flat_map(|kind| dir.keys(*kind)).collect(),
+                ),
+                (ca, vec![key_of_ca]),
+            ] {
+                if are_for_this_machine(&cas) {
+                    continue;
+                }
+                for key in keys {
+                    if files::is_open_to_us(&key)? {
+                        return Ok(Some(key));
+                    }
                 }
             }
         }
-    }
-    let mut search = Search {
-        own: fs::canonicalize(&own.key).ok(),
-        seen: BTreeSet::new(),
-        left: Files::MAX_SEARCHED,
-    };
-    for dir in &dirs {
-        if let Some(key) = search.key_below(dir.path())? {
+        if let Some(key) = self.key_for_users(own, &dirs)? {
             return Ok(Some(key));
         }
+        let mut search = Search {
+            own: fs::canonicalize(&own.key).ok(),
+            seen: BTreeSet::new(),
+            left: Files::MAX_SEARCHED,
+        };
+        for dir in &dirs {
+            if let Some(key) = search.key_below(dir.path())? {
+                return Ok(Some(key));
+            }
+        }
+        Ok(None)
     }
-    Ok(None)
+
+    /// Whoever can sign for the users of a leader can be an operator there, and have plugins
+    /// run on all its agents.
+    fn key_for_users(&self, own: &Files, dirs: &[Dir]) -> Result<Option<PathBuf>, Error> {
+        let Some(users) = &self.users else {
+            return Ok(None);
+        };
+        let [_, key] = Ca::files(users);
+        // The CA does not say to which cluster its leader belongs. That is one of those on
+        // this machine.
+        let mut cas = vec![own.trusted.clone()];
+        cas.extend(dirs.iter().map(Dir::trusted));
+        let mut is_for_others = false;
+        for ca in &cas {
+            is_for_others |= files::exists(ca)? && !are_for_this_machine(ca);
+        }
+        Ok((is_for_others && files::is_open_to_us(&key)?).then_some(key))
+    }
 }
 
 fn too_many(top: &Path) -> Error {
@@ -126,8 +167,10 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::time::SystemTime;
 
+    use netanvil_serve::Mark;
+
     use super::*;
-    use crate::Scope;
+    use crate::{Id, Login, NewKey, Request, Scope};
 
     const KEY: &str = "-----BEGIN PRIVATE KEY-----\nnot really one\n";
 
@@ -148,8 +191,16 @@ mod tests {
 
     /// What an agent with the files in the first directory finds.
     fn found(own: &Dir, others: &[&Dir]) -> Option<PathBuf> {
-        let others: Vec<_> = others.iter().copied().cloned().collect();
-        key_to_other_machines(&own.files(Kind::Agent), &others).unwrap()
+        elsewhere(others)
+            .key_to_other_machines(&own.files(Kind::Agent))
+            .unwrap()
+    }
+
+    fn elsewhere(dirs: &[&Dir]) -> Elsewhere {
+        Elsewhere {
+            dirs: dirs.iter().copied().cloned().collect(),
+            users: None,
+        }
     }
 
     /// Whether it can be read decides, not what is in it. So this also works where nobody
@@ -245,7 +296,7 @@ mod tests {
             certificate: mount.join("tls.crt"),
             key: mount.join("tls.key"),
         };
-        let found = |files: &Files| key_to_other_machines(files, &[]).unwrap();
+        let found = |files: &Files| elsewhere(&[]).key_to_other_machines(files).unwrap();
         assert_eq!(found(&files), None);
         fs::write(version.join("agent.key"), KEY).unwrap();
         assert_eq!(found(&files), None);
@@ -316,12 +367,90 @@ mod tests {
         // The same directory again takes nothing from the limit.
         assert_eq!(found(&own, &[&more, &more]), None);
         fs::write(more.path().join("last"), "").unwrap();
-        let error = key_to_other_machines(&own.files(Kind::Agent), std::slice::from_ref(&more));
+        let error = elsewhere(&[&more]).key_to_other_machines(&own.files(Kind::Agent));
         let error = error.unwrap_err().to_string();
         assert!(error.contains(more.path().to_str().unwrap()), "{error}");
         assert!(error.contains("more than 1000 files"), "{error}");
         // What is found before counts for more.
         fs::write(more.key(Kind::Leader), "").unwrap();
         assert_eq!(found(&own, &[&more]), Some(more.key(Kind::Leader)));
+    }
+
+    /// Somebody who has logged in as one of this kind at a leader with this CA.
+    fn login(place: &Dir, users: &UserCa, kind: Kind, ca: &Dir) -> LoginDir {
+        let key = NewKey::new().unwrap();
+        let request = Request::from_pem(key.request().unwrap().as_bytes()).unwrap();
+        let login = Login {
+            user: Id::new().unwrap(),
+            proof: request.key.fingerprint(),
+        };
+        let name = kind.to_string().parse().unwrap();
+        let mark = Mark { kind, name };
+        let certificate = users.sign(mark, login, &request.key, None, SystemTime::now());
+        let certificate = certificate.unwrap().record(|_| Ok::<_, ()>(())).unwrap();
+        let dir = LoginDir::at(place.path().join(kind.to_string()));
+        let ca = fs::read_to_string(ca.trusted()).unwrap();
+        dir.store(key, &certificate, &ca, String::new()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_login_can_be_a_key_to_other_machines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let users = UserCa::open(&tmp.path().join("users"), SystemTime::now()).unwrap();
+        let own = of_an_agent(&tmp);
+        let try_out = dir(tmp.path().join("try"), Scope::ThisMachine, Kind::ALL);
+        let place = Dir::at(tmp.path().join("logins"));
+        let kinds = Kind::ALL.iter().copied();
+        for kind in kinds.filter(|kind| crate::Lifetime::by_login(*kind).is_some()) {
+            // Nobody has logged in yet.
+            assert_eq!(found(&own, &[&place]), None);
+            let of_try_out = login(&place, &users, kind, &try_out);
+            assert_eq!(found(&own, &[&place]), None);
+            of_try_out.delete().unwrap();
+            let of_cluster = login(&place, &users, kind, &own);
+            assert_eq!(found(&own, &[&place]), Some(of_cluster.files().key));
+            of_cluster.delete().unwrap();
+        }
+    }
+
+    /// Whatever an agent was told to use itself.
+    #[test]
+    fn the_usual_places_can_have_other_keys() {
+        let Elsewhere { dirs, users } = Elsewhere::usual();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let of_home = home.iter().flat_map(|home| {
+            let names = [".config/netanvil", ".config/netanvil-logins"];
+            names.map(|name| home.join(name))
+        });
+        for expected in of_home.chain(["/etc/netanvil".into()]) {
+            assert!(dirs.contains(&Dir::at(expected.clone())), "{expected:?}");
+        }
+        let expected = "/opt/netanvil-rs/results/user-ca";
+        assert_eq!(users, Some(expected.into()));
+    }
+
+    #[test]
+    fn whoever_signs_for_users_has_a_key_to_other_machines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let users = tmp.path().join("users");
+        UserCa::open(&users, SystemTime::now()).unwrap();
+        let cluster = of_an_agent(&tmp);
+        let try_out = dir(tmp.path().join("try"), Scope::ThisMachine, Kind::ALL);
+        let missing = Dir::at(tmp.path().join("missing"));
+        let key = Some(users.join("ca.key"));
+        for (own, other, expected) in [
+            (&try_out, &missing, &None),
+            (&cluster, &missing, &key),
+            // Its leader can belong to either of them.
+            (&try_out, &cluster, &key),
+        ] {
+            let elsewhere = Elsewhere {
+                users: Some(users.clone()),
+                ..elsewhere(&[other])
+            };
+            let found = elsewhere.key_to_other_machines(&own.files(Kind::Agent));
+            assert_eq!(found.unwrap(), *expected);
+        }
     }
 }

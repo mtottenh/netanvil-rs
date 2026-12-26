@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime};
 use netanvil_serve::{Kind, Mark, Usage};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateRevocationListParams, CidrSubnet,
-    DistinguishedName, DnType, DnValue, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
-    KeyUsagePurpose, NameConstraints, RevokedCertParams, SanType, SerialNumber,
+    DistinguishedName, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, KeyUsagePurpose,
+    NameConstraints, RevokedCertParams, SanType, SerialNumber,
 };
 use rustls::pki_types::CertificateDer;
 use time::OffsetDateTime;
@@ -160,9 +160,7 @@ impl Ca {
 
     /// Whether it is a [`UserCa`].
     pub(crate) fn is_for_users(&self) -> bool {
-        let name = &self.issuer.params().distinguished_name;
-        let name = name.get(&DnType::CommonName);
-        matches!(name, Some(DnValue::Utf8String(name)) if name.starts_with(UserCa::NAME))
+        UserCa::is(&self.certificate)
     }
 
     /// When its certificate ends, and with it all that it has signed.

@@ -17,6 +17,19 @@ use crate::Binding;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// The side of the leader.
+///
+/// Its code, and that of an [`Exchange`], runs on threads that do nothing else. If it panics
+/// or waits for something, only this login fails or takes longer. Nobody waits for it longer
+/// than [`Issuer::PATIENCE`]. It should wait with `await`, as that ends then. Otherwise it keeps
+/// its thread, and there are only [`Issuer::THREADS`] for each method.
+///
+/// Nothing keeps one client from having all of these threads at the same time. That does not
+/// matter for a method that only computes something, such as [`SshKey`](crate::SshKey). One that
+/// has to ask another service, which can take seconds, needs a limit for each client before
+/// it is used: otherwise nobody else could log in with it meanwhile.
+///
+/// [`Issuer::PATIENCE`]: crate::Issuer::PATIENCE
+/// [`Issuer::THREADS`]: crate::Issuer::THREADS
 pub trait Method: Send + Sync {
     /// What it is called in the list of users and in the first message.
     fn id(&self) -> &'static str;
@@ -73,7 +86,11 @@ pub trait Prover {
     /// The first message.
     fn first(&mut self, to: &Binding) -> Result<Value, String>;
 
-    /// The next message, which is sent after the wait. This can show somebody
-    /// what to do.
-    fn answer(&mut self, reply: Value, to: &Binding) -> Result<Value, String>;
+    /// Deal with a reply. This can show somebody what to do, so it is called at once. What
+    /// it returns makes the next message, when the wait is over and there is a new
+    /// connection for it.
+    fn answer(&mut self, reply: Value) -> Result<Answer, String>;
 }
+
+/// See [`Prover::answer`].
+pub type Answer = Box<dyn FnOnce(&Binding) -> Result<Value, String>>;

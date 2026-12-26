@@ -8,6 +8,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
@@ -60,8 +61,9 @@ impl Streams {
             let slot = connections.admit(address.ip(), &guard.limits);
             let (router, guard) = (router.clone(), guard.clone());
             tokio::spawn(async move {
-                let requests = over_tls(stream, address, router, &guard, &slot);
-                if let Err(e) = while_allowed(requests, &guard, &slot).await {
+                let logs_in = AtomicBool::new(false);
+                let requests = over_tls(stream, address, router, &guard, &slot, &logs_in);
+                if let Err(e) = while_allowed(requests, &guard, &slot, &logs_in).await {
                     tracing::debug!("connection in memory ended: {e}");
                 }
             });

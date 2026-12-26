@@ -28,6 +28,10 @@ impl Places {
     /// The usual directory for services.
     pub const OF_THE_MACHINE: &str = "/etc/netanvil";
 
+    /// The usual directory of a leader daemon for its results. Beside them are its list of
+    /// users and its [`UserCa`](crate::UserCa).
+    pub const OF_THE_DAEMON: &str = "/opt/netanvil-rs/results";
+
     /// The directory of an option, or of the variable, or else the usual ones.
     pub fn new(named: Option<PathBuf>) -> Result<Self, Error> {
         Self::from(
@@ -565,6 +569,7 @@ impl Ca {
         files::create(&certificate, self.certificate_pem())
     }
 
+    /// Where its certificate and its key are in a directory.
     pub(crate) fn files(dir: &Path) -> [PathBuf; 2] {
         ["ca.crt", "ca.key"].map(|name| dir.join(name))
     }

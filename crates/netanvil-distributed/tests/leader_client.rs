@@ -14,7 +14,7 @@ use netanvil_distributed::{
 };
 use netanvil_proto::log::Log;
 use netanvil_proto::watch::Phase;
-use netanvil_serve::{Access, Kind, Port, Service};
+use netanvil_serve::{Access, ClientTls, Kind, Port, Service};
 use netanvil_test_servers::recording;
 use netanvil_types::{RateConfig, TestConfig};
 use rustls::{ServerConnection, StreamOwned};
@@ -60,9 +60,13 @@ fn runtime() -> tokio::runtime::Runtime {
     runtime.enable_all().build().unwrap()
 }
 
+/// As whom somebody has logged in who uses this.
+fn client(addr: &str, tls: Arc<dyn ClientTls>) -> LeaderClient {
+    LeaderClient::new(addr, "LOG IN".into(), tls).unwrap()
+}
+
 fn operator(addr: &str) -> LeaderClient {
-    let tls = testing::client(Kind::Operator, Kind::Server);
-    LeaderClient::new(addr, Kind::Operator, tls).unwrap()
+    client(addr, testing::client(Kind::Operator, Kind::Server))
 }
 
 fn config(target: &str) -> TestConfig {
@@ -212,7 +216,7 @@ fn whoever_is_no_such_leader_is_recognised() {
         (
             peer(another_cluster.access(Kind::Server), None),
             true,
-            "this machine does not trust the CA of its certificate",
+            "its certificate is from another CA than at your login",
         ),
         (access(Kind::Server), false, "it closed the connection"),
         ("127.0.0.1:1".into(), true, "Connection refused"),
@@ -240,7 +244,7 @@ fn a_leader_that_says_nothing_is_not_waited_for() {
 fn a_certificate_that_does_not_count_is_explained() {
     let (addr, _) = start_leader();
     let metrics = testing::client(Kind::Metrics, Kind::Server);
-    let said = error_at(LeaderClient::new(&addr, Kind::Metrics, metrics).unwrap());
+    let said = error_at(client(&addr, metrics));
     assert!(matches!(said, LeaderError::Refused(_)));
     let said = said.to_string();
     let expected = "to see all tests and their results you need a certificate of kind viewer";
@@ -253,9 +257,9 @@ fn a_certificate_that_does_not_count_is_explained() {
     };
     let foreign = files.client(Kind::Operator, Kind::Server, other.clock());
     let leader = peer(cluster.access(Kind::Server), None);
-    let said = error_at(LeaderClient::new(&leader, Kind::Operator, foreign.unwrap()).unwrap());
-    let expected = "it does not trust the CA of your certificate";
-    assert!(said.to_string().contains(expected), "{said}");
+    let said = error_at(client(&leader, foreign.unwrap()));
+    let expected = "it does not accept your login any more, so log in again: LOG IN";
+    assert_eq!(said.to_string(), expected);
 }
 
 /// Somebody can watch a test for days.
@@ -263,10 +267,17 @@ fn a_certificate_that_does_not_count_is_explained() {
 fn a_certificate_can_be_replaced_while_somebody_watches() {
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
     let revoke: fn(&Machine) = |machine| machine.revoke(Kind::Operator);
-    let wait: fn(&Machine) = |machine| machine.wait(91 * DAY);
+    let wait: fn(&Machine) = |machine| machine.wait(40 * DAY);
+    const ENDED: &str = "your login has ended, so log in again: LOG IN. It was good until 20";
     for (change, expected) in [
-        (revoke, "your certificate has been revoked"),
-        (wait, "your certificate was valid until 20"),
+        (
+            revoke,
+            [
+                "your certificate has been revoked",
+                "it does not accept your login any more, so log in again: LOG IN",
+            ],
+        ),
+        (wait, [ENDED, ENDED]),
     ] {
         let machine = Machine::new();
         let server = machine.server(Kind::Server);
@@ -276,7 +287,7 @@ fn a_certificate_can_be_replaced_while_somebody_watches() {
         };
         let (addr, _) = start_leader_with(access);
         let tls = machine.client(Kind::Operator, Kind::Server);
-        let client = LeaderClient::new(&addr, Kind::Operator, tls.clone()).unwrap();
+        let client = client(&addr, tls.clone());
         let runtime = runtime();
         let ask = || runtime.block_on(client.tests());
         ask().unwrap();
@@ -284,13 +295,10 @@ fn a_certificate_can_be_replaced_while_somebody_watches() {
         server.refresh();
         // The leader says so on the connection that is there, and lets nobody open another.
         let errors = [(); 2].map(|()| ask().unwrap_err());
-        for error in &errors {
+        for (error, expected) in errors.iter().zip(expected) {
             assert!(matches!(error, LeaderError::Refused(_)), "{error:?}");
             assert!(error.to_string().starts_with(expected), "{error}");
         }
-        let [_, last] = errors.map(|error| error.to_string());
-        let remedy = "for the next one, on its machine: netanvil-cli certs renew operator";
-        assert!(last.ends_with(remedy), "{last}");
         machine.renew(Kind::Operator, None);
         tls.refresh();
         ask().unwrap();

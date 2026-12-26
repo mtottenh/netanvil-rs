@@ -104,8 +104,9 @@ impl AgentServer {
     }
 
     /// Also tell everybody who can reach this address whether a restart would help:
-    /// that is so if threads of an earlier test are in the way of every other one.
-    /// An agent that is busy with a test is healthy. Returns the address.
+    /// that is so if threads of an earlier test are in the way of every other one, or if
+    /// nobody looks at the certificates any more. An agent that is busy with a test is
+    /// healthy. Returns the address.
     pub fn serve_health(&mut self, addr: SocketAddr) -> std::io::Result<SocketAddr> {
         let port = HealthPort::bind(addr)?;
         let addr = port.local_addr()?;
@@ -176,7 +177,7 @@ impl AgentServer {
         let metrics = metrics.map(|service| service.serve(routes().with_state(agent.clone())));
         let health = health.map(|port| {
             let agent = agent.clone();
-            port.serve(move || !agent.lock().is_blocked())
+            port.serve(move || !agent.needs_restart())
         });
         let watching = agent.clone().watch_certificates();
         tokio::select! {

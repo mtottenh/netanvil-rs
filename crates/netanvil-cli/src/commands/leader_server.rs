@@ -1,16 +1,18 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 
+use netanvil_certs::files;
 use netanvil_distributed::{
     LeaderApiState, LeaderMetricsState, LeaderServer, QueueConfig, ResultStore, TestQueue,
 };
 use netanvil_proto::log::Log;
-use netanvil_serve::{Audit, HealthPort, Port, Service};
+use netanvil_serve::{Access, Audit, ClientTls, HealthPort, Port, ServerTls, Service};
 use netanvil_types::{MetricsSource, SubmissionPolicy};
 
-use crate::access::{self, ApiFiles, Certificates, ClusterFiles, Exposure};
+use crate::access::{self, ApiFiles, Certificates, ClusterFiles, DaemonFiles, Exposure};
 use crate::commands::signals::Signals;
 use crate::output::Failure;
 
@@ -18,7 +20,7 @@ use crate::output::Failure;
 pub fn run(
     listen: String,
     workers: Vec<String>,
-    results_dir: String,
+    daemon: DaemonFiles,
     max_results: usize,
     audit_log: Option<PathBuf>,
     metrics_port: Option<u16>,
@@ -31,7 +33,6 @@ pub fn run(
     // For whoever watches a test.
     log: Option<Arc<Log>>,
 ) -> Result<(), Failure> {
-    let health_listen = exposure.health_listen;
     let settings = || {
         let artifact_dir = exposure.artifact_dir()?;
         access::refuse_tokens(&[
@@ -40,10 +41,39 @@ pub fn run(
             access::METRICS_TOKEN,
         ])?;
         let certificates = Certificates::new(certs)?;
-        let access = certificates.leader_api(api_files, exposure)?;
-        anyhow::Ok((artifact_dir, access, certificates.leader(files)?))
+        let api_files = certificates.api(api_files)?;
+        let tls = certificates.leader(files)?;
+        daemon.check()?;
+        anyhow::Ok((artifact_dir, api_files, tls))
     };
-    let (artifact_dir, access, tls) = settings().map_err(Failure::usage)?;
+    let (artifact_dir, api_files, tls) = settings().map_err(Failure::usage)?;
+
+    let results = daemon.results();
+    let results_dir = results.display();
+    files::create_dir_all(results).context("cannot create --results-dir")?;
+    // The CA for users is in it.
+    files::check_dir(results).context(
+        "cannot use --results-dir, where only the user of the daemon may change anything. In a \
+         volume of a container, name a directory that does not exist yet. It stays as it is if a \
+         pod has fsGroupChangePolicy: OnRootMismatch",
+    )?;
+    // Until this process ends. Before that, nothing in it may be touched.
+    let _ours = daemon.occupy(&listen)?;
+    // Without a record of who does what, there is no leader for several people.
+    let audit_log = audit_log.unwrap_or_else(|| results.join("audit.jsonl"));
+    let audit = Audit::to(audit_log.clone())
+        .with_context(|| format!("cannot write the audit log {}", audit_log.display()))?;
+    let entrance = daemon.entrance(&api_files, audit.clone());
+    let entrance = entrance.map_err(Failure::usage)?;
+    let needs_restart = {
+        let (entrance, tls) = (entrance.clone(), tls.clone());
+        move || needs_restart(&*entrance, &*tls)
+    };
+    let health_listen = exposure.health_listen;
+    let access = Access {
+        tls: entrance.clone(),
+        allowed_hosts: exposure.allowed_host,
+    };
 
     tracing::info!(
         listen = %listen,
@@ -55,9 +85,10 @@ pub fn run(
         "starting leader daemon"
     );
 
-    // Nothing else is touched if another one is running already.
+    // No test is touched if another one is running already.
     let mut api = Service::bind(Port::LeaderServer, &listen, access.clone())
         .with_context(|| format!("cannot listen on {listen}"))?;
+    api.set_door(entrance);
     let mut metrics = metrics_port
         .map(|port| super::listen_for_metrics(Port::LeaderServer, port, access))
         .transpose()?;
@@ -77,16 +108,12 @@ pub fn run(
     }
 
     // Open result store.
-    let store = ResultStore::open(&results_dir, max_results)
-        .context(format!("failed to open results directory: {results_dir}"))?;
+    let store = ResultStore::open(results, max_results)
+        .with_context(|| format!("failed to open results directory: {results_dir}"))?;
 
     let loaded = store.list();
     tracing::info!(stored_tests = loaded.len(), "loaded test history from disk");
 
-    // Without a record of who does what, there is no leader for several people.
-    let audit_log = audit_log.unwrap_or_else(|| Path::new(&results_dir).join("audit.jsonl"));
-    let audit = Audit::to(audit_log.clone())
-        .with_context(|| format!("cannot write the audit log {}", audit_log.display()))?;
     for service in [&mut api].into_iter().chain(&mut metrics) {
         service.set_audit(audit.clone());
     }
@@ -139,9 +166,7 @@ pub fn run(
         };
         let health = async {
             match health {
-                // If it hangs, there is no answer. A restart would not help against
-                // anything else, such as agents that cannot be reached.
-                Some(port) => port.serve(|| true).await,
+                Some(port) => port.serve(move || !needs_restart()).await,
                 None => std::future::pending().await,
             }
         };
@@ -168,5 +193,50 @@ pub fn run(
             _ = interrupted => Err(anyhow!("interrupted; the agents may still be busy for a while")),
         }
     });
+    // Somebody may be logging in, which is written down. But a disk that does not answer
+    // holds up nothing.
+    rt.shutdown_timeout(LAST_WORK);
     Ok(ended?)
+}
+
+/// How long the daemon waits for what still has to be written at its end.
+const LAST_WORK: Duration = Duration::from_secs(5);
+
+/// Whether nothing else helps. If the daemon hangs, it cannot say so. A restart is of no use
+/// against anything else, such as agents that cannot be reached, or a disk that does not
+/// answer.
+fn needs_restart(api: &dyn ServerTls, leader: &dyn ClientTls) -> bool {
+    api.needs_restart() || leader.needs_restart()
+}
+
+#[cfg(test)]
+mod tests {
+    use netanvil_certs::testing::Machine;
+    use netanvil_serve::Kind;
+
+    use super::*;
+
+    #[test]
+    fn a_leader_needs_a_restart_if_nobody_looks_at_its_certificates_any_more() {
+        let machine = Machine::new();
+        let api = || machine.server(Kind::Server);
+        let leader = || machine.client(Kind::Leader, Kind::Agent);
+        let ((good_api, bad_api), (good_leader, bad_leader)) =
+            ((api(), api()), (leader(), leader()));
+        assert!(!needs_restart(&*bad_api, &*bad_leader));
+        // There is no such time, so whoever asks for it panics.
+        machine.wait(Duration::MAX);
+        std::thread::scope(|threads| {
+            let looks = [
+                threads.spawn(|| bad_api.refresh()),
+                threads.spawn(|| bad_leader.refresh()),
+            ];
+            for look in looks {
+                look.join().unwrap_err();
+            }
+        });
+        assert!(!needs_restart(&*good_api, &*good_leader));
+        assert!(needs_restart(&*bad_api, &*good_leader));
+        assert!(needs_restart(&*good_api, &*bad_leader));
+    }
 }

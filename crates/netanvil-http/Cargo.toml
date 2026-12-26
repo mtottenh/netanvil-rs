@@ -43,3 +43,7 @@ tokio-rustls = "0.26"
 rustls-pemfile = "2"
 tempfile = "3"
 hyper-util = { version = "0.1", features = ["http1", "http2", "tokio", "server-auto"] }
+
+# Denied in the library, see clippy.toml. Tests may use the real clock.
+[lints.clippy]
+disallowed_methods = "allow"

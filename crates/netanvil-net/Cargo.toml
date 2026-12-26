@@ -23,3 +23,7 @@ tracing = { workspace = true }
 netanvil-clock = { workspace = true, features = ["sim"] }
 futures = { workspace = true }
 netanvil-topology = { workspace = true }
+
+# Denied in the library, see clippy.toml. Tests may use the real clock.
+[lints.clippy]
+disallowed_methods = "allow"

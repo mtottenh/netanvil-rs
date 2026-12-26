@@ -426,6 +426,60 @@ fn only_tests_have_the_helpers_for_tests() {
     }
 }
 
+/// Crates whose code runs on the threads that send requests. Tests put such a
+/// thread on a simulated clock, so the libraries of these crates may not ask the
+/// system for the time or wait on it. Clippy denies the calls that their
+/// `clippy.toml` lists.
+const ON_THE_CLOCK: [&str; 7] = ["core", "dns", "http", "net", "redis", "tcp", "udp"];
+
+/// What a crate lacks for clippy to deny the real clock in its library, and
+/// nowhere else. `files` are its `clippy.toml`, which is the same as `rule` in
+/// all of them, its `src/lib.rs` and its `Cargo.toml`.
+fn real_clock_not_denied(rule: &str, files: [&str; 3]) -> Vec<&'static str> {
+    let [own_rule, library, manifest] = files;
+    let denied = "\n#![cfg_attr(not(test), deny(clippy::disallowed_methods))]\n";
+    // Without that, every test that uses the real clock gets a warning.
+    let allowed = "\n[lints.clippy]\ndisallowed_methods = \"allow\"\n";
+    let mut found = Vec::new();
+    if own_rule != rule {
+        found.push("clippy.toml differs");
+    }
+    if !library.contains(denied) {
+        found.push("src/lib.rs does not deny the calls");
+    }
+    if !manifest.contains(allowed) {
+        found.push("Cargo.toml does not allow the calls elsewhere");
+    }
+    found
+}
+
+#[test]
+fn the_real_clock_is_denied_where_tests_simulate_it() {
+    let rule = read("crates/netanvil-core/clippy.toml");
+    assert!(rule.contains("\"std::time::Instant::now\""), "{rule}");
+    let files = |name: &str| {
+        let file = |file| root().join(format!("crates/{PREFIX}{name}/{file}"));
+        ["clippy.toml", "src/lib.rs", "Cargo.toml"]
+            .map(|name| std::fs::read_to_string(file(name)).unwrap_or_default())
+    };
+    let mut found = Vec::new();
+    for (name, dependencies) in &Workspace::load().dependencies {
+        if ON_THE_CLOCK.contains(&name.as_str()) {
+            let files = files(name);
+            let missing = real_clock_not_denied(&rule, files.each_ref().map(|file| &**file));
+            found.extend(missing.iter().map(|what| format!("{name}: {what}")));
+        } else if dependencies.contains("netanvil-clock") {
+            found.push(format!("{name} uses the clock: add it to ON_THE_CLOCK"));
+        }
+    }
+    assert_none(&found, "crates/netanvil-core/clippy.toml");
+
+    // A crate that is not on the clock has none of it.
+    let files = files("types");
+    let missing = real_clock_not_denied(&rule, files.each_ref().map(|file| &**file));
+    assert_eq!(missing.len(), 3, "{missing:?}");
+}
+
 /// The comparison itself, with a workspace of two crates.
 #[test]
 fn every_difference_is_found() {

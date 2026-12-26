@@ -137,6 +137,10 @@ impl CpuClaim {
             let busy = &cpus & &claimed.cpus;
             !busy.is_empty() && busy.is_subset(&claimed.left_behind)
         };
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "waits for threads of other tests, which are not on the clock of this one"
+        )]
         let waited = claims
             .released
             .wait_timeout_while(claimed, patience, is_leaving);

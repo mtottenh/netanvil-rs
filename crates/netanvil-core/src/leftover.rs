@@ -4,6 +4,11 @@
 //! plugin, is left behind. It keeps using its core and memory, which whoever
 //! runs several tests in one process has to know.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "about the threads of the whole process, whatever clock the thread that asks is on"
+)]
+
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};

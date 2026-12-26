@@ -1152,7 +1152,7 @@ impl<C: NodeClient + 'static> DistributedCoordinator<C> {
 
         let previous = self.control.rate();
         if let Some(mut summary) = summary {
-            let pushed = self.pushed_signals.current(std::time::Instant::now());
+            let pushed = self.pushed_signals.current(Instant::now().into_std());
             override_signals(
                 &mut summary.external_signals,
                 polled.into_iter().chain(pushed),

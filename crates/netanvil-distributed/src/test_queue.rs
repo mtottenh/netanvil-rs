@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use axum::http::StatusCode;
 use netanvil_proto::cluster::{LastUse, TestRef};
@@ -621,7 +621,7 @@ impl TestQueue {
         by: &Caller,
     ) -> Result<(), NotSent> {
         by.require(Permission::PushSignal)?;
-        let at = Instant::now();
+        let at = tokio::time::Instant::now().into_std();
         let mut inner = self.lock();
         if let Some(running) = inner.running_mut(id) {
             let pushed = running.signals.push(name.clone(), value, at);

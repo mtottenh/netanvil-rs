@@ -13,6 +13,7 @@ in the [archive](archive/README.md).
 - [x] Timer thread that hands requests out early, and workers that poll before they are due
 - [x] Checks of the machine before a test: open files, ports, CPU quota
 - [x] Leader and agents: leases, exact shares of limits, a queue that survives a restart
+- [x] Waits for a connection measured on their own, not as service time of the target
 - [x] Pass or fail criteria with exit codes
 - [x] Plugins in LuaJIT, Lua 5.4, Rhai and WASM with limits of time and memory, with tested examples
 - [x] Certificates for every service and client, with permissions for each kind of client

@@ -112,6 +112,9 @@ impl Audit {
         let status = answer.status();
         let now = || Occurrence::now(asked.client.address);
         match weight(asked.needed.get(), status) {
+            Weight::Always if asked.is_one_of_too_many => {
+                self.write_some(asked.event(answer), now());
+            }
             Weight::Always => self.0.write(&asked.event(answer), &now()),
             Weight::Sometimes => self.write_some(asked.event(answer), now()),
             Weight::Never => tracing::debug!("{} {}: {status}", asked.method, asked.path),
@@ -333,6 +336,16 @@ pub(crate) fn is_recorded(needed: Permission) -> bool {
     !matches!(weight(Some(needed), StatusCode::OK), Weight::Never)
 }
 
+/// Whether every change with this permission has a line.
+pub(crate) fn is_change(needed: Permission) -> bool {
+    has_changed(needed, StatusCode::OK)
+}
+
+/// Whether that has changed something, as far as the answer says.
+pub(crate) fn has_changed(needed: Permission, status: StatusCode) -> bool {
+    matches!(weight(Some(needed), status), Weight::Always)
+}
+
 /// What was wrong with a client, if it was the certificate. The words are always the
 /// same, so that repetitions can be counted.
 fn about_certificate(error: &rustls::Error) -> Option<&'static str> {
@@ -360,6 +373,9 @@ fn about_certificate(error: &rustls::Error) -> Option<&'static str> {
 pub(crate) struct Asked {
     pub client: Arc<Client>,
     pub needed: Needed,
+    /// Somebody ends tests again and again. It is still done, but if it is the same as before,
+    /// it has no line of its own.
+    pub is_one_of_too_many: bool,
     method: Method,
     path: String,
     test: Option<String>,
@@ -381,6 +397,7 @@ impl Asked {
             test: id.map(|(_, id)| id.into()),
             client,
             needed,
+            is_one_of_too_many: false,
             method: request.method().clone(),
             path: request.uri().path().into(),
         }
@@ -581,6 +598,7 @@ mod tests {
         Asked {
             client: rules.client(address, [ca.client(&[mark]).0].into()).into(),
             needed: Needed::new(Some(needed)),
+            is_one_of_too_many: false,
             method: Method::PUT,
             path: "/tests/t-1/hold".into(),
             test: Some("t-1".into()),
@@ -666,6 +684,40 @@ mod tests {
             let lines = Written::new().three_times(&asked, status).await;
             assert_eq!(&lines, expected, "{needed:?} {status}");
         }
+    }
+
+    /// By moving it away, or by making it empty after it was copied.
+    #[tokio::test]
+    async fn a_file_can_be_rotated_while_it_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let asked = asked(&Ca::new(), "netanvil:operator:ann", Permission::SubmitTest);
+        let written = Written::new();
+        let write = || {
+            written
+                .audit
+                .record(&asked, &StatusCode::OK.into_response())
+        };
+        let [path, moved] = ["audit", "audit.1"].map(|name| written.dir.path().join(name));
+        let count = |path: &Path| {
+            let text = std::fs::read_to_string(path).unwrap();
+            // Nothing is left of the old one, not even its length.
+            assert!(text
+                .lines()
+                .all(|line| line.starts_with('{') && line.ends_with('}')));
+            text.lines().count()
+        };
+        (0..3).for_each(|_| write());
+        std::fs::rename(&path, &moved).unwrap();
+        (0..2).for_each(|_| write());
+        assert_eq!((count(&moved), count(&path)), (3, 2));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        std::fs::copy(&path, &moved).unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(0).unwrap();
+        write();
+        assert_eq!((count(&moved), count(&path)), (2, 1));
     }
 
     /// Of what goes on for a long time, there is a line per minute, and the numbers in

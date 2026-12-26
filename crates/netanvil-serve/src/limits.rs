@@ -23,6 +23,7 @@ pub(crate) struct Limits {
     pub login: Duration,
     pub body: Duration,
     pub large_bodies: usize,
+    pub changes: usize,
 }
 
 impl Default for Limits {
@@ -36,6 +37,7 @@ impl Default for Limits {
             login: Service::LOGIN_TIMEOUT,
             body: Service::BODY_TIMEOUT,
             large_bodies: Service::LARGE_BODIES,
+            changes: Service::MAX_CHANGES,
         }
     }
 }

@@ -20,6 +20,7 @@ use tower::ServiceExt;
 
 use crate::access::{listen, Rules};
 use crate::answer::ApiResponse;
+use crate::changes::Changes;
 use crate::door::{self, Door, LOGIN_PROTOCOL};
 use crate::guard::{Guard, Peer};
 use crate::limits::{Connections, Limits, Slot};
@@ -60,6 +61,12 @@ impl Service {
     /// key and a proof.
     pub const MAX_LOGIN_BYTES: usize = 16 * 1024;
 
+    /// How many changes one person can make within [`Self::CHANGES_PERIOD`]. Each has a line in
+    /// the audit log. Signals and whatever ends a test have no such limit.
+    pub const MAX_CHANGES: usize = 600;
+
+    pub const CHANGES_PERIOD: Duration = Duration::from_secs(60);
+
     /// How long the body of a request may take.
     pub const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -99,6 +106,7 @@ impl Service {
                 limits: Limits::default(),
                 audit: Audit::default(),
                 door: None,
+                changes: Changes::default(),
             },
         })
     }

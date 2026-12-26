@@ -1166,6 +1166,19 @@ a line of its own, and all refusals, which change nothing, share one. Reads, and
 that are not possible, are only in the log, at the level `debug`. So are those of a leader
 to an agent, which writes down instead whose test it prepares.
 
+Nothing else is left out or put together, so there is a limit instead: one person can make
+600 changes within a minute. The next one is answered with 429, and `Retry-After` says when
+there is room again. A person is whoever has the same entry in the list of users, or, where
+there is no such list, the same name in the certificate, however many certificates they have.
+Ending a test is never refused. If somebody does so more than 600 times within a minute, the
+same request on the same test shares its lines as signals do.
+
+To rotate the file of `--audit-log`, move it away. It is opened again for each line, so the
+daemon needs no signal: the next line begins a new file, which only its user can read. The
+page netanvil-cli-leader-server(1) has an example. A copy that is followed by `truncate`, as
+with `copytruncate` of logrotate, works as well, but lines that are written between these two
+are lost.
+
 A refused login has the reason, of which the client is only told that it was refused. It can
 repeat what the client has sent, so it is cut after 500 characters. As everybody can send one,
 all of them from one network count as the same, whatever they say.
@@ -1576,7 +1589,8 @@ large tests must not get in its way:
   64 MiB for a very large test. A limit would let a few who do not read keep out all
   others.
 - An answer of `GET /tests/{id}/live` has no more than about 512 KiB, the rest follows
-  with the next one. It repeats 2,000 characters of an error of an agent, and 1,000 bytes
+  with the next one. What is new since the last second is so small that whoever watches a
+  test never waits for other answers. It repeats 2,000 characters of an error of an agent, and 1,000 bytes
   of a line of a log.
 - 1,000 tests of one person can wait. They can take up to 128 MiB of memory together,
   but one test can always wait. A test counts with its size as JSON and 60 bytes for
@@ -1595,8 +1609,9 @@ What is kept longer than a request has a limit of its own, whoever has sent it:
 | Constraints | 100 per test, with IDs of up to 256 bytes |
 | Signals from outside | Names of up to 256 bytes, and 100 different ones per test within 9 seconds. Then `PUT /signal` answers 429 |
 | Changes that a running test has not taken yet | 100 at an agent or a `test`, or 4 with new targets among them, and 1,000 at a leader daemon. Then they are refused with 429. A test can be ended in any case |
+| Changes of one person | 600 within a minute at a leader daemon or a `test`, because each has a line in the audit log. Then they are refused with 429. Signals, and requests that end a test, are not among them |
 | Test of an old release | Comes back in the current format without the rest of long lists, or not at all if it has more than 1 MiB or 5,000 values |
-| Report or result of an agent | 8 MiB and 100,000 values are read. Of these, the leader keeps what there can be in the test: tracked headers and signals by the names in the test, 256 KiB of header values, 100 warnings with 16 KiB, and lists without repetitions. A warning in the result says what an agent has sent beyond that. A report with an impossible number, such as a negative time, is not used at all |
+| Report or result of an agent | 8 MiB and 100,000 values are read. Of these, the leader keeps what there can be in the test: tracked headers and signals by the names in the test, 256 KiB of header values, 100 warnings with 16 KiB, and lists without repetitions. For those who watch the test, 2,048 threads and 128 KiB of its log at a time. A warning in the result says what an agent has sent beyond that. A report with an impossible number, such as a negative time, is not used at all |
 | Tests that were cancelled twice while an agent could not be told | The IDs of the latest 100 |
 | Line of the log | 8 KiB. The same place in the program writes up to 1,000 lines per minute, except for those of the audit log and at the level `debug` |
 

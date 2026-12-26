@@ -128,7 +128,7 @@ pub fn routes<C: Controls>() -> Routes<C> {
         .add(change, route!(put_controller::<C>))
         .add_large(change, route!(put_targets::<C>))
         .add(change, route!(put_headers::<C>))
-        .add(change, route!(post_stop::<C>))
+        .add_end(change, route!(post_stop::<C>))
 }
 
 type Answer<T> = Result<Json<T>, Refused>;

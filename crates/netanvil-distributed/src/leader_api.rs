@@ -77,7 +77,7 @@ fn routes() -> Routes<Arc<LeaderApiState>> {
         .add_large(look, route!(list_agents))
         .add_large(submit, route!(create_test))
         .add(signal, route!(put_signal))
-        .add(change, route!(cancel_test))
+        .add_end(change, route!(cancel_test))
         .add(change, route!(put_rate))
         .add(change, route!(put_hold))
         .add(change, route!(delete_hold))

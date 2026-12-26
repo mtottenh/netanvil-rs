@@ -29,7 +29,8 @@ use tower::ServiceExt;
 use utoipa::openapi::{Info, OpenApi, Paths};
 
 use crate::access::Rules;
-use crate::guard::{require, Guard, Peer};
+use crate::changes::Changes;
+use crate::guard::{require, Guard, Peer, Purpose};
 use crate::limits::{Connections, Limits};
 use crate::{
     connection, route, work_on, About, Access, Answer, ApiResponse, Audit, Caller, ClientAddress,
@@ -650,6 +651,90 @@ fn changes_and_refusals_are_recorded() {
         lines,
         expected.map(|(who, what, status)| (who.into(), what.into(), status))
     );
+}
+
+/// Each change has a line in the audit log, so there have to be limits for those. A test can
+/// be ended whatever else somebody has done, and programs send signals all the time.
+#[test]
+fn a_person_can_only_make_so_many_changes_within_a_minute() {
+    #[utoipa::path(put, path = "/conflict", responses((status = 200)))]
+    async fn conflict() -> Refused {
+        Refused::conflict("not now")
+    }
+    let routes = || {
+        use Permission::*;
+        Routes::default()
+            .add(ReadTests, route!(see))
+            .add(PushSignal, route!(signal))
+            .add_large(SubmitTest, route!(length))
+            .add(ControlOwnTests, route!(name))
+            .add(ControlOwnTests, route!(conflict))
+            .add_end(ControlOwnTests, route!(stop))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // Without a login, the name says who somebody is, and with one it is the ID.
+    let users: [(Box<UserOf>, _); 2] = [
+        (Box::new(|_| None), ["operator:ann"; 2]),
+        (
+            Box::new(|_| Some("1".into())),
+            ["operator:ann", "operator:amy"],
+        ),
+    ];
+    for (n, (users, [ann, again])) in users.into_iter().enumerate() {
+        let access = access_with(Tls::for_users(users));
+        let mut service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+        let path = dir.path().join(n.to_string());
+        service.set_audit(Audit::to(path.clone()).unwrap());
+        service.guard.limits.changes = 3;
+        let addr = serve(service, routes());
+        let status = |kind, request| status(addr, kind, request, "", "");
+        // They change nothing.
+        for _ in 0..5 {
+            assert_eq!(status(ann, "PUT /conflict"), 409);
+        }
+        assert_eq!(status(ann, "PUT /own"), 200);
+        assert_eq!(status(again, "POST /do"), 200);
+        assert_eq!(status(ann, "PUT /own"), 200);
+        // It does not help to come with another certificate.
+        for kind in [ann, again] {
+            for request in ["PUT /own", "POST /do", "PUT /conflict"] {
+                assert_eq!(status(kind, request), 429, "{kind} {request}");
+            }
+        }
+        let request = "PUT /own HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        let refused = exchange(addr, ann, request).to_lowercase();
+        let (_, wait) = refused.split_once("retry-after: ").unwrap();
+        let (wait, _) = wait.split_once("\r\n").unwrap();
+        assert!((30..=60).contains(&wait.parse::<u32>().unwrap()), "{wait}");
+        assert!(
+            refused.contains(&format!("try again in {wait} s")),
+            "{refused}"
+        );
+
+        // Always with the same certificate.
+        let config = Arc::new(CA.client_config(Some(ann)));
+        let send = |request: &&str| {
+            let mut stream = connect_with(addr, config.clone());
+            let head = format!("{request} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            stream.write_all(head.as_bytes()).unwrap();
+            let mut answer = String::new();
+            let _ = stream.read_to_string(&mut answer);
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{request}: {answer}");
+        };
+        for _ in 0..5 {
+            ["PUT /signal", "POST /stop", "GET /see"]
+                .iter()
+                .for_each(&send);
+        }
+        if n == 0 {
+            assert_eq!(status("operator:bob", "PUT /own"), 200);
+        }
+        // Beyond the limit, stops share a line like signals: the fifth is in one that comes
+        // later, with its number.
+        let lines = lines(&path, 3 + 4 + 1 + usize::from(n == 0));
+        let of = |path: &str| lines.iter().filter(|line| line["path"] == path).count();
+        assert_eq!((of("/stop"), of("/signal")), (4, 1));
+    }
 }
 
 /// Not even the same connection is lost, and the record says what somebody has tried.
@@ -2189,8 +2274,13 @@ fn a_request_that_nobody_has_identified_is_refused() {
         limits: Limits::default(),
         audit: Audit::default(),
         door: None,
+        changes: Changes::default(),
     };
-    let needed = (Arc::new(guard), Permission::ReadMetrics);
+    let purpose = Purpose {
+        needed: Permission::ReadMetrics,
+        ends_tests: false,
+    };
+    let needed = (Arc::new(guard), purpose);
     let router = Router::new()
         .route("/metrics", get(|| async { "ok" }))
         .route_layer(from_fn_with_state(needed, require));

@@ -1994,6 +1994,8 @@ fn limits_of_records() -> Vec<Place> {
         60 => "minute".into(),
         seconds => format!("{seconds} seconds"),
     };
+    assert_eq!(Service::CHANGES_PERIOD, Audit::PAUSE);
+    let most = Service::MAX_CHANGES;
     let at_most_one = format!("at most one line per {pause}");
     let different = format!("{} different ones", Audit::DIFFERENT);
     let (changes, signals) = (TestInfo::KEPT_CHANGES, TestInfo::KEPT_SIGNALS);
@@ -2006,6 +2008,21 @@ fn limits_of_records() -> Vec<Place> {
                 "Only refusals and signals can come in any number.",
             ),
             vec![at_most_one.clone(), different.clone()],
+        ),
+        (
+            architecture,
+            paragraph(architecture, "Nothing else is left out or put together"),
+            vec![format!("{most} changes within a {pause}")],
+        ),
+        (
+            architecture,
+            row(architecture, "| Changes of one person |"),
+            vec![format!("| {most} within a {pause}")],
+        ),
+        (
+            "man/netanvil-cli-test.1.scd",
+            paragraph("man/netanvil-cli-test.1.scd", "A request that is refused"),
+            vec![format!("more than {most} of one client within a {pause}")],
         ),
         (
             architecture,
@@ -2030,7 +2047,12 @@ fn limits_of_records() -> Vec<Place> {
         (
             daemon,
             section(daemon, "# AUDIT LOG"),
-            vec![at_most_one, different, changes],
+            vec![
+                at_most_one,
+                different,
+                changes,
+                format!("{most} changes within a {pause}"),
+            ],
         ),
         (
             certs,

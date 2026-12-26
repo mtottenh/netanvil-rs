@@ -425,6 +425,7 @@ mod ",
             "netanvil_login::entrance",
             // Clients, and the audit log.
             "netanvil_serve::audit",
+            "netanvil_serve::guard",
             "netanvil_serve::server",
         ];
         assert_eq!(hidden, expected, "add others here, or to ABOUT_A_TEST");

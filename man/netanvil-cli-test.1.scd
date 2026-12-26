@@ -335,7 +335,7 @@ A request that is refused is answered with _{"ok": false, "error": "..."}_. The 
 is 400 if the body is wrong, 403 if the certificate is not for this, and 409 if the test
 has not started yet or sends no more requests. It is 413 if the body is larger than 64
 KiB, or than 64 MiB with new targets, and 429 if there are more changes than the test
-can take.
+can take, or more than 600 of one client within a minute. *POST /stop* always works.
 
 # SIGNALS
 

@@ -35,8 +35,9 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use tokio::sync::{Mutex as Turns, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
+use crate::access::Person;
 use crate::guard::Peer;
-use crate::{Name, Refused, Service};
+use crate::{Refused, Service};
 
 /// Largest accepted body where one can be large. A test can contain a plugin.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -55,7 +56,7 @@ const LARGE: u64 = 256 * 1024;
 #[derive(Clone)]
 pub(crate) struct Places {
     all: Arc<Semaphore>,
-    of_clients: Arc<Mutex<HashMap<Name, Weak<Semaphore>>>>,
+    of_clients: Arc<Mutex<HashMap<Person, Weak<Semaphore>>>>,
     turn: Arc<Turns<()>>,
 }
 
@@ -76,7 +77,7 @@ impl Places {
     }
 
     /// Wait for a place. Everybody who waits gets one in turn, whatever others do.
-    async fn wait(&self, client: &Name) -> Place {
+    async fn wait(&self, client: &Person) -> Place {
         let own = {
             let mut clients = self.of_clients.lock().unwrap();
             let known = clients.get(client).and_then(Weak::upgrade);
@@ -98,7 +99,7 @@ impl Places {
     }
 
     /// The same, but not for longer than this.
-    pub async fn wait_for(&self, client: &Name, patience: Duration) -> Result<Place, Refused> {
+    pub async fn wait_for(&self, client: &Person, patience: Duration) -> Result<Place, Refused> {
         let place = tokio::time::timeout(patience, self.wait(client)).await;
         place.map_err(|_| {
             let error = "others are sending or receiving something large: try again later. One \
@@ -388,8 +389,9 @@ impl LargeAnswers {
 
     async fn place(&self) -> Result<Place, Refused> {
         let caller = self.peer.client.caller.as_ref();
-        let name = &caller.map_err(|_| Refused::unknown_client())?.who().name;
-        self.places.wait_for(name, Service::BODY_TIMEOUT).await
+        let caller = caller.map_err(|_| Refused::unknown_client())?;
+        let person = caller.who().person();
+        self.places.wait_for(&person, Service::BODY_TIMEOUT).await
     }
 
     async fn written(
@@ -446,8 +448,8 @@ fn answer(content_type: &'static str, text: Vec<u8>, place: Option<Place>) -> Re
 mod tests {
     use super::*;
 
-    fn name(name: &str) -> Name {
-        name.parse().unwrap()
+    fn name(name: &str) -> Person {
+        Person::Named(name.parse().unwrap())
     }
 
     #[test]

@@ -221,10 +221,35 @@ signal has a line, and all further refusals share one. Refused logins from one n
 always count as the same, as everybody can send one. The lines that still wait for the end
 of a minute are written when the daemon is stopped, and are lost if it is killed.
 
+Every other change has a line of its own, so one person can make 600 changes within a
+minute. The next one is answered with 429, and _Retry-After_ says in how many seconds there
+is room again. Signals have no such limit. A test can always be ended: only if somebody does
+so more than 600 times within a minute, repetitions share their lines, as with signals.
+
 The file grows with each change and with each login. A user can log in as often as he or
 she wants, because many jobs can share one entry in the list. The file can be moved away at
-any time: the daemon then begins a new one. In addition, *GET /tests/{id}* says who has
-submitted and stopped a test, and shows the first 100 changes, at most 20 of them signals.
+any time, without a signal to the daemon: it then begins a new one, which only its user can
+read. For example, with this configuration logrotate(8) keeps the last 90 days, if the
+daemon runs as _netanvil_:
+
+```
+/var/lib/netanvil/results/audit.jsonl {
+	daily
+	rotate 90
+	missingok
+	notifempty
+	nocreate
+	compress
+	delaycompress
+	su netanvil netanvil
+}
+```
+
+With _copytruncate_, lines that are written between the copy and the end of the old file
+are lost.
+
+In addition, *GET /tests/{id}* says who has submitted and stopped a test, and shows the
+first 100 changes, at most 20 of them signals.
 
 # METRICS OPTIONS
 
@@ -328,7 +353,8 @@ MiB and 2,000,000 values if it is a test, which can also have at most 500,000 ta
 program should submit its test again later if the status is 429, as only 1,000 tests of
 the same person can wait, which take up to 128 MiB of memory together, or 503, as only
 some large ones are received at a time. A signal or another change is answered with 429
-if there are more than the test can take. A test without a _Content-Length_ counts as a
+if there are more than the test can take, and so are more than 600 changes of one person
+within a minute, see *AUDIT LOG*. A test without a _Content-Length_ counts as a
 large one, however small it is. Whoever does not read a long answer, such as that of
 *GET /tests*, gets the next one only after it, or 503 after 60 seconds.
 

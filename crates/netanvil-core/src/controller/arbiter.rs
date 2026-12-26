@@ -75,7 +75,14 @@ struct Backoff {
     waiting_since: Vec<Instant>,
     /// When that ends, if it does not depend on the latency any more.
     waiting_until: Vec<Option<Instant>>,
-    /// Highest momentary severity of each constraint while it waited.
+    /// Highest momentary severity of each constraint while it waited. Smoothing can
+    /// still rise when the trouble is already getting less.
+    ///
+    /// This is kept when the violation ends. So the first cut for a later, less severe
+    /// one may wait for a feedback delay, as if the old one was still going on. To
+    /// forget it at the end costs more: a target that hangs for some seconds again and
+    /// again then gets a cut each time, although waiting would be enough, and it takes
+    /// minutes to reach the old rate.
     peak: Vec<f64>,
     /// How bad it was at the cut, by the worst metric. One event shows in several
     /// of them, and not in all at the same time. After a command, that is not

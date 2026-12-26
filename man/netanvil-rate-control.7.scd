@@ -256,7 +256,11 @@ A limit given as _threshold_from_baseline_ needs a warmup and a latency metric.
 If the warmup yields too few samples, the rate is held until there are enough.
 Only latencies measured at the warmup rate count.
 
-Error rate, timeouts and dropped requests are fractions of a number of requests.
+Error rate, timeouts and dropped requests are fractions of a number of requests. For
+timeouts, that is the number of those that did not fail inside the client. Requests
+that gave up waiting for a connection are errors, but say nothing about how often the
+target answers. If every request fails inside the client, nothing is known about
+timeouts, and the rate is held.
 At a low rate, one failed request is a large fraction of a window but proves
 little. The controller therefore combines recent windows until the requests show
 that the limit is, or is not, exceeded, and holds the rate until then. An outage

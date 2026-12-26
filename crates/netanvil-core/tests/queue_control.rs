@@ -534,6 +534,24 @@ fn some_unanswered(requests: u64, unanswered: u64, ms: f64, dt: f64) -> MetricsS
 
 /// The error of a window counts once, for as long as the window. While it is not
 /// known whether the failures go on, nothing changes.
+/// With few connections, most requests give up waiting for one if the rate is too high.
+/// The fewer get to the target, the smaller is the part of all that time out there.
+#[test]
+fn requests_that_give_up_waiting_do_not_hide_the_timeouts_of_the_others() {
+    let mut queue = RequestQueue::pool(1);
+    queue.connections = 300;
+    queue.timeout_s = 1.0;
+    // Twice as many as the limit allows.
+    queue.lost = Box::new(|t| if t > 300.0 { 0.02 } else { 0.0 });
+    let timeouts = threshold("timeout", json!("TimeoutFraction"), 0.01, json!({}));
+    let config = adaptive(10.0, 10_000.0, 100.0, json!([timeouts]), json!({}));
+    let mut sim = Loop::with_timeout(config, 3.0, 900.0, 1.0);
+    let result = run(&mut sim, &mut queue, 900.0);
+    let highest = peak(after(&result, 600.0));
+    // It answers 1000.
+    assert!(highest < 1500.0, "{highest}");
+}
+
 #[test]
 fn the_rate_is_held_after_requests_without_an_answer() {
     // So low that nothing else limits the changes.

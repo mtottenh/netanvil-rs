@@ -35,8 +35,66 @@ pub struct Client {
     pub counts: Counts,
     pub histograms: LatencyHistograms,
     pub in_flight: usize,
+    /// Requests that have one of the connections.
+    connected: usize,
+    /// Requests that wait for a connection.
+    queued: VecDeque<u64>,
+    replies: Replies,
     last_arrival: Time,
     next_arrival: Option<Time>,
+}
+
+/// What a client knows about replies, roughly as `netanvil-net` does. It needs that
+/// if requests have to wait for a connection.
+#[derive(Default)]
+struct Replies {
+    /// One request at a time is timed: how long it took, and when it ended.
+    probes: VecDeque<(Time, Time)>,
+    probe: Option<u64>,
+    /// The slowest reply in this timeout, by its number, and in the one before.
+    slowest: (Time, [Time; 2]),
+    /// Whether a request got none since one with nearly all of its time was sent.
+    missed: bool,
+}
+
+impl Replies {
+    fn answered(&mut self, id: u64, took: Time, now: Time, timeout: Time) {
+        if self.probe == Some(id) {
+            self.probe = None;
+            self.probes.push_front((took, now));
+            self.probes.truncate(15);
+        }
+        self.start_period(now, timeout);
+        self.slowest.1[0] = self.slowest.1[0].max(took);
+    }
+
+    fn start_period(&mut self, now: Time, timeout: Time) {
+        let period = now / timeout;
+        let [this, last] = self.slowest.1;
+        match period - self.slowest.0 {
+            0 => {}
+            1 => self.slowest.1 = [0, this.max(last / 2)],
+            _ => self.slowest.1 = [0, 0],
+        }
+        self.slowest.0 = period;
+    }
+
+    /// How much of the timeout a request has to have left to be sent.
+    fn time_to_reply(&self, now: Time, timeout: Time) -> Time {
+        let recent = self
+            .probes
+            .iter()
+            .filter(|p| now - p.1 < 10 * SECOND as Time);
+        let mut times: Vec<_> = recent.map(|p| p.0.min(timeout)).collect();
+        times.sort_unstable();
+        match times.len() {
+            0..3 => 0,
+            n => {
+                let usual = times[(n - 1) / 2];
+                usual + (usual / 4).min((timeout - usual) / 2)
+            }
+        }
+    }
 }
 
 struct Request {
@@ -44,6 +102,10 @@ struct Request {
     client: usize,
     /// Still waited for by the client.
     open: bool,
+    /// Never answered.
+    lost: bool,
+    /// When it was sent, if it got a connection.
+    sent: Option<Time>,
 }
 
 /// Open-loop clients in front of a first-come, first-served queue.
@@ -60,6 +122,9 @@ pub struct RequestQueue {
     pub timeout_s: f64,
     /// Requests that all clients together may have in flight.
     pub limit: usize,
+    /// Connections of each client. A request without one waits for it, and gives up
+    /// if it gets one so late that the reply would be too late.
+    pub connections: usize,
     /// Median in seconds, and spread in terms of the logarithm.
     service: (f64, f64),
     /// Requests arrive at random instead of evenly.
@@ -88,6 +153,7 @@ impl RequestQueue {
             lost: Box::new(|_| 0.0),
             timeout_s: 30.0,
             limit: 4096,
+            connections: usize::MAX,
             service,
             random_arrivals: false,
             noise: Noise(seed),
@@ -160,17 +226,55 @@ impl RequestQueue {
             c.counts.add_outcome(Outcome::NotConnected);
         } else {
             c.in_flight += 1;
-            if !lost {
-                let id = self.first + self.requests.len() as u64;
-                self.waiting.push_back(id);
-            }
+            c.queued.push_back(self.first + self.requests.len() as u64);
             self.requests.push_back(Request {
                 arrival: self.now,
                 client,
                 open: true,
+                lost,
+                sent: None,
             });
-            self.serve();
+            self.send(client);
         }
+    }
+
+    /// Send requests on the connections that are free.
+    fn send(&mut self, client: usize) {
+        let (now, timeout) = (self.now, (self.timeout_s * SECOND) as Time);
+        while self.clients[client].connected < self.connections {
+            let c = &mut self.clients[client];
+            let Some(&oldest) = c.queued.front() else {
+                break;
+            };
+            let waited_long = now - self.request(oldest).arrival > timeout / 8;
+            let c = &mut self.clients[client];
+            // A request with nearly all of its time finds out if replies take longer.
+            let newest = c.replies.missed && waited_long && self.noise.uniform() < 0.25;
+            let id = match newest {
+                true => c.queued.pop_back(),
+                false => c.queued.pop_front(),
+            };
+            let id = id.expect("one is waiting");
+            c.replies.missed &= !newest;
+            let needed = c.replies.time_to_reply(now, timeout);
+            let request = self.request(id);
+            let waited = now - request.arrival;
+            if waited > 0 && waited + needed > timeout {
+                request.open = false;
+                let c = &mut self.clients[client];
+                c.in_flight -= 1;
+                c.counts.add_outcome(Outcome::GaveUp);
+                continue;
+            }
+            request.sent = Some(now);
+            if !request.lost {
+                self.waiting.push_back(id);
+            }
+            let c = &mut self.clients[client];
+            c.connected += 1;
+            c.replies.probe.get_or_insert(id);
+        }
+        self.serve();
     }
 
     fn complete(&mut self) {
@@ -181,11 +285,16 @@ impl RequestQueue {
         if request.open {
             request.open = false;
             let (client, taken) = (request.client, now - request.arrival);
+            let served = now - request.sent.expect("only what was sent is served");
+            let timeout = (self.timeout_s * SECOND) as Time;
             let c = &mut self.clients[client];
             c.in_flight -= 1;
+            c.connected -= 1;
+            c.replies.answered(id, served, now, timeout);
             c.counts.add_outcome(Outcome::Success);
             c.histograms.response_time.saturating_record(taken);
-            c.histograms.service_time.saturating_record(taken);
+            c.histograms.service_time.saturating_record(served);
+            self.send(client);
         }
         self.serve();
     }
@@ -202,17 +311,40 @@ impl RequestQueue {
     }
 
     fn time_out(&mut self) {
-        let request = self.request(self.timeout_from);
+        let (id, now) = (self.timeout_from, self.now);
+        let timeout = (self.timeout_s * SECOND) as Time;
+        let request = self.request(id);
         request.open = false;
-        let client = request.client;
-        self.clients[client].in_flight -= 1;
-        self.clients[client].counts.add_outcome(Outcome::TimedOut);
+        let (client, arrival, sent) = (request.client, request.arrival, request.sent);
+        let c = &mut self.clients[client];
+        c.in_flight -= 1;
+        c.replies.start_period(now, timeout);
+        let [a, b] = c.replies.slowest.1;
+        let outcome = match sent {
+            // The oldest of those that wait.
+            None => {
+                c.queued.pop_front();
+                Outcome::GaveUp
+            }
+            // Its wait may be to blame.
+            Some(sent) if sent > arrival && now - sent < a.max(b) => Outcome::GaveUp,
+            Some(_) => Outcome::TimedOut,
+        };
+        c.counts.add_outcome(outcome);
+        if sent.is_some() {
+            c.connected -= 1;
+            c.replies.missed = true;
+            if c.replies.probe == Some(id) {
+                c.replies.probe = None;
+            }
+        }
+        self.send(client);
     }
 
     /// Forget requests that nobody will ask for.
     fn forget(&mut self) {
         let served = self.serving.iter().map(|Reverse((_, id))| *id).min();
-        let oldest = [served, self.waiting.front().copied()];
+        let oldest = [served, self.waiting.iter().copied().min()];
         let oldest = oldest.into_iter().flatten().min().unwrap_or(u64::MAX);
         while self.first < oldest.min(self.timeout_from) && self.requests.pop_front().is_some() {
             self.first += 1;

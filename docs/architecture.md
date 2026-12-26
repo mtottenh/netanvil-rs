@@ -731,6 +731,12 @@ many recent windows as it takes to be conclusive (`evidence.rs`). At a few
 requests per second a single failure is above any useful limit, and cutting the
 rate for it would make the next one look worse still.
 
+Timeouts are a fraction of the requests that did not fail inside the client, as the
+errors are that count against the server (`Counts::requests_without_client_errors`).
+With few connections, most requests give up waiting for one if the rate is too high.
+As a fraction of all, the timeouts would become fewer the higher the rate is, and
+without a limit on errors it would grow without end.
+
 If too many requests got no answer, the latency is not known, only that it is
 longer than some time, and a setpoint has no error to work with. It takes the
 largest possible one for each window in which such requests ended (automatic gains

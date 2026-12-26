@@ -720,12 +720,10 @@ fn server_signals(load: &Load, metrics: &AggregateMetrics) -> Vec<ServerSignal> 
     let limit_reached =
         ratio(withheld, requests + withheld) > 0.01 || (requests == 0 && load.at_in_flight_limit());
 
-    // Those that failed inside the client may never have got to the server, and a queue
-    // can have any number of them.
     let client_errors = metrics.counts().client_errors;
     let (errors, judged) = (
         metrics.total_errors() - client_errors,
-        requests - client_errors,
+        metrics.counts().requests_without_client_errors(),
     );
     // One of the few that are left says little about the server.
     let are_errors_enough = errors >= 3 || client_errors <= judged;

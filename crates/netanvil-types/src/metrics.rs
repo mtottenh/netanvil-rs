@@ -309,8 +309,11 @@ pub struct MetricsSummary {
     /// exchanges, and those that the client gave up for lack of connections.
     /// Part of `total_errors`.
     pub unanswered_count: u64,
+    /// Requests that failed inside the client, also after waiting for a connection.
+    /// Part of `total_errors`.
+    pub client_errors: u64,
     /// Requests that failed in the client without involving the target. Part of
-    /// `total_errors`.
+    /// `client_errors`.
     pub not_issued_count: u64,
     /// Requests that could not be generated in this window. They are part of
     /// neither `total_requests` nor `error_rate`.
@@ -320,6 +323,13 @@ pub struct MetricsSummary {
     /// Requests outstanding at the end of the window, `None` if unknown.
     /// Tells an idle target from one that has stopped answering.
     pub in_flight: Option<u64>,
+}
+
+impl MetricsSummary {
+    /// See [`Counts::requests_without_client_errors`](crate::Counts::requests_without_client_errors).
+    pub fn requests_without_client_errors(&self) -> u64 {
+        crate::counts::without_client_errors(self.total_requests, self.client_errors)
+    }
 }
 
 fn serialize_duration_ms<S: serde::Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {

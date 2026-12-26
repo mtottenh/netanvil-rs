@@ -24,7 +24,7 @@ address of the target, or fewer with some servers.
 | 1 | What sets the rate? | A new option, `--session-rate`. `--rps` is refused: it always means requests |
 | 2 | Does each session have its own connections? | Yes, by default, as this is what a server sees. The price: an agent has ports for about 25,000 visits at once per address of the target (section 5), and a worker sends a quarter to a half less, with TLS three quarters (section 8). The second design keeps the shared pool. I would build both in stage 2, so the default stays |
 | 3 | May a test last up to 30 s longer, so that sessions can finish? | Yes, and the time is an option ([k6](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/graceful-stop/) does the same). Otherwise long sessions are missing in the figures (section 1) |
-| 4 | How are slow and distant clients made? | By a model of the link in the tool. The kernel does more, but needs root |
+| 4 | How are slow and distant clients made? | By the kernel for each connection where it can (no root), else by a model in the tool: [addendum](client-sessions-links.md) |
 | 5 | Refuse adaptive control? | At first, yes: *simulated*, it drove the server to 1.7 times the right rate (section 2) |
 | 6 | Do users get a closed loop, "N users at once"? | Not at first: while the server stalls, nobody new arrives. I need it only in the tests. The second design offers it, with a warning in every report |
 | 7 | Is Lua fast enough? One worker is on time up to about 8,000 requests per second, 6,000 with own connections and 2,000 with TLS (section 8) | For stage 2, yes. It can get faster, but I cannot promise your 20,000. A fixed visit in Rust reached 20,000, 12,000 and 4,000. The file of stage 4 would run in Rust, too (not measured), so it should come earlier if you need more soon. Requests without sessions keep their speed |
@@ -276,10 +276,10 @@ A script lists kinds of clients, such as `clients = { mobile = { share = 25, rtt
 |---|---|---|---|
 | Delay each request | Rough times | Handshakes, transfer. [Lighthouse](https://github.com/GoogleChrome/lighthouse/blob/main/docs/throttling.md): "isn't highly accurate" | Nothing |
 | **Model of the link in the tool** | Round trips (connection, TLS, requests), slow start, bandwidth per client, a slow reader | Loss. The server's TCP sees a near neighbour | Own connections |
-| `netem`, `htb` in the kernel | All on the wire, also the server's TCP | Clients of a kind share its bandwidth. The added time is not known per request. With eBPF and `fq` there is a delay per connection, but only for what the tool sends | Root |
+| The kernel, for each connection ([addendum](client-sessions-links.md)) | A round trip that the server's TCP sees; with eBPF also a queue and loss | Without eBPF no loss. The added time is not known per request | `fq`; eBPF: capabilities |
 
-I recommend the **model in the tool**: everybody can use it, and the report can show what it adds.
-Its rule, below TLS: a round trip to connect (none with Fast Open) and for each write after a
+I recommend the kernel's delay where the device has `fq`, and else the **model in the tool**. Its
+rule, below TLS: a round trip to connect (none with Fast Open) and for each write after a
 read, one window of data per round trip, and the bandwidth. *Measured* against delayed packets (6
 links of 30 to 600 ms, responses of 1 to 300 KB): 81 of 90 times are within 4 %. The other 9, all
 with 100 KB or more, are 14 to 50 % too short. **The weak point** is the server's TCP: its slow

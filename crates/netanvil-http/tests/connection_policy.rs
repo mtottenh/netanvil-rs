@@ -17,8 +17,8 @@ use http::Response;
 use netanvil_http::{HttpConfig, HttpExecutor};
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ConnectionPolicy, ConnectionUse, CountDistribution, HttpRequestSpec, HttpVersion,
-    RequestExecutor,
+    ConnectionPolicy, ConnectionUse, CountDistribution, ExecutionError, ExecutionResult,
+    HttpRequestSpec, HttpVersion, RequestExecutor,
 };
 
 fn mixed(persistent_ratio: f64, lifetime: Option<CountDistribution>) -> ConnectionPolicy {
@@ -496,6 +496,57 @@ fn requests_that_wait_are_counted_over_all_targets() {
         sleep_ms(50).await;
         assert_eq!(executor.connection_use(), Some(ConnectionUse::default()));
     });
+}
+
+/// Two of three requests on each connection wait for the one that opens it, and that one
+/// waits for the limit.
+#[test]
+fn all_that_need_the_next_http2_connection_wait_for_the_limit() {
+    let server = hyper_server(None, |_| async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Response::new(full("hello"))
+    });
+    let executor = |request_timeout| {
+        HttpExecutor::with_config(HttpConfig {
+            connection_policy: fixed(3),
+            http_version: HttpVersion::Http2c,
+            max_connections: 1,
+            request_timeout,
+            ..Default::default()
+        })
+    };
+    let (spec, context) = (get(server.url("http")), context());
+    let run = |timeout, look: &dyn Fn(ConnectionUse)| {
+        block_on(async {
+            let executor = executor(timeout);
+            let requests = (0..9).map(|_| executor.execute(&spec, &context));
+            let requests: FuturesUnordered<_> = requests.collect();
+            let results = requests.collect::<Vec<_>>();
+            let mut results = std::pin::pin!(results);
+            let early = compio::time::timeout(Duration::from_millis(100), results.as_mut());
+            assert!(early.await.is_err());
+            look(executor.connection_use().unwrap());
+            let results = results.await;
+            assert_eq!(executor.connection_use().unwrap().waiting, 0);
+            results
+        })
+    };
+    let results = run(Duration::from_secs(20), &|now| {
+        assert_eq!((now.open, now.waiting), (1, 6));
+    });
+    results.iter().for_each(assert_ok);
+    let waits = results.iter().map(|r| r.timing.connection_wait);
+    let mut waits: Vec<_> = waits.collect();
+    waits.sort();
+    // The first three did not wait, and the others for one connection or for two.
+    assert_eq!(waits[2], Duration::ZERO);
+    assert!(waits[3] >= Duration::from_millis(150), "{waits:?}");
+    assert!(waits[6] >= Duration::from_millis(350), "{waits:?}");
+
+    // Those that never had one say nothing about the target.
+    let results = run(Duration::from_millis(150), &|_| ());
+    let gave_up = |r: &&ExecutionResult| matches!(r.error, Some(ExecutionError::Client(_)));
+    assert_eq!(results.iter().filter(gave_up).count(), 6, "{results:?}");
 }
 
 /// hyper lets requests wait for a stream, and does not say how many. With a connection for

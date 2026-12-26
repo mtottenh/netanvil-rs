@@ -40,8 +40,23 @@ pub struct RunningTest {
 }
 
 impl RunningTest {
-    /// Refused if nobody listens any more.
+    /// How many commands can wait for the coordinator. It takes them at once, unless its
+    /// machine is overloaded, and each can have 64 KiB.
+    const MOST_WAITING: usize = 100;
+
+    /// The same for targets, which can have 64 MiB.
+    const MOST_WAITING_TARGETS: usize = 4;
+
+    /// Refused if nobody listens any more, or if too many others have not been heard yet.
     pub(crate) fn send(&self, command: WorkerCommand) -> Result<(), Refused> {
+        let most = match command {
+            WorkerCommand::UpdateTargets(_) => Self::MOST_WAITING_TARGETS,
+            _ => Self::MOST_WAITING,
+        };
+        if self.commands.len() >= most {
+            let why = "too many changes wait for the test to take them: try again later";
+            return Err(Refused::new(StatusCode::TOO_MANY_REQUESTS, why));
+        }
         let sent = self.commands.send(command);
         sent.map_err(|_| Refused::conflict("the test has ended"))
     }
@@ -441,6 +456,29 @@ mod tests {
         fn stop(&self) -> Result<(), Refused> {
             unreachable!()
         }
+    }
+
+    /// Nobody takes them here, as on a machine that has too much to do.
+    #[test]
+    fn only_so_many_commands_wait() {
+        let (commands, received) = flume::unbounded();
+        let shown = SharedState::new();
+        let test = RunningTest { shown, commands };
+        let targets = || test.send(WorkerCommand::UpdateTargets(Targets::default()));
+        for _ in 0..RunningTest::MOST_WAITING_TARGETS {
+            targets().unwrap();
+        }
+        assert!(targets().is_err());
+        received.drain().for_each(drop);
+        let send = || test.send(WorkerCommand::UpdateMetadata(Vec::new()));
+        for _ in 0..RunningTest::MOST_WAITING {
+            send().unwrap();
+        }
+        let refused = send().unwrap_err();
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        received.recv().unwrap();
+        send().unwrap();
+        assert_eq!(received.len(), RunningTest::MOST_WAITING);
     }
 
     #[tokio::test]

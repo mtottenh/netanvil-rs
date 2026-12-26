@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::http::StatusCode;
 use netanvil_proto::cluster::{LastUse, TestRef};
@@ -73,10 +73,10 @@ struct QueueInner {
 /// their order, and then all others by their number.
 type Turn = (u64, usize);
 
-/// Whose test is being stored, and how large it is.
+/// Whose test is being stored, and how much memory it takes.
 struct Arriving {
     of: Who,
-    bytes: u64,
+    memory: u64,
 }
 
 /// An ID that no other test gets while this is there.
@@ -99,6 +99,8 @@ struct QueueEntry {
     config: Arc<TestConfig>,
     /// How large it is on the disk. `None` for a test that is not stored.
     bytes: Option<u64>,
+    /// About how much memory it takes. 0 for a test that is not stored.
+    memory: u64,
     number: u64,
 }
 
@@ -235,13 +237,20 @@ fn check_size(test: &JsonSize, targets: usize) -> Result<(), String> {
     })
 }
 
+/// About how much memory a test takes that has this size as JSON.
+fn memory(test: &JsonSize) -> u64 {
+    // For a list of short texts, which takes the most.
+    const OF_A_VALUE: usize = 60;
+    (test.bytes + OF_A_VALUE * test.values()) as u64
+}
+
 /// How a test ended.
 type Outcome = Result<DistributedTestResult, NetAnvilError>;
 
 impl TestQueue {
-    /// How many bytes the waiting tests of one person can have together. One test can
+    /// How much memory the waiting tests of one person can take together. One test can
     /// always wait. The documentation gives this, and is tested with it.
-    pub const MAX_WAITING_BYTES: u64 = 128 * 1024 * 1024;
+    pub const MAX_WAITING_MEMORY: u64 = 128 * 1024 * 1024;
 
     /// How many targets a test can have. An agent looks at each of them before it is ready,
     /// for which there is a limit. With so many, it has several times as long as it needs.
@@ -271,8 +280,10 @@ impl TestQueue {
                     Ok(config) => {
                         tracing::info!(test_id = %info.id, "the test is still queued");
                         let id = info.id.clone();
+                        let size = JsonSize::of(&config).unwrap_or_default();
                         let entry = QueueEntry {
                             config: config.into(),
+                            memory: memory(&size),
                             bytes: Some(store.files().size(&id)),
                             info,
                             number: entry.number,
@@ -340,15 +351,16 @@ impl TestQueue {
         entry.info.plugin_sha256 = plugin_sha256(&entry.config);
         let stored = entry.to_store(None);
         let json = entry_json(&stored)?;
-        let bytes = json.len() as u64;
-        entry.bytes = Some(bytes);
+        entry.bytes = Some(json.len() as u64);
+        entry.memory = memory(&size);
         let files = {
             let mut inner = self.lock();
-            inner.check_room(by.who(), bytes)?;
+            inner.check_room(by.who(), entry.memory)?;
             // While it is written, others must not take the same room.
             let of = by.who().clone();
             let id = reserved.id.clone();
-            inner.arriving.insert(id, Some(Arriving { of, bytes }));
+            let memory = entry.memory;
+            inner.arriving.insert(id, Some(Arriving { of, memory }));
             inner.store.files().clone()
         };
         // First, so that a test which the client knows of is never forgotten.
@@ -394,6 +406,7 @@ impl TestQueue {
             info: TestInfo::queued(id.clone(), summary),
             config: config.into(),
             bytes: None,
+            memory: 0,
             number,
         };
         (entry, Reserved { queue: self, id })
@@ -907,21 +920,26 @@ impl QueueInner {
     /// The configuration of such a test is only kept if it is not larger than this.
     const LARGEST_UNSTORED: u64 = 1024 * 1024;
 
-    /// Whether another test of somebody can wait, which has so many bytes. All that wait
-    /// are in memory.
-    fn check_room(&self, who: &Who, bytes: u64) -> Result<(), EnqueueError> {
+    /// Whether another test of somebody can wait, which takes so much memory. All that wait
+    /// are there.
+    fn check_room(&self, who: &Who, memory: u64) -> Result<(), EnqueueError> {
         // Small ones take some memory, too.
-        const LEAST: u64 = 4 * 1024;
+        const LEAST: u64 = 8 * 1024;
         let is_own = |e: &&QueueEntry| e.info.submitted_by.as_ref().is_some_and(|o| o.is(who));
-        let own = self.pending.iter().filter(is_own).filter_map(|e| e.bytes);
+        let own = self
+            .pending
+            .iter()
+            .filter(is_own)
+            .filter(|e| e.bytes.is_some());
+        let own = own.map(|e| e.memory);
         let arriving = self.arriving.values().flatten();
         let arriving = arriving
             .filter(|test| test.of.is(who))
-            .map(|test| test.bytes);
+            .map(|test| test.memory);
         let (mut tests, mut waiting) = (0, 0);
-        for bytes in own.chain(arriving) {
+        for memory in own.chain(arriving) {
             tests += 1;
-            waiting += bytes.max(LEAST);
+            waiting += memory.max(LEAST);
         }
         if tests >= TestQueue::MAX_WAITING_TESTS {
             return Err(EnqueueError::TooMuch(format!(
@@ -930,17 +948,17 @@ impl QueueInner {
                 TestQueue::MAX_WAITING_TESTS
             )));
         }
-        if waiting == 0 || waiting + bytes.max(LEAST) <= TestQueue::MAX_WAITING_BYTES {
+        if waiting == 0 || waiting + memory.max(LEAST) <= TestQueue::MAX_WAITING_MEMORY {
             return Ok(());
         }
         let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);
         Err(EnqueueError::TooMuch(format!(
-            "your tests that are waiting have {:.1} MiB together, and this one has {:.1} MiB, but \
-             no more than {:.0} MiB can wait: submit it again when others have run, or make its \
-             plugin or body smaller",
+            "your tests that are waiting take {:.1} MiB of memory together, and this one takes \
+             {:.1} MiB, but no more than {:.0} MiB are possible: submit it again when others have \
+             run, or make its plugin, body or lists smaller",
             mib(waiting),
-            mib(bytes),
-            mib(TestQueue::MAX_WAITING_BYTES)
+            mib(memory),
+            mib(TestQueue::MAX_WAITING_MEMORY)
         )))
     }
 
@@ -1004,11 +1022,19 @@ impl QueueInner {
         })
     }
 
+    /// How many commands can wait for the coordinator. It takes them at once, except for a
+    /// second or two when an agent does not answer.
+    const MOST_COMMANDS: usize = 1000;
+
     /// Pass something to the running test.
     fn send(&mut self, id: &TestId, command: LeaderCommand) -> Result<&mut TestInfo, NotSent> {
         let test = self.running_mut(id).ok_or(NotSent::NotRunning)?;
         if test.is_ending.load(Ordering::Relaxed) {
             return Err(NotSent::Ending);
+        }
+        if test.commands.len() >= Self::MOST_COMMANDS {
+            let why = "too many changes wait for the test to take them: try again later";
+            return Err(Refused::new(StatusCode::TOO_MANY_REQUESTS, why).into());
         }
         let sent = test.commands.send(command);
         sent.map_err(|_| NotSent::Ending)?;
@@ -1035,6 +1061,7 @@ impl QueueInner {
                 self.store.set_unwanted(ids);
             }
             let was_ending = running.is_ending.swap(true, Ordering::Relaxed);
+            // Even if others have to wait.
             let _ = running.commands.send(match is_second {
                 true => LeaderCommand::CancelNow,
                 false => LeaderCommand::Cancel,
@@ -1594,6 +1621,7 @@ mod tests {
                 info: test.info,
                 config,
                 bytes: Some(1),
+                memory: 1,
                 number,
             };
             inner.pending.insert(id, (number, 0), entry);
@@ -1671,10 +1699,57 @@ mod tests {
         }
     }
 
+    /// A coordinator that does not listen for a while.
+    #[test]
+    fn only_so_many_changes_wait_but_a_test_can_always_be_cancelled() {
+        let olga = operator("olga");
+        let (queue, id) = with_running(false);
+        let (commands, received) = flume::unbounded();
+        queue.lock().running.as_mut().unwrap().commands = commands;
+        for _ in 0..QueueInner::MOST_COMMANDS {
+            queue.send_hold(&id, 1.0, &olga).unwrap();
+        }
+        let Err(NotSent::Refused(refused)) = queue.send_hold(&id, 1.0, &olga) else {
+            panic!("it was not refused");
+        };
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        received.recv().unwrap();
+        queue.send_hold(&id, 1.0, &olga).unwrap();
+        assert_eq!(queue.cancel(&id, &olga), Ok(CancelResult::Stopping));
+        let last = received.drain().last();
+        assert!(matches!(last, Some(LeaderCommand::Cancel)));
+    }
+
+    /// Small values take more memory than their text.
+    #[test]
+    fn a_waiting_test_counts_with_the_memory_that_it_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
+        let headers = (0..1000).map(|i| (format!("a{i}"), "b".into())).collect();
+        let test = TestConfig {
+            headers,
+            ..config()
+        };
+        let queue = open();
+        let id = queue.enqueue(test, &operator("ann")).unwrap();
+        let of = |queue: &TestQueue| {
+            let mut inner = queue.lock();
+            let test = inner.pending.get_mut(&id).unwrap();
+            (test.bytes.unwrap(), test.memory)
+        };
+        let (bytes, memory) = of(&queue);
+        assert!(bytes < 60_000 && memory > 180_000, "{bytes} {memory}");
+        drop(queue);
+        // Also after a restart, and with the same result.
+        let (_, after) = of(&open());
+        assert!(after.abs_diff(memory) < 1000, "{after} {memory}");
+    }
+
     /// As if the test had this size. Really large ones would make this slow.
     fn resize(queue: &TestQueue, id: &TestId, bytes: u64) {
         let mut inner = queue.lock();
-        inner.pending.get_mut(id).unwrap().bytes = Some(bytes);
+        let test = inner.pending.get_mut(id).unwrap();
+        (test.bytes, test.memory) = (Some(bytes), bytes);
     }
 
     #[test]
@@ -1685,9 +1760,9 @@ mod tests {
         let [ann, bob] = ["ann", "bob"].map(operator);
         let first = queue.enqueue(config(), &ann).unwrap();
         for (bytes, has_room) in [
-            // Each test counts as 4 KiB at least.
-            (TestQueue::MAX_WAITING_BYTES - 4096, true),
-            (TestQueue::MAX_WAITING_BYTES - 4095, false),
+            // Each test counts as 8 KiB at least.
+            (TestQueue::MAX_WAITING_MEMORY - 8192, true),
+            (TestQueue::MAX_WAITING_MEMORY - 8191, false),
             // Others may be larger than all together.
             (u64::MAX / 2, false),
         ] {
@@ -1703,7 +1778,7 @@ mod tests {
                     // Unlike with a wrong test, it is worth to submit it again.
                     assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
                     let why = refused.error;
-                    assert!(why.contains("no more than 128 MiB can wait"), "{why}");
+                    assert!(why.contains("no more than 128 MiB are possible"), "{why}");
                 }
             }
             queue.enqueue(config(), &bob).unwrap();

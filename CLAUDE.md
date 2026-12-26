@@ -27,6 +27,7 @@ cargo run --bin netanvil-cli -- [args] # Run CLI
 - Cross-core communication via `flume` channels, plus a few atomics (drop counters, the request permit).
 - Each I/O worker core runs its own compio runtime with its own io_uring instance.
 - HTTP runs hyper directly on compio sockets (not tokio).
+- Timer, coordinator and workers take the time and every wait from `netanvil-clock` (`now()`, `since()`, `sleep()`, `timeout()`, `blocking::*`), never from `Instant::now()`, `std::thread::sleep`, `compio::time` or a flume timeout. Clippy denies those in the libraries of core, net and the protocol crates; an exception needs `#[allow(clippy::disallowed_methods, reason = "...")]`.
 - The control plane (leader, API and agent servers) uses tokio and axum.
 
 ### System Structure (N:M Timer Thread Model)
@@ -110,6 +111,7 @@ Every advanced feature is a new trait implementation or a decorator:
 
 - Unit tests colocated with implementation
 - Async tests of hot-path code use `#[compio::test]`; those of the leader and the control APIs use tokio
+- Tests of timing do not sleep: they put their thread on a simulated clock (`netanvil_clock::sim`, feature `sim` in dev-dependencies only) and assert exact times and counts. `Sim::start()` for a synchronous loop (timer, coordinator), with what comes from outside scheduled by `Sim::at`/`every`; `sim::run(async { ... })` for tasks of a worker. Only tests that need other threads, real sockets or CPU time use the real clock
 - The examples in README.md, docs/*.md and man/ are tested by `netanvil-cli` (`src/doc_tests.rs`), Markdown links by `tests/doc_links.rs`
 - Manual mock implementations for traits (no mockall needed — traits are simple)
 - Integration tests in `tests/` directory of each crate

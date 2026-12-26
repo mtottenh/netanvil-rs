@@ -82,6 +82,38 @@ compio comes from a fork with linked SQE support for io_uring (see the
 `[patch.crates-io]` section in the workspace `Cargo.toml`), which
 `netanvil-test-server` uses.
 
+### The clock
+
+The threads that send requests (timer, coordinator, I/O workers) ask
+`netanvil-clock` what time it is, and for every wait: the sleeps and timeouts of
+tasks, and the waits of a whole thread for a channel or an instant. In a normal
+build these are the calls of the system, of compio and of flume, and nothing
+more.
+
+Tests build the crate with its feature `sim` and can put a thread on a simulated
+clock (`netanvil_clock::sim::Sim`). That clock stands still while the thread
+computes, and jumps to the next thing that is due when the thread waits. So a
+test of timing takes no time, runs the same way on every machine, and says
+exactly what happens when: 1000 requests a second for one second are 1000
+requests, each handed out between 750 us and 1 ms before it is due. What comes
+from outside in such a test, such as a command or whoever takes requests from a
+channel, is scheduled on the same clock. `Sim::block_on` is an event loop for
+the tasks of a worker that jumps in the same way when no task can run, after
+real I/O that is ready has been delivered.
+
+Only the thread that started a simulation is on its clock, so such a test has
+one thread: one loop of the engine, or the tasks of one worker. What needs
+several threads, the kernel's own time or the time of a CPU keeps the real
+clock, in tests and in the code: the breaks of real-time threads, the wait for
+CPUs that another test still uses, ports that were closed recently, sockets that
+the kernel has yet to give back, the watchdog of plugins.
+
+A single `Instant::now()` in between would compare instants of two clocks. In
+the crates that are on the clock, clippy therefore denies it, and every other
+way to the system's time, in library code (`clippy.toml` of each crate). The
+places above say there why they are exceptions. A simulated thread never spins:
+`Spin` turns itself off, as a clock that stands still never gets there.
+
 ## Thread model
 
 A running test has three kinds of threads:
@@ -1915,6 +1947,7 @@ layer:
 | Async runtime | compio | Thread-per-core, io_uring |
 | Timer thread model | Dedicated thread that hands out requests up to 1 ms early; workers start them by their own clock | Requests are on time although both sleep in between |
 | Hot-path trait bounds | `!Send` (except scheduler) | Matches thread-per-core; `Rc`, not `Arc` |
+| Time | A clock per thread (`netanvil-clock`) that tests can simulate | Tests of timing are exact and take no time; a normal build calls the system directly |
 | Control plane | Synchronous main-thread loop | A tick at most once a second does not need async |
 | Rate controller dispatch | `Box<dyn RateController>` | Runtime-selected; one virtual call per tick costs nothing |
 | Metrics pipeline | Snapshot → Aggregate → Summary | Decouples histogram dependency from rate controller trait |

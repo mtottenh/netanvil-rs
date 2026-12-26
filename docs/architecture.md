@@ -853,6 +853,37 @@ request. The smooth models hide what is hard about queues, so a change of the
 control law has to pass both. `tests/any_valid_config.rs` checks
 random configurations with random metrics.
 
+Assertions only notice what somebody thought of. To see everything that a change of
+a rule does, record the decisions of all controllers in these tests before and after
+it, and compare:
+
+```bash
+# Without the change, and then with it:
+crates/netanvil-core/tests/control_sim/decisions.py record /tmp/before
+crates/netanvil-core/tests/control_sim/decisions.py record /tmp/after
+crates/netanvil-core/tests/control_sim/decisions.py compare /tmp/before /tmp/after
+```
+
+This names the tests in which a decision changed. Of each test, it says what happened
+to how many of its controllers:
+
+- `rate`: they chose other rates. The mean rate and the number of cuts moved so much.
+- `state only`: all rates are the same, but something else that is recorded is not,
+  such as an internal value, the constraint that decided, or a warning.
+- `missing after`: there is no such controller any more, because the test builds fewer,
+  has a new name, is gone, or failed before it built the controller. `only after` is
+  the opposite.
+
+A test that fails while it is recorded is named as well. Its recording may end early,
+and then differs for that reason alone.
+
+A refactoring must not change anything. After a change of a rule, look at each kind of
+scenario in the list: either the change was meant for it, or it is a side effect that
+needs a reason. A rule whose removal moves scenarios but fails no test needs a test.
+Tests build their controllers with `control_sim/recorder.rs`, which writes nothing
+unless the script asks for it. Arguments after the directory go to `cargo test`;
+`--release` saves time if both recordings use it.
+
 External signals can feed into the rate controller via two paths: a pull-based
 HTTP poller (`--response-signal`) or push-based delivery through `PUT /signal`
 on the control API. Both inject named values into `MetricsSummary` for

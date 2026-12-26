@@ -100,7 +100,38 @@ pub fn prepare_on(
     load: PlannedLoad,
 ) -> Result<PreparedTest> {
     config.validate()?;
-    if let Some(source) = &config.external_metrics {
+    // Every test passes here. Without `..`, so that a new option needs somebody who acts
+    // on it: here, or in the part of the program that is named.
+    let TestConfig {
+        // In `assemble_for_protocol`, and what they need in `preflight`.
+        targets: _,
+        protocol: _,
+        plugin: _,
+        timeout: _,
+        // The engine, which has a worker on each core.
+        cores: _,
+        duration: _,
+        scheduler: _,
+        max_in_flight: _,
+        control_interval: _,
+        warmup: _,
+        drain_timeout: _,
+        spin: _,
+        // Its rate controller, and its limits.
+        rate: _,
+        control_trace: _,
+        max_requests: _,
+        max_errors: _,
+        max_refused: _,
+        max_bytes: _,
+        // The collectors of `assemble`.
+        event_log: _,
+        // Whoever polls is given to the engine by the caller.
+        external_metrics,
+        // They are about the result, so whoever shows it compares them.
+        criteria: _,
+    } = &config;
+    if let Some(source) = external_metrics {
         // Not part of the validation, as a leader does the polling itself and
         // can do more.
         source.url_for_node()?;

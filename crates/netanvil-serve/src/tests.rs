@@ -2009,6 +2009,8 @@ impl ResolvesServerCert for Listed {
 struct Busy {
     addr: SocketAddr,
     names: Arc<Mutex<Vec<String>>>,
+    /// Clients that the test has put there.
+    clients: Arc<Mutex<Vec<TcpStream>>>,
     begun: Receiver<()>,
     go_on: Sender<()>,
 }
@@ -2019,14 +2021,19 @@ impl Busy {
         struct Shared {
             listener: Arc<TcpListener>,
             names: Arc<Mutex<Vec<String>>>,
+            clients: Arc<Mutex<Vec<TcpStream>>>,
             begin: Sender<()>,
             wait: Arc<Mutex<Receiver<()>>>,
         }
-        /// How many handshakes have been answered, and how many connections not accepted.
+        /// How many handshakes have been answered, how many connections have not been accepted,
+        /// and how many of the clients have been told something.
         #[utoipa::path(get, path = "/state", responses((status = 200)))]
-        async fn state(State(shared): State<Shared>) -> Json<[usize; 2]> {
+        async fn state(State(shared): State<Shared>) -> Json<[usize; 3]> {
             let handshakes = shared.names.lock().unwrap().len();
-            Json([handshakes, waiting(&shared.listener)])
+            let clients = shared.clients.lock().unwrap();
+            let is_told = |client: &&TcpStream| client.peek(&mut [0]).is_ok_and(|n| n > 0);
+            let told = clients.iter().filter(is_told).count();
+            Json([handshakes, waiting(&shared.listener), told])
         }
         #[utoipa::path(get, path = "/busy", responses((status = 200)))]
         async fn busy(State(shared): State<Shared>) {
@@ -2035,6 +2042,7 @@ impl Busy {
         }
         let tls = Tls::new();
         let names = Arc::<Mutex<Vec<String>>>::default();
+        let clients = Arc::<Mutex<Vec<TcpStream>>>::default();
         let listed = |mut config: ServerConfig| {
             config.cert_resolver = Arc::new(Listed {
                 certificate: config.cert_resolver,
@@ -2056,12 +2064,14 @@ impl Busy {
             .with_state(Shared {
                 listener: service.listener.try_clone().unwrap().into(),
                 names: names.clone(),
+                clients: clients.clone(),
                 begin,
                 wait: Mutex::new(wait).into(),
             });
         Self {
             addr: serve(service, routes),
             names,
+            clients,
             begun,
             go_on,
         }
@@ -2071,6 +2081,27 @@ impl Busy {
     fn keep(&self, stream: &mut Connection) {
         stream.write_all(request("/busy").as_bytes()).unwrap();
         self.begun.recv().unwrap();
+    }
+
+    /// What it says to somebody who has a connection when the others have all come before.
+    fn state_after(&self, open: [Connection; 2], others: impl FnOnce()) -> [usize; 3] {
+        let [mut first, mut second] = open;
+        self.keep(&mut first);
+        others();
+        second.write_all(request("/state").as_bytes()).unwrap();
+        has_arrived(&second.sock);
+        self.go_on.send(()).unwrap();
+        let answer = ask(&mut second, "").unwrap();
+        serde_json::from_str(answer.rsplit('\n').next().unwrap()).unwrap()
+    }
+
+    /// When it has answered these, all who have come before are accepted.
+    fn open(&self) -> [Connection; 2] {
+        [(); 2].map(|()| {
+            let mut stream = connect(self.addr, Some(OPERATOR));
+            ask(&mut stream, &request("/state")).unwrap();
+            stream
+        })
     }
 }
 
@@ -2099,29 +2130,36 @@ fn many_logins_do_not_hold_up_whoever_has_a_connection() {
 
 fn many_begin(new_client: impl Fn(SocketAddr) -> Connection) {
     let service = Busy::start();
-    let mut others: Vec<_> = (0..100).map(|_| new_client(service.addr)).collect();
-    let mut open = [(); 2].map(|()| connect(service.addr, Some(OPERATOR)));
-    for stream in &mut open {
-        // When it is answered, all before it wait for a handshake.
-        ask(stream, &request("/state")).unwrap();
-    }
-    let [first, second] = &mut open;
-    service.keep(first);
-    let new: Vec<_> = (0..300)
-        .map(|_| TcpStream::connect(service.addr).unwrap())
-        .collect();
-    others.iter_mut().for_each(begin);
-    second.write_all(request("/state").as_bytes()).unwrap();
-    has_arrived(&second.sock);
-    service.go_on.send(()).unwrap();
-    let answer = ask(second, "").unwrap();
-    let state = answer.rsplit('\n').next().unwrap();
-    let [handshakes, waiting]: [usize; 2] = serde_json::from_str(state).unwrap();
+    let addr = service.addr;
+    let mut others: Vec<_> = (0..100).map(|_| new_client(addr)).collect();
+    let mut new = Vec::new();
+    let [handshakes, waiting, _] = service.state_after(service.open(), || {
+        new.extend((0..300).map(|_| TcpStream::connect(addr).unwrap()));
+        others.iter_mut().for_each(begin);
+    });
     // Two are those of the open connections.
-    assert!((2..=3).contains(&handshakes), "{state}");
+    assert!((2..=3).contains(&handshakes), "{handshakes}");
     let accepted = new.len() - waiting;
     // If one was accepted for each step of a handshake, the last one would wait for 300 steps.
-    assert!((50..=100).contains(&accepted), "{state}");
+    assert!((50..=100).contains(&accepted), "{accepted}");
+}
+
+/// Nor does anybody wait for all who have to be told that they need TLS.
+#[test]
+fn many_without_tls_do_not_hold_up_whoever_has_a_connection() {
+    let service = Busy::start();
+    let others = [(); 100].map(|()| TcpStream::connect(service.addr).unwrap());
+    let open = service.open();
+    let clients = service.clients.clone();
+    let [.., told] = service.state_after(open, || {
+        for mut client in others {
+            client.write_all(request("/state").as_bytes()).unwrap();
+            has_arrived(&client);
+            client.set_nonblocking(true).unwrap();
+            clients.lock().unwrap().push(client);
+        }
+    });
+    assert!(told <= 1, "{told}");
 }
 
 /// Most of the new clients have come before it, and each of them from its own address.

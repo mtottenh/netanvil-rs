@@ -132,7 +132,7 @@ leader, which writes down what they change.
 Only leaders and whoever reads the metrics have to reach this port. A firewall that lets
 nobody else through protects running tests: strangers cannot do anything here, but each of
 their connections takes time of the thread that also answers the leader. A test goes on
-while they open thousands per second. With many more of them, a leader that has lost its
+while they open up to about 10,000 per second. With more of them, a leader that has lost its
 connection may not get through in time, and then the agent stops the test.
 
 The agent reads its files again every 10 seconds, also during a test, so a new

@@ -1633,13 +1633,18 @@ their clients try again after a second, which is as long as a leader waits for t
 of an agent. The service accepts 64 connections, then the others go on, so the last one in
 the queue waits for 16 steps of handshakes at most. Nobody goes before others in that queue,
 so if new connections come faster than the service can accept them, a leader that has lost
-its connection gets in as rarely as everybody else.
+its connection gets in as rarely as everybody else. On the machine on which this was
+measured, that was not the case with 10,000 new connections per second, but with 20,000.
 
 An unproven connection costs about 5 KB. With an unfinished TLS handshake it costs up to
 70 KB, so all of them together add up to about 280 MB. Nothing is kept of a request
 without TLS: the client is told at once that it needs it.
+
 Whoever can send that much can also occupy the CPU or the network of the machine, so
-a service that strangers can reach needs a firewall.
+a service that strangers can reach needs a firewall. That of an agent should let nobody
+through but its leaders and whatever reads its metrics, and that of a leader daemon only the
+networks of its users. A limit for the new connections of each address helps against a
+single sender, but not against many.
 
 ### Limits for large tests
 

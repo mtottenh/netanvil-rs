@@ -16,7 +16,10 @@ use rcgen::{
     CrlDistributionPoint, CrlIssuingDistributionPoint, CrlScope, DnType, ExtendedKeyUsagePurpose,
     IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose, RevokedCertParams, SanType,
 };
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
+use rustls::{ClientConfig, ServerConfig};
 use tracing::Level;
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -508,21 +511,17 @@ fn more_certificates_do_not_hide_what_is_revoked() {
         params.not_after = rcgen::date_time_ymd(year, 1, 1);
         CertificateDer::from(params.signed_by(&key, &root.0, &root.1).unwrap())
     };
-    let own = cluster.machine.own(Kind::Leader);
-    let ended: Vec<_> = (2001..2005).map(with_same_key).collect();
-    let good: Vec<_> = (3000..3020).map(with_same_key).collect();
+    let own = || cluster.machine.own(Kind::Leader);
+    let years = [2001, 2002, 3000, 3001, 3002];
+    let [ended, ended_too, good, good_too, another] = years.map(with_same_key);
     let foreign = CertificateDer::from(ca_below(&root, "foreign", |_| {}).0);
-    let between_too = between.der().clone();
+    let between_too = || between.der().clone();
     let agent = cluster.agent();
     let shown = [
-        [
-            vec![own.clone(), foreign.clone()],
-            ended.clone(),
-            vec![between_too.clone()],
-        ]
-        .concat(),
-        [vec![own.clone(), between_too], ended, vec![foreign]].concat(),
-        [vec![own], good].concat(),
+        [own(), foreign.clone(), ended.clone(), between_too()],
+        [own(), between_too(), ended.clone(), foreign],
+        [own(), ended, ended_too, between_too()],
+        [own(), good, good_too, another],
     ];
     for shown in &shown {
         assert_eq!(agent.check(shown), Ok(()));
@@ -536,10 +535,12 @@ fn more_certificates_do_not_hide_what_is_revoked() {
     }
 }
 
-/// Each way from a certificate to the CA that everybody trusts costs time, and nobody
-/// needs many.
+const TOO_MANY: &str = "4 other certificates come with it, and no more than 3 are accepted";
+
+/// If a CA between gets another life under the same name, a certificate can come with the older
+/// ones as well for a while, whatever has become of them.
 #[test]
-fn whoever_shows_too_many_ways_is_refused() {
+fn there_can_be_several_ways_to_the_trusted_ca() {
     let cluster = Cluster::new();
     let (root, root_key) = cluster.machine.stolen();
     let (between, key) = cluster.with_ca_between();
@@ -551,13 +552,77 @@ fn whoever_shows_too_many_ways_is_refused() {
     };
     fs::write(cluster.crl(), list(&root, &root_key, (9, now()), Some(3))).unwrap();
     let agent = cluster.agent();
-    let refused = Some("your certificate has been revoked");
-    for (revoked, expected) in [(0, None), (7, None), (8, refused)] {
+    for (revoked, is_accepted) in [(0, true), (2, true), (3, false)] {
         let own = [cluster.machine.own(Kind::Leader)];
         let revoked = (3000..3000 + revoked).map(|year| another(3, year));
         let good = [another(4, 3000)];
         let shown: Vec<_> = own.into_iter().chain(revoked).chain(good).collect();
-        assert_eq!(agent.check(&shown).err().as_deref(), expected);
+        match agent.check(&shown) {
+            Ok(()) => assert!(is_accepted),
+            Err(error) => assert!(!is_accepted && error.contains(TOO_MANY), "{error}"),
+        }
+    }
+}
+
+/// Each side has to deal with what the other one shows before that has proven anything.
+#[test]
+fn a_certificate_brings_along_a_few_others_at_most() {
+    let cluster = Cluster::new();
+    let (between, _) = cluster.with_ca_between();
+    let (leader, agent) = (cluster.leader(), cluster.agent());
+    for (number, is_accepted) in [(3, true), (4, false)] {
+        let others = vec![between.der().clone(); number];
+        let shows = |kind| {
+            let key = cluster.machine.dir.key(kind);
+            let key = PrivateKeyDer::from_pem_file(key).unwrap();
+            let shown = [&[cluster.machine.own(kind)], &others[..]].concat();
+            let provider = leader.config().crypto_provider().clone();
+            let shown = CertifiedKey::from_der(shown, key, &provider).unwrap();
+            Arc::new(SingleCertAndKey::from(shown))
+        };
+        let mut client = ClientConfig::clone(&leader.config());
+        client.client_auth_cert_resolver = shows(Kind::Leader);
+        let mut server = ServerConfig::clone(&agent.config());
+        server.cert_resolver = shows(Kind::Agent);
+        for (client, server, who_refuses) in [
+            (client.into(), agent.config(), "server: "),
+            (leader.config(), server.into(), "client: "),
+        ] {
+            match connect(&client, &server, "localhost") {
+                Ok(_) => assert!(is_accepted, "{who_refuses}"),
+                Err(error) => {
+                    assert!(!is_accepted && error.starts_with(who_refuses), "{error}");
+                    assert!(error.contains(TOO_MANY), "{error}");
+                }
+            }
+        }
+    }
+}
+
+/// Everybody else would refuse it.
+#[test]
+fn nobody_starts_with_a_certificate_that_brings_too_many_along() {
+    let cluster = Cluster::new();
+    let (between, key) = cluster.with_ca_between();
+    let start = |kind| {
+        let files = cluster.machine.dir.files(kind);
+        match kind {
+            Kind::Agent => files.server(kind, cluster.clock()).map(drop),
+            _ => files.client(kind, Kind::Agent, cluster.clock()).map(drop),
+        }
+    };
+    for (number, works) in [(3, true), (4, false)] {
+        cluster.replace_certificates(&between, &key, &between.pem().repeat(number));
+        for kind in [Kind::Agent, Kind::Leader] {
+            let Err(error) = start(kind) else {
+                assert!(works);
+                continue;
+            };
+            let error = error.to_string();
+            let path = cluster.machine.dir.certificate(kind);
+            assert!(!works && error.contains(path.to_str().unwrap()), "{error}");
+            assert!(error.contains(TOO_MANY), "{error}");
+        }
     }
 }
 

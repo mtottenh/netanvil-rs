@@ -121,6 +121,16 @@ pub const DEFAULT_LIMIT: Duration = Duration::from_secs(3600);
 /// instead of waiting for it, which would never end.
 pub const DEFAULT_TURNS: u32 = 1_000_000;
 
+/// How long a simulation waits for the world outside (I/O, another thread)
+/// while nothing else happens, by the real clock, unless the test says
+/// otherwise. A test that waits for what never comes fails then instead of
+/// keeping its thread forever.
+pub const DEFAULT_PATIENCE: Duration = Duration::from_secs(60);
+
+/// For how long at a time the thread waits for the world outside. After that it
+/// looks at what another thread may have woken.
+const OUTSIDE_WAIT: Duration = Duration::from_millis(20);
+
 /// Turns to take before the simulation looks for what it may not have seen:
 /// finished I/O, and tasks that were woken without it knowing.
 const TURNS_PER_LOOK: u32 = 64;
@@ -183,6 +193,10 @@ struct State {
     root_deadline: Cell<Option<Instant>>,
     /// What an event has panicked with in the turn of an actor.
     failed: RefCell<Option<Box<dyn Any + Send>>>,
+    /// How long the thread may wait for the world outside, by the real clock.
+    patience: Cell<Duration>,
+    /// Since when, by the real clock, nothing has happened but that.
+    waits_since: Cell<Option<Instant>>,
     /// Turns since the clock has moved, their limit, and who had the last one.
     turns: Cell<u32>,
     most_turns: Cell<u32>,
@@ -217,9 +231,9 @@ struct Actor {
 /// An event loop that was never seen with nothing to run.
 const NEVER: u64 = u64::MAX;
 
-/// What the turn of an actor is left with when an event has panicked in it.
-const EVENT_FAILED: &str =
-    "an event of the simulation has panicked while this thread was computing";
+/// What the turn of an actor is left with when the test has failed in it: an
+/// event has panicked, or the clock is at its limit.
+const TEST_FAILED: &str = "the test has failed while this thread of its simulation was computing";
 
 enum Kind {
     /// A loop that owns its thread: one future, and no event loop. Gone while
@@ -270,11 +284,15 @@ enum Check<R> {
     Idle,
 }
 
+/// The simulation of this thread. None also while the thread ends with a
+/// simulation that was never dropped: what the thread still owns gets the real
+/// clock then.
 fn current() -> Option<Rc<State>> {
     if !ACTIVE.get() {
         return None;
     }
-    CURRENT.with_borrow(Clone::clone)
+    let current = CURRENT.try_with(|state| state.borrow().clone());
+    current.ok().flatten()
 }
 
 fn expect_current() -> Rc<State> {
@@ -447,24 +465,22 @@ impl State {
             Some(deadline) => until.min(deadline),
             None => until,
         };
-        if !with_events {
-            return self.set(end);
-        }
         // What happens is nobody's turn. If it waits, this actor gets no other
         // turn meanwhile: it computes.
         let _root = AtRoot::new(self);
-        let events = catch_unwind(AssertUnwindSafe(|| {
-            while alone() && self.step(Some(end)) {}
+        let passed = catch_unwind(AssertUnwindSafe(|| {
+            while with_events && alone() && self.step(Some(end)) {}
             if alone() {
                 self.set(end);
             }
         }));
-        if let Err(panic) = events {
-            // The failure is that of the test, not of the actor. The turn is
-            // left by unwinding, and the thread of the simulation goes on with
-            // the panic of the event.
+        if let Err(panic) = passed {
+            // An event has failed, or the clock is at its limit. That is the
+            // failure of the test, not of the actor: the turn is left by
+            // unwinding, and the thread of the simulation goes on with the
+            // panic.
             *self.failed.borrow_mut() = Some(panic);
-            resume_unwind(Box::new(EVENT_FAILED));
+            resume_unwind(Box::new(TEST_FAILED));
         }
     }
 
@@ -660,7 +676,14 @@ impl State {
                 (ran, more, ended)
             }
         };
-        self.raise_failure();
+        if self.failed.borrow().is_some() {
+            if ended.is_some() {
+                // The failure of the test has ended it. Nobody is told that it
+                // has failed.
+                self.end_actor(actor, GONE);
+            }
+            self.raise_failure();
+        }
         if ran {
             *self.last_name.borrow_mut() = Some(actor.name.clone());
             self.something_ran();
@@ -792,23 +815,32 @@ impl State {
     /// thread) can go on from here.
     fn wait_for_outside(&self) {
         let runtimes = self.io_runtimes();
+        if runtimes.is_empty() {
+            let event_loops = self.actors.borrow().iter().any(|a| a.event_loop().is_some());
+            // The only thing that an event loop can still be waiting for.
+            let hint = match event_loops {
+                true => {
+                    ". A thread that was started on a simulated clock gets no I/O done: only \
+                     the event loop of `Sim::block_on` does"
+                }
+                false => "",
+            };
+            panic!(
+                "the thread would wait forever: nothing is there to wait for, nothing is \
+                 scheduled, and no task can run{hint}"
+            );
+        }
+        let since = self.waits_since.get().unwrap_or_else(Instant::now);
+        self.waits_since.set(Some(since));
+        let patience = self.patience.get();
+        let left = patience.saturating_sub(since.elapsed());
+        assert!(
+            !left.is_zero(),
+            "nothing has happened for {patience:?} by the real clock: the test waits for I/O or \
+             for another thread, and that does not come (or the test needs `Sim::patience`)"
+        );
         match runtimes.as_slice() {
-            [] => {
-                let event_loops = self.actors.borrow().iter().any(|a| a.event_loop().is_some());
-                // The only thing that an event loop can still be waiting for.
-                let hint = match event_loops {
-                    true => {
-                        ". A thread that was started on a simulated clock gets no I/O done: \
-                         only the event loop of `Sim::block_on` does"
-                    }
-                    false => "",
-                };
-                panic!(
-                    "the thread would wait forever: nothing is there to wait for, nothing is \
-                     scheduled, and no task can run{hint}"
-                )
-            }
-            [only] => only.poll(),
+            [only] => only.poll_with(Some(left.min(OUTSIDE_WAIT))),
             several => {
                 for runtime in several {
                     runtime.poll_with(Some(Duration::from_millis(1)));
@@ -880,6 +912,7 @@ impl State {
             };
             if went || again {
                 self.count_turn();
+                self.waits_since.set(None);
                 looked = false;
                 turns_since_look += 1;
                 continue;
@@ -949,6 +982,8 @@ impl Sim {
             asked: Cell::new(0),
             root_deadline: Cell::new(None),
             failed: RefCell::new(None),
+            patience: Cell::new(DEFAULT_PATIENCE),
+            waits_since: Cell::new(None),
             turns: Cell::new(0),
             most_turns: Cell::new(DEFAULT_TURNS),
             last_name: RefCell::new(None),
@@ -964,6 +999,13 @@ impl Sim {
     /// Let the clock go this far from its start, instead of [`DEFAULT_LIMIT`].
     pub fn limit(self, limit: Duration) -> Self {
         self.state.limit.set(limit);
+        self
+    }
+
+    /// Wait this long by the real clock for the world outside (I/O, another
+    /// thread) while nothing else happens, instead of [`DEFAULT_PATIENCE`].
+    pub fn patience(self, patience: Duration) -> Self {
+        self.state.patience.set(patience);
         self
     }
 
@@ -1133,7 +1175,8 @@ impl Drop for Sim {
             self.state.end_actor(&actor, GONE);
         }
         ACTIVE.set(false);
-        CURRENT.set(None);
+        // It is gone already if the thread ends.
+        let _ = CURRENT.try_with(|current| current.replace(None));
         // Events may own what refers to the simulation.
         let due = std::mem::take(&mut *self.state.due.borrow_mut());
         drop(due);
@@ -1248,7 +1291,8 @@ pub(crate) fn now() -> Option<Instant> {
     if !ACTIVE.get() {
         return FOLLOWED.get().map(|now| now());
     }
-    CURRENT.with_borrow(|state| state.as_ref().map(|state| state.read()))
+    let read = CURRENT.try_with(|state| state.borrow().as_ref().map(|state| state.read()));
+    read.ok().flatten()
 }
 
 /// Whether the event loop that runs the caller is asked for finished I/O: the
@@ -1264,7 +1308,11 @@ pub(crate) fn event_loop_has_io() -> bool {
 /// Whether the caller is a task of an actor, which can wait without keeping
 /// the thread.
 pub(crate) fn in_turn() -> bool {
-    ACTIVE.get() && CURRENT.with_borrow(|state| state.as_ref().is_some_and(|s| s.in_turn()))
+    let in_turn = |state: &RefCell<Option<Rc<State>>>| {
+        let state = state.borrow();
+        state.as_ref().is_some_and(|state| state.in_turn())
+    };
+    ACTIVE.get() && CURRENT.try_with(in_turn).unwrap_or(false)
 }
 
 pub(crate) fn sleep(duration: Duration) -> bool {
@@ -3164,5 +3212,222 @@ mod tests {
             let _ = compio::runtime::submit(readable).await;
         });
         let _ = waits.join();
+    }
+
+    // --- Panics ---
+
+    /// Has looked at the clock when it is dropped.
+    struct LooksAtTheClock(Arc<AtomicBool>);
+
+    impl Drop for LooksAtTheClock {
+        fn drop(&mut self) {
+            let _ = crate::now();
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    thread_local! {
+        static AT_THE_END_OF_THE_THREAD: RefCell<Option<LooksAtTheClock>> =
+            const { RefCell::new(None) };
+    }
+
+    /// What a thread still owns when it ends may look at the clock after the
+    /// simulation is gone, if that was never dropped.
+    #[test]
+    fn the_clock_can_be_asked_while_a_thread_with_a_simulation_ends() {
+        let looked = Arc::new(AtomicBool::new(false));
+        let guard = LooksAtTheClock(looked.clone());
+        let thread = std::thread::spawn(move || {
+            // What is made first is dropped last.
+            AT_THE_END_OF_THE_THREAD.set(Some(guard));
+            std::mem::forget(Sim::start());
+        });
+        thread.join().unwrap();
+        assert!(looked.load(Ordering::Acquire));
+    }
+
+    /// The panic that a test ended with, if it did.
+    fn panic_of(test: impl FnOnce()) -> Option<String> {
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test)).err()?;
+        let message = panic.downcast::<String>().map(|message| *message);
+        Some(message.unwrap_or_else(|panic| panic.downcast::<&str>().unwrap().to_string()))
+    }
+
+    #[test]
+    fn a_loop_that_owns_its_thread_and_panics_ends_like_a_thread() {
+        let sim = Sim::start();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = OnDrop(dropped.clone());
+        let (done, outcome) = flume::unbounded();
+        let fails = thread::spawn_owned(
+            "fails".into(),
+            move || async move {
+                let _guard = guard;
+                owned::sleep_until(crate::now() + SECOND).await;
+                panic!("no more");
+            },
+            move |ended: thread::Outcome<()>| {
+                let panic = ended.unwrap_err();
+                done.send(*panic.downcast::<&str>().unwrap()).unwrap();
+            },
+        )
+        .unwrap();
+        sim.advance(2 * SECOND);
+        assert_eq!(outcome.try_recv(), Ok("no more"));
+        assert!(dropped.load(Ordering::Acquire), "what it owned is gone");
+        assert_eq!(sim.actors(), 0);
+        // How it ended was told. The thread itself has ended in order.
+        fails.join().unwrap();
+    }
+
+    /// An event loop keeps the panic of a task for whoever waits for the task.
+    #[test]
+    fn a_task_that_panics_fails_whoever_waits_for_it_and_nobody_else() {
+        let sim = Sim::start();
+        let log = Shared::default();
+        let worker = log.clone();
+        let goes_on = event_loop("goes on", move || async move {
+            compio::runtime::spawn(async { panic!("nobody waits for this") }).detach();
+            let awaited = compio::runtime::spawn(async { panic!("somebody waits for this") });
+            let panic = awaited.await.unwrap_err();
+            worker.add(*panic.downcast::<&str>().unwrap());
+            sleep(SECOND).await;
+            worker.add("still there");
+        });
+        goes_on.join().unwrap();
+        let expected = [
+            (Duration::ZERO, "somebody waits for this"),
+            (SECOND, "still there"),
+        ];
+        assert_eq!(log.take(), expected);
+        assert_eq!(sim.elapsed(), SECOND);
+    }
+
+    #[test]
+    fn a_panic_of_exited_is_raised_where_the_thread_of_the_simulation_waits() {
+        let sim = Sim::start();
+        let log = Shared::default();
+        let other = log.clone();
+        actor("other", move || async move {
+            owned::sleep_until(crate::now() + 2 * SECOND).await;
+            other.add("other");
+        });
+        let exited = |_: thread::Outcome<()>| panic!("nobody expected it to end");
+        let main = || owned::sleep_until(crate::now() + SECOND);
+        let ends = thread::spawn_owned("ends".into(), main, exited).unwrap();
+        let panic = panic_of(|| sim.advance(3 * SECOND));
+        assert_eq!(panic.as_deref(), Some("nobody expected it to end"));
+        assert_eq!(sim.elapsed(), SECOND);
+        // The thread has ended all the same, and the others go on.
+        ends.join().unwrap();
+        sim.advance(2 * SECOND);
+        assert_eq!(log.take(), [(2 * SECOND, "other")]);
+    }
+
+    #[test]
+    fn a_test_that_panics_ends_the_threads_of_its_simulation() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = OnDrop(dropped.clone());
+        let panic = panic_of(move || {
+            let sim = Sim::start();
+            actor("forever", move || async move {
+                let _guard = guard;
+                loop {
+                    owned::sleep_until(crate::now() + SECOND).await;
+                }
+            });
+            event_loop("another", || sleep(10 * SECOND));
+            sim.advance(5 * SECOND);
+            panic!("the test has found something");
+        });
+        assert_eq!(panic.as_deref(), Some("the test has found something"));
+        assert!(dropped.load(Ordering::Acquire));
+        assert!(!super::is_active(), "the thread has its own clock again");
+    }
+
+    #[test]
+    fn a_panic_in_the_event_loop_of_the_test_ends_its_tasks_and_threads() {
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        struct Named(&'static str, Arc<Mutex<Vec<&'static str>>>);
+        impl Drop for Named {
+            fn drop(&mut self) {
+                self.1.lock().unwrap().push(self.0);
+            }
+        }
+        let (of_task, of_thread) = (dropped.clone(), dropped.clone());
+        let panic = panic_of(move || {
+            super::run(async move {
+                let task = Named("task", of_task);
+                compio::runtime::spawn(async move {
+                    let _task = task;
+                    sleep(10 * SECOND).await;
+                })
+                .detach();
+                let thread = Named("thread", of_thread);
+                actor("forever", move || async move {
+                    let _thread = thread;
+                    loop {
+                        owned::sleep_until(crate::now() + SECOND).await;
+                    }
+                });
+                sleep(SECOND).await;
+                panic!("the test has found something");
+            })
+        });
+        assert_eq!(panic.as_deref(), Some("the test has found something"));
+        assert_eq!(*dropped.lock().unwrap(), ["task", "thread"]);
+        assert!(!super::is_active());
+    }
+
+    /// The limit of the clock is a failure of the test, wherever the clock is
+    /// when it gets there.
+    #[test]
+    fn the_limit_of_the_clock_is_not_the_failure_of_the_thread_that_computes() {
+        let sim = Sim::start().limit(10 * SECOND);
+        let (told, outcome) = flume::unbounded();
+        let exited = move |ended: thread::Outcome<()>| told.send(ended.is_ok()).unwrap();
+        let main = || async { blocking::sleep(60 * SECOND) };
+        let computes = thread::spawn_owned("computes".into(), main, exited).unwrap();
+        // A wait without an end, so that the clock goes as far as the thread
+        // computes.
+        let (_never, nothing) = flume::unbounded::<()>();
+        let panic = panic_of(|| drop(blocking::recv(&nothing)));
+        let panic = panic.expect("the clock is at its limit");
+        assert!(panic.contains("would pass its limit of 10s"), "{panic}");
+        assert!(outcome.try_recv().is_err(), "nobody was told that it has failed");
+        assert!(computes.join().is_err(), "it did not end by itself");
+        assert_eq!(sim.actors(), 0);
+    }
+
+    /// By the real clock: there is nothing to wait for by the simulated one.
+    #[test]
+    fn a_wait_for_the_world_outside_has_an_end() {
+        let sim = Sim::start().patience(50 * MILLI);
+        let (_never, rx) = flume::unbounded::<()>();
+        let real = Instant::now();
+        let panic = panic_of(|| drop(sim.block_on(rx.recv_async())));
+        let panic = panic.expect("nothing comes");
+        assert!(panic.contains("nothing has happened for 50ms by the real clock"), "{panic}");
+        assert!(real.elapsed() >= 50 * MILLI);
+        assert_eq!(sim.elapsed(), Duration::ZERO);
+    }
+
+    #[test]
+    fn what_another_thread_sends_to_a_thread_of_the_simulation_ends_the_wait() {
+        let sim = Sim::start();
+        let (tx, rx) = flume::unbounded();
+        let (answer, answers) = flume::unbounded();
+        actor("receives", move || async move {
+            let received = owned::recv(&rx).await;
+            answer.send(received).unwrap();
+        });
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(30 * MILLI);
+            tx.send(7).unwrap();
+        });
+        let received = sim.block_on(answers.recv_async());
+        assert_eq!(received, Ok(Ok(7)));
+        assert_eq!(sim.elapsed(), Duration::ZERO);
+        sender.join().unwrap();
     }
 }

@@ -15,7 +15,7 @@ use netanvil_certs::{
     Clock, Files, Fingerprint, Id, LeaderCa, LeaderFiles, Lifetime, Login, LoginDir, NewKey,
     Notice, Request, Scope, UserCa, Visitor,
 };
-use netanvil_serve::{ClientTls, Kind, Mark, ServerTls, LOGIN_PROTOCOL};
+use netanvil_serve::{timestamp, ClientTls, Kind, Mark, ServerTls, LOGIN_PROTOCOL};
 use rcgen::{CertificateParams, KeyPair};
 use rustls::client::Resumption;
 use rustls::pki_types::pem::PemObject;
@@ -221,6 +221,8 @@ fn a_leader_whose_certificate_has_ended_is_not_believed() {
     leader.wait(YEAR + DAY);
     let error = refusal(&leader.visitor(), &door);
     assert!(error.contains("was valid until"), "{error}");
+    let here = format!(", and here it is {}. ", timestamp(leader.clock().now()));
+    assert!(error.contains(&here), "{error}");
     // Somebody whose clock is wrong.
     let past = Clock::new(|| now() - DAY);
     let visitor = Visitor::new(LeaderCa::Fingerprint(leader.fingerprint()), past);

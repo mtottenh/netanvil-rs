@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use common::*;
 use netanvil_certs::files::MAX_BYTES;
 use netanvil_certs::{Ca, ClientFiles, Clock, Files, Lifetime, Notice, Scope, ServerFiles};
-use netanvil_serve::{ClientTls, Kind, Refused, RevocationList, Serial, ServerTls};
+use netanvil_serve::{timestamp, ClientTls, Kind, Refused, RevocationList, Serial, ServerTls};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams,
     CrlDistributionPoint, CrlIssuingDistributionPoint, CrlScope, DnType, ExtendedKeyUsagePurpose,
@@ -211,10 +211,10 @@ fn an_open_connection_ends_with_its_certificate() {
     assert_eq!(agent.check(&shown), Ok(()));
     cluster.wait(Duration::from_secs(1));
     let error = agent.check(&shown).unwrap_err().error;
-    assert!(
-        error.starts_with("your certificate was valid until"),
-        "{error}"
-    );
+    let [until, now] = [end, cluster.now()].map(timestamp);
+    // Otherwise both could look the same.
+    let expected = format!("your certificate was valid until {until}, and here it is {now}");
+    assert_eq!(error, expected);
     // Nor can it connect again.
     let error = talk(&leader, &agent).err().unwrap();
     assert!(

@@ -925,9 +925,9 @@ impl Validity {
         };
         Err(format!(
             "{what} is valid from {} until {}, but here it is {}: {advice}",
-            utc(self.from),
-            utc(self.until),
-            utc(now)
+            timestamp(self.from),
+            timestamp(self.until),
+            timestamp(now)
         ))
     }
 }
@@ -1184,7 +1184,7 @@ fn about_dates(
     now: SystemTime,
 ) -> rustls::Error {
     use CertificateError::{ExpiredContext, NotValidYetContext};
-    let date = |time: &UnixTime| utc(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
+    let date = |time: &UnixTime| timestamp(UNIX_EPOCH + Duration::from_secs(time.as_secs()));
     let of_ca = match &error {
         rustls::Error::InvalidCertificate(ExpiredContext { not_after, .. }) => {
             format!("was valid until {}", date(not_after))
@@ -1197,7 +1197,7 @@ fn about_dates(
     match Validity::of(certificate) {
         Ok(own) if (own.from..own.until).contains(&now) => Unclear(format!(
             "a CA between it and the trusted one {of_ca}, and here it is {}",
-            utc(now)
+            timestamp(now)
         ))
         .into(),
         _ => error,

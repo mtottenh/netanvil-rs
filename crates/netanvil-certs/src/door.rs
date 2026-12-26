@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
-use netanvil_serve::{Kind, Mark, LOGIN_PROTOCOL};
+use netanvil_serve::{timestamp, Kind, Mark, LOGIN_PROTOCOL};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::Resumption;
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
@@ -19,7 +19,7 @@ use rustls::{
 use tracing::Level;
 
 use crate::ca::is_same_ca;
-use crate::certificate::{how_to_renew, utc};
+use crate::certificate::how_to_renew;
 use crate::files::{self, Rule};
 use crate::keys::{one, to_pem};
 use crate::live::{
@@ -354,8 +354,8 @@ fn check_life(cas: &[CertificateDer], now: SystemTime) -> Result<(), String> {
         Some(until) if until <= now => Err(format!(
             "the CA by which you would recognise it was valid until {}, and here it is {}. If \
              this clock is right, ask its administrator for the fingerprint of the renewed CA",
-            utc(until),
-            utc(now)
+            timestamp(until),
+            timestamp(now)
         )),
         _ => Ok(()),
     }
@@ -374,7 +374,8 @@ fn newest(ca: CertificateDer<'static>, shown: &[CertificateDer]) -> CertificateD
 
 /// What to tell somebody who wanted to log in.
 fn what_is_wrong(error: &rustls::Error) -> String {
-    let time = |time: &UnixTime| utc(SystemTime::UNIX_EPOCH + Duration::from_secs(time.as_secs()));
+    let time =
+        |time: &UnixTime| timestamp(SystemTime::UNIX_EPOCH + Duration::from_secs(time.as_secs()));
     let error = match error {
         rustls::Error::InvalidCertificate(error) => error,
         // It says so itself, for example if the address is not in the certificate.

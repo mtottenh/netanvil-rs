@@ -8,7 +8,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use netanvil_serve::{ClientTls, Kind, Name, Refused, RevocationList, Serial, ServerTls};
+use netanvil_serve::{
+    timestamp, ClientTls, Kind, Name, Refused, RevocationList, Serial, ServerTls,
+};
 use rustls::client::Resumption;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::NoServerSessionStorage;
@@ -996,7 +998,8 @@ impl ServerTls for ServerFiles {
 
 /// What to tell a client whose certificate was good when it connected.
 fn what_has_changed(error: &rustls::Error) -> String {
-    let time = |time: &UnixTime| utc(SystemTime::UNIX_EPOCH + Duration::from_secs(time.as_secs()));
+    let time =
+        |time: &UnixTime| timestamp(SystemTime::UNIX_EPOCH + Duration::from_secs(time.as_secs()));
     match error {
         rustls::Error::InvalidCertificate(CertificateError::Revoked) => {
             "your certificate has been revoked".into()

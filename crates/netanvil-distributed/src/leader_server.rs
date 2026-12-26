@@ -41,16 +41,19 @@ impl LeaderMetricsState {
         &self.agents
     }
 
-    /// What would keep a test that takes so long from being started now: its certificate
-    /// has to last for each agent, and that of this leader too. Nothing is known about an
-    /// agent that has not answered yet.
-    pub(crate) fn too_short(&self, time: Duration) -> Vec<String> {
+    /// What would keep a test that takes so long from being started now: this leader has to be
+    /// able to use each agent, and the certificate of each has to last, as does its own.
+    /// Nothing is known about an agent before the first look at it.
+    pub(crate) fn obstacles(&self, time: Duration) -> Vec<String> {
         let own = self.tls.lasts(time).err();
         let own = own.map(|why| format!("this leader: {why}"));
         let agents = self.agents.lock().unwrap();
         let of_agents = agents.iter().filter_map(|agent| {
-            let certificate = agent.certificate.as_ref()?;
-            let why = self.tls.server_lasts(&certificate.der, time).err()?;
+            let is_too_short = || {
+                let certificate = agent.certificate.as_ref()?;
+                self.tls.server_lasts(&certificate.der, time).err()
+            };
+            let why = agent.error.clone().or_else(is_too_short)?;
             Some(format!("{}: {why}", agent.addr))
         });
         own.into_iter().chain(of_agents).collect()
@@ -161,6 +164,18 @@ mod tests {
         state.test_ended();
         let last = state.snapshot().unwrap();
         assert_eq!((last.totals.total_requests, last.window), (5000, None));
+    }
+
+    #[test]
+    fn a_test_would_fail_with_an_agent_that_cannot_be_used() {
+        let state = state();
+        let refuses = AgentStatus {
+            error: Some("your certificate has been revoked".into()),
+            ..AgentStatus::unknown("a:1")
+        };
+        *state.agents().lock().unwrap() = vec![refuses, AgentStatus::unknown("b:1")];
+        let obstacles = state.obstacles(Duration::from_secs(60));
+        assert_eq!(obstacles, ["a:1: your certificate has been revoked"]);
     }
 
     /// There has not been a test yet, but the leader looks at its agents all the time.

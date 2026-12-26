@@ -235,7 +235,10 @@ impl HttpNodeClient {
             // For example without permission.
             Err(_) => Err(NodeError::NoAnswer(
                 match serde_json::from_slice::<OtherError>(&body) {
-                    Ok(OtherError { error }) => format!("HTTP status {status}: {error}"),
+                    // It speaks of "your certificate", and people who read that have one, too.
+                    Ok(OtherError { error }) => {
+                        format!("it says to this leader: {error} (HTTP status {status})")
+                    }
                     Err(_) => format!("HTTP status {status}"),
                 },
             )),

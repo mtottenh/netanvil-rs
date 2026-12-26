@@ -266,7 +266,8 @@ The daemon has a REST-style API on *--listen*:
   _targets_, _duration_ and _rate_. Everything that *netanvil-cli-leader*(1) can
   do has a field. Unknown fields are errors, as are options that have no effect on
   the test. See *FIELDS OF A TEST*. The answer has the test, and _warnings_ if it would
-  fail with the certificates of now.
+  fail now, because of an agent that the daemon could not use when it looked last, or of a
+  certificate that ends too early.
 - *GET /tests* -- list all tests. The _status_ is _queued_, _running_,
   _completed_, _failed_ or _cancelled_. _completed_ means that every agent ran
   the test to its end.

@@ -1194,7 +1194,7 @@ fn a_leader_notices_that_somebody_else_uses_its_certificate() {
         let found = loop {
             assert!(Instant::now() < deadline, "the agent does not answer");
             if let [agent] = &metrics.agents().lock().unwrap()[..] {
-                let warnings: Vec<String> = agent.warnings().cloned().collect();
+                let warnings: Vec<_> = agent.warnings().map(String::from).collect();
                 break (warnings, agent.unknown_uses);
             }
             std::thread::sleep(Duration::from_millis(20));

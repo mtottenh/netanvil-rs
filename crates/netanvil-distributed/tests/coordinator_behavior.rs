@@ -2832,7 +2832,7 @@ async fn agents_get_the_lists_of_their_leader() {
         let agents = agents.lock().unwrap();
         let agent = agents.iter().find(|a| a.id.0 == id).unwrap().clone();
         assert_eq!(agent.revocation_lists, cluster.get(id).lists);
-        let warnings: Vec<_> = agent.warnings().cloned().collect();
+        let warnings: Vec<_> = agent.warnings().map(String::from).collect();
         (agent.revocation_lists, warnings)
     };
     let meanwhile = async {

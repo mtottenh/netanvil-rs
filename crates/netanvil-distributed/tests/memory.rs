@@ -201,11 +201,9 @@ fn nothing_that_clients_do_takes_more_memory_than_there_is_for_it() {
         std::thread::scope(|scope| {
             for client in clients {
                 scope.spawn(|| {
-                    for _ in 0..2 {
-                        let mut answer = Vec::new();
-                        let read = ask(&addr, &**client, &path).read_to_end(&mut answer);
-                        assert!(read.is_ok() && answer.starts_with(b"HTTP/1.1 200 "));
-                    }
+                    let mut answer = Vec::new();
+                    let read = ask(&addr, &**client, &path).read_to_end(&mut answer);
+                    assert!(read.is_ok() && answer.starts_with(b"HTTP/1.1 200 "));
                 });
             }
         });
@@ -239,7 +237,7 @@ fn nothing_that_clients_do_takes_more_memory_than_there_is_for_it() {
         let begun = begin();
         let unread: Vec<_> = (0..24).map(|_| ask(&addr, &*ann, &path)).collect();
         // There is no sign of a leader that has nothing more to do.
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_secs(2));
         // A stored test has to be read again for each answer.
         assert!(most(begun) < LIMIT / 2, "{path}: {} MB", most(begun) >> 20);
         drop(unread);

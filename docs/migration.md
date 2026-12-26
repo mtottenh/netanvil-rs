@@ -473,8 +473,8 @@ Apart from the names:
   counts as a large one: one person can only submit one at a time, and may have to wait
   for others.
 - A test can have at most 1,000 `criteria`, 1,000 `tracked_response_headers`, 1,000
-  `response_signal_headers` and 100 `constraints`. The name of a signal and the `id` of
-  a constraint can have up to 256 bytes.
+  `response_signal_headers` and 100 `constraints`. The names of signals and of tracked
+  headers and the `id` of a constraint can have up to 256 bytes.
 - `PUT /signal` answers 400 if the name has more than 256 bytes, and 429 if a test gets
   more than 100 different ones within 9 seconds. `PUT /rate` and other changes are
   answered with 429 if a test cannot take them as fast as they come.

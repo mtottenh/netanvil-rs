@@ -85,8 +85,8 @@ pub use traits::{
 };
 pub use udp_spec::UdpRequestSpec;
 pub use validation::{
-    check_headers, check_not_too_long, check_rps, CONTROL_INTERVALS, MAX_DURATION, MAX_HEADERS,
-    MAX_RPS, MIN_RPS,
+    check_headers, check_not_too_long, check_rps, CONTROL_INTERVALS, MAX_CONSTRAINTS, MAX_CRITERIA,
+    MAX_DURATION, MAX_HEADERS, MAX_RPS, MIN_RPS,
 };
 
 #[cfg(test)]

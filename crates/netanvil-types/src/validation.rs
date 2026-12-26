@@ -329,6 +329,7 @@ impl TestConfig {
             }
         }
         let signals = self.measured_signals().into_iter();
+        let tracked = self.tracked_response_headers.iter();
         for (what, name) in signals
             .chain(self.used_signals())
             .map(|name| ("the name of a signal", name))
@@ -336,6 +337,7 @@ impl TestConfig {
                 self.constraint_ids()
                     .map(|id| ("the id of a constraint", id)),
             )
+            .chain(tracked.map(|name| ("the name of a tracked header", name.as_str())))
         {
             if name.len() > SignalName::MAX_BYTES {
                 return fail(format!(
@@ -926,6 +928,7 @@ mod tests {
                     "response_signal_headers",
                     serde_json::json!([{"header": "x", "signal_name": long(bytes)}]),
                 ),
+                ("tracked_response_headers", serde_json::json!([long(bytes)])),
                 (
                     "constraints",
                     serde_json::json!([constraint(long(bytes), "x".into())]),

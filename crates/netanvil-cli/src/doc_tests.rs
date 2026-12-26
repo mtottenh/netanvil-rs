@@ -44,11 +44,12 @@ use netanvil_proto::cluster::{
 use netanvil_proto::AGENT_START_TIMEOUT;
 use netanvil_serve::{
     Audit, HealthPort, Kind, Name, Permission, Port, Route, Service, MAX_BODY_BYTES,
-    MAX_COMMAND_BYTES, MAX_VALUES,
+    MAX_COMMAND_BYTES, MAX_ERROR_BYTES, MAX_VALUES,
 };
 use netanvil_types::{
     InFlightCap, PluginLimits, PluginType, Protocol, RateChangeLimitsConfig, RateConfig,
-    SubmissionPolicy, TestConfig, CONTROL_INTERVALS, MAX_DURATION, POLICY_TICK, SIGNAL_LIFETIME,
+    SignalName, SubmissionPolicy, TestConfig, CONTROL_INTERVALS, MAX_CONSTRAINTS, MAX_CRITERIA,
+    MAX_DURATION, MAX_HEADERS, MAX_HEADER_VALUE_BYTES, MAX_SIGNALS, POLICY_TICK, SIGNAL_LIFETIME,
 };
 
 use super::{Cli, Commands};
@@ -1810,6 +1811,80 @@ fn limits_of_services() -> Vec<Place> {
     places
 }
 
+/// The table of what is kept longer than a request.
+fn limits_of_what_is_kept() -> Vec<Place> {
+    let architecture = "docs/architecture.md";
+    let thousand = |n: usize| format!("{},{:03}", n / 1000, n % 1000);
+    let name = SignalName::MAX_BYTES;
+    let (signals, seconds) = (MAX_SIGNALS, SIGNAL_LIFETIME.as_secs());
+    let headers = MAX_HEADER_VALUE_BYTES / 1024;
+    let mut places: Vec<Place> = [
+        (
+            "| Error of a test |",
+            vec![format!("| {} KiB.", MAX_ERROR_BYTES / 1024)],
+        ),
+        (
+            "| Tracked headers and headers with signals |",
+            vec![
+                format!("| {} each", thousand(MAX_HEADERS)),
+                format!("up to {name} bytes"),
+            ],
+        ),
+        (
+            "| Values of the tracked headers |",
+            vec![format!("{headers} KiB for all headers together")],
+        ),
+        (
+            "| Criteria |",
+            vec![format!("| {} per test", thousand(MAX_CRITERIA))],
+        ),
+        (
+            "| Constraints |",
+            vec![format!(
+                "| {MAX_CONSTRAINTS} per test, with IDs of up to {name} bytes"
+            )],
+        ),
+        (
+            "| Signals from outside |",
+            vec![
+                format!("up to {name} bytes"),
+                format!("{signals} different ones per test within {seconds} seconds"),
+            ],
+        ),
+        (
+            "| Line of the log |",
+            vec![
+                format!("| {} KiB.", crate::log::LONGEST_LINE / 1024),
+                format!(
+                    "{} lines per minute",
+                    thousand(crate::log::MOST_LINES as usize)
+                ),
+            ],
+        ),
+    ]
+    .map(|(start, limits)| (architecture, row(architecture, start), limits))
+    .into();
+    let rate = "man/netanvil-rate-control.7.scd";
+    places.push((
+        rate,
+        paragraph(rate, "Signals can also be pushed"),
+        vec![
+            format!("for at most {seconds} seconds"),
+            format!("{signals} different ones"),
+        ],
+    ));
+    let overview = "man/netanvil-cli.1.scd";
+    places.push((
+        overview,
+        paragraph(overview, "*RUST_LOG*"),
+        vec![
+            format!("{} KiB", crate::log::LONGEST_LINE / 1024),
+            format!("{} lines", thousand(crate::log::MOST_LINES as usize)),
+        ],
+    ));
+    places
+}
+
 fn limits_of_records() -> Vec<Place> {
     let (architecture, daemon) = (
         "docs/architecture.md",
@@ -2264,6 +2339,7 @@ fn limits_in_the_documentation_are_those_of_the_program() {
     ];
     places.extend(limits_of_services());
     places.extend(limits_of_records());
+    places.extend(limits_of_what_is_kept());
     places.extend(limits_of_certificates());
     for page in [
         "man/netanvil-cli-test.1.scd",

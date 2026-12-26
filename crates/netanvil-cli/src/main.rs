@@ -343,8 +343,7 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(mut failure) => {
             // Tests are checked for this, but the program needs some files to get there.
-            let mut causes = failure.error.chain().filter_map(|e| e.downcast_ref());
-            if causes.any(netanvil_runner::has_no_file_left) {
+            if failure.error.chain().any(netanvil_runner::is_out_of_files) {
                 failure.error = failure.error.context(netanvil_runner::MORE_FILES);
             }
             output::note(format_args!("Error: {:?}\n", failure.error));

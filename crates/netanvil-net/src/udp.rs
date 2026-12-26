@@ -230,6 +230,10 @@ impl UdpSockets {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
+    use compio::io::AsyncRead;
+
     use super::*;
 
     #[compio::test]
@@ -266,6 +270,39 @@ mod tests {
         });
         assert!(second.await.is_err());
         release.await.unwrap();
+    }
+
+    /// The socket is free when this thread looks at the clock again, for the last time. But
+    /// whoever has it only hears in the next turn of the event loop that it has its reply.
+    #[compio::test]
+    async fn a_socket_counts_if_the_reply_that_frees_it_is_noticed_late() {
+        let loss_timeout = Duration::from_millis(50);
+        let sockets = Rc::new(UdpSockets::new(Default::default(), 1, loss_timeout));
+        let target = "127.0.0.1:9".parse().unwrap();
+        // Each time, the choice could be right by accident.
+        for _ in 0..10 {
+            let attempt = Attempt::start();
+            let lease = sockets.acquire(target, &attempt).await.unwrap();
+            let (socket, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut socket = compio::net::UnixStream::from_std(socket).unwrap();
+            let first = compio::runtime::spawn(async move {
+                let reply = socket.read(Vec::with_capacity(1)).await;
+                assert_eq!(reply.0.unwrap(), 1);
+                lease.release();
+            });
+            let attempt = Attempt::start();
+            attempt.wait().set_timeout(Duration::from_secs(60));
+            let mut second = pin!(sockets.acquire(target, &attempt));
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            compio::time::sleep(loss_timeout + Duration::from_millis(5)).await;
+            // The first look is over.
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            server.write_all(b"r").unwrap();
+            std::thread::sleep(loss_timeout);
+            let second = second.await;
+            assert!(second.is_ok(), "{:?}", second.err());
+            first.await.unwrap();
+        }
     }
 
     /// It is free when this thread looks at the clock again, for the last time.

@@ -1,6 +1,7 @@
 //! Limits for connections, in particular of clients that have not proven yet who
 //! they are.
 
+use std::array::from_fn;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
@@ -85,7 +86,7 @@ struct Places {
     random: RandomState,
     /// The unproven connection whose turn it is.
     turn: Option<u64>,
-    /// The kind of the last one whose turn it was.
+    /// Where in [`Standing::TURNS`] the last turn was.
     last: usize,
 }
 
@@ -123,6 +124,9 @@ enum Stage {
 impl Standing {
     /// Two for each stage.
     const KINDS: usize = 6;
+    /// The order of the kinds, see [`whose_turn`]: three times those who have begun, and
+    /// then those who have not.
+    const TURNS: [usize; 14] = [0, 3, 1, 4, 0, 3, 1, 4, 0, 3, 1, 4, 2, 5];
 
     fn kind(&self) -> usize {
         3 * usize::from(!self.is_known) + self.stage as usize
@@ -235,14 +239,14 @@ impl Places {
     /// Now it is the turn of somebody else, if anybody waits for it.
     fn next_turn(&mut self) {
         let all = self.unproven.iter().map(|open| &open.standing);
-        let Some(next) = whose_turn(all, self.last) else {
+        let Some((next, at)) = whose_turn(all, self.last) else {
             self.turn = None;
             return;
         };
         let next = &mut self.unproven[next];
         next.go_on.notify_one();
         self.turn = Some(next.number);
-        self.last = next.standing.kind();
+        self.last = at;
         if next.standing.stage == Stage::New {
             next.standing.stage = Stage::Handshake;
         }
@@ -254,28 +258,38 @@ impl Places {
     }
 }
 
-/// Which of those who wait is next, after somebody of the `last` kind.
+/// Which of those who wait is next, and where in [`Standing::TURNS`] this turn is, after the
+/// `last` one.
 ///
 /// There are six kinds: whose address is known, because somebody has proven from there who
 /// that is, and who comes from another one, and of both those who log in, who are in the
 /// middle of a handshake, and who have not begun. They take turns, so none of them has to
 /// wait for all of another one. A leader that has lost its connection is back after a few
-/// steps like this, and everybody else waits for new clients only once, however many of them
-/// there are.
+/// steps like this, however many others there are.
+///
+/// Whoever has begun has three turns for each one of those who have not. A new client leads
+/// to further steps, and be it only that it hangs up. With as many turns for both, these
+/// would take all that there are for the second kind, and whoever has fallen behind there
+/// would wait until nobody new comes any more. Like this, everybody waits for new clients
+/// only once, unless each of them takes more than three further steps.
 ///
 /// Among those of the same kind, the client is next that has had the fewest turns, and then
 /// who has come last. When there are more than the service can do anything for, it is in
 /// time for some of them like this. In the order in which they have come, all would have
 /// given up before it is their turn.
-fn whose_turn<'a>(all: impl Iterator<Item = &'a Standing>, last: usize) -> Option<usize> {
+fn whose_turn<'a>(all: impl Iterator<Item = &'a Standing>, last: usize) -> Option<(usize, usize)> {
+    let after = |turns: usize| (last + 1 + turns) % Standing::TURNS.len();
+    let turns_before: [usize; Standing::KINDS] = from_fn(|kind| {
+        let mut turns = 0..Standing::TURNS.len();
+        let first = turns.find(|turns| Standing::TURNS[after(*turns)] == kind);
+        first.unwrap_or(Standing::TURNS.len())
+    });
     let waiting = all
         .enumerate()
         .filter_map(|(i, one)| Some((i, one, one.since?)));
-    let next = waiting.min_by_key(|(_, one, since)| {
-        let kinds_before = (one.kind() + Standing::KINDS - 1 - last) % Standing::KINDS;
-        (kinds_before, one.turns, Reverse(*since))
-    });
-    next.map(|(i, ..)| i)
+    let next = waiting
+        .min_by_key(|(_, one, since)| (turns_before[one.kind()], one.turns, Reverse(*since)));
+    next.map(|(i, one, _)| (i, after(turns_before[one.kind()])))
 }
 
 /// Which of these unproven connections makes room for a new one. They are given with their
@@ -874,50 +888,62 @@ mod tests {
         assert!(slots.iter().all(is_open));
     }
 
-    /// Of each case: the kind of the last one, who waits, from the oldest to the newest, and
-    /// who of them is next. `l` logs in, `h` is in a handshake and `n` is new; with a capital
-    /// letter, somebody has proven from the same address who that is. The number is that of
-    /// the turns of that client.
+    /// `L3`: somebody logs in whose client has had three turns. `H` is in the middle of a
+    /// handshake and `N` is new; with a small letter, nobody has proven from the same address
+    /// who that is. `-` does not wait. The later ones are the newer ones.
+    fn waiting(all: &str) -> Vec<Standing> {
+        let standing = |(i, code): (usize, &str)| {
+            let (letter, turns) = code.split_at(1);
+            Standing {
+                is_known: letter == letter.to_uppercase(),
+                stage: match letter.to_lowercase().as_str() {
+                    "l" => Stage::Login,
+                    "h" => Stage::Handshake,
+                    _ => Stage::New,
+                },
+                turns: turns.parse().unwrap_or(0),
+                since: (letter != "-").then_some(i as u64),
+            }
+        };
+        all.split(' ').enumerate().map(standing).collect()
+    }
+
+    /// Of each case: of which kinds somebody waits at any time, and who has a turn.
     #[test]
-    fn known_addresses_and_whoever_has_begun_come_first() {
-        for (last, waiting, expected) in [
-            // Each kind in turn, if somebody of it waits.
-            ('n', "n0 N0 l2 L2 h1 H1 n0", Some(3)),
-            ('L', "n0 N0 l2 L2 h1 H1 n0", Some(5)),
-            ('H', "n0 N0 l2 L2 h1 H1 n0", Some(1)),
-            ('N', "n0 N0 l2 L2 h1 H1 n0", Some(2)),
-            ('l', "n0 N0 l2 L2 h1 H1 n0", Some(4)),
-            ('h', "n0 N0 l2 L2 h1 H1 n0", Some(6)),
-            ('n', "n0 n0 N0 n0 n0", Some(2)),
-            ('n', "n0 n0 h1 n0 n0", Some(2)),
-            ('N', "n0 N0 N0", Some(0)),
-            ('N', "N0", Some(0)),
-            // The client with the fewest turns, and then the newest.
-            ('n', "n3 n1 n2", Some(1)),
-            ('n', "n1 n0 n0 n1", Some(2)),
-            ('n', "N7 N8 N7", Some(2)),
-            // Not everybody waits.
-            ('n', "n1 - -", Some(0)),
-            ('n', "- -", None),
+    fn whoever_has_begun_has_more_turns() {
+        for (kinds, expected) in [
+            ("n1 h1 l1 N1 H1 L1", "LlHhLlHhLlHhNnLlHhLlHhLlHhNn"),
+            ("n1 N1", "NnNnNnNnNnNnNnNnNnNnNnNnNnNn"),
+            ("n1 h1", "hhhnhhhnhhhnhhhnhhhnhhhnhhhn"),
+            ("N1 L1", "LLLNLLLNLLLNLLLNLLLNLLLNLLLN"),
+            ("n1 l1 H1", "lHlHlHnlHlHlHnlHlHlHnlHlHlHn"),
+            ("h1 H1", "HhHhHhHhHhHhHhHhHhHhHhHhHhHh"),
+            ("n1", "nnnnnnnnnnnnnnnnnnnnnnnnnnnn"),
         ] {
-            let kind = |letter| "LHNlhn".find(letter).unwrap();
-            let standing = |(i, code): (usize, &str)| {
-                let turns = code.trim_start_matches(char::is_alphabetic).parse();
-                let letter = code.chars().next().unwrap();
-                Standing {
-                    is_known: letter.is_uppercase(),
-                    stage: match letter.to_ascii_lowercase() {
-                        'l' => Stage::Login,
-                        'h' => Stage::Handshake,
-                        _ => Stage::New,
-                    },
-                    turns: turns.unwrap_or(0),
-                    since: (letter != '-').then_some(i as u64),
-                }
-            };
-            let all: Vec<_> = waiting.split(' ').enumerate().map(standing).collect();
-            let next = whose_turn(all.iter(), kind(last));
-            assert_eq!(next, expected, "{waiting} after {last}");
+            let all = waiting(kinds);
+            let mut last = Standing::TURNS.len() - 1;
+            let turns = expected.chars().map(|_| {
+                let next;
+                (next, last) = whose_turn(all.iter(), last).unwrap();
+                kinds.split(' ').nth(next).unwrap().chars().next().unwrap()
+            });
+            assert_eq!(turns.collect::<String>(), expected, "{kinds}");
+        }
+    }
+
+    /// Of each case: who waits, and who of them is next.
+    #[test]
+    fn the_newest_of_those_with_the_fewest_turns_is_next() {
+        for (all, expected) in [
+            ("n3 n1 n2", Some(1)),
+            ("n1 n0 n0 n1", Some(2)),
+            ("N7 N8 N7", Some(2)),
+            // Not everybody waits.
+            ("n1 - -", Some(0)),
+            ("- -", None),
+        ] {
+            let next = whose_turn(waiting(all).iter(), 0);
+            assert_eq!(next.map(|(i, _)| i), expected, "{all}");
         }
     }
 
@@ -964,6 +990,7 @@ mod tests {
                     for _ in 0..5 {
                         step().await;
                     }
+                    assert!(slot.place.logs_in(), "that does not change any more");
                 };
                 slot.in_turns(work).await
             })

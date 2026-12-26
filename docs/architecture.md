@@ -1587,11 +1587,13 @@ whoever logs in that goes on until the end of the login, but nobody keeps a turn
 method looks at a proof.
 
 Three kinds of connections have a turn one after the other: the new ones, those in the
-middle of a handshake, and at a leader daemon those on which somebody logs in. Each of these
-kinds is there twice, once for the addresses from which somebody has proven before who that
-is, and once for all others. So a leader that has lost its connection is back after a few
-steps, and everybody else waits for new clients only once, whatever their number and that of
-their addresses.
+middle of a handshake, and at a leader daemon those on which somebody logs in. The latter two
+have three turns for each one of a new connection, because each of these leads to further
+steps, and be it only that its client hangs up. So the service finishes what it has begun
+before it begins with more. Each of these kinds is there twice, once for the addresses from
+which somebody has proven before who that is, and once for all others. So a leader that has
+lost its connection is back after a few steps, and everybody else waits for new clients only
+once, whatever their number and that of their addresses.
 
 Of the same kind, the client is next whose open connections have had the fewest turns, and
 then the newest connection. So thousands of connections from one address, or from some

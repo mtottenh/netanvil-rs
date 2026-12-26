@@ -169,13 +169,17 @@ them are but *POST /stop*. In addition, there are:
   _Completed_ or _Failed_.
 - *POST /test/start* -- start a test. The body is described in
   *netanvil-cli-leader-server*(1). The answer comes when the test runs.
-- *GET /test/result* -- the result of the last test.
+- *GET /test/result* -- the result of the last test, as in *RESULTS* of *netanvil-cli*(1).
 - *GET /docs* -- a page for the browser about all endpoints, with the fields of most
   bodies and answers.
 - *POST /cluster/prepare*, *POST /cluster/start*, *POST /cluster/rate*,
   *POST /cluster/report*, *POST /cluster/stop*, *POST /cluster/result*,
   *POST /cluster/revoked* -- the commands of a leader. They can change with every
   release.
+
+The body of a test can have up to 64 MiB and 2,000,000 values. The status is 413 if it is
+larger, and 503 if others are just sending several large ones. One without a
+_Content-Length_ counts as a large one, however small it is.
 
 # METRICS OPTIONS
 

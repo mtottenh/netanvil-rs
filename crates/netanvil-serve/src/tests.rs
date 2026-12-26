@@ -14,6 +14,7 @@ use axum::http::Request;
 use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use axum::Router;
+use base64::Engine as _;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, StreamOwned};
 use serde_json::json;
@@ -25,8 +26,10 @@ use crate::access::Rules;
 use crate::guard::{require, Guard, Peer};
 use crate::limits::{Connections, Limits};
 use crate::{
-    route, About, Access, ApiResponse, Audit, Caller, ClientAddress, Kind, OwnCertificate, Path,
-    Permission, Port, Query, RevocationList, Route, Routes, ServerTls, Service, MAX_BODY_BYTES,
+    elsewhere, json as answer_with, route, work_on, About, Access, ApiResponse, Audit, Caller,
+    ClientAddress, JsonBody, Kind, LargeAnswers, OwnCertificate, Path, Permission, Port, Query,
+    Refused, RevocationList, Route, Routes, ServerTls, Service, MAX_BODY_BYTES, MAX_COMMAND_BYTES,
+    MAX_VALUES,
 };
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -112,7 +115,7 @@ impl Ca {
     }
 
     /// `kind` is one of the words above, or `None` for a client that shows no
-    /// certificate.
+    /// certificate. With `kind:name`, it is somebody else than all others.
     fn client_config(&self, kind: Option<&str>) -> ClientConfig {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ClientConfig::builder_with_provider(provider)
@@ -122,7 +125,10 @@ impl Ca {
         let Some(kind) = kind else {
             return config.with_no_client_auth();
         };
-        let mark = format!("netanvil:{kind}:x");
+        let mark = match kind.contains(':') {
+            true => format!("netanvil:{kind}"),
+            false => format!("netanvil:{kind}:x"),
+        };
         let marks = [mark.as_str()];
         let (certificate, key) = self.client(match kind {
             NOBODY => &[],
@@ -250,7 +256,7 @@ fn undocumented_routes() -> Routes {
         .add(ReadMetrics, route!(long))
         .add(ReadTests, route!(see))
         .add(PushSignal, route!(signal))
-        .add(SubmitTest, route!(length))
+        .add_large(SubmitTest, route!(length))
         .add(SubmitPlugin, route!(plugin))
         .add(ControlOwnTests, route!(name))
         // The same path for others.
@@ -921,7 +927,12 @@ fn pages_are_not_of_the_same_origin_as_the_service() {
     assert!(policy.contains(&"default-src 'none'"), "{policy:?}");
     let (_, script) = page.split_once("src=\"").unwrap();
     let (script, _) = script.split_once('"').unwrap();
-    let only_script = format!("script-src 'unsafe-inline' {script}");
+    let (_, inline) = page.split_once("<script>").unwrap();
+    let (inline, _) = inline.split_once("</script>").unwrap();
+    let hash = ring::digest::digest(&ring::digest::SHA256, inline.as_bytes());
+    let hash = base64::engine::general_purpose::STANDARD.encode(hash);
+    // Any other script would not run, nor would this one after a change.
+    let only_script = format!("script-src 'sha256-{hash}' {script}");
     assert!(policy.contains(&only_script.as_str()), "{policy:?}");
     let others = policy.iter().filter(|part| part.contains("-src "));
     let others: Vec<_> = others.filter(|part| **part != only_script).collect();
@@ -1027,6 +1038,407 @@ fn whoever_sends_too_much_gets_to_know_it() {
         assert!(answer.contains(" 413 "), "{answer}");
         assert!(answer.contains(r#""ok":false"#), "{answer}");
     }
+}
+
+/// Work on a body begins when `begun` hears of it, and ends when `go_on` does.
+#[derive(Clone)]
+struct HeldUp {
+    begun: Sender<usize>,
+    go_on: Arc<std::sync::Mutex<mpsc::Receiver<()>>>,
+}
+
+#[utoipa::path(post, path = "/work", responses((status = 200)))]
+async fn held_up(State(state): State<HeldUp>, request: Request<Body>) -> Result<String, Refused> {
+    let work = move |body: axum::body::Bytes, _: &_| {
+        state.begun.send(body.len()).unwrap();
+        state.go_on.lock().unwrap().recv().unwrap();
+        body.len().to_string()
+    };
+    work_on(request, work).await
+}
+
+/// A service with [`held_up`], what it has begun with, and what lets it go on.
+fn with_long_work(
+    limits: impl FnOnce(&mut Limits),
+) -> (SocketAddr, mpsc::Receiver<usize>, Sender<()>) {
+    let (begun, begins) = mpsc::channel();
+    let (end, go_on) = mpsc::channel();
+    let go_on = Arc::new(go_on.into());
+    let mut service = bind(Port::LeaderServer);
+    limits(&mut service.guard.limits);
+    let routes = Routes::default()
+        .health()
+        .add(Permission::PushSignal, route!(put_small))
+        .add_large(Permission::SubmitTest, route!(held_up))
+        .with_state(HeldUp { begun, go_on });
+    (serve(service, routes), begins, end)
+}
+
+/// A command, which has to be read as well.
+#[utoipa::path(put, path = "/command", responses((status = 200)))]
+async fn put_small(body: String) -> String {
+    body.len().to_string()
+}
+
+fn post(path: &str, length: usize) -> String {
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{JSON}Content-Length: \
+         {length}\r\n\r\n"
+    )
+}
+
+/// A body that needs a place.
+const BIG: usize = 300 * 1024;
+
+fn send_big(addr: SocketAddr, kind: &'static str) -> std::thread::JoinHandle<String> {
+    let request = post("/work", BIG) + &" ".repeat(BIG);
+    std::thread::spawn(move || exchange(addr, kind, &request))
+}
+
+const SOON: Duration = Duration::from_secs(20);
+const A_WHILE: Duration = Duration::from_millis(300);
+
+/// The one who controls a running test must not notice what others send.
+#[test]
+fn work_on_a_large_body_holds_nobody_up() {
+    let (addr, begins, go_on) = with_long_work(|_| ());
+    let ann = send_big(addr, "submitter:ann");
+    assert_eq!(begins.recv_timeout(SOON), Ok(BIG));
+    let others = ["submitter:bob", "submitter:carl"].map(|other| send_big(addr, other));
+    // One after the other.
+    assert!(begins.recv_timeout(A_WHILE).is_err());
+    for _ in 0..3 {
+        assert_eq!(status(addr, VIEWER, "GET /health", "", ""), 200);
+        assert_eq!(status(addr, SIGNAL, "PUT /command", JSON, "{}"), 200);
+    }
+    for i in 0..3 {
+        go_on.send(()).unwrap();
+        if i < 2 {
+            assert_eq!(begins.recv_timeout(SOON), Ok(BIG));
+        }
+    }
+    for answer in others.into_iter().chain([ann]) {
+        let answer = answer.join().unwrap();
+        assert!(answer.contains(" 200 "), "{answer}");
+    }
+}
+
+/// Otherwise there could be any number of them.
+#[test]
+fn work_keeps_its_place_when_the_client_hangs_up() {
+    let (addr, begins, go_on) = with_long_work(|limits| limits.large_bodies = 1);
+    let mut ann = connect(addr, Some("submitter:ann"));
+    ann.write_all(post("/work", BIG).as_bytes()).unwrap();
+    ann.write_all(&[b' '; BIG]).unwrap();
+    assert_eq!(begins.recv_timeout(SOON), Ok(BIG));
+    drop(ann);
+    let bob = send_big(addr, "submitter:bob");
+    assert!(begins.recv_timeout(A_WHILE).is_err());
+    go_on.send(()).unwrap();
+    assert_eq!(begins.recv_timeout(SOON), Ok(BIG));
+    go_on.send(()).unwrap();
+    assert!(bob.join().unwrap().contains(" 200 "));
+}
+
+/// Ann has begun to send, or only says so.
+#[test]
+fn slow_senders_do_not_keep_the_places_for_large_bodies() {
+    let patience = Duration::from_secs(2);
+    let (addr, _begins, go_on) = with_long_work(|limits| {
+        limits.large_bodies = 2;
+        limits.body = patience;
+    });
+    (0..10).for_each(|_| go_on.send(()).unwrap());
+    let begin = |kind| {
+        let mut stream = connect(addr, Some(kind));
+        stream.write_all(post("/work", BIG).as_bytes()).unwrap();
+        stream.flush().unwrap();
+        stream
+    };
+    let of_ann = [(); 5].map(|()| begin("submitter:ann"));
+    std::thread::sleep(A_WHILE);
+    // She only has one of the two places.
+    let started = Instant::now();
+    let answer = send_big(addr, "submitter:bob").join().unwrap();
+    assert!(answer.contains(" 200 "), "{answer}");
+    assert!(started.elapsed() < patience / 2, "{:?}", started.elapsed());
+
+    // Whoever comes when there is none waits, and small ones need none.
+    let dora = begin("submitter:dora");
+    std::thread::sleep(A_WHILE);
+    let bob = send_big(addr, "submitter:bob");
+    let small = status(addr, "submitter:carl", "POST /work", JSON, "{}");
+    assert_eq!(small, 200);
+    let answer = bob.join().unwrap();
+    assert!(answer.contains(" 200 "), "{answer}");
+    drop((of_ann, dora));
+}
+
+/// Without a place, it is not received.
+#[test]
+fn whoever_waits_too_long_for_a_place_gets_to_know_it() {
+    let (addr, begins, go_on) = with_long_work(|limits| {
+        limits.large_bodies = 1;
+        limits.body = Duration::from_secs(1);
+    });
+    let ann = send_big(addr, "submitter:ann");
+    assert_eq!(begins.recv_timeout(SOON), Ok(BIG));
+    let answer = send_big(addr, "submitter:bob").join().unwrap();
+    assert!(answer.contains(" 503 "), "{answer}");
+    assert!(answer.contains("try again later"), "{answer}");
+    // A size that is not known can be any.
+    let chunked = format!(
+        "POST /work HTTP/1.1\r\nHost: x\r\n{JSON}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    );
+    let answer = exchange(addr, "submitter:bob", &chunked);
+    assert!(answer.contains(" 503 "), "{answer}");
+    go_on.send(()).unwrap();
+    assert!(ann.join().unwrap().contains(" 200 "));
+}
+
+/// Submits something, which takes as long as [`HeldUp`] says.
+#[utoipa::path(post, path = "/work", responses((status = 200)))]
+async fn submit_slowly(
+    State(state): State<HeldUp>,
+    request: Request<Body>,
+) -> Result<&'static str, Refused> {
+    let submit = move |_: serde_json::Value| {
+        state.begun.send(0).unwrap();
+        state.go_on.lock().unwrap().recv().unwrap();
+        Ok("submitted")
+    };
+    JsonBody::read(request, None, submit).await
+}
+
+/// The work on what others have sent can take a while.
+#[test]
+fn a_client_is_checked_again_when_its_turn_comes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit");
+    let tls = Tls::new();
+    let access = access_with(tls.clone());
+    let mut service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    service.set_audit(Audit::to(path.clone()).unwrap());
+    // Ann and Bob have a place, and Carl waits for one.
+    service.guard.limits.large_bodies = 2;
+    let (begun, begins) = mpsc::channel();
+    let (end, go_on) = mpsc::channel();
+    let go_on = Arc::new(go_on.into());
+    let routes = Routes::default().add_large(Permission::SubmitTest, route!(submit_slowly));
+    let addr = serve(service, routes.with_state(HeldUp { begun, go_on }));
+    let send = |kind: &'static str| {
+        let request = post("/work", BIG) + "{}" + &" ".repeat(BIG - 2);
+        std::thread::spawn(move || exchange(addr, kind, &request))
+    };
+    let ann = send("submitter:ann");
+    assert_eq!(begins.recv_timeout(SOON), Ok(0));
+    let others = ["submitter:bob", "submitter:carl"].map(send);
+    std::thread::sleep(A_WHILE);
+    *tls.wrong.lock().unwrap() = Some("it has been revoked");
+    end.send(()).unwrap();
+    // Hers was accepted before.
+    assert!(ann.join().unwrap().contains(" 200 "));
+    for other in others {
+        let answer = other.join().unwrap();
+        assert!(answer.contains(" 403 "), "{answer}");
+        assert!(answer.contains("it has been revoked"), "{answer}");
+    }
+    assert!(begins.try_recv().is_err());
+    let lines = lines(&path, 3);
+    let what = |line: &serde_json::Value| {
+        let [name, permission] = ["name", "permission"].map(|f| line[f].as_str().unwrap().into());
+        (name, line["status"].as_u64().unwrap(), permission)
+    };
+    let mut all: Vec<(String, u64, String)> = lines.iter().map(what).collect();
+    all.sort();
+    let expected = [("ann", 200), ("bob", 403), ("carl", 403)];
+    let expected = expected.map(|(name, status)| (name.into(), status, "submit_test".into()));
+    assert_eq!(all, expected);
+}
+
+/// Reading a body takes a while as well.
+#[test]
+fn a_client_is_checked_again_when_its_body_was_read() {
+    static TLS: LazyLock<Arc<Tls>> = LazyLock::new(Tls::new);
+    /// Its client is not welcome any more when it was read.
+    struct Slow;
+    impl<'de> serde::Deserialize<'de> for Slow {
+        fn deserialize<D: serde::Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+            serde::de::IgnoredAny::deserialize(json)?;
+            *TLS.wrong.lock().unwrap() = Some("it has been revoked");
+            Ok(Self)
+        }
+    }
+    #[utoipa::path(post, path = "/work", responses((status = 200)))]
+    async fn submit(request: Request<Body>) -> Result<&'static str, Refused> {
+        JsonBody::read(request, None, |_: Slow| Ok("submitted")).await
+    }
+    let access = access_with(TLS.clone());
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    let addr = serve(
+        service,
+        Routes::default().add_large(Permission::SubmitTest, route!(submit)),
+    );
+    let request = post("/work", BIG) + "{}" + &" ".repeat(BIG - 2);
+    let answer = exchange(addr, SUBMITTER, &request);
+    assert!(answer.contains(" 403 "), "{answer}");
+}
+
+/// Somebody can read an answer as slowly as they like.
+#[test]
+fn a_client_is_checked_again_when_it_can_get_another_large_answer() {
+    let made = Made::default();
+    let tls = Tls::new();
+    let access = access_with(tls.clone());
+    let service = Service::bind(Port::LeaderServer, "127.0.0.1:0", access).unwrap();
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_large));
+    let addr = serve(service, routes.with_state(made.clone()));
+    let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let mut first = connect(addr, Some(VIEWER));
+    first.write_all(request.as_bytes()).unwrap();
+    first.read_exact(&mut [0; 100]).unwrap();
+    let next = std::thread::spawn(move || exchange(addr, VIEWER, request));
+    std::thread::sleep(A_WHILE);
+    *tls.wrong.lock().unwrap() = Some("it has been revoked");
+    first.read_to_end(&mut Vec::new()).unwrap();
+    let answer = next.join().unwrap();
+    assert!(answer.starts_with("HTTP/1.1 403 "), "{:.200}", answer);
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Whoever writes a program against a service has to know when to try again.
+#[test]
+fn the_documentation_has_the_answers_about_large_bodies() {
+    let routes = Routes::<()>::default()
+        .add(Permission::ReadTests, route!(see))
+        .add(Permission::PushSignal, route!(signal))
+        .add_large(Permission::SubmitTest, route!(length));
+    let documentation = serde_json::to_value(routes.documentation()).unwrap();
+    for (method, path, expected) in [
+        ("get", "/see", [false, false]),
+        ("put", "/signal", [true, false]),
+        ("post", "/do", [true, true]),
+    ] {
+        let responses = &documentation["paths"][path][method]["responses"];
+        let there = ["413", "503"].map(|status| responses.get(status).is_some());
+        assert_eq!(there, expected, "{path}");
+    }
+}
+
+#[test]
+fn only_some_routes_accept_large_bodies() {
+    let (addr, _begins, go_on) = with_long_work(|_| ());
+    (0..2).for_each(|_| go_on.send(()).unwrap());
+    let exact = " ".repeat(MAX_COMMAND_BYTES);
+    let larger = " ".repeat(MAX_COMMAND_BYTES + 1);
+    for (request, body, expected) in [
+        ("PUT /command", &exact, 200),
+        ("PUT /command", &larger, 413),
+        ("PUT /unknown", &larger, 413),
+        ("POST /work", &larger, 200),
+    ] {
+        let status = status(addr, OPERATOR, request, JSON, body);
+        assert_eq!(status, expected, "{request}: {}", body.len());
+    }
+}
+
+#[test]
+fn a_large_body_cannot_have_any_number_of_values() {
+    let (addr, begins, go_on) = with_long_work(|_| ());
+    let most = format!("[0{}]", ",0".repeat(MAX_VALUES - 2));
+    let more = format!("[0{}]", ",0".repeat(MAX_VALUES - 1));
+    assert_eq!(status(addr, OPERATOR, "POST /work", JSON, &more), 413);
+    assert!(begins.try_recv().is_err());
+    go_on.send(()).unwrap();
+    assert_eq!(status(addr, OPERATOR, "POST /work", JSON, &most), 200);
+}
+
+/// How many large answers there are, and what makes one.
+type Made = Arc<std::sync::atomic::AtomicUsize>;
+
+#[utoipa::path(get, path = "/large", responses((status = 200)))]
+async fn get_large(
+    State(made): State<Made>,
+    caller: Caller,
+    answers: LargeAnswers,
+) -> Result<axum::response::Response, Refused> {
+    let place = answers.wait(&caller, LONG as u64).await?;
+    made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let text = elsewhere(|| vec![b' '; LONG]).await;
+    Ok(answer_with(text, place))
+}
+
+/// They would take any amount of memory, since a client can leave them unread.
+#[test]
+fn a_client_gets_one_large_answer_at_a_time() {
+    let made = Made::default();
+    let service = bind(Port::LeaderServer);
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_large));
+    let addr = serve(service, routes.with_state(made.clone()));
+    let ask = |kind| {
+        let mut stream = connect(addr, Some(kind));
+        let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.read_exact(&mut [0; 100]).unwrap();
+        stream
+    };
+    let made = || made.load(std::sync::atomic::Ordering::SeqCst);
+    let mut first = ask("viewer:ann");
+    let next = std::thread::spawn(move || {
+        let mut stream = connect(addr, Some("viewer:ann"));
+        let request = "GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        answer.len()
+    });
+    // Others are not concerned.
+    let _bob = ask("viewer:bob");
+    std::thread::sleep(A_WHILE);
+    assert_eq!(made(), 2);
+    let mut rest = Vec::new();
+    first.read_to_end(&mut rest).unwrap();
+    assert!(next.join().unwrap() > LONG);
+    assert_eq!(made(), 3);
+}
+
+/// As long as the number in its path, which nobody knows before.
+#[utoipa::path(get, path = "/any/{length}", responses((status = 200)))]
+async fn get_any(
+    State(made): State<Made>,
+    caller: Caller,
+    answers: LargeAnswers,
+    Path(length): Path<usize>,
+) -> Result<axum::response::Response, Refused> {
+    let text = async {
+        made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(" ".repeat(length))
+    };
+    answers.send(&caller, text).await
+}
+
+#[test]
+fn only_a_large_answer_keeps_its_place() {
+    let service = bind(Port::LeaderServer);
+    let routes = Routes::default().add_large(Permission::ReadTests, route!(get_any));
+    let made = Made::default();
+    let addr = serve(service, routes.with_state(made.clone()));
+    let ask = move |length: usize| {
+        let mut stream = connect(addr, Some("viewer:ann"));
+        let request = format!("GET /any/{length} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.read_exact(&mut [0; 100]).unwrap();
+        stream
+    };
+    let _small = [(); 3].map(|()| ask(1000));
+    let mut large = ask(LONG);
+    let next = std::thread::spawn(move || ask(1000));
+    std::thread::sleep(A_WHILE);
+    assert!(!next.is_finished());
+    // It takes memory as soon as it is made.
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 4);
+    large.read_to_end(&mut Vec::new()).unwrap();
+    next.join().unwrap();
 }
 
 #[test]

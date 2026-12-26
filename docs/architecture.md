@@ -460,7 +460,9 @@ as most of them were in the queue, unless the server was silent until the end. T
 report shows how long requests waited, and the usual and the mean service time: the
 usual one is the lowest median of any 100 successive requests or more, so it does not
 change when a server stays slow. A mean that is much higher is a reason to look at
-the server.
+the server. With a leader, both are the means of what its agents say, weighted by their
+successful requests: with the lowest of all, an agent that is far from the server would
+make the server look as if it had been slower at times.
 
 If a few workers drop much more of their requests than the others (more than 1%,
 at least 30 requests, and more than twice as large a part as the median worker), `workers_behind` says how many, and `worst_workers` names up to three
@@ -957,6 +959,14 @@ Method and path come from there, so a handler without `#[utoipa::path]` cannot b
 `GET /docs` of every service is made from the routes that it has, with the permission that
 each of them needs. A test looks for each route in the manual pages.
 
+What a test has measured is written in one form, `netanvil-proto` says which:
+`ResultDocument` for a result, `LiveView` for a running test, and `prometheus::write` for
+Prometheus. The engine has types of its own (`TestResult`, `ProgressUpdate`), which
+cannot be serialized. `netanvil-api` converts them, for `test` and for an agent. A leader
+adds up the `Tally` of each agent, so that its result comes about in the same way as that
+of a single machine. A file with all fields (`form.json`) shows every change of a name in
+the diff. A leader also reads results of older releases (`result_store/format1.rs`).
+
 The endpoints for a running test are written once, in `netanvil_api::control`. Each
 server of a single test only says which one they are about (`trait Controls`), so they
 behave the same at a local test and at an agent:
@@ -1002,7 +1012,8 @@ so:
 | is over, or was cancelled in the queue | 409 | | Nothing, however often |
 
 The bodies are the same, and so is the form of a refusal in all services:
-`{"ok": false, "error": "..."}`, from `netanvil-serve`. A body above 64 MiB is refused
+`{"ok": false, "error": "..."}`, from `netanvil-serve`. A body that is
+[too large](#limits-for-large-tests) is refused
 with 413, if possible after the client has sent it, because many clients only look at
 the answer then.
 Who may use them, and from where, is described under [Security](#security).
@@ -1051,7 +1062,7 @@ permission that a client needs for it:
 
 | Permission | For | Who has it |
 |------------|-----|------------|
-| `ReadMetrics` | `GET /metrics`, `/metrics/prometheus` and `/health` of every service | `operator`, `submitter`, `viewer`, `metrics` |
+| `ReadMetrics` | `GET /metrics`, `/metrics/prometheus` and `/health` of every service. The messages of failed requests are only shown to those who may change the test, as a target or a plugin has written them | `operator`, `submitter`, `viewer`, `metrics` |
 | `ReadTests` | Everything else that can be read in the API of a leader or a test | `operator`, `submitter`, `viewer` |
 | `PushSignal` | `PUT .../signal` there | `operator`, `signal` |
 | `SubmitTest` | `POST /tests` | `operator`, `submitter` |
@@ -1099,10 +1110,11 @@ target does not know whose test that is.
 how it has ended. What it sends is `[hidden]`: the values of headers, bodies, payloads
 and arguments, the code of a plugin, and what a URL asks for after a `?`. Its path is
 open, because it says what is tested, so no secret belongs there. A new option
-stays hidden until somebody adds it to the list of those that are open, in
-`OPEN` in `netanvil-types/src/hidden.rs`. The errors of a test with a plugin are hidden, too, because they
-can quote its code. For all others there is `plugin_sha256`, which only says whether two
-tests have the same one.
+stays hidden until somebody adds it to the list of those that are open, `OPEN` in
+`netanvil-types/src/hidden.rs`. The messages of failed requests are hidden, too, because
+they can quote what was sent, and so are all errors of a test with a plugin, which can
+quote its code. For all others there is `plugin_sha256`, which only says whether two tests
+have the same one.
 
 **Audit log.** `Audit` in `netanvil-serve` writes one line of JSON for each change, with
 the certificate of the client, and for clients that are refused. That happens in the
@@ -1370,8 +1382,8 @@ somewhere else has caused it. So these checks come first, on every service:
 The page at `/docs` loads its script from a CDN. It is sandboxed, so that the
 script is not of the same origin as the API and cannot use it with the certificate of
 whoever looks at the page. The version of the script is fixed, and the browser only runs
-it if it has the hash that the page names (`docs.html` in `netanvil-serve`). The page can
-neither load nor send anything else, so what it shows stays with its reader.
+it if it has the hash that the page names (`docs.html` in `netanvil-serve`). The page does
+not load or send anything else by itself.
 
 A proxy in front of a service has to pass on connections as they are. If it ends TLS,
 the service only sees its certificate, and all its users can do the same.
@@ -1385,7 +1397,7 @@ the service only sees its certificate, and all its users can do the same.
 | Head of a request | 16 KiB |
 | Time for a TLS handshake, the head of a request, or anything else on a connection without a successful authentication | 30 seconds in total |
 | Other certificates that come with that of a client or a service | 3: those of the CAs between it and the one in `ca.crt`, and maybe that itself. Nobody needs more, and looking at them takes time |
-| Body | Not read before authentication; then 64 MiB within 60 seconds. Never read from clients that can only read something |
+| Body | Not read before authentication; then 64 KiB, or 64 MiB [where one can be large](#limits-for-large-tests), within 60 seconds. Never read from clients that can only read something |
 
 So connections that somebody opens and leaves open keep nobody out. Opening new ones
 all the time still can, if it is fast enough: with *n* places, *r* new connections per
@@ -1422,6 +1434,54 @@ An unproven connection costs about 5 KB. With an unfinished TLS handshake it cos
 without TLS: the client is told at once that it needs it.
 Whoever can send that much can also occupy the CPU or the network of the machine, so
 a service that strangers can reach needs a firewall.
+
+### Limits for large tests
+
+A test can contain a plugin, a body and a long list of targets, so it can have up to
+64 MiB. To read, check and store one of that size takes seconds. An agent and a leader
+answer each other on one thread, and a running test ends if that takes too long, so
+large tests must not get in its way:
+
+- Bodies of `POST /tests`, `POST /test/start`, `POST /cluster/prepare`, `POST
+  /cluster/revoked` and `PUT /targets` can have up to 64 MiB, and all others up to 64
+  KiB. Those commands are read at once and never wait for a large body.
+- Everything that takes long with a large body is done on another thread, which has an
+  ordinary priority. Each of these endpoints works on one body above 256 KiB at a time.
+- For a body above 256 KiB, or one of unknown size, a client needs a place before the
+  service receives it. Each endpoint has 4 places, and one person or program, by the
+  name in the certificate, has at most one of them. Two certificates with the same name
+  are the same person here, also if they are of different kinds, as they are for who may
+  change a test. So whoever sends slowly keeps out nobody else, and all bodies together
+  have a limited size. Whoever gets no place within 60 seconds is refused with 503. The
+  place is kept until the body has been worked on, also if the client hangs up. As
+  agents have places of their own for the tests of leaders, those do not wait for tests
+  that are started by hand, and neither do their lists of revoked certificates.
+- Just before anything is done that the client wants, its certificate is checked again.
+  It may have been revoked while the body waited for a place or for its turn, or was
+  read.
+- A body can have at most 2,000,000 values, with all lists and objects: a number of two
+  bytes in a list takes more than ten times as much memory, and lists in lists up to
+  sixty times. So a body takes up to 300 MB while it is read, and the service gives this
+  back to the system afterwards. A plugin in base64 is one value, but as an array of
+  numbers it has one for each byte. `POST /tests` also refuses a test if it would be too
+  large for the agents with all its defaults.
+- A test for agents can have at most 500,000 targets, whether a daemon or
+  `netanvil-cli leader` gives it to them. Each agent looks at all of them before it is
+  ready, which has to happen in time.
+- One person gets one large answer at a time of `GET /tests`, one of `GET /tests/{id}`,
+  one of its result, and one of `GET /tests/{id}/controller` and `GET /controller`, which are as long as the
+  test wants. An error never has more than 64 KiB, and a test of an old release comes
+  back in the current format without the rest of long lists, or not at all if it has more
+  than 1 MiB or 5,000 values. Of what an agent says about an error, 4 KiB are kept. So nobody can keep much
+  memory by not reading answers.
+- 1,000 tests of one person can wait. They can have up to 128 MiB together, and count as
+  4 KiB if they are smaller, but one test can always wait. Beyond that, `POST /tests`
+  answers 429. Tests that have waited since before the daemon was started stay in any
+  case.
+
+A leader daemon runs its tests on a thread of their own, which does nothing for the
+clients of the API. Whatever takes long with a file of a test is done without holding
+the state of the queue, so that the scheduler and other clients can go on.
 
 ### What a submitted test may contain
 
@@ -1844,7 +1904,8 @@ Everything else goes to stderr.
 
 ```text
 netanvil-types          Traits, data types, TestConfig parsing and validation.
-netanvil-proto          Leader/agent messages.
+netanvil-proto          Messages of leader, agents and API clients; the one form of
+                        results, live numbers and metrics for Prometheus.
 netanvil-sampling       Distribution sampling.
 netanvil-metrics        HDR histogram metrics collector and aggregation.
 netanvil-topology       Cores and their kinds, last-level caches, NUMA domains and
@@ -1897,10 +1958,10 @@ also as an optional dependency. Dependencies of tests are exempt.
 | `plugin-lua54` | `types`, `plugin`, `plugin-luajit` |
 | `test-servers` | `topology` |
 | `runner` | `types`, `topology`, `core`, `net`, `events`, `http`, `tcp`, `udp`, `dns`, `redis`, `plugin`, `plugin-luajit`, `plugin-lua54`, `plugin-v8` |
-| `api` | `types`, `core`, `proto`, `serve` |
+| `api` | `types`, `metrics`, `core`, `proto`, `serve` |
 | `agent` | `types`, `core`, `proto`, `serve`, `api`, `runner` |
 | `distributed` | `types`, `metrics`, `core`, `proto`, `serve` |
-| `cli` | `types`, `core`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |
+| `cli` | `types`, `core`, `proto`, `serve`, `certs`, `api`, `runner`, `agent`, `distributed` |
 
 Async runtimes, channels and what the network needs are only for some crates. The
 last row has the libraries that need no such rule. One that is not here may be used

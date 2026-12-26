@@ -4,13 +4,17 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use netanvil_core::{TestResult, WorkerCommand};
+use netanvil_api::node_result;
+use netanvil_core::WorkerCommand;
 use netanvil_proto::cluster::*;
-use netanvil_serve::{route, without_values, Caller, ClientAddress, Permission, Routes};
+use netanvil_serve::{
+    self as serve, route, without_values, work_on, Caller, ClientAddress, Permission, Routes,
+};
+use netanvil_types::text::printable;
 use netanvil_types::{check_rps, HoldCommand};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -23,13 +27,13 @@ const MAX_LEASE: Duration = Duration::from_secs(3600);
 pub(crate) fn add_to(routes: Routes<Agent>) -> Routes<Agent> {
     let drive = Permission::DriveAgent;
     routes
-        .add(drive, route!(prepare))
+        .add_large(drive, route!(prepare))
         .add(drive, route!(start))
         .add(drive, route!(rate))
         .add(drive, route!(report))
         .add(drive, route!(stop))
         .add(drive, route!(result))
-        .add(drive, route!(revoked))
+        .add_large(drive, route!(revoked))
 }
 
 struct Refused(RefusalCode, String);
@@ -37,7 +41,8 @@ struct Refused(RefusalCode, String);
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
         let Self(code, error) = self;
-        tracing::warn!(?code, "refusing a command: {error}");
+        let error = serve::shortened_to(MAX_AGENT_ERROR_BYTES, error);
+        tracing::warn!(?code, "refusing a command: {}", printable(&error));
         let status = match code {
             RefusalCode::Invalid | RefusalCode::Other => StatusCode::BAD_REQUEST,
             RefusalCode::WrongTest => StatusCode::NOT_FOUND,
@@ -78,6 +83,72 @@ fn addressed<'a>(node: &'a mut Node, test: &TestRef) -> Result<&'a mut Test, Ref
     }
 }
 
+/// What is in a `prepare` command, if this agent can carry it out.
+fn read_prepare(body: &Bytes) -> Result<PrepareRequest, Refused> {
+    // Another version may not have the same fields, so this comes first.
+    #[derive(Deserialize)]
+    struct Version {
+        protocol_version: u32,
+        release: String,
+    }
+    let version: Version = parse(body)?;
+    if version.protocol_version != PROTOCOL_VERSION {
+        return Err(Refused(
+            RefusalCode::VersionMismatch,
+            format!(
+                "the leader (release {}) uses version {} of the cluster protocol, \
+                 this agent (release {RELEASE}) version {PROTOCOL_VERSION}",
+                version.release, version.protocol_version
+            ),
+        ));
+    }
+    let request: PrepareRequest = parse(body)?;
+    let checked = request.test.check();
+    checked.map_err(|e| Refused(RefusalCode::Invalid, e))?;
+    Ok(request)
+}
+
+/// Why something was not done that had to be checked again after a while.
+enum Failed {
+    Command(Refused),
+    /// In the form that every service has for it.
+    Request(serve::Refused),
+}
+
+impl From<Refused> for Failed {
+    fn from(refused: Refused) -> Self {
+        Self::Command(refused)
+    }
+}
+
+impl From<serve::Refused> for Failed {
+    fn from(refused: serve::Refused) -> Self {
+        Self::Request(refused)
+    }
+}
+
+impl From<StartError> for Failed {
+    fn from(error: StartError) -> Self {
+        let (code, why) = match error {
+            StartError::Busy(with) => (RefusalCode::Busy, format!("busy with {with}")),
+            StartError::Blocked(e) => (RefusalCode::Busy, e),
+            StartError::Rejected(e) => (RefusalCode::Invalid, e),
+            StartError::Failed(e) => (RefusalCode::Other, e),
+            StartError::NotAllowed(refused) => return refused.into(),
+        };
+        Refused(code, why).into()
+    }
+}
+
+impl IntoResponse for Failed {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Command(refused) => refused.into_response(),
+            Self::Request(refused) => refused.into_response(),
+        }
+    }
+}
+
 /// `prepare` was carried out, now or before.
 fn prepared(test: &Test, your_address: IpAddr) -> Json<PrepareAnswer> {
     let last_use = test.used_before.as_ref();
@@ -100,36 +171,24 @@ async fn prepare(
     State(agent): State<Agent>,
     caller: Caller,
     ClientAddress(address): ClientAddress,
-    body: Bytes,
-) -> Answer<PrepareAnswer> {
-    // Another version may not have the same fields, so this comes first.
-    #[derive(Deserialize)]
-    struct Version {
-        protocol_version: u32,
-        release: String,
-    }
-    let version: Version = parse(&body)?;
-    if version.protocol_version != PROTOCOL_VERSION {
-        return Err(Refused(
-            RefusalCode::VersionMismatch,
-            format!(
-                "the leader (release {}) uses version {} of the cluster protocol, \
-                 this agent (release {RELEASE}) version {PROTOCOL_VERSION}",
-                version.release, version.protocol_version
-            ),
-        ));
-    }
-    let request: PrepareRequest = parse(&body)?;
-    let checked = request.test.check();
-    checked.map_err(|e| Refused(RefusalCode::Invalid, e))?;
+    request: Request,
+) -> Result<Json<PrepareAnswer>, Failed> {
+    let reader = agent.clone();
+    let read = work_on(request, move |body, _| -> Result<_, Failed> {
+        let request = read_prepare(&body)?;
+        reader.check(&request.config)?;
+        Ok(request)
+    });
+    let request = read.await??;
     agent.wait_until_free().await;
+    agent.check_client(&caller)?;
     {
         // The leader may repeat a request to which it got no answer.
         let mut node = agent.lock();
         if let Ok(test) = addressed(&mut node, &request.test) {
             if test.is_finished() {
                 let message = format!("{} has already finished", request.test);
-                return Err(Refused(RefusalCode::WrongPhase, message));
+                return Err(Refused(RefusalCode::WrongPhase, message).into());
             }
             test.continue_for(&caller);
             return Ok(prepared(test, address));
@@ -150,14 +209,7 @@ async fn prepare(
         leader: caller,
         address,
     };
-    agent
-        .prepare(request.config, load, test.clone(), lease, &by)
-        .map_err(|e| match e {
-            StartError::Busy(with) => Refused(RefusalCode::Busy, format!("busy with {with}")),
-            StartError::Blocked(e) => Refused(RefusalCode::Busy, e),
-            StartError::Rejected(e) => Refused(RefusalCode::Invalid, e),
-            StartError::Failed(e) => Refused(RefusalCode::Other, e),
-        })?;
+    agent.prepare(request.config, load, test.clone(), lease, &by)?;
     let mut node = agent.lock();
     let test = addressed(&mut node, &test)?;
     Ok(prepared(test, address))
@@ -187,20 +239,26 @@ pub(crate) fn revocation_lists(agent: &Agent, caller: &Caller) -> RevocationList
         (status = 400, body = Object, description = "What is wrong with the command or the lists"),
     ),
     tag = "cluster")]
-async fn revoked(State(agent): State<Agent>, caller: Caller, body: Bytes) -> Answer<RevokedAnswer> {
-    let RevokedRequest { test, lists } = parse(&body)?;
-    if let Some(test) = test {
-        // It is not there any more if it has just ended.
-        if let Ok(test) = addressed(&mut agent.lock(), &test) {
-            test.continue_for(&caller);
+async fn revoked(
+    State(agent): State<Agent>,
+    caller: Caller,
+    request: Request,
+) -> Result<Json<RevokedAnswer>, Failed> {
+    let (taker, leader) = (agent.clone(), caller.clone());
+    // The lists can be long, and it writes files.
+    let taken = work_on(request, move |body, still| -> Result<(), Failed> {
+        let RevokedRequest { test, lists } = parse(&body)?;
+        still.check()?;
+        if let Some(test) = test {
+            // It is not there any more if it has just ended.
+            if let Ok(test) = addressed(&mut taker.lock(), &test) {
+                test.continue_for(&leader);
+            }
         }
-    }
-    let (tls, leader) = (agent.tls.clone(), caller.certificates().clone());
-    // It writes files.
-    let taken = tokio::task::spawn_blocking(move || tls.take_lists(&lists, &leader)).await;
-    taken
-        .unwrap_or_else(|e| Err(format!("cannot take the lists: {e}")))
-        .map_err(|e| Refused(RefusalCode::Invalid, e))?;
+        let taken = taker.tls.take_lists(&lists, leader.certificates());
+        Ok(taken.map_err(|e| Refused(RefusalCode::Invalid, e))?)
+    });
+    taken.await??;
     agent.check_certificates();
     Ok(Json(RevokedAnswer {
         revocation_lists: revocation_lists(&agent, &caller),
@@ -376,16 +434,111 @@ async fn result(State(agent): State<Agent>, body: Bytes) -> Answer<TestOutcome> 
     }))
 }
 
-fn node_result(r: &TestResult) -> NodeResult {
-    NodeResult {
-        duration_secs: r.duration.as_secs_f64(),
-        workers: r.workers,
-        last_sent_secs: r.last_sent.as_secs_f64(),
-        counts: r.counts,
-        abandoned_requests: r.abandoned_requests,
-        packets: r.packets(),
-        histograms: r.histograms.clone(),
-        header_counts: r.response_header_values.clone(),
-        saturation: r.saturation.clone(),
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+
+    use axum::body::HttpBody;
+    use netanvil_certs::testing::{self, Machine};
+    use netanvil_serve::{Access, Kind, Port, Service};
+    use netanvil_types::TestConfig;
+
+    use super::*;
+    use crate::lifecycle::tests::{agent_with, with_a_revoked_client};
+
+    /// A leader reads 64 KiB of an answer. Characters like these take six bytes in JSON.
+    #[test]
+    fn a_refusal_that_repeats_the_test_is_not_too_long_for_a_leader() {
+        let refused = Refused(RefusalCode::Invalid, "\u{1}".repeat(1 << 20));
+        let length = refused.into_response().body().size_hint().exact();
+        assert!(length.unwrap() < 64 * 1024, "{length:?}");
+    }
+
+    /// It may wait for its turn behind the lists of others.
+    #[test]
+    fn a_leader_is_checked_again_when_its_lists_are_read() {
+        let machine = Machine::new();
+        let tls = machine.server(Kind::Agent);
+        let agent = agent_with(tls.clone());
+        let access = Access {
+            tls: tls.clone(),
+            allowed_hosts: Vec::new(),
+        };
+        let service = Service::bind(Port::Agent, "127.0.0.1:0", access).unwrap();
+        let addr = service.local_addr().unwrap().to_string();
+        let (go_on, waits) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            // Large bodies are read on this thread, which is busy.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                tokio::task::spawn_blocking(move || waits.recv());
+                let routes = add_to(Routes::default()).with_state(agent);
+                service.serve(routes).await.unwrap();
+            });
+        });
+
+        let (files, leader) = machine.somebody(Port::Agent, Kind::Leader, "leader1");
+        let mut stream = testing::connect(&addr, &*files, Duration::from_secs(60));
+        let lists = std::fs::read_to_string(machine.dir().revoked()).unwrap();
+        let request = RevokedRequest { test: None, lists };
+        let body = format!(
+            "{}{}",
+            serde_json::to_string(&request).unwrap(),
+            " ".repeat(100_000)
+        );
+        let request = format!(
+            "POST /cluster/revoked HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        // The service has received it all, and has checked the certificate for the last time
+        // before that.
+        std::thread::sleep(Duration::from_millis(500));
+        let ca = machine.dir().ca().unwrap();
+        let revoked = [leader.who().serial.clone()];
+        machine.dir().revoke(&ca, &revoked, machine.now()).unwrap();
+        tls.refresh();
+        go_on.send(()).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert!(answer.contains("has been revoked"), "{answer}");
+    }
+
+    /// It takes a while until a large test was read, and until there is room for it.
+    #[tokio::test]
+    async fn a_leader_is_checked_again_when_its_test_is_prepared() {
+        let (agent, by) = with_a_revoked_client();
+        let config = TestConfig {
+            targets: vec!["http://127.0.0.1:9".into()],
+            ..Default::default()
+        };
+        let request = PrepareRequest {
+            protocol_version: PROTOCOL_VERSION,
+            release: RELEASE.into(),
+            test: TestRef {
+                test_id: "t".into(),
+                leader_id: "l".into(),
+            },
+            lease_ms: 1000,
+            planned_load: config.planned_load(),
+            config,
+        };
+        let request = serde_json::to_vec(&request).unwrap();
+        let request = Request::new(request.into());
+        let address = ClientAddress(by.address);
+        let answer = prepare(State(agent.clone()), by.leader, address, request).await;
+        let answer = answer.into_response();
+        assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+        // For the record.
+        let refused: &serve::Refused = answer.extensions().get().unwrap();
+        assert!(refused.error.contains("revoked"), "{}", refused.error);
+        assert!(agent.lock().active_test().is_none());
     }
 }

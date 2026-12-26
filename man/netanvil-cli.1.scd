@@ -71,8 +71,23 @@ Four operational modes are exposed as subcommands:
 
 *test* and *leader* write the result to stdout, and everything else, such as the
 log and the progress, to stderr. With *--output json*, stdout has exactly one JSON
-document, also if the arguments are wrong or the test cannot run. In addition to
-the measurements it has:
+document, also if the arguments are wrong or the test cannot run. Both commands
+write the same fields, and _null_ for what is not known. A name says the unit: _\_ms_,
+_\_secs_, _\_rps_, _\_mbps_, and _\_ratio_ from 0 to 1. In addition to the
+measurements there are:
+
+*format_version*
+	2. It goes up when a field is renamed or removed.
+
+*first_errors*
+	The first message of each kind of error, at most 200 characters long. The report has
+	them after _first_, and the log has each of them once. Of a plugin, a message
+	can be about anything that the plugin has access to.
+
+*agents*
+	With *leader*, the same measurements for each agent. If one was lost, the
+	totals of the test only have what is known of it, and its own
+	_abandoned_requests_, _unanswered_ and _stuck_threads_ are _null_.
 
 *verdict*
 	Whether the test was completed and has _passed_, and the _criteria_ with
@@ -87,7 +102,7 @@ the measurements it has:
 
 *warnings*
 	Limits of the machine that may have influenced the test, see *LIMITS OF THE
-	MACHINE*. With *leader*, each of the _nodes_ has those of its machine.
+	MACHINE*. With *leader*, each of the _agents_ has those of its machine.
 	Missing if there are none.
 
 Both commands stop the load, wait for the requests in flight and write the result when

@@ -374,9 +374,14 @@ fn a_change_of_the_list_counts_within_seconds() {
         "{why}"
     );
 
-    // The next CA counts without a restart as well, and the old one does not.
+    // The next CA counts without a restart as well, and the old one does not. A command that
+    // was killed has left something, and that is gone afterwards.
+    let left = machine.path("results/.netanvil-new-1234");
+    fs::create_dir(&left).unwrap();
+    fs::write(left.join("ca.key"), "a key").unwrap();
     let said = users("reset-ca");
     assert!(said.contains("Everybody has to log in again"), "{said}");
+    assert!(!left.exists());
     soon("the old CA still counts", || {
         !of_ann
             .get(daemon.url("/tests"))

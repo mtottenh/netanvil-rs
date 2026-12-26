@@ -138,6 +138,10 @@ _user-ca/_
 _users.lock_
 	Is empty. While one command changes the list, others wait.
 
+_.netanvil-new-\*_
+	What is not finished yet. If a command or the daemon was killed, it can be left over, also
+	with the key of a CA that nothing trusts. The next change deletes it.
+
 A backup of the directory brings back people who were removed since, so compare *list* with
 what should be there before the daemon starts with it. Leave out _user-ca_: whoever can read the
 backup could make certificates with it. The daemon makes a new one, and everybody logs in

@@ -414,8 +414,8 @@ _certs.lock_
 
 _.netanvil-new-\*_
 	What is not finished yet. It can be left over if a command was killed: here,
-	beside this directory, or beside a request. Delete it, as it can contain the
-	key of a CA.
+	beside this directory, or beside a request. It can contain the key of a CA. The
+	next command that writes something there deletes it.
 
 New files belong to the user who runs the command, so do this as the user of the
 service or the client. A service does not start if others can read its key, or change

@@ -1,14 +1,14 @@
 //! Sets up and runs a load test: plans the thread layout, starts the worker
 //! and timer threads, and hands over to the [`Coordinator`].
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use compio::driver::ProactorBuilder;
 use compio::runtime::{Runtime, RuntimeBuilder};
+use netanvil_clock::owned;
+use netanvil_clock::thread::{self, JoinHandle, Outcome};
 use netanvil_metrics::{
     AggregateMetrics, CpuAffinityCounters, HdrMetricsCollector, HealthCounters, TcpHealthCounters,
 };
@@ -34,8 +34,7 @@ use crate::result::TestResult;
 use crate::scheduler::{ConstantRateScheduler, PoissonScheduler};
 use crate::signal::{make_signal_source, HttpSignalPoller};
 use crate::timer_thread::{
-    timer_loop_with_permit, SendPermit, TimerStats, TimerThreadHandle, WorkerLink,
-    FIRE_CHANNEL_CAPACITY,
+    timer_task, SendPermit, TimerStats, TimerThreadHandle, WorkerLink, FIRE_CHANNEL_CAPACITY,
 };
 
 /// How long workers may take to build their request pipelines.
@@ -307,8 +306,11 @@ where
 
         // The coordinator runs on this thread. Pin it before spawning anything,
         // so that threads started by libraries stay off the hot cores.
-        let _responsive = priority::stay_responsive();
-        let _restore_affinity = AffinityGuard::save();
+        // On a simulated clock the threads of the test are tasks of this one,
+        // and nothing of the machine is theirs: no CPU, no priority, no limit.
+        let simulated = netanvil_clock::is_simulated();
+        let _responsive = (!simulated).then(priority::stay_responsive);
+        let _restore_affinity = (!simulated).then(AffinityGuard::save);
         if let Some(cpu) = plan.layout().coordinator {
             if let Err(e) = pin_current_thread(cpu) {
                 tracing::debug!(%cpu, "failed to pin coordinator: {e}");
@@ -331,12 +333,12 @@ where
         }
 
         #[cfg(target_os = "linux")]
-        if let Err(e) = crate::open_files::make_room(plan.max_open_files()) {
-            tracing::debug!("no room for all sockets, opening them can take longer: {e}");
+        if !simulated {
+            if let Err(e) = crate::open_files::make_room(plan.max_open_files()) {
+                tracing::debug!("no room for all sockets, opening them can take longer: {e}");
+            }
+            learn_io_uring();
         }
-
-        #[cfg(target_os = "linux")]
-        learn_io_uring();
 
         let (events_tx, events_rx) = flume::unbounded();
         let (io_workers, links) = spawn_workers(&pipeline, &plan, &events_tx, permit.as_ref())?;
@@ -473,7 +475,10 @@ impl Plan {
         warn_if_too_short_for_adaptive(config);
 
         let num_workers = placement::worker_count(config.cores);
-        let cpus = Arc::new(CpuClaim::new(num_workers)?);
+        let cpus = Arc::new(match netanvil_clock::is_simulated() {
+            true => CpuClaim::of_no_cpus(num_workers),
+            false => CpuClaim::new(num_workers)?,
+        });
         tracing::info!("{}", cpus.describe());
 
         let rate_ceiling = (!rate_can_be_overridden).then(|| config.rate_ceiling());
@@ -647,27 +652,18 @@ struct Pipeline<E: RequestExecutor, F> {
     event_recorder_factory: Option<crate::EventRecorderFactory>,
 }
 
-/// Start a thread that reports how it ended, including panics.
-fn spawn_reporting(
-    name: String,
-    events_tx: flume::Sender<ThreadEvent>,
-    body: impl FnOnce() -> std::result::Result<(), String> + Send + 'static,
-) -> Result<JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name(name.clone())
-        .spawn(move || {
-            // Unwind safety: everything the body owns is dropped by unwinding,
-            // and the run is abandoned after a failure.
-            let error = match catch_unwind(AssertUnwindSafe(body)) {
-                Ok(result) => result.err(),
-                Err(payload) => Some(format!("panicked: {}", panic_message(&*payload))),
-            };
-            let _ = events_tx.send(ThreadEvent::Exited(ThreadExit {
-                thread: name,
-                error,
-            }));
-        })
-        .map_err(|e| NetAnvilError::Engine(format!("cannot start thread: {e}")))
+/// What a thread reports when it has ended: how, including panics. The run is
+/// abandoned after a failure.
+fn exit_event(thread: String, outcome: Outcome<std::result::Result<(), String>>) -> ThreadEvent {
+    let error = match outcome {
+        Ok(result) => result.err(),
+        Err(payload) => Some(format!("panicked: {}", panic_message(&*payload))),
+    };
+    ThreadEvent::Exited(ThreadExit { thread, error })
+}
+
+fn started(thread: std::io::Result<JoinHandle>) -> Result<JoinHandle> {
+    thread.map_err(|e| NetAnvilError::Engine(format!("cannot start thread: {e}")))
 }
 
 fn spawn_workers<E, F>(
@@ -710,15 +706,25 @@ where
         let pipeline = pipeline.clone();
         let cpus = plan.cpus.clone();
         let in_flight_limit = plan.in_flight_limit;
-        let thread = spawn_reporting(
-            format!("netanvil-io-{core_id}"),
-            events_tx.clone(),
+        let name = format!("netanvil-io-{core_id}");
+        let exit_tx = events_tx.clone();
+        // On a simulated clock the worker is a task of this thread, with the
+        // event loop of the simulation: nothing of the first step happens.
+        let thread = started(thread::spawn_event_loop(
+            name.clone(),
             move || {
-                let _cpus = cpus;
                 prepare_worker_thread(core_id, cpu);
-                run_worker(&pipeline, worker, in_flight_limit)
+                build_runtime(ProactorBuilder::new().coop_taskrun(true).taskrun_flag(true))
             },
-        )?;
+            move || run_worker(pipeline, worker, in_flight_limit),
+            move |outcome: Outcome<std::io::Result<()>>| {
+                // The thread has its CPU until here.
+                drop(cpus);
+                let outcome = outcome
+                    .map(|built| built.map_err(|e| format!("cannot create the I/O runtime: {e}")));
+                let _ = exit_tx.send(exit_event(name, outcome));
+            },
+        ))?;
         handles.push(IoWorkerHandle {
             metrics_rx,
             counts_rx,
@@ -821,73 +827,69 @@ fn build_runtime(options: &ProactorBuilder) -> std::io::Result<Runtime> {
     })
 }
 
-/// Body of an I/O worker thread: build the core-local pipeline and run it.
-fn run_worker<E, F>(
-    pipeline: &Pipeline<E, F>,
+/// What an I/O worker thread runs in its event loop: build the core-local
+/// pipeline and run it.
+async fn run_worker<E, F>(
+    pipeline: Arc<Pipeline<E, F>>,
     worker: IoWorkerConfig,
     in_flight_limit: Option<usize>,
-) -> std::result::Result<(), String>
-where
+) where
     E: RequestExecutor + 'static,
     F: Fn(Option<HealthCounters>) -> E,
 {
     let config = &pipeline.config;
     let core_id = worker.core_id;
-    let runtime = build_runtime(ProactorBuilder::new().coop_taskrun(true).taskrun_flag(true))
-        .map_err(|e| format!("cannot create the I/O runtime: {e}"))?;
+    let generator = (pipeline.generator_factory)(core_id);
+    let transformer = (pipeline.transformer_factory)(core_id);
 
-    runtime.block_on(async {
-        let generator = (pipeline.generator_factory)(core_id);
-        let transformer = (pipeline.transformer_factory)(core_id);
-
-        // Shared between executor (writer) and collector (reader).
-        let health_counters = (config.health_sample_rate > 0.0).then(|| HealthCounters {
-            affinity: Rc::new(CpuAffinityCounters::new()),
-            tcp_health: Rc::new(TcpHealthCounters::new()),
-        });
-
-        let executor = (pipeline.executor_factory)(health_counters.clone());
-        executor.set_in_flight_limit(in_flight_limit);
-        let new_collector = || {
-            let packet_source = executor.packet_counter_source().unwrap_or_default();
-            let mut collector = HdrMetricsCollector::with_packet_source(
-                config.error_threshold,
-                config.tracked_response_headers.clone(),
-                config.check_md5,
-                config.response_signal_headers.clone(),
-                packet_source,
-            );
-            if let Some(counters) = &health_counters {
-                collector.set_affinity_counters(counters.affinity.clone());
-                collector.set_tcp_health_counters(counters.tcp_health.clone());
-            }
-            Rc::new(collector)
-        };
-        let metrics = WorkerMetrics {
-            measured: new_collector(),
-            warmup: config
-                .warmup
-                .filter(|warmup| !warmup.is_zero())
-                .map(|_| new_collector()),
-        };
-
-        let event_recorder: Rc<dyn EventRecorder> = match &pipeline.event_recorder_factory {
-            Some(factory) => Rc::from(factory(core_id)),
-            None => Rc::new(NoopEventRecorder),
-        };
-
-        io_worker_loop(
-            worker,
-            generator,
-            Rc::new(transformer),
-            Rc::new(executor),
-            metrics,
-            event_recorder,
-            Rc::new(InFlightLimit::new(in_flight_limit)),
-        )
-        .await;
+    // Shared between executor (writer) and collector (reader).
+    let health_counters = (config.health_sample_rate > 0.0).then(|| HealthCounters {
+        affinity: Rc::new(CpuAffinityCounters::new()),
+        tcp_health: Rc::new(TcpHealthCounters::new()),
     });
-    Ok(())
+
+    let executor = (pipeline.executor_factory)(health_counters.clone());
+    executor.set_in_flight_limit(in_flight_limit);
+    let new_collector = || {
+        let packet_source = executor.packet_counter_source().unwrap_or_default();
+        let mut collector = HdrMetricsCollector::with_packet_source(
+            config.error_threshold,
+            config.tracked_response_headers.clone(),
+            config.check_md5,
+            config.response_signal_headers.clone(),
+            packet_source,
+        );
+        // The windows of the metrics are those of the clock of the requests.
+        collector.set_clock(netanvil_clock::now);
+        if let Some(counters) = &health_counters {
+            collector.set_affinity_counters(counters.affinity.clone());
+            collector.set_tcp_health_counters(counters.tcp_health.clone());
+        }
+        Rc::new(collector)
+    };
+    let metrics = WorkerMetrics {
+        measured: new_collector(),
+        warmup: config
+            .warmup
+            .filter(|warmup| !warmup.is_zero())
+            .map(|_| new_collector()),
+    };
+
+    let event_recorder: Rc<dyn EventRecorder> = match &pipeline.event_recorder_factory {
+        Some(factory) => Rc::from(factory(core_id)),
+        None => Rc::new(NoopEventRecorder),
+    };
+
+    io_worker_loop(
+        worker,
+        generator,
+        Rc::new(transformer),
+        Rc::new(executor),
+        metrics,
+        event_recorder,
+        Rc::new(InFlightLimit::new(in_flight_limit)),
+    )
+    .await;
 }
 
 /// How often to look for commands before the test starts.
@@ -1011,15 +1013,24 @@ fn spawn_timer(
     let thread_stats = stats.clone();
     let (start_tx, start_rx) = flume::bounded::<Schedulers>(1);
     let ready_tx = events_tx.clone();
-    let thread = spawn_reporting("netanvil-timer".into(), events_tx, move || {
-        let breaks = prepare();
-        let _ = ready_tx.send(ThreadEvent::Ready);
-        drop(ready_tx);
-        if let Ok(schedulers) = start_rx.recv() {
-            timer_loop_with_permit(schedulers, links, command_rx, thread_stats, permit, breaks);
-        }
-        Ok(())
-    })?;
+    let name = String::from("netanvil-timer");
+    // The loop owns its thread. On a simulated clock it is a task of this one.
+    let thread = started(thread::spawn_owned(
+        name.clone(),
+        move || {
+            let breaks = prepare();
+            async move {
+                let _ = ready_tx.send(ThreadEvent::Ready);
+                drop(ready_tx);
+                if let Ok(schedulers) = owned::recv(&start_rx).await {
+                    timer_task(schedulers, links, command_rx, thread_stats, permit, breaks).await;
+                }
+            }
+        },
+        move |outcome: Outcome<()>| {
+            let _ = events_tx.send(exit_event(name, outcome.map(Ok)));
+        },
+    ))?;
     let handle = TimerThreadHandle {
         command_tx,
         thread: Some(thread),
@@ -1030,6 +1041,10 @@ fn spawn_timer(
 
 /// Returns the breaks the thread has to take.
 fn prepare_timer_thread(cpu: Option<CpuId>) -> Breaks {
+    // A task of a simulation must not change the thread of its test.
+    if netanvil_clock::is_simulated() {
+        return Breaks::none();
+    }
     if let Some(cpu) = cpu {
         if let Err(e) = pin_current_thread(cpu) {
             tracing::warn!(%cpu, "failed to pin timer thread: {e}");

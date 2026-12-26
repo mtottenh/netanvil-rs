@@ -18,11 +18,12 @@
 
 use std::future::{pending, poll_fn, Future};
 use std::pin::pin;
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "sim")]
 pub mod sim;
+pub mod thread;
 
 /// What time it is for this thread.
 #[inline]
@@ -42,6 +43,19 @@ pub fn is_simulated() -> bool {
     return sim::is_active();
     #[cfg(not(feature = "sim"))]
     false
+}
+
+/// Whether the event loop of this thread hands out what the kernel has
+/// finished. Not that of a thread which a simulation only pretends to have
+/// started ([`thread::spawn_event_loop`] on a simulated clock): its tasks wait for
+/// each other and for the clock, and an operation of the kernel would never be
+/// done for them.
+#[inline]
+pub fn event_loop_has_io() -> bool {
+    #[cfg(feature = "sim")]
+    return sim::event_loop_has_io();
+    #[cfg(not(feature = "sim"))]
+    true
 }
 
 /// How long ago `earlier` was, or nothing if it is still to come. Instead of
@@ -94,11 +108,115 @@ pub async fn timeout<F: Future>(duration: Duration, future: F) -> Result<F::Outp
     .await
 }
 
+/// Run `future` until it is done, or until `deadline`. If both are the case
+/// when this is looked at, the future counts.
+pub async fn timeout_at<F: Future>(deadline: Instant, future: F) -> Result<F::Output, Elapsed> {
+    let mut future = pin!(future);
+    let mut sleep = pin!(sleep_until(deadline));
+    poll_fn(|cx| match future.as_mut().poll(cx) {
+        Poll::Ready(output) => Poll::Ready(Ok(output)),
+        Poll::Pending => sleep.as_mut().poll(cx).map(|()| Err(Elapsed)),
+    })
+    .await
+}
+
+/// Wait until the clock is where this thread is already.
+///
+/// On a real clock that is always the case, and this is done at once. In a
+/// simulation, a task of an actor that has computed for a while (a blocking
+/// sleep in its turn) is ahead of the clock by that time. What it sends now,
+/// the others would see too early: they get their turns first. After this,
+/// they have had them.
+pub async fn catch_up() {
+    #[cfg(feature = "sim")]
+    if let Some(sleep) = sim::Sleep::until_caught_up() {
+        sleep.await
+    }
+}
+
+/// Run a loop that owns its thread: a future whose only waits are those of
+/// [`owned`]. On a thread of the system these keep the thread, so the future is
+/// done when it has been polled once, and that is all this does.
+///
+/// # Panics
+///
+/// If the future waits for anything else. Also in a task of a simulation, where
+/// those waits do not keep the thread: there, await the future.
+pub fn run_owned<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    match future.as_mut().poll(&mut cx) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!(
+            "a loop that owns its thread waited for something else than `netanvil_clock::owned`              offers, or was run in a task of a simulation"
+        ),
+    }
+}
+
+/// The waits of a loop that owns its thread, such as the timer thread, written
+/// as futures so that the same loop can be a task of a simulation.
+///
+/// On a thread of the system, and at the root of a simulation, each of these is
+/// its namesake in [`blocking`]: it keeps the thread until it is over, and is
+/// ready when it is first polled. So a loop that only waits here is run by
+/// [`run_owned`], and costs what it would cost with the blocking calls.
+///
+/// In a task of an actor of a simulation ([`sim`]), they wait as tasks do, and
+/// the other actors go on.
+pub mod owned {
+    use std::time::Instant;
+
+    use flume::{Receiver, RecvError, RecvTimeoutError};
+
+    use crate::blocking;
+
+    /// Do nothing until `deadline`.
+    pub async fn sleep_until(deadline: Instant) {
+        #[cfg(feature = "sim")]
+        if crate::sim::in_turn() {
+            return crate::sleep_until(deadline).await;
+        }
+        blocking::sleep_until(deadline)
+    }
+
+    /// Wait for a message without an end.
+    pub async fn recv<T>(rx: &Receiver<T>) -> Result<T, RecvError> {
+        #[cfg(feature = "sim")]
+        if crate::sim::in_turn() {
+            return rx.recv_async().await;
+        }
+        blocking::recv(rx)
+    }
+
+    /// Wait for a message until `deadline`. If both have come when this is
+    /// looked at, the message counts.
+    pub async fn recv_deadline<T>(
+        rx: &Receiver<T>,
+        deadline: Instant,
+    ) -> Result<T, RecvTimeoutError> {
+        #[cfg(feature = "sim")]
+        if crate::sim::in_turn() {
+            let received = crate::timeout_at(deadline, rx.recv_async()).await;
+            return match received {
+                Ok(Ok(message)) => Ok(message),
+                Ok(Err(RecvError::Disconnected)) => Err(RecvTimeoutError::Disconnected),
+                Err(crate::Elapsed) => Err(RecvTimeoutError::Timeout),
+            };
+        }
+        blocking::recv_deadline(rx, deadline)
+    }
+}
+
 /// Waits that keep the whole thread. For the threads without an event loop: the
 /// timer thread and the coordinator.
 ///
 /// In a simulation, such a wait is where time passes for the thread: what a
-/// test has scheduled until the end of the wait happens during it, in order.
+/// test has scheduled until the end of the wait happens during it, in order,
+/// and the threads that were started on this one ([`thread`]) go on.
+///
+/// A task of a simulation cannot keep the thread like that. There, a sleep
+/// means that the thread of the task computes for so long ([`catch_up`]), and
+/// a wait for a message takes one that is there, or panics.
 pub mod blocking {
     use std::time::{Duration, Instant};
 
@@ -217,6 +335,31 @@ mod tests {
         assert_eq!(blocking::recv(&rx), Err(flume::RecvError::Disconnected));
         let waited = blocking::recv_timeout(&rx, Duration::MAX);
         assert_eq!(waited, Err(flume::RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn owned_waits_keep_the_thread_and_are_done_when_polled_once() {
+        use super::{owned, run_owned};
+        let (tx, rx) = flume::unbounded();
+        tx.send(1).unwrap();
+        let start = Instant::now();
+        let waited = run_owned(async {
+            let first = owned::recv(&rx).await;
+            let second = owned::recv_deadline(&rx, start + SHORT).await;
+            owned::sleep_until(start + 2 * SHORT).await;
+            drop(tx);
+            (first, second, owned::recv(&rx).await)
+        });
+        let timeout = Err(flume::RecvTimeoutError::Timeout);
+        let closed = Err(flume::RecvError::Disconnected);
+        assert_eq!(waited, (Ok(1), timeout, closed));
+        assert!(start.elapsed() >= 2 * SHORT);
+    }
+
+    #[test]
+    #[should_panic(expected = "a loop that owns its thread waited for something else")]
+    fn a_loop_that_owns_its_thread_has_no_other_waits() {
+        super::run_owned(std::future::pending::<()>());
     }
 
     #[test]

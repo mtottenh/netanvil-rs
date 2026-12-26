@@ -1,9 +1,9 @@
 //! Keeps watch over the threads of a test.
 
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use netanvil_clock::blocking::{self, Either};
+use netanvil_clock::thread::JoinHandle;
 use netanvil_types::{NetAnvilError, Result};
 
 use crate::handle::{ThreadEvent, ThreadExit};
@@ -148,7 +148,7 @@ impl Threads {
 
     /// Join the threads if all have ended. One that is stuck is left behind: it
     /// owns everything it uses, and waiting for it would block forever.
-    pub fn join<'a>(&self, handles: impl Iterator<Item = &'a mut Option<JoinHandle<()>>>) {
+    pub fn join<'a>(&self, handles: impl Iterator<Item = &'a mut Option<JoinHandle>>) {
         if self.running > 0 {
             tracing::error!(count = self.running, "leaving stuck threads behind");
             // Dropping the handles keeps track of them.

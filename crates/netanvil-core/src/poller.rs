@@ -22,10 +22,16 @@ pub(crate) struct Poller {
 impl Poller {
     pub fn new() -> Self {
         Self {
+            // An event loop that a simulation pretends to have is not asked for
+            // what the kernel has finished: there, giving way to the other tasks
+            // is all.
             #[cfg(target_os = "linux")]
-            ready: std::os::unix::net::UnixDatagram::unbound()
+            ready: netanvil_clock::event_loop_has_io()
+                .then(std::os::unix::net::UnixDatagram::unbound)
+                .transpose()
                 .inspect_err(|e| tracing::warn!("polling will be slow: {e}"))
                 .ok()
+                .flatten()
                 .map(Into::into),
         }
     }

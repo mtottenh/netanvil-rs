@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use netanvil_clock::blocking;
+use netanvil_clock::owned;
 
 use crate::breaks::Breaks;
 use crate::command::{ScheduledRequest, TimerCommand, WorkerControl};
@@ -283,7 +283,7 @@ impl SendPermit {
 /// Handle for the coordinator to communicate with the timer thread.
 pub struct TimerThreadHandle {
     pub command_tx: flume::Sender<TimerCommand>,
-    pub thread: Option<std::thread::JoinHandle<()>>,
+    pub thread: Option<netanvil_clock::thread::JoinHandle>,
     /// The coordinator reads these each tick.
     pub stats: TimerStats,
 }
@@ -379,6 +379,23 @@ pub fn timer_loop_with_permit(
     permit: Option<SendPermit>,
     breaks: Breaks,
 ) {
+    netanvil_clock::run_owned(timer_task(
+        schedulers, workers, cmd_rx, stats, permit, breaks,
+    ));
+}
+
+/// [`timer_loop_with_permit`] as a future that only waits through
+/// [`netanvil_clock::owned`]. On a thread of its own those waits keep the
+/// thread, and the future is done when it has been polled once. As a task of a
+/// simulation it lets the other threads of the engine go on while it waits.
+pub async fn timer_task(
+    schedulers: Vec<Box<dyn RequestScheduler>>,
+    workers: Vec<WorkerLink>,
+    cmd_rx: flume::Receiver<TimerCommand>,
+    stats: TimerStats,
+    permit: Option<SendPermit>,
+    breaks: Breaks,
+) {
     assert_eq!(schedulers.len(), workers.len(), "one scheduler per worker");
     assert_eq!(stats.workers.len(), workers.len(), "counters per worker");
     tracing::info!(num_workers = workers.len(), "timer thread starting");
@@ -396,7 +413,7 @@ pub fn timer_loop_with_permit(
         permit,
         breaks,
     };
-    let end = timer.run(&cmd_rx);
+    let end = timer.run(&cmd_rx).await;
 
     let total = timer.stats.total();
     tracing::info!(
@@ -456,7 +473,7 @@ struct Timer {
 }
 
 impl Timer {
-    fn run(&mut self, cmd_rx: &flume::Receiver<TimerCommand>) -> End {
+    async fn run(&mut self, cmd_rx: &flume::Receiver<TimerCommand>) -> End {
         self.rebuild_heap();
         let mut commands_open = true;
 
@@ -475,7 +492,7 @@ impl Timer {
                 Wait::Idle(until) => until,
             };
 
-            match wait_for_command(cmd_rx, sleep_until, &mut commands_open) {
+            match wait_for_command(cmd_rx, sleep_until, &mut commands_open).await {
                 Waited::Command(cmd) => {
                     let commands = std::iter::once(cmd).chain(cmd_rx.try_iter());
                     if let Some(end) = self.handle_commands(commands) {
@@ -793,7 +810,7 @@ enum Waited {
 }
 
 /// Sleep until `deadline`, or until a command arrives.
-fn wait_for_command(
+async fn wait_for_command(
     cmd_rx: &flume::Receiver<TimerCommand>,
     deadline: Option<Instant>,
     commands_open: &mut bool,
@@ -803,8 +820,11 @@ fn wait_for_command(
     }
     if *commands_open {
         let received = match deadline {
-            Some(d) => blocking::recv_deadline(cmd_rx, d),
-            None => blocking::recv(cmd_rx).map_err(|_| flume::RecvTimeoutError::Disconnected),
+            Some(d) => owned::recv_deadline(cmd_rx, d).await,
+            None => {
+                let received = owned::recv(cmd_rx).await;
+                received.map_err(|_| flume::RecvTimeoutError::Disconnected)
+            }
         };
         match received {
             Ok(cmd) => return Waited::Command(cmd),
@@ -816,7 +836,7 @@ fn wait_for_command(
     }
     match deadline {
         Some(d) => {
-            blocking::sleep_until(d);
+            owned::sleep_until(d).await;
             Waited::Elapsed
         }
         None => Waited::Forever,

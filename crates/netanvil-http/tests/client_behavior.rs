@@ -141,6 +141,8 @@ fn large_bodies_arrive_complete_in_both_directions() {
             assert_eq!(result.response_size, body.len() as u64);
             let overhead = result.bytes_sent - body.len() as u64;
             assert!((30..20_000).contains(&overhead), "{overhead}");
+            let overhead = result.bytes_received - body.len() as u64;
+            assert!((30..20_000).contains(&overhead), "{overhead}");
         });
     }
 }

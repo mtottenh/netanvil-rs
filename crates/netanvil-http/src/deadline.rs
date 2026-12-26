@@ -335,6 +335,83 @@ mod tests {
     }
 
     #[test]
+    fn a_request_ends_after_a_few_turns_in_a_row_without_anything() {
+        let queue = RefCell::<Queue>::default();
+        let now = Instant::now();
+        let key = queue.borrow_mut().push(now);
+        let entry = Entry { queue: &queue, key };
+        let cx = Context::from_waker(Waker::noop());
+        for _ in 0..3 {
+            // It got something, so all of them count again.
+            assert!(entry.poll_expired(&cx).is_pending());
+            for _ in 0..QUIET_TURNS {
+                queue.borrow_mut().expire_quiet(now);
+                assert!(queue.borrow().has_overdue(now));
+            }
+        }
+        queue.borrow_mut().expire_quiet(now);
+        assert!(entry.poll_expired(&cx).is_ready());
+    }
+
+    /// A socket that has all of a reply, and a request that needs an operation for each
+    /// byte of it.
+    async fn receive(reply: &[u8]) {
+        let (socket, mut sender) = std::os::unix::net::UnixStream::pair().unwrap();
+        sender.write_all(reply).unwrap();
+        let mut socket = compio::net::UnixStream::from_std(socket).unwrap();
+        for _ in reply {
+            let received = socket.read(Vec::with_capacity(1)).await;
+            assert_eq!(received.0.unwrap(), 1);
+        }
+    }
+
+    #[compio::test]
+    async fn a_reply_in_many_parts_counts() {
+        const LIMIT: Duration = Duration::from_millis(5);
+        let tasks = Rc::<Tasks>::default();
+        let limits = Deadlines::new(LIMIT);
+        let reply = [7; 4 * QUIET_TURNS as usize];
+        for _ in 0..10 {
+            let work = pin!(receive(&reply));
+            let mut request = pin!(limits.limit(&tasks, work));
+            assert!(futures_util::poll!(request.as_mut()).is_pending());
+            std::thread::sleep(2 * LIMIT);
+            assert!(request.await.is_ok());
+        }
+        tasks.close();
+    }
+
+    #[compio::test]
+    async fn a_request_without_a_reply_does_not_take_all_turns() {
+        const LIMIT: Duration = Duration::from_millis(5);
+        let tasks = Rc::<Tasks>::default();
+        let limits = Deadlines::new(LIMIT);
+        // Both in tasks of their own: the event loop polls that of the test in every turn,
+        // which counts as if the request got something.
+        let (of_request, limits) = (tasks.clone(), limits.clone());
+        let request = compio::runtime::spawn(async move {
+            let work = pin!(pending::<()>());
+            let mut request = pin!(limits.limit(&of_request, work));
+            assert!(futures_util::poll!(request.as_mut()).is_pending());
+            std::thread::sleep(2 * LIMIT);
+            assert!(request.await.is_err());
+        });
+        let turns = Rc::<Cell<u32>>::default();
+        let counted = turns.clone();
+        let counter = compio::runtime::spawn(async move {
+            loop {
+                take_turn().await;
+                counted.set(counted.get() + 1);
+            }
+        });
+        request.await.unwrap();
+        drop(counter);
+        let turns = turns.get();
+        assert!((QUIET_TURNS..MAX_TURNS).contains(&turns), "{turns}");
+        tasks.close();
+    }
+
+    #[test]
     fn a_limit_shorter_than_anything_does_not_block_the_thread() {
         let (done_tx, done) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

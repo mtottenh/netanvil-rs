@@ -117,7 +117,9 @@ impl Wake for Progress {
 /// Let the event loop hand out all operations that have been completed. Tasks that
 /// waited for them may only run after this one.
 ///
-/// All requests that wait for this at the same time do so together.
+/// All requests that wait for this at the same time do so together. Before Linux 5.18,
+/// the kernel stops a submission at an operation that it refuses, so each of them needs a
+/// system call of its own then.
 pub async fn take_turn() {
     #[cfg(target_os = "linux")]
     {

@@ -125,6 +125,12 @@ fn view(server: &Recording, more: &str) -> Command {
 
 const SIZE: (usize, usize) = (100, 30);
 
+/// With "l", it is the log of whoever is in trouble, and on a busy machine somebody is late.
+const WHOLE_LOG: &str = "6";
+
+/// For the list of agents or threads, in which whoever is in trouble comes first otherwise.
+const BY_NAME: &str = "o";
+
 /// What the log says about the first signal, and about the second one.
 const STOPPING: &str = "stopping the test, waiting for its last requests";
 const NOT_WAITING: &str = "not waiting for the last requests any longer";
@@ -244,6 +250,7 @@ fn requests_that_wait_for_a_connection_are_not_the_fault_of_the_target() {
     // The page of the worker says so, too.
     terminal.send("2");
     terminal.wait_for_text("worker 0");
+    terminal.send(BY_NAME);
     terminal.send("\x1b[B\r");
     terminal.wait_for_text("of these, wait for a connection");
     terminal.signal(libc::SIGTERM);
@@ -564,7 +571,7 @@ fn the_third_interrupt_leaves_a_test_that_hangs_and_restores_the_terminal() {
     );
     let mut terminal = Terminal::run(&mut view(&server, &more), SIZE, Some(result.file()), None);
     terminal.wait_for_text("of 20 requests/s");
-    terminal.send("l");
+    terminal.send(WHOLE_LOG);
     terminal.wait_for_text("it hangs");
     terminal.send(CTRL_C);
     terminal.wait_for_text("Stopping, waiting");
@@ -654,7 +661,7 @@ fn the_log_can_go_to_a_file_meanwhile() {
     terminal.wait_for_text("of 100 requests/s");
     assert!(log.text().contains("test started"), "{}", log.text());
     // It is in the view all the same.
-    terminal.send("l");
+    terminal.send(WHOLE_LOG);
     terminal.wait_for_text("test started");
     assert!(terminal.end().success());
     assert!(result.json()["total_requests"].as_u64() > Some(200));
@@ -679,7 +686,7 @@ fn what_a_plugin_prints_cannot_disturb_the_view() {
     let more = format!("--rps 5 --duration 10m --plugin {}", plugin.display());
     let mut terminal = Terminal::run(&mut view(&server, &more), SIZE, None, None);
     terminal.wait_for_text("of 5 requests/s");
-    terminal.send("l");
+    terminal.send(WHOLE_LOG);
     terminal.wait_for_text("gotcha");
     answer(&mut terminal, "s", "Stop the test?");
     assert_eq!(terminal.end().code(), Some(1));
@@ -848,6 +855,7 @@ fn a_leader_shows_its_agents_and_what_their_threads_do() {
         let text = screen.text();
         text.contains("lg-one") && text.contains("lg-two")
     });
+    terminal.send(BY_NAME);
     terminal.send("\x1b[B\r");
     terminal.wait_for_text("› lg-two");
     terminal.send("2");
@@ -1027,6 +1035,7 @@ fn a_test_can_be_watched_from_elsewhere() {
         let text = screen.text();
         text.contains("lg-one") && text.contains("lg-two")
     });
+    terminal.send(BY_NAME);
     terminal.send("\x1b[B\r");
     terminal.wait_for_text("› lg-two");
     terminal.send("2");
@@ -1289,7 +1298,7 @@ fn a_login_can_end_while_somebody_watches() {
     let ended = format!("your login has ended, so log in again: {again}. It was good until 20");
     terminal.wait_for_text(&format!("No answer from the leader: {ended}"));
     // The log has it as well, for whoever has less room.
-    terminal.send("l");
+    terminal.send(WHOLE_LOG);
     terminal.wait_for_text(&format!("To log in again: {again}"));
     let (code, said) = refusal(&mut leader.watch_as(Kind::Viewer, ""));
     assert_eq!(code, Some(2), "{said}");

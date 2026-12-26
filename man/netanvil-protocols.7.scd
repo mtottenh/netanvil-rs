@@ -152,6 +152,14 @@ AES-GCM or ChaCha20-Poly1305. Targets that only offer TLS 1.0 or 1.1, CBC cipher
 suites, or key exchange without ECDHE (RSA or DHE) cannot be tested: the
 handshake fails.
 
+For the key exchange, X25519 is offered first, then P-256, then P-384. A new
+connection starts with a key for X25519. A server that wants another group has to
+ask for its key, which takes one more round trip. With TLS 1.3 and without
+*--target-no-resumption*, later connections start with the group that the server
+took. A target that prefers P-384 itself, as servers built with rustls do, asks
+for this round trip also from other clients that have no key for P-384 in their
+first message. With *--target-no-resumption* it does so for every connection.
+
 *--error-threshold* _CODE_
 	HTTP status codes >= this value count as errors. _0_ = transport errors
 	only. Default: _400_.

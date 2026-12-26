@@ -1,6 +1,6 @@
 //! What a running test answers to, wherever it runs.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -107,6 +107,32 @@ pub fn routes<C: Controls>(needed: Needed) -> Routes<C> {
         .add(change, route!(put_targets::<C>))
         .add(change, route!(put_headers::<C>))
         .add(change, route!(post_stop::<C>))
+}
+
+/// The handlers of [`routes`] at the same paths, with no service around them:
+/// nobody is asked who they are or what they may do, what is not there is answered
+/// by axum and not in the form of [`Refused`], and `GET /metrics/prometheus`
+/// refuses everybody, because it tells about the certificate of the service.
+///
+/// For tests that call a control API in process.
+#[cfg(any(test, feature = "testing"))]
+#[allow(deprecated)] // `PUT /rate` still works.
+pub fn handlers<C: Controls>() -> axum::Router<C> {
+    use axum::routing::{get, post, put};
+    axum::Router::new()
+        .route("/metrics", get(get_metrics::<C>))
+        .route("/metrics/prometheus", get(get_metrics_prometheus::<C>))
+        .route("/status", get(get_status::<C>))
+        .route(
+            "/controller",
+            get(get_controller::<C>).put(put_controller::<C>),
+        )
+        .route("/signal", put(put_signal::<C>))
+        .route("/rate", put(put_rate::<C>))
+        .route("/hold", put(put_hold::<C>).delete(delete_hold::<C>))
+        .route("/targets", put(put_targets::<C>))
+        .route("/headers", put(put_headers::<C>))
+        .route("/stop", post(post_stop::<C>))
 }
 
 type Answer<T> = Result<Json<T>, Refused>;
@@ -254,8 +280,9 @@ async fn ask<T>(
     let (response_tx, response_rx) = flume::bounded(1);
     // Not kept: the question would stay in the queue of a test that is gone.
     controls.test(purpose)?.send(command(response_tx))?;
-    let deadline = Instant::now() + COORDINATOR_TIMEOUT;
-    while Instant::now() < deadline {
+    // By the clock that the waits below are on.
+    let deadline = tokio::time::Instant::now() + COORDINATOR_TIMEOUT;
+    while tokio::time::Instant::now() < deadline {
         let answer = tokio::time::timeout(COORDINATOR_CHECK, response_rx.recv_async()).await;
         if let Ok(Ok(answer)) = answer {
             return Ok(answer);
@@ -368,6 +395,7 @@ async fn post_stop<C: Controls>(State(controls): State<C>) -> Answer<ApiResponse
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -452,6 +480,58 @@ mod tests {
         shown.set_test(&Default::default());
         let refused = put().await.unwrap_err();
         assert_eq!(refused.status, StatusCode::CONFLICT);
+    }
+
+    /// A test that is gone. Nothing is asked of it, so no handler waits.
+    #[derive(Clone)]
+    struct Gone;
+
+    impl Controls for Gone {
+        fn test(&self, _: Purpose) -> Result<RunningTest, Refused> {
+            Err(is_ending())
+        }
+
+        fn shown(&self) -> SharedState {
+            SharedState::new()
+        }
+
+        fn stop(&self) -> Result<(), Refused> {
+            Err(is_ending())
+        }
+    }
+
+    /// A test that calls the handlers in process reaches what a service has, and
+    /// nothing else.
+    #[tokio::test]
+    async fn the_handlers_without_a_service_are_those_of_the_routes() {
+        use axum::body::Body;
+        use axum::extract::Request;
+        use netanvil_serve::Route;
+        use tower::ServiceExt;
+
+        let needed = Needed {
+            look: Permission::ReadTests,
+            signal: Permission::PushSignal,
+            change: Permission::ControlAnyTest,
+        };
+        let routes = routes::<Gone>(needed).list();
+        assert_eq!(routes.len(), 12);
+        let router = handlers().with_state(Gone);
+        let (mut served, mut answered) = (BTreeSet::new(), BTreeSet::new());
+        for Route { method, path, .. } in &routes {
+            served.insert((path, method.as_str()));
+            // The other methods of each path, too.
+            for method in ["GET", "PUT", "POST", "DELETE", "PATCH"] {
+                let request = Request::builder().method(method).uri(path);
+                let request = request.body(Body::empty()).unwrap();
+                let status = router.clone().oneshot(request).await.unwrap().status();
+                // No handler gives one of these two answers, only axum does.
+                if status != StatusCode::NOT_FOUND && status != StatusCode::METHOD_NOT_ALLOWED {
+                    answered.insert((path, method));
+                }
+            }
+        }
+        assert_eq!(answered, served);
     }
 
     #[tokio::test]

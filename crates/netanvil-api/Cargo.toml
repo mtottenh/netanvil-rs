@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 description = "HTTP control API for netanvil-rs load testing"
 
+[features]
+# The handlers of the control API without a service around them, for tests that
+# call them in process. Enable it in dev-dependencies only.
+testing = []
+
 [dependencies]
 netanvil-types = { workspace = true }
 netanvil-core = { workspace = true }
@@ -20,10 +25,13 @@ flume = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Its own tests call the handlers in process, on a clock that only moves when
+# they wait.
+netanvil-api = { workspace = true, features = ["testing"] }
 netanvil-certs = { workspace = true, features = ["testing"] }
 netanvil-http = { workspace = true }
 netanvil-metrics = { workspace = true }
-netanvil-test-servers = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
 axum = { workspace = true }
 compio = { workspace = true }

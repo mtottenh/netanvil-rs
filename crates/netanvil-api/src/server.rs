@@ -61,6 +61,19 @@ pub struct TestSide {
     pub pushed_signals: Box<dyn FnMut() -> Vec<(String, f64)> + Send>,
 }
 
+/// The two ends of the control API of one test: what its handlers hold, and what
+/// the test has to be given.
+fn ends(shown: SharedState) -> (ControlState, TestSide) {
+    let (commands, received) = flume::unbounded();
+    let (ending, signals) = (shown.clone(), shown.clone());
+    let test = TestSide {
+        commands: received,
+        on_drain: Box::new(move || ending.set_ending()),
+        pushed_signals: Box::new(move || signals.pushed_signals()),
+    };
+    (ControlState(RunningTest { shown, commands }), test)
+}
+
 /// HTTP control server for a running load test.
 ///
 /// Runs on a background `std::thread` using a single-threaded tokio runtime
@@ -68,8 +81,7 @@ pub struct TestSide {
 /// `SharedState` for reading live metrics.
 pub struct ControlServer {
     service: Service,
-    shared_state: SharedState,
-    command_tx: flume::Sender<WorkerCommand>,
+    state: ControlState,
 }
 
 impl ControlServer {
@@ -87,19 +99,17 @@ impl ControlServer {
         shared_state: SharedState,
     ) -> std::io::Result<(Self, TestSide)> {
         let service = Service::bind(Port::Test, bind_addr, access)?;
-        let (command_tx, commands) = flume::unbounded();
-        let (ending, signals) = (shared_state.clone(), shared_state.clone());
-        let test = TestSide {
-            commands,
-            on_drain: Box::new(move || ending.set_ending()),
-            pushed_signals: Box::new(move || signals.pushed_signals()),
-        };
-        let server = Self {
-            service,
-            shared_state,
-            command_tx,
-        };
-        Ok((server, test))
+        let (state, test) = ends(shared_state);
+        Ok((Self { service, state }, test))
+    }
+
+    /// The control API of a test without a server: the handlers that a server has
+    /// for it, with the same state, and the same test side. Tests call them in
+    /// process. [`control::handlers`] says what is missing without a service.
+    #[cfg(feature = "testing")]
+    pub fn in_process(shared_state: SharedState) -> (axum::Router, TestSide) {
+        let (state, test) = ends(shared_state);
+        (control::handlers().with_state(state), test)
     }
 
     /// The address that the server listens on.
@@ -109,7 +119,7 @@ impl ControlServer {
 
     /// Where the test gets its commands from, for others that control it as well.
     pub fn commands(&self) -> flume::Sender<WorkerCommand> {
-        self.command_tx.clone()
+        self.state.0.commands.clone()
     }
 
     /// Spawn the server on a background thread.
@@ -129,12 +139,7 @@ impl ControlServer {
             .expect("tokio current_thread runtime for control API");
 
         rt.block_on(async move {
-            let state = ControlState(RunningTest {
-                shown: self.shared_state,
-                commands: self.command_tx,
-            });
-
-            let served = self.service.serve(routes().with_state(state)).await;
+            let served = self.service.serve(routes().with_state(self.state)).await;
             served.expect("control API serve");
         });
     }

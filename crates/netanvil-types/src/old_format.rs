@@ -194,8 +194,17 @@ impl Form {
     /// but for its rate and timeout, about which the releases are right.
     fn of(old: &Value) -> Self {
         let fields = old.as_object().map(fields_of).unwrap_or_default();
-        let is_new = |name: &str| BETWEEN_RELEASES.iter().any(|(new, _)| *new == name);
-        match fields.iter().any(|(name, _)| is_new(name)) {
+        let has_one_of = |names: &[(&str, Place)]| {
+            let mut fields = fields.iter();
+            fields.any(|(given, _)| names.iter().any(|(name, _)| name == given))
+        };
+        if has_one_of(BETWEEN_RELEASES) {
+            return Self::BetweenReleases;
+        }
+        // In 0.1.36, a test had either connections or this form of the rate.
+        let has_type = old.pointer("/rate/type").is_some();
+        let both = old.get("connections").is_some() && has_type;
+        match both && !has_one_of(RELEASED) {
             true => Self::BetweenReleases,
             false => Self::Released,
         }
@@ -336,7 +345,7 @@ pub fn explain_test(given: &Value) -> Option<String> {
         gains = OldGains::default();
         old = given.clone();
     }
-    if !has_unknown_null(&old) && is_current::<TestConfig>(&old) {
+    if !has_null_of_a_release(&old) && is_current::<TestConfig>(&old) {
         // All of it may be from a release if no field says otherwise.
         if form == Form::BetweenReleases || !gains.are_certainly_old() {
             return gains.without_a_test();
@@ -412,12 +421,16 @@ fn is_current<T: DeserializeOwned>(json: &Value) -> bool {
     parse::<T>(without_null(json)).is_ok()
 }
 
-/// Whether a field that is `null` has a name that a test does not have. Releases up to
-/// 0.1.36 took `null` for all that can be left out.
-fn has_unknown_null(test: &Value) -> bool {
+/// Whether a field that is `null` has a name that a test does not have, or is one that
+/// used to be `null` for HTTP. Releases up to 0.1.36 took `null` for all that can be left
+/// out.
+fn has_null_of_a_release(test: &Value) -> bool {
     let fields = test.as_object().into_iter().flatten();
     let mut nulls = fields.filter(|(_, value)| value.is_null());
     nulls.any(|(name, _)| {
+        if name == "protocol" {
+            return true;
+        }
         let error = serde_json::from_value::<TestConfig>(json!({ name: null })).err();
         error.is_some_and(|e| e.to_string().contains("unknown field"))
     })

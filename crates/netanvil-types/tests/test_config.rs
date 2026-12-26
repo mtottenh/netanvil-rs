@@ -172,6 +172,46 @@ fn missing_fields_have_the_defaults_of_the_configuration() {
     assert_eq!(protocol, expected);
 }
 
+#[test]
+fn options_of_connections_are_the_same_ones_to_read_and_to_change() {
+    for mut protocol in [
+        ProtocolConfig::Http(Default::default()),
+        ProtocolConfig::Tcp(Default::default()),
+        ProtocolConfig::Udp(Default::default()),
+        ProtocolConfig::Dns(Default::default()),
+        ProtocolConfig::Redis(Default::default()),
+    ] {
+        let name = protocol.kind().name();
+        let changed = protocol.connections_mut().map(|connections| {
+            connections.max_connections = Some(3);
+            connections.clone()
+        });
+        assert_eq!(protocol.connections(), changed.as_ref(), "{name}");
+        let has_some = serde_json::to_value(&protocol).unwrap()["connections"].is_object();
+        assert_eq!(changed.is_some(), has_some, "{name}");
+    }
+}
+
+#[test]
+fn an_error_in_the_options_of_a_protocol_says_which_one() {
+    let error = |options: Value| {
+        read(json!({ "protocol": options }))
+            .unwrap_err()
+            .to_string()
+    };
+    let wrong = error(json!({"type": "Http", "connections": {"max_connections": "x"}}));
+    assert!(
+        wrong.starts_with("connections.max_connections: "),
+        "{wrong}"
+    );
+    let unknown = error(json!({"type": "Redis", "databse": 1}));
+    assert!(unknown.starts_with("databse: unknown field"), "{unknown}");
+    // This is about none in particular.
+    let twice = r#"{"type": "Dns", "domains": ["a"], "domains": ["b"]}"#;
+    let twice = serde_json::from_str::<ProtocolConfig>(twice).unwrap_err();
+    assert_eq!(twice.to_string(), "duplicate field `domains`");
+}
+
 /// In both directions, and nowhere as a number or an object.
 #[test]
 fn durations_are_text_everywhere() {

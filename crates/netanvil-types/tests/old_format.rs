@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use netanvil_types::old_format::{explain_rate, explain_test, read_rate, read_test};
+use netanvil_types::old_format::{
+    explain_rate, explain_test, read_between_releases, read_rate, read_test,
+};
 use netanvil_types::*;
 use serde_json::{json, Map, Value};
 
@@ -375,6 +377,71 @@ fn only_places_have_changed_since_versions_after_0_1_36() {
     assert_eq!(protocol.connections().unwrap().max_connections, Some(100));
 }
 
+/// They write out what that version did by default, so it has to be the right one.
+#[test]
+fn a_single_field_tells_which_version_a_test_is_for() {
+    const RELEASE: &str = "release 0.1.36 and older";
+    const LATER: &str = "versions built from source after release 0.1.36";
+    let test = |field: &str, value: Value| {
+        let mut test = json!({"targets": ["http://a/"], "duration": "5s",
+            "rate": {"type": "Static", "rps": 1.0}});
+        match field.split_once('.') {
+            Some((outer, inner)) => test[outer][inner] = value,
+            None => test[field] = value,
+        }
+        test
+    };
+    for (field, value, version, timeout) in [
+        ("num_cores", json!(1), RELEASE, json!("30s")),
+        ("autostop_threshold", json!(1), RELEASE, json!("30s")),
+        ("warmup_duration", json!("1s"), RELEASE, json!("30s")),
+        ("dns_mode", json!("V4"), RELEASE, json!("30s")),
+        (
+            "connections.request_timeout",
+            json!("7s"),
+            RELEASE,
+            json!("7s"),
+        ),
+        ("error_threshold", json!(1), LATER, Value::Null),
+        ("bandwidth", json!(1), LATER, Value::Null),
+        ("check_md5", json!(true), LATER, Value::Null),
+        ("connections.max_connections", json!(1), LATER, Value::Null),
+        // The releases had these only beside a rate in another form,
+        ("connections.dns_mode", json!("V4"), LATER, Value::Null),
+        (
+            "connections.connect_timeout",
+            json!("1s"),
+            LATER,
+            Value::Null,
+        ),
+    ] {
+        let test = test(field, value);
+        let explanation = explain_test(&test).unwrap_or_else(|| panic!("{field}"));
+        let what = format!("this is the format of {version}");
+        assert!(explanation.starts_with(&what), "{field}: {explanation}");
+        assert_eq!(to_json(&read(field, &test))["timeout"], timeout, "{field}");
+        let as_later = read_between_releases(&test);
+        assert_eq!(as_later.is_ok(), version == LATER, "{field}");
+    }
+    // which are therefore from a release.
+    let mut start = test("connections.dns_mode", json!("V4"));
+    start["duration"] = json!({"secs": 5, "nanos": 0});
+    start["rate"] = json!({"Static": {"rps": 1.0}});
+    assert!(explain_test(&start).unwrap().contains(RELEASE));
+
+    // What these protocols waited for has not changed since.
+    for (protocol, target) in [("Udp", "udp://a:1"), ("Dns", "dns://a:1")] {
+        let mut test = test("connections.connection_policy", json!("KeepAlive"));
+        test["targets"] = json!([target]);
+        test["protocol"] = json!({"type": protocol, "domains": ["a"]});
+        if protocol == "Udp" {
+            test["protocol"].as_object_mut().unwrap().remove("domains");
+        }
+        let timeout = read(protocol, &test).request_timeout();
+        assert_eq!(timeout, Duration::from_secs(5), "{protocol}");
+    }
+}
+
 #[test]
 fn a_mixture_of_the_old_and_the_current_form_is_neither() {
     let old = written_by_69ae842();
@@ -562,9 +629,10 @@ fn a_mistake_in_the_current_format_does_not_make_it_old() {
         "rate": {"type": "Static", "rps": 1}});
     assert_eq!(explain_test(&minimal), None);
 
-    // These names are only known to older releases, whatever the value is.
+    // Older releases wrote these, and `null` for HTTP.
     for old in [
         json!({"connection_policy": null}),
+        json!({"protocol": null}),
         json!({"connections": {"request_timeout": null}}),
     ] {
         let mut test = minimal.clone();
@@ -629,6 +697,8 @@ fn a_test_with_a_placeholder_is_refused() {
             redis("command", json!(mark)),
             redis("args", json!(["a", mark])),
             http("tls_client", json!({"client_cert": mark})),
+            http("tls_client", json!({"client_key": mark})),
+            http("tls_client", json!({"ca_cert": mark})),
         ] {
             let error = test(option, &value).validate().unwrap_err().to_string();
             assert!(error.contains(option), "{option}: {error}");

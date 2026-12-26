@@ -5,15 +5,21 @@ mod common;
 use std::io::Write;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
 use futures_util::future::join_all;
+use futures_util::stream::FuturesUnordered;
+use futures_util::StreamExt;
 use http::Response;
 use netanvil_http::{HttpConfig, HttpExecutor};
-use netanvil_types::{ConnectionPolicy, CountDistribution, HttpRequestSpec, HttpVersion};
+use netanvil_types::target::Targets;
+use netanvil_types::{
+    ConnectionPolicy, ConnectionUse, CountDistribution, ExecutionError, ExecutionResult,
+    HttpRequestSpec, HttpVersion, RequestExecutor,
+};
 
 fn mixed(persistent_ratio: f64, lifetime: Option<CountDistribution>) -> ConnectionPolicy {
     ConnectionPolicy::Mixed {
@@ -454,5 +460,199 @@ fn http2_lifetime_survives_a_cancelled_request() {
             "{}",
             server.accepted()
         );
+    });
+}
+
+/// Those that still wait for a connection to a target that is not used any more count as well.
+#[test]
+fn requests_that_wait_are_counted_over_all_targets() {
+    // They never answer.
+    let servers =
+        [(), ()].map(|_| raw_server(|_, stream| while read_request(&stream).is_some() {}));
+    block_on(async {
+        let executor = executor(ConnectionPolicy::KeepAlive, 2);
+        let urls = servers.each_ref().map(RawServer::url);
+        let specs: Vec<_> = [3, 5]
+            .iter()
+            .zip(&urls)
+            .flat_map(|(n, url)| vec![get(url); *n])
+            .collect();
+        let context = context();
+        let mut requests: FuturesUnordered<_> = specs
+            .iter()
+            .map(|spec| executor.execute(spec, &context))
+            .collect();
+        let is_early = compio::time::timeout(Duration::from_millis(100), requests.next()).await;
+        assert!(is_early.is_err());
+        let expected = Some(ConnectionUse {
+            open: 4,
+            waiting: 1 + 3,
+            ..Default::default()
+        });
+        assert_eq!(executor.connection_use(), expected);
+        executor.update_targets(&Targets::from(urls[..1].to_vec()));
+        assert_eq!(executor.connection_use(), expected);
+        drop(requests);
+        sleep_ms(50).await;
+        assert_eq!(executor.connection_use(), Some(ConnectionUse::default()));
+    });
+}
+
+/// Two of three requests on each connection wait for the one that opens it, and that one
+/// waits for the limit.
+#[test]
+fn all_that_need_the_next_http2_connection_wait_for_the_limit() {
+    let server = hyper_server(None, |_| async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Response::new(full("hello"))
+    });
+    let executor = |request_timeout| {
+        HttpExecutor::with_config(HttpConfig {
+            connection_policy: fixed(3),
+            http_version: HttpVersion::Http2c,
+            max_connections: 1,
+            request_timeout,
+            ..Default::default()
+        })
+    };
+    let (spec, context) = (get(server.url("http")), context());
+    let run = |timeout, look: &dyn Fn(ConnectionUse)| {
+        block_on(async {
+            let executor = executor(timeout);
+            let requests = (0..9).map(|_| executor.execute(&spec, &context));
+            let requests: FuturesUnordered<_> = requests.collect();
+            let results = requests.collect::<Vec<_>>();
+            let mut results = std::pin::pin!(results);
+            let early = compio::time::timeout(Duration::from_millis(100), results.as_mut());
+            assert!(early.await.is_err());
+            look(executor.connection_use().unwrap());
+            let results = results.await;
+            assert_eq!(executor.connection_use().unwrap().waiting, 0);
+            results
+        })
+    };
+    let results = run(Duration::from_secs(20), &|now| {
+        assert_eq!((now.open, now.waiting), (1, 6));
+    });
+    results.iter().for_each(assert_ok);
+    let waits = results.iter().map(|r| r.timing.connection_wait);
+    let mut waits: Vec<_> = waits.collect();
+    waits.sort();
+    // The first three did not wait, and the others for one connection or for two.
+    assert_eq!(waits[2], Duration::ZERO);
+    assert!(waits[3] >= Duration::from_millis(150), "{waits:?}");
+    assert!(waits[6] >= Duration::from_millis(350), "{waits:?}");
+
+    // Those that never had one say nothing about the target.
+    let results = run(Duration::from_millis(150), &|_| ());
+    let gave_up = |r: &&ExecutionResult| matches!(r.error, Some(ExecutionError::Client(_)));
+    assert_eq!(results.iter().filter(gave_up).count(), 6, "{results:?}");
+}
+
+/// It keeps all connections busy, so that others wait for one is its fault too.
+#[test]
+fn a_target_that_never_replies_is_to_blame_over_http2_too() {
+    let silent = raw_server(|_, stream| while read_request(&stream).is_some() {});
+    let timeout = Duration::from_millis(300);
+    let gave_up = |connection_policy, http_version| {
+        block_on(async {
+            let executor = HttpExecutor::with_config(HttpConfig {
+                connection_policy,
+                http_version,
+                max_connections: 1,
+                request_timeout: timeout,
+                ..Default::default()
+            });
+            let request = |i: u64| {
+                let (executor, spec) = (&executor, get(silent.url()));
+                async move {
+                    sleep_ms(i * 10).await;
+                    send(executor, spec).await
+                }
+            };
+            let results = join_all((0..200).map(request)).await;
+            let of_client =
+                |r: &&ExecutionResult| matches!(r.error, Some(ExecutionError::Client(_)));
+            assert!(results.iter().all(|r| r.error.is_some()));
+            results.iter().filter(of_client).count()
+        })
+    };
+    // That is certain only after a while: about 45 were sent until then.
+    for policy in [fixed(10), fixed(100), ConnectionPolicy::KeepAlive] {
+        let count = gave_up(policy.clone(), HttpVersion::Http2c);
+        assert!(count < 100, "{count} of 200 with {policy:?}");
+    }
+}
+
+/// Requests that got their connection too late for a reply would only keep it from others.
+#[test]
+fn requests_over_http2_are_not_sent_too_late() {
+    let received = Arc::new(AtomicUsize::new(0));
+    let also_received = received.clone();
+    let server = hyper_server(None, move |_| {
+        also_received.fetch_add(1, Ordering::SeqCst);
+        async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            Response::new(full("hello"))
+        }
+    });
+    // 10 requests in 150 ms are possible, and 30 arrive.
+    let answered = block_on(async {
+        let executor = HttpExecutor::with_config(HttpConfig {
+            connection_policy: fixed(10),
+            http_version: HttpVersion::Http2c,
+            max_connections: 1,
+            request_timeout: Duration::from_millis(400),
+            ..Default::default()
+        });
+        let request = |i: u64| {
+            let (executor, spec) = (&executor, get(server.url("http")));
+            async move {
+                sleep_ms(i * 5).await;
+                send(executor, spec).await
+            }
+        };
+        let results = join_all((0..600).map(request)).await;
+        results.iter().filter(|r| r.error.is_none()).count()
+    });
+    let received = received.load(Ordering::SeqCst);
+    // About 19 of 20, and 1 of 20 if nothing were known about the replies.
+    assert!(
+        answered * 2 >= received,
+        "{answered} of {received} were answered"
+    );
+}
+
+/// hyper lets requests wait for a stream, and does not say how many. With a connection for
+/// each request, they wait for that.
+#[test]
+fn nobody_knows_how_many_wait_for_a_stream() {
+    let server = hello_server(None);
+    let url = server.url("http");
+    block_on(async {
+        let executor = http2(ConnectionPolicy::KeepAlive);
+        assert_ok(&send(&executor, get(&url)).await);
+        let one = ConnectionUse {
+            open: 1,
+            has_streams: true,
+            ..Default::default()
+        };
+        assert_eq!(executor.connection_use(), Some(one));
+    });
+    let silent = raw_server(|_, stream| while read_request(&stream).is_some() {});
+    block_on(async {
+        let executor = HttpExecutor::with_config(HttpConfig {
+            connection_policy: ConnectionPolicy::AlwaysNew,
+            http_version: HttpVersion::Http2c,
+            max_connections: 2,
+            ..Default::default()
+        });
+        let (spec, context) = (get(silent.url()), context());
+        let requests = (0..5).map(|_| executor.execute(&spec, &context));
+        let mut requests: FuturesUnordered<_> = requests.collect();
+        let is_early = compio::time::timeout(Duration::from_millis(100), requests.next()).await;
+        assert!(is_early.is_err());
+        let now = executor.connection_use().unwrap();
+        assert_eq!((now.open, now.waiting), (2, 3));
     });
 }

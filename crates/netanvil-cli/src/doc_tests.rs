@@ -582,9 +582,9 @@ impl Fixtures {
         }
         // Without the option, the certificates are in the directory of the reader.
         let has = |option: &str| words.iter().any(|word| word == option);
-        let is_service = ["agent", "leader", "leader-server"].contains(&command)
+        let needs_some = ["agent", "leader", "leader-server", "watch"].contains(&command)
             || command == "test" && has("--api-port");
-        if is_service && !has("--certs") {
+        if needs_some && !has("--certs") {
             let certs = self.machine.dir().path().to_str().unwrap();
             words.extend(["--certs".into(), certs.into()]);
         }
@@ -695,6 +695,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             certs,
             cpus: _,
             output: _,
+            dashboard: _,
         } => {
             let config = test.into_config(given).map_err(failed)?;
             crate::commands::test::check(config, api_port, certs).map_err(|f| failed(f.error))?;
@@ -707,6 +708,7 @@ fn check_cli(words: &[String]) -> Result<(), String> {
             certs,
             files,
             metrics_port,
+            dashboard: _,
         } => {
             let config = test.into_config(given).map_err(failed)?;
             crate::commands::leader::check(config, certs, files, metrics_port)
@@ -750,6 +752,13 @@ fn check_cli(words: &[String]) -> Result<(), String> {
                 .leader_api(api_files, exposure)
                 .map_err(failed)?;
             certificates.leader(files).map_err(failed)?;
+        }
+        Commands::Watch {
+            leader,
+            certs,
+            test: _,
+        } => {
+            crate::commands::watch::check(&leader, certs).map_err(failed)?;
         }
         Commands::Certs(args) => args.check().map_err(failed)?,
     }
@@ -1228,6 +1237,9 @@ const OF_ANOTHER_COMMAND: &[(&str, &str, &str)] = &[
     ("man/netanvil-cli-leader.1.scd", "--node-id", "agent"),
     // It says who has to be reached by which address.
     ("man/netanvil-cli-certs.1.scd", "--workers", "leader"),
+    ("man/netanvil-cli-watch.1.scd", "--dashboard", "test"),
+    ("man/netanvil-cli-watch.1.scd", "--listen", "leader-server"),
+    ("man/netanvil-dashboard.7.scd", "--leader", "watch"),
 ];
 
 fn options(command: &clap::Command) -> BTreeSet<String> {
@@ -1322,10 +1334,15 @@ fn manual_pages_name_all_options_and_no_others() {
         (
             "man/netanvil-rate-control.7.scd",
             BTreeSet::new(),
+            test_and_leader.clone(),
+        ),
+        (
+            "man/netanvil-dashboard.7.scd",
+            BTreeSet::new(),
             test_and_leader,
         ),
     ];
-    let commands = ["test", "agent", "leader", "leader-server", "certs"];
+    let commands = ["test", "agent", "leader", "leader-server", "watch", "certs"];
     let names: Vec<_> = commands
         .iter()
         .map(|name| format!("man/netanvil-cli-{name}.1.scd"))
@@ -1877,6 +1894,7 @@ fn limits_of_certificates() -> Vec<Place> {
         "man/netanvil-cli-leader.1.scd",
         "man/netanvil-cli-leader-server.1.scd",
     );
+    let watch = "man/netanvil-cli-watch.1.scd";
     let again = format!("files again every {} seconds", Files::READ_AGAIN.as_secs());
     let look = format!("very {} seconds", LOOK_AGAIN.as_secs());
     let mut places: Vec<Place> = [
@@ -1885,6 +1903,7 @@ fn limits_of_certificates() -> Vec<Place> {
         (leader, "A test that would take longer", &again),
         (daemon, "The daemon reads its files again", &again),
         (page, "What runs reads its files again", &again),
+        (watch, "\tThis reads the files again", &again),
         (
             architecture,
             "Agents get the list from their leaders.",

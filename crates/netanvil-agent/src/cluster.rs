@@ -37,7 +37,8 @@ pub(crate) fn add_to(routes: Routes<Agent>) -> Routes<Agent> {
         .add_large(drive, route!(revoked))
 }
 
-struct Refused(RefusalCode, String);
+#[derive(Debug)]
+pub(crate) struct Refused(RefusalCode, String);
 
 impl IntoResponse for Refused {
     fn into_response(self) -> Response {
@@ -367,15 +368,37 @@ async fn rate(
         (status = 409, body = Object, description = "It does not fit what the agent is doing, or comes from another version"),
     ),
     tag = "cluster")]
-async fn report(State(agent): State<Agent>, caller: Caller, body: Bytes) -> Answer<TestReport> {
+pub(crate) async fn report(
+    State(agent): State<Agent>,
+    caller: Caller,
+    body: Bytes,
+) -> Answer<TestReport> {
     let request: ReportRequest = parse(&body)?;
+    let insight = {
+        let mut node = agent.lock();
+        let test = addressed(&mut node, &request.test)?;
+        test.continue_for(&caller);
+        test.renew_lease(Duration::from_millis(request.heard_ms));
+        test.insight.clone()
+    };
+    let details = match &request.details {
+        Some(details) => Some(insight.answer(details).await),
+        None => None,
+    };
+    write_report(&agent, request.test, details).map(Json)
+}
+
+/// All but the `details` is from now.
+fn write_report(
+    agent: &Agent,
+    test_ref: TestRef,
+    details: Option<Details>,
+) -> Result<TestReport, Refused> {
     let mut node = agent.lock();
-    let test = addressed(&mut node, &request.test)?;
-    test.continue_for(&caller);
-    test.renew_lease(Duration::from_millis(request.heard_ms));
+    let test = addressed(&mut node, &test_ref)?;
     let accepted = test.owner.as_ref().map(|o| o.accepted);
-    Ok(Json(TestReport {
-        test: request.test,
+    Ok(TestReport {
+        test: test_ref,
         at_ms: accepted.map_or(0, |t| now().saturating_duration_since(t).as_millis() as u64),
         phase: match test.lease_has_ended() {
             // The engine has yet to notice.
@@ -387,7 +410,8 @@ async fn report(State(agent): State<Agent>, caller: Caller, body: Bytes) -> Answ
         warnings: test.warnings.clone(),
         workers: test.workers,
         window: test.progress.latest(),
-    }))
+        details,
+    })
 }
 
 /// End the test.

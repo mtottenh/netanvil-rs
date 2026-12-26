@@ -7,7 +7,8 @@ use hdrhistogram::Histogram;
 use netanvil_metrics::histogram::new_latency_histogram;
 use netanvil_metrics::AggregateMetrics;
 use netanvil_types::{
-    ClientSignal, MetricsSnapshot, SaturationAssessment, SaturationInfo, ServerSignal, WorkerDrops,
+    ClientSignal, ConnectionUse, MetricsSnapshot, SaturationAssessment, SaturationInfo,
+    ServerSignal, WorkerDrops,
 };
 
 use crate::timer_thread::{HandoutCounts, TimerStats};
@@ -80,6 +81,7 @@ const TICKS_TO_RECOVER: u32 = 2;
 #[derive(Clone, Copy)]
 struct WorkerLoad {
     in_flight: u64,
+    connections: Option<ConnectionUse>,
     capacity: u64,
     reported_at: Instant,
 }
@@ -141,6 +143,7 @@ impl SaturationDetector {
             workers: vec![
                 WorkerLoad {
                     in_flight: 0,
+                    connections: None,
                     capacity: 0,
                     reported_at: start,
                 };
@@ -194,15 +197,52 @@ impl SaturationDetector {
 
     /// A worker has reported.
     pub fn observe(&mut self, worker: usize, report: &MetricsSnapshot) {
+        self.observe_at(worker, report, netanvil_clock::now());
+    }
+
+    pub(crate) fn observe_at(
+        &mut self,
+        worker: usize,
+        report: &MetricsSnapshot,
+        reported_at: Instant,
+    ) {
         self.workers[worker] = WorkerLoad {
             in_flight: report.in_flight_count,
+            connections: report.connections,
             capacity: report.in_flight_capacity,
-            reported_at: netanvil_clock::now(),
+            reported_at,
         };
     }
 
     pub fn in_flight(&self) -> u64 {
         self.workers.iter().map(|w| w.in_flight).sum()
+    }
+
+    /// `None` if one of the workers does not know.
+    fn connections(&self) -> Option<ConnectionUse> {
+        self.workers.iter().map(|worker| worker.connections).sum()
+    }
+
+    /// For how long a worker has not reported, if that is too long.
+    pub fn silence(&self, worker: usize, now: Instant) -> Option<Duration> {
+        let silence = now.saturating_duration_since(self.workers[worker].reported_at);
+        (silence > 2 * self.report_interval + REPORT_GRACE).then_some(silence)
+    }
+
+    /// Requests that were due between the last two ticks.
+    pub fn due_in_last_tick(&self) -> f64 {
+        self.recent.ticks.back().map_or(0.0, |(_, _, due)| *due)
+    }
+
+    /// Requests that were due since the last tick until `time`, which is after the latest
+    /// change of the target.
+    pub fn due_until(&self, time: Instant) -> f64 {
+        self.due_before + self.due(self.target_since, time)
+    }
+
+    /// `now`, or the end of the test if that was earlier.
+    pub fn within_test(&self, now: Instant) -> Instant {
+        self.end.map_or(now, |end| end.min(now))
     }
 
     /// Requests that the timer thread has dropped so far, not counting those of
@@ -253,9 +293,6 @@ impl SaturationDetector {
             .map(|(now, earlier)| now.since(earlier))
             .collect();
         let new: HandoutCounts = per_worker.iter().copied().sum();
-        let longest_silence = 2 * self.report_interval + REPORT_GRACE;
-        let responsive =
-            |w: &WorkerLoad| now.saturating_duration_since(w.reported_at) <= longest_silence;
         self.usual_speed.observe(tick.service_time_histogram());
         let mut load = Load {
             expected,
@@ -263,7 +300,7 @@ impl SaturationDetector {
             dropped: new.dropped,
             ..self.state(total)
         };
-        let unresponsive = !self.workers.iter().all(responsive);
+        let unresponsive = (0..self.workers.len()).any(|w| self.silence(w, now).is_some());
         let service_p99 = total.service_time_histogram().value_at_quantile(0.99);
         load.stalled = self.stall.is_stalled(
             now,
@@ -340,6 +377,8 @@ impl SaturationDetector {
         };
         let mut info = SaturationInfo {
             rate_achievement: achievement(counts.requests, self.expected),
+            // Those of the last moment say nothing about the test.
+            connections: None,
             ..assess(&load, total)
         };
         let per_worker: Vec<_> = timer.per_worker_measured().collect();
@@ -362,6 +401,7 @@ impl SaturationDetector {
     fn state(&self, total: &AggregateMetrics) -> Load {
         Load {
             in_flight: self.in_flight(),
+            connections: self.connections(),
             in_flight_capacity: self.workers.iter().map(|w| w.capacity).sum(),
             usual_service_ns: self.usual_speed.of(total),
             ..Default::default()
@@ -423,6 +463,8 @@ pub(crate) struct Load {
     /// Requests in flight now, and the limit (0 = unlimited).
     pub in_flight: u64,
     pub in_flight_capacity: u64,
+    /// How the connections are used now, if that is known.
+    pub connections: Option<ConnectionUse>,
     /// The server stopped answering, see [`StallDetector`].
     pub stalled: bool,
     /// That was so until the end of the test.
@@ -562,6 +604,7 @@ pub(crate) fn assess(load: &Load, metrics: &AggregateMetrics) -> SaturationInfo 
         assessment: SaturationAssessment::Healthy,
         in_flight_drops: metrics.counts().in_flight_drops,
         in_flight_count: load.in_flight,
+        connections: load.connections,
         in_flight_capacity: load.in_flight_capacity,
         server_signals: server_signals(load, metrics),
         client_signals: Vec::new(),
@@ -650,8 +693,11 @@ fn client_signals(
     let too_few = attempted + tolerance < 0.9 * load.expected;
 
     let requests = metrics.total_requests();
-    let late = are_enough(metrics.total_delay_count_over_1ms(), requests)
-        && (info.scheduling_delay_mean_ns > 5_000_000 || info.delayed_request_ratio > 0.10);
+    let late = is_late(
+        requests,
+        metrics.total_delay_count_over_1ms(),
+        metrics.total_delay_sum_ns(),
+    );
     let too_busy = info.backpressure_ratio > MAX_DROPPED
         || never_started(load, metrics) as f64 > 0.05 * attempted;
     let counts = metrics.counts();
@@ -669,6 +715,13 @@ fn client_signals(
             counts.many_gave_up() || waits_dominate(metrics),
         ),
     ])
+}
+
+/// Whether a worker, or all of them together, starts its requests late: 5 ms on
+/// average, or more than a tenth of them by a millisecond. `delayed` is how many.
+pub fn is_late(requests: u64, delayed: u64, delay_sum_ns: u64) -> bool {
+    let mean_ns = delay_sum_ns.checked_div(requests).unwrap_or(0);
+    are_enough(delayed, requests) && (mean_ns > 5_000_000 || ratio(delayed, requests) > 0.10)
 }
 
 /// Mean wait for a connection that is worth telling.

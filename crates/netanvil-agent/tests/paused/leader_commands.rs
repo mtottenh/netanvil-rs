@@ -125,7 +125,11 @@ impl Agent {
     /// `heard_ms`.
     fn request(&self, test: TestRef) -> ReportRequest {
         let heard_ms = self.heard.get();
-        ReportRequest { test, heard_ms }
+        ReportRequest {
+            test,
+            heard_ms,
+            details: None,
+        }
     }
 
     fn report(&self, id: &str) -> TestReport {

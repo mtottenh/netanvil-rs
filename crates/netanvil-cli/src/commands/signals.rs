@@ -1,3 +1,6 @@
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
@@ -16,11 +19,14 @@ const PATIENCE: Duration = Duration::from_secs(2);
 /// `timeout`, send theirs to a process and then to its group.
 const SAME: Duration = Duration::from_millis(200);
 
-/// How long the last words may take. Nobody may be reading them.
+/// How long the last words may take, and whoever reads them. Nobody may do that.
 const LAST_WORDS: Duration = Duration::from_millis(500);
 
 /// The first signal that arrived since this program handles them, or 0.
 static RECEIVED: AtomicI32 = AtomicI32::new(0);
+
+/// Whether this program is ending, and what signals do is settled.
+static IS_ENDING: Mutex<bool> = Mutex::new(false);
 
 /// What asks this program to end: Ctrl-C and `kill`. A signal that was ignored when
 /// this program was started stays ignored. A shell without job control wants that for
@@ -35,15 +41,15 @@ impl Signals {
     /// To be called once.
     pub fn new() -> anyhow::Result<Self> {
         const FAILED: &str = "cannot wait for signals";
-        stderr::prepare().context(FAILED)?;
-        let mut of = |signal: libc::c_int| {
+        let stderr = stderr::get();
+        let of = |signal: libc::c_int| {
             if is_ignored(signal) {
                 return Ok(None);
             }
             let note = move || {
                 let (first, other) = (Ordering::SeqCst, Ordering::SeqCst);
                 let _ = RECEIVED.compare_exchange(0, signal, first, other);
-                stderr::hurry();
+                stderr.hurry();
             };
             // SAFETY: a handler may use atomic numbers and `hurry`.
             unsafe { signal_hook_registry::register(signal, note) }.context(FAILED)?;
@@ -57,28 +63,30 @@ impl Signals {
         })
     }
 
-    pub async fn next(&mut self) {
+    /// Which one has arrived.
+    pub async fn next(&mut self) -> libc::c_int {
         async fn receive(signal: &mut Option<Signal>) {
             match signal {
                 Some(signal) => drop(signal.recv().await),
                 None => std::future::pending().await,
             }
         }
-        loop {
-            tokio::select! {
-                _ = receive(&mut self.interrupt) => {},
-                _ = receive(&mut self.terminate) => {},
-            }
+        let signal = loop {
+            let signal = tokio::select! {
+                _ = receive(&mut self.interrupt) => libc::SIGINT,
+                _ = receive(&mut self.terminate) => libc::SIGTERM,
+            };
             match self.first {
                 Some(first) if first.elapsed() < SAME => {}
-                _ => break,
+                _ => break signal,
             }
-        }
+        };
         self.first.get_or_insert_with(Instant::now);
+        signal
     }
 }
 
-fn is_ignored(signal: libc::c_int) -> bool {
+pub fn is_ignored(signal: libc::c_int) -> bool {
     // SAFETY: all zeros are a valid value, and without a new action, this only
     // writes the present one to it.
     unsafe {
@@ -91,6 +99,10 @@ fn is_ignored(signal: libc::c_int) -> bool {
 /// Lets signals end this program again. Handlers stay for good otherwise, so
 /// nobody could interrupt a write that blocks.
 fn default_actions() {
+    let is_ending = lock(&IS_ENDING);
+    if *is_ending {
+        return;
+    }
     let handled = [libc::SIGINT, libc::SIGTERM].into_iter();
     for signal in handled.filter(|&signal| !is_ignored(signal)) {
         // SAFETY: the default action runs no code of this program. Tokio
@@ -111,6 +123,9 @@ pub fn end_if_interrupted() {
 
 fn die_of(signal: libc::c_int) -> ! {
     default_actions();
+    // The next one may set handlers of its own, which other threads must not take away.
+    *lock(&IS_ENDING) = true;
+    netanvil_dashboard::interrupt_others(let_readers_finish);
     // SAFETY: both are always safe to call. An ordinary exit would take apart what
     // other threads are still using.
     unsafe {
@@ -119,6 +134,26 @@ fn die_of(signal: libc::c_int) -> ! {
         // of the signal.
         libc::_exit(128 + signal)
     }
+}
+
+/// Whoever reads the result from a pipe is about to be interrupted as well. Let them finish
+/// before that. Some only begin when they know that this is all.
+fn let_readers_finish() {
+    let stdout = stderr::metadata(&std::io::stdout()).map(|file| file.file_type());
+    if !stdout.is_some_and(|kind| kind.is_fifo() || kind.is_socket()) {
+        return;
+    }
+    if let Ok(nowhere) = File::options().write(true).open("/dev/null") {
+        // SAFETY: this closes the pipe here, and what is still printed goes nowhere.
+        let close = |stream| unsafe { libc::dup2(nowhere.as_raw_fd(), stream) };
+        // As with 2>&1.
+        if stderr::is_stdout() {
+            stderr::get().close_again();
+            close(libc::STDERR_FILENO);
+        }
+        close(libc::STDOUT_FILENO);
+    }
+    std::thread::sleep(LAST_WORDS);
 }
 
 /// How signals end the commands that run one test. The first one stops the load, so
@@ -170,17 +205,18 @@ impl Interrupts {
             .name("netanvil-signals".into())
             .spawn(move || {
                 runtime.block_on(async {
-                    signals.next().await;
-                    if !interrupt(&test, Nth::First) {
+                    let signal = signals.next().await;
+                    if !interrupt(&test, Nth::First, signal) {
                         let error = "the test was stopped by a signal before it started";
                         leave(&test, error, output);
                     }
                     let second = tokio::time::timeout(SAME, signals.next()).await;
                     expect_another(&test);
-                    if second.is_err() {
-                        signals.next().await;
-                    }
-                    interrupt(&test, Nth::Second);
+                    let signal = match second {
+                        Ok(signal) => signal,
+                        Err(_) => signals.next().await,
+                    };
+                    interrupt(&test, Nth::Second, signal);
                     let _ = tokio::time::timeout(PATIENCE, signals.next()).await;
                     leave(&test, last_words, output);
                 })
@@ -225,8 +261,8 @@ impl Interrupts {
     }
 }
 
-fn lock(test: &Mutex<Interruptible>) -> MutexGuard<'_, Interruptible> {
-    test.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The first signal does not arrive again.
@@ -239,7 +275,7 @@ fn expect_another(test: &Mutex<Interruptible>) {
 }
 
 /// Returns `false` if there is no test yet.
-fn interrupt(test: &Mutex<Interruptible>, nth: Nth) -> bool {
+fn interrupt(test: &Mutex<Interruptible>, nth: Nth, signal: libc::c_int) -> bool {
     let mut test = lock(test);
     let test = &mut *test;
     let Some(stop) = &test.stop else {
@@ -262,6 +298,7 @@ fn interrupt(test: &Mutex<Interruptible>, nth: Nth) -> bool {
                  this again",
         }
     );
+    netanvil_dashboard::received(signal);
     true
 }
 
@@ -270,6 +307,9 @@ fn leave(test: &Mutex<Interruptible>, error: &'static str, output: OutputFormat)
     // Never released, so that nobody writes a result meanwhile.
     let test = lock(test);
     if !test.is_over {
+        // Also what was said while a view was on the terminal.
+        netanvil_dashboard::restore(LAST_WORDS);
+        stderr::get().uncover(Duration::ZERO);
         if let Some(dir) = &test.temporary {
             // Only temporary files are lost, or left behind.
             let _ = std::fs::remove_dir_all(dir);
@@ -277,6 +317,7 @@ fn leave(test: &Mutex<Interruptible>, error: &'static str, output: OutputFormat)
         let (done, is_done) = mpsc::channel();
         let words = std::thread::Builder::new().spawn(move || {
             note(format_args!("Error: {error}\n"));
+            stderr::get().flush();
             output.failure(error);
             let _ = done.send(());
         });

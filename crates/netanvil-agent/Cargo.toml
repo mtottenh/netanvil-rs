@@ -21,6 +21,7 @@ serde_json = { workspace = true }
 flume = { workspace = true }
 tracing = { workspace = true }
 hostname = "0.4"
+libc = { workspace = true }
 utoipa = { workspace = true }
 
 [features]

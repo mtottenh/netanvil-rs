@@ -62,9 +62,10 @@ pub struct TestOptions {
     pub on_progress: Option<crate::ProgressCallback>,
     /// Commands for mid-test control (HTTP API, distributed leader).
     pub external_commands: Option<flume::Receiver<WorkerCommand>>,
-    /// These commands do nothing but end the test, so its rate is never above that
-    /// of the configuration.
-    pub only_stops: bool,
+    /// Leave the automatic limit of requests in flight as it is without commands. It
+    /// follows from the highest rate of the configuration, so a higher one that is
+    /// held by hand can reach it.
+    pub keep_in_flight_limit: bool,
     /// Push-based signals, read each coordinator tick. They override polled
     /// signals (from config) with the same key.
     pub pushed_signal_source: Option<crate::SignalSourceFn>,
@@ -91,6 +92,9 @@ pub struct TestOptions {
     pub on_drain: Option<Box<dyn FnOnce()>>,
     /// Invoked before the threads are started.
     pub on_layout: Option<LayoutCallback>,
+    /// Told what each worker does. Invoked each coordinator tick between
+    /// `on_window` and `on_progress`.
+    pub workers_observer: Option<Box<dyn crate::WorkersObserver>>,
 }
 
 /// Builder for configuring and running a load test with any protocol.
@@ -172,12 +176,10 @@ where
         self
     }
 
-    /// Like [`external_commands`](Self::external_commands), for commands that only
-    /// end the test. Limits that depend on the rate are then those of a test
-    /// without commands.
-    pub fn stop_commands(mut self, rx: flume::Receiver<WorkerCommand>) -> Self {
-        self.options.only_stops = true;
-        self.external_commands(rx)
+    /// See [`TestOptions::keep_in_flight_limit`].
+    pub fn keep_in_flight_limit(mut self) -> Self {
+        self.options.keep_in_flight_limit = true;
+        self
     }
 
     /// Set a push-based signal source. Read each coordinator tick.
@@ -243,6 +245,12 @@ where
         self
     }
 
+    /// Set an observer that is told what each worker does.
+    pub fn watch_workers(mut self, observer: Box<dyn crate::WorkersObserver>) -> Self {
+        self.options.workers_observer = Some(observer);
+        self
+    }
+
     /// Build and run the test. Blocks until completion.
     ///
     /// Fails if the configuration is unusable, if the threads do not get ready
@@ -252,7 +260,7 @@ where
         let TestOptions {
             on_progress,
             external_commands,
-            only_stops,
+            keep_in_flight_limit,
             pushed_signal_source,
             event_recorder_factory,
             open_event_recorders,
@@ -262,6 +270,7 @@ where
             on_window,
             on_drain,
             on_layout,
+            workers_observer,
         } = self.options;
         let config = self.config;
         // The coordinator starts threads and waits for them. Among the tasks of
@@ -276,7 +285,8 @@ where
         // Declared early, to be removed last if the test does not start.
         let new_trace;
         let keep_event_records;
-        let plan = Plan::new(&config, external_commands.is_some() && !only_stops)?;
+        let rate_can_be_overridden = external_commands.is_some() && !keep_in_flight_limit;
+        let plan = Plan::new(&config, rate_can_be_overridden)?;
         if let Some(callback) = on_layout {
             callback(plan.layout());
         }
@@ -437,6 +447,9 @@ where
         }
         if let Some(callback) = on_window {
             coordinator.on_window(callback);
+        }
+        if let Some(observer) = workers_observer {
+            coordinator.watch_workers(observer);
         }
         if let Some(callback) = on_drain {
             coordinator.on_drain(callback);

@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use axum::http::StatusCode;
 use netanvil_proto::cluster::{LastUse, TestRef};
+use netanvil_proto::log::Log;
 use netanvil_proto::{LiveView, ResultDocument};
 use netanvil_serve::{
     shortened, timestamp, Caller, ClientTls, JsonSize, Permission, Refused, Who, MAX_BODY_BYTES,
@@ -28,6 +29,7 @@ use crate::coordinator::{
     longest, DistributedCoordinator, DistributedTestResult, LeaderCommand, NodeStatus,
 };
 use crate::leader_server::LeaderMetricsState;
+use crate::live::{Live, News, Question};
 use crate::result_store::{entry_json, in_excess, Files, ResultStore, StoredTestEntry};
 use crate::signal::HttpSignalPoller;
 use crate::test_info::{plugin_sha256, TestId, TestInfo, TestStatus};
@@ -50,6 +52,8 @@ pub struct TestQueue {
     /// Tells the scheduler that there is something to do.
     changed: Arc<tokio::sync::Notify>,
     policy: Arc<SubmissionPolicy>,
+    /// For those who watch a test.
+    live: Option<Live>,
 }
 
 struct QueueInner {
@@ -139,11 +143,14 @@ struct RunningTest {
 }
 
 /// Why a command was not passed on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NotSent {
+    #[error("the test is not running")]
     NotRunning,
+    #[error("the test is ending and sends no more requests")]
     Ending,
     /// Not for this client.
+    #[error("{}", .0.error)]
     NotAllowed(Refused),
 }
 
@@ -309,9 +316,17 @@ impl TestQueue {
             })),
             changed: Arc::default(),
             policy: Arc::new(policy),
+            live: None,
         };
         queue.changed.notify_one();
         queue
+    }
+
+    /// Let somebody [`look`](Self::look) at the running test. `log` is what this process
+    /// says.
+    pub fn for_watchers(mut self, log: Arc<Log>) -> Self {
+        self.live = Some(Live::new(log));
+        self
     }
 
     /// The state of all tests. If a request has panicked while it held this, all others
@@ -483,6 +498,15 @@ impl TestQueue {
         progress
     }
 
+    /// What is new about a test for somebody who watches it, and how it is. `None` if
+    /// there is no such test.
+    pub fn look(&self, id: &TestId, question: &Question) -> Option<(TestInfo, News)> {
+        // Before the news, so that those about a test that is over are the last ones.
+        let info = self.get_info(id)?;
+        let news = self.live.as_ref().map(|live| live.look(id, question));
+        Some((info, news.unwrap_or_default()))
+    }
+
     /// Pass a change to the running test, for somebody who may control it.
     fn change(
         &self,
@@ -576,10 +600,20 @@ impl TestQueue {
     /// has ended by itself is not cancelled by the first call, as the client could not
     /// know that. The second call ends the wait for requests in flight.
     pub fn cancel(&self, id: &TestId, by: &Caller) -> Result<CancelResult, Refused> {
+        self.end(id, None, by)
+    }
+
+    /// The same for somebody who knows whether the test still sends requests: `now`
+    /// says whether to wait for those in flight. Calling it again changes nothing.
+    pub fn stop(&self, id: &TestId, now: bool, by: &Caller) -> Result<CancelResult, Refused> {
+        self.end(id, Some(now), by)
+    }
+
+    fn end(&self, id: &TestId, now: Option<bool>, by: &Caller) -> Result<CancelResult, Refused> {
         let (result, to_store) = {
             let mut inner = self.lock();
             inner.check_control(id, by)?;
-            inner.cancel(id, Some(by.who()))
+            inner.cancel(id, now, Some(by.who()))
         };
         Ok(match self.store(to_store) {
             Err(e) if e.can_run_again => CancelResult::NotForGood(e.why),
@@ -611,11 +645,29 @@ impl TestQueue {
 
     /// Cancel a test of this process, from [`enqueue_own`](Self::enqueue_own).
     pub fn cancel_own(&self, id: &TestId) -> CancelResult {
+        self.end_own(id, None)
+    }
+
+    /// The same as [`stop`](Self::stop) for such a test.
+    pub fn stop_own(&self, id: &TestId, now: bool) -> CancelResult {
+        self.end_own(id, Some(now))
+    }
+
+    fn end_own(&self, id: &TestId, now: Option<bool>) -> CancelResult {
         let mut inner = self.lock();
-        match inner.open(id).is_some_and(|entry| entry.bytes.is_none()) {
+        match inner.is_own(id) {
             // Such a test is not stored.
-            true => inner.cancel(id, None).0,
+            true => inner.cancel(id, now, None).0,
             false => CancelResult::NotFound,
+        }
+    }
+
+    /// Hold the rate of a running test of this process, or release it.
+    pub fn hold_own(&self, id: &TestId, command: HoldCommand) -> Result<(), NotSent> {
+        let mut inner = self.lock();
+        match inner.is_own(id) {
+            true => inner.send(id, LeaderCommand::Hold(command)).map(|_| ()),
+            false => Err(NotSent::NotRunning),
         }
     }
 
@@ -688,7 +740,9 @@ impl TestQueue {
                     };
                     match artifacts {
                         Ok(_artifacts) => {
-                            self.run_test(id, test, &connect, &config, &leader_id).await
+                            let run =
+                                self.run_test(id, submitted, test, &connect, &config, &leader_id);
+                            run.await
                         }
                         Err(e) => self.fail_first(&id, e.to_string()),
                     }
@@ -737,6 +791,7 @@ impl TestQueue {
     async fn run_test<C: NodeClient + 'static>(
         &self,
         id: TestId,
+        submitted: bool,
         own: TestConfig,
         connect: &impl Fn(&Arc<dyn ClientTls>) -> Result<C, String>,
         config: &QueueConfig,
@@ -755,6 +810,9 @@ impl TestQueue {
             }
             Err(e) => return self.fail_first(&id, e),
         };
+        if let Some(live) = &self.live {
+            coordinator.set_live(live.clone());
+        }
         let metrics = metrics.or(config.external_metrics.clone());
         if let Some(source) = metrics {
             coordinator.set_signal_source(HttpSignalPoller::new(source).into_source());
@@ -772,7 +830,7 @@ impl TestQueue {
         let ended = is_ending.clone();
         coordinator.on_load_ended(move || ended.store(true, Ordering::Relaxed));
 
-        let to_store = {
+        let (to_store, shown) = {
             // In one step, so that everybody always finds the test in one state.
             let mut inner = self.lock();
             if inner.closing {
@@ -792,7 +850,8 @@ impl TestQueue {
                 is_ending,
                 was_cancelled: false,
             });
-            entry.bytes.map(|_| (entry, files))
+            let shown = entry.config.clone();
+            (entry.bytes.map(|_| (entry, files)), shown)
         };
         if let Some((entry, files)) = to_store {
             let entry = entry.to_store(None);
@@ -804,8 +863,14 @@ impl TestQueue {
             }
             self.lock().store.has_written(&entry);
         }
+        if let Some(live) = &self.live {
+            live.begin(&id, submitted, &shown);
+        }
         let outcome = coordinator.run().await;
         config.leader_metrics.test_ended();
+        if let Some(live) = &self.live {
+            live.end(outcome.as_ref().map_or(&[], |result| &result.nodes));
+        }
         self.record_outcome(outcome);
     }
 
@@ -997,6 +1062,11 @@ impl QueueInner {
         self.running.as_mut().filter(|r| r.entry.info.id == *id)
     }
 
+    /// Whether that is a test of this process, which is not over.
+    fn is_own(&self, id: &TestId) -> bool {
+        self.open(id).is_some_and(|entry| entry.bytes.is_none())
+    }
+
     /// Whether somebody may control this test, if there is one.
     fn check_control(&self, id: &TestId, by: &Caller) -> Result<(), Refused> {
         let Some(info) = self.info(id) else {
@@ -1022,31 +1092,38 @@ impl QueueInner {
         Ok(&mut test.entry.info)
     }
 
-    /// See [`TestQueue::cancel`]. If the test has ended with this, that has to be stored.
-    fn cancel(&mut self, id: &TestId, by: Option<&Who>) -> (CancelResult, Option<ToStore>) {
+    /// See [`TestQueue::cancel`] and, if `now` is given, [`TestQueue::stop`]. If the test
+    /// has ended with this, that has to be stored.
+    fn cancel(
+        &mut self,
+        id: &TestId,
+        now: Option<bool>,
+        by: Option<&Who>,
+    ) -> (CancelResult, Option<ToStore>) {
         if let Some(mut entry) = self.pending.remove(id) {
             entry.info.stopped_by = by.cloned();
             let to_store = self.end(entry, TestStatus::Cancelled, None, None);
             return (CancelResult::Cancelled, to_store);
         }
-        (self.cancel_running(id, by), None)
+        (self.cancel_running(id, now, by), None)
     }
 
-    fn cancel_running(&mut self, id: &TestId, by: Option<&Who>) -> CancelResult {
+    fn cancel_running(&mut self, id: &TestId, now: Option<bool>, by: Option<&Who>) -> CancelResult {
         let running = self.running.as_mut();
         if let Some(running) = running.filter(|test| test.entry.info.id == *id) {
             let is_second = std::mem::replace(&mut running.was_cancelled, true);
-            if is_second && !self.store.unwanted().contains(&id.0) {
+            let now = now.unwrap_or(is_second);
+            if now && !self.store.unwanted().contains(&id.0) {
                 let mut ids = self.store.unwanted().to_vec();
                 ids.push(id.0.clone());
                 self.store.set_unwanted(ids);
             }
             let was_ending = running.is_ending.swap(true, Ordering::Relaxed);
-            let _ = running.commands.send(match is_second {
+            let _ = running.commands.send(match now {
                 true => LeaderCommand::CancelNow,
                 false => LeaderCommand::Cancel,
             });
-            if was_ending && !is_second {
+            if was_ending && !now {
                 return CancelResult::OnlyWaiting;
             }
             let stopped_by = &mut running.entry.info.stopped_by;
@@ -1253,6 +1330,16 @@ pub enum CancelResult {
     AlreadyDone(TestStatus),
     /// No test with this ID.
     NotFound,
+}
+
+impl CancelResult {
+    /// Whether the test ends earlier than it would have ended.
+    pub fn cuts_off(&self) -> bool {
+        match self {
+            Self::Cancelled | Self::NotForGood(_) | Self::Stopping => true,
+            Self::OnlyWaiting | Self::AlreadyDone(_) | Self::NotFound => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1493,7 +1580,7 @@ mod tests {
         let queue = TestQueue::new(ResultStore::open(dir.path(), 10).unwrap());
         let olga = operator("olga");
         let id = submit(&queue, &olga);
-        let (result, to_store) = queue.lock().cancel(&id, Some(olga.who()));
+        let (result, to_store) = queue.lock().cancel(&id, None, Some(olga.who()));
         assert_eq!(result, CancelResult::Cancelled);
         let shown = || {
             let of_list = queue.list().into_iter().map(|test| test.status);
@@ -1649,6 +1736,9 @@ mod tests {
             let info = queue.get_info(&id).unwrap();
             assert_eq!(info.status, status);
             assert_eq!(info.stopped_by.is_some(), cancelled);
+            let again = queue.cancel(&id, &operator("olga")).unwrap();
+            assert_eq!(again, CancelResult::AlreadyDone(status));
+            assert!(!again.cuts_off());
         }
     }
 
@@ -1663,6 +1753,7 @@ mod tests {
             (&bob, CancelResult::Stopping, Some(&bob)),
             (&ann, CancelResult::Stopping, Some(&bob)),
         ] {
+            assert_eq!(result.cuts_off(), stopped_by.is_some());
             assert_eq!(queue.cancel(&id, by), Ok(result));
             let info = queue.get_info(&id).unwrap();
             assert_eq!(info.stopped_by.as_ref(), stopped_by.map(Caller::who));

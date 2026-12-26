@@ -4,6 +4,7 @@ pub mod leader;
 pub mod leader_server;
 pub mod signals;
 pub mod test;
+pub mod watch;
 
 use anyhow::Context;
 use netanvil_serve::{Access, Port, Service};

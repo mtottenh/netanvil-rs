@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use compio::net::UdpSocket;
-use netanvil_types::{ClientError, ExecutionError};
+use netanvil_types::{ClientError, ConnectionUse, ExecutionError};
 
 use crate::attempt::Attempt;
 use crate::connect::{close_socket, ConnectOptions};
@@ -157,6 +157,15 @@ impl UdpSockets {
         }
         self.port_tries.set(MIN_PORT_TRIES.max(tries / 2));
         Ok(found)
+    }
+
+    /// How many there are, and how many requests wait for one.
+    pub fn connection_use(&self) -> ConnectionUse {
+        ConnectionUse {
+            // An option can have set the only limit as well.
+            at_file_limit: false,
+            ..self.pool.connection_use()
+        }
     }
 
     /// A reply arrived, so it may be clear by now that others will not. Give

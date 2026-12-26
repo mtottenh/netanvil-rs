@@ -18,8 +18,8 @@ use netanvil_net::ReusePolicy;
 use netanvil_types::config::HttpVersion;
 use netanvil_types::target::Targets;
 use netanvil_types::{
-    ConnectionPolicy, ExecutionError, ExecutionResult, HttpRequestSpec, RequestContext,
-    RequestExecutor,
+    ConnectionPolicy, ConnectionUse, ExecutionError, ExecutionResult, HttpRequestSpec,
+    RequestContext, RequestExecutor,
 };
 
 use crate::config::{CaptureHeaders, HttpConfig};
@@ -27,7 +27,7 @@ use crate::connect::{Connector, Endpoint, TlsSetup};
 use crate::deadline::Deadlines;
 use crate::error;
 use crate::observed::ObserveConfig;
-use crate::pool::{Checkout, Conn, HttpRequest, Origin, Retry, SendFailure};
+use crate::pool::{Checkout, Conn, HttpRequest, InAll, Origin, Retry, SendFailure};
 use crate::progress::Progress;
 use crate::tasks::Tasks;
 
@@ -63,6 +63,8 @@ pub struct HttpExecutor {
     connector: Connector,
     reuse: Rc<ReusePolicy>,
     origins: RefCell<HashMap<OriginKey, Rc<Origin>>>,
+    /// The counters of all origins.
+    in_all: Rc<InAll>,
     urls: RefCell<HashMap<String, Rc<Target>>>,
     deadlines: Rc<Deadlines>,
     tasks: Rc<Tasks>,
@@ -117,6 +119,7 @@ impl HttpExecutor {
     ) -> Self {
         let tasks = Rc::<Tasks>::default();
         Self {
+            in_all: Rc::default(),
             connector: Connector::new(config.clone(), tls, observe, tasks.clone()),
             deadlines: Deadlines::new(config.request_timeout),
             reuse: Rc::new(ReusePolicy::new(config.connection_policy.clone())),
@@ -208,6 +211,7 @@ impl HttpExecutor {
                 self.reuse.clone(),
                 is_h2,
                 self.tasks.clone(),
+                self.in_all.clone(),
             )
         });
         let path = match absolute.path_and_query().map_or("", |path| path.as_str()) {
@@ -413,6 +417,17 @@ impl RequestExecutor for HttpExecutor {
             Err(_elapsed) => Some(progress.timed_out()),
         };
         progress.into_result(context, error)
+    }
+
+    fn connection_use(&self) -> Option<ConnectionUse> {
+        Some(ConnectionUse {
+            open: self.in_all.open.get() as u64,
+            waiting: self.in_all.waiting.get() as u64,
+            // There is only one limit.
+            at_file_limit: false,
+            // hyper lets requests wait for one, and does not say how many.
+            has_streams: self.origins.borrow().values().any(|o| o.is_h2()),
+        })
     }
 
     fn update_targets(&self, targets: &Targets) {

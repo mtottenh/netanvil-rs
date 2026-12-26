@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arrow_array::{Array, BooleanArray};
 use arrow_ipc::reader::StreamReader;
-use netanvil_core::{SendPermit, TestResult, WorkerCommand};
+use netanvil_core::{SendPermit, TestResult, WorkerCommand, WorkersObserver, WorkersUpdate};
 #[cfg(feature = "v8")]
 use netanvil_runner::allow_js_plugins;
 use netanvil_runner::{prepare, prepare_on, run, Hooks, Machine};
@@ -1300,6 +1300,46 @@ fn hooks_connect_the_caller_to_the_test() {
     assert!(seen.contains(&"signals") && seen.contains(&"progress"));
 }
 
+struct Onlooker(flume::Sender<Vec<u64>>);
+
+impl WorkersObserver for Onlooker {
+    fn is_interested(&self) -> bool {
+        true
+    }
+
+    fn update(&mut self, update: &WorkersUpdate) {
+        let requests = update.workers.iter().map(|w| w.counts.requests);
+        let _ = self.0.send(requests.collect());
+    }
+}
+
+/// Whoever looks at a test learns what each worker does and which CPU it has, and
+/// changes nothing by that.
+#[test]
+fn an_onlooker_sees_the_workers_and_changes_nothing() {
+    let _alone = alone();
+    let server = recording::http();
+    let test = || config(&[url(&server, "http")], None);
+    let planned = run_clean(test()).saturation.in_flight_capacity;
+
+    let (_command_tx, command_rx) = flume::unbounded();
+    let (layout_tx, layout_rx) = flume::unbounded();
+    let (seen_tx, seen_rx) = flume::unbounded();
+    let hooks = Hooks::new()
+        .commands(command_rx)
+        .keep_in_flight_limit()
+        .on_layout(move |layout| {
+            let _ = layout_tx.send(layout.clone());
+        })
+        .watch_workers(Onlooker(seen_tx));
+    let result = run(test(), hooks).unwrap();
+    assert_eq!(result.saturation.in_flight_capacity, planned);
+    assert_eq!(layout_rx.drain().count(), 1);
+    let seen: Vec<_> = seen_rx.drain().collect();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].len() == 1 && seen[0][0] > 0, "{seen:?}");
+}
+
 /// The gate, the signal and the commands of a caller are those of the engine.
 /// What a test does while it waits, and that the wait is not part of it, is
 /// stated to the millisecond in `engine_with_target.rs` of netanvil-core.
@@ -1416,7 +1456,7 @@ fn commands_that_can_only_stop_a_test_do_not_raise_the_in_flight_limit() {
     let (_all, all) = flume::unbounded();
     for (hooks, expected) in [
         // 50 per second, for at most 30 seconds each.
-        (Hooks::new().stop_commands(stop), 1500),
+        (Hooks::new().commands(stop).keep_in_flight_limit(), 1500),
         (Hooks::new().commands(all), 4096),
     ] {
         let config = TestConfig {

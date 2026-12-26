@@ -15,6 +15,7 @@ use netanvil_core::{SendPermit, TestResult, WorkerCommand, THREAD_EXIT_TIMEOUT};
 use netanvil_proto::cluster::{
     random_id, LastUse, TestPhase, TestRef, MAX_AGENT_ERROR_BYTES, MAX_LEADERS,
 };
+use netanvil_proto::log::Log;
 use netanvil_runner::Machine;
 use netanvil_serve::{shortened_to, Caller, Refused, ServerTls, Service, Who};
 use netanvil_types::text::printable;
@@ -25,6 +26,7 @@ use netanvil_types::{
 
 use crate::capacity::{self, LoadingThread};
 use crate::clock::now;
+use crate::details::Insight;
 use crate::progress::Progress;
 use crate::runner::{Connections, Job, NodeSide, OnItsThread, Started, TestRunner};
 
@@ -40,6 +42,8 @@ pub(crate) struct Agent {
     pub start_timeout: Duration,
     /// What tests may do on this machine.
     pub policy: SubmissionPolicy,
+    /// What this process has said, if somebody may see that.
+    pub log: Option<Arc<Log>>,
     /// The certificate of this agent, and the leaders that it obeys.
     pub tls: Arc<dyn ServerTls>,
     machine: Machine,
@@ -139,6 +143,8 @@ pub(crate) struct Test {
     /// Sequence number of the last rate command.
     pub last_seq: u64,
     pub progress: Progress,
+    /// For those who look at the test.
+    pub insight: Insight,
     /// Why this node ended the test, if it did so on its own account.
     abandoned_because: Option<String>,
     /// The engine was told to stop.
@@ -462,6 +468,7 @@ impl Agent {
             })),
             start_timeout,
             policy: SubmissionPolicy::for_agent(None),
+            log: None,
             tls,
             // Whoever has started a test keeps a connection to this agent.
             machine: Machine::this().reserve_files(1 + Service::CERTIFICATE_FILES),
@@ -661,7 +668,7 @@ impl Agent {
         };
 
         let permit = owner.as_ref().map(|o| o.permit.clone());
-        let (number, shared_state, artifacts) = {
+        let (number, shared_state, artifacts, insight) = {
             let mut node = self.lock();
             if let Some(test) = node.active_test() {
                 return Err(StartError::Busy(test.describe()));
@@ -682,6 +689,7 @@ impl Agent {
                 .map_err(StartError::Rejected)?;
             // Last, so that a refused test leaves nothing behind.
             let artifacts = self.policy.create_artifacts(&mut config)?;
+            let insight = Insight::new(self.machine.clone(), &config, self.log.clone());
             let latest = node.test.as_mut().and_then(|test| test.thread.take());
             node.abandoned.extend(latest);
             node.abandoned.retain(LoadingThread::is_running);
@@ -706,6 +714,7 @@ impl Agent {
                 gate: gate_tx,
                 last_seq: 0,
                 progress: progress.clone(),
+                insight: insight.clone(),
                 abandoned_because: None,
                 stopping: false,
                 stopping_now: false,
@@ -713,7 +722,8 @@ impl Agent {
                 warnings: Vec::new(),
                 outcome: None,
             });
-            (node.tests_started, node.shared_state.clone(), artifacts)
+            let shared_state = node.shared_state.clone();
+            (node.tests_started, shared_state, artifacts, insight)
         };
 
         let load_timeout = config
@@ -731,6 +741,7 @@ impl Agent {
             number,
             shared_state,
             progress,
+            insight,
             connections,
             artifacts,
             error_tx,

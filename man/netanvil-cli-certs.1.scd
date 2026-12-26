@@ -51,8 +51,8 @@ These are for clients. They have a name, but no address:
   tests are those that somebody with the same name has submitted, so give each one a
   name of its own.
 - *viewer*: can read metrics, see all tests and their results. For people who only
-  want to look, and for dashboards. What a test sends is hidden from them, and from
-  submitters if it is not their own test.
+  want to look, also with *netanvil-cli-watch*(1), and for dashboards. What a test sends
+  is hidden from them, and from submitters if it is not their own test.
 - *signal*: can send signals that change the rate of a test. For a program that
   measures something that netanvil cannot.
 - *metrics*: can read metrics. For Prometheus and other programs that collect them.
@@ -560,4 +560,4 @@ Go on with a CA that has signed certificates for agents before:
 # SEE ALSO
 
 *netanvil-cli*(1), *netanvil-cli-agent*(1), *netanvil-cli-leader*(1),
-*netanvil-cli-leader-server*(1), *netanvil-cli-test*(1)
+*netanvil-cli-leader-server*(1), *netanvil-cli-test*(1), *netanvil-cli-watch*(1)

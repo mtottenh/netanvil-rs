@@ -19,6 +19,7 @@ use netanvil_runner::{Hooks, Machine, PreparedTest};
 use netanvil_types::target::TargetChanges;
 use netanvil_types::{Artifacts, NetAnvilError, Placement, PlannedLoad, TestConfig};
 
+use crate::details::Insight;
 use crate::lifecycle::Agent;
 use crate::progress::Progress;
 
@@ -62,6 +63,7 @@ pub struct NodeSide {
     number: u64,
     shared_state: SharedState,
     progress: Progress,
+    insight: Insight,
     connections: Option<Connections>,
     artifacts: Artifacts,
     error: flume::Sender<NetAnvilError>,
@@ -81,6 +83,7 @@ impl NodeSide {
         number: u64,
         shared_state: SharedState,
         progress: Progress,
+        insight: Insight,
         connections: Connections,
         artifacts: Artifacts,
         error: flume::Sender<NetAnvilError>,
@@ -90,6 +93,7 @@ impl NodeSide {
             number,
             shared_state,
             progress,
+            insight,
             connections: Some(connections),
             artifacts,
             error,
@@ -103,8 +107,8 @@ impl NodeSide {
 
     /// The connections between the agent and the running test: commands, the
     /// start, how long and how much it may send, and what the agent shows of its
-    /// progress. They are not `Send`, so this is for the thread that runs the
-    /// test.
+    /// progress, its threads and its workers. They are not `Send`, so this is for
+    /// the thread that runs the test.
     ///
     /// They exist once: a second call returns hooks that connect nothing.
     pub fn hooks(&mut self) -> Hooks {
@@ -112,13 +116,17 @@ impl NodeSide {
             return Hooks::new();
         };
         let (recorder, signals) = (Rc::new(self.progress.recorder()), self.shared_state.clone());
-        let (windows, updates) = (recorder.clone(), self.shared_state.clone());
+        let insight = self.insight.clone();
+        let onlooker = insight.onlooker(recorder.clone());
+        let (reports, updates) = (onlooker.clone(), self.shared_state.clone());
         let (draining, number) = (self.agent.clone(), self.number);
         let mut hooks = Hooks::new()
-            .on_window(move |window, measured| windows.on_window(window, measured))
+            .on_layout(move |layout| insight.set_layout(layout))
+            .on_window(move |window, measured| recorder.on_window(window, measured))
+            .watch_workers(onlooker)
             .on_progress(move |update| {
                 updates.update_from_progress(update);
-                recorder.on_progress(update);
+                reports.on_progress(update);
             })
             .on_drain(move || {
                 if let Some(test) = draining.lock().unfinished(number) {

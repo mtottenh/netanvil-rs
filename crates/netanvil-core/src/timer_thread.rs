@@ -44,6 +44,8 @@ pub struct TimerStats {
 struct WorkerCounters {
     dispatched: [AtomicU64; 2],
     dropped: [AtomicU64; 2],
+    /// Those of all that were dropped for which the timer thread was in time.
+    dropped_by_worker: AtomicU64,
 }
 
 /// Requests that were due for one worker, or for all of them.
@@ -113,12 +115,15 @@ impl TimerStats {
     }
 
     /// Count requests that were due for this worker at this time but not sent.
+    /// The worker is too far behind, or gone.
     pub fn count_drops(&self, worker: usize, count: u64, due: Instant) {
         add(&self.workers[worker].dropped[self.part(due)], count);
+        add(&self.workers[worker].dropped_by_worker, count);
     }
 
-    /// The same for requests of the warmup and of the time after it.
-    fn count_skipped(&self, worker: usize, counts: [u64; 2]) {
+    /// The same for requests of the warmup and of the time after it that the timer
+    /// thread did not get to in time.
+    pub(crate) fn count_skipped(&self, worker: usize, counts: [u64; 2]) {
         for (counter, count) in self.workers[worker].dropped.iter().zip(counts) {
             add(counter, count);
         }
@@ -134,6 +139,12 @@ impl TimerStats {
     /// The same without the warmup.
     pub fn per_worker_measured(&self) -> impl Iterator<Item = HandoutCounts> + '_ {
         self.workers.iter().map(|worker| worker.counts(1))
+    }
+
+    /// Requests that were dropped because of the worker itself, over the whole test.
+    pub fn dropped_by_worker(&self) -> impl Iterator<Item = u64> + '_ {
+        let count = |worker: &WorkerCounters| worker.dropped_by_worker.load(Ordering::Relaxed);
+        self.workers.iter().map(count)
     }
 
     /// Of all workers, over the whole test.

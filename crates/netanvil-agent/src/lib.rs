@@ -7,6 +7,7 @@
 mod capacity;
 mod clock;
 mod cluster;
+mod details;
 mod lifecycle;
 mod progress;
 pub mod runner;

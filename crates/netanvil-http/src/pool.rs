@@ -11,7 +11,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
@@ -398,6 +398,7 @@ pub(crate) struct Origin {
     /// 0 = unlimited.
     limit: usize,
     policy: Rc<ReusePolicy>,
+    in_all: Rc<InAll>,
     /// Connections that exist or are being opened.
     open: Cell<usize>,
     /// Most recently used last.
@@ -420,11 +421,42 @@ pub(crate) struct Origin {
     closed: Cell<bool>,
 }
 
+/// The same counters for the connections to all targets of an executor, also to
+/// those that it has given up.
+#[derive(Default)]
+pub(crate) struct InAll {
+    pub(crate) open: Cell<usize>,
+    /// Requests waiting because of the limit.
+    pub(crate) waiting: Cell<usize>,
+}
+
+/// A request that waits because of the limit, but not in the queue.
+struct Counted<'a>(&'a InAll);
+
+impl<'a> Counted<'a> {
+    fn new(in_all: &'a InAll) -> Self {
+        add(&in_all.waiting, 1);
+        Self(in_all)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        add(&self.0.waiting, -1);
+    }
+}
+
+fn add(count: &Cell<usize>, more: isize) {
+    count.set(count.get().saturating_add_signed(more));
+}
+
 /// An HTTP/2 connection to come.
 struct Opening {
     allowance: Rc<Allowance>,
     /// Requests that have a place on it.
     waiters: Waiters,
+    /// Whether it may be opened. Before that, all of them wait because of the limit.
+    has_slot: Cell<bool>,
 }
 
 impl Origin {
@@ -434,12 +466,14 @@ impl Origin {
         policy: Rc<ReusePolicy>,
         is_h2: bool,
         tasks: Rc<Tasks>,
+        in_all: Rc<InAll>,
     ) -> Rc<Self> {
         Rc::new(Self {
             endpoint,
             tasks,
             limit,
             policy,
+            in_all,
             open: Cell::default(),
             idle: RefCell::default(),
             queue: Waiters::default(),
@@ -451,6 +485,11 @@ impl Origin {
             abandoned: RefCell::default(),
             closed: Cell::default(),
         })
+    }
+
+    /// Whether the target is known to speak HTTP/2.
+    pub(crate) fn is_h2(&self) -> bool {
+        self.is_h2.get()
     }
 
     /// Close idle connections, now and in the future.
@@ -505,6 +544,7 @@ impl Origin {
         loop {
             if self.is_h2.get() {
                 if let Some(conn) = self.shared_h2() {
+                    self.has_connection(progress);
                     return Ok(self.reuse(conn, asks_to_close));
                 }
                 let opening = self.h2_opening.borrow().clone();
@@ -514,6 +554,10 @@ impl Origin {
                     // Nobody has to wait for a connection that is not shared.
                     let lead = (!is_last).then(|| Lead::new(self, allowance.clone()));
                     let slot = self.slot(progress).await?;
+                    if let Some(lead) = &lead {
+                        lead.got_slot();
+                    }
+                    self.has_connection(progress);
                     return Ok(Checkout::Open(Permit {
                         slot,
                         lead,
@@ -522,7 +566,7 @@ impl Origin {
                     }));
                 };
                 let is_last = self.claim(&opening.allowance, asks_to_close);
-                match self.wait(&opening.waiters).await {
+                match self.wait_for_opening(&opening, progress).await? {
                     Grant::Conn(mut conn) => {
                         conn.is_last = is_last;
                         return Ok(Checkout::Reused(conn));
@@ -543,11 +587,17 @@ impl Origin {
                     Grant::Conn(_) | Grant::Failed(_) | Grant::Retry => continue,
                 }
             };
-            // Without a limit, nobody will ever have to wait.
-            if self.limit > 0 {
-                progress.wait.has_connection(&self.replies);
-            }
+            self.has_connection(progress);
             return Ok(checkout);
+        }
+    }
+
+    /// The request uses a connection from now on, or waits until it is open. How that ends
+    /// says something about the target.
+    fn has_connection(&self, progress: &Progress) {
+        // Without a limit, nobody will ever have to wait.
+        if self.limit > 0 {
+            progress.wait.has_connection(&self.replies);
         }
     }
 
@@ -574,6 +624,37 @@ impl Origin {
         }
     }
 
+    /// Wait for a connection that another request opens. As long as that one has to wait for
+    /// a slot, so does this one, and the target has no part in it.
+    async fn wait_for_opening(
+        &self,
+        opening: &Opening,
+        progress: &Progress,
+    ) -> Result<Grant, ExecutionError> {
+        let mut wait = self.wait(&opening.waiters);
+        if opening.has_slot.get() {
+            self.has_connection(progress);
+            return Ok(wait.await);
+        }
+        self.will_serve(progress.wait.begins(self.limit, &self.replies));
+        let counted = Counted::new(&self.in_all);
+        let grant = poll_fn(|cx| match Pin::new(&mut wait).poll(cx) {
+            Poll::Ready(grant) => Poll::Ready(Some(grant)),
+            Poll::Pending if opening.has_slot.get() => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        });
+        let grant = grant.await;
+        drop(counted);
+        self.will_serve(progress.wait.ends(&self.replies)?);
+        if !matches!(grant, Some(Grant::Failed(_) | Grant::Retry)) {
+            self.has_connection(progress);
+        }
+        match grant {
+            Some(grant) => Ok(grant),
+            None => Ok(wait.await),
+        }
+    }
+
     /// Who gets the next free connection.
     fn will_serve(&self, next: Next) {
         if next == Next::Newest {
@@ -581,13 +662,24 @@ impl Origin {
         }
     }
 
+    /// There is a connection for everybody.
+    fn wake_queue(&self) {
+        let count = self.queue.0.borrow().len();
+        add(&self.in_all.waiting, -(count as isize));
+        self.queue.wake_all(|| Grant::Retry);
+    }
+
     /// The request to serve now.
     fn next_waiter(&self) -> Option<Rc<Waiter>> {
         let mut queue = self.queue.0.borrow_mut();
-        match !queue.is_empty() && self.newest_next.replace(false) {
+        let next = match !queue.is_empty() && self.newest_next.replace(false) {
             true => queue.pop_back(),
             false => queue.pop_front(),
+        };
+        if next.is_some() {
+            add(&self.in_all.waiting, -1);
         }
+        next
     }
 
     /// Get permission to open a connection, whatever is in the pool.
@@ -606,10 +698,19 @@ impl Origin {
         }
     }
 
+    /// Whether these wait because of the limit, and not for a connection that is
+    /// being opened.
+    fn is_queue(&self, line: &Waiters) -> bool {
+        std::ptr::eq(line, &self.queue)
+    }
+
     /// Wait in line until given something.
     fn wait<'a>(&'a self, line: &'a Waiters) -> Wait<'a> {
         let waiter = Rc::<Waiter>::default();
         line.0.borrow_mut().push_back(waiter.clone());
+        if self.is_queue(line) {
+            add(&self.in_all.waiting, 1);
+        }
         Wait {
             origin: self,
             line,
@@ -663,7 +764,7 @@ impl Origin {
         if let Some(lead) = lead {
             lead.finish(|| Grant::Conn(ours.share().expect("HTTP/2")));
         }
-        self.queue.wake_all(|| Grant::Retry);
+        self.wake_queue();
         ours
     }
 
@@ -766,6 +867,7 @@ impl Slot {
             return None;
         }
         origin.open.set(open + 1);
+        add(&origin.in_all.open, 1);
         Some(Self(origin.clone()))
     }
 }
@@ -774,7 +876,10 @@ impl Drop for Slot {
     fn drop(&mut self) {
         match self.0.next_waiter() {
             Some(waiter) => waiter.give(Grant::Slot(Slot(self.0.clone()))),
-            None => self.0.open.set(self.0.open.get() - 1),
+            None => {
+                self.0.open.set(self.0.open.get() - 1);
+                add(&self.0.in_all.open, -1);
+            }
         }
     }
 }
@@ -794,12 +899,23 @@ impl Lead {
         let opening = Rc::new(Opening {
             allowance,
             waiters: Waiters::default(),
+            has_slot: Cell::new(false),
         });
         origin.h2_opening.replace(Some(opening.clone()));
         Self {
             origin: origin.clone(),
             opening,
             uses,
+        }
+    }
+
+    /// From now on, the others wait for the server.
+    fn got_slot(&self) {
+        self.opening.has_slot.set(true);
+        for waiter in self.opening.waiters.0.borrow().iter() {
+            if let Some(waker) = waiter.waker.take() {
+                waker.wake();
+            }
         }
     }
 
@@ -901,6 +1017,9 @@ impl Drop for Wait<'_> {
             None => {
                 let mut line = self.line.0.borrow_mut();
                 line.retain(|waiter| !Rc::ptr_eq(waiter, &self.waiter));
+                if self.origin.is_queue(self.line) {
+                    add(&self.origin.in_all.waiting, -1);
+                }
             }
         }
     }
@@ -969,7 +1088,7 @@ mod tests {
             };
             Self {
                 connector: Connector::new(Arc::default(), None, None, tasks.clone()),
-                origin: Origin::new(endpoint, limit, policy, false, tasks),
+                origin: Origin::new(endpoint, limit, policy, false, tasks, Rc::default()),
             }
         }
 
@@ -1106,6 +1225,43 @@ mod tests {
         // Not the connection, but permission to open another.
         let next = waiting.await.unwrap();
         assert!(matches!(next, Checkout::Open(_)));
+    }
+
+    /// Each of these leaves the queue in a way of its own.
+    #[compio::test]
+    async fn requests_that_wait_are_counted() {
+        let server = server();
+        let pool = Pool::new(server.port, 1);
+        let in_all = pool.origin.in_all.clone();
+        let counts = || (in_all.open.get(), in_all.waiting.get());
+        let (conn, _) = pool.acquire().await;
+        assert_eq!(counts(), (1, 0));
+        let progress = [(); 4].map(|_| Progress::new(Duration::from_secs(30)));
+        let acquire = |i: usize| Box::pin(pool.origin.acquire(&progress[i], false));
+        let mut waiting = [0, 1, 2, 3].map(acquire);
+        for request in &mut waiting {
+            assert!(futures_util::poll!(request.as_mut()).is_pending());
+        }
+        assert_eq!(counts(), (1, 4));
+        let [first, second, third, fourth] = waiting;
+        drop(second);
+        assert_eq!(counts(), (1, 3));
+        pool.origin.release(conn);
+        assert_eq!(counts(), (1, 2));
+        let Checkout::Reused(conn) = first.await.unwrap() else {
+            panic!("it was returned");
+        };
+        // Its slot goes to the next one.
+        drop(conn);
+        let Checkout::Open(permit) = third.await.unwrap() else {
+            panic!("it was closed");
+        };
+        assert_eq!(counts(), (1, 1));
+        // They all share it from now on.
+        pool.origin.is_h2.set(true);
+        pool.origin.wake_queue();
+        drop((permit, fourth));
+        assert_eq!(counts(), (0, 0));
     }
 
     #[compio::test]

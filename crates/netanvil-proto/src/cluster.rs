@@ -13,11 +13,15 @@ use netanvil_types::{
     FirstErrors, HeaderCounts, NodeInfo, PacketCounterDeltas, Placement, PlannedLoad,
     SaturationInfo, SignalValues, TestConfig,
 };
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::ToSchema;
 
 use netanvil_types::text::printable;
 pub use netanvil_types::Counts;
+
+use crate::log::Line;
+use crate::watch::Thread;
 
 /// Version of the messages in this module. Raise it with every change that an
 /// older leader or agent would misunderstand.
@@ -371,6 +375,39 @@ pub struct ReportRequest {
     /// receives no answers gives the agent up, however well its requests
     /// arrive. This way the agent is always the first to end the test.
     pub heard_ms: u64,
+    /// There if somebody looks at the test. An agent of an earlier release does not
+    /// know this, and answers without.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "if_understood"
+    )]
+    pub details: Option<DetailsRequest>,
+}
+
+/// What somebody wants to know who looks at a test. It decides nothing, so without an
+/// answer, or with one that the leader does not understand, everything goes on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetailsRequest {
+    /// The number of the latest line of the agent's log that the leader has. Missing if
+    /// it has none: then the first one is that with which this test began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_after: Option<u64>,
+    /// Somebody looks at one of the agent's threads, and wants to know what else uses
+    /// its CPUs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closely: bool,
+}
+
+/// Another release can have more to say about something that is only shown. That must
+/// not be a reason to refuse the rest, and to count an agent as lost.
+fn if_understood<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 /// `stop`: send no more requests.
@@ -543,6 +580,33 @@ pub struct TestReport {
     /// Missing until the first measurement window has ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowReport>,
+    /// If the leader has asked for them.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "if_understood"
+    )]
+    pub details: Option<Details>,
+}
+
+/// Answer to a [`DetailsRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Details {
+    /// What the threads of the test have done since the leader asked the last time.
+    /// Empty if that is not known, or not yet.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "if_understood"
+    )]
+    pub threads: Vec<Thread>,
+    /// What came next in the agent's log. If that is a lot, the rest follows later.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "if_understood"
+    )]
+    pub lines: Vec<Line>,
 }
 
 /// State of a test at the end of a measurement window. All totals are running
@@ -584,6 +648,39 @@ pub struct WindowReport {
     pub in_flight: u64,
     /// About the latest window.
     pub saturation: SaturationInfo,
+    /// How this compares with what was asked for. Only for people to look at. Missing
+    /// from an earlier release.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "if_understood"
+    )]
+    pub load: Option<Load>,
+}
+
+/// The load compared with what was asked for. Running totals as well, if nothing else is
+/// said.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Load {
+    /// The time that all of this is about, since the start of the test. Workers report a
+    /// little before a window ends.
+    pub secs: f64,
+    /// Requests that were due in it.
+    pub due: f64,
+    /// Those that were not sent because a worker or the timer thread was too far behind.
+    pub dropped: u64,
+    /// Same, without the warmup.
+    pub dropped_measured: u64,
+    /// Those that started more than a millisecond late.
+    pub delayed: u64,
+    /// How long all requests together waited before they started: until they were handed
+    /// to a worker, until that looked at them, and for others in the same worker.
+    pub timer_delay_ns: u64,
+    pub worker_delay_ns: u64,
+    pub task_delay_ns: u64,
+    /// The longest that a request waited, in each of the latest windows: that which this
+    /// report is about, the one before it, and so on.
+    pub longest_delays_ns: Vec<u64>,
 }
 
 /// Values of a response header signal. `sum` and `count` are running totals.
@@ -674,6 +771,7 @@ impl Tally {
 mod tests {
     use super::*;
     use netanvil_types::FailureKind;
+    use serde_json::{json, Value};
 
     #[test]
     fn a_sum_has_everything_of_its_parts() {
@@ -732,6 +830,7 @@ mod tests {
                 warnings: Vec::new(),
                 workers: 1,
                 window: Some(window),
+                details: None,
             };
             assert_eq!(report.check().is_ok(), is_usable, "{at}");
             let mut result = NodeResult::default();
@@ -859,6 +958,57 @@ mod tests {
         let body = r#"{"ok": false, "code": "from_the_future", "error": "no"}"#;
         let refusal: Refusal = serde_json::from_str(body).unwrap();
         assert_eq!(refusal.code, RefusalCode::Other);
+    }
+
+    /// Releases with the same messages can still know more or less about what is only
+    /// shown.
+    #[test]
+    fn details_never_make_a_message_unusable() {
+        let report = json!({
+            "test": { "test_id": "t", "leader_id": "l" },
+            "at_ms": 5,
+            "phase": "running",
+            "workers": 2,
+            "window": serde_json::to_value(WindowReport { seq: 7, ..Default::default() }).unwrap(),
+        });
+        let read = |report: &Value| serde_json::from_value::<TestReport>(report.clone()).unwrap();
+        let old = read(&report);
+        assert_eq!((old.details, old.window.unwrap().load), (None, None));
+
+        let mut new = report;
+        new["window"]["load"] = serde_json::to_value(Load {
+            due: 10.5,
+            ..Default::default()
+        })
+        .unwrap();
+        new["details"] = json!({
+            "threads": [{ "role": "timer", "figures": {}, "cause": "no_time_left" }],
+            "lines": [{ "number": 4, "age_ms": 0, "level": "warn", "text": "x" }],
+        });
+        let known = read(&new);
+        assert_eq!(known.window.unwrap().load.unwrap().due, 10.5);
+        let details = known.details.unwrap();
+        assert_eq!((details.threads.len(), details.lines.len()), (1, 1));
+
+        new["details"]["threads"][0]["cause"] = "bewitched".into();
+        new["window"]["load"] = "a lot".into();
+        let partly = read(&new);
+        assert_eq!(partly.window.unwrap().load, None);
+        let details = partly.details.unwrap();
+        assert_eq!((details.threads.len(), details.lines.len()), (0, 1));
+        new["details"] = 3.into();
+        assert_eq!(read(&new).details, None);
+
+        let question = |details: Value| {
+            let request = json!({ "test": new["test"], "heard_ms": 9, "details": details });
+            serde_json::from_value::<ReportRequest>(request).unwrap()
+        };
+        assert_eq!(question(json!([])).heard_ms, 9);
+        let closely = DetailsRequest {
+            closely: true,
+            ..Default::default()
+        };
+        assert_eq!(question(json!({ "closely": true })).details, Some(closely));
     }
 
     /// Reports are sent about once per second and agent.

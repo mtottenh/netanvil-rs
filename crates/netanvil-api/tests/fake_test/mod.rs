@@ -49,9 +49,9 @@ impl Received {
             WorkerCommand::Hold(HoldCommand::Release) => Self::Release,
             WorkerCommand::UpdateTargets(targets) => Self::Targets(targets.names().to_vec()),
             WorkerCommand::UpdateMetadata(headers) => Self::Headers(headers.clone()),
-            WorkerCommand::ControllerUpdate { .. } | WorkerCommand::ControllerInfo { .. } => {
-                Self::ForController
-            }
+            WorkerCommand::ControllerUpdate { .. }
+            | WorkerCommand::ControllerInfo { .. }
+            | WorkerCommand::ControllerInBrief { .. } => Self::ForController,
             WorkerCommand::Stop => Self::Stop,
             WorkerCommand::StopNow => Self::StopNow,
             WorkerCommand::EndLoad => unreachable!("only a leader ends the load of a test"),

@@ -77,6 +77,7 @@ impl Agent {
         let request = ReportRequest {
             test: test_ref(id),
             heard_ms: 0,
+            details: None,
         };
         let (status, body) = self.send("/cluster/report", &request);
         assert_eq!(status, 200, "{body}");

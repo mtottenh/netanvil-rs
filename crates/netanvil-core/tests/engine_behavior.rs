@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use common::{http_test, run_test};
 use netanvil_clock::sim::Sim;
 use netanvil_clock::{owned, thread};
-use netanvil_core::WorkerCommand;
+use netanvil_core::{TestResult, WorkerCommand, WorkersObserver, WorkersUpdate};
 use netanvil_topology::{affinity, set_affinity, CpuSet, Thread};
 use netanvil_types::{
     ClientSignal, ConnectionConfig, EventRecorder, ExecutionResult, GenerateError, HoldCommand,
@@ -484,6 +484,59 @@ fn drops_at_the_in_flight_limit_are_part_of_the_result() {
     assert_eq!(sim.elapsed(), START_LEAD + ms(90 + 1500) + WORKER_EXIT);
 }
 
+/// Whoever connects commands only to look at a test, or to stop it, must not
+/// change how it runs.
+#[test]
+fn commands_only_raise_the_in_flight_limit_if_they_may_raise_the_rate() {
+    let limit = |keep: bool| {
+        let (_tx, rx) = flume::unbounded();
+        let test = http_test(one_second_at(100.0), |_| MockExecutor::instant());
+        let test = test.external_commands(rx);
+        let test = if keep {
+            test.keep_in_flight_limit()
+        } else {
+            test
+        };
+        test.run().unwrap().saturation.in_flight_capacity
+    };
+    let without_commands = run_test(one_second_at(100.0), |_| MockExecutor::instant()).unwrap();
+    let planned = without_commands.saturation.in_flight_capacity;
+    assert_eq!(limit(true), planned);
+    assert!(limit(false) > planned);
+}
+
+struct Watching(Arc<Mutex<Vec<Vec<u64>>>>);
+
+impl WorkersObserver for Watching {
+    fn is_interested(&self) -> bool {
+        true
+    }
+
+    fn update(&mut self, update: &WorkersUpdate) {
+        let requests = update.workers.iter().map(|w| w.counts.requests).collect();
+        self.0.lock().unwrap().push(requests);
+    }
+}
+
+#[test]
+fn an_observer_sees_what_each_worker_does() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let config = TestConfig {
+        duration: Duration::from_secs(2),
+        ..one_second_at(100.0)
+    };
+    let test = http_test(config, |_| MockExecutor::instant());
+    let test = test.watch_workers(Box::new(Watching(seen.clone())));
+    let result = test.run().unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    let sums = seen.iter().fold([0, 0], |[a, b], w| [a + w[0], b + w[1]]);
+    // Both have an equal part. What they report after the last tick is missing.
+    let total = result.total_requests;
+    assert!(sums.iter().all(|sum| *sum <= total / 2), "{seen:?} {total}");
+    assert!(sums.iter().all(|sum| *sum > 0), "{seen:?}");
+}
+
 // ---------------------------------------------------------------------------
 // Start and failure handling
 // ---------------------------------------------------------------------------
@@ -794,6 +847,18 @@ fn a_rate_that_was_held_before_the_start_applies_from_the_start() {
     assert_eq!(result.total_requests, 100);
     assert_eq!(result.saturation.backpressure_drops, 0);
     assert_eq!(sim.elapsed(), START_LEAD + secs(1) + WORKER_EXIT);
+    let note = "somebody held the rate at 100 requests/s for ";
+    assert_held(&result, note, 0.9);
+}
+
+/// The result begins with this note, and then says for how many seconds.
+fn assert_held(result: &TestResult, note: &str, at_least: f64) {
+    let notes = result.judge(&[]).notes;
+    let time = notes[0]
+        .strip_prefix(note)
+        .and_then(|time| time.split(' ').next());
+    let time: f64 = time.unwrap_or_else(|| panic!("{notes:?}")).parse().unwrap();
+    assert!((at_least..60.0).contains(&time), "{notes:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1144,6 +1209,9 @@ fn released_controller_continues_from_the_held_rate() {
     let due = 100.0 + expected[0] + 3.0 * 1000.0 + expected[4..7].iter().sum::<f64>();
     assert_eq!(result.total_requests, 1 + due as u64);
     assert_eq!(sim.elapsed(), START_LEAD + secs(8) + WORKER_EXIT);
+    // For two ticks.
+    let note = "somebody held the rate at 1000 requests/s for ";
+    assert_held(&result, note, 1.5);
 }
 
 #[test]

@@ -501,6 +501,7 @@ impl<P: PacketCounterSource> MetricsCollector for HdrMetricsCollector<P> {
             // Stamped by the I/O worker before sending, like `last_start` and
             // some of the counts.
             in_flight_count: 0,
+            connections: None,
             in_flight_capacity: 0,
             abandoned_requests: 0,
             warmup: false,

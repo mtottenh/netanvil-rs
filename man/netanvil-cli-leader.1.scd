@@ -206,6 +206,15 @@ key, see *REVOKING* in *netanvil-cli-certs*(1).
 *--output* _FORMAT_
 	_text_ or _json_. Default: _text_. Both go to stdout. See *netanvil-cli*(1).
 
+*--dashboard*
+	Show the test on the whole terminal while it runs: whether the load is the one
+	that was asked for, and which agent has the trouble if it is not, down to the
+	thread, with its log. Keys can change the rate and stop the test. The usual
+	output comes afterwards. Without a terminal, there is only that one. See
+	*netanvil-dashboard*(7). While somebody looks, the agents tell this leader more
+	about their threads, including the names of other programs that use the same
+	CPUs.
+
 *--event-log-dir* _NAME_
 	Log every request (Arrow IPC) on the agents. This is the name of a new
 	directory, which each agent creates in its *--artifact-dir*. An agent
@@ -288,8 +297,12 @@ Leader aggregated metrics for Prometheus:
 
 	netanvil-cli leader --workers agent1:9090,agent2:9090 --url http://target:8080/ --metrics-port 9500 --duration 1h
 
+A view of the test, with a row for each agent, and the result in a file:
+
+	netanvil-cli leader --workers agent1:9090,agent2:9090 --url http://target:8080/ --rps 15000 --duration 10m --dashboard --output json > result.json
+
 # SEE ALSO
 
 *netanvil-cli*(1), *netanvil-cli-test*(1), *netanvil-cli-agent*(1),
 *netanvil-cli-leader-server*(1), *netanvil-cli-certs*(1),
-*netanvil-rate-control*(7), *netanvil-protocols*(7)
+*netanvil-dashboard*(7), *netanvil-rate-control*(7), *netanvil-protocols*(7)

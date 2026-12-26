@@ -317,6 +317,8 @@ impl Rate {
             },
             held: self.held.is_some(),
             held_rps: self.held,
+            // A script does not remember what a hold at 0 has replaced.
+            before_pause: None,
         }
     }
 }
@@ -371,7 +373,8 @@ impl Test {
             }
             WorkerCommand::UpdateTargets(targets) => Told::Targets(targets.into_names()),
             WorkerCommand::UpdateMetadata(headers) => Told::Headers(headers),
-            WorkerCommand::ControllerInfo { response_tx } => {
+            WorkerCommand::ControllerInfo { response_tx }
+            | WorkerCommand::ControllerInBrief { response_tx } => {
                 let _ = response_tx.send(rate.view());
                 return None;
             }
@@ -402,8 +405,11 @@ impl Test {
             send_permit,
             mut on_window,
             on_drain,
-            // The agent gives its tests all commands, and no recorder of events.
-            only_stops: _,
+            // A scripted test has neither a limit of requests in flight, nor threads
+            // or workers to show, nor requests to record.
+            keep_in_flight_limit: _,
+            on_layout: _,
+            workers_observer: _,
             event_recorder: _,
         } = hooks;
         let mut rate = Rate {
@@ -509,7 +515,7 @@ impl Test {
             seen.sent = model.sent;
             seen.stage = Stage::Draining;
         });
-        if let Some(on_drain) = on_drain {
+        for on_drain in on_drain {
             on_drain();
         }
         // Until the last answer, but not for longer than the test may wait.

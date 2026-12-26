@@ -27,6 +27,7 @@ members = [
     "crates/netanvil-events",
     "crates/netanvil-test-servers",
     "crates/netanvil-runner",
+    "crates/netanvil-dashboard",
     "crates/netanvil-cli",
 ]
 
@@ -60,6 +61,7 @@ default-members = [
     "crates/netanvil-plugin",
     "crates/netanvil-plugin-luajit",
     "crates/netanvil-runner",
+    "crates/netanvil-dashboard",
     "crates/netanvil-cli",
 ]
 
@@ -136,6 +138,7 @@ netanvil-core = { path = "crates/netanvil-core" }
 netanvil-http = { path = "crates/netanvil-http" }
 netanvil-agent = { path = "crates/netanvil-agent", default-features = false }
 netanvil-api = { path = "crates/netanvil-api" }
+netanvil-dashboard = { path = "crates/netanvil-dashboard" }
 netanvil-distributed = { path = "crates/netanvil-distributed" }
 netanvil-plugin = { path = "crates/netanvil-plugin" }
 netanvil-plugin-luajit = { path = "crates/netanvil-plugin-luajit" }

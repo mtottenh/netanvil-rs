@@ -95,6 +95,7 @@ impl<'a> Leader<'a> {
         let request = ReportRequest {
             test: test(id),
             heard_ms: 0,
+            details: None,
         };
         self.send::<Value>("/cluster/stop", &request).unwrap();
         assert!(self.is_free());

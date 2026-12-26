@@ -14,12 +14,15 @@ use netanvil_clock::sim::Sim;
 use netanvil_core::coordinator::{Coordinator, ProgressUpdate};
 use netanvil_core::handle::{IoWorkerHandle, ThreadEvent, ThreadExit};
 use netanvil_core::timer_thread::{TimerStats, TimerThreadHandle};
-use netanvil_core::{Limits, TimerCommand, WorkerCommand, WorkerControl};
+use netanvil_core::{
+    Limits, Stretch, TimerCommand, WorkerCommand, WorkerControl, WorkersObserver, WorkersUpdate,
+};
 use netanvil_metrics::HdrMetricsCollector;
+use netanvil_types::target::Targets;
 use netanvil_types::{
-    Counts, Criterion, ExecutionResult, HoldCommand, MetricsCollector, MetricsSnapshot,
-    MetricsSummary, RateController, RateDecision, SaturationAssessment, ServerSignal,
-    TimingBreakdown,
+    ConnectionUse, Counts, Criterion, ExecutionResult, HoldCommand, MetricsCollector,
+    MetricsSnapshot, MetricsSummary, RateController, RateDecision, SaturationAssessment,
+    ServerSignal, TimingBreakdown,
 };
 
 /// As `LIMIT_CHECK_INTERVAL` of the coordinator.
@@ -583,6 +586,12 @@ fn the_latest_in_flight_count_is_kept_between_reports() {
         let mut report = snapshot(1);
         report.in_flight_count = count;
         report.in_flight_capacity = 50;
+        report.connections = Some(ConnectionUse {
+            open: count - 2,
+            waiting: 2,
+            at_file_limit: true,
+            has_streams: false,
+        });
         fake.metrics_tx.send(report).unwrap();
     }
     fake.coordinator.tick();
@@ -590,7 +599,106 @@ fn the_latest_in_flight_count_is_kept_between_reports() {
     for update in fake.progress.borrow().iter() {
         assert_eq!(update.saturation.in_flight_count, 7);
         assert_eq!(update.saturation.in_flight_capacity, 50);
+        let connections = update.saturation.connections.unwrap();
+        assert_eq!((connections.open, connections.waiting), (5, 2));
+        assert!(connections.at_file_limit);
     }
+}
+
+/// They are about a moment, and the result is about the whole test.
+#[test]
+fn a_result_does_not_tell_who_waited_at_the_end() {
+    let _sim = Sim::start();
+    let mut report = snapshot(5);
+    report.connections = Some(ConnectionUse {
+        waiting: 3,
+        ..Default::default()
+    });
+    assert_eq!(result_of(report).saturation.connections, None);
+}
+
+/// What the observer of the workers was told, and when progress came.
+struct Listener(Rc<RefCell<Vec<String>>>);
+
+impl WorkersObserver for Listener {
+    fn is_interested(&self) -> bool {
+        true
+    }
+
+    fn update(&mut self, update: &WorkersUpdate) {
+        let requests: Vec<_> = update.workers.iter().map(|w| w.counts.requests).collect();
+        self.0.borrow_mut().push(format!("workers {requests:?}"));
+    }
+
+    fn new_targets(&mut self, targets: &Targets) {
+        let targets = targets.names();
+        self.0.borrow_mut().push(format!("targets {targets:?}"));
+    }
+}
+
+#[test]
+fn the_observer_hears_of_the_workers_before_the_progress() {
+    let _sim = Sim::start();
+    let mut fake = fake(Duration::from_secs(1));
+    let told = Rc::new(RefCell::new(Vec::new()));
+    fake.coordinator
+        .watch_workers(Box::new(Listener(told.clone())));
+    let (commands, received) = flume::unbounded();
+    fake.coordinator.set_external_commands(received);
+    let also = told.clone();
+    fake.coordinator
+        .on_progress(move |_| also.borrow_mut().push("progress".into()));
+    fake.metrics_tx.send(snapshot(4)).unwrap();
+    fake.metrics_tx.send(snapshot(3)).unwrap();
+    fake.coordinator.tick();
+    let targets = Targets::from(vec!["http://other/".to_string()]);
+    commands
+        .send(WorkerCommand::UpdateTargets(targets))
+        .unwrap();
+    fake.coordinator.tick();
+    let expected = [
+        "workers [7]",
+        "progress",
+        "targets [\"http://other/\"]",
+        "workers [0]",
+        "progress",
+    ];
+    assert_eq!(*told.borrow(), expected);
+}
+
+/// What was due in the time between two ticks, and in the time that the workers tell of.
+struct Due(Rc<RefCell<Vec<[Stretch; 2]>>>);
+
+impl WorkersObserver for Due {
+    fn is_interested(&self) -> bool {
+        false
+    }
+
+    fn update(&mut self, update: &WorkersUpdate) {
+        self.0.borrow_mut().push([update.time, update.reported]);
+    }
+}
+
+/// Also if the workers have reported just before the rate changes.
+#[test]
+fn a_report_is_compared_with_the_rate_of_its_time() {
+    let _sim = Sim::start();
+    let mut fake = fake(Duration::from_millis(200));
+    let due = Rc::new(RefCell::new(Vec::new()));
+    fake.coordinator.watch_workers(Box::new(Due(due.clone())));
+    let (commands, received) = flume::unbounded();
+    fake.coordinator.set_external_commands(received);
+    fake.metrics_tx.send(snapshot(1)).unwrap();
+    netanvil_clock::blocking::sleep(ms(5));
+    let faster = WorkerCommand::Hold(HoldCommand::Hold(1e6));
+    commands.send(faster).unwrap();
+    fake.thread_exits(None);
+    fake.thread_exits(None);
+    fake.coordinator.run().unwrap();
+    let [time, reported] = due.borrow()[0];
+    assert!(time.due > 1_000.0, "{time:?}");
+    let expected = 100.0 * reported.length.as_secs_f64();
+    assert!((reported.due - expected).abs() < 1e-6, "{reported:?}");
 }
 
 /// When a request was due decides whether it belongs to the warmup. The

@@ -568,6 +568,44 @@ fn a_panicking_factory_fails_the_test() {
     assert!(matches!(error, NetAnvilError::Engine(_)), "{error}");
 }
 
+/// It can be that of a plugin, or have what the target sent.
+#[test]
+fn the_error_of_a_failed_test_is_one_line_of_the_log() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || Written(writer.clone()))
+        .finish();
+    let test = http_test(an_hour_at(100.0), |_| MockExecutor::instant()).generator_factory(
+        Box::new(|_| generator(|_| panic!("deliberate \x1b[31mX\nFORGED"))),
+    );
+    // The control loop runs on this thread.
+    let error = tracing::subscriber::with_default(subscriber, || test.run().unwrap_err());
+    assert!(error.to_string().contains("\nFORGED"), "{error}");
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    let mut lines = log.lines().filter(|line| line.contains("FORGED"));
+    let line = lines.next().expect(&log);
+    assert!(
+        line.contains("test failed, stopping all threads")
+            && line.contains(r"deliberate \u{1b}[31mX\nFORGED"),
+        "{line:?}"
+    );
+    assert_eq!(lines.next(), None);
+}
+
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn invalid_rates_are_rejected_before_anything_starts() {
     for rps in [f64::NAN, f64::INFINITY, -1.0] {

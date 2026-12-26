@@ -1958,7 +1958,7 @@ fn a_plugin_cannot_forge_lines_of_a_log_or_control_a_terminal() {
     }
     // Here the error is for people, who also want to see where the plugin was.
     let ended = run(&format!("test {test} --plugin {never}"));
-    let shown = "boom \\u{1b}[31mX\nFORGED\nstack traceback:";
+    let shown = "boom \\u{1b}[31mX\nFORGED\nstack traceback:\n    [C]: ";
     assert!(ended.stderr.contains(shown), "{}", ended.stderr);
     assert!(!ended.stderr.contains('\x1b'), "{}", ended.stderr);
     // A leader has words of its own as well.

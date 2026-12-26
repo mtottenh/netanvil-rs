@@ -349,6 +349,8 @@ fn main() -> ExitCode {
                 failure.error = failure.error.context(netanvil_types::MORE_FILES);
             }
             let error = format!("Error: {:?}", failure.error);
+            // Lua begins the lines of a traceback with a tab.
+            let error = error.replace('\t', "    ");
             let lines: Vec<_> = error.lines().map(printable).collect();
             output::note(format_args!("{}\n", lines.join("\n")));
             if !failure.reported {

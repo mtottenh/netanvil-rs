@@ -1412,9 +1412,15 @@ large tests must not get in its way:
   than ten times as much memory. A plugin in base64 is one value, but as an array of
   numbers it has one for each byte. `POST /tests` also refuses a test if it would be too
   large for the agents with all its defaults.
-- `GET /tests/{id}` of a large test gives one person one answer at a time.
-- The waiting tests of one person can have up to 128 MiB together, and count as 4 KiB if
-  they are smaller. Beyond that, `POST /tests` answers 429. One test can always wait.
+- One person gets one large answer at a time of `GET /tests/{id}`, one of its result, and
+  one of `GET /tests/{id}/controller` and `GET /controller`, which are as long as the
+  test wants. An error never has more than 64 KiB, and a test of an old release comes
+  back in the current format without the rest of long lists. So nobody can keep much
+  memory by not reading answers.
+- 1,000 tests of one person can wait. They can have up to 128 MiB together, and count as
+  4 KiB if they are smaller, but one test can always wait. Beyond that, `POST /tests`
+  answers 429. Tests that have waited since before the daemon was started stay in any
+  case.
 
 A leader daemon runs its tests on a thread of their own, which does nothing for the
 clients of the API. Whatever takes long with a file of a test is done without holding

@@ -150,7 +150,12 @@ pub fn run(
             signals.next().await;
         };
         tokio::select! {
-            ended = scheduler => ended.context("the thread that runs the tests has failed"),
+            ended = scheduler => ended.map_err(|_| {
+                anyhow!(
+                    "the thread \"netanvil-tests\", which runs the tests, has ended because of a \
+                     mistake in this program: its last message is above"
+                )
+            }),
             result = api => result.context("leader API server failed"),
             result = metrics => result.context("metrics server failed"),
             result = health => result.context("health port failed"),

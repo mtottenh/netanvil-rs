@@ -354,10 +354,15 @@ Apart from the names:
 - Leader and agents have to be of the same release.
 - A test can still have up to 64 MiB, but no more than 2,000,000 values. This concerns
   a plugin above 2 MB as an array of numbers: write it as base64 text.
-- The waiting tests of one person can have up to 128 MiB together. `POST /tests` answers
+- Up to 1,000 tests of one person can wait, with 128 MiB together. `POST /tests` answers
   429 if there are more, and 503 if others are just submitting several large ones. Such
-  a test can be submitted again later. See
+  a test can be submitted again later. Those that are waiting during the upgrade stay. See
   [the limits](architecture.md#limits-for-large-tests).
+- A program that submits tests, however small, should send their `Content-Length`. The
+  service cannot know how large a body with `Transfer-Encoding: chunked` will be, so it
+  counts as a large one: one person can only submit one at a time, and may have to wait
+  for others.
+- The ID of a test ends with 8 random characters instead of 4.
 
 #### Gains of a setpoint
 

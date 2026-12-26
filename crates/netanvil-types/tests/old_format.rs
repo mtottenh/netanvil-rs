@@ -360,6 +360,19 @@ fn only_places_have_changed_since_versions_after_0_1_36() {
     assert_eq!(gains_of(&rate), own);
     // This was a mistake then as well.
     assert_eq!(explain_test(&of_gains(json!({"kp": 0.1}))), None);
+
+    // The releases ignored that a signal was missing, unless a test said otherwise.
+    let setpoint = json!({"type": "Setpoint", "id": "a", "metric": {"name": "load"},
+        "target": 1.0, "gains": own});
+    old["rate"] = json!({"type": "Adaptive", "bounds": {"min_rps": 1.0, "max_rps": 2.0},
+        "constraints": [setpoint]});
+    let rate = to_json(&read("a signal", &old).rate);
+    assert_eq!(rate["constraints"][0]["metric"]["on_missing"], "Hold");
+
+    // The number that they wrote if nobody had chosen a limit.
+    old["connections"]["max_connections"] = 100.into();
+    let protocol = read("a limit", &old).protocol;
+    assert_eq!(protocol.connections().unwrap().max_connections, Some(100));
 }
 
 #[test]

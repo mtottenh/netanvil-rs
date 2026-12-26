@@ -299,6 +299,10 @@ mod tests {
         );
         assert_eq!(tls.sni_override.as_deref(), Some("a.b"));
         assert!(tls.verify_server);
+        // What is not a path stays as it is.
+        let mut again = tls.clone();
+        again.embed_files().unwrap();
+        assert_eq!(again, tls);
 
         let tls = apply(&["--target-insecure"]).unwrap().tls_client.unwrap();
         assert!(!tls.verify_server);

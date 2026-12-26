@@ -1581,22 +1581,54 @@ async fn slow_answers_do_not_keep_an_agent_from_its_share_of_the_requests() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn what_the_leader_does_is_not_left_to_the_agents() {
+async fn agents_get_all_options_but_those_that_the_leader_acts_on() {
+    let config = json!({
+        // What an agent needs to know.
+        "targets": ["http://a/"],
+        "duration": "3s",
+        "scheduler": {"Poisson": {"seed": 1}},
+        "cores": 2,
+        "timeout": "4s",
+        "max_in_flight": 5,
+        "warmup": "1s",
+        "drain_timeout": "6s",
+        "spin": false,
+        "plugin": {"plugin_type": "Lua", "source": ""},
+        "protocol": {"type": "Http", "method": "PUT"},
+        "event_log": {"output_dir": "events"},
+        // What the leader does itself.
+        "rate": {"type": "Static", "rps": 7.0},
+        "control_interval": "2s",
+        "external_metrics": {"url": "http://127.0.0.1:1/", "field": "load"},
+        "max_requests": 1000,
+        "max_errors": 8,
+        "max_refused": 9,
+        "max_bytes": 10_000_000,
+        "control_trace": "trace.jsonl",
+        "criteria": ["rps > 1"],
+    });
+    const OF_THE_LEADER: [&str; 9] = [
+        "rate",
+        "control_interval",
+        "external_metrics",
+        "max_requests",
+        "max_errors",
+        "max_refused",
+        "max_bytes",
+        "control_trace",
+        "criteria",
+    ];
+    let json = |config: &TestConfig| serde_json::to_value(config).unwrap();
+    let config: TestConfig = serde_json::from_value(config).unwrap();
+    let (given, default) = (json(&config), json(&TestConfig::default()));
     let cluster = Cluster::of(&[agent("a")]);
-    let config = TestConfig {
-        external_metrics: Some(MetricsSource {
-            url: "http://127.0.0.1:1/".into(),
-            field: "load".into(),
-        }),
-        control_trace: Some("trace.jsonl".into()),
-        max_refused: Some(1),
-        ..config(3)
-    };
     run(&cluster, coordinator(&cluster, config)).await;
-    let sent = cluster.get("a").config.unwrap().config;
-    assert_eq!(sent.external_metrics, None);
-    assert_eq!(sent.control_trace, None);
-    assert_eq!(sent.max_refused, None);
+    let sent = json(&cluster.get("a").config.unwrap().config);
+    for (name, given) in given.as_object().unwrap() {
+        assert_ne!(*given, default[name], "{name} has to be set for this test");
+        let is_passed_on = !OF_THE_LEADER.contains(&name.as_str());
+        assert_eq!(sent[name] == *given, is_passed_on, "{name}: {}", sent[name]);
+    }
 }
 
 #[tokio::test(start_paused = true)]

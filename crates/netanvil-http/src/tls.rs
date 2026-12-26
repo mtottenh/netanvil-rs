@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::ring::{default_provider, kx_group};
+use rustls::crypto::ring::kx_group;
 use rustls::crypto::SupportedKxGroup;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
@@ -19,8 +19,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// server that wants another one has to ask for it, which takes a round trip.
 ///
 /// This is the order of common clients, without their post-quantum hybrid. The
-/// library's own order begins with larger groups, which cost the target and us
-/// more than its real clients do.
+/// library's own order begins with P-384, which costs the target and us more.
 static KX_GROUPS: &[&dyn SupportedKxGroup] =
     &[kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
 
@@ -37,7 +36,11 @@ pub fn build_tls_config(
     http_version: HttpVersion,
 ) -> Result<ClientConfig, BoxError> {
     // --- Crypto provider (with optional cipher filtering) ---
-    let mut provider = default_provider();
+    #[allow(
+        deprecated,
+        reason = "it lacks post-quantum key exchange, which targets are not offered"
+    )]
+    let mut provider = rustls::crypto::ring::default_provider();
     provider.kx_groups = KX_GROUPS.to_vec();
     if let Some(ref cipher_str) = config.cipher_list {
         provider.cipher_suites = filter_cipher_suites(&provider.cipher_suites, cipher_str)?;

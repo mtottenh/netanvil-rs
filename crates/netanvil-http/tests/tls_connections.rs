@@ -218,6 +218,7 @@ fn key_exchange(
     cipher_list: Option<&str>,
 ) -> KeyExchange {
     let certs = Certs::new();
+    #[allow(deprecated, reason = "no post-quantum key exchange is needed here")]
     let mut provider = rustls::crypto::ring::default_provider();
     provider.kx_groups = groups.to_vec();
     let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))

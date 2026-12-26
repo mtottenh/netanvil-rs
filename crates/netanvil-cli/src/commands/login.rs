@@ -8,11 +8,11 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use netanvil_certs::files::{self, quoted};
 use netanvil_certs::{utc, Clock, Fingerprint, LeaderCa, LoginDir, NewKey, Visitor};
 use netanvil_login::{about_clocks, Leader, SshKeygen};
-use netanvil_serve::Name;
+use netanvil_serve::{Kind, Mark, Name, Port};
 use netanvil_types::text::printable;
 use serde::{Deserialize, Serialize};
 
-use super::certs::options_of_curl;
+use super::certs::request_for_curl;
 use crate::output::{print, Failure};
 
 /// Where a leader daemon listens if nobody has said anything else.
@@ -208,13 +208,17 @@ impl LoginArgs {
         if let Some(warning) = about_clocks(&details, SystemTime::now()) {
             tracing::warn!("{warning}");
         }
+        let Mark { kind, name } = &details.mark;
+        let request =
+            request_for_curl(&dir.files(), Port::LeaderServer, *kind, &leader.to_string());
+        let hint = match kind {
+            Kind::Signal => "ID is that of a test, which whoever submits it gets.\n",
+            _ => "",
+        };
         Ok(format!(
-            "{} is logged in as {} at {leader} until {}. Use it like this:\n  \
-             curl {} https://{leader}/tests\n",
-            details.mark.name,
-            details.mark.kind,
+            "{name} is logged in as {kind} at {leader} until {}. Use it like this:\n  \
+             {request}\n{hint}",
             utc(details.until),
-            options_of_curl(&dir.files()),
         ))
     }
 }

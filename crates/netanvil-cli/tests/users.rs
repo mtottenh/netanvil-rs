@@ -16,6 +16,8 @@ use home::{
     command_in, finish, has_openssh, in_the_readme, soon, terminal, with, Running, Service, User,
 };
 use netanvil_certs::{Details, Files};
+use netanvil_login::roles;
+use netanvil_serve::Kind;
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 
@@ -659,6 +661,34 @@ fn whoever_cannot_log_in_is_told_why() {
     let why = refused["error"].as_str().unwrap();
     let expected = "belongs to ann, but somebody wanted to log in with it as bob";
     assert!(why.contains(expected), "{why}");
+}
+
+/// Whoever has just logged in wants to see that it is good for something.
+#[test]
+fn a_login_shows_a_request_that_its_role_may_send() {
+    if !has_openssh() {
+        return;
+    }
+    let daemon = Daemon::start("ann", &person());
+    for role in roles() {
+        let user = person();
+        add(&daemon.machine, role.as_str(), role.as_str(), &user);
+        let said = user.run(&format!(
+            "netanvil-cli login {} --name {role} {}",
+            daemon.address(),
+            daemon.options()
+        ));
+        let request = command_in(&said, "curl ");
+        let status = user.run(&format!(
+            "{request} --silent --show-error --output answer --write-out '%{{http_code}}'"
+        ));
+        // There is no such test, which nobody would hear who may do nothing with it.
+        let expected = match role {
+            Kind::Signal => "404",
+            _ => "200",
+        };
+        assert_eq!(status, expected, "{said}");
+    }
 }
 
 /// The files stay where somebody wants them, and go when they are not needed any more.

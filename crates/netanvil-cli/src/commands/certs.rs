@@ -13,7 +13,7 @@ use netanvil_certs::{
     utc, Address, Ca, Delivery, Details, Dir, Error, Files, Lifetime, List, Places, Request, Scope,
     TrustedCa, Unsigned,
 };
-use netanvil_serve::{Kind, Mark, Name, Port, Serial, Usage};
+use netanvil_serve::{Kind, Mark, Name, Permission, Port, Serial, Usage};
 
 use crate::access::help_on_places;
 use crate::output::{columns, note, print, Failure};
@@ -339,6 +339,8 @@ fn try_out(dir: &Dir, now: SystemTime, directory: &str) -> Result<String> {
     let ca = Ca::new(Scope::ThisMachine, now)?;
     fill(dir, &ca, &FOR_A_TRY_OUT, now, directory)?;
     const LOAD: &str = "--url http://localhost:8080 --rps 100 --duration 10s";
+    let (files, kind) = (dir.files(Kind::Operator), Kind::Operator);
+    let request = request_for_curl(&files, Port::Test, kind, "localhost:8081");
     Ok(format!(
         "The certificates in {} are only good for servers on this machine.\n\n\
          An agent, and a test that uses it:\n  \
@@ -346,9 +348,8 @@ fn try_out(dir: &Dir, now: SystemTime, directory: &str) -> Result<String> {
          netanvil-cli leader --workers localhost:9090{directory} {LOAD}\n\
          A test with an API, and a request to it:\n  \
          netanvil-cli test --api-port 8081{directory} {LOAD}\n  \
-         curl {} https://localhost:8081/status\n",
+         {request}\n",
         dir.path().display(),
-        options_of_curl(&dir.files(Kind::Operator)),
     ))
 }
 
@@ -543,12 +544,20 @@ fn how_to_use(dir: &Dir, kind: Kind, directory: &str) -> String {
         Kind::Agent => "agent",
         Kind::Leader => "leader --workers ...",
         Kind::Server => "leader-server --workers ...",
-        // Everybody else uses the APIs.
+        // Everybody else asks others.
         _ => {
+            let (port, at, host) = match kind {
+                Kind::Metrics => (Port::Agent, "HOST:9090", "an agent"),
+                _ => (
+                    Port::Test,
+                    "HOST:8081",
+                    "a machine with 'netanvil-cli test --api-port 8081'",
+                ),
+            };
+            let request = request_for_curl(&dir.files(kind), port, kind, at);
             return format!(
-                "Use it like this:\n  curl {} ...",
-                options_of_curl(&dir.files(kind))
-            )
+                "Use it like this:\n  {request}\nHOST is {host}, called as in its certificate."
+            );
         }
     };
     format!("Use it like this:\n  netanvil-cli {command}{directory}")
@@ -561,15 +570,32 @@ fn command_to_sign(kind: Kind, copy: &str, name: Option<&str>) -> String {
     format!("netanvil-cli certs sign {copy}.csr --as {kind}{name}")
 }
 
-/// How other programs are told who they are.
-pub fn options_of_curl(files: &Files) -> String {
+/// How somebody with these files can ask the service at this port for something that a
+/// client of this kind may have.
+pub fn request_for_curl(files: &Files, port: Port, kind: Kind, address: &str) -> String {
     let Files {
         trusted,
         certificate,
         key,
     } = files;
+    let may = |permission| port.permissions(kind).contains(&permission);
+    let (tests, test) = match port {
+        Port::LeaderServer => ("/tests", "/tests/ID"),
+        // There is only one.
+        Port::Agent | Port::Test => ("/status", ""),
+    };
+    let request = if may(Permission::ReadTests) {
+        format!("https://{address}{tests}")
+    } else if may(Permission::ReadMetrics) {
+        format!("https://{address}/metrics/prometheus")
+    } else {
+        format!(
+            "-X PUT https://{address}{test}/signal -H 'Content-Type: application/json' -d \
+             '{{\"name\": \"load\", \"value\": 0.7}}'"
+        )
+    };
     format!(
-        "--cacert {} --cert {} --key {}",
+        "curl --cacert {} --cert {} --key {} {request}",
         quoted(trusted),
         quoted(certificate),
         quoted(key),

@@ -1102,6 +1102,40 @@ fn mount_secret(user: &User, create: &str) {
 /// Nobody has the other half of it.
 const PUBLIC_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g ann@example\n";
 
+/// Each kind of client has something to ask for, and `install` shows what.
+#[test]
+fn whoever_gets_a_certificate_sees_how_to_use_it() {
+    let user = User::new();
+    user.succeed("init");
+    let agent = agent(&user, "");
+    let target = recording::http();
+    let load = format!("--url http://{}/ --rps 10 --duration 600s", target.addr);
+    let test = format!("netanvil-cli test --api-port 0 --cores 1 {load}");
+    let test = Service::start(user.shell(&test));
+    let clients = ["operator", "viewer", "signal", "metrics"];
+    for kind in clients {
+        user.succeed(&format!("request --as {kind} --certs {kind}"));
+        let request = user.path(&format!("{kind}/{kind}.csr"));
+        fs::copy(request, user.path("new.csr")).unwrap();
+        user.succeed(&format!("sign new.csr --as {kind} --name a --yes"));
+        let ours = ".config/netanvil";
+        let said = user.succeed(&format!(
+            "install new.crt {ours}/ca.crt {ours}/crl.pem --yes --certs {kind}"
+        ));
+        fs::remove_file(user.path("new.crt")).unwrap();
+        let (shown, port) = match kind {
+            "metrics" => ("HOST:9090", &agent.port),
+            _ => ("HOST:8081", &test.port),
+        };
+        let request = command_in(&said, "curl ");
+        let request = with(request, &[(shown, &format!("localhost:{port}"))]);
+        let status = user.run(&format!(
+            "{request} --silent --show-error --output answer --write-out '%{{http_code}}'"
+        ));
+        assert_eq!(status, "200", "{said}");
+    }
+}
+
 /// Everything but Kubernetes itself, and the names that it gives.
 #[test]
 fn the_example_for_kubernetes_works() {

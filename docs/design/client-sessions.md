@@ -276,7 +276,7 @@ A script lists kinds of clients, such as `clients = { mobile = { share = 25, rtt
 |---|---|---|---|
 | Delay each request | Rough times | Handshakes, transfer. [Lighthouse](https://github.com/GoogleChrome/lighthouse/blob/main/docs/throttling.md): "isn't highly accurate" | Nothing |
 | **Model of the link in the tool** | Round trips (connection, TLS, requests), slow start, bandwidth per client, a slow reader | Loss. The server's TCP sees a near neighbour | Own connections |
-| The kernel, for each connection ([addendum](client-sessions-links.md)) | A round trip that the server's TCP sees; with eBPF also a queue and loss | Without eBPF no loss. The added time is not known per request | `fq`; eBPF: capabilities |
+| The kernel, for each connection ([addendum](client-sessions-links.md)) | A round trip that the server's TCP sees; with eBPF also a queue and loss | Without eBPF no queue of the link. The added time is not known per request | `fq`; eBPF: capabilities |
 
 I recommend the kernel's delay where the device has `fq`, and else the **model in the tool**. Its
 rule, below TLS: a round trip to connect (none with Fast Open) and for each write after a

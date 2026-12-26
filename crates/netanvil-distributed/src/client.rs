@@ -14,7 +14,7 @@ use netanvil_proto::cluster::{
     StopRequest, TestOutcome, TestRef, TestReport, TestRequest, MAX_AGENT_ERROR_BYTES,
 };
 use netanvil_serve::{
-    shortened_to, timestamp, ClientTls, JsonSize, Kind, Mark, Name, MAX_BODY_BYTES,
+    shortened_to, timestamp, ClientTls, JsonSize, Kind, Mark, Name, Service, MAX_BODY_BYTES,
 };
 use netanvil_types::text::printable;
 use netanvil_types::PlannedLoad;
@@ -228,7 +228,7 @@ impl Https {
             let request = request.try_clone().expect("its body is not a stream");
             request.send().await
         };
-        until_sent(send).await.map_err(|e| self.no_answer(e))
+        until_sent(send).await.map_err(|e| self.no_answer(e, false))
     }
 
     /// The rest of it. An error in it if there is too much.
@@ -242,7 +242,7 @@ impl Https {
             false => MAX_ANSWER_BYTES,
         };
         let mut body = Vec::new();
-        while let Some(chunk) = answer.chunk().await.map_err(|e| self.no_answer(e))? {
+        while let Some(chunk) = answer.chunk().await.map_err(|e| self.no_answer(e, true))? {
             if body.len() + chunk.len() > max_bytes {
                 let message = format!("the answer is longer than {max_bytes} bytes");
                 return Ok(Err(message));
@@ -257,7 +257,8 @@ impl Https {
         end_of_login(&self.sides, self.tls.until(), self.tls.now())
     }
 
-    fn no_answer(&self, error: reqwest::Error) -> NoAnswer {
+    /// The answer `has_begun`, or nothing of it is there.
+    fn no_answer(&self, error: reqwest::Error, has_begun: bool) -> NoAnswer {
         let other = self.sides.other;
         let about_tls = causes::<rustls::Error>(&error).next();
         let refused =
@@ -269,6 +270,13 @@ impl Https {
             true => format!(
                 "it closed the connection without showing a certificate, so it is something else \
                  than {other}, or has too many connections"
+            ),
+            // See `LargeAnswers`. An agent has nobody who asks twice at a time.
+            false if has_begun && matches!(self.sides.origin, Origin::Login(_)) => format!(
+                "it closed the connection in the middle of its answer. If that did not move for \
+                 {} s, another request with your login may have taken its place, for example of a \
+                 second view. Or the leader was stopped, or has too many connections: see its log",
+                Service::STUCK.as_secs()
             ),
             false => "it closed the connection before all of its answer was there, and did not \
                       say why. It may have been stopped, or have too many connections: see its \

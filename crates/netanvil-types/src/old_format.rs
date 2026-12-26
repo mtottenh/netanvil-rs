@@ -187,6 +187,10 @@ pub fn read_rate(old: &Value) -> Result<RateConfig> {
     parse(translate_rate(old)?)
 }
 
+/// What else to say about a test that is too large for [`explain_test`].
+pub const IF_LARGE: &str = "if this test has the format of release 0.1.36 or older, the migration \
+    guide says what has changed. Only small ones are translated";
+
 /// If this is a test in an old form, an explanation with the same test in the
 /// current one. It does not repeat what may be secret, or long.
 ///
@@ -201,7 +205,13 @@ pub fn explain_test(old: &Value) -> Option<String> {
         return gains.without_a_test();
     };
     let mut new = to_json(&test);
-    let withheld = withhold(&mut new);
+    let mut withheld = withhold(&mut new);
+    shorten(
+        &mut new,
+        &mut String::new(),
+        &mut LONGEST.clone(),
+        &mut withheld,
+    );
     let fill_in = match withheld.is_empty() {
         true => String::new(),
         false => format!(
@@ -431,6 +441,74 @@ fn translate_duration(value: Option<&mut Value>) -> Result<()> {
         *value = format_duration(duration).into();
     }
     Ok(())
+}
+
+/// More values of a list are not repeated in an explanation. Nobody has written longer
+/// ones by hand.
+const MOST_SHOWN: usize = 100;
+
+/// The same for the bytes of a text.
+const LONGEST_SHOWN: usize = 2048;
+
+/// The same for all values together. It is well below the length at which an error is cut,
+/// which could be in the middle of the JSON.
+const LONGEST: usize = 32 * 1024;
+
+/// The same for a text for which there is always room.
+const SHORT: usize = 64;
+
+/// Replace the end of long lists, and long texts, and say where that was. `name` is that of
+/// the value. Of all values together, no more than about `left` bytes are kept.
+fn shorten(value: &mut Value, name: &mut String, left: &mut usize, shortened: &mut Vec<String>) {
+    let is_long = match value {
+        Value::Object(fields) => {
+            for (field, value) in fields {
+                let length = name.len();
+                if !name.is_empty() {
+                    name.push('.');
+                }
+                name.push_str(field);
+                *left = left.saturating_sub(field.len() + 4);
+                shorten(value, name, left, shortened);
+                name.truncate(length);
+            }
+            false
+        }
+        Value::Array(items) => {
+            let length = items.len();
+            let mut shown = 0;
+            for item in items.iter_mut().take(MOST_SHOWN) {
+                if *left == 0 {
+                    break;
+                }
+                shorten(item, name, left, shortened);
+                shown += 1;
+            }
+            items.truncate(shown);
+            if shown < length {
+                items.push(PLACEHOLDER.into());
+            }
+            shown < length
+        }
+        Value::String(text) => {
+            let length = json!(&*text).to_string().len();
+            // There are only so many fields, so short ones are always shown.
+            let has_room = length <= SHORT || length <= *left;
+            let is_long = text.len() > LONGEST_SHOWN || !has_room;
+            match is_long {
+                true => *text = PLACEHOLDER.into(),
+                false => *left = left.saturating_sub(length),
+            }
+            is_long
+        }
+        other => {
+            *left = left.saturating_sub(other.to_string().len());
+            false
+        }
+    };
+    if is_long && !shortened.contains(name) {
+        shortened.push(name.clone());
+    }
 }
 
 /// Replace what an error must not repeat, as it can end up in a log: secrets, what

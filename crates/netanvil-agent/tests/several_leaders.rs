@@ -323,6 +323,8 @@ fn a_revoked_leader_cannot_even_end_a_command() {
     let revoked = [caller.who().serial.clone()];
     machine.dir().revoke(&ca, &revoked, machine.now()).unwrap();
     let list = fs::read_to_string(machine.dir().revoked()).unwrap();
+    // A real one can be as long, unlike other commands.
+    let list = format!("{list}{}", "\n".repeat(100_000));
     other.revoked(&list).unwrap();
     for (mut stream, body) in begun {
         let answer = testing::ask(&mut stream, &body);

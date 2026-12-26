@@ -671,6 +671,7 @@ fn a_running_test_is_stored_as_running() {
         cluster.world.until(|| status() == TestStatus::Running),
         Duration::ZERO
     );
+    // Before anything happens, and not only in memory.
     assert_eq!(
         leader.get_entry(&id).unwrap().info.status,
         TestStatus::Running

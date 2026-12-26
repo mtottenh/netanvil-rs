@@ -17,7 +17,7 @@ use std::time::Duration;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::Json;
-use netanvil_types::old_format::explain_test;
+use netanvil_types::old_format::{explain_test, IF_LARGE};
 use netanvil_types::text::printable;
 use netanvil_types::{NodeId, NodeInfo, PluginLimits, SubmissionPolicy, TestConfig};
 
@@ -26,8 +26,8 @@ use netanvil_api::{document, SharedState};
 use netanvil_proto::cluster::{NodeDescription, TestPhase, PROTOCOL_VERSION, RELEASE};
 use netanvil_proto::*;
 use netanvil_serve::{
-    route, Access, ApiResponse, Caller, ClientAddress, HealthPort, JsonBody, Permission, Port,
-    Refused, Route, Routes, Service,
+    route, Access, ApiResponse, Caller, ClientAddress, Explain, HealthPort, JsonBody, Permission,
+    Port, Refused, Route, Routes, Service,
 };
 
 use crate::cluster;
@@ -140,12 +140,15 @@ impl AgentServer {
     /// Run the agent server (blocking). Call from the main thread.
     ///
     /// A single tokio `current_thread` runtime does all control-plane HTTP
-    /// serving.
+    /// serving. A leader takes this agent for lost if it does not get answers, so
+    /// everything that takes long with a large test is done on other threads.
     pub fn run(self) -> std::io::Result<()> {
         // A leader that gets no answer takes this agent for lost.
         let _responsive = netanvil_core::priority::stay_responsive();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
+            // They work on large bodies, which can wait.
+            .on_thread_start(netanvil_core::priority::be_ordinary)
             .build()?;
         // Without a file for a connection, it would listen but answer nobody.
         std::fs::File::open("/dev/null")?;
@@ -193,7 +196,7 @@ pub fn route_list() -> Vec<Route> {
 fn routes() -> Routes<Agent> {
     let drive = Permission::DriveAgent;
     let routes = control::routes()
-        .add(drive, route!(post_test_start))
+        .add_large(drive, route!(post_test_start))
         .add(drive, route!(get_test_result))
         .add(drive, route!(get_info));
     cluster::add_to(routes).docs(drive, "NetAnvil: agent")
@@ -308,7 +311,16 @@ async fn post_test_start(
     ClientAddress(address): ClientAddress,
     request: Request,
 ) -> Result<Json<ApiResponse>, Refused> {
-    let config: TestConfig = JsonBody::read(request, explain_test).await?;
+    let agent = state.clone();
+    let check = move |config| match agent.check(&config) {
+        Ok(()) => Ok(config),
+        Err(e) => Err(rejected(e)),
+    };
+    let explain = Explain {
+        explain: explain_test,
+        if_large: IF_LARGE,
+    };
+    let config: TestConfig = JsonBody::read(request, Some(explain), check).await?;
     let leader = caller.who();
     tracing::info!(
         leader = %leader.name,
@@ -321,16 +333,21 @@ async fn post_test_start(
         address,
     };
     let started = state.start(config, &by).await;
-    let refused = started.map_err(|e| match e {
+    started
+        .map(|()| Json(ApiResponse::success()))
+        .map_err(rejected)
+}
+
+fn rejected(error: StartError) -> Refused {
+    let refused = match error {
+        StartError::NotAllowed(refused) => return refused,
         StartError::Busy(with) => Refused::conflict(format!("test already running: {with}")),
         StartError::Blocked(e) => Refused::conflict(e),
         StartError::Rejected(e) => Refused::invalid(e),
         StartError::Failed(e) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, e),
-    });
-    if let Err(refused) = &refused {
-        tracing::warn!("test rejected: {}", printable(&refused.error));
-    }
-    refused.map(|()| Json(ApiResponse::success()))
+    };
+    tracing::warn!("test rejected: {}", printable(&refused.error));
+    refused
 }
 
 /// The result of the last test, of a leader as well.

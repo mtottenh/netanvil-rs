@@ -146,6 +146,8 @@ impl ControlServer {
         let _responsive = netanvil_core::priority::stay_responsive();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
+            // They work on large bodies, which can wait.
+            .on_thread_start(netanvil_core::priority::be_ordinary)
             .build()
             .expect("tokio current_thread runtime for control API");
 
